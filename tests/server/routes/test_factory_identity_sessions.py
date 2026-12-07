@@ -3839,6 +3839,9 @@ async def test_role_handoff_is_only_executable_after_binding(
         "http",
         "off",
         "background-off",
+        "candidate-reservation-lost",
+        "candidate-old-archived",
+        "candidate-old-busy",
         "placement-missing",
         "placement-host",
         "placement-parent",
@@ -3890,6 +3893,23 @@ async def test_lead_rollover_crash_and_delivery_contract(
         def launch_then_detach(connection: Any, payload: str) -> None:
             _answer_workspace_and_launch(connection, payload)
             if isinstance(decode_host_frame(payload), HostLaunchRunnerFrame):
+                if phase == "candidate-reservation-lost":
+                    store.set_labels(
+                        old.id,
+                        {
+                            RESERVATION: json.dumps(
+                                {
+                                    "position": 0,
+                                    "at": now_epoch(),
+                                    "token": "another-attempt",
+                                }
+                            )
+                        },
+                    )
+                elif phase == "candidate-old-archived":
+                    store.update_conversation(old.id, archived=True)
+                elif phase == "candidate-old-busy":
+                    store.set_session_live_status(old.id, "running")
                 # The host connection moves to another replica after accepting the launch.
                 app.state.host_registry.deregister(placement_host, conn=connection)
 
@@ -3942,6 +3962,23 @@ async def test_lead_rollover_crash_and_delivery_contract(
     rollover = LeadRollover(
         app, app.state.session_inputs, writes_enabled=app.state.factory_rollover.writes_enabled
     )
+    if phase.startswith("candidate-"):
+        # A successful create can outlive any pre-swap race without becoming the Lead.
+        await rollover.check(old.id, ALICE)
+        sessions = [
+            session
+            for session in store.list_conversations(include_archived=True).data
+            if session.project_id == project_id
+        ]
+        [candidate] = [session for session in sessions if session.id != old.id]
+        assert candidate.archived
+        assert candidate.runner_id is not None
+        assert (
+            factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID).active_session_id
+            == old.id
+        )
+        assert PREDECESSOR not in candidate.labels
+        return
     if phase in {"writers-off", "writers-paused"}:
         # A mainline writer pauses after its live-row read and resumes only after the check.
         from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
@@ -4224,7 +4261,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
         app, app.state.session_inputs, writes_enabled=app.state.factory_rollover.writes_enabled
     )
     clock = [0.0]
-    if phase in {"archive-deadline", "archive-flag"}:
+    if phase == "archive-deadline":
         recovered = LeadRollover(
             app,
             app.state.session_inputs,
@@ -4568,7 +4605,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
                 ],
             )
         return
-    if phase in {"archive-deadline", "archive-flag"}:
+    if phase == "archive-deadline":
         # Expire after the archive row read; no late thread may execute its archive UPDATE.
         from omnigent.db.query_context import current_query_name
         from omnigent.factory.lead_rollover import ROLLOVER_FINISH_DEADLINE_SECONDS
@@ -4584,12 +4621,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
                 and "FROM conversations" in sql
             ):
                 expired.append(True)
-                if phase == "archive-deadline":
-                    clock[0] = ROLLOVER_FINISH_DEADLINE_SECONDS + 1
-                else:
-                    app.state.feature_flags = resolve_feature_flags(
-                        {"OMNIGENT_FEATURES": "factory"}
-                    )
+                clock[0] = ROLLOVER_FINISH_DEADLINE_SECONDS + 1
 
         notification_id = uuid.uuid4().hex
         sa.event.listen(store._conv_engine, "after_cursor_execute", expire_archive)

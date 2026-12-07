@@ -413,6 +413,8 @@ class LeadRollover:
             if not await asyncio.to_thread(
                 store.replace_label_if, old.id, RESERVATION, expected=claim, value=claim
             ):
+                if not ready.joined:
+                    await self.app.state.role_sessions.discard(ready.session_id)
                 return False
             current_project = await asyncio.to_thread(factory.project, project.id)
             if (
@@ -441,6 +443,8 @@ class LeadRollover:
                 return True
             current_old = await asyncio.to_thread(store.get_conversation, old.id)
             if current_old is None or current_old.archived:
+                if not ready.joined:
+                    await self.app.state.role_sessions.discard(ready.session_id)
                 return True
             if inherited_placement and (
                 current_old.host_id != old.host_id
@@ -451,6 +455,8 @@ class LeadRollover:
                     await self.app.state.role_sessions.discard(ready.session_id)
                 return True
             if not _idle(current_old):
+                if not ready.joined:
+                    await self.app.state.role_sessions.discard(ready.session_id)
                 return False
             await asyncio.to_thread(store.set_labels, ready.session_id, {PREDECESSOR: old.id})
             if not await asyncio.to_thread(
