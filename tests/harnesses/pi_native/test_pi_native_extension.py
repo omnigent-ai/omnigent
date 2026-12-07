@@ -3880,16 +3880,22 @@ def test_policy_4xx_fails_closed(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_policy_malformed_body_fails_closed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("response_body", ["not json", "{}", '{"result":"unknown"}'])
+def test_policy_malformed_body_fails_closed(tmp_path: Path, response_body: str) -> None:
     """A 200 response with an unparseable body fails CLOSED.
 
     A malformed JSON body yields no verdict and is not retryable, so an
     unevaluable PHASE_TOOL_CALL blocks rather than proceeds.
     """
-    body = r"""
+    # Only an explicit allow verdict can release a tool; malformed objects must block.
+    body = (
+        "const responseBody = "
+        + json.dumps(response_body)
+        + ";"
+        + r"""
 (async () => {
   responders = [
-    (_b) => ({ ok: true, status: 200, text: async () => "not json" }),
+    (_b) => ({ ok: true, status: 200, text: async () => responseBody }),
   ];
   const verdict = await runToolCall();
   assert.equal(verdict && verdict.block, true, JSON.stringify(verdict));
@@ -3900,6 +3906,7 @@ def test_policy_malformed_body_fails_closed(tmp_path: Path) -> None:
   process.exit(1);
 });
 """
+    )
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 

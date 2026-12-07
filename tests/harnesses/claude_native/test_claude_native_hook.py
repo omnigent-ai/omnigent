@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -2732,8 +2734,9 @@ def test_evaluate_policy_fails_closed_when_reauth_unavailable(
     )
 
 
+@pytest.mark.parametrize("mode", ["deny", "late_relay_failure"])
 def test_generated_policy_command_delivers_its_verdict_through_the_fast_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
     """
     The generated PreToolUse command still prints a deny verdict before exiting.
@@ -2742,9 +2745,22 @@ def test_generated_policy_command_delivers_its_verdict_through_the_fast_exit(
     still buffered there would be lost and Claude Code would run the tool.
     """
 
+    # A late curl failure must not buy the Python fallback a fresh hook timeout.
+    requests: list[str] = []
+
     class _DenyEveryPolicyRequest(BaseHTTPRequestHandler):
         def do_POST(self) -> None:
             self.rfile.read(int(self.headers.get("Content-Length") or 0))
+            requests.append(self.path)
+            if mode == "late_relay_failure":
+                if self.path == "/hook/claude/evaluate-policy":
+                    time.sleep(0.3)
+                    self.connection.close()
+                    return
+                self.send_response(503)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
             body = b'{"result":"POLICY_ACTION_DENY","reason":"Blocked by policy"}'
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -2776,26 +2792,53 @@ def test_generated_policy_command_delivers_its_verdict_through_the_fast_exit(
             if "matcher" not in group
             for hook in group["hooks"]
         ]
-        result = subprocess.run(
+        env = os.environ.copy()
+        if mode == "late_relay_failure":
+            (bridge_dir / "tool_relay.env").write_text(
+                f"OMNIGENT_RELAY_URL='http://127.0.0.1:{server.server_port}'\n"
+                "OMNIGENT_RELAY_TOKEN='test'\n"
+            )
+            clock_dir = tmp_path / "clock"
+            clock_dir.mkdir()
+            date = clock_dir / "date"
+            date.write_text(f"#!/bin/sh\necho {int(time.time()) - 539}\n")
+            date.chmod(0o755)
+            env["PATH"] = str(clock_dir) + os.pathsep + env["PATH"]
+        process = subprocess.Popen(
             ["/bin/sh", "-c", command],
-            input=json.dumps(
-                {
-                    "hook_event_name": "PreToolUse",
-                    "tool_name": "Bash",
-                    "tool_input": {"command": "rm -rf /"},
-                }
-            ),
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            start_new_session=True,
+            env=env,
             text=True,
-            capture_output=True,
-            timeout=60,
-            check=False,
         )
-        server.shutdown()
+        try:
+            stdout, stderr = process.communicate(
+                json.dumps(
+                    {
+                        "hook_event_name": "PreToolUse",
+                        "tool_name": "Bash",
+                        "tool_input": {"command": "rm -rf /"},
+                    }
+                ),
+                timeout=3 if mode == "late_relay_failure" else 60,
+            )
+        finally:
+            if process.poll() is None:
+                os.killpg(process.pid, signal.SIGKILL)
+                process.wait()
+            server.shutdown()
 
-    assert result.returncode == 0, result.stderr
-    verdict = json.loads(result.stdout)
-    assert verdict["hookSpecificOutput"]["permissionDecision"] == "deny"
-    assert verdict["hookSpecificOutput"]["permissionDecisionReason"] == "Blocked by policy"
+    assert process.returncode == 0, stderr
+    verdict = json.loads(stdout)
+    assert verdict["hookSpecificOutput"]["permissionDecision"] == (
+        "ask" if mode == "late_relay_failure" else "deny"
+    )
+    if mode == "late_relay_failure":
+        assert requests[0] == "/hook/claude/evaluate-policy"
+    else:
+        assert verdict["hookSpecificOutput"]["permissionDecisionReason"] == "Blocked by policy"
 
 
 def test_policy_hook_fast_exit_finalizes_in_interpreter_order() -> None:

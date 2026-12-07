@@ -314,6 +314,9 @@ _MCP_PROTOCOL_VERSION = "2024-11-05"
 # on its MCP stdout. Standard MCP notification — unrelated to the
 # experimental Claude Channels feature that this module no longer
 # uses.
+# Match Claude's default until an explicit evaluate-policy timeout is configured.
+# If that timeout changes, use this same constant for it and the deadline.
+_CLAUDE_POLICY_HOOK_TIMEOUT_S = 600.0
 TOOLS_CHANGED_READY_TIMEOUT_S = 30.0
 _TOOLS_CHANGED_POST_TIMEOUT_S = 10.0
 # The control POST carries an empty JSON object; anything larger is not ours.
@@ -2890,14 +2893,21 @@ def build_hook_settings(
                 str(bridge_dir),
             ]
         )
+        from omnigent.native.native_policy_hook import POLICY_HOOK_DEADLINE_MARGIN_S
+
+        policy_wait_s = int(_CLAUDE_POLICY_HOOK_TIMEOUT_S - POLICY_HOOK_DEADLINE_MARGIN_S)
         evaluate_policy_command = (
-            "p=$(cat); "
+            "hook_started=$(date +%s); p=$(cat); "
             f"if [ -r {relay_env_quoted} ] && command -v curl >/dev/null 2>&1; then "
             f". {relay_env_quoted}; "
             "out=$(printf '%s' \"$p\" | "
-            + relay_curl("/hook/claude/evaluate-policy", max_time=86400, options="-sf")
+            + relay_curl(
+                "/hook/claude/evaluate-policy",
+                max_time=policy_wait_s,
+                options='-sf -H "X-Omnigent-Policy-Started-At: $hook_started"',
+            )
             + ") && { printf '%s' \"$out\"; exit 0; }; fi; "
-            f"printf '%s' \"$p\" | {evaluate_policy_python}"
+            f'printf \'%s\' "$p" | {evaluate_policy_python} --hook-started-at "$hook_started"'
         )
         evaluate_policy_hook: _JsonObject = {
             "type": "command",
@@ -9393,6 +9403,7 @@ def _tool_relay_handler_factory(
                 evaluation_response_to_hook_output,
                 fail_ask_hook_output,
                 hook_payload_to_evaluation_request,
+                policy_hook_deadline,
             )
 
             raw_event = payload.get("hook_event_name")
@@ -9436,9 +9447,17 @@ def _tool_relay_handler_factory(
                 jittered_retry_delay,
             )
 
+            absolute_deadline = policy_hook_deadline(
+                _CLAUDE_POLICY_HOOK_TIMEOUT_S,
+                self.headers.get("X-Omnigent-Policy-Started-At"),
+            )
             deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
             backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
             while True:
+                remaining = absolute_deadline - time.monotonic()
+                if remaining <= 0:
+                    last_error = "hook deadline exhausted"
+                    break
                 attempts += 1
                 attempt_started = time.monotonic()
                 held_poll_severed = False
@@ -9447,7 +9466,7 @@ def _tool_relay_handler_factory(
                     policy_client.post(url, json=request_body), loop
                 )
                 try:
-                    resp = future.result(timeout=86400.0)
+                    resp = future.result(timeout=remaining)
                 except Exception as exc:  # noqa: BLE001 — shaped fail-closed below
                     last_error = str(exc).strip() or type(exc).__name__
                     held_poll_severed = (
@@ -9458,6 +9477,9 @@ def _tool_relay_handler_factory(
                     if not isinstance(exc, _UNREACHABLE_OR_TORN_ERRORS):
                         break
                 else:
+                    if time.monotonic() >= absolute_deadline:
+                        last_error = "hook deadline exhausted"
+                        break
                     if resp.status_code == HTTPStatus.OK:
                         try:
                             verdict = json.loads(resp.content)
@@ -9478,6 +9500,9 @@ def _tool_relay_handler_factory(
                         )
                     else:
                         break
+                finally:
+                    # Cancelling the upstream HTTP coroutine closes its held connection.
+                    future.cancel()
                 if held_poll_severed:
                     deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
                     backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
@@ -9490,7 +9515,7 @@ def _tool_relay_handler_factory(
                     )
                     or backoff_s
                 )
-                if time.monotonic() + retry_delay >= deadline:
+                if time.monotonic() + retry_delay >= min(deadline, absolute_deadline):
                     break
                 time.sleep(retry_delay)
                 backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)

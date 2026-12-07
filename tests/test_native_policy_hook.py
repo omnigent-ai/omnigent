@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import io
 import json
 import socket
 import subprocess
@@ -1544,3 +1545,152 @@ async def test_hook_outage_grid(
         assert len({body["_omnigent_elicitation_id"] for _, body in attempts}) == 1
     if scenario == "held":
         assert attempts[1][0] == held_ended_at, "a healthy hold must reattach without a backoff"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["relay", "claude", "kimi"])
+@pytest.mark.parametrize("fault", ["held_504", "single_hold"])
+async def test_policy_hook_absolute_deadline(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    kind: str,
+    fault: str,
+) -> None:
+    # A healthy-hold reset must never let the harness kill an unanswered policy gate.
+    from omnigent.harnesses.claude_native import bridge, hook
+    from omnigent.harnesses.kimi_native import bridge as kimi_bridge
+    from omnigent.harnesses.kimi_native import hook as kimi_hook
+    from omnigent.harnesses.pi_native import bridge as pi_bridge
+
+    now = 0.0
+    bodies: list[dict[str, object]] = []
+    disconnected = threading.Event()
+    if fault == "held_504":
+
+        def sleep(seconds: float) -> None:
+            nonlocal now
+            now += seconds
+
+        clock = SimpleNamespace(monotonic=lambda: now, time=lambda: 10000.0 + now, sleep=sleep)
+        for module in (native_policy_hook, bridge, hook, kimi_hook):
+            monkeypatch.setattr(module, "time", clock)
+    else:
+        # Scale the hook's answer window to 0.3 seconds; keep the real transport clock.
+        monkeypatch.setattr(bridge, "_CLAUDE_POLICY_HOOK_TIMEOUT_S", 60.3, raising=False)
+        monkeypatch.setattr(hook, "_CLAUDE_POLICY_HOOK_TIMEOUT_S", 60.3, raising=False)
+        monkeypatch.setattr(kimi_hook, "_KIMI_HOOK_TIMEOUT_S", 60.3)
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, *args: object) -> None:
+            pass
+
+        def do_POST(self) -> None:
+            nonlocal now
+            bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if fault == "single_hold":
+                self.connection.settimeout(2.0)
+                try:
+                    if self.connection.recv(1) == b"":
+                        disconnected.set()
+                        return
+                except TimeoutError:
+                    pass
+            elif len(bodies) <= 80:
+                now += min(11.0, 540.0 - now) if now < 540.0 else 11.0
+                self.send_response(504)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            encoded = b'{"result":"POLICY_ACTION_DENY","reason":"server decision"}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(encoded)))
+            self.end_headers()
+            self.wfile.write(encoded)
+
+    server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    server.daemon_threads = True
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    started = time.monotonic()
+    try:
+        url = f"http://127.0.0.1:{server.server_port}"
+        if kind == "relay":
+            monkeypatch.setattr(pi_bridge, "_BRIDGE_ROOT", tmp_path / "pi")
+            root = pi_bridge.prepare_bridge_dir("conv_deadline")
+
+            async def no_tools(name: str, arguments: dict[str, object]) -> dict[str, object]:
+                raise AssertionError("policy checking cannot execute a tool")
+
+            async with httpx.AsyncClient(base_url=url, trust_env=False) as client:
+                relay = bridge.start_tool_relay(
+                    bridge_dir=root,
+                    tools=[],
+                    tool_executor=no_tools,
+                    loop=asyncio.get_running_loop(),
+                    policy_client=client,
+                    session_id="conv_deadline",
+                )
+                try:
+                    info = json.loads((root / "tool_relay.json").read_text())
+                    response = await asyncio.to_thread(
+                        httpx.post,
+                        info["url"] + "/hook/claude/evaluate-policy",
+                        headers={"Authorization": "Bearer " + info["token"]},
+                        json={
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "Read",
+                            "tool_input": {},
+                        },
+                        timeout=4.0,
+                    )
+                    output = response.json()
+                finally:
+                    relay.close()
+        else:
+            if kind == "claude":
+                monkeypatch.setattr(bridge, "_TRUSTED_PARENT", tmp_path)
+                monkeypatch.setattr(bridge, "_BRIDGE_ROOT", tmp_path / "claude")
+                root = bridge.prepare_bridge_dir(
+                    "conv_deadline",
+                    bridge_id="bridge_deadline",
+                    workspace=tmp_path,
+                )
+                bridge.write_active_session_id(root, "conv_deadline")
+                bridge.build_hook_settings(root, ap_server_url=url)
+                entry = hook.main
+            else:
+                root = tmp_path / "kimi"
+                root.mkdir()
+                kimi_bridge.write_hook_config(
+                    root, server_url=url, session_id="conv_deadline", headers={}
+                )
+                entry = kimi_hook.main
+            monkeypatch.setattr(
+                sys,
+                "stdin",
+                io.StringIO(
+                    json.dumps(
+                        {
+                            "hook_event_name": "PreToolUse",
+                            "tool_name": "Read",
+                            "tool_input": {},
+                        }
+                    )
+                ),
+            )
+            assert (
+                await asyncio.to_thread(entry, ["evaluate-policy", "--bridge-dir", str(root)]) == 0
+            )
+            output = json.loads(capsys.readouterr().out)
+        decision = output["hookSpecificOutput"]
+        assert decision["permissionDecision"] == ("deny" if kind == "kimi" else "ask")
+        assert "server decision" not in decision["permissionDecisionReason"]
+        if fault == "held_504":
+            assert now <= 540.0
+        else:
+            assert time.monotonic() - started < 1.5
+            assert await asyncio.to_thread(disconnected.wait, 1.0), "the held HTTP call leaked"
+        assert len({body["_omnigent_elicitation_id"] for body in bodies}) == 1
+    finally:
+        server.shutdown()
+        server.server_close()

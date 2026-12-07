@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import ipaddress
 import json
+import math
 import os
 import secrets
 import shlex
@@ -644,6 +645,23 @@ def is_loopback_url(url: str) -> bool:
         return False
 
 
+POLICY_HOOK_DEADLINE_MARGIN_S = 60.0
+
+
+def policy_hook_deadline(hook_timeout_s: float, started_at: float | str | None = None) -> float:
+    """Return a monotonic deadline, preserving time already spent in a relay."""
+    remaining = hook_timeout_s - POLICY_HOOK_DEADLINE_MARGIN_S
+    if started_at is not None:
+        try:
+            elapsed = time.time() - float(started_at)
+        except (TypeError, ValueError):
+            return time.monotonic()
+        if not math.isfinite(elapsed):
+            return time.monotonic()
+        remaining -= max(0.0, elapsed)
+    return time.monotonic() + max(0.0, remaining)
+
+
 def post_evaluate_with_retry(
     url: str,
     headers: dict[str, str],
@@ -651,6 +669,7 @@ def post_evaluate_with_retry(
     read_timeout: float,
     hook_label: str,
     reauth: Callable[[], dict[str, str] | None] | None = None,
+    absolute_deadline: float | None = None,
 ) -> tuple[httpx.Response, None] | tuple[None, str]:
     """
     POST to the Omnigent policy evaluate endpoint, retrying on transient errors.
@@ -665,10 +684,9 @@ def post_evaluate_with_retry(
     A 5xx or torn connection that arrives only after the POST was held at
     least :data:`_EVALUATE_POLICY_HELD_POLL_FLOOR_S` is not a fault but a
     gateway severing a parked ASK long-poll (the Databricks front door caps
-    any request at 300s and answers 504). It re-POSTs the same id after the
-    initial backoff — inside the server's re-park grace, so the approval card
-    survives — and spends none of the transient budget, so a slow human is
-    never failed closed by the proxy.
+    any request at 300s and answers 504). It re-POSTs the same id immediately,
+    inside the server's re-park grace, without spending the transient budget.
+    A harness deadline, when supplied, still bounds the whole hook call.
 
     A stable ``_omnigent_elicitation_id`` is minted once and stamped on
     every attempt. When the server parks an ASK gate and the connection
@@ -705,6 +723,7 @@ def post_evaluate_with_retry(
         normal failure handling (the caller fails closed). A poll the server
         held past the floor re-arms the one-shot, so a wait longer than the
         token lifetime survives every lapse.
+    :param absolute_deadline: Monotonic harness deadline, never reset by a healthy hold.
     :returns: ``(response, error)`` — on success, ``(response, None)``; on
         failure, ``(None, short_error_string)`` describing the last error so
         callers can surface it in the deny/block reason shown to the user.
@@ -723,6 +742,18 @@ def post_evaluate_with_retry(
     # Loopback callbacks cannot traverse an environment-configured proxy.
     trust_env = not is_loopback_url(url)
     while True:
+        if absolute_deadline is not None:
+            remaining = absolute_deadline - time.monotonic()
+            if remaining <= 0:
+                return None, "hook deadline exhausted"
+            # Reserve time for connect, pool and write as well as the held read.
+            phase_budget = min(_EVALUATE_POLICY_CONNECT_TIMEOUT_S, remaining / 4)
+            timeout = httpx.Timeout(
+                min(read_timeout, remaining - 3 * phase_budget),
+                connect=phase_budget,
+                write=phase_budget,
+                pool=phase_budget,
+            )
         retry_delay_s = backoff_s
         attempt_started = time.monotonic()
         held_poll_severed = False
@@ -733,6 +764,8 @@ def post_evaluate_with_retry(
                 trust_env=trust_env,
             ) as client:
                 resp = client.post(url, json=request_body)
+                if absolute_deadline is not None and time.monotonic() >= absolute_deadline:
+                    return None, "hook deadline exhausted"
                 if (
                     reauth is not None
                     and not reauthed
@@ -848,7 +881,8 @@ def post_evaluate_with_retry(
             backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
             reauthed = False
             continue
-        if time.monotonic() + retry_delay_s >= deadline:
+        retry_by = min(deadline, absolute_deadline) if absolute_deadline is not None else deadline
+        if time.monotonic() + retry_delay_s >= retry_by:
             print(
                 f"omnigent {hook_label}: retry budget exhausted",
                 file=sys.stderr,

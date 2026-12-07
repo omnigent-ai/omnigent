@@ -388,7 +388,8 @@ async function evalNativePolicyHttp(config, toolName, args) {
     if (json.result === "POLICY_ACTION_DENY") {
       return { block: true, reason: json.reason || "blocked by Omnigent policy" };
     }
-    if (json.result !== "POLICY_ACTION_ASK") return { block: false, reason: "" };
+    if (json.result === "POLICY_ACTION_ALLOW") return { block: false, reason: "" };
+    if (json.result !== "POLICY_ACTION_ASK") return failClosedVerdict();
     if (round + 1 < _MAX_RAW_ASK_ROUNDS) await sleep(_TRANSIENT_RETRY_INITIAL_BACKOFF_MS);
   }
   return failClosedVerdict();

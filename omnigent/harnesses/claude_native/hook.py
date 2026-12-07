@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, TextIO
 
 from omnigent.harnesses.claude_native.bridge import (
+    _CLAUDE_POLICY_HOOK_TIMEOUT_S,
     BRIDGE_ID_LABEL_KEY,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
@@ -1140,13 +1141,17 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         evaluation_response_to_hook_output,
         fail_ask_hook_output,
         hook_payload_to_evaluation_request,
+        policy_hook_deadline,
         policy_hook_reauth,
         post_evaluate_with_retry,
         read_relay_policy_config,
         relay_policy_evaluate_url,
     )
 
+    hook_started_at = time.time()
     args = _parse_evaluate_policy_args(argv)
+    if args.hook_started_at is not None:
+        hook_started_at = args.hook_started_at
     raw = sys.stdin.read()
     try:
         payload = json.loads(raw or "{}")
@@ -1212,6 +1217,8 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         url = f"{ap_server_url.rstrip('/')}/v1/sessions/{session_component}/policies/evaluate"
         reauth = policy_hook_reauth(ap_server_url, headers)
 
+    if relay:
+        headers["X-Omnigent-Policy-Started-At"] = str(hook_started_at)
     requested_at = time.time()
     resp, api_error = post_evaluate_with_retry(
         url,
@@ -1220,6 +1227,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         _EVALUATE_POLICY_TIMEOUT_S,
         "evaluate-policy hook",
         reauth=reauth,
+        absolute_deadline=policy_hook_deadline(_CLAUDE_POLICY_HOOK_TIMEOUT_S, hook_started_at),
     )
     if resp is None:
         return _fail_closed(api_error or (reauth.failure_reason if reauth else None))
@@ -1294,6 +1302,7 @@ def _parse_evaluate_policy_args(argv: list[str]) -> argparse.Namespace:
         prog="python -m omnigent.harnesses.claude_native.hook evaluate-policy"
     )
     parser.add_argument("--bridge-dir", required=True)
+    parser.add_argument("--hook-started-at", type=float)
     return parser.parse_args(argv)
 
 
