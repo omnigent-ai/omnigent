@@ -269,7 +269,10 @@ async def validate_caller_settings(
     if instance.os_env is None:
         raise CallerSettingsError(CallerSettingsErrorReason.VALIDATION_UNAVAILABLE)
     bootstrap_env: dict[str, str] = terminal_pane_environment(
-        inherit_env=instance.inherit_env, env=instance.env, env_unset=instance.env_unset
+        inherit_env=instance.inherit_env,
+        env=instance.env,
+        env_unset=instance.env_unset,
+        sandbox_policy=instance.sandbox_policy,
     )
     sandbox = instance.sandbox_policy
     if sandbox is not None and sandbox.active and sandbox.spawn_env_allowlist is not None:

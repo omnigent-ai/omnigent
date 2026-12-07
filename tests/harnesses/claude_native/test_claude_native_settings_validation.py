@@ -172,16 +172,18 @@ async def test_validator_requires_complete_controls_and_keeps_the_full_document(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("env_wrapped", "fork_executable"),
+    ("env_wrapped", "fork_executable", "default_inheritance"),
     [
-        pytest.param(False, None, id="different-paths"),
-        pytest.param(True, "bin", id="fork-bin"),
-        pytest.param(True, "opt", id="fork-opt"),
-        pytest.param(True, "shallow-symlink", id="fork-shallow-symlink"),
-        pytest.param(True, "private-parent", id="fork-private-parent"),
-        pytest.param(True, "private-symlink", id="fork-private-symlink"),
-        pytest.param(True, "policy-root", id="fork-policy-root"),
-        pytest.param(True, "private-read", id="fork-private-read"),
+        pytest.param(False, None, False, id="different-paths"),
+        pytest.param(True, "bin", False, id="fork-bin"),
+        pytest.param(True, "opt", False, id="fork-opt"),
+        pytest.param(True, "shallow-symlink", False, id="fork-shallow-symlink"),
+        pytest.param(True, "private-parent", False, id="fork-private-parent"),
+        pytest.param(True, "private-symlink", False, id="fork-private-symlink"),
+        pytest.param(True, "policy-root", False, id="fork-policy-root"),
+        pytest.param(True, "private-read", False, id="fork-private-read"),
+        pytest.param(False, None, True, id="inherited-default-plain"),
+        pytest.param(True, None, True, id="inherited-default-wrapper"),
     ],
 )
 async def test_validator_preserves_selected_environment_wrapper_and_policy(
@@ -189,9 +191,19 @@ async def test_validator_preserves_selected_environment_wrapper_and_policy(
     monkeypatch: pytest.MonkeyPatch,
     env_wrapped: bool,
     fork_executable: str | None,
+    default_inheritance: bool,
 ) -> None:
     monkeypatch.setattr(terminal_module, "tmux_unavailable_reason", lambda: None)
     instance = _instance(tmp_path)
+    if default_inheritance:
+        monkeypatch.setattr(
+            os,
+            "environ",
+            {"PATH": os.defpath, "EXCLUDED": "ambient-value", "ALLOWED_SETTING": "allowed-value"},
+        )
+        instance.inherit_env = True
+        instance.env.pop("EXCLUDED")
+        instance.env["EXPLICIT_SETTING"] = "terminal-value"
     instance.command = "env" if env_wrapped else "claude"
     selected_command = "selected-wrapper" if env_wrapped else "claude"
     selected_prefix = ["claude", "--"] if env_wrapped else []
@@ -257,6 +269,8 @@ async def test_validator_preserves_selected_environment_wrapper_and_policy(
         ),
         spawn_env_allowlist=["PATH"],
     )
+    if default_inheritance:
+        policy = replace(policy, spawn_env_allowlist=None, env_passthrough=["ALLOWED_SETTING"])
     instance.sandbox_policy = policy
     if not env_wrapped:
         startup_targets = []
@@ -293,6 +307,9 @@ async def test_validator_preserves_selected_environment_wrapper_and_policy(
         assert args[: len(expected_prefix)] == expected_prefix
         assert cwd == Path("/")
         assert env["PATH"] == selected_path
+        if default_inheritance:
+            assert env["ALLOWED_SETTING"] == "allowed-value"
+            assert env["EXPLICIT_SETTING"] == "terminal-value"
         if env_wrapped:
             assert "PRIVATE_KEY" not in env
             payload = payloads[-1]
@@ -304,6 +321,9 @@ async def test_validator_preserves_selected_environment_wrapper_and_policy(
             assert selected_env["PRIVATE_KEY"] == "wrapper-value"
             assert selected_env["CLAUDE_CONFIG_DIR"] == env["CLAUDE_CONFIG_DIR"]
             assert "EXCLUDED" not in selected_env
+            if default_inheritance:
+                assert selected_env["ALLOWED_SETTING"] == "allowed-value"
+                assert selected_env["EXPLICIT_SETTING"] == "terminal-value"
         else:
             assert "PRIVATE_KEY" not in env
         assert "EXCLUDED" not in env
@@ -361,7 +381,7 @@ async def test_validator_preserves_selected_environment_wrapper_and_policy(
         assert "EXCLUDED" not in cloned.spawn_env_allowlist
         assert "PRIVATE_KEY" not in cloned.spawn_env_allowlist
     assert policy.allow_network and instance.socket_path in policy.deny_unix_socket_paths
-    assert policy.spawn_env_allowlist == ["PATH"]
+    assert policy.spawn_env_allowlist == (None if default_inheritance else ["PATH"])
     assert not instance.socket_path.exists()
 
 
@@ -547,12 +567,16 @@ async def test_validator_closes_process_tree_on_completion_or_failure(
         "import os, pathlib, signal, time\n"
         "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
         + ("os.close(1); os.close(2)\n" if failure == "closed-pipes-descendant" else "")
-        + f"pathlib.Path({str(descendant_pid_file)!r}).write_text(str(os.getpid()))\n"
+        + f"pid_path = pathlib.Path({str(descendant_pid_file)!r})\n"
+        "pid_path.with_suffix('.tmp').write_text(str(os.getpid()))\n"
+        "pid_path.with_suffix('.tmp').replace(pid_path)\n"
         "time.sleep(30)\n"
     )
     script = (
         "import os, pathlib, subprocess, sys, time\n"
-        f"pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid()))\n"
+        f"pid_path = pathlib.Path({str(pid_file)!r})\n"
+        "pid_path.with_suffix('.tmp').write_text(str(os.getpid()))\n"
+        "pid_path.with_suffix('.tmp').replace(pid_path)\n"
         + (
             f"sys.stdout.write('x' * {validation._MAX_OUTPUT_BYTES + 1}); sys.stdout.flush()\n"
             if failure == "output-limit"
