@@ -7,7 +7,7 @@ import {
   type FactoryKpiValue,
   type FactoryKpiValues,
 } from "@/lib/factoryApi";
-import { FactoryProjectKpiValues } from "./FactoryProjectKpiValues";
+import { FactoryProjectKpiValues, FactoryRoleKpiValues } from "./FactoryProjectKpiValues";
 
 const PROJECT = "project";
 const PATH = `/v1/projects/${PROJECT}/kpis/values`;
@@ -441,4 +441,21 @@ it("leaves a role's own read running when the project's values are refused", asy
     client.getQueryData<FactoryKpiValues>(factoryKeys.kpiValues(PROJECT, 7, "role-1"))?.kpis[0]
       .name,
   ).toBe("Role value");
+});
+
+it("keeps a role's refusal to that role, so the project's KPIs still show", async () => {
+  const { client } = setup((url) =>
+    url.searchParams.has("identity_id")
+      ? [403, { error: { message: "No access" } }]
+      : [200, values()],
+  );
+  render(
+    <QueryClientProvider client={client}>
+      <FactoryRoleKpiValues projectId={PROJECT} identityId="role-1" />
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByText("This role's KPIs are unavailable.")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
+  expect(await screen.findByRole("region", { name: "Shipped" })).toBeInTheDocument();
+  expect(client.getQueryData(factoryKeys.kpiValuesRefusal(PROJECT))).not.toBe("denied");
 });

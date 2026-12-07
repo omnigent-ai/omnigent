@@ -41,7 +41,7 @@ import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { Link, useNavigate } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
-import { FactoryRoleKpiValues } from "./FactoryProjectKpiValues";
+import { FactoryRoleKpiValues, ROLE_KPI_DAYS } from "./FactoryProjectKpiValues";
 import {
   APPROVAL_SKIPPING_MODES,
   IdentitySessionSettings,
@@ -995,7 +995,7 @@ function IdentityPane({
         >
           <h4 className="text-sm font-medium">{identity.name} KPIs · Beta</h4>
           <p className="text-xs text-muted-foreground">
-            This role’s own measures, over the last seven completed days.
+            This role’s own measures, over the last {ROLE_KPI_DAYS} completed days.
           </p>
           <FactoryRoleKpiValues projectId={projectId} identityId={identity.id} />
         </section>

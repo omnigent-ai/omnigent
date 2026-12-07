@@ -358,7 +358,7 @@ export function FactoryProjectKpiValues({
 }
 
 /** A role's own KPIs are read over a fixed week. */
-const ROLE_KPI_DAYS = 7;
+export const ROLE_KPI_DAYS = 7;
 
 /** Which approximations bear on a KPI, by the data its metric reads. */
 const METRIC_APPROXIMATIONS: Record<string, readonly string[]> = {
@@ -401,8 +401,21 @@ function RoleValuesBody({ data }: { data: FactoryKpiValues }) {
       </p>
     );
   }
+  const partialNotice = data.partial && (
+    <p role="status" className="text-sm">
+      Some source records could not be read and were excluded. Values may be incomplete.
+    </p>
+  );
+  // An unreadable definition comes back as an empty, partial read: say so, not "none yet".
   if (data.kpis.length === 0)
-    return <p className="text-sm text-muted-foreground">No KPIs for this role yet.</p>;
+    return (
+      <>
+        {partialNotice}
+        <p className="text-sm text-muted-foreground">
+          {data.partial ? "No readable KPIs for this role." : "No KPIs for this role yet."}
+        </p>
+      </>
+    );
   // Keyed by name and metric, counting repeats, as the Summary's cards are.
   const occurrences = new Map<string, number>();
   const tiles = data.kpis.map((kpi) => {
@@ -411,21 +424,30 @@ function RoleValuesBody({ data }: { data: FactoryKpiValues }) {
     occurrences.set(identity, occurrence + 1);
     return { kpi, key: `${identity}:${occurrence}` };
   });
+  // Drop only the approximations known not to touch these measures; keep any others.
+  const known = new Set(Object.values(METRIC_APPROXIMATIONS).flat());
   const relevant = new Set(data.kpis.flatMap((kpi) => METRIC_APPROXIMATIONS[kpi.metric] ?? []));
   const reasons = data.approximate
-    ? data.approximation_reasons.filter((reason) => relevant.has(reason))
+    ? data.approximation_reasons.filter((reason) => relevant.has(reason) || !known.has(reason))
     : [];
   return (
     <>
-      {data.partial && (
-        <p role="status" className="text-sm">
-          Some source records could not be read and were excluded. Values may be incomplete.
-        </p>
-      )}
+      {partialNotice}
       <div className="@container/role-kpis">
         <div className="grid grid-cols-1 gap-2 @min-[32rem]/role-kpis:grid-cols-2">
-          {tiles.map(({ kpi, key }) => (
-            <RoleKpiTile key={key} kpi={kpi} label={kpi.name} />
+          {tiles.map(({ kpi, key }, index) => (
+            <RoleKpiTile
+              key={key}
+              kpi={kpi}
+              label={
+                // Repeated names get their position, as the Summary's cards do.
+                data.kpis.some(
+                  (other, otherIndex) => otherIndex !== index && other.name === kpi.name,
+                )
+                  ? `${kpi.name} (KPI ${index + 1})`
+                  : kpi.name
+              }
+            />
           ))}
         </div>
       </div>

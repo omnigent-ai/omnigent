@@ -59,7 +59,12 @@ interface Recorded {
 
 type Reply = [status: number, body: unknown];
 
-function kpi(name: string, value: number, metric = "tickets_shipped"): FactoryKpiValue {
+function kpi(
+  name: string,
+  value: number,
+  metric = "tickets_shipped",
+  overrides: Partial<FactoryKpiValue> = {},
+): FactoryKpiValue {
   return {
     name,
     why: "Track the role's work",
@@ -73,6 +78,7 @@ function kpi(name: string, value: number, metric = "tickets_shipped"): FactoryKp
     unavailable_reason: null,
     by_day: [],
     trend: null,
+    ...overrides,
   };
 }
 
@@ -137,12 +143,15 @@ function serve({
   projectConfig = {},
   betaAvailable = false,
   roleKpis = {},
+  roleValues = {},
 }: {
   owned: boolean;
   projectConfig?: Record<string, unknown>;
   betaAvailable?: boolean;
   /** Each role's own KPI values, by identity id; a role left out has none. */
   roleKpis?: Record<string, FactoryKpiValue[]>;
+  /** Other fields of a role's values response, such as `partial`, by identity id. */
+  roleValues?: Record<string, Partial<FactoryKpiValues>>;
   optedIn?: boolean;
   level?: number;
   identities?: unknown[];
@@ -195,8 +204,8 @@ function serve({
             "cached_pr_snapshot",
             "undated_prs_excluded",
           ],
-          partial: roleKpis[identityId]?.some((item) => item.name === "Partly read") ?? false,
           role_scope: "Current assignee identity IDs and root-session role labels",
+          ...roleValues[identityId],
         },
       ];
     }
@@ -2422,7 +2431,13 @@ describe("a role's KPIs in the Team", () => {
       owned: true,
       betaAvailable: true,
       roleKpis: {
-        [DESIGNER_ID]: [kpi("Layouts shipped", 4)],
+        [DESIGNER_ID]: [
+          kpi("Layouts shipped", 4, "tickets_shipped", {
+            target: 3,
+            direction: "at_least",
+            by_day: [{ day: 20000, value: 4 }],
+          }),
+        ],
         [REVIEWER_ID]: [kpi("Reviews done", 9)],
       },
     });
@@ -2433,7 +2448,16 @@ describe("a role's KPIs in the Team", () => {
 
     pick(dialog, "Designer");
     const designer = await within(dialog).findByRole("region", { name: "Designer KPIs" });
-    expect(await within(designer).findByText("Layouts shipped")).toBeInTheDocument();
+    const tile = await within(designer).findByRole("region", { name: "Layouts shipped" });
+    expect(tile).toHaveTextContent("Target: At least 3");
+    expect(tile).toHaveTextContent("Target met");
+    // The value itself, not its copy in the folded daily table.
+    expect(
+      within(tile)
+        .getAllByText("4")
+        .filter((node) => !node.closest("details")),
+    ).toHaveLength(1);
+    expect(within(tile).getByText("Daily values").closest("details")).not.toHaveAttribute("open");
     expect(designer).not.toHaveTextContent("Reviews done");
     // A compact tile, with only the caveats that bear on this role's measures.
     expect(designer).not.toHaveTextContent("Selected window");
@@ -2456,17 +2480,52 @@ describe("a role's KPIs in the Team", () => {
     serve({
       owned: true,
       betaAvailable: true,
-      roleKpis: { [DESIGNER_ID]: [kpi("Partly read", 2, "merged_prs")] },
+      roleKpis: { [DESIGNER_ID]: [kpi("Merged work", 2, "merged_prs")] },
+      roleValues: {
+        [DESIGNER_ID]: {
+          partial: true,
+          approximation_reasons: ["lossy_spend_collection", "cached_pr_snapshot", "a_new_reason"],
+        },
+      },
     });
     renderHome();
     const dialog = await openTeam();
     pick(dialog, "Designer");
     const tiles = await within(dialog).findByRole("region", { name: "Designer KPIs" });
-    await within(tiles).findByText("Partly read");
+    await within(tiles).findByText("Merged work");
     expect(within(tiles).getByRole("status")).toHaveTextContent("Values may be incomplete.");
     expect(tiles).toHaveTextContent("Merged PRs come from saved records.");
-    expect(tiles).toHaveTextContent("PRs without a recorded merge date are excluded.");
     expect(tiles).not.toHaveTextContent("Spend may miss usage.");
+    // A reason this client doesn't know may still apply, so it's shown.
+    expect(tiles).toHaveTextContent("a new reason");
+  });
+
+  it("tells apart a role's KPIs that share a name", async () => {
+    serve({
+      owned: true,
+      betaAvailable: true,
+      roleKpis: { [DESIGNER_ID]: [kpi("Shipped", 1), kpi("Shipped", 2), kpi("Reviewed", 3)] },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    const tiles = await within(dialog).findByRole("region", { name: "Designer KPIs" });
+    expect(
+      await within(tiles).findByRole("region", { name: "Shipped (KPI 1)" }),
+    ).toBeInTheDocument();
+    expect(within(tiles).getByRole("region", { name: "Shipped (KPI 2)" })).toBeInTheDocument();
+    expect(within(tiles).getByRole("region", { name: "Reviewed" })).toBeInTheDocument();
+  });
+
+  it("says an empty, partial read couldn't read the role's KPIs", async () => {
+    serve({ owned: true, betaAvailable: true, roleValues: { [DESIGNER_ID]: { partial: true } } });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    const tiles = await within(dialog).findByRole("region", { name: "Designer KPIs" });
+    expect(await within(tiles).findByText("No readable KPIs for this role.")).toBeInTheDocument();
+    expect(within(tiles).getByRole("status")).toHaveTextContent("Values may be incomplete.");
+    expect(tiles).not.toHaveTextContent("No KPIs for this role yet.");
   });
 
   it("says quietly when a role has no KPIs yet", async () => {
@@ -2479,7 +2538,7 @@ describe("a role's KPIs in the Team", () => {
     expect(within(tiles).queryByRole("alert")).toBeNull();
   });
 
-  it("keeps a refused role read to that role, leaving the project's KPIs alone", async () => {
+  it("says when a role's KPIs are refused", async () => {
     serve({
       owned: true,
       betaAvailable: true,
@@ -2488,13 +2547,11 @@ describe("a role's KPIs in the Team", () => {
           ? [403, { error: { code: "forbidden", message: "No access" } }]
           : undefined,
     });
-    const client = renderHome();
+    renderHome();
     const dialog = await openTeam();
     pick(dialog, "Designer");
     const tiles = await within(dialog).findByRole("region", { name: "Designer KPIs" });
     expect(await within(tiles).findByText("This role's KPIs are unavailable.")).toBeInTheDocument();
-    // The project's own KPIs, on the Summary, would hide on a project-wide "denied".
-    expect(client.getQueryData(factoryKeys.kpiValuesRefusal(PROJECT_ID))).not.toBe("denied");
   });
 
   it("shows no role KPIs, and asks for none, without beta features", async () => {
