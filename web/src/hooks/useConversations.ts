@@ -126,6 +126,8 @@ function isAbortTimeout(error: unknown): boolean {
   return error instanceof DOMException && error.name === "TimeoutError";
 }
 
+class IncompletePaginationError extends Error {}
+
 /**
  * Retry policy for session-list fetches: up to 3 retries, and only for failures
  * a retry can fix. A client-side search timeout and a stale cursor are
@@ -135,6 +137,7 @@ export function retryListFetch(failureCount: number, error: unknown): boolean {
   return (
     failureCount < 3 &&
     !isAbortTimeout(error) &&
+    !(error instanceof IncompletePaginationError) &&
     !isStaleCursorError(error) &&
     isRetryableRequestError(error)
   );
@@ -3073,7 +3076,10 @@ async function fetchProjectSessionsPage(
     const page = applySessionTombstones(fetched, readMarker, !archived, fetched, project);
     if (!archived) return page;
     const data = page.data.filter((row) => row.archived === true);
-    if (data.length || !page.has_more || !page.last_id) return { ...page, data };
+    if (page.has_more && (!page.last_id || page.last_id === params.get("after"))) {
+      throw new IncompletePaginationError("Archived project listing returned an incomplete page");
+    }
+    if (data.length || !page.has_more) return { ...page, data };
     // Skip live-only pages so an empty folder can still reach later archives.
     params.set("after", page.last_id);
   }

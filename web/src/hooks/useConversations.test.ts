@@ -3012,6 +3012,31 @@ describe("useProjectConfig", () => {
 });
 
 describe("useProjectSessions", () => {
+  it.each([
+    ["missing", null],
+    ["repeated", "live_1"],
+  ])("stops skipping live-only archived pages on a %s cursor", async (_case, cursor) => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({ data: [{ id: "live_1", archived: false }], last_id: "live_1", has_more: true }),
+      )
+      .mockResolvedValueOnce(
+        mockResponse({ data: [{ id: "live_2", archived: false }], last_id: cursor, has_more: true }),
+      );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useProjectSessions("Board", true, "updated_at", true), {
+      wrapper,
+    });
+
+    await waitFor(() => expect(result.current.isError).toBe(true));
+    expect(result.current.error).toMatchObject({
+      message: "Archived project listing returned an incomplete page",
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+  });
+
   it("does not fetch while disabled (collapsed folder)", () => {
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     const wrapper = ({ children }: { children: ReactNode }) =>
