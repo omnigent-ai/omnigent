@@ -23,6 +23,7 @@ import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { saveScrollTop } from "@/shell/useScrollRestore";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { TicketLabelChips } from "./FactoryTicketLabelControls";
+import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import { FactoryTicketBoard } from "./FactoryTicketBoard";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
@@ -6953,6 +6954,78 @@ describe("Factory board controls", () => {
 });
 
 describe("Pinned final result", () => {
+  const retryFingerprint = "retry-settings";
+
+  function renderRetryError(retryAfter: string) {
+    const path = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/final-result`;
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, url) =>
+        method === "GET" && url === path
+          ? [
+              503,
+              { error: { code: "storage_unavailable", message: "Try later" } },
+              { "Retry-After": retryAfter },
+            ]
+          : undefined,
+    });
+    const client = new QueryClient();
+    render(
+      <QueryClientProvider client={client}>
+        <FactoryTicketFinalResult
+          projectId={PROJECT_ID}
+          ticket={{ id: TICKET_ID, stage_id: "done", last_position: 1 }}
+          fingerprint={retryFingerprint}
+          active
+          updating={false}
+          fallbackSessionId={null}
+        />
+      </QueryClientProvider>,
+    );
+    return client;
+  }
+
+  it("keeps retry disabled until the window ends when its timer wakes early", async () => {
+    const client = renderRetryError("1");
+    const retry = await screen.findByRole("button", { name: "Try final update again" });
+    expect(retry).toBeDisabled();
+    const retryAt =
+      client.getQueryCache().find({
+        queryKey: [
+          ...factoryKeys.ticket(PROJECT_ID, TICKET_ID),
+          "final-result",
+          "done",
+          1,
+          retryFingerprint,
+        ],
+        predicate: (query) => query.state.status === "error",
+      })!.state.errorUpdatedAt + 1000;
+    const realNow = Date.now.bind(Date);
+    // Model one timer wake-up two milliseconds before the wall-clock deadline.
+    vi.spyOn(Date, "now")
+      .mockImplementation(realNow)
+      .mockReturnValueOnce(retryAt - 2);
+    await waitFor(() => expect(retry).toBeEnabled(), { timeout: 2500 });
+  });
+
+  it("bounds retry timers after a long Retry-After and a backward clock jump", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    renderRetryError("4000000");
+    const retry = await screen.findByRole("button", { name: "Try final update again" });
+    expect(retry).toBeDisabled();
+    const timers = vi.spyOn(globalThis, "setTimeout");
+    // A clock rollback can put even a capped retry deadline beyond the timer's range.
+    vi.setSystemTime(Date.now() - 40 * 24 * 60 * 60 * 1000);
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_100);
+    });
+    expect(retry).toBeDisabled();
+    expect(timers).toHaveBeenCalledWith(expect.any(Function), 2_147_483_647);
+    expect(timers.mock.calls.length).toBeLessThan(5);
+    expect(timers.mock.calls.every(([, delay]) => (delay ?? 0) <= 2_147_483_647)).toBe(true);
+  });
+
   // Guards stale authorized text, lifecycle races and draft preservation through real query hooks.
   it.each(["ticket-reopen", "stage-reclassification", "author-context"])(
     "keeps the ask and draft while final-result reads refresh, fail, reopen and lose access (%s)",
