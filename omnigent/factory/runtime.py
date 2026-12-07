@@ -42,6 +42,7 @@ from omnigent.factory.agent_rules import (
     resolved_agent_id,
 )
 from omnigent.factory.identity_store import (
+    ProjectIdentity,
     SqlAlchemyProjectIdentityStore,
     api_identity_id,
     identity_key,
@@ -300,6 +301,9 @@ class FactoryRuntime:
         self._lock = threading.Lock()
         self._stores: dict[str, Any] = {}
         self._tool_providers: list[FactoryToolProvider] = []
+        self._working_state_provider: Callable[[Project, ProjectIdentity], str | None] | None = (
+            None
+        )
         self._cost_callbacks: list[Callable[[SessionCostDelta], None]] = []
         self._turn_callbacks: list[Callable[[SessionTurnEnd], None]] = []
         self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
@@ -319,6 +323,42 @@ class FactoryRuntime:
     def conversation_store(self) -> ConversationStore | None:
         """The session store used by gated beta callbacks."""
         return self._sessions
+
+    def register_working_state_guidance(
+        self, provider: Callable[[Project, ProjectIdentity], str | None]
+    ) -> Callable[[], None]:
+        """Register beta's role-memory reader without importing it at the call site."""
+        with self._lock:
+            self._working_state_provider = provider
+
+        def stop() -> None:
+            with self._lock:
+                if self._working_state_provider is provider:
+                    self._working_state_provider = None
+
+        return stop
+
+    def working_state_guidance(self, project: Project, identity: ProjectIdentity) -> str | None:
+        """Read a verified role's state after its caller checked the project gate."""
+        with self._lock:
+            provider = self._working_state_provider
+        if (
+            provider is None
+            or not self.may_be_enabled()
+            or not self.enabled_for(project.user_id)
+            or not self.beta_ready()
+        ):
+            return None
+        try:
+            return provider(project, identity)
+        except Exception as error:  # noqa: BLE001 - Optional state must not suppress startup text.
+            _logger.warning(
+                "Couldn't read Factory working state for role %s in project %s (%s)",
+                identity.id,
+                project.id,
+                type(error).__name__,
+            )
+            return None
 
     def owner_of_session(self, conversation: Conversation) -> str | None:
         """Resolve ownership with the server's existing session-owner policy."""

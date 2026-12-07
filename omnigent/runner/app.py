@@ -8535,6 +8535,9 @@ def create_runner_app(
                 new_item = _history_message_from_body(message_body)
                 if conversation_id in _session_histories:
                     _session_histories[conversation_id].append(new_item)
+                elif _is_native_harness(conversation_id):
+                    # Native harnesses mirror their own transcript and take only the latest input.
+                    _session_histories[conversation_id] = [new_item]
                 else:
                     persisted_item_id = message_body.get("persisted_item_id")
                     loaded = await _load_history_as_input(

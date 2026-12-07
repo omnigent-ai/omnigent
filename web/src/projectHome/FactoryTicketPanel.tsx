@@ -53,11 +53,12 @@ import {
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
 import { ApiError } from "@/lib/sessionsApi";
 import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { useSearchParams } from "@/lib/routing";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTickets";
 import { RoleMentionTextarea } from "./FactoryRoleMentions";
 import { StageIcon } from "./FactoryStageAppearance";
-import { FactoryTicketActivity } from "./FactoryTicketActivity";
+import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
 import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
@@ -123,6 +124,7 @@ export function FactoryTicketPanel({
   permissionLevel?: number;
 } & TicketPanelLayoutProps) {
   const client = useQueryClient();
+  const [search] = useSearchParams();
   // A role chat can change data while ticket activity is paused.
   // Refresh the ticket, attachments, linked pull requests and statuses on return.
   const wasPaused = useRef(activityPaused);
@@ -429,12 +431,15 @@ export function FactoryTicketPanel({
         />
       }
       properties={properties}
+      scrollKey={
+        activityPaused ? undefined : JSON.stringify(["factory-ticket", projectId, ticketId])
+      }
+      restoreScroll={parseEventPosition(search.get("event")) === null}
       actions={<CopyTicketLinkButton ticketId={ticketId} />}
       {...layout}
     >
-      {(twoColumns) => (
+      {() => (
         <>
-          {!twoColumns && properties}
           <FactoryTicketDescription
             description={ticket.description}
             value={description}
@@ -629,6 +634,8 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
             clearSentFactoryDrafts(projectId, ticketId, { [field]: value }, sender);
         }
         const cache = queryClient.getMutationCache();
+        // This save is still pending here, so it becomes the one bounded success kept until
+        // this owner lands another edit. Other pending attempts remain in flight.
         for (const mutation of cache.findAll({ mutationKey, exact: true })) {
           const earlier = mutation.state.variables as TicketEditSubmission | undefined;
           if (mutation.state.status !== "pending" && earlier?.sender.owner === sender.owner)

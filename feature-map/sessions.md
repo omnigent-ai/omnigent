@@ -231,6 +231,13 @@ the header menu), and each place is a separate entry point.
   read it. Disabled beta and older servers without beta availability show no
   spend control.
   The board’s **Team** button opens the mandate, roles and role-session controls.
+  Under **Reviews changes**, the project owner can use **Add reviewer** and each
+  role's **Remove** button to keep an ordered list of up to five reviewers.
+  Any selected reviewer can approve changes; tickets entering review go to the
+  first listed role. Additional reviewers must be roles created by a person.
+  Removing one preserves the remaining order; removing all leaves review to the
+  project owner. Shared callers can read the selection but cannot change it.
+  Older servers offer a single-reviewer selector instead.
   A beta-enabled project also offers **Summary → Insights**: a read-only view of
   recorded ticket, session, message, role and board activity over seven UTC days.
   It identifies incomplete collections and read limits. Opening it loads the
@@ -661,6 +668,19 @@ the header menu), and each place is a separate entry point.
   for later pages; retry the affected list after a service error. Editors can
   choose **Rebuild PR list**. If the snapshot changes, choose **Reload PR list**
   to restart; denied reads hide cached data and explain how to reload.
+  In **Summary → KPIs**, choose **KPI definitions** to read the project's targets. The owner
+  uses **Add KPIs** or **Edit KPIs** to define up to six targets, then **Save KPIs**;
+  a KPI that is not measured yet needs a reason and may omit its target. Shared
+  Viewers and Managers can read definitions without edit controls. Refused saves
+  show the server's explanation and keep the draft. After a competing edit,
+  **Discard draft and reload** starts from the current definitions; a failed
+  reload keeps the draft. Service errors offer **Retry KPIs**. Unreadable saved
+  definitions are preserved. An unreadable-save refusal keeps the draft and asks
+  you to copy changes before discarding and reloading the saved definitions.
+  Closing and reopening the dialog in the same project
+  keeps the draft; **Cancel** discards it. To clear all definitions, use
+  **Remove KPI** for every row, then **Save KPIs**; the editor warns that saving
+  will clear the current KPI definitions.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked

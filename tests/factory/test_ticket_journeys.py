@@ -62,7 +62,12 @@ async def board(server: Any, db_uri: str) -> Any:
         return response.json() if response.content else None
 
     return SimpleNamespace(
-        request=request, client=client, factory=app.state.factory, project=project, path=path
+        request=request,
+        client=client,
+        app=app,
+        factory=app.state.factory,
+        project=project,
+        path=path,
     )
 
 
@@ -666,3 +671,161 @@ async def test_cleanup_request_stops_at_its_batch_cap(
     assert progress == {"deleted": 0, "removed_rows": count, "remaining": 1}
     assert store.get_ticket(board.project, filed["id"]) is not None
     assert (await board.request("POST", ":delete-all"))["remaining"] == 0
+
+
+async def test_linked_status_dispatch_keeps_public_gitlab_reads_isolated(
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guards provider/access isolation across mixed pages and caller credentials."""
+    import httpx
+    import respx
+
+    from omnigent.connections.github import GithubConnectionStore
+    from omnigent.factory import gitlab_status
+    from omnigent.server.github_app import GitHubTokenSet
+    from tests.server.test_github_store import SecretBox
+
+    gitlab_status._cache.clear()
+    board.app.state.github_store = GithubConnectionStore(db_uri, SecretBox("test-key"))
+    board.app.state.github_store.upsert(
+        ALICE,
+        github_login="reader",
+        github_user_id=7,
+        tokens=GitHubTokenSet("caller-github-token", None, None, None, "repo"),
+    )
+    monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITLAB_HOSTS", "gitlab.example.test:8443")
+    monkeypatch.setenv("GITLAB_TOKEN", "unused-host-token")
+    github_pr_status.clear_cache()
+    call = board.request
+    ticket = "/" + (await call("POST", title="Read linked merge requests"))["id"]
+    urls = [
+        "https://gitlab.com/team/app/-/merge_requests/1",
+        "https://gitlab.example.test:8443/team/nested/app/-/merge_requests/2",
+        "https://unknown.example.test/team/app/-/merge_requests/3",
+        *[f"https://gitlab.com/team/app/-/merge_requests/{n}" for n in range(4, 10)],
+        "https://github.com/example/repo/pull/7",
+    ]
+    await call(
+        "POST",
+        ticket + "/comments",
+        text="Linked work",
+        outputs=[{"type": "pull_request", "url": url} for url in urls],
+    )
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        assert request.url.host != "unknown.example.test"
+        if request.url.host == "api.github.com":
+            assert request.headers.get("authorization") in ("Bearer caller-github-token", None)
+            return httpx.Response(200, json={"state": "closed", "merged_at": "today"})
+        assert "authorization" not in request.headers and "private-token" not in request.headers
+        number = int(request.url.path.rsplit("/", 1)[1])
+        if number in (4, 5, 6):
+            return httpx.Response({4: 401, 5: 403, 6: 404}[number], json={"title": "Private"})
+        if number == 7:
+            raise httpx.ReadTimeout("unavailable")
+        if number == 8:
+            return httpx.Response(
+                302, headers={"location": "https://unknown.example.test/private"}
+            )
+        if number == 9:
+            return httpx.Response(200, content=b"x" * 300_000)
+        return httpx.Response(
+            200,
+            json={
+                "iid": number,
+                "web_url": urls[number - 1],
+                "state": "opened",
+                "draft": False,
+                "head_pipeline": {"status": "success"},
+            },
+        )
+
+    with respx.mock(assert_all_called=False) as upstream:
+        upstream.route().mock(side_effect=reply)
+        data = (await call("GET", ticket + "/pull-requests/status"))["data"]
+        assert [row["url"] for row in data] == list(reversed(urls))
+        by_url = {row["url"]: row for row in data}
+        assert by_url[urls[0]]["pipeline"] == {"status": "success"}
+        assert by_url[urls[1]]["state"] == "OPEN"
+        assert by_url[urls[2]]["reason"] == "unsupported_host"
+        for url in urls[3:6]:
+            assert by_url[url] == {
+                "url": url,
+                "availability": "unavailable",
+                "reason": "inaccessible",
+            }
+        assert by_url[urls[6]]["reason"] == "timeout"
+        assert by_url[urls[7]]["reason"] == "provider_error"
+        assert by_url[urls[8]]["reason"] == "provider_error"
+        assert by_url[urls[9]]["state"] == "MERGED"
+        await call("GET", ticket + "/pull-requests/status", user=AS_BOB, status=404)
+        await call(
+            "GET", ticket + "/pull-requests/status", user=_from_agent(db_uri, ALICE), status=403
+        )
+        _share(db_uri, board.project, LEVEL_READ)
+        assert (await call("GET", ticket + "/pull-requests/status", user=AS_BOB))["data"] == data
+
+
+async def test_public_gitlab_pipeline_summary_and_retry_grid(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Guards pipeline variants and retry: missing CI must never imply success."""
+    import httpx
+    import respx
+
+    from omnigent.factory import gitlab_status
+
+    gitlab_status._cache.clear()
+    monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITLAB_HOSTS", "")
+    states = [
+        "success",
+        "failed",
+        "canceled",
+        "skipped",
+        "manual",
+        "running",
+        "pending",
+        "new_state",
+        None,
+    ]
+    call = board.request
+    ticket = "/" + (await call("POST", title="Read pipeline states"))["id"]
+    urls = [f"https://gitlab.com/team/app/-/merge_requests/{n + 20}" for n in range(len(states))]
+    await call(
+        "POST",
+        ticket + "/comments",
+        text="Pipeline variants",
+        outputs=[{"type": "pull_request", "url": url} for url in urls],
+    )
+
+    def reply(request: httpx.Request) -> httpx.Response:
+        number = int(request.url.path.rsplit("/", 1)[1])
+        state = states[number - 20]
+        return httpx.Response(
+            200,
+            json={
+                "iid": number,
+                "web_url": urls[number - 20],
+                "state": "merged" if number == 20 else "opened",
+                "work_in_progress": number == 21,
+                "head_pipeline": {"status": state} if state else None,
+            },
+        )
+
+    with respx.mock(assert_all_called=False) as upstream:
+        route = upstream.route().mock(side_effect=reply)
+        data = (await call("GET", ticket + "/pull-requests/status"))["data"]
+        assert [row["pipeline"] for row in reversed(data)] == [
+            {"status": state if state != "new_state" else "unknown"} if state else None
+            for state in states
+        ]
+        assert data[-1]["state"] == "MERGED" and data[-2]["is_draft"] is True
+        # A transient failure isn't cached; the next view can recover without stale private data.
+        gitlab_status._cache.clear()
+        route.respond(503)
+        assert all(
+            row["reason"] == "provider_error"
+            for row in (await call("GET", ticket + "/pull-requests/status"))["data"]
+        )
+        route.mock(side_effect=reply)
+        assert (await call("GET", ticket + "/pull-requests/status"))["data"] == data

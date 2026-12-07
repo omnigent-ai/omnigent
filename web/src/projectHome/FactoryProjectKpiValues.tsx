@@ -1,5 +1,7 @@
 import { useEffect, useState } from "react";
 import { skipToken, useQuery, useQueryClient } from "@tanstack/react-query";
+import { TargetIcon } from "lucide-react";
+import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -19,6 +21,7 @@ import {
 } from "@/lib/factoryApi";
 import { formatSessionCostUsd } from "@/lib/formatCost";
 import { ApiError } from "@/lib/sessionsApi";
+import { cn } from "@/lib/utils";
 
 const STATUS: Record<FactoryKpiValueStatus, string> = {
   met: "Target met",
@@ -43,17 +46,41 @@ function valueText(value: number | null, metric: string): string {
 
 function ValueCard({ kpi, label }: { kpi: FactoryKpiValue; label: string }) {
   return (
-    <section aria-label={label} className="space-y-3 rounded-lg border p-3">
-      <h3 className="font-medium wrap-break-word">{kpi.name}</h3>
-      <p className="text-sm text-muted-foreground">{kpi.why}</p>
-      <p className="text-lg tabular-nums">{valueText(kpi.value, kpi.metric)}</p>
-      <p className="text-sm">{STATUS[kpi.status] ?? "Unavailable"}</p>
-      {kpi.target !== null && (
-        <p className="text-sm">
-          Target: {kpi.direction === "at_most" ? "At most" : "At least"}{" "}
-          {valueText(kpi.target, kpi.metric)}
+    <section
+      aria-label={label}
+      className="flex min-w-0 flex-col gap-4 rounded-[16px] border border-border/60 bg-background p-3 shadow-sm"
+    >
+      <div className="flex flex-wrap items-start gap-2">
+        <span className="flex size-9 shrink-0 items-center justify-center rounded-xl bg-primary/5 text-primary">
+          <TargetIcon aria-hidden className="size-4" />
+        </span>
+        <div className="min-w-0 flex-1">
+          <h3 className="text-sm font-medium wrap-break-word">{kpi.name}</h3>
+          {kpi.target !== null && (
+            <p className="mt-1 text-sm text-muted-foreground">
+              Target: {kpi.direction === "at_most" ? "At most" : "At least"}{" "}
+              {valueText(kpi.target, kpi.metric)}
+            </p>
+          )}
+        </div>
+        <Badge
+          variant={kpi.status === "missed" ? "destructive" : "secondary"}
+          className={cn(
+            "h-auto min-h-5 max-w-full whitespace-normal",
+            kpi.status === "met" && "bg-success/10 text-success",
+          )}
+        >
+          <span aria-hidden className="size-1.5 shrink-0 rounded-full bg-current" />
+          {STATUS[kpi.status] ?? "Unavailable"}
+        </Badge>
+      </div>
+      <p className="text-sm leading-relaxed text-muted-foreground">{kpi.why}</p>
+      <div className="mt-auto min-h-24 rounded-xl bg-muted/20 p-3">
+        <p className="text-sm text-muted-foreground">Selected window</p>
+        <p className="mt-2 text-3xl font-semibold tracking-tight tabular-nums">
+          {valueText(kpi.value, kpi.metric)}
         </p>
-      )}
+      </div>
       {kpi.sample_size !== null && (
         <p className="text-xs text-muted-foreground">Sample size: {kpi.sample_size}</p>
       )}
@@ -69,11 +96,13 @@ function ValueCard({ kpi, label }: { kpi: FactoryKpiValue; label: string }) {
         </p>
       )}
       {kpi.by_day.length > 0 && (
-        <details>
-          <summary className="cursor-pointer text-sm">Daily values</summary>
+        <details className="border-t border-border/60 pt-3">
+          <summary className="cursor-pointer rounded-sm text-sm text-muted-foreground hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none">
+            Daily values
+          </summary>
           <table
             aria-label={`${label} daily values`}
-            className="mt-2 w-full text-left text-xs tabular-nums"
+            className="mt-2 w-full text-left text-sm tabular-nums"
           >
             <thead>
               <tr>
@@ -131,20 +160,22 @@ function ValuesBody({ data }: { data: FactoryKpiValues }) {
       {data.kpis.length === 0 ? (
         <p className="text-sm">No KPI values returned for this project.</p>
       ) : (
-        <div className="grid gap-3 sm:grid-cols-2">
-          {cards.map(({ kpi, key }, index) => (
-            <ValueCard
-              key={key}
-              kpi={kpi}
-              label={
-                data.kpis.some(
-                  (other, otherIndex) => otherIndex !== index && other.name === kpi.name,
-                )
-                  ? `${kpi.name} (KPI ${index + 1})`
-                  : kpi.name
-              }
-            />
-          ))}
+        <div className="@container/kpi-values">
+          <div className="grid grid-cols-1 items-stretch gap-4 @min-[40rem]/kpi-values:grid-cols-2">
+            {cards.map(({ kpi, key }, index) => (
+              <ValueCard
+                key={key}
+                kpi={kpi}
+                label={
+                  data.kpis.some(
+                    (other, otherIndex) => otherIndex !== index && other.name === kpi.name,
+                  )
+                    ? `${kpi.name} (KPI ${index + 1})`
+                    : kpi.name
+                }
+              />
+            ))}
+          </div>
         </div>
       )}
       {data.approximate && (
@@ -237,7 +268,7 @@ export function FactoryProjectKpiValues({
   }
   const content = (
     <>
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <label htmlFor={`kpi-days-${projectId}`} className="text-sm">
           Window
         </label>
@@ -245,7 +276,7 @@ export function FactoryProjectKpiValues({
           id={`kpi-days-${projectId}`}
           value={days}
           onChange={(event) => setDays(Number(event.target.value))}
-          className="rounded-md border bg-background p-1 text-sm"
+          className="h-8 rounded-md border border-border/60 bg-background px-2 text-sm shadow-xs"
         >
           <option value={7}>Last 7 completed days</option>
           <option value={30}>Last 30 completed days</option>
