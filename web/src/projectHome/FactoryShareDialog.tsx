@@ -292,6 +292,15 @@ export function FactoryShareDialog({
       <DialogContent
         className="flex max-h-[85dvh] flex-col sm:max-w-lg"
         data-testid="factory-share-dialog"
+        onEscapeKeyDown={(event) => {
+          // Radix listens before React's popup handler can dismiss only suggestions.
+          if (
+            event.target instanceof Element &&
+            event.target.closest('[data-factory-suggestions-open="true"]')
+          ) {
+            event.preventDefault();
+          }
+        }}
         showCloseButton={!busy}
       >
         {header}
@@ -306,6 +315,7 @@ export function FactoryShareDialog({
               suggestions={suggestions}
               isLoading={userSearch.isLoading}
               isSearchSettled={userSearch.isSettled}
+              searchError={userSearch.hasError ? { retry: userSearch.retrySearch } : undefined}
               value={newUserId}
               onChange={setNewUserId}
               disabled={busy}
