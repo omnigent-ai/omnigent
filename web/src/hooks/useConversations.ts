@@ -2993,6 +2993,7 @@ export function useMoveToProject() {
  */
 async function fetchAllProjectSessions(project: string): Promise<Conversation[]> {
   const members = new Map<string, Conversation>();
+  const seenCursors = new Set<string>();
   let after: string | undefined;
   for (;;) {
     const params = new URLSearchParams({
@@ -3013,9 +3014,10 @@ async function fetchAllProjectSessions(project: string): Promise<Conversation[]>
     const page = (await res.json()) as ConversationsPage;
     for (const conv of page.data) members.set(conv.id, conv);
     if (!page.has_more) break;
-    if (!page.last_id || page.last_id === after) {
+    if (!page.last_id || seenCursors.has(page.last_id)) {
       throw new Error("Project session listing returned an incomplete page");
     }
+    seenCursors.add(page.last_id);
     after = page.last_id;
   }
   return [...members.values()];
