@@ -45,21 +45,7 @@ def published_space(base: str, name: str) -> str:
 
 def space_with_session(base: str, name: str) -> tuple[str, str]:
     """A published space, shown beside a new session, which is its space session."""
-    space = httpx.post(f"{base}/v1/spaces", json={"name": name}, timeout=10.0)
-    space.raise_for_status()
-    space_id = str(space.json()["id"])
-    revision = httpx.post(
-        f"{base}/v1/spaces/{space_id}/revisions",
-        json={"html": PAGE_HTML, "sdk_version": 1, "capabilities": [], "collections": {}},
-        timeout=15.0,
-    )
-    revision.raise_for_status()
-    published = httpx.post(
-        f"{base}/v1/spaces/{space_id}/publish",
-        json={"revision_id": revision.json()["id"], "if_version": None},
-        timeout=15.0,
-    )
-    published.raise_for_status()
+    space_id = published_space(base, name)
     session_id = session(base)
     linked = httpx.put(
         f"{base}/v1/spaces/{space_id}/sessions/{session_id}",

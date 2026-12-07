@@ -138,12 +138,20 @@ describe("a space's link", () => {
     expect(useSpaceRailRequest.getState().opening).toBeNull();
   });
 
-  it("ends the opening screen when the space can't be opened", async () => {
+  it("ends the opening screen when the space can't be opened, and begins it again on Retry", async () => {
     vi.mocked(getSpace).mockResolvedValue(BOARD);
-    vi.mocked(openSpaceFullScreen).mockRejectedValue(new Error("Could not link the space."));
+    vi.mocked(openSpaceFullScreen).mockRejectedValueOnce(new Error("Could not link the space."));
     renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
     expect(await screen.findByText("Could not link the space.")).toBeInTheDocument();
     expect(useSpaceRailRequest.getState().opening).toBeNull();
+
+    // Retry opens the space again, so the opening screen must cover the session it moves to.
+    vi.mocked(openSpaceFullScreen).mockImplementationOnce(async (_space, go) => {
+      expect(useSpaceRailRequest.getState().opening).toMatchObject({ spaceId: "board" });
+      go("/c/conv_7");
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7"));
   });
 
   it("keeps the sidebar open for a pinned row", async () => {

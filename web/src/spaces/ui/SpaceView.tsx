@@ -9,6 +9,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { CommentsPanel } from "@/shell/CommentsPanel";
 import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
+import { endSpaceOpening } from "@/lib/spaceRailTabs";
 import { SpaceFrame } from "@/spaces/host/SpaceFrame";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
@@ -97,6 +98,14 @@ function PublishedSpace({
   useEffect(() => {
     if (content.data && !content.isPlaceholderData) onContentLoaded?.(content.data);
   }, [content.data, content.isPlaceholderData, onContentLoaded]);
+  // A page that can't be shown mounts no frame, so nothing else would end a space's opening screen
+  // (see `beginSpaceOpening`): the notice it shows instead must be seen.
+  const unshown =
+    (content.isError && usedContent === undefined) ||
+    (shownContent !== undefined && shownContent.sdk_version !== SPACE_SDK_VERSION);
+  useEffect(() => {
+    if (unshown) endSpaceOpening(space.id);
+  }, [unshown, space.id]);
 
   // A used page keeps its frame when a refresh fails: the error would replace it and lose the draft.
   if (content.isError && usedContent === undefined) {

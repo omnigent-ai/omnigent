@@ -9,6 +9,11 @@ import {
   getSpaceSessionStatus,
   listSpaceComments,
 } from "@/spaces/api/spaceApi";
+import {
+  beginSpaceOpening,
+  resetSpaceRailRequests,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
 import type { SpaceFrameProps } from "@/spaces/host/SpaceFrame";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceView } from "./SpaceView";
@@ -74,7 +79,10 @@ beforeEach(() => {
   });
   vi.mocked(listSpaceComments).mockResolvedValue({ items: [], canComment: true });
 });
-afterEach(() => vi.clearAllMocks());
+afterEach(() => {
+  vi.clearAllMocks();
+  resetSpaceRailRequests();
+});
 
 describe("a space beside a session", () => {
   it("closes its comments from their panel and hands focus back to the Comments button", async () => {
@@ -577,6 +585,29 @@ describe("a space beside a session", () => {
     );
     await waitFor(() => expect(frameProps?.content.capabilities).toEqual(["data.read"]));
     expect(screen.getByLabelText("Frame input")).not.toBe(input);
+  });
+
+  it("releases an opening screen when the page can't load, so its notice shows", async () => {
+    beginSpaceOpening("board", "Launch board");
+    vi.mocked(getSpaceContent).mockRejectedValue(new Error("upstream exploded"));
+    renderView();
+    expect(await screen.findByText("Couldn’t load the space")).toBeVisible();
+    expect(useSpaceRailRequest.getState().opening).toBeNull();
+  });
+
+  it("releases an opening screen for a page that needs a newer SDK, so its notice shows", async () => {
+    beginSpaceOpening("board", "Launch board");
+    vi.mocked(getSpaceContent).mockResolvedValue({
+      revision_id: "rev-1",
+      html: "",
+      sdk_version: SPACE_SDK_VERSION + 1,
+      capabilities: [],
+    });
+    renderView();
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "This space needs a newer version of Omnigent",
+    );
+    expect(useSpaceRailRequest.getState().opening).toBeNull();
   });
 
   it("explains a page written for a newer SDK", async () => {

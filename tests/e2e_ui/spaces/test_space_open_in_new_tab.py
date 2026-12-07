@@ -57,7 +57,10 @@ def test_space_link_in_new_tab_shows_opening_screen_until_space_is_shown(
     page.add_init_script(_RECORDER)
 
     page.goto(f"{base}/space/{space_id}", wait_until="commit")
+    # The opening screen gives way once the space is on screen, and the space's page shows.
+    expect(page.get_by_test_id("space-opening-screen")).to_have_count(0, timeout=_UI_MS)
     expect(story(page)).to_have_text(STORY, timeout=_UI_MS)
+    expect(story(page)).to_be_visible()
 
     frames = page.evaluate("window.__frames")
     first_frame = next((i for i, f in enumerate(frames) if f["frame"]), None)

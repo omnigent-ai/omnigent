@@ -39,14 +39,16 @@ export function SpaceOpenPage() {
 
   const data = space.data;
   const error = space.isError ? space.error : openError;
+  const failed = error !== undefined;
   // A link opened in this tab shows the opening screen until the space is on screen beside its
-  // session, instead of the session it moves to (see `opening` in the space rail's store).
+  // session, instead of the session it moves to (see `opening` in the space rail's store). Each
+  // attempt begins it again, so Retry is covered too.
   useEffect(() => {
-    if (!keepSidebar) beginSpaceOpening(spaceId, data?.name ?? null);
-  }, [spaceId, keepSidebar, data?.name]);
+    if (!keepSidebar && !failed) beginSpaceOpening(spaceId, data?.name ?? null);
+  }, [spaceId, keepSidebar, data?.name, attempt, failed]);
   useEffect(() => {
-    if (error !== undefined) endSpaceOpening(spaceId);
-  }, [error, spaceId]);
+    if (failed) endSpaceOpening(spaceId);
+  }, [failed, spaceId]);
   // The content loads while the viewer's session is looked up, so its frame finds it there.
   useEffect(() => {
     if (data?.published_revision) {
@@ -89,7 +91,14 @@ export function SpaceOpenPage() {
       <SpaceUnavailable
         spaceId={spaceId}
         error={error}
-        onRetry={() => (space.isError ? void space.refetch() : setAttempt((n) => n + 1))}
+        onRetry={() => {
+          if (space.isError) void space.refetch();
+          else {
+            // Cleared here, so the opening screen begins before the attempt opens the space.
+            setOpenError(undefined);
+            setAttempt((n) => n + 1);
+          }
+        }}
       />
     </PageScroll>
   );
