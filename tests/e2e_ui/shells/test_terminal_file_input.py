@@ -7,6 +7,7 @@ import re
 import stat
 from pathlib import Path
 
+import pytest
 from playwright.sync_api import Locator, Page, Route, expect
 
 from tests._helpers.polling import poll_until
@@ -131,6 +132,8 @@ def _staged_file(words: str) -> Path:
     return Path(f"{match.group(1)} {match.group(2)}")
 
 
+# The upload route is new in 0.25.0; an older server refuses the file, as it should.
+@pytest.mark.min_server_version("0.25.0")
 def test_terminal_takes_file_pastes_and_drops(
     page: Page, terminal_session: tuple[str, str], tmp_path: Path
 ) -> None:
