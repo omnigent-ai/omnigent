@@ -788,14 +788,35 @@ export async function reportLocalTimezone(): Promise<void> {
   }
 }
 
+/** Match the persisted manager marker even when its editable body has changed. */
+function isFactoryManagerPrompt(prompt: string | undefined): boolean {
+  const header = /^<!-- omnigent-trigger v1 ([^\n]*) -->\n/.exec(prompt ?? "");
+  if (!header) return false;
+  try {
+    const config = JSON.parse(header[1]);
+    const target = config?.factoryTarget;
+    return (
+      config?.source === "slack" &&
+      typeof target?.projectId === "string" &&
+      /^[0-9a-f]{32}$/.test(target.projectId) &&
+      typeof target?.bindingId === "string" &&
+      /^[0-9a-f]{32}$/.test(target.bindingId)
+    );
+  } catch {
+    return false;
+  }
+}
+
 /**
  * Update mutable fields of a task (pause/reactivate/rename/reschedule). Only
  * the keys present in `input` are sent, matching the server's
- * `exclude_unset` semantics.
+ * `exclude_unset` semantics. The saved task identifies manager resets whose
+ * PATCH omits the prompt.
  */
 export async function updateScheduledTask(
   id: string,
   input: UpdateScheduledTaskInput,
+  currentTask?: Pick<ScheduledTask, "prompt">,
 ): Promise<ScheduledTask> {
   const body: Record<string, unknown> = {};
   if (input.name !== undefined) body.name = input.name;
@@ -821,7 +842,10 @@ export async function updateScheduledTask(
   if (input.workflowId !== undefined) body.workflow_id = input.workflowId;
   if (input.workflowDetails !== undefined) body.workflow_details = input.workflowDetails;
   if (input.projectId !== undefined) body.project_id = input.projectId;
-  const res = await managerSetupFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
+  const fetchUpdate = isFactoryManagerPrompt(input.prompt ?? currentTask?.prompt)
+    ? managerSetupFetch
+    : authenticatedFetch;
+  const res = await fetchUpdate(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

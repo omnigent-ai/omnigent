@@ -464,8 +464,14 @@ export function useCloneScheduledTask() {
 export function useUpdateScheduledTask() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ id, input }: { id: string; input: UpdateScheduledTaskInput }) =>
-      updateScheduledTask(id, input),
+    mutationFn: ({ id, input }: { id: string; input: UpdateScheduledTaskInput }) => {
+      const current =
+        queryClient.getQueryData<ScheduledTask>(scheduledTaskKey(id)) ??
+        queryClient
+          .getQueryData<ScheduledTask[]>(SCHEDULED_TASKS_KEY)
+          ?.find((task) => task.id === id);
+      return updateScheduledTask(id, input, current);
+    },
     onSuccess: (updated) => {
       void queryClient.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY });
       // Refresh the detail query so the /tasks/:id page reflects the edit.

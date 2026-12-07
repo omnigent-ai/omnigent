@@ -6,6 +6,7 @@
 // vi.stubGlobal/unstubAllGlobals around it.
 
 import { setOmnigentHostConfig } from "./host";
+import factoryManager from "../components/scheduled/__fixtures__/factorySlackManager.json";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -524,10 +525,12 @@ describe("updateScheduledTask", () => {
     ["named then repeated keyless", ["owner-host", null, null], false, true],
     ["ordinary task", ["owner-host"], false, false],
     ["explicit host uncertified", [undefined], false, false],
+    ["ordinary host edit", [undefined], true, false],
+    ["ordinary host edit clears manager", [undefined], true, false],
   ] as const)(
-    "routes a manager reset with bounded retries (%s)",
+    "routes a scheduled task edit with bounded retries (%s)",
     async (scenario, refusals, succeeds, replaySafe) => {
-      if (scenario === "explicit host uncertified") {
+      if (scenario === "explicit host uncertified" || scenario.startsWith("ordinary host edit")) {
         // Real routing must not replay before the manager wrapper checks certification.
         setOmnigentHostConfig({ fetcher: fetchMock, analytics });
       }
@@ -549,10 +552,38 @@ describe("updateScheduledTask", () => {
         );
       }
       fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
-      const resetting = updateScheduledTask("st_1", {
-        sessionId: null,
-        ...(scenario === "explicit host uncertified" ? { hostId: "chosen-host" } : {}),
-      });
+      const ordinary = scenario.startsWith("ordinary host edit");
+      const clearsManager = scenario === "ordinary host edit clears manager";
+      const host = clearsManager ? "ordinary-replaced-host" : "ordinary-edit-host";
+      const resetting = updateScheduledTask(
+        "st_1",
+        ordinary
+          ? {
+              name: "Renamed ordinary automation",
+              hostId: host,
+              ...(clearsManager ? { prompt: "Ordinary scheduled work" } : {}),
+            }
+          : {
+              sessionId: null,
+              ...(scenario === "named" ? { prompt: factoryManager.prompt } : {}),
+              ...(scenario === "explicit host uncertified" ? { hostId: "chosen-host" } : {}),
+            },
+        scenario === "ordinary task" || (ordinary && !clearsManager) || scenario === "named"
+          ? undefined
+          : factoryManager,
+      );
+      if (ordinary) {
+        // Flags-off ordinary edits keep main's keyless recovery and original PATCH body.
+        await expect(resetting).resolves.toMatchObject({ id: "st_1" });
+        expect(fetchMock).toHaveBeenCalledTimes(2);
+        expect(
+          fetchMock.mock.calls.map(([, init]) =>
+            new Headers(init.headers).get("x-databricks-omnigent-slice-key"),
+          ),
+        ).toEqual([host, null]);
+        expect(fetchMock.mock.calls[1][1].body).toBe(fetchMock.mock.calls[0][1].body);
+        return;
+      }
       if (!replaySafe) {
         await expect(resetting).rejects.toBeInstanceOf(ScheduledTaskApiError);
         expect(fetchMock).toHaveBeenCalledTimes(1);
