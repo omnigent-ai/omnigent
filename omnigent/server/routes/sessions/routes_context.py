@@ -11,8 +11,7 @@ from fastapi import APIRouter, Request
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.entities.file import StoredFile
 from omnigent.errors import StaleCursorError
-from omnigent.llms.context_window import resolve_effective_context_window
-from omnigent.onboarding.provider_config import harness_owns_its_credential
+from omnigent.mcp_selection import selected_mcp_spec
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_READ, AuthProvider
 from omnigent.server.context_breakdown import MAX_SCANNED_ITEMS, build_context_breakdown
@@ -25,11 +24,11 @@ from omnigent.server.routes._auth_helpers import (
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._sessions.common import (
     _LAST_CONTEXT_TOKENS_LABEL_KEY,
-    _LAST_CONTEXT_WINDOW_LABEL_KEY,
     _logger,
 )
 from omnigent.server.routes._sessions.helpers import (
     _load_agent_spec_for_session,
+    _session_model_and_context_window,
     _spec_harness,
 )
 from omnigent.server.schemas import ContextBreakdownMeasured, SessionContextBreakdown
@@ -42,44 +41,18 @@ from omnigent.stores.permission_store import PermissionStore
 _SCAN_PAGE_SIZE = 500
 
 
-def _positive_int_label(labels: dict[str, str], key: str) -> int | None:
-    """A label's value as a positive int, or ``None`` when absent or malformed."""
-    raw = labels.get(key)
-    if isinstance(raw, str) and raw.isdigit() and int(raw) > 0:
-        return int(raw)
-    return None
-
-
-def _measured_usage(
-    conv: Conversation, spec: AgentSpec | None, harness: str | None
-) -> ContextBreakdownMeasured | None:
+def _measured_usage(conv: Conversation, spec: AgentSpec | None) -> ContextBreakdownMeasured | None:
     """
     The provider-reported usage the session snapshot shows, read from the same row.
 
     :param conv: The session row whose labels carry the last turn's usage.
     :param spec: The session's resolved spec, or ``None`` when it could not load.
-    :param harness: The session's effective harness, e.g. ``"claude-sdk"``.
     :returns: The measured total and window, or ``None`` before any report.
     """
     raw_total = conv.labels.get(_LAST_CONTEXT_TOKENS_LABEL_KEY)
     if not (isinstance(raw_total, str) and raw_total.isdigit()):
         return None
-    # The harness's observed window outranks the spec's, as on the snapshot.
-    window = _positive_int_label(conv.labels, _LAST_CONTEXT_WINDOW_LABEL_KEY)
-    if window is None and spec is not None:
-        # A harness that authenticates itself picks its own model.
-        owns_model = harness_owns_its_credential(harness) if harness else False
-        try:
-            window = resolve_effective_context_window(
-                None if owns_model else spec.executor.context_window,
-                None if owns_model else spec.executor.model,
-                model_override=conv.model_override,
-            )
-        except Exception:
-            # Same tolerance as the snapshot: a failed catalog lookup leaves it unknown.
-            _logger.debug(
-                "Context breakdown could not resolve a window for %s", conv.id, exc_info=True
-            )
+    _, window = _session_model_and_context_window(conv, spec)
     return ContextBreakdownMeasured(total_tokens=int(raw_total), context_window=window)
 
 
@@ -99,16 +72,16 @@ def register_context_routes(
         """Resolve the session's spec, or ``None`` when it cannot load."""
         try:
             spec = _load_agent_spec_for_session(conv, agent_store, agent_cache=agent_cache)
+            if spec is not None and conv.sub_agent_name:
+                from omnigent.runtime.workflow import _find_spec_by_name
+
+                if sub_spec := _find_spec_by_name(spec, conv.sub_agent_name):
+                    return selected_mcp_spec(sub_spec, conv.labels)
+            return spec
         except Exception:
             # Same tolerance as the session snapshot: report history without a spec.
             _logger.debug("Context breakdown could not load spec for %s", conv.id, exc_info=True)
             return None
-        if spec is not None and conv.sub_agent_name:
-            from omnigent.runtime.workflow import _find_spec_by_name
-
-            # Same fallback as the session snapshot: an unresolved name keeps the parent.
-            return _find_spec_by_name(spec, conv.sub_agent_name) or spec
-        return spec
 
     def _items_newest_first(session_id: str) -> Iterator[ConversationItem]:
         """Yield the session's items newest first, a page at a time."""
@@ -150,11 +123,10 @@ def register_context_routes(
             conv.id,
             spec=spec,
             harness=harness,
-            labels=conv.labels,
             items_newest_first=_items_newest_first(conv.id),
             lookup_file=_file_lookup(conv.id),
             max_items=MAX_SCANNED_ITEMS,
-            measured=_measured_usage(conv, spec, harness),
+            measured=_measured_usage(conv, spec),
         )
 
     @router.get(

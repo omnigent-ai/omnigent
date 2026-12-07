@@ -32,6 +32,7 @@ import {
 } from "react";
 import { createPortal } from "react-dom";
 import { create } from "zustand";
+import { isKeyOwningOverlayOpen } from "@/lib/hotkeys";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { BotIcon, FileTextIcon, Loader2Icon, XIcon } from "lucide-react";
 import { Tooltip, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
@@ -4223,6 +4224,14 @@ function ComposerImpl(
   const showMcpServers = mcpPanelRequested && !slashCompletion.inline;
   // The context tray and the slash menu share the slot above the card: one opening closes the other.
   const contextTray = useComposerContextTray(conversationId ?? null);
+  const composerContextTrayOpen =
+    contextTray.open &&
+    !slashCompletion.open &&
+    !isMobile &&
+    conversationId != null &&
+    composerContextWindow != null &&
+    composerContextWindow > 0 &&
+    composerTokensUsed != null;
   const { setOpen: setContextTrayOpen } = contextTray;
   useEffect(() => {
     if (slashCompletion.open) setContextTrayOpen(false);
@@ -4806,6 +4815,15 @@ function ComposerImpl(
       dismissBtwSidechat();
       return;
     }
+    if (
+      e.key === "Escape" &&
+      composerContextTrayOpen &&
+      !isKeyOwningOverlayOpen(composerFormRef.current)
+    ) {
+      e.preventDefault();
+      contextTray.close(true);
+      return;
+    }
     // Over a full screen space, Esc closes the composer's popover; the draft stays.
     if (e.key === "Escape" && onEscape) {
       e.preventDefault();
@@ -5002,7 +5020,7 @@ function ComposerImpl(
         formComposingRef.current = false;
       }}
       onKeyDown={
-        onEscape
+        onEscape || composerContextTrayOpen
           ? (event) => {
               if (event.key !== "Escape" || event.defaultPrevented) return;
               // An Escape that cancels IME composition stays with the input method.
@@ -5012,8 +5030,13 @@ function ComposerImpl(
                 !composerFormRef.current?.contains(event.target)
               )
                 return;
-              event.preventDefault();
-              onEscape();
+              if (composerContextTrayOpen && !isKeyOwningOverlayOpen(composerFormRef.current)) {
+                event.preventDefault();
+                contextTray.close(true);
+              } else if (onEscape) {
+                event.preventDefault();
+                onEscape();
+              }
             }
           : undefined
       }
@@ -5277,22 +5300,16 @@ function ComposerImpl(
                 />
               )}
               {/* Context usage — the ring's tray, in the slash menu's slot when that is closed. */}
-              {contextTray.open &&
-                !slashCompletion.open &&
-                !isMobile &&
-                conversationId &&
-                composerContextWindow != null &&
-                composerContextWindow > 0 &&
-                composerTokensUsed != null && (
-                  <ComposerContextTray
-                    sessionId={conversationId}
-                    turnActive={computeIsTurnActive(sessionStatus, isStreaming)}
-                    contextWindow={composerContextWindow}
-                    tokensUsed={composerTokensUsed}
-                    anchorRef={contextTray.ringRef}
-                    onClose={contextTray.close}
-                  />
-                )}
+              {composerContextTrayOpen && (
+                <ComposerContextTray
+                  sessionId={conversationId}
+                  turnActive={computeIsTurnActive(sessionStatus, isStreaming)}
+                  contextWindow={composerContextWindow}
+                  tokensUsed={composerTokensUsed}
+                  anchorRef={contextTray.ringRef}
+                  onClose={contextTray.close}
+                />
+              )}
               {/* "@"-file-mention browser - sessions gated by ``mentionEnabled``.
             Also shown (as a loading row) while the listing is still fetching,
             so "@" isn't silently dead during runner cold-boot or a drill-in. */}

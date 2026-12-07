@@ -228,6 +228,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _HOST_LAUNCH_RESULT_TIMEOUT_S,
     _KIMI_NATIVE_HARNESS,
     _LABEL_VALUE_MAX_LEN,
+    _LAST_CONTEXT_WINDOW_LABEL_KEY,
     _LAST_TASK_ERROR_AGENT_NAME_LABEL_KEY,
     _LAST_TASK_ERROR_AT_LABEL_KEY,
     _LAST_TASK_ERROR_CAUSE_LABEL_KEY,
@@ -11508,6 +11509,33 @@ def _spec_harness(spec: AgentSpec) -> str:
 
     harness = spec.executor.config.get("harness") or spec.executor.type
     return canonicalize_harness(harness) or harness
+
+
+def _session_model_and_context_window(
+    conv: Conversation, spec: AgentSpec | None
+) -> tuple[str | None, int | None]:
+    from omnigent.llms.context_window import resolve_effective_context_window
+    from omnigent.onboarding.provider_config import harness_owns_its_credential
+
+    owns_model = spec is not None and harness_owns_its_credential(
+        conv.harness_override or _spec_harness(spec)
+    )
+    model = spec.executor.model if spec is not None and not owns_model else None
+    raw_window = conv.labels.get(_LAST_CONTEXT_WINDOW_LABEL_KEY)
+    if isinstance(raw_window, str) and raw_window.isdigit() and (observed := int(raw_window)) > 0:
+        return model, observed
+    if spec is None:
+        return model, None
+    try:
+        window = resolve_effective_context_window(
+            None if owns_model else spec.executor.context_window,
+            model,
+            model_override=conv.model_override,
+        )
+    except Exception:  # noqa: BLE001
+        _logger.debug("Could not resolve a context window for %s", conv.id, exc_info=True)
+        window = None
+    return model, window
 
 
 def _spec_config_flag_explicitly_disabled(spec: AgentSpec, key: str) -> bool:

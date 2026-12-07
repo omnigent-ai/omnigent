@@ -24,12 +24,10 @@ from omnigent.entities.conversation import (
     is_omitted_binary_payload,
 )
 from omnigent.entities.file import StoredFile
-from omnigent.errors import OmnigentError
 from omnigent.harness_aliases import canonicalize_harness, is_native_harness
 from omnigent.harness_capabilities import InstructionDelivery
 from omnigent.inner.native_attachments import decode_data_uri, uses_filesystem_delivery
 from omnigent.llms.errors import APPROX_BYTES_PER_TOKEN
-from omnigent.mcp_selection import selected_mcp_spec
 from omnigent.runtime.context_breakdown import (
     ATTACHMENT_BLOCK_TYPES,
     IMAGE_TOKEN_ESTIMATE,
@@ -109,21 +107,15 @@ class HistoryEstimate:
     summarized_partial: bool = False
 
 
-def summarize_tools(spec: AgentSpec, labels: dict[str, str]) -> ToolSources:
+def summarize_tools(spec: AgentSpec) -> ToolSources:
     """
     List the tool sources the session's agent declares.
 
-    :param spec: The session's resolved agent spec.
-    :param labels: Session labels carrying per-session MCP selections.
+    :param spec: The resolved agent spec, with session MCP selections applied.
     :returns: Enabled MCP servers and tool counts.
     """
-    try:
-        selected = selected_mcp_spec(spec, labels)
-    except OmnigentError:
-        # A malformed selection label fails the turn elsewhere; list the declared servers.
-        selected = spec
     return ToolSources(
-        mcp_servers=[server.name for server in selected.mcp_servers],
+        mcp_servers=[server.name for server in spec.mcp_servers],
         local_tool_count=len(spec.local_tools),
         builtin_tool_count=len(spec.tools.builtins),
     )
@@ -525,14 +517,17 @@ def _instruction_categories(
 
 def _tools_category(tools: ToolSources | None) -> ContextBreakdownCategory:
     """The tool-definitions row: sources are listed, schema size is not known here."""
+    if tools is None:
+        return ContextBreakdownCategory(
+            kind="tools", source="unknown", detail="The agent's configuration could not be loaded"
+        )
     parts: list[str] = []
-    if tools is not None:
-        if tools.mcp_servers:
-            parts.append(f"MCP: {', '.join(tools.mcp_servers)}")
-        if tools.builtin_tool_count:
-            parts.append(_plural(tools.builtin_tool_count, "built-in tool"))
-        if tools.local_tool_count:
-            parts.append(_plural(tools.local_tool_count, "agent tool"))
+    if tools.mcp_servers:
+        parts.append(f"MCP: {', '.join(tools.mcp_servers)}")
+    if tools.builtin_tool_count:
+        parts.append(_plural(tools.builtin_tool_count, "built-in tool"))
+    if tools.local_tool_count:
+        parts.append(_plural(tools.local_tool_count, "agent tool"))
     return ContextBreakdownCategory(
         kind="tools",
         source="unknown",
@@ -619,7 +614,7 @@ def remainder_categories(
             if category.tokens is None and category.kind in _UNSIZED_ROW_NOUNS
         ]
         parts = ", ".join([*unsized, "content the harness adds itself"])
-        detail = f"{parts[0].upper()}{parts[1:]} and the last reply"
+        detail = f"{parts[0].upper()}{parts[1:]}"
     derived = [
         ContextBreakdownCategory(
             kind="other",
@@ -644,7 +639,6 @@ def build_context_breakdown(
     *,
     spec: AgentSpec | None,
     harness: str | None,
-    labels: dict[str, str],
     items_newest_first: Iterable[ConversationItem],
     lookup_file: Callable[[str], StoredFile | None],
     measured: ContextBreakdownMeasured | None = None,
@@ -655,10 +649,9 @@ def build_context_breakdown(
     Resolve what fills a session's context window into display rows.
 
     :param session_id: The session, e.g. ``"conv_abc123"``.
-    :param spec: The session's resolved agent spec, or ``None`` when it could
+    :param spec: The session's agent spec with MCP selections applied, or ``None`` when it could
         not load (the prompt and tool rows then carry no figures).
     :param harness: The session's canonical harness, e.g. ``"claude-sdk"``.
-    :param labels: Session labels carrying per-session MCP selections.
     :param items_newest_first: The session's items in descending position.
     :param lookup_file: Returns the session's stored file for an id, or ``None``.
     :param measured: The provider-reported usage, or ``None`` when the harness
@@ -675,7 +668,7 @@ def build_context_breakdown(
     attachments = [resolve_attachment(ref, lookup_file, native=native) for ref in refs]
     sized_history = not native or canonicalize_harness(harness) in _SIZED_NATIVE_HISTORY_HARNESSES
     categories = _instruction_categories(spec, harness, tool_schemas)
-    categories.append(_tools_category(summarize_tools(spec, labels) if spec else None))
+    categories.append(_tools_category(summarize_tools(spec) if spec else None))
     attachments_category = _attachments_category(attachments)
     if attachments_category is not None:
         categories.append(attachments_category)
