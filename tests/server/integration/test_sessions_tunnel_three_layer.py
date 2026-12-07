@@ -1829,6 +1829,11 @@ async def test_runner_idle_shutdown_settles_stale_running_session(
 
 @pytest.mark.asyncio
 @pytest.mark.usefixtures("_isolated_session_status_cache")
+@pytest.mark.parametrize(
+    "tunnel_three_layer_stack",
+    [pytest.param(False, id="no-recovery"), pytest.param("recovery", id="host-recovery")],
+    indirect=True,
+)
 async def test_runner_credentials_rejected_close_fails_turn_with_sign_in_steps(
     tunnel_three_layer_stack: _TunnelStack,
     monkeypatch: pytest.MonkeyPatch,
@@ -1836,14 +1841,18 @@ async def test_runner_credentials_rejected_close_fails_turn_with_sign_in_steps(
     """A runner whose credentials the server kept refusing fails its turn at once.
 
     It cannot reconnect until its host signs in again, so neither the reconnect
-    grace nor the offline-host hold applies, and the error says how to sign in.
+    grace, the offline-host hold nor host recovery applies, and the error says
+    how to sign in.
     """
+    from omnigent.db.utils import now_epoch
+    from omnigent.host.frames import HostHelloFrame
     from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
     from omnigent.runner.transports.ws_tunnel.frames import (
         RUNNER_CREDENTIALS_REJECTED_CLOSE_REASON,
     )
     from omnigent.runtime import get_conversation_store
     from omnigent.server.routes import sessions as sessions_module
+    from omnigent.session_recovery import SessionRecovery
 
     ap_app = tunnel_three_layer_stack.ap_app
     monkeypatch.setattr(sessions_module, "RUNNER_DISCONNECT_GRACE_S", 600.0)
@@ -1864,9 +1873,29 @@ async def test_runner_credentials_rejected_close_fails_turn_with_sign_in_steps(
     assert response.status_code == 201, response.text
     session_id = response.json()["session_id"]
     runner_id = "runner-credentials-rejected"
+    host_id = "0123456789abcdef0123456789abcdef"
     store = get_conversation_store()
     store.replace_runner_id(session_id, runner_id)
-    store.set_host_id(session_id, "0123456789abcdef0123456789abcdef", workspace="/tmp/host")
+    store.set_host_id(session_id, host_id, workspace="/tmp/host")
+    recoverer = ap_app.state.host_session_recoverer
+    host_connection = None
+    if recoverer is not None:
+        recoverer.host_store.upsert_on_connect(host_id, "recovery-host", "local")
+        host_connection = recoverer.hosts.register(
+            host_id,
+            AsyncMock(),
+            HostHelloFrame(
+                version="test",
+                frame_protocol_version=1,
+                name="recovery-host",
+                recover_interrupted_sessions=True,
+            ),
+            owner="local",
+        )
+        active = SessionRecovery(
+            host_id, runner_id, now_epoch(), phase="active", response_id="interrupted-response"
+        )
+        assert store.replace_session_recovery(session_id, None, active)
     communicator = await _connect_runner_tunnel(ap_app, runner_id)
     await _send_hello_and_wait(communicator, ap_app, runner_id, harnesses=[_TEST_HARNESS_NAME])
     sessions_module._session_status_cache[session_id] = "running"
@@ -1881,11 +1910,15 @@ async def test_runner_credentials_rejected_close_fails_turn_with_sign_in_steps(
         )
         await communicator.wait(timeout=budget(2.0))
         grace_task = next(
-            task
-            for task in asyncio.all_tasks()
-            if task.get_name() == f"runner-disconnect-grace-{runner_id}"
+            (
+                task
+                for task in asyncio.all_tasks()
+                if task.get_name() == f"runner-disconnect-grace-{runner_id}"
+            ),
+            None,
         )
-        await asyncio.wait_for(asyncio.shield(grace_task), timeout=budget(5.0))
+        if grace_task is not None:
+            await asyncio.wait_for(asyncio.shield(grace_task), timeout=budget(5.0))
         conv = store.get_conversation(session_id)
         assert conv is not None
         assert sessions_module._session_status_cache[session_id] == "failed"
@@ -1895,8 +1928,13 @@ async def test_runner_credentials_rejected_close_fails_turn_with_sign_in_steps(
         assert error["title"] == "The host's sign-in expired"
         assert "login <server-url>" in error["remediation"]
         assert host_checks == []
+        if recoverer is not None:
+            recovery = store.get_session_recovery(session_id)
+            assert recovery is not None and recovery.phase == "stopped"
     finally:
         sessions_module._session_status_cache.pop(session_id, None)
+        if host_connection is not None:
+            recoverer.hosts.deregister(host_id, conn=host_connection)
 
 
 @pytest.mark.asyncio

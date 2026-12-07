@@ -5400,6 +5400,17 @@ def create_app(
                 cause=cause,
                 remediation=remediation,
             )
+            if host_session_recoverer is not None:
+                # Recovery could not run the turn either until the host signs in again.
+                for conv in affected:
+                    try:
+                        await asyncio.to_thread(
+                            host_session_recoverer.stop_recovery, conv, only_pending=True
+                        )
+                    except Exception:
+                        _logger.warning(
+                            "Cannot stop host recovery for session %s", conv.id, exc_info=True
+                        )
         hold_started = time.monotonic()
         held = (
             None

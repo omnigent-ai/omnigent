@@ -14,6 +14,7 @@ from omnigent.runner.credential_rejections import (
     CREDENTIAL_REJECTION_WINDOW_S,
     CallOutcome,
     CredentialRejections,
+    classify_response,
 )
 
 
@@ -125,6 +126,18 @@ def test_unwatched_tracker_does_not_fire() -> None:
         tracker.record(CallOutcome.REFUSED)
         clock.now += CREDENTIAL_REJECTION_WINDOW_S
     assert fired == []
+
+
+@pytest.mark.parametrize(
+    ("location", "expected"),
+    [
+        ("/oidc/oauth2/v2.0/authorize", CallOutcome.REFUSED),
+        ("/.auth/callback?code=abc", CallOutcome.REFUSED),
+        ("/v1/sessions/s", CallOutcome.ACCEPTED),
+    ],
+)
+def test_only_login_redirects_count_as_refused(location: str, expected: CallOutcome) -> None:
+    assert classify_response(httpx.Response(302, headers={"location": location})) is expected
 
 
 @pytest.fixture
