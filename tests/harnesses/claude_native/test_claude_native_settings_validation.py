@@ -171,6 +171,56 @@ async def test_validator_requires_complete_controls_and_keeps_the_full_document(
 
 
 @pytest.mark.asyncio
+async def test_validator_never_writes_through_a_replaced_candidate(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    instance = _instance(tmp_path)
+    instance.sandbox_policy = validator_policy(
+        instance.os_env.cwd,
+        instance.private_dir,
+        instance.socket_path,
+        read_roots=[],
+        spawn_env_allowlist=["PATH"],
+    )
+    outside = tmp_path / "outside-sentinel"
+    outside.write_text("unchanged")
+    policies = []
+    candidates = []
+
+    def launcher(command, policy, **kwargs):
+        policies.append(policy)
+        return str(tmp_path / "launcher")
+
+    async def doctor(command, args, *, cwd, env):
+        if "--help" in args:
+            scratch = next(
+                path
+                for path in Path(env["HOME"]).parents
+                if path.name.startswith("claude-settings-check-")
+            )
+            candidate = sorted(scratch.rglob("settings*.json"))[0]
+            candidates.append(candidate)
+            candidate.unlink()
+            candidate.symlink_to(outside)
+            return _HELP, ""
+        raise OSError("inert validation refusal")
+
+    monkeypatch.setattr(validation, "create_exec_launcher", launcher)
+    monkeypatch.setattr(validation, "_run_doctor", doctor)
+    with pytest.raises(validation.CallerSettingsError, match="Cannot validate"):
+        await validation.validate_caller_settings(instance, {}, wrapper_prefix=[])
+    assert outside.read_text() == "unchanged"
+    assert len(candidates) == 1
+    assert all(
+        not candidates[0].is_relative_to(root)
+        for policy in policies
+        for root in policy.write_roots
+    )
+    assert instance.args == ["original-argument"]
+    assert not list(tmp_path.glob("claude-settings-check-*"))
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("env_wrapped", "fork_executable", "default_inheritance"),
     [
@@ -365,6 +415,8 @@ async def test_validator_preserves_selected_environment_wrapper_and_policy(
     for _, cloned in launches:
         assert not cloned.allow_network
         assert len(cloned.write_roots) == 1 and not cloned.write_files
+        assert cloned.write_roots[0].name == "runtime"
+        assert cloned.write_roots[0].parent / "controls" in cloned.read_roots
         assert cloned.mask_paths == (
             policy.mask_paths
             if fork_executable is not None
@@ -467,6 +519,18 @@ async def test_validator_preserves_real_fork_workspace_and_private_control_denia
         f"if '--help' in sys.argv: print({_HELP!r}); sys.exit(0)\n"
         "candidate = pathlib.Path(sys.argv[sys.argv.index('--settings') + 1])\n"
         "settings = json.loads(candidate.read_text())\n"
+        "try:\n"
+        "    candidate.write_text('unexpected')\n"
+        "except OSError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('candidate write allowed')\n"
+        "try:\n"
+        "    candidate.unlink()\n"
+        "except OSError:\n"
+        "    pass\n"
+        "else:\n"
+        "    raise AssertionError('candidate directory write allowed')\n"
         f"print({_HEADER!r})\n"
         "if settings == {'hooks': {'PreToolUse': [None]}}:\n"
         "    print(f'Invalid settings\\n- {candidate} › hooks.PreToolUse.0: invalid')\n"

@@ -254,6 +254,13 @@ def _validation_executable(command: str, environment: Mapping[str, str], cwd: Pa
     return executable
 
 
+def _write_validation_json(path: Path, document: object) -> None:
+    """Create an owner-only control file without following an existing pathname."""
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as stream:
+        json.dump(document, stream, allow_nan=False)
+
+
 async def validate_caller_settings(
     instance: TerminalInstance,
     settings: Mapping[str, object],
@@ -314,8 +321,43 @@ async def validate_caller_settings(
                 prefix="claude-settings-check-", dir=instance.private_dir.parent
             ) as temporary:
                 scratch = Path(temporary).resolve()
-                candidate = scratch / "settings.json"
-                candidate.touch(mode=0o600)
+                controls, runtime = scratch / "controls", scratch / "runtime"
+                controls.mkdir(mode=0o700)
+                runtime.mkdir(mode=0o700)
+                documents = (None, {}, {"hooks": {"PreToolUse": [None]}}, settings)
+                isolated_environments: list[dict[str, str]] = []
+                # Publish all control inputs before any selected process can run.
+                for index, document in enumerate(documents):
+                    run_dir = runtime / str(index)
+                    run_dir.mkdir(mode=0o700)
+                    isolated_env = {
+                        "HOME": str(run_dir / "home"),
+                        "USERPROFILE": str(run_dir / "home"),
+                        "XDG_CONFIG_HOME": str(run_dir / "config"),
+                        "XDG_CACHE_HOME": str(run_dir / "cache"),
+                        "XDG_DATA_HOME": str(run_dir / "data"),
+                        "CLAUDE_CONFIG_DIR": str(run_dir / "claude"),
+                        "DISABLE_AUTOUPDATER": "1",
+                        "DISABLE_TELEMETRY": "1",
+                        "DISABLE_ERROR_REPORTING": "1",
+                        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
+                        "NO_COLOR": "1",
+                        "FORCE_COLOR": "0",
+                    }
+                    set_temp_env(isolated_env, run_dir)
+                    isolated_environments.append(isolated_env)
+                    if document is not None:
+                        _write_validation_json(controls / f"settings-{index}.json", document)
+                    if wrapper is not None:
+                        _write_validation_json(
+                            controls / f"target-environment-{index}.json",
+                            {
+                                "inherit": wrapper.environment.inherit,
+                                "unset": wrapper.environment.unset,
+                                "variables": wrapper.environment.variables,
+                                "overrides": isolated_env,
+                            },
+                        )
                 launcher: Path | None = None
                 try:
                     if sandbox is not None and sandbox.active:
@@ -326,6 +368,7 @@ async def validate_caller_settings(
                             sandbox,
                             [
                                 workspace,
+                                controls,
                                 *(path for path in sandbox.write_roots if path != private_dir),
                                 *sandbox.write_files,
                             ],
@@ -391,51 +434,21 @@ async def validate_caller_settings(
                                     if not private_workspace or path != private_dir
                                 ],
                             ),
-                            [scratch],
+                            [runtime],
                         )
                     else:
                         policy = None
                     identity: tuple[str, ...] | None = None
-                    for index, document in enumerate(
-                        (None, {}, {"hooks": {"PreToolUse": [None]}}, settings)
-                    ):
-                        run_dir = scratch / str(index)
-                        run_dir.mkdir(mode=0o700)
-                        isolated_env = {
-                            "HOME": str(run_dir / "home"),
-                            "USERPROFILE": str(run_dir / "home"),
-                            "XDG_CONFIG_HOME": str(run_dir / "config"),
-                            "XDG_CACHE_HOME": str(run_dir / "cache"),
-                            "XDG_DATA_HOME": str(run_dir / "data"),
-                            "CLAUDE_CONFIG_DIR": str(run_dir / "claude"),
-                            "DISABLE_AUTOUPDATER": "1",
-                            "DISABLE_TELEMETRY": "1",
-                            "DISABLE_ERROR_REPORTING": "1",
-                            "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
-                            "NO_COLOR": "1",
-                            "FORCE_COLOR": "0",
-                        }
-                        set_temp_env(isolated_env, run_dir)
+                    for index, document in enumerate(documents):
+                        candidate = controls / f"settings-{index}.json"
+                        isolated_env = isolated_environments[index]
                         run_env = {**bootstrap_env, **isolated_env}
                         launch_command = command
                         host_cwd = cwd
                         launcher_policy = policy
                         launcher_options = {"cwd": str(cwd)}
                         if wrapper is not None:
-                            target_environment = run_dir / "target-environment.json"
-                            fd = os.open(
-                                target_environment, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600
-                            )
-                            with os.fdopen(fd, "w", encoding="utf-8") as stream:
-                                json.dump(
-                                    {
-                                        "inherit": wrapper.environment.inherit,
-                                        "unset": wrapper.environment.unset,
-                                        "variables": wrapper.environment.variables,
-                                        "overrides": isolated_env,
-                                    },
-                                    stream,
-                                )
+                            target_environment = controls / f"target-environment-{index}.json"
                             launcher_options["target_environment_path"] = str(target_environment)
                             if launcher_policy is None:
                                 launcher_policy = SandboxPolicy(
@@ -461,9 +474,6 @@ async def validate_caller_settings(
                         if document is None:
                             args.extend(["doctor", "--help"])
                         else:
-                            candidate.write_text(
-                                json.dumps(document, allow_nan=False), encoding="utf-8"
-                            )
                             args.extend(["--settings", str(candidate), "doctor"])
                         stdout, stderr = await _run_doctor(
                             launch_command, args, cwd=host_cwd, env=run_env
