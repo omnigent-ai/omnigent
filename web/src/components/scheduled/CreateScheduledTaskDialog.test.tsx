@@ -2208,6 +2208,47 @@ describe("CreateScheduledTaskDialog submit", () => {
     expect(updateMutateAsync.mock.calls[0][0].input).not.toHaveProperty("hostId");
   });
 
+  it("keeps showing a task pinned to a host the list no longer has as pinned", async () => {
+    const hosts = vi.mocked(hostsHook.useHosts);
+    hosts.mockReturnValue({ data: undefined, isPending: true } as unknown as ReturnType<
+      typeof hostsHook.useHosts
+    >);
+    const task = scheduledTask({ hostId: "host_gone" });
+    const view = render(
+      <CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={task} />,
+    );
+    expect(screen.getByTestId("task-host-trigger")).toHaveTextContent("Loading hosts…");
+
+    hosts.mockReturnValue({
+      data: undefined,
+      isPending: false,
+      isError: true,
+    } as unknown as ReturnType<typeof hostsHook.useHosts>);
+    view.rerender(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={task} />);
+    expect(screen.getByTestId("task-host-trigger")).toHaveTextContent("Couldn't load hosts");
+
+    hosts.mockReturnValue({
+      data: [{ host_id: "host_1", name: "laptop", owner: "me", status: "online" }],
+      isPending: false,
+    } as unknown as ReturnType<typeof hostsHook.useHosts>);
+    view.rerender(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={task} />);
+    const hostTrigger = screen.getByTestId("task-host-trigger");
+    expect(hostTrigger).toHaveTextContent("Unavailable host");
+    expect(hostTrigger).not.toHaveTextContent("Most recently active host");
+
+    hosts.mockReturnValue({
+      data: [{ host_id: "host_1", name: "laptop", owner: "me", status: "online" }],
+      isPending: false,
+      isError: true,
+    } as unknown as ReturnType<typeof hostsHook.useHosts>);
+    view.rerender(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} editingTask={task} />);
+    expect(screen.getByTestId("task-host-trigger")).toHaveTextContent("Unavailable host");
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+
+    await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+    expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({ hostId: "host_gone" });
+  });
+
   it("shows Schedule inline after Trigger type", () => {
     render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} />, { expandAdvanced: false });
     const scheduleSection = screen.getByRole("button", { name: "Schedule" });
@@ -7458,6 +7499,18 @@ describe("creating an automation from a session", () => {
     expect(input).not.toHaveProperty("sessionMode");
     expect(input).not.toHaveProperty("executionTarget");
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith({ id: "st_new" }));
+  });
+
+  it("files the session's automation in the default project unless another is picked", async () => {
+    resolveOrCreateProjectId.mockResolvedValueOnce("proj_automation");
+    renderFromSession({ info: { scheduled_task_projects: true } });
+
+    expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("Omnigent Automation");
+    expect(await submit()).toMatchObject({
+      sourceSessionId: "conv_src",
+      projectId: "proj_automation",
+    });
+    expect(resolveOrCreateProjectId).toHaveBeenCalledWith("Omnigent Automation");
   });
 
   it.each<[string, Record<string, string>]>([

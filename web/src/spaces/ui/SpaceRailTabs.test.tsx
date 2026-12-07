@@ -4,12 +4,14 @@ import { createPortal } from "react-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { SERVER_INFO_OFFLINE_FALLBACK } from "@/lib/bootCapabilities";
+import { type OmnigentAnalyticsEvent, setOmnigentHostConfig } from "@/lib/host";
 import {
   exitSpaceRailFullScreen,
   noteSpaceFrameConnected,
   noteSpaceStartFailed,
   requestSpaceCreateSessionMenu,
   requestSpaceRailTab,
+  beginSpaceOpening,
   resetSpaceRailRequests,
   setFullScreenSpace,
   useSpaceRailRequest,
@@ -108,6 +110,7 @@ function Rail({
   onShow = showTab,
   onReveal,
   mobile = false,
+  panelOpen = true,
 }: {
   conversationId: string;
   readOnly?: boolean;
@@ -115,6 +118,7 @@ function Rail({
   onShow?: () => boolean | void;
   onReveal?: () => void;
   mobile?: boolean;
+  panelOpen?: boolean;
 }) {
   const [showing, setShowing] = useState(false);
   const [maximized, setMaximized] = useState(false);
@@ -133,6 +137,7 @@ function Rail({
       setKeptSidebar(Boolean(options?.keepSidebar));
     },
     mobile,
+    panelOpen,
   });
   return (
     <div>
@@ -239,6 +244,37 @@ describe("space tabs in a session's side panel", () => {
     await waitFor(() =>
       expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Report"),
     );
+  });
+
+  it("moves focus between the tabs with the arrow, Home and End keys, and pairs each tab with its panel", async () => {
+    renderWithSpaces(<Rail conversationId="conv_1" />);
+    const board = await screen.findByRole("tab", { name: "Board" });
+    const report = screen.getByRole("tab", { name: "Report" });
+    // One tab stop: the first tab while none is selected.
+    expect(board).toHaveAttribute("tabindex", "0");
+    expect(report).toHaveAttribute("tabindex", "-1");
+
+    board.focus();
+    fireEvent.keyDown(board, { key: "ArrowRight" });
+    expect(report).toHaveFocus();
+    // Arrows wrap around the strip.
+    fireEvent.keyDown(report, { key: "ArrowRight" });
+    expect(board).toHaveFocus();
+    fireEvent.keyDown(board, { key: "ArrowLeft" });
+    expect(report).toHaveFocus();
+    fireEvent.keyDown(report, { key: "Home" });
+    expect(board).toHaveFocus();
+    fireEvent.keyDown(board, { key: "End" });
+    expect(report).toHaveFocus();
+    // Moving focus does not select a tab; Enter or a click does.
+    expect(report).toHaveAttribute("aria-selected", "false");
+
+    fireEvent.click(report);
+    const panel = await screen.findByRole("tabpanel", { name: "Report" });
+    expect(report).toHaveAttribute("aria-controls", panel.id);
+    // The selected tab is the tab stop, so Tab returns to it.
+    expect(report).toHaveAttribute("tabindex", "0");
+    expect(board).toHaveAttribute("tabindex", "-1");
   });
 
   it("shows a space the URL names again when it is hidden here, without taking its actions", async () => {
@@ -451,6 +487,8 @@ describe("space tabs in a session's side panel", () => {
   it("leaves the session showing when the URL names a space the viewer can't read", async () => {
     vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
     vi.mocked(linkSpaceToSession).mockRejectedValue(new ApiError("Not found", 404, null));
+    // The opening screen for the space waits on the session showing it, which it never will.
+    beginSpaceOpening("9", "Unreadable");
     renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1?space=9" });
 
     await waitFor(() =>
@@ -460,6 +498,7 @@ describe("space tabs in a session's side panel", () => {
     );
     expect(screen.getByLabelText("full screen")).toHaveTextContent("no");
     expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("none");
+    await waitFor(() => expect(useSpaceRailRequest.getState().opening).toBeNull());
   });
 
   it("takes a request for its session once the tab exists, and opens the panel", async () => {
@@ -583,6 +622,56 @@ describe("space tabs in a session's side panel", () => {
 
     fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
     expect(drawer).toHaveAttribute("data-state", "closed");
+  });
+
+  it("reports a space page view once per opening of the phone drawer, and none while it is closed", async () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+    const spaceViews = () =>
+      events.filter((event) => event.type === "page_view" && event.pageId === "spaces.panel")
+        .length;
+    try {
+      renderWithSpaces(<Rail conversationId="conv_1" mobile />);
+      await screen.findByRole("tab", { name: "Board" });
+      expect(spaceViews()).toBe(0);
+
+      act(() => requestSpaceRailTab("conv_1", "space:1", { maximize: true }));
+      const drawer = await screen.findByTestId("space-panel-drawer");
+      await waitFor(() => expect(drawer).toHaveAttribute("data-state", "open"));
+      expect(spaceViews()).toBe(1);
+
+      fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
+      expect(drawer).toHaveAttribute("data-state", "closed");
+      expect(spaceViews()).toBe(1);
+    } finally {
+      setOmnigentHostConfig({});
+    }
+  });
+
+  it("reports a desktop space page view only while the panel is open on the space", async () => {
+    const events: OmnigentAnalyticsEvent[] = [];
+    setOmnigentHostConfig({ analytics: (event) => events.push(event) });
+    const spaceViews = () =>
+      events.filter((event) => event.type === "page_view" && event.pageId === "spaces.panel")
+        .length;
+    try {
+      // A session restored with its space tab selected, in a panel that is closed.
+      const { rerender } = renderWithSpaces(<Rail conversationId="conv_1" panelOpen={false} />);
+      await screen.findByRole("tab", { name: "Board" });
+      act(() => requestSpaceRailTab("conv_1", "space:1"));
+      await screen.findByText("shows Board");
+      expect(spaceViews()).toBe(0);
+
+      rerender(<Rail conversationId="conv_1" panelOpen />);
+      expect(spaceViews()).toBe(1);
+
+      rerender(<Rail conversationId="conv_1" panelOpen={false} />);
+      expect(spaceViews()).toBe(1);
+      rerender(<Rail conversationId="conv_1" panelOpen />);
+      expect(spaceViews()).toBe(2);
+    } finally {
+      setOmnigentHostConfig({});
+    }
   });
 
   it("keeps a full screen space full screen when the viewport narrows to a phone and widens back", async () => {
@@ -1255,6 +1344,8 @@ describe("the space beside New session", () => {
       queryClient,
     });
     expect(await screen.findByText("shows Board")).toBeInTheDocument();
+    // The opening screen is up while the space's frame is still on its way.
+    beginSpaceOpening("1", "Board");
 
     vi.mocked(getSpace).mockRejectedValue(new ApiError("Service unavailable", 503, null));
     await act(async () => {
@@ -1266,12 +1357,25 @@ describe("the space beside New session", () => {
     });
     expect(queryClient.getQueryState(spaceKey("1"))?.status).toBe("error");
     expect(screen.getByText("shows Board")).toBeInTheDocument();
+    // A transient failure keeps the opening screen where it is.
+    expect(useSpaceRailRequest.getState().opening).not.toBeNull();
 
     vi.mocked(getSpace).mockRejectedValue(new ApiError("Not found", 404, null));
     await act(async () => {
       await queryClient.refetchQueries();
     });
     await waitFor(() => expect(screen.queryByText("shows Board")).toBeNull());
+    expect(useSpaceRailRequest.getState().opening).toBeNull();
+  });
+
+  it("gives way to an opening screen when the session never shows the space", async () => {
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    // The session leaves its panel on another tab each time, so the space is never shown.
+    beginSpaceOpening(BOARD.id, "Board");
+    renderWithSpaces(<Rail conversationId="conv_1" onShow={() => false} />, {
+      path: `/c/conv_1?space=${BOARD.id}`,
+    });
+    await waitFor(() => expect(useSpaceRailRequest.getState().opening).toBeNull());
   });
 
   it("opens full screen when space code asks, and shows nothing without a space", async () => {

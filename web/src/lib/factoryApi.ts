@@ -4,6 +4,7 @@ import { authenticatedFetch } from "./identity";
 import { formatSessionCostUsd } from "./formatCost";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
+import type { Comment } from "@/hooks/useComments";
 
 /**
  * Whether the caller's `permission_level` may file, edit, comment on and move tickets:
@@ -34,16 +35,40 @@ export interface StageEdit {
   moves: Record<string, string>;
 }
 
+/** Stored profiles describe configuration, not the resolved sign-off policy for a ticket. */
+export interface FactoryWorkRules {
+  format: number;
+  kinds: {
+    id: string;
+    name: string;
+    file_by?: string;
+    start?: { instructions?: string };
+    land?: { owner?: FactoryLandingProfile | null; non_owner?: FactoryLandingProfile | null };
+  }[];
+}
+
+export interface FactoryLandingProfile {
+  allowed: boolean;
+  requires: string[];
+}
+
 /** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
 export interface FactorySettings {
+  /** Completion identity from the same normalized stage settings as the final-result read. */
+  stage_settings_fingerprint?: string;
   enabled: boolean;
   /** Older servers omit this: beta views must wait for explicit availability. */
   beta_available?: boolean;
+  /** Explicit deployment opt-in after all ticket writers preserve independent owners. */
+  ticket_owner_handoffs?: boolean;
   mandate: string;
   stages: { stages: FactoryStage[] };
   /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
   review_stage?: string | null;
   permission_level: number;
+  work_rules?: FactoryWorkRules;
+  /** Returned only to the project owner; absence does not mean no readers. */
+  board_readers?: string[];
   /** Whether this server filters tickets by owner; older servers omit it. */
   ticket_filters?: boolean;
   /**
@@ -102,6 +127,124 @@ export interface FactoryTelemetry {
   reasons: string[];
 }
 
+export type FactoryKpiValueStatus = "met" | "missed" | "no_data" | "unavailable" | "not_measured";
+
+export interface FactoryKpiValuePoint {
+  day: number;
+  value: number | null;
+}
+
+/** Values and target results are computed by the server for completed UTC days. */
+export interface FactoryKpiValue {
+  name: string;
+  why: string;
+  metric: string;
+  target: number | null;
+  direction: "at_least" | "at_most" | null;
+  not_measured_reason: string | null;
+  value: number | null;
+  sample_size: number | null;
+  status: FactoryKpiValueStatus;
+  unavailable_reason: string | null;
+  by_day: FactoryKpiValuePoint[];
+  trend: {
+    first_day: number;
+    last_day: number;
+    value: number | null;
+    sample_size: number | null;
+    status: FactoryKpiValueStatus;
+    by_day: FactoryKpiValuePoint[];
+  } | null;
+}
+
+export interface FactoryKpiValues {
+  revision: number | null;
+  readable?: boolean;
+  unreadable_reason?: string | null;
+  first_day: number;
+  last_day: number;
+  kpis: FactoryKpiValue[];
+  approximate: boolean;
+  approximation_reasons: string[];
+  partial: boolean;
+  skipped: number;
+  skipped_by_source: Record<string, number>;
+}
+
+export interface FactoryMergedPr {
+  v: 1;
+  url: string;
+  merged_at: number | null;
+  session_id: string | null;
+  ticket_ids: string[];
+  ticket_count: number;
+}
+
+export interface FactoryPrRefresh {
+  complete: boolean;
+  building?: boolean;
+  generation?: string | null;
+  refreshed_at?: number | null;
+  count?: number | null;
+  skipped_invalid_urls?: number | null;
+}
+
+export interface FactoryPrBuild extends FactoryPrRefresh {
+  building: boolean;
+  progress: { phase: string; sources_read: number } | null;
+}
+
+export interface FactoryMetricPage<T> {
+  items: T[];
+  next_cursor: string | null;
+  unreadable: number;
+}
+
+export interface FactoryMergedPrPage extends FactoryMetricPage<FactoryMergedPr> {
+  refresh: FactoryPrRefresh | null;
+}
+
+/** Caller-reported commit counts, independent of the merged-PR index. */
+export interface FactoryCommitLineStats {
+  v: 1;
+  sha: string;
+  added: number;
+  removed: number;
+  raw_added: number;
+  raw_removed: number;
+  files: number;
+}
+
+export const FACTORY_KPI_METRICS = {
+  merged_prs: { label: "Merged PRs", unit: "count" },
+  spend_usd: { label: "Spend", unit: "USD" },
+  tickets_shipped: { label: "Tickets shipped", unit: "count" },
+  rework_tickets: { label: "Rework tickets", unit: "count" },
+  time_to_merged_median_hours: { label: "Median time to merge", unit: "hours" },
+  time_to_merged_p90_hours: { label: "90th percentile time to merge", unit: "hours" },
+  changes_landed: { label: "Changes landed", unit: "count" },
+  daily_active_humans: { label: "Daily active people", unit: "count" },
+  spend_per_finished_ticket_usd: { label: "Spend per finished ticket", unit: "USD" },
+  none: { label: "Not measured yet", unit: "" },
+} as const;
+
+export interface FactoryKpi {
+  name: string;
+  metric: keyof typeof FACTORY_KPI_METRICS;
+  why: string;
+  target: number | null;
+  direction: "at_least" | "at_most" | null;
+  not_measured_reason: string | null;
+}
+
+/** Definitions only; measured values are provided separately. */
+export interface FactoryKpis {
+  revision: number | null;
+  kpis: FactoryKpi[];
+  readable?: boolean;
+  unreadable_reason?: string;
+}
+
 export interface TicketLabel {
   key: string;
   value: string;
@@ -128,12 +271,16 @@ export interface TicketAsk {
 
 export interface Ticket {
   id: string;
+  /** Optional display number; older servers omit it. */
+  number?: number | null;
   title: string;
   description: string;
   stage_id: string;
   labels: TicketLabel[];
   latest_update: string | null;
   requested_by: string | null;
+  /** Recorded responsibility, independent of requester; older servers omit it. */
+  owner_id?: string | null;
   comment_count: number;
   last_position: number;
   updated_at: number;
@@ -171,22 +318,35 @@ export interface TicketSession {
 }
 
 /**
- * One linked pull request's GitHub state as the viewer saw it: read when the ticket opens (reusing
+ * One linked pull request's state as the viewer saw it: read when the ticket opens (reusing
  * one from the last minute), when its page's links change, and when a chat over it closes. The
  * server may answer with its own read from the last minute, or five without a GitHub account.
  */
 export interface TicketPullRequestStatus {
   url: string;
+  availability?: "available";
   state: "OPEN" | "CLOSED" | "MERGED";
   is_draft: boolean;
   merge_state_status: string | null;
   /** False when GitHub wouldn't show the head commit's checks. */
   checks_supported?: boolean;
   checks: { failing: number; pending: number; total: number; partial?: boolean };
+  /** Public GitLab head pipeline; null means no pipeline summary was available. */
+  pipeline?: { status: string } | null;
 }
+
+export type TicketPullRequestRead =
+  | TicketPullRequestStatus
+  | {
+      url: string;
+      availability: "unavailable";
+      reason: "unsupported_host" | "inaccessible" | "rate_limited" | "timeout" | "provider_error";
+    };
 
 export interface TicketReadState {
   ticket_id: string;
+  last_position: number;
+  seen_position: number | null;
   unread: boolean;
 }
 
@@ -248,13 +408,27 @@ export const factoryKeys = {
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
+  highlightsRefusal: (projectId: string) => ["factory", projectId, "highlights-refused"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
+  ticketSpend: (projectId: string, ticketId: string, days: number) =>
+    ["factory", projectId, "ticket-spend", ticketId, days] as const,
   telemetry: (projectId: string, days: number) =>
     ["factory", projectId, "telemetry", days] as const,
+  kpiValues: (projectId: string, days: number) =>
+    ["factory", projectId, "kpi-values", days] as const,
+  kpiValuesAll: (projectId: string) => ["factory", projectId, "kpi-values"] as const,
+  kpiValuesRefusal: (projectId: string) => ["factory", projectId, "kpi-values-refusal"] as const,
+  mergedPrs: (projectId: string) => ["factory", projectId, "merged-prs"] as const,
+  prMetricsRefusal: (projectId: string) => ["factory", projectId, "pr-metrics-refusal"] as const,
+  lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
+  kpis: (projectId: string) => ["factory", projectId, "kpis"] as const,
+  kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
+  ticketOwnerReload: (projectId: string, ticketId: string) =>
+    ["factory", projectId, "ticket-owner-reload", ticketId] as const,
   /** The ticket's linked pull requests, under its `ticket` key. */
   ticketPullRequests: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId, "pull-requests"] as const,
@@ -263,6 +437,15 @@ export const factoryKeys = {
     ["factory", projectId, "pull-request-status", ticketId] as const,
   /** Every ticket's query, as a prefix of each `ticket` key. */
   tickets: (projectId: string) => ["factory", projectId, "ticket"] as const,
+  files: (projectId: string) => ["factory", projectId, "files"] as const,
+  fileList: (projectId: string) => ["factory", projectId, "files", "list"] as const,
+  savedLinksAvailable: (projectId: string) =>
+    ["factory", projectId, "files", "links-available"] as const,
+  folders: (projectId: string) => ["factory", projectId, "files", "folders"] as const,
+  file: (projectId: string, fileId: string) =>
+    ["factory", projectId, "files", "detail", fileId] as const,
+  ticketAttachments: (projectId: string, ticketId: string) =>
+    ["factory", projectId, "ticket", ticketId, "attachments"] as const,
 };
 
 /** One owner-managed Slack channel link for a Factory project. */
@@ -289,6 +472,16 @@ export function writeErrorMessage(error: unknown): string {
   return message;
 }
 
+/** Recognize generic unmatched routes without hiding resource-specific refusals. */
+export function factoryFilesUnsupported(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    error.status === 404 &&
+    ((error.code === null && error.message === "Not Found") ||
+      (error.code === "not_found" && error.message === "Not found"))
+  );
+}
+
 const PAGE = 50;
 
 function projectPath(projectId: string, rest = ""): string {
@@ -312,6 +505,8 @@ function query(
   return text ? `?${text}` : "";
 }
 
+export { request as factoryRequest };
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await authenticatedFetch(path, init);
   if (!res.ok) throw await apiErrorFromResponse(res);
@@ -326,6 +521,30 @@ function send<T>(path: string, method: string, body: unknown): Promise<T> {
   });
 }
 
+export interface TicketOwnerChange {
+  owner_id: string;
+  expected_owner_id: string | null;
+}
+
+export function reassignTicketOwner(
+  projectId: string,
+  ticketId: string,
+  change: TicketOwnerChange,
+): Promise<Ticket> {
+  return send(
+    projectPath(projectId, `/tickets/${encodeURIComponent(ticketId)}/owner`),
+    "POST",
+    change,
+  );
+}
+
+export function listTicketOwnerCandidates(
+  projectId: string,
+  after: string | null,
+): Promise<Page<{ user_id: string }>> {
+  return request(projectPath(projectId, `/tickets/owner-candidates${query({ after, limit: 50 })}`));
+}
+
 export function getFactorySettings(projectId: string): Promise<FactorySettings> {
   return request(projectPath(projectId, "/factory"));
 }
@@ -334,8 +553,112 @@ export function getFactorySpend(projectId: string, days: number): Promise<Factor
   return request(projectPath(projectId, `/factory/beta/spend${query({ days })}`));
 }
 
+/** One ticket's allocated share of a completed snapshot, never linked-session lifetime spend. */
+export interface FactoryTicketSpendSnapshot {
+  generation: string;
+  ticket_id: string;
+  micros: number | null;
+  first_day: number;
+  last_day: number;
+  as_of: number;
+  partial: boolean;
+  skipped: number;
+  page_skipped: number;
+  approximate: true;
+  approximation_reasons: string[];
+  limitations: string;
+}
+
+export function getFactoryTicketSpend(
+  projectId: string,
+  ticketId: string,
+  days: number,
+): Promise<FactoryTicketSpendSnapshot> {
+  return request(
+    projectPath(
+      projectId,
+      `/factory/beta/spend/attribution/tickets/${encodeURIComponent(ticketId)}${query({ days })}`,
+    ),
+  );
+}
+
 export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
   return request(projectPath(projectId, `/telemetry${query({ days })}`));
+}
+
+export function getFactoryKpiValues(
+  projectId: string,
+  days: number,
+  signal?: AbortSignal,
+): Promise<FactoryKpiValues> {
+  return request(projectPath(projectId, `/kpis/values${query({ days })}`), { signal });
+}
+
+export function listFactoryMergedPrs(
+  projectId: string,
+  after: string | null = null,
+  signal?: AbortSignal,
+): Promise<FactoryMergedPrPage> {
+  return request(
+    projectPath(projectId, `/factory/beta/merged-prs${query({ after, limit: PAGE })}`),
+    {
+      signal,
+    },
+  );
+}
+
+export function rebuildFactoryMergedPrs(projectId: string): Promise<FactoryPrBuild> {
+  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), { method: "POST" });
+}
+
+export function listFactoryLineStats(
+  projectId: string,
+  after: string | null = null,
+  signal?: AbortSignal,
+): Promise<FactoryMetricPage<FactoryCommitLineStats>> {
+  return request(
+    projectPath(projectId, `/factory/beta/line-stats${query({ after, limit: PAGE })}`),
+    {
+      signal,
+    },
+  );
+}
+
+export function getFactoryKpis(projectId: string): Promise<FactoryKpis> {
+  return request(projectPath(projectId, "/kpis"));
+}
+
+/** Append a revision only if nobody has changed the definitions since this edit began. */
+export async function setFactoryKpis(
+  projectId: string,
+  kpis: FactoryKpi[],
+  baseRevision: number,
+): Promise<FactoryKpis> {
+  const res = await authenticatedFetch(projectPath(projectId, "/kpis"), {
+    method: "PUT",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ kpis, base_revision: baseRevision }),
+  });
+  if (!res.ok) {
+    // KPI form validation uses FastAPI's structured detail rather than an error envelope.
+    if (res.status === 422) {
+      const body = (await res
+        .clone()
+        .json()
+        .catch(() => null)) as {
+        detail?: { msg?: unknown }[];
+      } | null;
+      if (Array.isArray(body?.detail)) {
+        const message = body.detail
+          .map((issue) => issue?.msg)
+          .filter((item) => typeof item === "string")
+          .join(" ");
+        if (message) throw new ApiError(message, res.status, null);
+      }
+    }
+    throw await apiErrorFromResponse(res);
+  }
+  return (await res.json()) as FactoryKpis;
 }
 
 /** The owner's opt-in state; an off or unavailable Factory project reads as absent. */
@@ -502,7 +825,7 @@ export function getTicketPullRequestStatuses(
   projectId: string,
   ticketId: string,
   after: string | null = null,
-): Promise<{ data: TicketPullRequestStatus[] }> {
+): Promise<{ data: TicketPullRequestRead[] }> {
   return request(ticketPath(projectId, ticketId, `/pull-requests/status${query({ after })}`));
 }
 
@@ -632,6 +955,8 @@ export interface ProjectIdentity {
 export interface IdentityPage extends Page<ProjectIdentity> {
   router_identity_id: string | null;
   reviewer_identity_id?: string | null;
+  /** Ordered reviewers; older servers expose only `reviewer_identity_id`. */
+  reviewer_identity_ids?: string[];
 }
 
 /** A change to an identity; `session_overrides` replaces the whole overlay. */
@@ -668,10 +993,14 @@ function identityPath(projectId: string, identityId: string, rest = ""): string 
   return projectPath(projectId, `/identities/${encodeURIComponent(identityId)}${rest}`);
 }
 
-/** The project's identities, oldest first; one page holds them all. */
-export async function listIdentities(projectId: string): Promise<IdentityPage> {
+/** One bounded page of project identities, oldest first, with optional cancellation. */
+export async function listIdentities(
+  projectId: string,
+  { after = null, signal }: { after?: string | null; signal?: AbortSignal } = {},
+): Promise<IdentityPage> {
   const page = await request<IdentityPage>(
-    projectPath(projectId, `/identities${query({ limit: IDENTITY_PAGE })}`),
+    projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
+    { signal },
   );
   return { ...page, data: page.data.map(normalizeIdentity) };
 }
@@ -772,6 +1101,17 @@ export function setFactoryReviewer(
   return send(projectPath(projectId, "/factory/reviewer"), "PUT", { identity_id: identityId });
 }
 
+/** The server permits at most five reviewers, with review-stage work sent to the first. */
+export const FACTORY_REVIEWERS_MAX = 5;
+
+/** Only the owner, in person, may choose the ordered reviewers; an empty list means owner only. */
+export function setFactoryReviewers(
+  projectId: string,
+  identityIds: readonly string[],
+): Promise<{ identity_id: string | null; identity_ids: string[] }> {
+  return send(projectPath(projectId, "/factory/reviewer"), "PUT", { identity_ids: identityIds });
+}
+
 /** Most labels a ticket holds; the server refuses more. */
 export const TICKET_LABELS_MAX = 20;
 
@@ -787,4 +1127,179 @@ export function listRelatedTickets(
 /** Choose the stage whose tickets go to the Reviewer (the owner, in person). */
 export function setReviewStage(projectId: string, stageId: string): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { review_stage: stageId });
+}
+
+/** Files and ticket attachments share the project's authorized content endpoint. */
+export interface ProjectFile {
+  id: string;
+  filename: string;
+  title: string;
+  description: string;
+  kind: "upload" | "artifact";
+  type?: "file" | "link";
+  link_url?: string | null;
+  content_type: string;
+  bytes: number;
+  ticket_id: string | null;
+  user_id: string | null;
+  session_id: string | null;
+  folder: string;
+  created_at: number;
+  url: string;
+}
+
+export interface ProjectFolder {
+  path: string;
+  created_at: number;
+}
+
+/** Output history remains after a file is deleted. */
+export interface TicketAttachment {
+  event_id: string;
+  position: number;
+  user_id: string | null;
+  session_id: string | null;
+  created_at: number;
+  output: {
+    file_id?: string;
+    filename?: string;
+    title?: string;
+    description?: string;
+    kind?: "upload" | "artifact";
+    content_type?: string;
+  };
+  file: ProjectFile | null;
+}
+
+function filePath(projectId: string, fileId: string, rest = "") {
+  return projectPath(projectId, `/files/${encodeURIComponent(fileId)}${rest}`);
+}
+
+export function listProjectFiles(
+  projectId: string,
+  after: string | null,
+): Promise<Page<ProjectFile>> {
+  return request(projectPath(projectId, `/files${query({ after, limit: PAGE })}`));
+}
+
+export function listProjectFolders(
+  projectId: string,
+  after: string | null,
+): Promise<Page<ProjectFolder>> {
+  return request(projectPath(projectId, `/files/folders${query({ after, limit: PAGE })}`));
+}
+
+export function getProjectFile(projectId: string, fileId: string): Promise<ProjectFile> {
+  return request(filePath(projectId, fileId));
+}
+
+export function listTicketAttachments(
+  projectId: string,
+  ticketId: string,
+  after: string | null,
+): Promise<Page<TicketAttachment>> {
+  return request(ticketPath(projectId, ticketId, `/attachments${query({ after, limit: PAGE })}`));
+}
+
+export function uploadProjectFile(
+  projectId: string,
+  file: File,
+  folder = "",
+  ticketId?: string,
+  signal?: AbortSignal,
+): Promise<ProjectFile> {
+  const body = new FormData();
+  body.append("file", file);
+  body.append("folder", folder);
+  return request(
+    ticketId ? ticketPath(projectId, ticketId, "/attachments") : projectPath(projectId, "/files"),
+    { method: "POST", body, signal },
+  );
+}
+
+export interface ProjectLinkFields {
+  title: string;
+  link_url: string;
+  description: string;
+}
+
+export function saveProjectLink(
+  projectId: string,
+  fields: ProjectLinkFields & { folder?: string; ticket_id?: string },
+): Promise<ProjectFile> {
+  return send(projectPath(projectId, "/files/links"), "POST", fields);
+}
+
+export function updateProjectLink(
+  projectId: string,
+  fileId: string,
+  fields: ProjectLinkFields,
+): Promise<ProjectFile> {
+  return send(filePath(projectId, fileId, "/link"), "PATCH", fields);
+}
+
+export function moveProjectFile(
+  projectId: string,
+  fileId: string,
+  folder: string,
+): Promise<ProjectFile> {
+  return send(filePath(projectId, fileId), "PATCH", { folder });
+}
+
+export function deleteProjectFile(projectId: string, fileId: string): Promise<unknown> {
+  return request(filePath(projectId, fileId), { method: "DELETE" });
+}
+
+export function createProjectFolder(projectId: string, path: string): Promise<ProjectFolder> {
+  return send(projectPath(projectId, "/files/folders"), "POST", { path });
+}
+
+export function deleteProjectFolder(projectId: string, path: string): Promise<unknown> {
+  return request(projectPath(projectId, `/files/folders${query({ path })}`), { method: "DELETE" });
+}
+
+export function listProjectFileComments(
+  projectId: string,
+  fileId: string,
+  after: string | null,
+): Promise<Page<Comment>> {
+  return request(filePath(projectId, fileId, `/comments${query({ after, limit: PAGE })}`));
+}
+
+export function addProjectFileComment(
+  projectId: string,
+  fileId: string,
+  comment: Pick<Comment, "body" | "start_index" | "end_index" | "anchor_content">,
+): Promise<Comment> {
+  return send(filePath(projectId, fileId, "/comments"), "POST", comment);
+}
+
+export function updateProjectFileComment(
+  projectId: string,
+  fileId: string,
+  commentId: string,
+  edit: { body?: string; status?: Comment["status"] },
+): Promise<Comment> {
+  return send(
+    filePath(projectId, fileId, `/comments/${encodeURIComponent(commentId)}`),
+    "PATCH",
+    edit,
+  );
+}
+
+export function deleteProjectFileComment(
+  projectId: string,
+  fileId: string,
+  commentId: string,
+): Promise<unknown> {
+  return request(filePath(projectId, fileId, `/comments/${encodeURIComponent(commentId)}`), {
+    method: "DELETE",
+  });
+}
+
+/** Use the returned Factory URL so permissions and project lifecycle checks remain in force. */
+export async function readProjectFileContent(url: string, signal?: AbortSignal): Promise<Blob> {
+  const response = await authenticatedFetch(url, { signal });
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.blob();
 }

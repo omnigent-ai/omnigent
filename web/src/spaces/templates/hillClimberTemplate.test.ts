@@ -547,6 +547,8 @@ describe("hill climber template", () => {
       expect(plan).toBeDefined();
       expect(plan?.open).toBe(false);
       expect(plan?.contains(card())).toBe(false);
+      // The collapsed plan takes the plan card's heading style, as the open plan does.
+      expect(plan?.classList.contains("plan-card")).toBe(true);
       expect(card()?.nextElementSibling?.contains(plan ?? null)).toBe(true);
       expect(card()?.querySelector("button")).toBeNull();
     },

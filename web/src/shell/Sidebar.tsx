@@ -25,6 +25,7 @@ import { GridDropTargets, SPLIT_EDGES, type GridDropTarget } from "@/grid/GridDr
 import { gridSessionIds, splitGrid } from "@/grid/gridLayout";
 import { getCurrentUserId } from "@/lib/identity";
 import { withBasePath } from "@/lib/basePath";
+import { attachBrowserView, detachBrowserViews } from "@/lib/browserViewAttachment";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
 import { switchSessionBeforeNavigate } from "@/lib/warmSessionSwitch";
 import { PinCapacityContext, SidebarConfigContext } from "@/lib/sidebarConfig";
@@ -1112,11 +1113,11 @@ function SidebarImpl({
     const bridge = window as unknown as {
       omnigentDesktop?: { browserSetActive?: (id: string | null) => Promise<unknown> };
     };
-    const setActive = bridge.omnigentDesktop?.browserSetActive;
+    const canSetActive = bridge.omnigentDesktop?.browserSetActive !== undefined;
     const viewId = document
       .querySelector("[data-native-browser-view]")
       ?.getAttribute("data-native-browser-view");
-    if (!setActive || !viewId) return;
+    if (!canSetActive || !viewId) return;
     const replay = new window.MouseEvent("click", event.nativeEvent);
     event.preventDefault();
     event.stopPropagation();
@@ -1139,7 +1140,7 @@ function SidebarImpl({
                 .querySelector("[data-native-browser-view]")
                 ?.getAttribute("data-native-browser-view") === viewId
             )
-              return setActive(viewId);
+              return attachBrowserView(viewId);
             return undefined;
           })
           .catch((error) => console.warn("[Sidebar] native browser restore failed:", error));
@@ -1154,7 +1155,7 @@ function SidebarImpl({
         resolve();
       };
       void Promise.resolve()
-        .then(() => setActive(null))
+        .then(() => detachBrowserViews())
         .then(finish, (error) => {
           console.warn("[Sidebar] native browser detach failed:", error);
           finish();
@@ -1233,7 +1234,11 @@ function SidebarImpl({
     () => pinnedFamilyRows.filter(isPinOrderUnit),
     [pinnedFamilyRows],
   );
-  const pinnedFilterHonored = pinnedData?.filterHonored ?? false;
+  // A partial pinned result (one scope failed — see `fetchPinnedConversations`)
+  // must not trigger the one-time localStorage migration or pin reorder: both
+  // act on the full pin set, which is still missing a scope. The query keeps
+  // refetching while partial, so these re-enable once it completes.
+  const pinnedFilterHonored = (pinnedData?.filterHonored ?? false) && !pinnedData?.partial;
   // Membership is the union of the server's pinned rows and any pins still in
   // the legacy localStorage key — so a not-yet-migrated pin (server too old, or
   // a migration write that hasn't landed) keeps showing in the Pinned section
@@ -2125,6 +2130,11 @@ function ProjectFolder({
   // Each expansion, archive switch or re-sort restarts the page count and auto-load
   // budget; when paginated, the open session is never left hidden.
   const listScope = JSON.stringify([expanded, archived, sortBy]);
+  // A collapsed family's nested sessions stay with its head without counting toward a page.
+  const isListed = useMemo(() => {
+    const listed = new Set(orderSessionFamilies(conversations, collapsedFamilies));
+    return (row: Conversation) => listed.has(row);
+  }, [conversations, collapsedFamilies]);
   const display = useSidebarDisplayPagination(
     conversations,
     listScope,
@@ -2132,6 +2142,7 @@ function ProjectFolder({
     query.hasNextPage,
     query.fetchNextPage,
     expanded ? conversations.findIndex((c) => c.id === activeConversationId) : -1,
+    isListed,
   );
   const visibleCount = display.rows.length;
   // The project-scoped composer lists a ghost row at the top of the folder, as a
@@ -2161,12 +2172,15 @@ function ProjectFolder({
   useLayoutEffect(() => {
     const from = growFrom.current;
     growFrom.current = null;
-    if (from && listRef.current && visibleCount > from.count) {
+    if (from && listRef.current && listRef.current.childElementCount > from.count) {
       slideOpenAppendedRows(listRef.current, from.height, from.count);
     }
   }, [visibleCount]);
   const showMore = () => {
-    growFrom.current = { height: listRef.current?.offsetHeight ?? 0, count: visibleCount };
+    growFrom.current = {
+      height: listRef.current?.offsetHeight ?? 0,
+      count: listRef.current?.childElementCount ?? 0,
+    };
     return display.loadMore();
   };
   const states = useSessionBadgeStates(conversations);

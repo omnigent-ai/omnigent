@@ -24,13 +24,10 @@ def frozen_policy_caches(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep policy ages and cache expiry on the same fixed clock in fresh caches."""
     clock = SimpleNamespace(monotonic=lambda: 100.0)
     monkeypatch.setattr(builder, "time", clock)
-    for name, maxsize in (
-        ("_DEFAULT_POLICY_SPECS_CACHE", 256),
-        ("_SESSION_POLICY_SPECS_CACHE", 4096),
-    ):
+    for name in ("_DEFAULT_POLICY_SPECS_CACHE", "_SESSION_POLICY_SPECS_CACHE"):
         factory = partial(
             cachetools.TTLCache,
-            maxsize=maxsize,
+            maxsize=getattr(builder, name)._backing.maxsize,
             ttl=builder._POLICY_SPECS_CACHE_TTL_S,
             timer=clock.monotonic,
         )

@@ -70,7 +70,7 @@ export interface PullRequestCommentActionsInput {
   edit?: CommentEditActions | null;
   /** Opens the comment's conversation in Changes, where the page offers it. */
   showInChanges?: (() => void) | null;
-  /** Add Reaction… and Check Again, where the comment's read carries reactions. */
+  /** Add reaction… and Check again, where the comment's read carries reactions. */
   reactions?: CommentReactionActions | null;
 }
 
@@ -152,7 +152,7 @@ export function usePullRequestCommentActions(
 }
 
 /**
- * A review comment's actions, shared by every view of a thread: Quote Reply goes to the
+ * A review comment's actions, shared by every view of a thread: Quote reply goes to the
  * thread's reply box where replying is allowed; a hidden comment can't be quoted.
  */
 export function useReviewCommentActions(
@@ -182,7 +182,7 @@ export function useReviewCommentActions(
   });
 }
 
-/** A conversation comment's actions: Quote Reply goes to the PR's own comment box, if offered. */
+/** A conversation comment's actions: Quote reply goes to the PR's own comment box, if offered. */
 export function useConversationCommentActions(
   comment: PullRequestComment,
   context: Pick<ReviewThreadContext, "conversationId" | "prUrl" | "canComment">,
@@ -265,7 +265,7 @@ export interface PullRequestCommentCard {
   cardRef: RefObject<HTMLElement | null>;
   /** Opens the comment on GitHub, where it has a link of its own. */
   openOnGitHub?: () => void;
-  /** Its reactions and their picker, which Add Reaction… opens. */
+  /** Its reactions and their picker, which Add reaction… opens. */
   reactions: CommentReactionsCard;
 }
 
@@ -437,7 +437,7 @@ export function PullRequestCommentMenu({
               key={row.definition.id}
               disabled={!!row.disabledReason}
               variant={row.definition.destructive ? "destructive" : "default"}
-              // Quote Reply and Edit put the caret in their box once the menu is closed and can't
+              // Quote reply and Edit put the caret in their box once the menu is closed and can't
               // take it back; Delete…'s dialog returns focus to this ⋯ when it closes.
               onSelect={() =>
                 row.definition.movesFocus

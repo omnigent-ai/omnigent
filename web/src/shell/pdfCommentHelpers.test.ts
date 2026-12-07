@@ -28,6 +28,13 @@ function makeComment(overrides: Partial<Comment> = {}): Comment {
 }
 
 describe("encodePdfAnchor / decodePdfAnchor", () => {
+  it("accepts finite PDF geometry that extends outside the page box", () => {
+    const selection = encodePdfAnchor(1, [{ x: -0.01, y: 0.2, w: 1.02, h: 0.04 }], "Quote");
+    expect(decodePdfAnchor(selection.anchor_content)?.rects).toEqual([
+      { x: -0.01, y: 0.2, w: 1.02, h: 0.04 },
+    ]);
+  });
+
   const rects = [{ x: 0.1, y: 0.2, w: 0.3, h: 0.04 }];
 
   it("round-trips page, rects, and text", () => {
@@ -44,9 +51,36 @@ describe("encodePdfAnchor / decodePdfAnchor", () => {
     const sel = encodePdfAnchor(1, rects, "Hi");
     expect(sel.end_index).toBeGreaterThan(sel.start_index);
   });
+
+  it.each([
+    "[redacted]",
+    "{}",
+    "null",
+    '{"page":0,"text":"quote","rects":[{"x":0,"y":0,"w":1,"h":1}]}',
+    '{"page":1.5,"text":"quote","rects":[{"x":0,"y":0,"w":1,"h":1}]}',
+    '{"page":1,"text":7,"rects":[{"x":0,"y":0,"w":1,"h":1}]}',
+    '{"page":1,"text":"quote"}',
+    '{"page":1,"text":"quote","rects":{}}',
+    '{"page":1,"text":"quote","rects":[null]}',
+    '{"page":1,"text":"quote","rects":[{"x":0,"y":0,"w":"bad","h":1}]}',
+    '{"page":1,"text":"quote","rects":[{"x":1e309,"y":0,"w":1,"h":1}]}',
+  ])("ignores invalid or redacted PDF geometry: %s", (payload) => {
+    const anchor = PDF_ANCHOR_PREFIX + payload;
+    expect(decodePdfAnchor(anchor)).toBeNull();
+    const comment = makeComment({ anchor_content: anchor, start_index: 20, end_index: 30 });
+    expect(highlightRectsForPage(1, [comment], null)).toEqual([]);
+  });
 });
 
 describe("displayAnchorContent", () => {
+  it("keeps readable PDF text when scanned geometry is missing and hides internal payloads", () => {
+    expect(displayAnchorContent('__pdf__{"page":1,"text":"Readable quote"}')).toBe(
+      "Readable quote",
+    );
+    expect(displayAnchorContent("__pdf__[redacted]")).toBe("");
+    expect(displayAnchorContent("__pdf__null")).toBe("");
+  });
+
   it("returns the selected text for PDF anchors", () => {
     const sel = encodePdfAnchor(1, [{ x: 0, y: 0, w: 1, h: 0.1 }], "Hello");
     expect(displayAnchorContent(sel.anchor_content)).toBe("Hello");

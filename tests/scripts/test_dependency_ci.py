@@ -855,6 +855,15 @@ def test_workflows_connect_selection_to_jobs():
         # Job conditions run before GitHub expands (and rejects) an empty matrix.
         assert job.get("if") == "needs.setup.outputs.matrix != '{\"include\":[]}'"
         assert job["strategy"]["matrix"] == "${{ fromJSON(needs.setup.outputs.matrix) }}"
+    for name in ("stores-postgres", "stores-mysql"):
+        commands = [
+            step["run"]
+            for step in workflows["ci"]["jobs"][name]["steps"]
+            if "pytest" in step.get("run", "")
+        ]
+        assert len(commands) == 1
+        for path in ("tests/factory/test_beta_*.py", "tests/factory/test_mysql_index_hints.py"):
+            assert path in commands[0].split(), (name, path)
     assert workflows["ci"]["jobs"]["scope"]["name"] == "CI coverage scope"
     assert workflows["e2e"]["jobs"]["setup"]["name"] == "E2E coverage scope"
     assert workflows["e2e-ui"]["jobs"]["setup"]["name"] == "UI coverage scope"

@@ -14,6 +14,8 @@ journey runs on its own server and host, with ``workspace_api_server_access`` on
 reads go through the workspace API; there, Files shows a chain of only-child folders as one row
 before any of them is opened. A reopened shell tab says it's connecting until the session
 lists its shell, then shows its terminal.
+
+A tab's Switch app, from its menu or ⌘K, closes it and shows a New tab in its spot.
 """
 
 from __future__ import annotations
@@ -23,7 +25,7 @@ import re
 import shutil
 import subprocess
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -263,6 +265,55 @@ def test_tabs_sidebar_files_history_and_pull_request(
     bodies = _script_bodies(page, scripts).values()
     for marker in _TABS_CODE_MARKERS:
         assert any(marker in body for body in bodies), marker
+
+
+def test_switch_app_puts_a_new_tab_in_the_tabs_place(
+    page: Page, workspace_session: tuple[str, str], tmp_path: Path
+) -> None:
+    """A tab's menu and ⌘K's Switch app close the tab and show a New tab in its spot; Reopen
+    closed tab's chord brings the closed tab back, and an app picked on the New tab opens there."""
+    base_url, session_id = workspace_session
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Files")
+    file_row = sidebar.get_by_role("treeitem", name=re.compile(re.escape(_FILE)))
+    expect(file_row).to_be_visible(timeout=30_000)
+    selected = sidebar.locator('[data-workspace-tab-id][aria-selected="true"]')
+    files_tab = selected.get_attribute("data-workspace-tab-id") or ""
+    files_spot = selected.get_attribute("data-workspace-tab-index") or ""
+    picker = sidebar.get_by_role("combobox", name="Open an app in this tab")
+
+    # From the tab's own menu: a New tab shows in the Files tab's spot.
+    selected.click(button="right")
+    switch_app = page.get_by_role("menuitem", name="Switch app", exact=True)
+    expect(switch_app).to_be_visible(timeout=10_000)
+    page.screenshot(path=str(tmp_path / "switch-app-menu.png"), animations="disabled")
+    switch_app.click()
+    expect(picker).to_be_visible(timeout=10_000)
+    expect(sidebar.locator(f'[data-workspace-tab-id="{files_tab}"]')).to_have_count(0)
+    expect(selected).to_have_attribute("data-workspace-tab-index", files_spot)
+    page.screenshot(path=str(tmp_path / "switch-app.png"), animations="disabled")
+
+    # Reopen closed tab's chord brings the Files tab back.
+    page.keyboard.press("ControlOrMeta+Alt+Shift+KeyT")
+    expect(file_row).to_be_visible(timeout=30_000)
+    expect(picker).to_have_count(0)
+
+    # ⌘K's row does the same, and Files picked on the New tab opens in that tab.
+    page.keyboard.press("ControlOrMeta+k")
+    palette = page.get_by_test_id("command-palette-input")
+    expect(palette).to_be_focused(timeout=10_000)
+    palette.fill("Switch app")
+    page.get_by_role("option", name=re.compile("^Switch app in workspace tab")).click()
+    expect(picker).to_be_visible(timeout=10_000)
+    new_tab = selected.get_attribute("data-workspace-tab-id") or ""
+    # The app's card, not the Recent row for the same page.
+    sidebar.get_by_role("option", name=re.compile(r"^Files Browse")).click()
+    expect(file_row).to_be_visible(timeout=30_000)
+    expect(selected).to_have_attribute("data-workspace-tab-id", new_tab)
 
 
 def test_all_tabs_groups_the_tabs_and_closes_them_by_row_and_by_group(
@@ -588,6 +639,15 @@ def git_session(built_spa: None, tmp_path: Path) -> Iterator[tuple[str, str]]:
     ``main`` has one commit, tagged ``v1.0``, and is ``origin``'s default branch;
     ``feature`` adds two more, the last with the longer file.
     """
+    with git_session_on_host(tmp_path) as session:
+        yield session
+
+
+@contextlib.contextmanager
+def git_session_on_host(
+    tmp_path: Path, host_env: Mapping[str, str | None] | None = None
+) -> Iterator[tuple[str, str]]:
+    """:func:`git_session`'s session, with ``host_env`` added to the host's environment."""
     repository = tmp_path / "repository"
     repository.mkdir()
     origin = tmp_path / "origin.git"
@@ -616,7 +676,7 @@ def git_session(built_spa: None, tmp_path: Path) -> Iterator[tuple[str, str]]:
         server_runner(tmp_path / "stack", server_env=server_env) as stack,
         httpx.Client(base_url=stack.base_url, timeout=60.0, trust_env=False) as client,
     ):
-        stack.start_host()
+        stack.start_host(env=host_env)
         agents = client.get("/v1/agents", params={"limit": 100})
         agents.raise_for_status()
         # An SDK agent needs no CLI on the host, and no turn runs here.

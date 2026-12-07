@@ -620,6 +620,41 @@ def register_resource_routes(
                 tmux_allow_passthrough=bool(spec.get("tmux_allow_passthrough", False)),
                 tmux_start_on_attach=bool(spec.get("tmux_start_on_attach", False)),
             )
+        prepare_settings = None
+        settings_start = body.get("claude_settings_args_start")
+        settings_command = body.get("claude_settings_command")
+        if body.get("bridge_inject_dir") and settings_start is not None:
+            if (
+                type(settings_start) is not int
+                or not 0 <= settings_start <= len(env_spec.args)
+                or list(env_spec.args) != spec.get("args", [])
+                or env_spec.command != spec.get("command", "bash")
+                or (
+                    settings_command is not None
+                    and (not isinstance(settings_command, str) or not settings_command)
+                )
+            ):
+                raise OmnigentError(
+                    "Invalid Claude settings argument boundary", code=ErrorCode.INVALID_INPUT
+                )
+
+            async def prepare_settings(instance: TerminalInstance) -> None:
+                from omnigent.harnesses.claude_native.bridge import bridge_dir_for_bridge_id
+                from omnigent.harnesses.claude_native.caller_settings import (
+                    prepare_claude_caller_settings,
+                )
+                from omnigent.runner.identity import (
+                    runner_mcp_disabled_servers_active_harnesses,
+                )
+
+                await prepare_claude_caller_settings(
+                    instance,
+                    bridge_dir=bridge_dir_for_bridge_id(bridge_id),
+                    args_start=settings_start,
+                    active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+                    selected_command=settings_command,
+                )
+
         bridge_inject = bool(body.get("bridge_inject_dir"))
         bridge_id = session_id
         # Set only when this launch installed the relay, so a failure rolls
@@ -654,6 +689,7 @@ def register_resource_routes(
                 sandbox_override=sandbox_override,
                 parent_os_env=agent_os_env,
                 resource_role=(CLAUDE_NATIVE_TERMINAL_ROLE if bridge_inject else None),
+                **({"prepare_terminal": prepare_settings} if prepare_settings is not None else {}),
             )
         except RuntimeError as exc:
             if launched_relay is not None:
@@ -667,6 +703,11 @@ def register_resource_routes(
                     }
                 },
             )
+
+        except (Exception, asyncio.CancelledError):
+            if launched_relay is not None:
+                _discard_comment_relay(session_id, launched_relay)
+            raise
 
         if bridge_inject:
             _publish_tmux_target_for_bridge(

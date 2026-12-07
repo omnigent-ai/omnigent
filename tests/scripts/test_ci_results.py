@@ -60,14 +60,22 @@ def full_needs(suite):
 
 
 @pytest.mark.parametrize(
-    "suite,job",
-    [("ci", job) for job in CI_JOBS]
-    + [("ui", job) for job in UI_JOBS]
-    + [("web", "web-test"), ("web", "ios"), ("docker", "build")],
+    "suite,job,profile",
+    [("ci", job, "full") for job in CI_JOBS]
+    + [("ci", job, "beta-only") for job in ("stores-postgres", "stores-mysql")]
+    + [("ui", job, "full") for job in UI_JOBS]
+    + [("web", "web-test", "full"), ("web", "ios", "full"), ("docker", "build", "full")],
 )
 @pytest.mark.parametrize("result", ["skipped", "failure", "cancelled", "missing"])
-def test_selected_consumer_must_succeed(suite, job, result):
+def test_selected_consumer_must_succeed(suite, job, profile, result):
     needs = full_needs(suite)
+    if profile == "beta-only":
+        needs["scope"]["outputs"] = {
+            key: str(key == "beta_database").lower() for key in needs["scope"]["outputs"]
+        }
+        for consumer in CI_JOBS:
+            if consumer not in {"stores-postgres", "stores-mysql"}:
+                needs[consumer]["result"] = "skipped"
     if result == "missing":
         del needs[job]
     else:
@@ -193,19 +201,3 @@ def test_web_vitest_shards_are_required_on_pull_requests(event, web, shard, draf
     assert (process.returncode == 0) == ok, process.stdout + process.stderr
     if not ok:
         assert "web-vitest" in process.stdout
-
-
-@pytest.mark.parametrize("job", ["stores-postgres", "stores-mysql"])
-@pytest.mark.parametrize("result", ["skipped", "failure", "cancelled", "missing"])
-def test_beta_only_runs_require_postgres_and_mysql(job, result):
-    needs = full_needs("ci")
-    needs["scope"]["outputs"]["database"] = "false"
-    needs["scope"]["outputs"]["beta_database"] = "true"
-    needs["stores-cockroachdb"]["result"] = "skipped"
-    if result == "missing":
-        del needs[job]
-    else:
-        needs[job]["result"] = result
-    process = run_result("ci", needs)
-    assert process.returncode == 1
-    assert job in process.stdout
