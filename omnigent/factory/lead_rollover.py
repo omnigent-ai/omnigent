@@ -220,7 +220,9 @@ class LeadRollover:
 
             loop.call_soon_threadsafe(schedule)
 
-        self._stop = self.factory.on_turn_end(ended, enabled=enabled, local=True)
+        self._stop = self.factory.on_turn_end(
+            ended, enabled=enabled, local=True, eligible=self.factory.background_enabled
+        )
 
     async def stop(self) -> None:
         if self._stop_delivery is not None:

@@ -3834,7 +3834,9 @@ async def test_role_handoff_is_only_executable_after_binding(
         "deleted-predecessor",
         "next-touch",
         "next-touch-http",
+        "next-touch-routed",
         "overflow",
+        "dispatch-failed",
         "disabled",
         "http",
         "off",
@@ -4080,6 +4082,26 @@ async def test_lead_rollover_crash_and_delivery_contract(
             assert store.get_conversation(active).host_id == placement_host
         return
     if phase in {"off", "background-off", "http", "disabled"}:
+        if phase in {"off", "background-off"}:
+            # Real registration must not let capture read before the deployment gates.
+            factory.start_beta_hooks()
+            rollover.start(lambda: True)
+            try:
+                with recorded_statements(db_uri) as capture_statements:
+                    captured = factory.capture_turn_end(
+                        old.id,
+                        ALICE,
+                        store,
+                        before_position=None,
+                        last_item_id=None,
+                        capture_current=True,
+                    )
+                    if captured is not None:
+                        factory.stored_turn_end(captured, ALICE, "completed", store)
+                assert capture_statements == []
+            finally:
+                await rollover.stop()
+                factory.close()
         with recorded_statements(db_uri) as statements:
             assert await factory.before_role_delivery(old)
             assert await rollover.check(old.id, ALICE)
@@ -4202,6 +4224,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
         "swapped",
         "next-touch",
         "next-touch-http",
+        "next-touch-routed",
         "finish-writers-off",
         "resume-writers-on",
         "archive-deadline",
@@ -4236,6 +4259,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
     elif phase not in {
         "next-touch",
         "next-touch-http",
+        "next-touch-routed",
         "finish-writers-off",
         "resume-writers-on",
         "archive-deadline",
@@ -4272,6 +4296,75 @@ async def test_lead_rollover_crash_and_delivery_contract(
     if phase in {"finish-writers-off", "resume-writers-on"}:
         # Closing activation after the CAS must still deliver the successor's handoff.
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    if phase == "next-touch-routed":
+        # A real remote host and fresh service expose lost archive routing after a crash.
+        from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+        from omnigent.planes.api import TurnDeliveryRequest
+        from omnigent.planes.http_client import HttpTurnDelivery
+        from tests.server.integration.test_sessions_permissions import _register_online_host
+
+        takeover_id = uuid.uuid5(uuid.NAMESPACE_URL, f"lead-rollover:{old.id}:take-over").hex
+        assert await app.state.turn_delivery.deliver(
+            active,
+            TurnDeliveryRequest(
+                workspace_id=current_workspace_id(),
+                project_id=project_id,
+                stable_id=takeover_id,
+                user_id=ALICE,
+                text="Previously accepted takeover",
+                automatic="lead_rollover",
+            ),
+        )
+        assert not store.get_conversation(old.id).archived
+        store.set_runner_id(old.id, f"runner-{uuid.uuid4().hex}")
+        app.state.host_registry.deregister(placement_host)
+        other = client_for(features)._transport.app
+        other.state.host_sharded = True
+        _register_online_host(other, placement_host, ALICE)
+        monkeypatch.setattr("omnigent.server.routes._host_launch._host_sharded", True)
+        recovered.register_delivery()
+        replicas = [
+            create_session_plane_app(replica, auth=SharedTokenAuth("rollover-touch-token"))
+            for replica in (app, other)
+        ]
+        routed: list[str | None] = []
+        notification_id = uuid.uuid4().hex
+
+        class RoutedPlane(httpx.AsyncBaseTransport):
+            async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+                key = request.headers.get(OMNIGENT_SLICE_KEY_HEADER)
+                routed.append(key)
+                replica = replicas[1] if key == placement_host else replicas[0]
+                response = await httpx.ASGITransport(
+                    app=replica, raise_app_exceptions=False
+                ).handle_async_request(request)
+                if len(routed) == 1:
+                    assert not store.get_conversation(old.id).archived
+                    assert store.get_item(active, notification_id) is None
+                    assert response.status_code == 400
+                    assert json.loads(await response.aread())["code"] == ErrorCode.WRONG_REPLICA
+                return response
+
+        async with HttpTurnDelivery(
+            token="rollover-touch-token", transport=RoutedPlane()
+        ) as delivery:
+            request = TurnDeliveryRequest(
+                workspace_id=current_workspace_id(),
+                project_id=project_id,
+                stable_id=notification_id,
+                user_id=ALICE,
+                text="A ticket needs attention",
+                automatic="ticket_update",
+            )
+            assert await delivery.deliver(active, request)
+            assert routed == [None, placement_host]
+            assert await delivery.deliver(active, request)
+        assert store.get_conversation(old.id).archived
+        assert store.get_conversation(active).labels[FINISHED] == "1"
+        queued = store.list_pending_inputs(active)
+        assert sum(item.id == takeover_id for item in queued) == 1
+        assert sum(item.id == notification_id for item in queued) == 1
+        return
     if phase == "next-touch-http":
         from omnigent.planes.http_client import HttpTurnDelivery
 
@@ -4815,6 +4908,36 @@ async def test_lead_rollover_crash_and_delivery_contract(
     assert "ticket board" in str(takeover[0].data)
     assert len(str(takeover[0].data.content[0]["text"]).encode()) <= 24 * 1024
     assert store.get_conversation(active).labels[FINISHED] == "1"
+    if phase == "dispatch-failed":
+        # A dispatch failure after completion must visibly retain takeover and late work.
+        from starlette.datastructures import Headers
+
+        from omnigent.server.schemas import SessionEventInput
+        from omnigent.server.startup_inputs import session_inputs
+
+        inputs = session_inputs(app)
+        assert inputs.dispatch is not None
+        # The real dispatcher cannot reach the detached host, before claiming either input.
+        for item in queued:
+            await inputs._deliver(app, active, item)
+            saved = store.get_item(active, item.id)
+            assert saved is not None and saved.status == "failed"
+        errors = store.list_items(active, type="error").data
+        assert len(errors) == 2
+        assert all(item.data.code == "startup_input_failed" for item in errors)
+        assert all("saved but could not be delivered" in item.data.message for item in errors)
+        ordinary = await inputs.enqueue(
+            active,
+            SessionEventInput.model_validate(_message("Ordinary ticket notice")),
+            user_id=ALICE,
+            headers=Headers(),
+            first=False,
+            automatic="ticket_update",
+        )
+        await inputs._deliver(app, active, store.get_item(active, ordinary.id))
+        assert store.get_item(active, ordinary.id) is None
+        assert len(store.list_items(active, type="error").data) == 2
+        await inputs.shutdown()
     assert len(
         [
             session

@@ -982,8 +982,13 @@ class ManagedStartupInputs:
                 exception_type=type(exc).__name__,
             )
             _logger.exception("Unable to deliver saved message for session %s", session_id)
-            if (context is None or not context.submitted) and automatic_kind(item):
-                # Nobody typed it and what it said is kept elsewhere, so it's dropped.
+            if (
+                (context is None or not context.submitted)
+                and (kind := automatic_kind(item))
+                and kind != "lead_rollover"
+            ):
+                # Rollover handoffs and forwarded requests need the visible failure path.
+                # Other automatic inputs are dispensable and kept elsewhere.
                 await asyncio.to_thread(
                     self.conversations.transition_pending_input,
                     session_id,

@@ -107,7 +107,7 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
     app = _create_internal_app(session_app, auth=auth, disabled_is_gone=True)
 
     @app.post("/internal/v1/sessions/{session_id}/turns")
-    async def turn(session_id: str, body: TurnDeliveryRequest) -> Any:
+    async def turn(request: Request, session_id: str, body: TurnDeliveryRequest) -> Any:
         with workspace_scope(body.workspace_id):
             if not factory_may_be_enabled(session_app.state.feature_flags):
                 return _error(404, "gone", "Factory delivery is disabled")
@@ -142,6 +142,10 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                     stable_id=body.stable_id,
                     automatic=body.automatic,
                 )
+            except WrongReplicaError as exc:
+                from omnigent.server.app import _wrong_replica_error_body
+
+                return JSONResponse(_wrong_replica_error_body(request, exc), status_code=400)
             except OmnigentError as exc:
                 if exc.code == ErrorCode.CONFLICT:
                     return _error(409, "conflict", "Input already exists")

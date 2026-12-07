@@ -82,6 +82,7 @@ class HttpTurnDelivery(_HttpPlaneClient):
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._clock() < self._auth_retry_at:
             return None
+        headers: dict[str, str] = {}
         try:
             async with asyncio.timeout(5):
                 for attempt in range(2):
@@ -89,10 +90,33 @@ class HttpTurnDelivery(_HttpPlaneClient):
                         response = await self._client.post(
                             f"/internal/v1/sessions/{quote(session_id, safe='')}/turns",
                             json=request.model_dump(),
+                            headers=headers,
                         )
                     except httpx.RequestError:
                         if attempt == 0:
                             continue
+                        return None
+                    if response.status_code == 400:
+                        try:
+                            remedy = response.json()
+                        except ValueError:
+                            return None
+                        if (
+                            isinstance(remedy, dict)
+                            and remedy.get("code") == ErrorCode.WRONG_REPLICA
+                            and remedy.get("slice_key_header") == OMNIGENT_SLICE_KEY_HEADER
+                            and "slice_key" in remedy
+                            and (
+                                remedy["slice_key"] is None or isinstance(remedy["slice_key"], str)
+                            )
+                        ):
+                            headers = (
+                                {OMNIGENT_SLICE_KEY_HEADER: remedy["slice_key"]}
+                                if remedy["slice_key"] is not None
+                                else {}
+                            )
+                            if attempt == 0:
+                                continue
                         return None
                     if response.status_code in (401, 403):
                         self._auth_retry_at = self._clock() + 60.0
