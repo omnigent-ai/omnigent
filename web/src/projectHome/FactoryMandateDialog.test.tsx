@@ -77,6 +77,11 @@ function serve({
     failSettingsReads: 0,
     recorded: [] as Recorded[],
     proposals: [] as Proposal[],
+    // Proposal faults: a server without the routes, refused or held resolutions, failed lists.
+    proposalRoutes: true,
+    refuseResolve: false,
+    resolveGate: null as Promise<void> | null,
+    failListReads: 0,
   };
   const settings = () => ({
     enabled: true,
@@ -104,6 +109,9 @@ function serve({
         reply = [500, { error: { code: "internal", message: "Settings unavailable" } }];
       } else if (url.pathname === `${PROJECT}/factory`) {
         reply = [200, settings()];
+      } else if (betaAvailable && !state.proposalRoutes && url.pathname.startsWith(proposals)) {
+        // An older server: no such route, answered as an unmatched path.
+        reply = [404, { detail: "Not Found" }];
       } else if (betaAvailable && url.pathname === proposals && method === "POST") {
         const proposal = {
           id: `proposal-${state.proposals.length + 1}`,
@@ -113,12 +121,18 @@ function serve({
         };
         state.proposals.push(proposal);
         reply = [200, proposal];
+      } else if (betaAvailable && url.pathname === proposals && state.failListReads > 0) {
+        state.failListReads -= 1;
+        reply = [503, { error: { code: "unavailable", message: "Try later" } }];
       } else if (betaAvailable && url.pathname === proposals) {
         reply = [200, { items: state.proposals, next_cursor: null }];
       } else if (betaAvailable && url.pathname.startsWith(`${proposals}/`) && method === "POST") {
         const [id, action] = url.pathname.slice(proposals.length + 1).split("/");
+        if (state.resolveGate) await state.resolveGate;
         const proposal = state.proposals.find((item) => item.id === id);
-        if (proposal) {
+        if (state.refuseResolve) {
+          reply = [403, { error: { code: "forbidden", message: "Resolution refused" } }];
+        } else if (proposal) {
           state.proposals = state.proposals.filter((item) => item !== proposal);
           if (action === "accept") state.mandate = proposal.text;
           reply = [200, action === "accept" ? { accepted: true } : { dismissed: true }];
@@ -512,5 +526,115 @@ describe("mandate proposals", () => {
     const card = await within(dialog).findByRole("group", { name: "Proposed mandate" });
     expect(card).toHaveTextContent("Same as the current mandate.");
     expect(within(card).queryByTestId("factory-mandate-proposal-diff")).toBeNull();
+  });
+
+  it("marks a proposal that arrives while an Accept is pending as outdated", async () => {
+    let finishAccept = () => {};
+    const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
+    await propose("Ship daily.");
+    const client = renderHeader();
+    const { dialog } = await openMandateEditor();
+    const section = await within(dialog).findByRole("region", { name: "Proposed changes" });
+    server.resolveGate = new Promise<void>((resolve) => {
+      finishAccept = resolve;
+    });
+    fireEvent.click(within(section).getByRole("button", { name: "Accept" }));
+    await waitFor(() =>
+      expect(writes(server.recorded).at(-1)?.path).toBe(
+        `${PROJECT}/factory/mandate-proposals/proposal-1/accept`,
+      ),
+    );
+    // Another proposal lands, and the list refreshes, before the Accept settles.
+    await propose("Ship hourly.");
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.mandateProposals(PROJECT_ID) });
+    });
+    await waitFor(() =>
+      expect(within(section).getAllByRole("group", { name: "Proposed mandate" })).toHaveLength(2),
+    );
+    await act(async () => finishAccept());
+
+    await waitFor(() =>
+      expect(within(section).getAllByRole("group", { name: "Proposed mandate" })).toHaveLength(1),
+    );
+    const late = within(section).getByRole("group", { name: "Proposed mandate" });
+    expect(late).toHaveTextContent("Proposed before the change you just accepted.");
+    expect(within(late).getByRole("button", { name: "Accept" })).toBeDisabled();
+  });
+
+  it("shows no cached proposals, and asks for none, once beta is off", async () => {
+    const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE });
+    const client = renderHeader();
+    // An earlier visit, with beta on, left a proposal in the cache.
+    client.setQueryData(factoryKeys.mandateProposals(PROJECT_ID), {
+      items: [{ id: "cached", text: "Ship daily.", source_session_id: null, updated_at: 1 }],
+      next_cursor: null,
+    });
+    const { dialog } = await openMandateEditor();
+    expect(within(dialog).queryByRole("region", { name: "Proposed changes" })).toBeNull();
+    expect(within(dialog).queryByRole("button", { name: "Accept" })).toBeNull();
+    expect(server.recorded.filter((request) => request.path.includes("mandate-proposals"))).toEqual(
+      [],
+    );
+  });
+
+  it("treats a server without the proposal routes as having no proposals", async () => {
+    const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
+    server.proposalRoutes = false;
+    renderHeader();
+    const { dialog, field } = await openMandateEditor();
+    await waitFor(() =>
+      expect(server.recorded.some((request) => request.path.includes("mandate-proposals"))).toBe(
+        true,
+      ),
+    );
+    expect(within(dialog).queryByRole("alert")).toBeNull();
+    expect(within(dialog).queryByRole("region", { name: "Proposed changes" })).toBeNull();
+    expect(field).toHaveValue("Ship weekly.");
+  });
+
+  it("keeps the proposal and the mandate when the server refuses an Accept", async () => {
+    const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
+    await propose("Ship daily.");
+    renderHeader();
+    const { dialog, field } = await openMandateEditor();
+    const card = await within(dialog).findByRole("group", { name: "Proposed mandate" });
+    server.refuseResolve = true;
+    fireEvent.click(within(card).getByRole("button", { name: "Accept" }));
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
+      "You can't do this: Resolution refused",
+    );
+    expect(within(dialog).getByRole("group", { name: "Proposed mandate" })).toBeInTheDocument();
+    expect(field).toHaveValue("Ship weekly.");
+    expect(server.mandate).toBe("Ship weekly.");
+  });
+
+  it("keeps a failed Dismiss's error even when the proposal is already gone", async () => {
+    const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
+    await propose("Ship daily.");
+    renderHeader();
+    const { dialog } = await openMandateEditor();
+    const card = await within(dialog).findByRole("group", { name: "Proposed mandate" });
+    // Someone else resolved it meanwhile, so the Dismiss misses and the list comes back empty.
+    server.proposals = [];
+    fireEvent.click(within(card).getByRole("button", { name: "Dismiss" }));
+    await waitFor(() =>
+      expect(within(dialog).queryByRole("region", { name: "Proposed changes" })).toBeNull(),
+    );
+    expect(within(dialog).getByRole("alert")).toHaveTextContent("Not found");
+  });
+
+  it("retries a failed proposals list", async () => {
+    const server = serve({ mandate: "Ship weekly.", level: LEVEL_MANAGE, betaAvailable: true });
+    await propose("Ship daily.");
+    server.failListReads = 1;
+    renderHeader();
+    const { dialog } = await openMandateEditor();
+    expect(await within(dialog).findByRole("alert")).toHaveTextContent("load proposed changes");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
+    expect(
+      await within(dialog).findByRole("group", { name: "Proposed mandate" }),
+    ).toBeInTheDocument();
+    expect(within(dialog).queryByRole("alert")).toBeNull();
   });
 });

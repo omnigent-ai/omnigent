@@ -2,7 +2,7 @@
 // project, and written by its owner and Managers, who also accept or dismiss agents'
 // proposed replacements. The server decides who may save.
 
-import { useState, type FormEvent } from "react";
+import { useRef, useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
 import { Button } from "@/components/ui/button";
@@ -20,6 +20,7 @@ import { Textarea } from "@/components/ui/textarea";
 import {
   acceptMandateProposal,
   dismissMandateProposal,
+  factoryFilesUnsupported,
   factoryKeys,
   listMandateProposals,
   updateMandate,
@@ -106,6 +107,11 @@ export function FactoryMandateDialog({
     enabled: loaded?.betaAvailable === true,
     staleTime: 0,
   });
+  // Proposals show only with beta on, never from a cache an earlier visit filled, and not at
+  // all on a server without their routes, which answers with a generic unmatched route.
+  const proposalsShown =
+    loaded?.betaAvailable === true &&
+    !(proposals.isError && factoryFilesUnsupported(proposals.error));
   const resolve = useMutation({
     mutationFn: async ({ proposal, accept }: Resolution) => {
       if (accept) await acceptMandateProposal(projectId, proposal.id);
@@ -142,8 +148,8 @@ export function FactoryMandateDialog({
         error={save.isError ? save.error : null}
         onSave={(mandate) => save.mutate(mandate)}
         onClose={onClose}
-        proposals={proposals.data?.items ?? []}
-        proposalsFailed={proposals.isError && !proposals.isFetching}
+        proposals={proposalsShown ? (proposals.data?.items ?? []) : []}
+        proposalsFailed={proposalsShown && proposals.isError && !proposals.isFetching}
         onRetryProposals={() => void proposals.refetch()}
         resolving={resolve.isPending}
         resolveError={resolve.isError ? resolve.error : null}
@@ -231,6 +237,9 @@ function MandateForm({
   const [draft, setDraft] = useState(initial);
   // Proposals listed when another was accepted: each was written against the older mandate.
   const [outdated, setOutdated] = useState<ReadonlySet<string>>(new Set());
+  // The list as it stands when an Accept succeeds, which may have refreshed since the click.
+  const listed = useRef(proposals);
+  listed.current = proposals;
   const [accepted, setAccepted] = useState(false);
   // Editors open on Write, as the app's other Markdown editors do; others read it rendered.
   const [mode, setMode] = useState<"write" | "preview">(canEdit ? "write" : "preview");
@@ -304,7 +313,7 @@ function MandateForm({
                               (current) =>
                                 new Set([
                                   ...current,
-                                  ...proposals
+                                  ...listed.current
                                     .filter((other) => other.id !== proposal.id)
                                     .map((other) => other.id),
                                 ]),
@@ -342,12 +351,13 @@ function MandateForm({
               </div>
             );
           })}
-          {resolveError !== null && (
-            <p role="alert" className="text-sm text-destructive">
-              {writeErrorMessage(resolveError)}
-            </p>
-          )}
         </section>
+      )}
+      {/* Outside the list: a refresh after a failed Accept or Dismiss can empty it. */}
+      {resolveError !== null && (
+        <p role="alert" className="text-sm text-destructive">
+          {writeErrorMessage(resolveError)}
+        </p>
       )}
       {proposalsFailed && (
         <div role="alert" className="flex items-center gap-2 text-sm">

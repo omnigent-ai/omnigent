@@ -1,32 +1,42 @@
 import { describe, expect, it } from "vitest";
 import { countHiddenCharacters, revealHiddenCharacters } from "./hiddenCharacters";
 
+// Built from code points so no invisible character sits raw in this file.
+const char = (...codePoints: number[]) => String.fromCodePoint(...codePoints);
+
 describe("hidden characters", () => {
-  it("leaves ordinary text, tabs and newlines alone", () => {
-    const text = "Keep payments safe.\n- Ship weekly.\t(é, 中, 😀)";
+  it("leaves ordinary text, tabs, newlines and emoji alone", () => {
+    const heart = char(0x2764, 0xfe0f);
+    const family = char(0x1f468, 0x200d, 0x1f469, 0x200d, 0x1f467);
+    const keycap = `#${char(0xfe0f, 0x20e3)}`;
+    const text = `Keep payments safe.\n- Ship weekly.\t(${char(0xe9)}, ${char(0x4e2d)}, ${heart} ${family} ${keycap})`;
     expect(countHiddenCharacters(text)).toBe(0);
     expect(revealHiddenCharacters(text)).toBe(text);
   });
 
   it.each([
-    ["a Unicode tag", "\u{E0041}", "⟨U+E0041⟩"],
-    ["an unassigned tag code point", "\u{E0000}", "⟨U+E0000⟩"],
-    ["a zero-width space", "​", "⟨U+200B⟩"],
-    ["a bidi override", "‮", "⟨U+202E⟩"],
-    ["a byte order mark", "﻿", "⟨U+FEFF⟩"],
-    ["a bell control", "\u0007", "⟨U+0007⟩"],
-    ["a carriage return", "\r", "⟨U+000D⟩"],
-    ["a variation selector", "️", "⟨U+FE0F⟩"],
-    ["a supplementary variation selector", "\u{E0100}", "⟨U+E0100⟩"],
-  ])("shows %s as its code point", (_name, character, shown) => {
-    expect(countHiddenCharacters(`a${character}b`)).toBe(1);
-    expect(revealHiddenCharacters(`a${character}b`)).toBe(`a${shown}b`);
+    ["a Unicode tag", 0xe0041],
+    ["an unassigned tag code point", 0xe0000],
+    ["a zero-width space", 0x200b],
+    ["a zero-width joiner between letters", 0x200d],
+    ["a bidi override", 0x202e],
+    ["a byte order mark", 0xfeff],
+    ["a bell control", 0x07],
+    ["a carriage return", 0x0d],
+    ["a variation selector after a letter", 0xfe0f],
+    ["a supplementary variation selector", 0xe0100],
+    ["a Mongolian variation selector", 0x180b],
+    ["a Hangul filler", 0x3164],
+    ["a halfwidth Hangul filler", 0xffa0],
+    ["a braille blank", 0x2800],
+  ])("shows %s as its code point", (_name, codePoint) => {
+    const shown = `⟨U+${codePoint.toString(16).toUpperCase().padStart(4, "0")}⟩`;
+    expect(countHiddenCharacters(`a${char(codePoint)}b`)).toBe(1);
+    expect(revealHiddenCharacters(`a${char(codePoint)}b`)).toBe(`a${shown}b`);
   });
 
   it("counts every hidden character in a tag-spelled instruction", () => {
-    const hidden = [..."ignore"].map((letter) =>
-      String.fromCodePoint(0xe0000 + letter.charCodeAt(0)),
-    );
+    const hidden = [..."ignore"].map((letter) => char(0xe0000 + letter.charCodeAt(0)));
     const text = `Ship weekly.${hidden.join("")}`;
     expect(countHiddenCharacters(text)).toBe(6);
     expect(revealHiddenCharacters(text)).toBe(
