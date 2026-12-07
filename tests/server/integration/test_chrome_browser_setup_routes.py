@@ -29,6 +29,7 @@ from omnigent.host.frames import (
 )
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
 from omnigent.server.host_registry import HostRegistry
+from omnigent.server.routes import _host_launch
 from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
 from omnigent.server.routes.host_tunnel import create_host_tunnel_router
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -40,18 +41,33 @@ from tests.server.integration.test_hosts_api import _HOST_ID, _connect_host, _St
 _FrameT = TypeVar("_FrameT")
 _OWNER = {"x-test-user": "owner@example.com"}
 _VIEWER = {"x-test-user": "viewer@example.com"}
+_ADMIN = {"x-test-user": "admin@example.com"}
 
 
-def _app(db_uri: str) -> tuple[FastAPI, HostRegistry, str]:
+class _HostOwnerAuth:
+    """Authenticates every host tunnel as the session's owner."""
+
+    def get_user_id(self, _request: object) -> str:
+        return _OWNER["x-test-user"]
+
+
+def _app(
+    db_uri: str, *, routes_registry: HostRegistry | None = None
+) -> tuple[FastAPI, HostRegistry, str]:
+    """The tunnel and setup routes; *routes_registry* puts the routes on another replica."""
     registry = HostRegistry()
     conversations = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
+    hosts = HostStore(db_uri)
     app = FastAPI()
-    app.include_router(create_host_tunnel_router(registry, HostStore(db_uri)), prefix="/v1")
+    app.include_router(
+        create_host_tunnel_router(registry, hosts, auth_provider=_HostOwnerAuth()), prefix="/v1"
+    )
     app.include_router(
         create_chrome_browser_setup_router(
-            host_registry=registry,
+            host_registry=routes_registry or registry,
             conversation_store=conversations,
+            host_store=hosts,
             auth_provider=_StubAuthProvider(),
             permission_store=permissions,
         ),
@@ -66,6 +82,8 @@ def _app(db_uri: str) -> tuple[FastAPI, HostRegistry, str]:
     for user, level in (("owner@example.com", LEVEL_OWNER), ("viewer@example.com", LEVEL_READ)):
         permissions.ensure_user(user)
         permissions.grant(user, session_id, level)
+    permissions.ensure_user(_ADMIN["x-test-user"])
+    permissions.set_admin(_ADMIN["x-test-user"], True)
     return app, registry, session_id
 
 
@@ -106,6 +124,13 @@ async def test_owner_starts_cancels_and_resets_setup_on_the_sessions_host(db_uri
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         refused = await client.post(f"{base}/setup", headers=_VIEWER)
         assert refused.status_code == 403
+        # An admin may open the session but doesn't own the host's profile.
+        for path in ("setup", "setup/cancel", "reset"):
+            assert (await client.post(f"{base}/{path}", headers=_ADMIN)).status_code == 403
+        conn = registry.get(_HOST_ID)
+        assert conn is not None
+        assert not conn.pending_chrome_profile_setup_starts
+        assert not conn.pending_chrome_profile_resets
 
         start = asyncio.create_task(client.post(f"{base}/setup", headers=_OWNER))
         sent = await _next_frame(host, HostChromeProfileSetupFrame)
@@ -131,12 +156,14 @@ async def test_owner_starts_cancels_and_resets_setup_on_the_sessions_host(db_uri
                 setup_id=sent.setup_id,
                 state="setting_up",
                 started_by_session=session_id,
+                message="Finish signing in in the Chrome window on laptop.",
             ),
         )
         assert (await status_request).json() == {
             "status": "running",
             "setup_id": sent.setup_id,
             "started_by_session": session_id,
+            "message": "Finish signing in in the Chrome window on laptop.",
         }
 
         cancel = asyncio.create_task(client.post(f"{base}/setup/cancel", headers=_OWNER))
@@ -199,3 +226,22 @@ async def test_a_host_without_the_setup_flow_gets_not_supported(
     assert response.json()["status"] == "not_supported"
     conn = registry.get(_HOST_ID)
     assert conn is not None and not conn.pending_chrome_profile_setup_starts
+
+
+@pytest.mark.parametrize("sharded", [True, False], ids=["sharded", "single-replica"])
+async def test_a_host_on_another_replica_is_re_addressed_only_when_sharded(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, sharded: bool
+) -> None:
+    monkeypatch.setattr(_host_launch, "_host_sharded", sharded)
+    app, registry, session_id = _app(db_uri, routes_registry=HostRegistry())
+    _host = await _connect_host(
+        app, registry, capabilities=[CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_FLOW]
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/resources/chrome_browser/setup", headers=_OWNER
+        )
+    if sharded:
+        assert (response.status_code, response.json()) == (400, {"code": "wrong_replica"})
+    else:
+        assert (response.status_code, response.json()["status"]) == (409, "offline")

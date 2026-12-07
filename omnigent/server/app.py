@@ -5076,6 +5076,7 @@ def create_app(
             create_chrome_browser_setup_router(
                 host_registry=host_registry,
                 conversation_store=conversation_store,
+                host_store=host_store,
                 auth_provider=auth_provider,
                 permission_store=permission_store,
             ),

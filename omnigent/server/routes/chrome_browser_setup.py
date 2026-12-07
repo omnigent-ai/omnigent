@@ -1,6 +1,6 @@
 """Routes the Chrome browser tab calls to set up or reset its host's Chrome profile.
 
-Only the session's owner may call them. The server forwards each call to the
+Only the session's owner who also owns its host may call them. The server forwards each call to the
 session's host as a ``host.chrome_profile_setup*`` or ``host.chrome_profile_reset``
 frame; the host runs the setup and its runners show progress from the host's
 state file. A host too old to advertise :data:`CAP_CHROME_PROFILE_SETUP_FLOW` gets
@@ -16,6 +16,7 @@ from typing import Any, Final
 from fastapi import APIRouter, Request
 from fastapi.responses import JSONResponse
 
+from omnigent.errors import WrongReplicaError
 from omnigent.host.frames import (
     CAP_CHROME_PROFILE_SETUP_FLOW,
     HostChromeProfileResetFrame,
@@ -26,8 +27,10 @@ from omnigent.host.frames import (
 from omnigent.server.auth import LEVEL_OWNER, AuthProvider
 from omnigent.server.host_registry import HostConnection, HostRegistry
 from omnigent.server.routes._auth_helpers import require_access, require_user
+from omnigent.server.routes._host_launch import host_absent_error, resolve_host_owner
 from omnigent.server.routes.hosts import proxy_host_rpc
 from omnigent.stores import ConversationStore
+from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store import PermissionStore
 
 _START_TIMEOUT_S: Final[float] = 30.0
@@ -60,6 +63,7 @@ def create_chrome_browser_setup_router(
     *,
     host_registry: HostRegistry,
     conversation_store: ConversationStore,
+    host_store: HostStore | None = None,
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
 ) -> APIRouter:
@@ -72,6 +76,8 @@ def create_chrome_browser_setup_router(
 
     :param host_registry: Live host connections, to reach the session's host.
     :param conversation_store: Resolves a session to its host.
+    :param host_store: Host records, for the host-owner check; ``None`` when the
+        server has no hosts.
     :param auth_provider: Authenticates the caller; ``None`` when auth is off.
     :param permission_store: Session grants; ``None`` disables the owner check.
     :returns: An :class:`APIRouter` carrying the routes.
@@ -89,8 +95,18 @@ def create_chrome_browser_setup_router(
             from omnigent.runner.routing import routing_host_id
 
             host_id = await asyncio.to_thread(routing_host_id, conversation, conversation_store)
+        host = None
+        if host_id and host_store is not None:
+            # The profile is the host's, shared by all its sessions, so session
+            # access alone (which admins have everywhere) isn't enough.
+            host = await asyncio.to_thread(
+                resolve_host_owner, user_id=user_id, host_id=host_id, host_store=host_store
+            )
         conn = host_registry.get(host_id) if host_id else None
         if conn is None:
+            absent = host_absent_error(host) if host is not None else None
+            if isinstance(absent, WrongReplicaError):
+                raise absent
             return _response(
                 "offline", 409, error="This session's host isn't connected to this server."
             )
@@ -152,7 +168,8 @@ def create_chrome_browser_setup_router(
             setup_id=result.get("setup_id"),
             started_by_session=result.get("started_by_session"),
             setup_completed_at=result.get("setup_completed_at"),
-            error=result.get("message"),
+            # A running setup's message is progress, not an error.
+            **{"message" if status == "running" else "error": result.get("message")},
         )
 
     @router.post("/sessions/{session_id}/resources/chrome_browser/setup/cancel")

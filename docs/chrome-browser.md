@@ -123,7 +123,7 @@ at most 3 start in 10 minutes, and a reset deletes the profile and signs it
 out. The tab's button for this comes in a later release; the server routes are
 `POST /v1/sessions/{session_id}/resources/chrome_browser/setup` (and
 `.../setup/cancel`, `.../reset`, and `GET .../setup` for the host's current
-setup state), for the session's owner only.
+setup state), for the session's owner, who must also own the host.
 
 A signed-in profile is shared with everything on the host. Every agent in every
 session on the host can reach this Chrome over the DevTools protocol and act as
