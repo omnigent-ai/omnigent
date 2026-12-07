@@ -37,8 +37,143 @@ static napi_value mount_browser(napi_env env, napi_callback_info info) {
   return NULL;
 }
 
+extern void *omnigent_pane_create(void *, const char *, uint16_t, const char *, const char *,
+                                  void *, void (*)(void *, const char *));
+extern void omnigent_pane_perform(void *, const char *);
+extern void omnigent_pane_close(void *);
+extern void omnigent_pane_stop_session(uint16_t);
+
+typedef struct {
+  void *pane;
+  napi_threadsafe_function events;
+} pane_handle;
+
+static void deliver(napi_env env, napi_value callback, void *context, void *data) {
+  (void)context;
+  if (env && callback) {
+    napi_value message, receiver;
+    if (napi_create_string_utf8(env, data, NAPI_AUTO_LENGTH, &message) == napi_ok &&
+        napi_get_undefined(env, &receiver) == napi_ok) {
+      napi_call_function(env, receiver, callback, 1, &message, NULL);
+    }
+  }
+  free(data);
+}
+
+static void queue_event(void *context, const char *text) {
+  pane_handle *handle = context;
+  char *copy = strdup(text);
+  if (copy && napi_call_threadsafe_function(handle->events, copy, napi_tsfn_nonblocking) != napi_ok) {
+    free(copy);
+  }
+}
+
+static void release_pane(pane_handle *handle) {
+  if (handle->pane) omnigent_pane_close(handle->pane);
+  handle->pane = NULL;
+  if (handle->events) napi_release_threadsafe_function(handle->events, napi_tsfn_release);
+  handle->events = NULL;
+}
+
+static void finalize_pane(napi_env env, void *data, void *hint) {
+  (void)env;
+  (void)hint;
+  release_pane(data);
+  free(data);
+}
+
+static napi_value create_pane(napi_env env, napi_callback_info info) {
+  size_t count = 6, length = 0;
+  napi_value args[6], name, result;
+  void *buffer = NULL, *view = NULL;
+  uint32_t port = 0;
+  if (!pthread_main_np() || napi_get_cb_info(env, info, &count, args, NULL, NULL) != napi_ok ||
+      count != 6 || napi_get_buffer_info(env, args[0], &buffer, &length) != napi_ok ||
+      length != sizeof(view) || napi_get_value_uint32(env, args[2], &port) != napi_ok ||
+      port == 0 || port > UINT16_MAX) {
+    napi_throw_type_error(env, NULL, "Invalid browser tab arguments");
+    return NULL;
+  }
+  memcpy(&view, buffer, sizeof(view));
+  char *host = copy_string(env, args[1]), *password = copy_string(env, args[3]);
+  char *partition = copy_string(env, args[4]);
+  pane_handle *handle = calloc(1, sizeof(*handle));
+  if (view && host && password && partition && handle &&
+      napi_create_string_utf8(env, "Omnigent browser tab", NAPI_AUTO_LENGTH, &name) == napi_ok &&
+      napi_create_threadsafe_function(env, args[5], NULL, name, 0, 1, NULL, NULL, NULL, deliver,
+                                      &handle->events) == napi_ok) {
+    napi_unref_threadsafe_function(env, handle->events);
+    handle->pane = omnigent_pane_create(view, host, (uint16_t)port, password, partition, handle, queue_event);
+  }
+  free(partition);
+  free(password);
+  free(host);
+  if (!handle || !handle->pane ||
+      napi_create_external(env, handle, finalize_pane, NULL, &result) != napi_ok) {
+    if (handle) finalize_pane(env, handle, NULL);
+    napi_throw_error(env, NULL, "Could not create a native browser tab");
+    return NULL;
+  }
+  return result;
+}
+
+static napi_value pane_command(napi_env env, napi_callback_info info) {
+  size_t count = 2;
+  napi_value args[2];
+  void *data = NULL;
+  if (!pthread_main_np() || napi_get_cb_info(env, info, &count, args, NULL, NULL) != napi_ok ||
+      count == 0 || napi_get_value_external(env, args[0], &data) != napi_ok || !data) {
+    napi_throw_type_error(env, NULL, "Expected a native browser tab");
+    return NULL;
+  }
+  pane_handle *handle = data;
+  if (count == 1) release_pane(handle);
+  else if (handle->pane) {
+    char *json = copy_string(env, args[1]);
+    if (!json) {
+      napi_throw_type_error(env, NULL, "Expected a tab command");
+      return NULL;
+    }
+    omnigent_pane_perform(handle->pane, json);
+    free(json);
+  }
+  return NULL;
+}
+
+extern bool omnigent_pane_has_focus(void *);
+static napi_value pane_focused(napi_env env, napi_callback_info info) {
+  napi_value arg, result;
+  size_t count = 1;
+  void *data = NULL;
+  bool focused = false;
+  if (pthread_main_np() && napi_get_cb_info(env, info, &count, &arg, NULL, NULL) == napi_ok &&
+      count == 1 && napi_get_value_external(env, arg, &data) == napi_ok && data) {
+    pane_handle *handle = data;
+    focused = handle->pane && omnigent_pane_has_focus(handle->pane);
+  }
+  napi_get_boolean(env, focused, &result);
+  return result;
+}
+
+static napi_value stop_session(napi_env env, napi_callback_info info) {
+  size_t count = 1;
+  napi_value arg;
+  uint32_t port = 0;
+  if (pthread_main_np() && napi_get_cb_info(env, info, &count, &arg, NULL, NULL) == napi_ok &&
+      count == 1 && napi_get_value_uint32(env, arg, &port) == napi_ok && port <= UINT16_MAX) {
+    omnigent_pane_stop_session((uint16_t)port);
+  }
+  return NULL;
+}
+
 NAPI_MODULE_INIT() {
-  napi_property_descriptor property = {.utf8name = "mount", .method = mount_browser};
-  if (napi_define_properties(env, exports, 1, &property) != napi_ok) return NULL;
+  napi_property_descriptor properties[] = {
+    {.utf8name = "mount", .method = mount_browser},
+    {.utf8name = "createPane", .method = create_pane},
+    {.utf8name = "paneCommand", .method = pane_command},
+    {.utf8name = "paneFocused", .method = pane_focused},
+    {.utf8name = "stopSession", .method = stop_session},
+  };
+  if (napi_define_properties(env, exports, sizeof(properties)/sizeof(properties[0]), properties) != napi_ok) return NULL;
   return exports;
 }
