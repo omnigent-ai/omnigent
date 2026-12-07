@@ -109,6 +109,7 @@
   --color-status-green: var(--status-green);
   --color-status-yellow: var(--status-yellow);
   --color-status-red: var(--status-red);
+  --color-status-purple: var(--status-purple);
   --color-status-gray: var(--status-gray);
   --color-accent-foreground: var(--accent-foreground);
   --color-accent: var(--accent);
@@ -319,6 +320,8 @@
   --status-green: #2ea65c;
   --status-yellow: #d4972a;
   --status-red: #f04858;
+  /* Merged pull requests, deep enough to read as text on light surfaces. */
+  --status-purple: #753fcc;
   --status-gray: #8e99a4;
   --chart-1: #3b8ff5;
   --chart-2: #2272b4;
@@ -379,6 +382,7 @@
      * the small dot keeps adequate contrast against the dark canvas (the
      * light-mode #2f7fd4 reads too dim here). */
   --session-active: #5ca4f5;
+  --border-weak: color-mix(in srgb, var(--border) 70%, transparent);
   /* Pink tag surface — a heavier wash than light, since 6% all but vanishes
      * against the dark canvas. */
   --tag-pink: rgba(240, 1, 150, 0.15);
@@ -386,6 +390,7 @@
   --status-green: #2ea65c;
   --status-yellow: #d4972a;
   --status-red: #f04858;
+  --status-purple: #bfa8ff;
   --status-gray: #8e99a4;
   --chart-1: oklch(0.64 0.22 254);
   --chart-2: oklch(0.65 0.14 200);
@@ -1170,11 +1175,11 @@ html:not(.dark) .conversations-sidebar:not(.is-peek) {
   }
 }
 
-/* A gadget's Create session menu dims the whole page, the sidebar included: the sidebar's own
+/* A space's Create session menu dims the whole page, the sidebar included: the sidebar's own
    z-50 would lift it above the dimming (z-49) and leave it looking highlighted. The menu marks
    the root element while it shows; a :has() selector there would restyle the page on every
    DOM change. */
-:root[data-gadget-session-scrim] .conversations-sidebar {
+:root[data-space-session-scrim] .conversations-sidebar {
   z-index: auto;
 }
 
@@ -1400,7 +1405,14 @@ aside[aria-label="Workspace"][data-maximized] {
     > main[data-session-id][data-shell-header="hidden"] {
     margin-top: var(--pane-gap);
   }
-  .dark .app-shell[data-floating-panes] [data-main-view="chat"] > main[data-session-id] {
+  /* A chat shows on the same dark surface alone in its card or as a split's chat pane. */
+  .dark .app-shell[data-floating-panes] [data-main-view="chat"] > main[data-session-id],
+  .dark .app-shell[data-floating-panes] [data-main-view] [data-chat-pane-surface],
+  .dark
+    .app-shell[data-floating-panes]
+    [data-main-view]
+    [data-chat-pane-surface]
+    > [data-chat-pane-body-host] {
     background: var(--floating-card-canvas);
   }
   /* The session header is the top row, not a pane's: it sits on the backdrop with no glass. */
@@ -1422,6 +1434,14 @@ aside[aria-label="Workspace"][data-maximized] {
    * for it. */
   .app-shell[data-floating-panes] [data-main-view] .chat-conversation-content.pt-20 {
     padding-top: 1.5rem;
+  }
+  /* A terminal-first chat's switch floats over the transcript; at the top, the first message
+   * starts clear of it. */
+  .app-shell[data-floating-panes]
+    [data-main-view="chat"]
+    > main[data-chat-pane-strip-over-chat]
+    .chat-conversation-content.pt-20 {
+    padding-top: 2rem;
   }
   .app-shell[data-floating-panes] [data-main-view="chat"] .main-terminal-view,
   .app-shell[data-floating-panes] [data-main-view="chat"] .split-panes-main-view {
@@ -1495,6 +1515,20 @@ aside[aria-label="Workspace"][data-maximized] {
     border-radius: var(--radius-lg, 0.5rem) 0 0 var(--radius-lg, 0.5rem);
     background: var(--background);
   }
+  /* Beside a split, the active border follows the keyboard: while the workspace sidebar has it,
+   * the sidebar's card shows the border and the split's focused pane shows a plain card. */
+  .app-shell[data-floating-panes]
+    [data-main-view]:has([data-pane-focus-shown]:not(aside[aria-label="Workspace"] *))
+    aside[aria-label="Workspace"]:not([data-maximized]):focus-within
+    [data-workspace-panel-content] {
+    border-color: var(--pane-active-border, var(--ring));
+  }
+  .app-shell[data-floating-panes]
+    [data-main-view]:has(aside[aria-label="Workspace"]:not([data-maximized]):focus-within)
+    [data-pane-focus-shown]:not(aside[aria-label="Workspace"] *) {
+    /* A plain card's border-border/60, from the card's own --border: a terminal card sets it. */
+    border-color: color-mix(in oklab, var(--border) 60%, transparent);
+  }
   /* Full screen, the body fills the window below the top row: only the corner facing the
    * sidebar is rounded, and it runs flush to the window's right and bottom edges. */
   .app-shell[data-floating-panes]
@@ -1541,6 +1575,35 @@ aside[aria-label="Workspace"][data-maximized] {
       var(--floating-backdrop-image), linear-gradient(var(--sidebar), var(--sidebar)) !important;
     background-attachment: fixed !important;
     background-color: var(--background) !important;
+  }
+
+  /* A shell split shows its panes as floating cards: the body drops its own card, so they float
+   * on the backdrop as the session's panes do. :root outranks the body's card rules above. */
+  :root
+    .app-shell[data-floating-panes]
+    [data-main-view]
+    aside[aria-label="Workspace"]
+    [data-workspace-panel-content][data-panes-float] {
+    margin: 0;
+    border-width: 0;
+    border-radius: 0;
+    background: transparent;
+  }
+  /* Docked, the first card sits as far from the chat's card as the cards sit from each other. */
+  :root
+    .app-shell[data-floating-panes]
+    [data-main-view]
+    aside[aria-label="Workspace"]:not([data-maximized])
+    [data-workspace-panel-content][data-panes-float] {
+    margin-left: calc(var(--pane-cell-gap) - var(--pane-gap));
+  }
+  /* Full screen, the first card starts where the chat's card does: an open sidebar owns the gap. */
+  :root
+    .app-shell[data-floating-panes]
+    [data-main-view]
+    aside[aria-label="Workspace"][data-maximized]
+    [data-workspace-panel-content][data-panes-float] {
+    margin-left: var(--pane-gap-start, var(--pane-gap));
   }
 
   /* The sidebar's tabs sit on the backdrop: the selected tab takes the card's color and a soft
@@ -1655,6 +1718,7 @@ html[data-electron-mac] {
   --mac-traffic-light-width: calc(88px / var(--omnigent-electron-zoom, 1));
   /* The lights plus the collapsed cluster: four 1.5rem icons with 0.25rem gaps. */
   --mac-header-actions-clearance: calc(var(--mac-traffic-light-width) + 6.75rem);
+  --project-board-header-offset: 4px;
 }
 html[data-electron-mac][data-electron-full-screen] {
   --mac-traffic-light-width: 12px;
@@ -1778,6 +1842,11 @@ html[data-electron-mac]
 html[data-electron-mac] .traffic-light-clearance {
   padding-left: var(--mac-header-actions-clearance);
 }
+/* The workspace sidebar, while a pane dragged over it would go back there. */
+aside[data-app-pane-drop-target] {
+  box-shadow: inset 0 0 0 2px var(--primary);
+  background-color: color-mix(in oklab, var(--primary) 8%, transparent);
+}
 /* A pane's strip row at the window corner starts after the lights and the title-bar cluster
  * while the sidebar is closed, the same room the chat header's left slot keeps. */
 .pane-strip-window-inset {
@@ -1895,9 +1964,12 @@ html[data-electron-mac] .breadcrumb-folder {
 
 /* Native shells render beneath the status bar at every width. Keep floating
  * chat controls and the pinned task preview below its safe area. Wide headers
- * have too little space around 44px controls to overlap the status-bar inset. */
+ * have too little space around 44px controls to overlap the status-bar inset.
+ * Devices with a corner status cluster (iPhone Duo) report it as a right inset,
+ * so the header's trailing controls clear it too. */
 :is([data-ios-native], [data-android-native]) .chat-header {
   top: max(0px, calc(var(--omnigent-safe-top) - var(--omnigent-header-top-overlap, 0px)));
+  padding-right: max(1rem, var(--omnigent-safe-right));
 }
 :is([data-ios-native], [data-android-native]) .chat-tasks-preview {
   margin-top: calc(var(--omnigent-header-height) + max(0px, var(--omnigent-safe-top) - 0.5rem));
@@ -2419,9 +2491,10 @@ body {
  * a short link like "#3090" stacks one or two characters per line while the
  * prose columns hog the width. `break-word` still wraps overlong URLs, but
  * keeps min-content at the longest unbreakable run so the column can't be
- * squeezed below it. */
+ * squeezed below it. A PR link drawn with its status carries `data-pull-request-state` instead,
+ * since the link rule's color would hide its state's. */
 :is([data-streamdown="table-cell"], [data-streamdown="table-header-cell"])
-  [data-streamdown="link"] {
+  :is([data-streamdown="link"], [data-pull-request-state]) {
   overflow-wrap: break-word;
 }
 

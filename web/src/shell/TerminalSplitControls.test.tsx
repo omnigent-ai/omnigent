@@ -52,6 +52,7 @@ function renderControls(
   conversationId: string,
   {
     enabled = true,
+    panesView = false,
     permissionLevel = null as number | null,
     context = {} as Partial<TerminalFirstContextValue>,
   } = {},
@@ -64,7 +65,10 @@ function renderControls(
   } as TerminalFirstContextValue;
   return render(
     <CapabilitiesProvider
-      info={{ ...FALLBACK_SERVER_INFO, features: { splittable_terminal_view_ui: enabled } }}
+      info={{
+        ...FALLBACK_SERVER_INFO,
+        features: { splittable_terminal_view_ui: enabled, workspace_sidebar_v2: panesView },
+      }}
     >
       <TerminalFirstContextProvider value={terminalFirst}>
         <TooltipProvider>
@@ -80,6 +84,8 @@ function renderControls(
 
 it.each([
   ["the feature is off", () => renderControls("conv_gate", { enabled: false })],
+  // The panes view splits from its panes' own rows and keys.
+  ["the panes view shows", () => renderControls("conv_gate", { panesView: true })],
   [
     "the viewport is mobile",
     () => {

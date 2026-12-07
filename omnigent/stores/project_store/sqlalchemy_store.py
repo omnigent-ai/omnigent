@@ -5,10 +5,13 @@ from __future__ import annotations
 import builtins
 import json
 import re
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from typing import Any
 
 import zstandard
-from sqlalchemy import LargeBinary, asc, select, tuple_, type_coerce, update
+from sqlalchemy import LargeBinary, asc, delete, select, tuple_, type_coerce, update
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
@@ -16,15 +19,18 @@ from omnigent.db.compression import decode, encode
 from omnigent.db.db_models import SqlPreference, SqlProject, current_workspace_id
 from omnigent.db.preference_rows import upsert_preference_row
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import RESERVED_USER_LOCAL
-from omnigent.stores.project_store import ProjectOrderPreference, ProjectStore
+from omnigent.stores.project_store import FACTORY_CONFIG_KEY, ProjectOrderPreference, ProjectStore
+from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, ProjectAccessProvider
 
 # Max serialized length of a project's config blob. The value is persisted
 # verbatim and reflected back on every read, so an unbounded blob is a mild
@@ -36,7 +42,7 @@ _PROJECT_ORDER_KEY = "project_order"
 _PREFERENCE_MAX_STORED_BYTES = 65535
 
 
-def _encode_config(config: dict[str, Any] | None) -> str | None:
+def encode_config(config: dict[str, Any] | None) -> str | None:
     """Pack a project's config dict into a compact JSON blob for storage.
 
     An empty or ``None`` config stores SQL ``NULL`` rather than ``"{}"``, so
@@ -58,7 +64,7 @@ def _encode_config(config: dict[str, Any] | None) -> str | None:
     return blob
 
 
-def _decode_config(raw: str | None) -> dict[str, Any]:
+def decode_config(raw: str | None) -> dict[str, Any]:
     """Unpack the stored ``config`` blob to a dict (``{}`` when unset).
 
     Defensive against a non-object blob: the encode path only ever writes JSON
@@ -75,7 +81,14 @@ def _decode_config(raw: str | None) -> dict[str, Any]:
     return decoded if isinstance(decoded, dict) else {}
 
 
-def _to_entity(row: SqlProject) -> Project:
+def _without_factory(config: dict[str, Any] | None) -> dict[str, Any] | None:
+    """*config* without the reserved Factory namespace, which only the Factory module writes."""
+    if not config or FACTORY_CONFIG_KEY not in config:
+        return config
+    return {key: value for key, value in config.items() if key != FACTORY_CONFIG_KEY}
+
+
+def project_entity(row: SqlProject) -> Project:
     """
     Convert a :class:`SqlProject` ORM row to a :class:`Project`.
 
@@ -88,7 +101,7 @@ def _to_entity(row: SqlProject) -> Project:
         user_id=row.user_id,
         created_at=row.created_at,
         updated_at=row.updated_at,
-        config=_decode_config(row.config),
+        config=decode_config(row.config),
     )
 
 
@@ -146,7 +159,15 @@ class SqlAlchemyProjectStore(ProjectStore):
     (projects are owner-private).
     """
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(
+        self,
+        storage_location: str,
+        *,
+        schema_policy: SchemaPolicy = "create",
+        access_provider: ProjectAccessProvider | None = None,
+        factory_tables_ready: Callable[[], bool] | None = None,
+        sql_grants_ready: Callable[[], bool] | None = None,
+    ) -> None:
         """
         Initialize the SQLAlchemy project store.
 
@@ -155,9 +176,22 @@ class SqlAlchemyProjectStore(ProjectStore):
 
         :param storage_location: SQLAlchemy database URI,
             e.g. ``"sqlite:///chat.db"``.
+        :param access_provider: Cleans up grants during deletion; defaults to SQL shares.
+            Server registration replaces this with its registered provider.
+        :param factory_tables_ready: Whether deletion may touch Factory tables, read
+            on each delete. None always permits them.
+        :param sql_grants_ready: Whether historical SQL grants and member markers
+            may be cleaned up. None follows factory_tables_ready. A deployment
+            without SQL share tables must supply a predicate that returns False.
         """
         super().__init__(storage_location)
-        self._engine = get_or_create_engine(storage_location)
+        self._access_provider = access_provider
+        self._factory_tables_ready = factory_tables_ready or (lambda: True)
+        self._sql_grants_ready = sql_grants_ready
+        self._deletion_readiness: ContextVar[tuple[bool, bool] | None] = ContextVar(
+            "project_deletion_readiness", default=None
+        )
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.project_store",
@@ -167,6 +201,36 @@ class SqlAlchemyProjectStore(ProjectStore):
             query_name_prefix="omnigent.project_store",
             immediate=True,
         )
+
+    def set_access_provider(self, provider: ProjectAccessProvider) -> None:
+        self._access_provider = provider
+
+    def factory_tables_ready(self) -> bool:
+        """Return the current readiness, or this deletion's saved decision."""
+        ready = self._deletion_readiness.get()
+        return self._factory_tables_ready() if ready is None else ready[0]
+
+    def sql_grants_ready(self) -> bool:
+        """Return SQL-grant readiness, or this deletion's saved decision."""
+        ready = self._deletion_readiness.get()
+        if ready is not None:
+            return ready[1]
+        return (
+            self.factory_tables_ready()
+            if self._sql_grants_ready is None
+            else self._sql_grants_ready()
+        )
+
+    @contextmanager
+    def project_deletion_scope(self) -> Iterator[None]:
+        """Share both readiness decisions across the route and its worker-thread calls."""
+        tables_ready = self.factory_tables_ready()
+        grants_ready = tables_ready if self._sql_grants_ready is None else self.sql_grants_ready()
+        token = self._deletion_readiness.set((tables_ready, grants_ready))
+        try:
+            yield
+        finally:
+            self._deletion_readiness.reset(token)
 
     def _name_taken(
         self,
@@ -213,7 +277,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         ``SqlProject.__table_args__`` for why that is acceptable.
         """
         created_at = now_epoch()
-        encoded_config = _encode_config(config)
+        encoded_config = encode_config(_without_factory(config))
 
         def write(session: Session) -> Project:
             require_active_account(session, user_id)
@@ -232,7 +296,7 @@ class SqlAlchemyProjectStore(ProjectStore):
             )
             session.add(row)
             session.flush()
-            return _to_entity(row)
+            return project_entity(row)
 
         return run_write_transaction(self._session_immediate, "insert_project", write)
 
@@ -242,7 +306,20 @@ class SqlAlchemyProjectStore(ProjectStore):
             row = session.get(SqlProject, (current_workspace_id(), project_id))
             if row is None or row.user_id != user_id:
                 return None
-            return _to_entity(row)
+            return project_entity(row)
+
+    def get_for_access(self, project_ids: Sequence[str]) -> dict[str, Project]:
+        """Up to ``MAX_LEVELS_BATCH`` projects by id, whoever owns them. See base class."""
+        if len(project_ids) > MAX_LEVELS_BATCH:
+            raise ValueError(f"at most {MAX_LEVELS_BATCH} project ids per call")
+        if not project_ids:
+            return {}
+        stmt = select(SqlProject).where(
+            SqlProject.workspace_id == current_workspace_id(),
+            SqlProject.id.in_(list(dict.fromkeys(project_ids))),
+        )
+        with self._session("select_projects_for_access") as session:
+            return {row.id: project_entity(row) for row in session.scalars(stmt)}
 
     def list(self, *, user_id: str | None) -> list[Project]:
         """List the owner's projects ordered by ``created_at ASC, id ASC``."""
@@ -254,7 +331,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 .order_by(asc(SqlProject.created_at), asc(SqlProject.id))
             )
             rows = session.execute(stmt).scalars().all()
-            return [_to_entity(r) for r in rows]
+            return [project_entity(r) for r in rows]
 
     def list_page(
         self, *, user_id: str | None, limit: int, after_id: str | None = None
@@ -277,7 +354,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 )
             stmt = stmt.order_by(asc(SqlProject.created_at), asc(SqlProject.id)).limit(limit + 1)
             rows = session.execute(stmt).scalars().all()
-            return [_to_entity(row) for row in rows[:limit]], len(rows) > limit
+            return [project_entity(row) for row in rows[:limit]], len(rows) > limit
 
     def update(
         self,
@@ -291,18 +368,23 @@ class SqlAlchemyProjectStore(ProjectStore):
 
         ``None`` leaves a field unchanged. Returns ``None`` if the project does
         not exist or is not owned by ``user_id``. A ``config`` of ``{}`` clears
-        the stored defaults (distinct from ``None`` = leave unchanged).
+        the stored defaults (distinct from ``None`` = leave unchanged). A new
+        ``config`` keeps the stored Factory settings (:data:`FACTORY_CONFIG_KEY`).
 
         A rename re-checks ``_name_taken``, which — as on ``create`` — is the
         only uniqueness guard, so concurrent renames to the same name can both
         land.
         """
-        encoded_config = _encode_config(config) if config is not None else None
+        client_config = _without_factory(config)
+        # Size-check the client's part before the transaction.
+        encode_config(client_config)
         updated_at = now_epoch()
 
         def write(session: Session) -> Project | None:
             require_active_account(session, user_id)
-            row = session.get(SqlProject, (current_workspace_id(), project_id))
+            row = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
             if row is None or row.user_id != user_id:
                 return None
             changed = False
@@ -314,28 +396,81 @@ class SqlAlchemyProjectStore(ProjectStore):
                     )
                 row.name = name
                 changed = True
-            if config is not None:
+            if client_config is not None:
+                stored_factory = decode_config(row.config).get(FACTORY_CONFIG_KEY)
+                encoded_config = encode_config(
+                    client_config
+                    if stored_factory is None
+                    else {**client_config, FACTORY_CONFIG_KEY: stored_factory}
+                )
                 if row.config != encoded_config:
                     row.config = encoded_config
                     changed = True
             if changed:
                 row.updated_at = updated_at
             session.flush()
-            return _to_entity(row)
+            return project_entity(row)
 
         return run_write_transaction(self._session_immediate, "update_project", write)
 
     def delete(self, project_id: str, *, user_id: str | None) -> bool:
         """Delete an owned project. Idempotent; returns ``False`` if not found."""
 
-        def write(session: Session) -> bool:
-            row = session.get(SqlProject, (current_workspace_id(), project_id))
+        def write(session: Session) -> bool | None:
+            row = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
             if row is None or row.user_id != user_id:
                 return False
+            if FACTORY_CONFIG_KEY in decode_config(row.config) and self.factory_tables_ready():
+                from omnigent.factory.identity_store import delete_project_identities_batch
+                from omnigent.factory.seen import seen_key
+                from omnigent.factory.share_provider import (
+                    DELETE_BATCH as SHARE_DELETE_BATCH,
+                )
+                from omnigent.factory.share_provider import delete_project_shares_batch
+                from omnigent.factory.ticket_store import DELETE_BATCH, count_project_tickets
+
+                remaining = count_project_tickets(session, project_id, limit=1)
+                if remaining:
+                    raise OmnigentError(
+                        "Delete this project's tickets first",
+                        code=ErrorCode.CONFLICT,
+                    )
+                # Factory writers hold this same parent lock until their inserts commit.
+                if delete_project_identities_batch(session, project_id) == DELETE_BATCH:
+                    raise OmnigentError(
+                        "Project identity cleanup is incomplete; try deleting it again",
+                        code=ErrorCode.CONFLICT,
+                    )
+                # Grants may remain from before the registered provider changed.
+                if (
+                    self.sql_grants_ready()
+                    and delete_project_shares_batch(session, project_id) == SHARE_DELETE_BATCH
+                ):
+                    return None
+                cleanup = getattr(self._access_provider, "cleanup_project_grants", None)
+                if cleanup is not None and not cleanup(project_entity(row), session=session):
+                    # Commit this batch before asking the caller to retry deletion.
+                    return None
+                session.execute(
+                    delete(SqlPreference).where(
+                        SqlPreference.workspace_id == current_workspace_id(),
+                        SqlPreference.user_id == (user_id or RESERVED_USER_LOCAL),
+                        SqlPreference.key == seen_key(project_id),
+                    )
+                )
             session.delete(row)
             return True
 
-        return run_write_transaction(self._session_immediate, "delete_project", write)
+        with self.project_deletion_scope():
+            deleted = run_write_transaction(self._session_immediate, "delete_project", write)
+        if deleted is None:
+            raise OmnigentError(
+                "Project share cleanup is incomplete; try deleting it again",
+                code=ErrorCode.CONFLICT,
+            )
+        return deleted
 
     def get_order(self, *, user_id: str | None) -> builtins.list[str] | None:
         """Return the active order used by project-list endpoints."""

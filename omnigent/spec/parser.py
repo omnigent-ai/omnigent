@@ -530,6 +530,9 @@ def _parse_tools_config(
 
 
 _TOOL_GROUP_NAMES: frozenset[str] = frozenset(ToolGroupsConfig.__dataclass_fields__)
+# Groups a release removed (``gadgets`` was renamed to ``spaces``); leftover keys
+# are ignored with a warning so old specs keep loading and never enable anything.
+_RETIRED_TOOL_GROUPS = frozenset({"gadgets"})
 
 
 def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
@@ -552,6 +555,9 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
     :raises OmnigentError: If *raw* is not a mapping, names an unknown
         group, maps a group to a non-boolean, or disables
         ``agent_discovery`` while a tool that needs it stays enabled.
+
+    A retired group key (see :data:`_RETIRED_TOOL_GROUPS`) is accepted and
+    ignored with a warning, without changing the group it was renamed to.
     """
     if raw is None:
         return ToolGroupsConfig()
@@ -560,7 +566,11 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
             f"tool_groups must be a YAML mapping, got {type(raw).__name__}",
             code=ErrorCode.INVALID_INPUT,
         )
-    unknown = sorted(str(key) for key in raw if str(key) not in _TOOL_GROUP_NAMES)
+    unknown = sorted(
+        str(key)
+        for key in raw
+        if str(key) not in _TOOL_GROUP_NAMES and str(key) not in _RETIRED_TOOL_GROUPS
+    )
     if unknown:
         raise OmnigentError(
             f"tool_groups: unknown group(s) {unknown}; "
@@ -569,6 +579,9 @@ def parse_tool_groups(raw: object, *, spawn: bool) -> ToolGroupsConfig:
         )
     enabled: dict[str, bool] = {}
     for name, value in raw.items():
+        if str(name) in _RETIRED_TOOL_GROUPS:
+            _log.warning("tool_groups.%s has been retired; ignoring it", name)
+            continue
         if not isinstance(value, bool):
             raise OmnigentError(
                 f"tool_groups.{name} must be a boolean, got {type(value).__name__}",

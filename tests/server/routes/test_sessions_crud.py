@@ -40,7 +40,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY
 from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
 from tests.runner.helpers import NullServerClient
-from tests.server.helpers import create_test_agent
+from tests.server.helpers import create_test_agent, install_recording_runner
 
 
 @pytest_asyncio.fixture()
@@ -92,6 +92,60 @@ async def test_creating_client_surface_survives_create_child_and_fork(
     fork_row = store.get_conversation(fork.json()["id"])
     assert fork_row is not None
     assert fork_row.labels[CLIENT_SURFACE_LABEL_KEY] == "web"
+
+
+@pytest.mark.parametrize("seeded", [False, True], ids=["unseeded", "initial_items"])
+async def test_failed_child_create_is_released_from_its_runner(
+    client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    seeded: bool,
+) -> None:
+    """A child create that fails after storing its session drops it from its runner too.
+
+    A seeded child fails after its ``initial_items`` were dispatched to that runner.
+    """
+    from omnigent.server.routes._sessions import orchestration
+
+    store = SqlAlchemyConversationStore(db_uri)
+    agent = await create_test_agent(client, name="released-child")
+    parent = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
+    assert parent.status_code == 201, parent.text
+    parent_id = parent.json()["id"]
+    store.set_runner_id(parent_id, "parent-runner")
+    runner = install_recording_runner(monkeypatch)
+    stored: list[str] = []
+
+    async def _failing_snapshot(_store: Any, session_id: str, *_: Any, **__: Any) -> Any:
+        stored.append(session_id)
+        raise RuntimeError("simulated snapshot failure")
+
+    monkeypatch.setattr(orchestration, "_get_session_snapshot", _failing_snapshot)
+    body: dict[str, Any] = {"agent_id": agent["id"], "parent_session_id": parent_id}
+    if seeded:
+        # The recording runner streams no output, so there is no relay to wait for.
+        monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", AsyncMock())
+        body["initial_items"] = [
+            {
+                "type": "message",
+                "data": {"role": "user", "content": [{"type": "input_text", "text": "Go"}]},
+            }
+        ]
+    try:
+        with pytest.raises(RuntimeError, match="simulated snapshot failure"):
+            await client.post("/v1/sessions", json=body)
+    finally:
+        await runner.client.aclose()
+
+    [child_id] = stored
+    assert store.get_conversation(child_id) is None
+    release = ("DELETE", f"/v1/sessions/{child_id}")
+    if seeded:
+        assert runner.requests == [("POST", f"/v1/sessions/{child_id}/events"), release]
+    else:
+        assert runner.requests == [release]
+    # Released through the runner it inherited, on the control path.
+    assert runner.lookups[-1] == (child_id, "parent-runner", True)
 
 
 async def test_native_clear_replacement_keeps_creating_surface(
@@ -407,6 +461,79 @@ def test_side_chat_reread_keeps_earlier_read_when_wider_read_overfills() -> None
     assert limits == [2, 3]
     assert [conv.id for conv in page.data] == ["kept"]
     assert (page.first_id, page.last_id, page.has_more) == ("kept", "hidden", True)
+
+
+def test_side_chat_reread_skipped_when_page_hides_no_side_chats() -> None:
+    """A short page with more rows that hid no side chats is read exactly once."""
+    from omnigent.server.routes.sessions import routes_core
+
+    def conversation(conversation_id: str, *, side_chat: bool = False) -> Conversation:
+        labels = {SIDE_CHAT_LABEL_KEY: "1"} if side_chat else {}
+        return Conversation(
+            id=conversation_id,
+            created_at=1,
+            updated_at=1,
+            root_conversation_id=conversation_id,
+            labels=labels,
+        )
+
+    # A store that stops a search after a fixed budget: one row, a cursor, more behind it.
+    budgeted = PagedList(
+        data=[conversation("only")],
+        first_id="only",
+        last_id="only",
+        has_more=True,
+    )
+    limits: list[int] = []
+
+    def read_page(limit: int) -> PagedList[Conversation]:
+        limits.append(limit)
+        return budgeted
+
+    page = routes_core._list_page_without_side_chats(read_page, 2, allow_reread=True)
+    assert limits == [2]
+    assert [conv.id for conv in page.data] == ["only"]
+    assert (page.first_id, page.last_id, page.has_more) == ("only", "only", True)
+
+
+def test_side_chat_reread_stops_when_wider_read_hides_no_new_side_chats() -> None:
+    """A wider read that comes back short without new side chats ends the re-reads."""
+    from omnigent.server.routes.sessions import routes_core
+
+    def conversation(conversation_id: str, *, side_chat: bool = False) -> Conversation:
+        labels = {SIDE_CHAT_LABEL_KEY: "1"} if side_chat else {}
+        return Conversation(
+            id=conversation_id,
+            created_at=1,
+            updated_at=1,
+            root_conversation_id=conversation_id,
+            labels=labels,
+        )
+
+    first = PagedList(
+        data=[conversation("kept"), conversation("hidden", side_chat=True)],
+        first_id="kept",
+        last_id="hidden",
+        has_more=True,
+    )
+    # The wider range finds no side chats beyond the one already seen and still
+    # returns short, so a third read at the same range would learn nothing.
+    wider = PagedList(
+        data=[conversation("newer"), conversation("hidden", side_chat=True)],
+        first_id="newer",
+        last_id="hidden",
+        has_more=True,
+    )
+    limits: list[int] = []
+
+    def read_page(limit: int) -> PagedList[Conversation]:
+        limits.append(limit)
+        return first if len(limits) == 1 else wider
+
+    page = routes_core._list_page_without_side_chats(read_page, 2, allow_reread=True)
+    assert limits == [2, 3]
+    assert [conv.id for conv in page.data] == ["newer"]
+    assert (page.first_id, page.last_id, page.has_more) == ("newer", "hidden", True)
 
 
 @pytest.mark.usefixtures("distinct_store_clock")

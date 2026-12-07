@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import unicodedata
@@ -2009,6 +2010,25 @@ def test_read_transcript_leaves_unflagged_login_text_untouched(
     assert _assistant_transcript_text(tmp_path, raw_text) == raw_text
 
 
+def test_read_transcript_endpoint_zero_uses_endpoint_guidance(tmp_path: Path) -> None:
+    raw_text = (
+        "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0."
+    )
+    rendered = _assistant_transcript_text(tmp_path, raw_text, is_api_error=True)
+
+    assert rendered.startswith(raw_text + "\n\n")
+    assert "endpoint is disabled" in rendered
+    assert "rate limit is 0" in rendered
+    assert "omni setup" not in rendered
+
+
+def test_read_transcript_unflagged_endpoint_zero_prose_is_untouched(tmp_path: Path) -> None:
+    raw_text = (
+        "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0."
+    )
+    assert _assistant_transcript_text(tmp_path, raw_text) == raw_text
+
+
 @pytest.mark.parametrize(
     "raw_text",
     [
@@ -2017,6 +2037,7 @@ def test_read_transcript_leaves_unflagged_login_text_untouched(
         # single-line anchor alone would miss them.
         "Login expired · Please run /login",
         "OAuth token revoked · Please run /login",
+        "Please run /login · API Error: 401 Invalid Token",
         "Your organization has disabled API key authentication · Run /login "
         "to sign in with your claude.ai account",
     ],
@@ -5032,6 +5053,7 @@ _FRAMEWORK_PROMPT = "Keep framework metadata separate."
         ),
         (("--", "--append-system-prompt=Positional."), None),
         (("--", "--append-system-prompt-file=missing.md"), None),
+        (("--", "--resume", "session-id"), None),
     ],
     ids=[
         "no-user-prompt",
@@ -5042,6 +5064,7 @@ _FRAMEWORK_PROMPT = "Keep framework metadata separate."
         "final-empty-joined-value-clears",
         "after-end-of-options",
         "file-after-end-of-options",
+        "resume-after-end-of-options",
     ],
 )
 def test_augment_claude_args_appends_caller_system_prompt(
@@ -5076,6 +5099,54 @@ def test_augment_claude_args_appends_caller_system_prompt(
         # The caller's prompt is sent once, so the launch command does not grow by its size.
         del omnigent_args[prompt_index : prompt_index + 2]
         assert args == [*merged_args, *omnigent_args]
+
+
+@pytest.mark.parametrize(
+    "user_args",
+    [
+        ("--resume", "session-id"),
+        ("--resume=session-id",),
+        ("-r", "session-id"),
+        ("--continue",),
+        ("-c",),
+        ("--from-pr", "123"),
+        ("--teleport",),
+        ("--resume", "session-id", "--append-system-prompt", "Review carefully."),
+        ("--append-system-prompt=Review carefully.", "--continue", "--fork-session"),
+    ],
+    ids=[
+        "resume-separate-value",
+        "resume-joined-value",
+        "resume-short",
+        "continue",
+        "continue-short",
+        "from-pr",
+        "teleport",
+        "resume-with-user-prompt",
+        "continue-fork-with-user-prompt",
+    ],
+)
+def test_augment_claude_args_sends_resumed_launch_prompt_through_session_start(
+    tmp_path: Path, user_args: tuple[str, ...]
+) -> None:
+    """
+    A resumed conversation can replay the system prompt recorded when it began,
+    so Omnigent's prompt rides SessionStart and the caller's flags pass through.
+    """
+    omnigent_args = augment_claude_args(
+        (), bridge_dir=tmp_path, python_executable="/venv/bin/python"
+    )
+
+    args = augment_claude_args(
+        user_args,
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+        append_system_prompt=_FRAMEWORK_PROMPT,
+    )
+
+    assert args == [*user_args, *omnigent_args]
+    startup_context = tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    assert startup_context.read_text(encoding="utf-8") == _FRAMEWORK_PROMPT
 
 
 @pytest.mark.parametrize(
@@ -5430,10 +5501,12 @@ def test_augment_claude_args_keeps_permission_hook_without_launch_session_id(
     assert "context_raw.json" in settings["statusLine"]["command"]
 
 
+@pytest.mark.parametrize("diagnostics_enabled", [False, True], ids=["disabled", "enabled"])
 def test_mcp_server_initialize_omits_blocked_channel_capability(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     subprocess_bridge_root: Path,
+    diagnostics_enabled: bool,
 ) -> None:
     """
     The MCP server does not advertise the org-blocked Channels capability.
@@ -5450,11 +5523,35 @@ def test_mcp_server_initialize_omits_blocked_channel_capability(
         "omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", subprocess_bridge_root
     )
     bridge_dir = prepare_bridge_dir("conv_abc", workspace=tmp_path)
+    data_dir = tmp_path / "data"
+    log_dir = data_dir / "logs" / "mcp-bridge"
+    import_guard = textwrap.dedent("""\
+        import os
+        import runpy
+        import sys
+        from pathlib import Path
+
+        def check_import(event, args):
+            if event == "import" and args[0] == "omnigent.harnesses.claude_native.bridge":
+                paths = list(Path(os.environ["OMNIGENT_DATA_DIR"]).glob("logs/mcp-bridge/*.log"))
+                if os.environ["OMNIGENT_HARNESS_STDERR_ENABLED"] == "1":
+                    assert len(paths) == 1
+                    phases = [
+                        line.split("phase=")[1] for line in paths[0].read_text().splitlines()
+                    ]
+                    assert phases == ["process_start"], phases
+                else:
+                    assert not paths
+
+        sys.addaudithook(check_import)
+        runpy.run_module("omnigent.harnesses.codex_native.mcp_bridge", run_name="__main__")
+        """)
     proc = subprocess.Popen(
         [
             sys.executable,
-            "-m",
-            "omnigent.harnesses.claude_native.bridge",
+            "-P",
+            "-c",
+            import_guard,
             "serve-mcp",
             "--bridge-dir",
             str(bridge_dir),
@@ -5463,23 +5560,22 @@ def test_mcp_server_initialize_omits_blocked_channel_capability(
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
         text=True,
+        env={
+            **os.environ,
+            "PYTHONPATH": str(Path(__file__).resolve().parents[3]),
+            "OMNIGENT_DATA_DIR": str(data_dir),
+            "OMNIGENT_HARNESS_STDERR_ENABLED": str(int(diagnostics_enabled)),
+        },
     )
     try:
         assert proc.stdin is not None
         assert proc.stdout is not None
-        proc.stdin.write(
-            json.dumps(
-                {
-                    "jsonrpc": "2.0",
-                    "id": 1,
-                    "method": "initialize",
-                    "params": {},
-                }
-            )
-            + "\n"
+        write_json_line(
+            proc.stdin,
+            {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
         )
-        proc.stdin.flush()
         initialize = read_json_line(proc.stdout, timeout_s=5.0)
+        assert initialize["jsonrpc"] == "2.0"
         assert initialize["id"] == 1
         capabilities = initialize["result"]["capabilities"]
         # Tools/list_changed is still needed for the active-turn relay.
@@ -5489,6 +5585,39 @@ def test_mcp_server_initialize_omits_blocked_channel_capability(
         assert "experimental" not in capabilities or "claude/channel" not in capabilities.get(
             "experimental", {}
         )
+        write_json_line(proc.stdin, {"jsonrpc": "2.0", "method": "notifications/initialized"})
+        write_json_line(proc.stdin, {"jsonrpc": "2.0", "id": 2, "method": "tools/list"})
+        tools = read_json_line(proc.stdout, timeout_s=5.0)
+        assert tools == {"jsonrpc": "2.0", "id": 2, "result": {"tools": []}}
+        proc.stdin.close()
+        with pytest.raises(EOFError):
+            read_json_line(proc.stdout, timeout_s=5.0)
+        assert proc.wait(timeout=5.0) == 0
+        assert proc.stderr is not None
+        stderr = proc.stderr.read()
+        paths = list(log_dir.glob("*.log"))
+        if diagnostics_enabled:
+            assert len(paths) == 1
+            trace_text = paths[0].read_text()
+            assert stderr == trace_text
+            phases = [line.split("phase=")[1] for line in trace_text.splitlines()]
+            assert phases[:4] == [
+                "process_start",
+                "imports_done",
+                "configuration_read",
+                "initialize_received",
+            ]
+            assert phases[-1] == "process_exit"
+            assert len(phases) == len(set(phases)) == 9
+            assert phases.index("initialize_received") < phases.index("initialize_answered")
+            assert (
+                phases.index("tools_list_received")
+                < phases.index("tools_list_handler_returned")
+                < phases.index("tools_list_served")
+            )
+        else:
+            assert not paths
+            assert stderr == ""
     finally:
         terminate_process(proc, timeout_s=5)
 
@@ -8870,7 +8999,7 @@ def test_serve_mcp_rejects_when_request_thread_cannot_start(
 
     monkeypatch.setattr(claude_native_bridge, "_MAX_CONCURRENT_MCP_REQUESTS", 1)
     monkeypatch.setattr(claude_native_bridge.sys, "stdin", _QueuedStdin())
-    monkeypatch.setattr(claude_native_bridge.threading, "Thread", _FailingThread)
+    monkeypatch.setattr(claude_native_bridge, "_McpRequestThread", _FailingThread)
     monkeypatch.setattr(
         claude_native_bridge,
         "_write_jsonrpc",
@@ -10312,6 +10441,26 @@ def test_hook_record_stop_failure_output_limit_details_are_rewritten() -> None:
             "Context limit reached",
         ),
         ("Login expired · Please run /login", "native_turn_error", "Login expired"),
+        (
+            "Please run /login · API Error: 403 Endpoint example-model has a rate limit set to 0.",
+            "model_endpoint_disabled",
+            "Please run /login · API Error: 403",
+        ),
+        (
+            'Please run /login · API Error: 403 Budget "example" has reached its limit of $1.',
+            "native_turn_error",
+            "Please run /login · API Error: 403 Budget",
+        ),
+        (
+            "Please run /login · API Error: 429 rate limit exceeded",
+            "native_turn_error",
+            "Please run /login · API Error: 429",
+        ),
+        (
+            "Please run /login · API Error: 503 Service Unavailable",
+            "native_turn_error",
+            "Please run /login · API Error: 503",
+        ),
         ("API Error: 500 upstream failed", "native_turn_error", "API Error: 500 upstream failed"),
     ],
 )
@@ -11362,6 +11511,69 @@ def test_a_draft_scrolled_past_its_first_line_is_seen_by_its_end() -> None:
     assert claude_native_bridge._draft_in_input_box(pane, needle, tail_needle=tail_needle) is True
     empty_box = "\n".join([rule, "❯ ", rule])
     assert not claude_native_bridge._draft_in_input_box(empty_box, needle, tail_needle=tail_needle)
+
+
+@pytest.mark.parametrize(
+    ("content", "pane"),
+    [
+        (
+            "q3 [System: sub-agent example-3 finished (completed) — 1 result waiting in inbox. "
+            "Call sys_read_inbox to collect.] Then summarise the result for the user in two "
+            "short paragraphs and list any follow-up work it mentions.",
+            "\n".join(
+                [
+                    "❯ q2 queued",
+                    "  follow-up number 2.",
+                    "  ctrl+x ctrl+s to send now",
+                    "",
+                    "✻ Imagining… (40s)",
+                    "",
+                    "─── ↑ 6 more " + "─" * 14,
+                    "  collect.] Then",
+                    "  summarise the result",
+                    "  for the user in two",
+                    "  short paragraphs and",
+                    "  list any follow-up work",
+                    "  it mentions.",
+                    "─" * 27,
+                    "",
+                    "  ⏸ manual mode on",
+                ]
+            ),
+        ),
+        (
+            "[System: sub-agent example finished (completed) — 1 result waiting in inbox. "
+            "Call sys_read_inbox to collect.]",
+            "\n".join(
+                [
+                    "✻ Worked for 34s",
+                    "  9:48 PM",
+                    "─── ↑ 2 more " + "─" * 14,
+                    "  [System: sub-agent example",
+                    "  finished (completed) — 1",
+                    "  result waiting in inbox.",
+                    "  Call sys_read_inbox to",
+                    "  collect.]",
+                    "─" * 27,
+                    "  ⏵⏵ auto mode on",
+                ]
+            ),
+        ),
+    ],
+    ids=["below-queued-messages", "sub-agent-wake-notice"],
+)
+def test_a_draft_overflowing_a_narrow_input_box_is_seen_by_its_end(
+    content: str, pane: str
+) -> None:
+    """A draft wrapped past a narrow box shows only its end, under a "↑ N more" rule."""
+    needle = claude_native_bridge._submit_needle(content)
+    tail_needle = claude_native_bridge._submit_tail_needle(content)
+
+    assert claude_native_bridge._draft_in_input_box(pane, needle, tail_needle=tail_needle) is True
+    assert (
+        claude_native_bridge._occupying_surface(pane)
+        == claude_native_bridge._SCROLLED_DRAFT_SURFACE
+    )
 
 
 @pytest.mark.parametrize(
@@ -13186,7 +13398,9 @@ class _EditableComposer:
         cursor: int,
         visible_rows: int | None = None,
         pane_rows: int | None = None,
+        box_rows: int | None = None,
         unavailable_clear_captures: int = 0,
+        swallowed_enters: int = 0,
     ) -> None:
         """
         :param draft: Text the person left in the box.
@@ -13199,14 +13413,20 @@ class _EditableComposer:
         :param pane_rows: When set, the pane has this many lines and keeps the
             bottom of the screen in view, as Claude Code 2.1.309 does: a draft
             too tall for it scrolls the opening rule and glyph row off the top.
+        :param box_rows: When set, the box wraps the draft at 24 columns and
+            caps its height at this many rows, as Claude Code 2.1.332 does: a
+            taller draft keeps its end under a "↑ N more" opening rule.
         :param unavailable_clear_captures: Captures that fail after clearing
             starts; readiness captures remain readable.
+        :param swallowed_enters: Leading Enters ignored, leaving the draft in the box.
         """
         self.text = draft
         self.cursor = cursor
         self._visible_rows = visible_rows
         self._pane_rows = pane_rows
+        self._box_rows = box_rows
         self._unavailable_clear_captures = unavailable_clear_captures
+        self._swallowed_enters = swallowed_enters
         self._clearing_started = False
         self.submitted: list[str] = []
         self._paste_buffer = ""
@@ -13242,6 +13462,8 @@ class _EditableComposer:
         elif args[0] == "send-keys" and args[-1] == "Space":
             self._clearing_started = True
             self._insert(" ")
+        elif args[0] == "send-keys" and args[-1] == "Enter" and self._swallowed_enters:
+            self._swallowed_enters -= 1
         elif args[0] == "send-keys" and args[-1] == "Enter":
             self.submitted.append(self.text)
             self.text, self.cursor = "", 0
@@ -13251,13 +13473,20 @@ class _EditableComposer:
         if self._clearing_started and self._unavailable_clear_captures:
             self._unavailable_clear_captures -= 1
             return ""
-        first, *rest = self.text.split("\n")
+        lines = self.text.split("\n")
+        if self._box_rows is not None:
+            lines = [row for line in lines for row in textwrap.wrap(line, 24) or [""]]
+        first, *rest = lines
         rows = [f"❯ {first}", *(f"  {row}" for row in rest)]
         if self._visible_rows is not None and len(rows) >= self._visible_rows:
             # The rows take every line the pane has: no closing rule.
             clipped = "\n".join(rows[: self._visible_rows])
             return f"⏺ done\n{self._RULE}\n{clipped}\n"
-        screen = ["⏺ done", self._RULE, *rows, self._RULE, "  ? for shortcuts"]
+        opening = self._RULE
+        if self._box_rows is not None and len(rows) > self._box_rows:
+            hidden = len(rows) - self._box_rows
+            opening, rows = f"─── ↑ {hidden} more {'─' * 16}", rows[hidden:]
+        screen = ["⏺ done", opening, *rows, self._RULE, "  ? for shortcuts"]
         if self._pane_rows is not None:
             screen = screen[-self._pane_rows :]
         return "\n".join(screen[1:] if self._pane_rows is None else screen) + "\n"
@@ -13453,6 +13682,10 @@ def test_unavailable_composer_capture_never_submits_the_leftover_draft(
 _TALL_DRAFT = "\n".join(f"STALE {idx}" for idx in range(30))
 
 
+@pytest.mark.parametrize("after_preflight", [False, True], ids=["visible", "after-preflight"])
+@pytest.mark.parametrize(
+    "geometry", [{"pane_rows": 10}, {"box_rows": 3}], ids=["pane-clipped", "height-capped"]
+)
 @pytest.mark.parametrize("cursor", [0, len(_TALL_DRAFT)], ids=["cursor-at-start", "cursor-at-end"])
 @pytest.mark.parametrize(
     ("inject", "expected"),
@@ -13476,9 +13709,11 @@ def test_a_draft_taller_than_the_pane_is_cleared_before_delivery(
     cursor: int,
     inject: Callable[[Path], None],
     expected: str,
+    geometry: dict[str, int],
+    after_preflight: bool,
 ) -> None:
     """
-    A draft too tall for the pane is cleared, not waited on as an overlay.
+    Clear a tall draft even when it first appears after the preflight capture.
 
     Claude Code keeps the bottom of its screen in view, so the draft scrolls
     the box's opening rule and ``❯`` row off the top. Read as "no input box",
@@ -13486,12 +13721,74 @@ def test_a_draft_taller_than_the_pane_is_cleared_before_delivery(
     terminal that never became ready.
     """
     bridge_dir = _picker_bridge_dir(tmp_path)
-    composer = _EditableComposer(_TALL_DRAFT, cursor=cursor, pane_rows=10)
+    composer = _EditableComposer(_TALL_DRAFT, cursor=cursor, **geometry)
     composer.install(monkeypatch)
+    monkeypatch.setattr(
+        claude_native_bridge,
+        "_claude_pane_state",
+        lambda *_args: claude_native_bridge._ClaudePaneState(alive=True),
+    )
+    if after_preflight:
+        capture = composer._capture_pane
+        first_capture = True
+
+        def capture_after_boot(socket_path: str, tmux_target: str) -> str:
+            nonlocal first_capture
+            if first_capture:
+                first_capture = False
+                return ""
+            return capture(socket_path, tmux_target)
+
+        monkeypatch.setattr(claude_native_bridge, "_capture_pane", capture_after_boot)
 
     inject(bridge_dir)
 
     assert [text.strip() for text in composer.submitted] == [expected]
+
+
+@pytest.mark.parametrize("swallowed_enters", [0, 1], ids=["accepted", "first-enter-swallowed"])
+@pytest.mark.parametrize("draft", ["", _TALL_DRAFT], ids=["empty-box", "leftover-draft"])
+@pytest.mark.parametrize(
+    "content",
+    [
+        "[System: sub-agent example finished (completed) — 1 result waiting in inbox. "
+        "Call sys_read_inbox to collect.]",
+        "Summarise the result for the user in two short paragraphs.\nDo you want to merge it?",
+    ],
+    ids=["sub-agent-wake-notice", "dialog-wording"],
+)
+def test_a_message_overflowing_a_capped_input_box_is_delivered(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    draft: str,
+    content: str,
+    swallowed_enters: int,
+) -> None:
+    """
+    A message taller than the capped input box is submitted once its end shows.
+
+    The box hides the ``❯`` row under a "↑ N more" rule, so the draft must be
+    read from the visible rows for the paste to be seen, verified and, after a
+    swallowed Enter, resubmitted.
+    """
+    bridge_dir = _picker_bridge_dir(tmp_path)
+    composer = _EditableComposer(
+        draft, cursor=len(draft), box_rows=3, swallowed_enters=swallowed_enters
+    )
+    composer.install(monkeypatch)
+    verified: list[bool] = []
+    verify = claude_native_bridge._verify_submit_accepted
+
+    def record_verification(*args: Any, **kwargs: Any) -> bool:
+        verified.append(verify(*args, **kwargs))
+        return verified[-1]
+
+    monkeypatch.setattr(claude_native_bridge, "_verify_submit_accepted", record_verification)
+
+    inject_user_message(bridge_dir, content=content)
+
+    assert [text.strip() for text in composer.submitted] == [content]
+    assert verified == [True]
 
 
 @pytest.mark.parametrize("slash", [False, True], ids=["web-message", "slash-command"])
@@ -14427,6 +14724,8 @@ _WRAPPED_BTW_PANE = "\n".join(
         (_INLINE_REVERSE_SEARCH_PANE, False),
         (_MODEL_PICKER_PANE, False),
         (_SHELL_MODE_PANE, False),
+        (_SHELL_MODE_PANE, True),
+        (_INLINE_REVERSE_SEARCH_PANE, True),
         (_REWIND_PANE, False),
         (_SETTINGS_PANEL_PANE, False),
         (_TASK_DETAILS_PANE, False),
@@ -14443,6 +14742,8 @@ _WRAPPED_BTW_PANE = "\n".join(
         "inline-reverse-search",
         "model-picker",
         "shell-mode",
+        "shell-mode-after-preflight",
+        "inline-search-after-preflight",
         "rewind",
         "settings-panel",
         "task-details-panel",
@@ -14769,12 +15070,17 @@ def test_wait_for_claude_prompt_ready_fails_fast_on_a_terminal_dialog(
     assert sends == []
 
 
+@pytest.mark.parametrize(
+    "pane",
+    [_TASK_DETAILS_PANE, _SHELL_MODE_PANE, _INLINE_REVERSE_SEARCH_PANE],
+    ids=["panel", "shell-mode", "history-search"],
+)
 @pytest.mark.parametrize("timeout_s", [0.0, 0.2, 5.0])
 def test_wait_for_claude_prompt_ready_preserves_a_panel_that_will_not_close(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout_s: float
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, timeout_s: float, pane: str
 ) -> None:
     """An ignored Escape preserves the terminal and cannot renew readiness's budget."""
-    sends = _fake_tmux(monkeypatch, [_TASK_DETAILS_PANE])
+    sends = _fake_tmux(monkeypatch, [pane])
     clock = _VirtualClock()
     monkeypatch.setattr(claude_native_bridge, "time", clock)
     expected_error = (
@@ -14782,7 +15088,7 @@ def test_wait_for_claude_prompt_ready_preserves_a_panel_that_will_not_close(
         if timeout_s
         else claude_native_bridge.ClaudePromptTimeout
     )
-    with pytest.raises(expected_error):
+    with pytest.raises(expected_error) as refusal:
         claude_native_bridge._wait_for_claude_prompt_ready(
             "/tmp/example/tmux.sock",
             "claude:0.0",
@@ -14790,6 +15096,9 @@ def test_wait_for_claude_prompt_ready_preserves_a_panel_that_will_not_close(
             bridge_dir=tmp_path,
             extend_for_slow_boot=False,
         )
+    if timeout_s and pane != _TASK_DETAILS_PANE:
+        assert isinstance(refusal.value, claude_native_bridge.ClaudeInputBoxOccupied)
+        assert refusal.value.surface == _occupying_surface(pane)
     assert (
         clock.monotonic()
         <= min(timeout_s, claude_native_bridge._OCCUPIED_INPUT_DISMISS_TIMEOUT_S)

@@ -43,6 +43,30 @@ _FILE_TOOLS_ON = ToolGroupsConfig(files=True)
 _CONVERSATION_ID = "conv_sec20870"
 
 
+@pytest.mark.asyncio
+async def test_upload_open_failure_makes_no_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A failed workspace open never sends an upload request."""
+    (tmp_path / "notes.txt").write_text("notes")
+
+    def unavailable(*args: object) -> None:
+        raise OSError("file unavailable")
+
+    monkeypatch.setattr("omnigent.runner.tool_dispatch.safe_open", unavailable)
+    captured: list[httpx.Request] = []
+    async with _recording_client(captured) as client:
+        result = await _execute_file_tool(
+            "sys_files_upload",
+            {"path": "notes.txt"},
+            client,
+            conversation_id="session_example",
+            session_workspace=tmp_path,
+        )
+    assert result == "Error: sys_files_upload failed: file unavailable"
+    assert captured == []
+
+
 def _recording_client(captured: list[httpx.Request]) -> httpx.AsyncClient:
     """
     Build an AP-server client that records requests and returns a

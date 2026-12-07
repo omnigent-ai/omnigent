@@ -44,7 +44,9 @@ import {
   createElement,
   createRef,
   StrictMode,
+  useEffect,
   useRef,
+  useState,
   type ComponentRef,
   type ReactElement,
 } from "react";
@@ -84,13 +86,20 @@ import {
 import { serializeReplyDraft, type StoredReplyDraft } from "@/lib/replyDraft";
 import { ApiError } from "@/lib/sessionsApi";
 import * as sessionsApi from "@/lib/sessionsApi";
+import * as sessionTimersApi from "@/lib/sessionTimersApi";
 import * as filesApi from "@/lib/filesApi";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { composerContextToLabels } from "@/lib/composerContextAdapters";
 import { CHAT_COLUMN_WIDTH } from "./chatLayout";
 import {
+  resetSpaceRailRequests,
+  takeSpaceSessionMenuRequest,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
+import {
   MobileHeaderControlsProvider,
   MobileHeaderControlsSlot,
+  useSessionControlSlotRef,
 } from "@/shell/MobileHeaderControlsSlot";
 
 // Composer reads workspace files via a TanStack query hook (for "@"-file
@@ -309,12 +318,12 @@ vi.mock("@/lib/goalApi", async (importOriginal) => ({
 import type { ElicitationBlock, UserMessageBlock } from "@/lib/blocks";
 import { getGoal } from "@/lib/goalApi";
 import { TooltipProvider } from "@/components/ui/tooltip";
-import { Composer, computeIsWorking, takeGadgetComposerQuote } from "./ChatPage";
+import { Composer, computeIsWorking, takeSpaceComposerQuote } from "./ChatPage";
 import {
-  queueGadgetComposerQuote,
-  resetGadgetComposerQuotes,
-  useGadgetComposerQuotes,
-} from "@/lib/gadgetComposerQuotes";
+  queueSpaceComposerQuote,
+  resetSpaceComposerQuotes,
+  useSpaceComposerQuotes,
+} from "@/lib/spaceComposerQuotes";
 import { readAlwaysSteer, writeAlwaysSteer } from "@/lib/alwaysSteerPreferences";
 import { appendPromptHistoryEntry } from "@/hooks/usePromptHistory";
 import { withSessionMentionHint } from "@/lib/composerMentions";
@@ -464,6 +473,271 @@ describe("Composer focus handle", () => {
     rerender(<Composer {...composerProps({ permissionLevel: 1 })} ref={ref} />);
     act(() => ref.current?.focus());
     expect(textarea()).not.toHaveFocus();
+  });
+});
+
+describe("Composer over a full screen space", () => {
+  beforeEach(() => {
+    clearSessionDrafts();
+    useChatStore.setState({
+      conversationId: "conv_dock",
+      sessionHarness: "claude-native",
+      claudePermissionMode: "default",
+      blocks: [],
+    });
+  });
+
+  afterEach(() => {
+    cleanup();
+    clearSessionDrafts();
+    composerSessionSnapshot.hostId = null;
+  });
+
+  it("keeps its draft, quote cards included, moving into the popover and back", () => {
+    const popover = document.createElement("div");
+    document.body.append(popover);
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    const props = composerProps();
+    const view = render(<Composer {...props} ref={ref} />);
+    try {
+      // A quote and a comment are in the draft before Reply moves it into the popover.
+      act(() => ref.current?.appendReplyQuote("Signups climbed"));
+      fireEvent.change(textarea(), { target: { value: "Make it bars" } });
+      view.rerender(<Composer {...props} ref={ref} portalTarget={popover} />);
+      expect(popover).toContainElement(textarea());
+      expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Signups climbed");
+      expect(textarea()).toHaveValue("Make it bars");
+      act(() => ref.current?.appendReplyQuote("702 weekly signups"));
+      expect(screen.getAllByTestId("composer-reply-quote")).toHaveLength(2);
+
+      // Leaving full screen puts it back in place with the same draft.
+      view.rerender(<Composer {...props} ref={ref} portalTarget={null} />);
+      expect(popover.querySelector("textarea")).toBeNull();
+      expect(screen.getAllByTestId("composer-reply-quote")).toHaveLength(2);
+      // The comment typed before the move is still there, in its place after the first card.
+      expect(screen.getByLabelText("Reply text before quote 2")).toHaveValue("Make it bars");
+    } finally {
+      popover.remove();
+    }
+  });
+
+  it("takes focus when it opens in the popover", () => {
+    const popover = document.createElement("div");
+    document.body.append(popover);
+    const props = composerProps();
+    const view = render(<Composer {...props} />);
+    try {
+      (document.activeElement as HTMLElement | null)?.blur();
+      view.rerender(<Composer {...props} portalTarget={popover} />);
+      expect(textarea()).toHaveFocus();
+    } finally {
+      popover.remove();
+    }
+  });
+
+  it("brings nothing back after sending from the popover and closing it", () => {
+    const popover = document.createElement("div");
+    document.body.append(popover);
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    // As the session page does: sending from the popover closes it.
+    let target: HTMLElement | null = popover;
+    const props = composerProps({
+      onSend: vi.fn(() => {
+        target = null;
+      }),
+    });
+    const view = render(<Composer {...props} ref={ref} portalTarget={target} />);
+    try {
+      act(() => ref.current?.appendReplyQuote("Signups climbed"));
+      fireEvent.change(textarea(), { target: { value: "Make it bars" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      expect(props.onSend).toHaveBeenCalledOnce();
+      const [sentText, , sentReply] = vi.mocked(props.onSend).mock.calls[0]!;
+      expect(sentText).toBe("> Signups climbed\n\nMake it bars");
+      expect(sentReply?.quotes).toEqual([{ before: "", text: "Signups climbed" }]);
+      view.rerender(<Composer {...props} ref={ref} portalTarget={target} />);
+
+      expect(popover.querySelector("textarea")).toBeNull();
+      expect(textarea()).toHaveValue("");
+      expect(screen.queryByTestId("composer-reply-quote")).toBeNull();
+      expect(getSessionDraft("conv_dock")?.text ?? "").toBe("");
+      // Opening it again shows the empty draft too.
+      view.rerender(<Composer {...props} ref={ref} portalTarget={popover} />);
+      expect(textarea()).toHaveValue("");
+      expect(screen.queryByTestId("composer-reply-quote")).toBeNull();
+    } finally {
+      popover.remove();
+    }
+  });
+
+  it("closes its popover on Escape instead of stopping the turn, keeping the draft", () => {
+    const popover = document.createElement("div");
+    document.body.append(popover);
+    const onEscape = vi.fn();
+    const props = composerProps({ isWorking: true, onEscape });
+    render(<Composer {...props} portalTarget={popover} />);
+    try {
+      fireEvent.change(textarea(), { target: { value: "half a reply" } });
+
+      fireEvent.keyDown(textarea(), { key: "Escape" });
+      expect(onEscape).toHaveBeenCalledOnce();
+      expect(props.onStop).not.toHaveBeenCalled();
+      expect(textarea()).toHaveValue("half a reply");
+
+      // An Escape that cancels IME composition doesn't close it; one after it does.
+      fireEvent.compositionStart(textarea());
+      fireEvent.keyDown(textarea(), { key: "Escape" });
+      fireEvent.keyDown(textarea(), { key: "Escape", isComposing: true });
+      fireEvent.keyDown(textarea(), { key: "Escape", keyCode: 229 });
+      expect(onEscape).toHaveBeenCalledOnce();
+      fireEvent.compositionEnd(textarea());
+      fireEvent.keyDown(textarea(), { key: "Escape", keyCode: 229 });
+      expect(onEscape).toHaveBeenCalledOnce();
+      fireEvent.keyDown(textarea(), { key: "Escape" });
+      expect(onEscape).toHaveBeenCalledTimes(2);
+
+      // From one of the composer's buttons too.
+      const button = within(popover).getAllByRole("button")[0]!;
+      button.focus();
+      fireEvent.keyDown(button, { key: "Escape" });
+      expect(onEscape).toHaveBeenCalledTimes(3);
+      expect(props.onStop).not.toHaveBeenCalled();
+
+      // An Escape something in the composer already took doesn't close it.
+      const handled = new KeyboardEvent("keydown", {
+        key: "Escape",
+        bubbles: true,
+        cancelable: true,
+      });
+      handled.preventDefault();
+      button.dispatchEvent(handled);
+      expect(onEscape).toHaveBeenCalledTimes(3);
+    } finally {
+      popover.remove();
+    }
+  });
+
+  it("shows its host, permission and harness controls only in the Open session menu", () => {
+    composerSessionSnapshot.hostId = "host-dock";
+    const { unmount } = renderWithTooltips(
+      <Composer {...composerProps({ showClaudePermissionMode: true })} />,
+    );
+    expect(screen.getByTestId("composer-permission-chip")).toBeInTheDocument();
+    expect(screen.getByTestId("composer-config-gear")).toBeInTheDocument();
+    expect(screen.getByTestId("composer-host-select")).toBeInTheDocument();
+    unmount();
+
+    renderWithTooltips(
+      <Composer {...composerProps({ showClaudePermissionMode: true, controlsElsewhere: true })} />,
+    );
+    expect(screen.queryByTestId("composer-permission-chip")).toBeNull();
+    expect(screen.queryByTestId("composer-config-gear")).toBeNull();
+    expect(screen.queryByTestId("composer-host-select")).toBeNull();
+    cleanup();
+
+    // With the menu's slots offered, the controls render there.
+    function MenuSlots() {
+      const hostSlot = useSessionControlSlotRef("conv_dock", "host");
+      const permission = useSessionControlSlotRef("conv_dock", "permission");
+      const harness = useSessionControlSlotRef("conv_dock", "harness");
+      return (
+        <>
+          <div ref={hostSlot} data-testid="menu-host" />
+          <div ref={permission} data-testid="menu-permission" />
+          <div ref={harness} data-testid="menu-harness" />
+        </>
+      );
+    }
+    renderWithTooltips(
+      <MobileHeaderControlsProvider>
+        <MenuSlots />
+        <Composer {...composerProps({ showClaudePermissionMode: true, controlsElsewhere: true })} />
+      </MobileHeaderControlsProvider>,
+    );
+    expect(
+      within(screen.getByTestId("menu-permission")).getByTestId("composer-permission-chip"),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("menu-harness")).getByTestId("composer-config-gear"),
+    ).toBeInTheDocument();
+    expect(
+      within(screen.getByTestId("menu-host")).getByTestId("composer-host-select"),
+    ).toBeInTheDocument();
+  });
+});
+
+describe("Composer over a full screen space, with its Open session menu closed", () => {
+  // The space's Open session menu: it mounts the composer's control slots only while open, and
+  // opens when the composer asks.
+  function OpenSessionMenu() {
+    const requested = useSpaceRailRequest((state) => state.sessionMenuRequested === "conv_dock");
+    const [open, setOpen] = useState(false);
+    useEffect(() => {
+      if (requested && takeSpaceSessionMenuRequest("conv_dock")) setOpen(true);
+    }, [requested]);
+    const permission = useSessionControlSlotRef("conv_dock", "permission");
+    const harness = useSessionControlSlotRef("conv_dock", "harness");
+    if (!open) return null;
+    return (
+      <div data-testid="open-session-menu">
+        <div ref={permission} />
+        <div ref={harness} />
+      </div>
+    );
+  }
+
+  function renderDocked(props: Partial<Parameters<typeof Composer>[0]> = {}) {
+    useChatStore.setState({
+      conversationId: "conv_dock",
+      sessionHarness: "codex-native",
+      codexApprovalMode: "ask-for-approval",
+      llmModel: "sonnet",
+    });
+    renderWithTooltips(
+      <MobileHeaderControlsProvider>
+        <OpenSessionMenu />
+        <Composer
+          {...composerProps({
+            controlsElsewhere: true,
+            showCodexApprovalMode: true,
+            isTerminalFirst: true,
+            isNativeWrapper: true,
+            showModels: true,
+            modelPickerKind: "claude",
+            codexModelOptions: CLAUDE_MODEL_OPTIONS,
+            ...props,
+          })}
+        />
+      </MobileHeaderControlsProvider>,
+    );
+  }
+
+  afterEach(() => {
+    cleanup();
+    resetSpaceRailRequests();
+  });
+
+  it("opens the menu and the model picker for /model", async () => {
+    renderDocked();
+    expect(screen.queryByTestId("open-session-menu")).toBeNull();
+    fireEvent.change(textarea(), { target: { value: "/model " } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(await screen.findByTestId("composer-agent-menu")).toBeInTheDocument();
+    expect(screen.getByTestId("open-session-menu")).toBeInTheDocument();
+  });
+
+  it("opens the menu and the permission picker for /permissions", async () => {
+    renderDocked();
+    fireEvent.change(textarea(), { target: { value: "/permissions" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(await screen.findByTestId("composer-permission-menu")).toBeVisible();
+    expect(textarea()).toHaveValue("");
+  });
+
+  it("opens the menu and the model picker for Ctrl+Shift+M", async () => {
+    renderDocked();
+    fireEvent.keyDown(document.body, { key: "M", code: "KeyM", ctrlKey: true, shiftKey: true });
+    expect(await screen.findByTestId("composer-agent-menu")).toBeInTheDocument();
   });
 });
 
@@ -834,6 +1108,29 @@ describe("Composer growth layout", () => {
     expect(onGrowth).toHaveBeenCalledOnce();
     act(notifyResize);
     expect(onGrowth).toHaveBeenCalledOnce();
+
+    // Shown over a full screen space and back, it measures the form it now renders.
+    const popover = document.createElement("div");
+    document.body.append(popover);
+    onTestFinished(() => popover.remove());
+    const props = composerProps({ onViewportShrinkPinScroll: onGrowth });
+    view.rerender(
+      <div data-chat-surface data-testid="chat-surface">
+        <Composer {...props} portalTarget={popover} />
+      </div>,
+    );
+    expect(surface.style.getPropertyValue("--session-composer-height")).toBe("");
+    view.rerender(
+      <div data-chat-surface data-testid="chat-surface">
+        <Composer {...props} portalTarget={null} />
+      </div>,
+    );
+    expect(surface.style.getPropertyValue("--session-composer-height")).toBe("112px");
+    height = 160;
+    act(notifyResize);
+    expect(surface.style.getPropertyValue("--session-composer-height")).toBe("160px");
+
+    disconnect.mockClear();
     view.unmount();
     expect(disconnect).toHaveBeenCalledOnce();
     expect(surface.style.getPropertyValue("--session-composer-height")).toBe("");
@@ -1689,18 +1986,22 @@ describe("Composer slash-command menu", () => {
   function renderSessionComposer(
     harness: "claude-native" | "codex-native" | "claude-sdk",
     advertised: Partial<typeof FALLBACK_SERVER_INFO> | "loading",
+    strict = false,
+    permissionLevel: number | null = null,
   ) {
     const { sessionHarness } = useChatStore.getState();
     onTestFinished(() => useChatStore.setState({ sessionHarness }));
     useChatStore.setState({ sessionHarness: harness });
-    const props = composerProps({ isNativeWrapper: harness !== "claude-sdk" });
-    render(
+    const props = composerProps({ isNativeWrapper: harness !== "claude-sdk", permissionLevel });
+    const composer = (
       <CapabilitiesProvider
         info={advertised === "loading" ? "loading" : { ...FALLBACK_SERVER_INFO, ...advertised }}
       >
         <Composer {...props} />
-      </CapabilitiesProvider>,
+      </CapabilitiesProvider>
     );
+    // StrictMode replays effects the way the development app does.
+    render(strict ? <StrictMode>{composer}</StrictMode> : composer);
     return props;
   }
 
@@ -1751,6 +2052,444 @@ describe("Composer slash-command menu", () => {
     fireEvent.keyDown(textarea(), { key: "Enter" });
     expect(clearContext).not.toHaveBeenCalled();
     expect(onSend).toHaveBeenCalledExactlyOnceWith("/clear", undefined);
+  });
+
+  const savedLoop = {
+    timerId: "st_loop",
+    fireAt: "2026-11-25T10:05:00+00:00",
+    intervalSeconds: 300,
+    replacedTimerId: null,
+  };
+  function renderLoopComposer(
+    harness: "claude-native" | "claude-sdk" | "codex-native",
+    advertised: Partial<typeof FALLBACK_SERVER_INFO> | "loading",
+    running: string | null = null,
+    strict = false,
+    permissionLevel: number | null = null,
+  ) {
+    const props = renderSessionComposer(harness, advertised, strict, permissionLevel);
+    const stopLoop = vi.spyOn(sessionTimersApi, "stopSessionLoop").mockResolvedValue(running);
+    const cancelTimer = vi.spyOn(sessionTimersApi, "cancelSessionTimer").mockResolvedValue(true);
+    const setTimer = vi.spyOn(sessionTimersApi, "setSessionTimer").mockResolvedValue(savedLoop);
+    const sendPrompt = vi.spyOn(sessionTimersApi, "sendLoopPrompt").mockResolvedValue(undefined);
+    return { stopLoop, cancelTimer, setTimer, sendPrompt, onSend: props.onSend };
+  }
+  const savesTimers = { session_timers: true, session_loops: true, session_loop_creation: true };
+  const armed = { seconds: 300, repeat: true, note: "check CI", origin: "loop" };
+  function submitLoop(text: string) {
+    fireEvent.change(textarea(), { target: { value: text } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+  }
+  /** A promise the test settles by hand, to order overlapping commands. */
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (error: Error) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  // Which harness and server combinations offer /loop is unit-tested on
+  // composerOffersLoop (ChatPage.test.ts); these cover the composer's entry points,
+  // which are the same on every harness, so one native wrapper stands for all.
+  it("/loop from the menu fills the command so the user types the interval and prompt", () => {
+    const { setTimer, onSend } = renderLoopComposer("claude-native", savesTimers);
+    fireEvent.change(textarea(), { target: { value: "/lo" } });
+    fireEvent.click(screen.getByTestId("slash-menu-item-loop"));
+    expect(textarea()).toHaveValue("/loop ");
+    expect(setTimer).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("/loop <interval> <prompt> arms a loop-tagged timer and runs the prompt now", async () => {
+    const { stopLoop, cancelTimer, setTimer, sendPrompt, onSend } = renderLoopComposer(
+      "claude-native",
+      savesTimers,
+    );
+    submitLoop("/loop 5m check CI");
+    await waitFor(() => expect(setTimer).toHaveBeenCalledExactlyOnceWith("conv_test", armed));
+    // The server replaces a running loop itself; nothing is listed or cancelled first.
+    expect(stopLoop).not.toHaveBeenCalled();
+    expect(cancelTimer).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue("");
+    expect(await screen.findByText(/^Loop armed: every 5m/)).toBeVisible();
+    // The command itself never reaches the agent; the prompt runs once now as the
+    // same loop-tagged message every tick sends, not as composer input.
+    expect(sendPrompt).toHaveBeenCalledExactlyOnceWith("conv_test", "check CI");
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it("a new /loop says when the server replaced the session's running loop", async () => {
+    const { cancelTimer, setTimer } = renderLoopComposer("claude-sdk", savesTimers);
+    setTimer.mockResolvedValueOnce({ ...savedLoop, replacedTimerId: "st_old" });
+    submitLoop("/loop 10m check CI");
+    expect(await screen.findByText(/replacing the previous loop/)).toBeVisible();
+    expect(cancelTimer).not.toHaveBeenCalled();
+  });
+
+  it("/loop warns when the prompt reads as a command, which a message may not run", async () => {
+    const { setTimer } = renderLoopComposer("claude-sdk", savesTimers);
+    submitLoop("/loop 5m /babysit-prs");
+    await waitFor(() => expect(setTimer).toHaveBeenCalledOnce());
+    expect(await screen.findByText(/so it may not run as one/)).toBeVisible();
+  });
+
+  it.each([
+    ["one loop", "st_old", "Loop stopped."],
+    ["no loop", null, "No loop is running in this session."],
+  ] as const)(
+    "/loop stop asks the server to stop the session's loop (%s)",
+    async (_, running, hint) => {
+      const { stopLoop, setTimer, onSend } = renderLoopComposer("claude-sdk", savesTimers, running);
+      submitLoop("/loop stop");
+      expect(await screen.findByText(hint)).toBeVisible();
+      expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test");
+      expect(setTimer).not.toHaveBeenCalled();
+      expect(onSend).not.toHaveBeenCalled();
+    },
+  );
+
+  it("an editor stops the shared loop with creation disabled", async () => {
+    const { stopLoop, setTimer, sendPrompt, onSend } = renderLoopComposer(
+      "claude-sdk",
+      { ...savesTimers, session_loop_creation: false },
+      "st_other",
+      false,
+      2,
+    );
+    stopLoop.mockResolvedValueOnce("st_other").mockResolvedValue(null);
+    submitLoop("/loop stop");
+    expect(await screen.findByText("Loop stopped.")).toBeVisible();
+    expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test");
+    submitLoop("/loop stop");
+    expect(await screen.findByText("No loop is running in this session.")).toBeVisible();
+    expect(setTimer).not.toHaveBeenCalled();
+    expect(sendPrompt).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+  });
+
+  it.each(["delivered", "refused"] as const)(
+    "/loop stop waits for the save, not the first prompt (%s)",
+    async (outcome) => {
+      const { stopLoop, setTimer, sendPrompt, cancelTimer } = renderLoopComposer(
+        "claude-sdk",
+        savesTimers,
+        "st_loop",
+      );
+      const arming = deferred<typeof savedLoop>();
+      const firstPrompt = deferred<void>();
+      onTestFinished(() => act(async () => firstPrompt.resolve()));
+      setTimer.mockImplementationOnce(() => arming.promise);
+      sendPrompt.mockImplementationOnce(() => firstPrompt.promise);
+      submitLoop("/loop 5m check CI");
+      submitLoop("/loop stop");
+      // The stop has not started while the arm is still saving.
+      await Promise.resolve();
+      expect(setTimer).toHaveBeenCalledOnce();
+      expect(stopLoop).not.toHaveBeenCalled();
+      arming.resolve(savedLoop);
+      await waitFor(() =>
+        expect(sendPrompt).toHaveBeenCalledExactlyOnceWith("conv_test", "check CI"),
+      );
+      // Delivery is still pending, but the saved timer can already be stopped.
+      await waitFor(() => expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test"));
+      expect(await screen.findByText("Loop stopped.")).toBeVisible();
+      await act(async () => {
+        if (outcome === "delivered") firstPrompt.resolve();
+        else firstPrompt.reject(new Error("The first prompt was refused"));
+      });
+      expect(screen.getByText("Loop stopped.")).toBeVisible();
+      expect(textarea()).toHaveValue("");
+      if (outcome === "refused") {
+        expect(cancelTimer).toHaveBeenCalledExactlyOnceWith("conv_test", "st_loop");
+      } else {
+        expect(cancelTimer).not.toHaveBeenCalled();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "a late /loop refusal preserves its replacement (remount: %s)",
+    async (remount) => {
+      const { setTimer, sendPrompt, cancelTimer } = renderLoopComposer("claude-sdk", savesTimers);
+      const firstPrompt = deferred<void>();
+      onTestFinished(() => act(async () => firstPrompt.resolve()));
+      sendPrompt.mockImplementationOnce(() => firstPrompt.promise);
+      submitLoop("/loop 5m check CI");
+      await waitFor(() => expect(sendPrompt).toHaveBeenCalledOnce());
+
+      if (remount) {
+        cleanup();
+        renderSessionComposer("claude-sdk", savesTimers);
+      }
+      setTimer.mockResolvedValueOnce({
+        ...savedLoop,
+        timerId: "st_new",
+        intervalSeconds: 120,
+        replacedTimerId: "st_loop",
+      });
+      submitLoop("/loop 2m check deploy");
+      expect(await screen.findByText(/^Loop armed: every 2m/)).toBeVisible();
+      expect(sendPrompt).toHaveBeenLastCalledWith("conv_test", "check deploy");
+
+      if (remount) cleanup();
+      await act(async () => firstPrompt.reject(new Error("The first prompt was refused")));
+      expect(cancelTimer).toHaveBeenCalledExactlyOnceWith("conv_test", "st_loop");
+      if (remount) {
+        expect(getSessionDraft("conv_test")).toBeUndefined();
+        expect(
+          JSON.parse(sessionStorage.getItem("omnigent.sessionDrafts") ?? "{}"),
+        ).not.toHaveProperty("conv_test");
+        renderSessionComposer("claude-sdk", savesTimers);
+      } else {
+        expect(screen.getByText(/^Loop armed: every 2m/)).toBeVisible();
+      }
+      expect(textarea()).toHaveValue("");
+    },
+  );
+
+  it("a refused /loop save cannot restore its draft over a replacement from a new composer", async () => {
+    const { setTimer, sendPrompt } = renderLoopComposer("claude-sdk", savesTimers);
+    const firstSave = deferred<never>();
+    const replacementSave = deferred<typeof savedLoop>();
+    onTestFinished(() => act(async () => replacementSave.resolve(savedLoop)));
+    setTimer.mockImplementationOnce(() => firstSave.promise);
+    submitLoop("/loop 5m check CI");
+    await waitFor(() => expect(setTimer).toHaveBeenCalledOnce());
+
+    cleanup();
+    renderSessionComposer("claude-sdk", savesTimers);
+    setTimer.mockImplementationOnce(() => replacementSave.promise);
+    submitLoop("/loop 2m check deploy");
+    expect(setTimer).toHaveBeenCalledOnce();
+
+    await act(async () => firstSave.reject(new Error("The first save was refused")));
+    await waitFor(() => expect(setTimer).toHaveBeenCalledTimes(2));
+    await act(async () => replacementSave.resolve({ ...savedLoop, intervalSeconds: 120 }));
+    expect(await screen.findByText(/^Loop armed: every 2m/)).toBeVisible();
+    expect(sendPrompt).toHaveBeenCalledExactlyOnceWith("conv_test", "check deploy");
+    expect(textarea()).toHaveValue("");
+    expect(getSessionDraft("conv_test")).toBeUndefined();
+    expect(JSON.parse(sessionStorage.getItem("omnigent.sessionDrafts") ?? "{}")).not.toHaveProperty(
+      "conv_test",
+    );
+  });
+
+  it("shows a /loop command's problem under the composer and arms nothing", async () => {
+    // What is wrong with a command is loopCommand.test.ts's; this is where it shows.
+    const typed = "/loop 90s check CI";
+    const { setTimer, onSend } = renderLoopComposer("claude-sdk", savesTimers);
+    submitLoop(typed);
+    expect(await screen.findByText(/The shortest loop is 2m; 90s is too short\./)).toBeVisible();
+    expect(setTimer).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+    // The typed command stays for the user to fix.
+    expect(textarea()).toHaveValue(typed);
+  });
+
+  it.each(["success", "failure"])(
+    "a newer /loop validation error survives an older command's %s",
+    async (outcome) => {
+      const { setTimer, sendPrompt, cancelTimer } = renderLoopComposer("claude-sdk", savesTimers);
+      const firstPrompt = deferred<void>();
+      onTestFinished(() => act(async () => firstPrompt.resolve()));
+      sendPrompt.mockImplementationOnce(() => firstPrompt.promise);
+      submitLoop("/loop 5m check CI");
+      await waitFor(() => expect(sendPrompt).toHaveBeenCalledOnce());
+
+      const typed = "/loop 90s check CI";
+      submitLoop(typed);
+      expect(screen.getByText(/The shortest loop is 2m; 90s is too short\./)).toBeVisible();
+      await act(async () => {
+        if (outcome === "success") firstPrompt.resolve();
+        else firstPrompt.reject(new Error("The first prompt was refused"));
+      });
+
+      expect(screen.getByText(/The shortest loop is 2m; 90s is too short\./)).toBeVisible();
+      expect(textarea()).toHaveValue(typed);
+      expect(setTimer).toHaveBeenCalledOnce();
+      expect(sendPrompt).toHaveBeenCalledOnce();
+      if (outcome === "failure")
+        expect(cancelTimer).toHaveBeenCalledExactlyOnceWith("conv_test", "st_loop");
+      else expect(cancelTimer).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([false, true])(
+    "/loop shows the error and gives the command back when the timer is refused (StrictMode: %s)",
+    async (strict) => {
+      const { setTimer, sendPrompt, onSend } = renderLoopComposer(
+        "claude-sdk",
+        savesTimers,
+        null,
+        strict,
+      );
+      setTimer.mockRejectedValueOnce(
+        new Error("This session is archived, so it can't take timers"),
+      );
+      submitLoop("/loop 5m check CI");
+      expect(await screen.findByText(/archived/)).toBeVisible();
+      expect(sendPrompt).not.toHaveBeenCalled();
+      expect(onSend).not.toHaveBeenCalled();
+      // Back in the visible composer, not parked in the session's saved draft.
+      expect(textarea()).toHaveValue("/loop 5m check CI");
+    },
+  );
+
+  it("/loop cancels the timer it just saved when the first run is refused", async () => {
+    const { cancelTimer, sendPrompt } = renderLoopComposer("claude-sdk", savesTimers);
+    sendPrompt.mockRejectedValueOnce(new Error("A session policy refused the prompt"));
+    submitLoop("/loop 5m check CI");
+    expect(
+      await screen.findByText("A session policy refused the prompt. The loop was not armed."),
+    ).toBeVisible();
+    // Every tick would meet the same refusal, so nothing is left running.
+    expect(cancelTimer).toHaveBeenCalledExactlyOnceWith("conv_test", "st_loop");
+    expect(textarea()).toHaveValue("/loop 5m check CI");
+  });
+
+  it("/loop restores the draft and reports uncertainty without sending the first prompt", async () => {
+    const { setTimer, sendPrompt, cancelTimer, onSend } = renderLoopComposer(
+      "claude-sdk",
+      savesTimers,
+    );
+    setTimer.mockRejectedValueOnce(
+      new Error("The loop's status is unknown. It may be running. Use /loop stop, then re-arm it."),
+    );
+    submitLoop("/loop 5m check CI");
+    expect(await screen.findByText(/It may be running\. Use \/loop stop/)).toBeVisible();
+    expect(screen.queryByText(/^Loop armed:/)).toBeNull();
+    expect(sendPrompt).not.toHaveBeenCalled();
+    expect(cancelTimer).not.toHaveBeenCalled();
+    expect(onSend).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue("/loop 5m check CI");
+  });
+
+  it.each([
+    ["timers disabled", { session_loops: true }],
+    ["creation disabled", { ...savesTimers, session_loop_creation: false }],
+  ])("native /loop passes through with %s while stop stays available", async (_, advertised) => {
+    const { stopLoop, setTimer, onSend } = renderLoopComposer(
+      "claude-native",
+      advertised,
+      "st_old",
+    );
+    fireEvent.change(textarea(), { target: { value: "/lo" } });
+    expect(screen.queryByTestId("slash-menu-item-loop")).toBeNull();
+    const nativeInputs = [
+      "/loop 5m check CI",
+      "/loop check the deploy",
+      "/loop",
+      "/loop list",
+      "/loop status",
+      "/loop list open PRs and summarize",
+      "/loop stop st_other",
+      "/loop stop a b",
+    ];
+    for (const text of nativeInputs) {
+      submitLoop(text);
+      expect(onSend).toHaveBeenLastCalledWith(text, undefined);
+    }
+    expect(setTimer).not.toHaveBeenCalled();
+    submitLoop("/loop stop");
+    expect(await screen.findByText("Loop stopped.")).toBeVisible();
+    expect(stopLoop).toHaveBeenCalledExactlyOnceWith("conv_test");
+    expect(onSend).toHaveBeenCalledTimes(nativeInputs.length);
+  });
+
+  it("/loop says when the refused first run's cleanup failed, or what it had replaced", async () => {
+    const { cancelTimer, setTimer, sendPrompt } = renderLoopComposer("claude-sdk", savesTimers);
+    sendPrompt.mockRejectedValue(new Error("The host for this session is offline"));
+    cancelTimer.mockRejectedValueOnce(new Error("Session not found"));
+    submitLoop("/loop 5m check CI");
+    expect(
+      await screen.findByText(/offline\. The loop could not be cancelled and may still be running/),
+    ).toBeVisible();
+    setTimer.mockResolvedValueOnce({ ...savedLoop, replacedTimerId: "st_old" });
+    submitLoop("/loop 5m check CI");
+    expect(
+      await screen.findByText(/The loop was not armed\. The loop it replaced is already stopped\./),
+    ).toBeVisible();
+  });
+
+  it.each([
+    ["before", "This session is archived, so it can't take timers"],
+    ["after", "This session is archived, so it can't take timers"],
+    ["before", "The loop's status is unknown. It may be running. Use /loop stop, then re-arm it."],
+    ["after", "The loop's status is unknown. It may be running. Use /loop stop, then re-arm it."],
+  ])(
+    "/loop restores its draft and warning when chat remounts %s refusal: %s",
+    async (remount, reason) => {
+      const { setTimer, sendPrompt } = renderLoopComposer("claude-sdk", savesTimers);
+      const pending = deferred<never>();
+      setTimer.mockImplementationOnce(() => pending.promise);
+      submitLoop("/loop 5m check CI");
+      await waitFor(() => expect(setTimer).toHaveBeenCalledOnce());
+      // Switching to the terminal view unmounts the chat surface, composer included.
+      cleanup();
+      if (remount === "before") renderSessionComposer("claude-sdk", savesTimers);
+      await act(async () => pending.reject(new Error(reason)));
+      expect(getSessionDraft("conv_test")?.text).toBe("/loop 5m check CI");
+      if (remount === "after") renderSessionComposer("claude-sdk", savesTimers);
+      expect(await screen.findByText(reason)).toBeVisible();
+      expect(textarea()).toHaveValue("/loop 5m check CI");
+      expect(sendPrompt).not.toHaveBeenCalled();
+    },
+  );
+
+  it("/loop stop shows the error and gives the command back when the stop fails", async () => {
+    const { stopLoop } = renderLoopComposer("claude-sdk", savesTimers);
+    stopLoop.mockRejectedValueOnce(new Error("Session not found"));
+    submitLoop("/loop stop");
+    expect(await screen.findByText("Session not found")).toBeVisible();
+    expect(textarea()).toHaveValue("/loop stop");
+  });
+
+  it.each([false, true])(
+    "/loop keeps newer input when a failure lands (remount: %s)",
+    async (remount) => {
+      const { setTimer } = renderLoopComposer("claude-sdk", savesTimers);
+      const pending = deferred<never>();
+      setTimer.mockImplementationOnce(() => pending.promise);
+      submitLoop("/loop 5m check CI");
+      await waitFor(() => expect(setTimer).toHaveBeenCalledOnce());
+      if (remount) {
+        cleanup();
+        renderSessionComposer("claude-sdk", savesTimers);
+      }
+      fireEvent.change(textarea(), { target: { value: "something else" } });
+      pending.reject(new Error("This session is archived, so it can't take timers"));
+      expect(await screen.findByText(/archived/)).toBeVisible();
+      expect(textarea()).toHaveValue("something else");
+      expect(getSessionDraft("conv_test")?.text).toBe("something else");
+    },
+  );
+
+  it("/loop gives a failed command back to its own session's draft after switching away", async () => {
+    const { setTimer } = renderLoopComposer("claude-sdk", savesTimers);
+    const pending = deferred<never>();
+    setTimer.mockImplementationOnce(() => pending.promise);
+    submitLoop("/loop 5m check CI");
+    await waitFor(() => expect(setTimer).toHaveBeenCalledOnce());
+    // Leaving saves the emptied composer as the session's draft.
+    act(() => useChatStore.setState({ conversationId: "conv_other" }));
+    pending.reject(new Error("This session is archived, so it can't take timers"));
+    await waitFor(() => expect(getSessionDraft("conv_test")?.text).toBe("/loop 5m check CI"));
+    // The hint and the restored text belong to the source session, not this one.
+    expect(screen.queryByText(/archived/)).toBeNull();
+    expect(textarea()).toHaveValue("");
+    act(() => useChatStore.setState({ conversationId: "conv_test" }));
+  });
+
+  it("sends a typed /loop as text on an older server that saves timers but not loops", () => {
+    const { setTimer, onSend } = renderLoopComposer("claude-native", { session_timers: true });
+    expect(screen.queryByTestId("slash-menu-item-loop")).toBeNull();
+    submitLoop("/loop 5m check CI");
+    expect(setTimer).not.toHaveBeenCalled();
+    // Claude Code's own /loop still runs on claude-native when ours is not offered.
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("/loop 5m check CI", undefined);
   });
 
   function renderRewindComposer(
@@ -6240,7 +6979,10 @@ describe("Composer native shell mode", () => {
 });
 
 describe("Composer placeholder", () => {
-  afterEach(cleanup);
+  afterEach(() => {
+    cleanup();
+    clearSessionDrafts();
+  });
 
   it("shows the normal placeholder when the runner is live", () => {
     render(<Composer {...composerProps({})} />);
@@ -6284,14 +7026,18 @@ describe("Composer placeholder", () => {
     {
       viewport: "desktop",
       hostId: "host-a",
-      copy: "Session offline — reconnect below to continue",
+      copy: "Session offline — draft now, reconnect below to send",
     },
     {
       viewport: "mobile",
       hostId: "host-a",
-      copy: "Session offline — reconnect from the host menu",
+      copy: "Session offline — draft now, reconnect from the host menu to send",
     },
-    { viewport: "mobile", hostId: null, copy: "Session offline — reconnect below to continue" },
+    {
+      viewport: "mobile",
+      hostId: null,
+      copy: "Session offline — draft now, reconnect below to send",
+    },
   ])(
     "points an offline $viewport session with host $hostId at its reconnect control",
     ({ viewport, hostId, copy }) => {
@@ -6303,7 +7049,7 @@ describe("Composer placeholder", () => {
         composerSessionSnapshot.hostId = null;
       });
       render(<Composer {...composerProps({ unreachable: true })} />);
-      expect(textarea()).toBeDisabled();
+      expect(textarea()).toBeEnabled();
       expect(textarea().placeholder).toBe(copy);
     },
   );
@@ -6343,12 +7089,47 @@ describe("Composer placeholder", () => {
     expect(ta.placeholder).toMatch(/send a follow-up/i);
   });
 
-  it("unreachable (host offline / local-stranded): composer is blocked", () => {
-    // A message can't wake it, so the textarea is disabled and the banner
-    // below is the only affordance.
+  it("unreachable (host offline / local-stranded): drafting stays open, sending is blocked", () => {
+    // A message can't wake it, so only Send is disabled; the banner below
+    // is the way back online.
     render(<Composer {...composerProps({ unreachable: true })} />);
-    expect(textarea().disabled).toBe(true);
-    expect(textarea().placeholder).toMatch(/reconnect below/i);
+    expect(textarea().disabled).toBe(false);
+    expect(textarea().placeholder).toMatch(/reconnect below to send/i);
+    fireEvent.change(textarea(), { target: { value: "draft on the subway" } });
+    expect(textarea()).toHaveValue("draft on the subway");
+    expect(screen.getByRole("button", { name: "Send" })).toBeDisabled();
+  });
+
+  it("keeps an offline draft through every submit path, then sends it once reachable", () => {
+    const onSend = vi.fn();
+    const onSendSlashCommand = vi.fn();
+    const props = composerProps({ onSend, onSendSlashCommand, unreachable: true });
+    const view = render(<Composer {...props} />);
+    const input = textarea();
+    fireEvent.change(input, { target: { value: "draft on the subway" } });
+
+    fireEvent.keyDown(input, { key: "Enter" });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+    fireEvent.keyDown(input, { key: "Enter", ctrlKey: true });
+    fireEvent.submit(input.closest("form")!);
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(onSend).not.toHaveBeenCalled();
+    expect(onSendSlashCommand).not.toHaveBeenCalled();
+    expect(input).toHaveValue("draft on the subway");
+
+    view.rerender(<Composer {...props} unreachable={false} />);
+    expect(textarea()).toHaveValue("draft on the subway");
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    expect(onSend).toHaveBeenCalledExactlyOnceWith("draft on the subway", undefined);
+  });
+
+  it("keeps a slash command in the composer while the session is offline", () => {
+    const onSend = vi.fn();
+    render(<Composer {...composerProps({ onSend, unreachable: true })} />);
+    fireEvent.change(textarea(), { target: { value: "/clear" } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+    expect(onSend).not.toHaveBeenCalled();
+    expect(textarea()).toHaveValue("/clear");
   });
 
   it.each([
@@ -6606,18 +7387,16 @@ describe("Composer reply quotes", () => {
     expect(document.activeElement).not.toBe(ta);
   });
 
-  it.each([
-    { disabled: true },
-    { permissionLevel: 1 },
-    { readOnlyReason: "Read-only session" },
-    { unreachable: true },
-  ])("does not insert into a disabled composer: %j", (overrides) => {
-    const ref = createRef<ComponentRef<typeof Composer>>();
-    render(<Composer {...composerProps(overrides)} ref={ref} />);
-    act(() => ref.current?.appendReplyQuote("Not editable"));
-    expect(textarea()).toHaveValue("");
-    expect(hasSessionDraft("conv_test")).toBe(false);
-  });
+  it.each([{ disabled: true }, { permissionLevel: 1 }, { readOnlyReason: "Read-only session" }])(
+    "does not insert into a disabled composer: %j",
+    (overrides) => {
+      const ref = createRef<ComponentRef<typeof Composer>>();
+      render(<Composer {...composerProps(overrides)} ref={ref} />);
+      act(() => ref.current?.appendReplyQuote("Not editable"));
+      expect(textarea()).toHaveValue("");
+      expect(hasSessionDraft("conv_test")).toBe(false);
+    },
+  );
 
   it("takes a queued quote only when the composer keeps it", () => {
     const ref = createRef<ComponentRef<typeof Composer>>();
@@ -6625,7 +7404,7 @@ describe("Composer reply quotes", () => {
     expect(ref.current?.canTakeQuote()).toBe(true);
     let taken: boolean | undefined;
     act(() => {
-      taken = ref.current?.appendReplyQuote("Quoted from a gadget");
+      taken = ref.current?.appendReplyQuote("Quoted from a space");
     });
     expect(taken).toBe(true);
     unmount();
@@ -6633,7 +7412,7 @@ describe("Composer reply quotes", () => {
     // A read-only composer refuses the quote, so the queue keeps it.
     render(<Composer {...composerProps({ permissionLevel: 1 })} ref={ref} />);
     act(() => {
-      taken = ref.current?.appendReplyQuote("Quoted from a gadget");
+      taken = ref.current?.appendReplyQuote("Quoted from a space");
     });
     expect(taken).toBe(false);
   });
@@ -6643,6 +7422,14 @@ describe("Composer reply quotes", () => {
     render(
       <Composer {...composerProps({ unreachable: true, sendReconnectsArca: true })} ref={ref} />,
     );
+    act(() => ref.current?.appendReplyQuote("Quoted while offline"));
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Quoted while offline");
+    expect(hasSessionDraft("conv_test")).toBe(true);
+  });
+
+  it("inserts a quote into the draft while the session is offline", () => {
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    render(<Composer {...composerProps({ unreachable: true })} ref={ref} />);
     act(() => ref.current?.appendReplyQuote("Quoted while offline"));
     expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Quoted while offline");
     expect(hasSessionDraft("conv_test")).toBe(true);
@@ -7739,6 +8526,132 @@ describe("Composer side-chat entry points", () => {
     }
   });
 
+  it.each([
+    { harness: "codex-native", isNativeWrapper: true, status: "idle" },
+    { harness: "codex-native", isNativeWrapper: true, status: "streaming" },
+    { harness: "claude-native", isNativeWrapper: true, status: "idle" },
+    { harness: "claude-native", isNativeWrapper: true, status: "streaming" },
+    { harness: "openai-agents", isNativeWrapper: false, status: "idle" },
+    { harness: "openai-agents", isNativeWrapper: false, status: "streaming" },
+  ] as const)(
+    "opens a pending side chat for a bare command on $harness while $status",
+    ({ harness, isNativeWrapper, status }) => {
+      useChatStore.setState({ sessionHarness: harness });
+      composerSessionSnapshot.sideChatAllowed = true;
+      const onSend = vi.fn();
+      const createSideChat = vi.spyOn(sessionsApi, "createSideChat");
+      renderWithTooltips(
+        <Composer
+          {...composerProps({
+            onSend,
+            status,
+            isWorking: status === "streaming",
+            isNativeWrapper,
+            permissionLevel: 4,
+          })}
+        />,
+      );
+
+      fireEvent.focus(textarea());
+      fireEvent.change(textarea(), { target: { value: "/side" } });
+      expect(screen.getByTestId("slash-menu-item-side")).toBeInTheDocument();
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+      expect(textarea()).toHaveValue("/side ");
+      expect(screen.queryByTestId("slash-menu-item-side")).toBeNull();
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+
+      const { sideChatToOpen, sideChatComposers } = useChatStore.getState();
+      expect(sideChatToOpen).toEqual({
+        childId: expect.stringMatching(/^pending:/),
+        parentId: "conv_test",
+      });
+      expect(sideChatComposers[sideChatToOpen!.childId]).toMatchObject({ autoFocus: true });
+      expect(textarea()).toHaveValue("");
+      expect(onSend).not.toHaveBeenCalled();
+      expect(createSideChat).not.toHaveBeenCalled();
+    },
+  );
+
+  // Generic harnesses read the command case-insensitively; Codex's native fork stays exact.
+  it("opens a pending side chat for a bare uppercase command on a generic harness", () => {
+    composerSessionSnapshot.sideChatAllowed = true;
+    const onSend = vi.fn();
+    const createSideChat = vi.spyOn(sessionsApi, "createSideChat");
+    renderWithTooltips(<Composer {...composerProps({ onSend, permissionLevel: 4 })} />);
+
+    fireEvent.change(textarea(), { target: { value: "/SIDE " } });
+    fireEvent.keyDown(textarea(), { key: "Enter" });
+
+    const { sideChatToOpen, sideChatComposers } = useChatStore.getState();
+    expect(sideChatToOpen).toEqual({
+      childId: expect.stringMatching(/^pending:/),
+      parentId: "conv_test",
+    });
+    expect(sideChatComposers[sideChatToOpen!.childId]).toMatchObject({ autoFocus: true });
+    expect(textarea()).toHaveValue("");
+    expect(onSend).not.toHaveBeenCalled();
+    expect(createSideChat).not.toHaveBeenCalled();
+  });
+
+  it.each(["slash menu", "add menu"])(
+    "opens a native side chat when the %s fills a bare command",
+    async (entryPoint) => {
+      useChatStore.setState({ sessionHarness: "codex-native" });
+      composerSessionSnapshot.sideChatAllowed = true;
+      const onSend = vi.fn();
+      renderWithTooltips(
+        <Composer {...composerProps({ onSend, isNativeWrapper: true, permissionLevel: 4 })} />,
+      );
+
+      if (entryPoint === "slash menu") {
+        fireEvent.change(textarea(), { target: { value: "/side" } });
+        fireEvent.click(screen.getByTestId("slash-menu-item-side"));
+      } else {
+        fireEvent.keyDown(screen.getByRole("button", { name: "Add" }), { key: "ArrowDown" });
+        fireEvent.click(screen.getByTestId("composer-side-chat-action"));
+        await waitFor(() => expect(textarea()).toHaveFocus());
+      }
+      expect(textarea()).toHaveValue("/side ");
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+
+      const { sideChatToOpen, sideChatComposers } = useChatStore.getState();
+      expect(sideChatToOpen).toEqual({
+        childId: expect.stringMatching(/^pending:/),
+        parentId: "conv_test",
+      });
+      expect(sideChatComposers[sideChatToOpen!.childId]).toMatchObject({ autoFocus: true });
+      expect(textarea()).toHaveValue("");
+      expect(onSend).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each(["idle", "streaming"] as const)(
+    "keeps native /side questions on the fork path while %s",
+    (status) => {
+      useChatStore.setState({ sessionHarness: "codex-native" });
+      composerSessionSnapshot.sideChatAllowed = true;
+      const onSend = vi.fn();
+      renderWithTooltips(
+        <Composer
+          {...composerProps({
+            onSend,
+            status,
+            isWorking: status === "streaming",
+            isNativeWrapper: true,
+            permissionLevel: 4,
+          })}
+        />,
+      );
+
+      fireEvent.change(textarea(), { target: { value: "/side What changed?" } });
+      fireEvent.keyDown(textarea(), { key: "Enter" });
+
+      expect(onSend).toHaveBeenCalledExactlyOnceWith("/side What changed?", undefined);
+      expect(useChatStore.getState().sideChatToOpen).toBeNull();
+      expect(textarea()).toHaveValue("");
+    },
+  );
+
   it("focuses the native side-chat question after the add menu closes", async () => {
     const user = userEvent.setup();
     useChatStore.setState({ sessionHarness: "codex-native" });
@@ -8068,8 +8981,8 @@ describe("Composer workflow entry point", () => {
   });
 });
 
-// The page's gadget quote consumer, wired as ChatPage wires it, with the real composer.
-function GadgetQuoteHarness({
+// The page's space quote consumer, wired as ChatPage wires it, with the real composer.
+function SpaceQuoteHarness({
   composer,
   permissionPending,
 }: {
@@ -8077,8 +8990,8 @@ function GadgetQuoteHarness({
   permissionPending: boolean;
 }) {
   const ref = useRef<ComponentRef<typeof Composer>>(null);
-  useGadgetComposerQuotes("conv_test", (quote) =>
-    takeGadgetComposerQuote(quote, {
+  useSpaceComposerQuotes("conv_test", (quote) =>
+    takeSpaceComposerQuote(quote, {
       permissionPending,
       composerReadOnly: false,
       showTerminal: false,
@@ -8090,11 +9003,11 @@ function GadgetQuoteHarness({
   return <Composer {...composer} ref={ref} />;
 }
 
-describe("gadget quotes in the composer", () => {
+describe("space quotes in the composer", () => {
   beforeEach(() => {
     clearSessionDrafts();
     localStorage.clear();
-    resetGadgetComposerQuotes();
+    resetSpaceComposerQuotes();
     setComposerState({
       conversationId: "conv_test",
       skills: [],
@@ -8112,45 +9025,45 @@ describe("gadget quotes in the composer", () => {
   afterEach(() => {
     cleanup();
     clearSessionDrafts();
-    resetGadgetComposerQuotes();
+    resetSpaceComposerQuotes();
     vi.restoreAllMocks();
   });
 
   it("waits while permissions load, then takes a quote in a session that has none", () => {
     // A server with permissions off loads every session with no level at all.
     const composer = composerProps({ permissionLevel: null });
-    const view = render(<GadgetQuoteHarness composer={composer} permissionPending />);
-    act(() => queueGadgetComposerQuote("conv_test", "reply", "Quoted from a gadget"));
+    const view = render(<SpaceQuoteHarness composer={composer} permissionPending />);
+    act(() => queueSpaceComposerQuote("conv_test", "reply", "Quoted from a space"));
     expect(screen.queryByTestId("composer-reply-quote")).toBeNull();
 
-    view.rerender(<GadgetQuoteHarness composer={composer} permissionPending={false} />);
-    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Quoted from a gadget");
+    view.rerender(<SpaceQuoteHarness composer={composer} permissionPending={false} />);
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Quoted from a space");
   });
 
   it("takes a quote once a Quick Answer closes, without the page re-rendering", () => {
     useChatStore.setState({ btwSidechat: { question: "q", answer: "a", truncated: false } });
-    render(<GadgetQuoteHarness composer={composerProps()} permissionPending={false} />);
-    act(() => queueGadgetComposerQuote("conv_test", "reply", "Quoted from a gadget"));
+    render(<SpaceQuoteHarness composer={composerProps()} permissionPending={false} />);
+    act(() => queueSpaceComposerQuote("conv_test", "reply", "Quoted from a space"));
     expect(screen.queryByTestId("composer-reply-quote")).toBeNull();
 
     // Only the composer sees the overlay close; the harness is not re-rendered by the test.
     act(() => useChatStore.setState({ btwSidechat: null }));
     expect(screen.getAllByTestId("composer-reply-quote")).toHaveLength(1);
-    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Quoted from a gadget");
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Quoted from a space");
   });
 
   it("keeps a side-chat quote while offline and opens one side chat once reachable", () => {
     const offline = composerProps({ unreachable: true });
-    const view = render(<GadgetQuoteHarness composer={offline} permissionPending={false} />);
-    act(() => queueGadgetComposerQuote("conv_test", "side_chat", "Ask about this"));
+    const view = render(<SpaceQuoteHarness composer={offline} permissionPending={false} />);
+    act(() => queueSpaceComposerQuote("conv_test", "side_chat", "Ask about this"));
     expect(useChatStore.getState().sideChatToOpen).toBeNull();
 
     const openSideChat = vi.spyOn(useChatStore.getState(), "openSideChatWithDraft");
-    view.rerender(<GadgetQuoteHarness composer={composerProps()} permissionPending={false} />);
+    view.rerender(<SpaceQuoteHarness composer={composerProps()} permissionPending={false} />);
     const { sideChatToOpen, sideChatDrafts } = useChatStore.getState();
     expect(sideChatDrafts[sideChatToOpen!.childId]).toBe("Ask about this");
     // Later renders find nothing left to add.
-    view.rerender(<GadgetQuoteHarness composer={composerProps()} permissionPending={false} />);
+    view.rerender(<SpaceQuoteHarness composer={composerProps()} permissionPending={false} />);
     expect(openSideChat).toHaveBeenCalledTimes(1);
   });
 });
@@ -9243,6 +10156,7 @@ describe("Composer config gear", () => {
 
   afterEach(() => {
     cleanup();
+    clearSessionDrafts();
     vi.restoreAllMocks();
   });
 
@@ -10541,6 +11455,39 @@ describe("Composer with the CodeMirror release flag on", () => {
   const codeMirrorInfo = codeMirrorServerInfo;
   beforeEach(() => resetCodeMirrorComposerLoadForTests(async () => CodeMirrorModule));
   afterEach(() => resetCodeMirrorComposerLoadForTests());
+
+  it("keeps the CodeMirror draft and its quote card moving into a space's popover and back", async () => {
+    const popover = document.createElement("div");
+    document.body.append(popover);
+    onTestFinished(() => popover.remove());
+    const props = composerProps();
+    const ref = createRef<ComponentRef<typeof Composer>>();
+    const ui = (target: HTMLElement | null) => (
+      <CapabilitiesProvider info={codeMirrorInfo}>
+        <TooltipProvider>
+          <Composer {...props} ref={ref} portalTarget={target} />
+        </TooltipProvider>
+      </CapabilitiesProvider>
+    );
+    const view = render(ui(null));
+    let editor = await editorReady();
+    act(() => ref.current?.appendReplyQuote("Signups climbed"));
+    editor = await editorReady();
+    act(() => insertComposerText(composerTargetOf(editor)!, "Make it bars"));
+
+    view.rerender(ui(popover));
+    await waitFor(() => expect(popover.querySelector(".cm-content")).not.toBeNull());
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Signups climbed");
+    view.rerender(ui(null));
+    await waitFor(() => expect(popover.querySelector(".cm-content")).toBeNull());
+    editor = await editorReady();
+    expect(screen.getByTestId("composer-reply-quote")).toHaveTextContent("Signups climbed");
+
+    fireEvent.keyDown(editor, { key: "Enter" });
+    const [sentText, , sentReply] = vi.mocked(props.onSend).mock.calls[0]!;
+    expect(sentText).toBe("> Signups climbed\n\nMake it bars");
+    expect(sentReply?.quotes).toEqual([{ before: "", text: "Signups climbed" }]);
+  });
 
   it("renders the main composer on CodeMirror and sends a typed message", async () => {
     const props = composerProps();

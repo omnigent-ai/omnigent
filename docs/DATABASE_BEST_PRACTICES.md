@@ -385,6 +385,41 @@ backfills before switching callers; defer destructive cleanup until the
 compatibility window has elapsed. Follow the
 [database migration review requirements](../CONTRIBUTING.md#database-migration-reviews).
 
+## Beta tables
+
+Tables prefixed `beta_` hold data for features still in beta behind a feature
+flag, such as the `beta_factory_*` tables for the `factory` flag. They let a beta
+feature store versioned payloads in a few generic tables, so most changes to the
+feature need no schema change. These rules apply in addition to the rest of this
+guide, not instead of it.
+
+**Required:**
+
+- **No exemptions.** Beta tables follow every rule above, including the
+  16,383-byte value limit, bounded queries and pagination, owner-first primary
+  keys, named indexes, and a cleanup path for every row.
+- **Isolation.** A beta table has no foreign keys and no columns or indexes on
+  core tables. Core code never reads, writes, or joins it; only the beta
+  feature's own package (for example `omnigent/factory/beta/`) does, and core
+  paths reach that package only through gated hooks that cannot fail or slow
+  the core request.
+- **Off means no queries.** While the feature's flag is off for a user, no beta
+  table query runs on their behalf. Retention cleanup may keep running.
+- **Versioned payloads.** Payloads carry a version (`{"v": n, ...}`), and readers
+  skip a payload they cannot parse rather than failing the request.
+- **Retention.** Every row is deleted with its owner, expires by a stored day or
+  time column, or is deleted when its work completes. Purges run in bounded,
+  paced batches over a coarse time index.
+- **No in-place breaking changes.** Never alter or drop a column of a beta table
+  in place. A breaking change creates a new table (`beta_<name>_v2`), moves the
+  code to it, and retires the old table through the rename-before-drop process
+  in [Deployment practices](#deployment-practices).
+- **Data may be lost.** Beta data may be reset at any time, so a beta table's
+  downgrade drops it. Its migration says so, and the product labels beta views
+  as beta.
+- **Leaving beta.** Before a beta feature is enabled beyond its beta audience,
+  its data moves to reviewed, feature-specific tables in its own schema PR.
+
 ## Stored procedures
 
 **Required:** Do not introduce stored procedures. Keep application logic in the

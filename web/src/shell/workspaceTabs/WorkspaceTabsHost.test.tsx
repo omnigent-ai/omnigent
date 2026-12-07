@@ -12,7 +12,11 @@ import { registeredPaletteCommands } from "@/test/paletteCommands";
 
 import { WorkspaceTabsHost, type WorkspaceTabsHostProps } from "./WorkspaceTabsHost";
 import type { WorkspaceTabsPanel } from "./WorkspaceTabsPanel";
-import { resetWorkspaceTabsSessionsForTests, workspaceTabsSession } from "./workspaceTabsSessions";
+import {
+  openWorkspaceNewTab,
+  resetWorkspaceTabsSessionsForTests,
+  workspaceTabsSession,
+} from "./workspaceTabsSessions";
 
 const captured = vi.hoisted(() => ({
   panel: null as ComponentProps<typeof WorkspaceTabsPanel> | null,
@@ -268,5 +272,142 @@ describe("WorkspaceTabsHost", () => {
     host({ bindsHistory: false });
     expect(captured.panel?.onHistoryGo).toBeUndefined();
     expect(registeredPaletteCommands().some((row) => row.id.includes("history"))).toBe(false);
+  });
+});
+
+describe("WorkspaceTabsHost moving through an agent tree", () => {
+  const ROOT = "conv_root";
+  const CHILD = "conv_child";
+  const agentsTabs = (sessionId: string) =>
+    workspaceTabsSession(sessionId)
+      .store.tabs()
+      .filter((tab) => "place" in tab && tab.place.kind === "agents");
+  const selectedKind = (sessionId: string) =>
+    workspaceTabsSession(sessionId).store.selectedTab()?.place.kind;
+
+  async function onAgentsTab(sessionId: string) {
+    await act(async () => {
+      await workspaceTabsSession(sessionId).store.open(
+        { place: { kind: "agents" } },
+        { opener: "user" },
+      );
+    });
+  }
+
+  it("shows the Agents tab in the chat it moves to, also over the tab that chat remembers", async () => {
+    await act(async () => {
+      await workspaceTabsSession(CHILD).store.open(
+        { place: { kind: "files" } },
+        { opener: "user" },
+      );
+    });
+    const { rerender } = host({ conversationId: ROOT, rootSessionId: ROOT });
+    await onAgentsTab(ROOT);
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT }));
+    expect(selectedKind(CHILD)).toBe("agents");
+    // Back to the root on its Agents tab reuses that tab rather than opening another.
+    await act(async () => rerender({ conversationId: ROOT, rootSessionId: ROOT }));
+    expect(selectedKind(ROOT)).toBe("agents");
+    expect(agentsTabs(ROOT)).toHaveLength(1);
+  });
+
+  it("opens the Agents tab once the chat it moved to finds its root in the same tree", async () => {
+    const { rerender } = host({ conversationId: ROOT, rootSessionId: ROOT });
+    await onAgentsTab(ROOT);
+    // A link to a sub-agent not loaded yet: its root reads as itself until its ancestry arrives.
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: CHILD }));
+    expect(agentsTabs(CHILD)).toHaveLength(0);
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT }));
+    expect(selectedKind(CHILD)).toBe("agents");
+  });
+
+  it("opens the Agents tab once the chat it moved to has loaded", async () => {
+    const { rerender } = host({ conversationId: ROOT, rootSessionId: ROOT });
+    await onAgentsTab(ROOT);
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: CHILD, pending: true }));
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT, pending: true }));
+    expect(agentsTabs(CHILD)).toHaveLength(0);
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT, pending: false }));
+    expect(selectedKind(CHILD)).toBe("agents");
+  });
+
+  const openFiles = async (sessionId: string) => {
+    await workspaceTabsSession(sessionId).store.open(
+      { place: { kind: "files" } },
+      { opener: "user" },
+    );
+  };
+  it.each<[string, () => Promise<unknown>]>([
+    ["picks another tab", () => openFiles(CHILD)],
+    [
+      "fills its New tab in place",
+      async () => {
+        const { store } = workspaceTabsSession(CHILD);
+        const newTab = store.selectedTabId()!;
+        expect(store.fillNewTab(newTab, { kind: "changes" })).toBe(newTab);
+      },
+    ],
+    [
+      "switches to another tab and back",
+      async () => {
+        const { store } = workspaceTabsSession(CHILD);
+        const arrived = store.selectedTabId()!;
+        await store.open({ place: { kind: "changes" } }, { opener: "user" });
+        expect(store.selectedTabId()).not.toBe(arrived);
+        expect(store.select(arrived)).toBe(true);
+      },
+    ],
+  ])("keeps the chat's tabs once the user %s while its root is loading", async (_case, act_) => {
+    // The chat it moves to was left on Files, beside its New tab.
+    await act(async () => {
+      await openFiles(CHILD);
+      await openWorkspaceNewTab(CHILD);
+    });
+    const { rerender } = host({ conversationId: ROOT, rootSessionId: ROOT });
+    await onAgentsTab(ROOT);
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: CHILD }));
+    const shown = () => workspaceTabsSession(CHILD).store.selectedTab()?.place.kind;
+    await act(async () => {
+      await act_();
+    });
+    const before = { kind: shown(), id: workspaceTabsSession(CHILD).store.selectedTabId() };
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT }));
+    expect(agentsTabs(CHILD)).toHaveLength(0);
+    expect({ kind: shown(), id: workspaceTabsSession(CHILD).store.selectedTabId() }).toEqual(
+      before,
+    );
+  });
+
+  it("keeps a tab picked while the chat it moved to was still loading", async () => {
+    const { rerender } = host({ conversationId: ROOT, rootSessionId: ROOT });
+    await onAgentsTab(ROOT);
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT, pending: true }));
+    await act(async () => {
+      await openFiles(CHILD);
+    });
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT, pending: false }));
+    expect(selectedKind(CHILD)).toBe("files");
+    expect(agentsTabs(CHILD)).toHaveLength(0);
+  });
+
+  it("leaves the chat's own tab when the move leaves the tree or starts on another tab", async () => {
+    const { rerender } = host({ conversationId: ROOT, rootSessionId: ROOT });
+    await onAgentsTab(ROOT);
+    // Another tree: its chat keeps its New tab.
+    await act(async () => rerender({ conversationId: "conv_other", rootSessionId: "conv_other" }));
+    expect(selectedKind("conv_other")).toBe("new");
+    await act(async () => rerender({ conversationId: ROOT, rootSessionId: ROOT }));
+    await act(async () => {
+      await workspaceTabsSession(ROOT).store.open({ place: { kind: "files" } }, { opener: "user" });
+    });
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT }));
+    expect(agentsTabs(CHILD)).toHaveLength(0);
+  });
+
+  it("leaves a grid cell that doesn't bind history alone", async () => {
+    const { rerender } = host({ conversationId: ROOT, rootSessionId: ROOT, bindsHistory: false });
+    await onAgentsTab(ROOT);
+    await act(async () => rerender({ conversationId: CHILD, rootSessionId: ROOT }));
+    expect(agentsTabs(CHILD)).toHaveLength(0);
   });
 });

@@ -5,12 +5,14 @@ from __future__ import annotations
 import contextlib
 import os
 import signal
+import socket
 import subprocess
 from collections.abc import Iterable, Iterator, Sequence
 from pathlib import Path
 
 import psutil
 
+from omnigent.server_listener import spawn_server_process
 from tests.e2e.resilience.lab.events import EventLog
 
 
@@ -34,6 +36,7 @@ class ManagedProcess:
         cwd: Path,
         log_path: Path,
         events: EventLog,
+        listener: socket.socket | None = None,
     ) -> None:
         self.name = name
         self.argv = list(argv)
@@ -41,6 +44,7 @@ class ManagedProcess:
         self.cwd = cwd
         self.log_path = log_path
         self._events = events
+        self._listener = listener
         self._proc: subprocess.Popen[bytes] | None = None
 
     @property
@@ -66,8 +70,9 @@ class ManagedProcess:
             raise RuntimeError(f"{self.name} is already running")
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         with self.log_path.open("ab") as log:
-            self._proc = subprocess.Popen(
+            self._proc = spawn_server_process(
                 self.argv,
+                listener=self._listener,
                 env=self.env,
                 cwd=self.cwd,
                 stdin=subprocess.DEVNULL,
@@ -75,6 +80,7 @@ class ManagedProcess:
                 stderr=subprocess.STDOUT,
                 start_new_session=True,
             )
+        self._listener = None
         self._events.emit("lab", "process_start", process=self.name, pid=self._proc.pid)
 
     def stop(self, *, graceful: bool = True, timeout: float = 15.0) -> None:

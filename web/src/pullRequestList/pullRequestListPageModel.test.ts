@@ -27,6 +27,7 @@ import {
   showsGroupHeader,
   sortAfterHeaderClick,
   sortPageRows,
+  withHeldRow,
   pageDisplayModified,
   pageSortOptions,
   SEARCH_ORDER_DISPLAY,
@@ -681,5 +682,24 @@ describe("rowLinkTooltip", () => {
       sessionSource: { session: null, alsoIn: [{ id: "child-b", name: "Docs" }] },
     });
     expect(rowLinkTooltip(own, "#1")).toBe("Fix retries\nacme/app\nAlso in Docs");
+  });
+});
+
+describe("withHeldRow", () => {
+  const listed = [row({ number: 1, state: "draft" }), row({ number: 2 })];
+
+  it("puts the held row in place of its current one, keeping the order", () => {
+    const held = row({ number: 1, state: "draft", title: "As the menu opened" });
+    const now = [row({ number: 1, state: "open" }), row({ number: 2 })];
+    expect(withHeldRow(now, held)).toEqual([held, now[1]]);
+  });
+
+  it("returns the rows unchanged with nothing held", () => {
+    expect(withHeldRow(listed, null)).toBe(listed);
+  });
+
+  it("doesn't bring back a held row the list no longer has", () => {
+    const remaining = [row({ number: 2 })];
+    expect(withHeldRow(remaining, listed[0]!)).toBe(remaining);
   });
 });

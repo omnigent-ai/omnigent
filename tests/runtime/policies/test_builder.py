@@ -131,6 +131,9 @@ _CLAUDE_MODE_LABEL = "omnigent.claude_native.permission_mode"
 _CODEX_MODE_LABEL = "omnigent.codex_native.approval_mode"
 _CLAUDE = "claude-native"
 _CODEX = "codex-native"
+_CURSOR = "cursor-native"
+_DEVIN = "devin-native"
+_PI = "pi-native"
 
 
 @pytest.mark.parametrize(
@@ -156,7 +159,12 @@ _CODEX = "codex-native"
             PERMISSION_LAUNCH_ARGS[_CODEX]["full-access"],
             True,
         ),
-        (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["approve-for-me"], True),
+        # An automatic mode: the harness's own reviewer decides, not a person.
+        (_CODEX, {}, PERMISSION_LAUNCH_ARGS[_CODEX]["approve-for-me"], False),
+        (_CURSOR, {}, PERMISSION_LAUNCH_ARGS[_CURSOR]["auto-review"], False),
+        (_DEVIN, {}, PERMISSION_LAUNCH_ARGS[_DEVIN]["smart"], True),
+        # Pi has no tool approval of its own.
+        (_PI, {}, [], False),
         # A session another session or an automation started: the starting agent
         # picked its mode, so it keeps the review.
         (
@@ -165,15 +173,16 @@ _CODEX = "codex-native"
                 _CLAUDE_MODE_LABEL: "auto",
                 CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef",
             },
-            [],
+            PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
             True,
         ),
         (
             _CLAUDE,
             {_CLAUDE_MODE_LABEL: "auto", SCHEDULED_TASK_ORIGIN_LABEL_KEY: "task_1"},
-            [],
+            PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
             True,
         ),
+        (_PI, {CREATED_BY_SESSION_LABEL_KEY: "0123456789abcdef0123456789abcdef"}, [], True),
         (
             _CODEX,
             {SCHEDULED_TASK_LAUNCH_LABEL_KEY: "task_1"},
@@ -190,11 +199,11 @@ def test_scheduled_task_review_follows_the_session_mode(
     launch_args: list[str],
     reviewed: bool,
 ) -> None:
-    """The scheduled-task review gives way to its check when the session's mode doesn't ask.
+    """The scheduled-task review gives way to its check when the session's harness doesn't ask.
 
-    That is a mode that skips approval, or Claude Code's auto mode, in a session a
-    person started; any other mode, including Codex's approve-for-me reviewer, keeps
-    the review. Adding a policy always asks.
+    That is a mode that skips approval, an automatic mode, or Pi, which has no tool
+    approval of its own, in a session a person started; any other mode keeps the
+    review. Adding a policy always asks.
     """
     agent_dir = _write_spec(tmp_path, "spec_version: 1\nname: no-guardrails\n")
     conv = conversation_store.create_conversation(
@@ -246,6 +255,7 @@ def test_a_sub_agent_in_auto_mode_keeps_the_scheduled_task_review(
         parent_conversation_id=parent.id,
         harness_override=_CLAUDE,
         labels={_CLAUDE_MODE_LABEL: "auto"},
+        terminal_launch_args=PERMISSION_LAUNCH_ARGS[_CLAUDE]["auto"],
     )
     engine = build_policy_engine(
         spec=parse(agent_dir),
@@ -2189,6 +2199,7 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     conversation_store: SqlAlchemyConversationStore,
     preload: bool,
     mutation: str,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """
     A paged tree does not share one read instant, so it cannot vouch for
@@ -2207,9 +2218,15 @@ def test_engine_refuses_a_tree_assembled_across_a_change(
     from omnigent.runtime.policies import builder as builder_mod
 
     root = conversation_store.create_conversation(title="paged-root")
-    child = conversation_store.create_conversation(
-        kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
-    )
+    # The child must be the first page so deleting it invalidates the next cursor.
+    with monkeypatch.context() as clock:
+        clock.setattr(
+            "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
+            lambda: root.created_at + 1,
+        )
+        child = conversation_store.create_conversation(
+            kind="sub_agent", parent_conversation_id=root.id, title=_sub_agent_title()
+        )
     row = conversation_store.get_conversation(child.id)
 
     class _MutateDuringPaging:

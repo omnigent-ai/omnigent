@@ -13,6 +13,7 @@ import type { Session } from "@/lib/types";
 
 import { CHECKING_ACCESS_REASON, CommandContextProvider } from "../../shell/commandContext";
 import { LINK_PULL_REQUEST_NEEDS_EDIT } from "../../shell/linkPullRequestAvailability";
+import { LINK_PULL_REQUEST_INPUT_LABEL } from "../../shell/pullRequestLinks/LinkPullRequestInline";
 import { MobilePanelDrawer } from "../../shell/MobilePanelDrawer";
 import type * as ChangesReviewModule from "../../shell/PullRequestChangesReview";
 import type * as SharedDiffWorkersModule from "@/components/diff-review/sharedDiffWorkers";
@@ -36,6 +37,7 @@ import {
 } from "@/components/diff-review/DiffReviewBaseMenu";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { usePullRequestStackRead } from "@/pullRequestPage/usePullRequestStack";
+import { usePullRequestStackWarmup } from "@/pullRequestPage/usePullRequestStackWarmup";
 import { resetHostTransportRecovery } from "@/lib/hostTransportRecovery";
 import { observeSandboxResumes, resetHostReturns } from "@/store/hostReturns";
 import type * as UsePullRequestCommitsModule from "@/hooks/usePullRequestCommits";
@@ -66,6 +68,7 @@ import type {
 } from "@/newPullRequestPage/hooks/usePullRequests";
 import { draftOwner } from "@/lib/workspaceDraftOwner";
 import { resetPullRequestDescriptionDrafts } from "./PullRequestDetails";
+import { ACTIVITY_HIGHLIGHT_MS } from "@/pullRequestPage/activityReveal";
 
 const state = vi.hoisted(() => ({
   /** The viewer's level in each session's loaded snapshot; `null` while no snapshot has loaded. */
@@ -165,6 +168,10 @@ vi.mock("@/hooks/usePullRequestCommits", async (importOriginal) => {
     },
   };
 });
+// Reading a stack ahead has its own suite; here it reads nothing, so each test counts its own reads.
+vi.mock("@/pullRequestPage/usePullRequestStackWarmup", () => ({
+  usePullRequestStackWarmup: vi.fn(() => () => null),
+}));
 vi.mock("@/newPullRequestPage/hooks/usePullRequests", async (importOriginal) => {
   const original = await importOriginal<typeof UsePullRequestsModule>();
   return {
@@ -174,7 +181,7 @@ vi.mock("@/newPullRequestPage/hooks/usePullRequests", async (importOriginal) => 
     pullRequestPatchRevision: original.pullRequestPatchRevision,
     pullRequestChangedFilesQueryOptions: original.pullRequestChangedFilesQueryOptions,
     pullRequestDiffQueryOptions: original.pullRequestDiffQueryOptions,
-    // Quote Reply writes the real draft the comment box reads.
+    // Quote reply writes the real draft the comment box reads.
     usePullRequestCommentQuote: original.usePullRequestCommentQuote,
     // Edit and Delete run through the real routing, which keeps them off without this Mac.
     usePullRequestCommentEditWrite: original.usePullRequestCommentEditWrite,
@@ -544,8 +551,11 @@ import type { ReviewThreadContext } from "./PullRequestReviewThread";
 import { usePullRequestListCounts } from "@/store/pullRequestListCounts";
 import { PullRequestListPage } from "@/pullRequestList/PullRequestListPage";
 import { AttachPullRequestDialog } from "../../shell/AttachPullRequestDialog";
+import { parsePatchFiles } from "@pierre/diffs";
 import {
   fetchPullRequestFileContents,
+  pullRequestChangedFilesQueryOptions,
+  pullRequestDiffQueryOptions,
   usePullRequestInfo,
   usePullRequestChangedFiles,
   usePullRequestRepoLabels,
@@ -879,7 +889,9 @@ beforeEach(() => {
 afterEach(() => {
   pageV2.set(false);
   vi.unstubAllGlobals();
-  vi.clearAllMocks();
+  // Tests swap in their own mock answers and spies; reset both so none reaches the next test.
+  vi.resetAllMocks();
+  vi.restoreAllMocks();
   // Title and description drafts outlive the panel, as they do in the app.
   resetPullRequestDescriptionDrafts();
 });
@@ -888,6 +900,8 @@ afterEach(() => {
 /**
  * A prompt pending in the real chat store, with the chat's approval chord listening:
  * ⌘Enter (Ctrl+Enter off macOS) accepts it unless the focused element owns the chord.
+ * Most rows' tests run on one platform: pullRequestOpenIntent.test.ts and useApproveHotkey.test.tsx
+ * cover each platform's modifier.
  */
 function pendingApproval(mac: boolean) {
   const platform = vi
@@ -2253,7 +2267,9 @@ describe("PullRequestPanel", () => {
       expect(screen.getByRole("combobox", { name: "Filter labels" })).toBeInTheDocument();
     });
 
-    it.each(["listLabels", "updateLabels"])(
+    // Both label methods reach this view through one check; the palette and row menu tests
+    // (pullRequestLabelCommands, usePullRequestListEntries.reviewControls) cover each method.
+    it.each(["updateLabels"])(
       "shows labels read-only where the host doesn't serve %s",
       (method) => {
         routeServes.methods.delete(method);
@@ -2693,6 +2709,19 @@ describe("PullRequestPanel", () => {
     renderPanel();
     expect(screen.getByText("Couldn’t open this repository")).toBeInTheDocument();
     expect(screen.queryByText(/pick another account/i)).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "GitHub account" })).toBeNull();
+  });
+
+  it("names a checkout with no remote instead of pointing at sign-in", () => {
+    const info = state.info!.data!;
+    info.repo = null;
+    info.pr = null;
+    info.authenticated = false;
+    info.reason = "no_remote";
+    renderPanel();
+    expect(screen.getByText("This checkout has no remote")).toBeInTheDocument();
+    expect(screen.getByText("git remote add origin <url>")).toBeInTheDocument();
+    expect(screen.queryByText(/sign/i)).toBeNull();
     expect(screen.queryByRole("combobox", { name: "GitHub account" })).toBeNull();
   });
 
@@ -3157,6 +3186,31 @@ describe("PullRequestPanel", () => {
 describe("on the new pull request page", () => {
   beforeEach(() => pageV2.set(true));
 
+  it("opens the Link a PR field in the empty state's place, not the picker", async () => {
+    const user = userEvent.setup();
+    state.access = 2;
+    state.info!.data!.pr = null;
+    state.info!.data!.prs = [];
+    state.info!.data!.tracking_available = true;
+    renderPanel();
+    const description = screen.getByText(/Pull requests created in this session appear here/);
+    await user.click(screen.getByRole("button", { name: "Link a PR" }));
+    const input = screen.getByRole("textbox", { name: LINK_PULL_REQUEST_INPUT_LABEL });
+    expect(input).toHaveFocus();
+    expect(description.parentElement).toContainElement(input);
+    expect(queryLinkPicker()).toBeNull();
+    await user.type(input, "#7");
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("textbox", { name: LINK_PULL_REQUEST_INPUT_LABEL })).toBeNull();
+    // Closing gives the keyboard back to the button the field replaced.
+    expect(screen.getByRole("button", { name: "Link a PR" })).toHaveFocus();
+    // Closing without linking keeps the draft for next time.
+    await user.click(screen.getByRole("button", { name: "Link a PR" }));
+    expect(screen.getByRole("textbox", { name: LINK_PULL_REQUEST_INPUT_LABEL })).toHaveValue("#7");
+    await user.click(screen.getByRole("button", { name: "Cancel" }));
+    expect(screen.getByRole("button", { name: "Link a PR" })).toHaveFocus();
+  });
+
   it("keeps loaded details when a read behind them fails, and says so above them", async () => {
     const read = state.info!;
     state.info = { ...read, error: new Error("GitHub didn't answer in time.") } as never;
@@ -3174,6 +3228,60 @@ describe("on the new pull request page", () => {
     } as never;
     renderPanel();
     expect(screen.queryByRole("tab", { name: "Overview" })).toBeNull();
+  });
+
+  it("reads ahead only the stack's PRs this session links, which show in place", () => {
+    const read = state.info!;
+    const linked = read.data!.pr!.url;
+    const association = {
+      url: linked,
+      host: "github.com",
+      repository: "acme/app",
+      number: 6000,
+      relationship: "attached",
+    };
+    state.info = { ...read, data: { ...read.data, prs: [association] } } as never;
+    renderPanel();
+    const options = vi.mocked(usePullRequestStackWarmup).mock.lastCall?.[0];
+    expect(options?.readable(linked)).toBe(true);
+    expect(options?.readable("https://github.com/acme/app/pull/999")).toBe(false);
+  });
+
+  it("reads ahead a stack member linked after the stack showed, and stops for one unlinked", () => {
+    const read = state.info!;
+    const shownUrl = read.data!.pr!.url;
+    const member = "https://github.com/acme/app/pull/6001";
+    const association = (url: string, number: number) => ({
+      url,
+      host: "github.com",
+      repository: "acme/app",
+      number,
+      relationship: "attached",
+    });
+    const withLinks = (...links: ReturnType<typeof association>[]) => {
+      state.info = { ...read, data: { ...read.data, prs: links } } as never;
+    };
+    const readable = () => vi.mocked(usePullRequestStackWarmup).mock.lastCall![0].readable;
+    withLinks(association(shownUrl, 6000));
+    const { rerender } = renderPanel();
+    const before = readable();
+    expect(before(member)).toBe(false);
+    // A re-render with the same links keeps the rule, so the members aren't worked out again.
+    rerender(<PullRequestPanel conversationId="conv_1" />);
+    expect(readable()).toBe(before);
+
+    // The session links the member: the read ahead gets a new rule, and its members change.
+    withLinks(association(shownUrl, 6000), association(member, 6001));
+    rerender(<PullRequestPanel conversationId="conv_1" />);
+    const linked = readable();
+    expect(linked).not.toBe(before);
+    expect(linked(member)).toBe(true);
+
+    // And unlinks it again.
+    withLinks(association(shownUrl, 6000));
+    rerender(<PullRequestPanel conversationId="conv_1" />);
+    expect(readable()).not.toBe(linked);
+    expect(readable()(member)).toBe(false);
   });
 
   it("dates the PR's stack by when its details were read, not by a change patched in since", () => {
@@ -3219,7 +3327,7 @@ describe("on the new pull request page", () => {
       expect(screen.getAllByText("Could not load changed files.")).toHaveLength(1);
       expectNoFileList();
       expect(screen.getByRole("tabpanel", { name: /^Changes/ })).toContainElement(alert);
-      await userEvent.click(screen.getByRole("button", { name: "Try Again" }));
+      await userEvent.click(screen.getByRole("button", { name: "Try again" }));
       expect(refetchFiles).toHaveBeenCalled();
       expect(state.refetchDiff).toHaveBeenCalled();
     });
@@ -3262,6 +3370,273 @@ describe("on the new pull request page", () => {
       const alert = await screen.findByRole("alert");
       expect(alert).toHaveTextContent("Changes Unavailable");
       expect(alert).toHaveTextContent("Changed files are unavailable.");
+    });
+
+    describe("after a push", () => {
+      const url = "https://github.com/acme/app/pull/6000";
+      const first = `${"b".repeat(40)}:${"1".repeat(40)}`;
+      const keptFiles = {
+        available: true,
+        data: [file("old.py", "modified", 1, 1)],
+      };
+
+      /**
+       * Changes showed the first push, then a push moved the head while its reads are pending,
+       * or `off` as with the host offline. `latestThreadsOn` is the file the latest push's
+       * conversations are on, read before its files.
+       */
+      const pushWhileOpen = async (
+        shown: () => Promise<unknown>,
+        {
+          off = false,
+          latestThreadsOn,
+          keptIncomplete = false,
+        }: { off?: boolean; latestThreadsOn?: string; keptIncomplete?: boolean } = {},
+      ) => {
+        const kept = keptIncomplete ? { ...keptFiles, has_more: true } : keptFiles;
+        const pr = state.info!.data!.pr!;
+        state.info!.data!.selected_pr_url = url;
+        Object.assign(pr, { url, base_sha: "b".repeat(40), head_sha: "1".repeat(40) });
+        // Conversations can start on the push the patch is at.
+        serveReviewThreads("src/app.ts");
+        Object.assign(state.info!.data!.capabilities!, { review_thread_creation: true });
+        state.changes = { ...state.changes!, data: kept } as never;
+        state.diff = {
+          object: "session.github.pr_diff",
+          patch: "FIRST PATCH",
+          head_sha: pr.head_sha,
+          base_sha: pr.base_sha,
+        };
+        const view = renderPanel(false, undefined, (client) => {
+          client.setQueryData(
+            pullRequestChangedFilesQueryOptions("conv_1", url, first).queryKey,
+            kept,
+          );
+          client.setQueryData(pullRequestDiffQueryOptions("conv_1", url, first).queryKey, {
+            object: "session.github.pr_diff",
+            patch: "FIRST PATCH",
+          });
+        });
+        fireEvent.mouseDown(screen.getByRole("tab", { name: /^Changes/ }));
+        await shown();
+
+        if (latestThreadsOn) serveReviewThreads(latestThreadsOn);
+        pr.head_sha = "2".repeat(40);
+        state.changes = {
+          data: undefined,
+          isLoading: !off,
+          error: null,
+          isFetching: !off,
+          fetchStatus: off ? "idle" : "fetching",
+        } as never;
+        state.diffLoading = true;
+        view.rerender(<PullRequestPanel conversationId="conv_1" />);
+        return view;
+      };
+
+      // The latest push's list: a file it added, and one both pushes change.
+      const latestFiles = {
+        available: true,
+        data: [file("added.py", "created", 1, 0), file("other.py", "modified", 1, 1)],
+      };
+      /** One or both of the latest push's reads answer. */
+      const land = (
+        view: ReturnType<typeof renderPanel>,
+        { files = false, patch = false }: { files?: boolean; patch?: boolean },
+      ) => {
+        if (files) {
+          state.changes = {
+            ...state.changes!,
+            data: latestFiles,
+            isLoading: false,
+            isFetching: false,
+            fetchStatus: "idle",
+          } as never;
+        }
+        if (patch) {
+          state.diff = {
+            object: "session.github.pr_diff",
+            patch: "SECOND PATCH",
+            head_sha: "2".repeat(40),
+            base_sha: "b".repeat(40),
+          };
+          state.diffLoading = false;
+        }
+        view.rerender(<PullRequestPanel conversationId="conv_1" />);
+      };
+      const canCreate = () => (sharedReview.props!.context as ReviewThreadContext).canCreate;
+
+      it("starts no conversation on the previous push's lines once only the latest patch answered", async () => {
+        // Each push's patch parses to its own files, so the review shows which patch it draws.
+        vi.mocked(parsePatchFiles).mockImplementation(
+          (patch: string) =>
+            [
+              {
+                files:
+                  patch === "SECOND PATCH"
+                    ? [{ name: "added.py" }, { name: "other.py" }]
+                    : [{ name: "old.py" }],
+              },
+            ] as never,
+        );
+        const drawnPatch = () => [
+          ...(sharedReview.props!.filesByPath as Map<string, unknown>).keys(),
+        ];
+        const view = await pushWhileOpen(async () => {
+          await screen.findByTestId("shared-review");
+          await waitFor(() => expect(canCreate()).toBe(true));
+        });
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: true }));
+        // The latest patch's head matches the PR's, but the review still draws the previous push.
+        expect(drawnPatch()).toEqual(["old.py"]);
+        land(view, { patch: true });
+        expect(sharedReview.props).toMatchObject({ outdated: true, revision: first });
+        // The latest patch has answered, but the review still draws the previous one.
+        expect(drawnPatch()).toEqual(["old.py"]);
+        expect(canCreate()).toBe(false);
+        expect(sharedReview.props!.context).toMatchObject({ waitingForLatestPush: true });
+
+        land(view, { files: true });
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: false }));
+        expect(drawnPatch()).toEqual(["added.py", "other.py"]);
+        await waitFor(() => expect(canCreate()).toBe(true));
+      });
+
+      it("counts and looks up the latest push's files once only its list answered", async () => {
+        const info = vi.spyOn(toast, "info");
+        onTestFinished(() => info.mockRestore());
+        const view = await pushWhileOpen(
+          async () => {
+            await screen.findByTestId("shared-review");
+            expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("1");
+          },
+          { latestThreadsOn: "old.py" },
+        );
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: true }));
+        land(view, { files: true });
+        // The review still draws the previous push's one file; the tab counts the latest two.
+        expect(sharedReview.props).toMatchObject({ outdated: true });
+        expect(
+          (sharedReview.props!.files as { path: string }[]).map((entry) => entry.path),
+        ).toEqual(["old.py"]);
+        expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveTextContent("2");
+
+        // The latest list no longer has old.py, though the drawn list does.
+        fireEvent.mouseDown(screen.getByRole("tab", { name: "Overview" }));
+        const activity = screen.getByRole("region", { name: "Activity" });
+        fireEvent.click(
+          await within(activity).findByRole("button", {
+            name: "Show old.py, Line 273, in changes",
+          }),
+        );
+        expect(info).toHaveBeenCalledWith(
+          "old.py isn’t in this pull request’s changes anymore",
+          expect.anything(),
+        );
+      });
+
+      it("notes the previous push's list is incomplete while the review draws it", async () => {
+        const view = await pushWhileOpen(() => screen.findByTestId("shared-review"), {
+          keptIncomplete: true,
+        });
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: true }));
+        expect(screen.getByText("The changed-file list is incomplete.")).toBeInTheDocument();
+
+        land(view, { files: true, patch: true });
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: false }));
+        expect(screen.queryByText("The changed-file list is incomplete.")).toBeNull();
+      });
+
+      it("keeps the previous push's files and patch, marked Outdated, until both new ones load", async () => {
+        const view = await pushWhileOpen(async () => {
+          await screen.findByTestId("shared-review");
+          expect(sharedReview.props).toMatchObject({ outdated: false, revision: first });
+          // On the first push, a conversation can start and unchanged lines expand.
+          await waitFor(() =>
+            expect((sharedReview.props!.context as ReviewThreadContext).canCreate).toBe(true),
+          );
+          expect(sharedReview.props!.loadDiffFiles).toEqual(expect.any(Function));
+        });
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: true }));
+        expect(screen.getByText("Updating to the latest push…")).toBeInTheDocument();
+        expect(screen.queryByText("Loading changes…")).toBeNull();
+        expect(sharedReview.props).toMatchObject({ revision: first, patch: { status: "ready" } });
+        expect(
+          (sharedReview.props!.files as { path: string }[]).map((entry) => entry.path),
+        ).toEqual(["old.py"]);
+        // A draft keeps its text but can't start a conversation on the previous push's lines,
+        // and those lines don't expand: the host reads files only at the latest push.
+        expect(sharedReview.props!.context).toMatchObject({
+          canCreate: false,
+          waitingForLatestPush: true,
+        });
+        expect(sharedReview.props!.loadDiffFiles).toBeUndefined();
+        // The kept patch names no head, as an older host's doesn't: its files open at its push.
+        expect(sharedReview.props!.fileRevision).toEqual({ sha: "1".repeat(40) });
+
+        state.changes = {
+          ...state.changes!,
+          data: keptFiles,
+          isLoading: false,
+          isFetching: false,
+          fetchStatus: "idle",
+        } as never;
+        state.diff = {
+          object: "session.github.pr_diff",
+          patch: "SECOND PATCH",
+          head_sha: "2".repeat(40),
+          base_sha: "b".repeat(40),
+        };
+        state.diffLoading = false;
+        view.rerender(<PullRequestPanel conversationId="conv_1" />);
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: false }));
+        expect(sharedReview.props!.revision).toBe(`${"b".repeat(40)}:${"2".repeat(40)}`);
+        expect(sharedReview.props!.context).toMatchObject({ waitingForLatestPush: false });
+        await waitFor(() =>
+          expect((sharedReview.props!.context as ReviewThreadContext).canCreate).toBe(true),
+        );
+        expect(sharedReview.props!.loadDiffFiles).toEqual(expect.any(Function));
+        expect(sharedReview.props!.fileRevision).toEqual({ sha: "2".repeat(40) });
+      });
+
+      it("shows a conversation on a file the latest push added in Changes, before its files load", async () => {
+        const info = vi.spyOn(toast, "info");
+        onTestFinished(() => info.mockRestore());
+        // The latest push's conversations arrive first, one on a file it added.
+        await pushWhileOpen(() => screen.findByTestId("shared-review"), {
+          latestThreadsOn: "added.py",
+        });
+        await waitFor(() => expect(sharedReview.props).toMatchObject({ outdated: true }));
+        fireEvent.mouseDown(screen.getByRole("tab", { name: "Overview" }));
+        const activity = screen.getByRole("region", { name: "Activity" });
+        const show = await within(activity).findByRole("button", {
+          name: "Show added.py, Line 273, in changes",
+        });
+        // The kept files are the previous push's: they can't say the latest push lacks a file.
+        expect(sharedReview.props).toMatchObject({ outdated: true });
+        fireEvent.click(show);
+        expect(info).not.toHaveBeenCalled();
+        expect(screen.getByRole("tab", { name: /^Changes/ })).toHaveAttribute(
+          "aria-selected",
+          "true",
+        );
+        await waitFor(() => expect(sharedReview.props?.focusedThread).toEqual({ id: "thread-1" }));
+      });
+
+      it("marks nothing Outdated while the latest push's reads are off", async () => {
+        await pushWhileOpen(() => screen.findByTestId("shared-review"), { off: true });
+        // The previous push's review gives way, and nothing says it's updating.
+        await waitFor(() => expect(screen.queryByTestId("shared-review")).toBeNull());
+        expect(screen.queryByText("Updating to the latest push…")).toBeNull();
+      });
+
+      it("shows the loading state instead under Classic, which has no Outdated mark", async () => {
+        pageV2.set(false);
+        await pushWhileOpen(() => screen.findAllByText("old.py"));
+        expect(await screen.findByText("Loading changes…")).toBeInTheDocument();
+        expect(screen.queryByText("old.py")).toBeNull();
+        expect(screen.queryByTestId("shared-review")).toBeNull();
+      });
     });
 
     describe("on the shared review, before the patch arrives", () => {
@@ -3323,6 +3698,16 @@ describe("on the new pull request page", () => {
       expectNoFileList();
     });
   });
+
+  /** The panel's review-thread read is mounted but switched off, so no read can start later. */
+  function expectReviewThreadsOff(client: QueryClient) {
+    const mounted = client
+      .getQueryCache()
+      .findAll({ queryKey: ["pr-page-github-review-threads"] })
+      .filter((query) => query.getObserversCount() > 0);
+    expect(mounted.length).toBeGreaterThan(0);
+    expect(mounted.map((query) => query.isActive())).not.toContain(true);
+  }
 
   /** Answer the session's review-thread read with one resolved, outdated thread, on `path`. */
   function serveReviewThreads(path = "devtools/server/src/edge.rs") {
@@ -3410,7 +3795,7 @@ describe("on the new pull request page", () => {
     await waitFor(() =>
       expect((sharedReview.props!.context as ReviewThreadContext).canCreate).toBe(true),
     );
-    expect(sharedReview.props!.outdated).toBeUndefined();
+    expect(sharedReview.props!.outdated).toBe(false);
   });
 
   it("asks the shared review to bring a conversation shown from Activity into view", async () => {
@@ -3420,7 +3805,7 @@ describe("on the new pull request page", () => {
     const activity = screen.getByRole("region", { name: "Activity" });
     fireEvent.click(
       await within(activity).findByRole("button", {
-        name: "Show src/app.ts, Line 273, in Changes",
+        name: "Show src/app.ts, Line 273, in changes",
       }),
     );
     expect(await screen.findByTestId("shared-review")).toBeInTheDocument();
@@ -3492,15 +3877,8 @@ describe("on the new pull request page", () => {
   it("has no Comments tab: the classic page's Comments switches to Overview's Activity as the flag turns on", async () => {
     pageV2.set(false);
     const reads = serveReviewThreads();
-    renderComments();
-    const settle = () =>
-      act(
-        () =>
-          new Promise<void>((resolve) => {
-            setTimeout(resolve, 50);
-          }),
-      );
-    await settle();
+    const { client } = renderComments();
+    expectReviewThreadsOff(client);
     expect(reads).toEqual([]);
 
     act(() => pageV2.set(true));
@@ -3515,22 +3893,15 @@ describe("on the new pull request page", () => {
     act(() => pageV2.set(false));
     expect(screen.queryByRole("region", { name: "Activity" })).toBeNull();
     expect(screen.getByRole("tab", { name: "Summary" })).toHaveAttribute("aria-selected", "true");
-    await settle();
+    expectReviewThreadsOff(client);
     expect(reads).toHaveLength(readsWhileOn);
   });
 
   it("reads review threads on the new page's Overview, for its activity, and not the classic one's", async () => {
-    const settle = () =>
-      act(
-        () =>
-          new Promise<void>((resolve) => {
-            setTimeout(resolve, 50);
-          }),
-      );
     pageV2.set(false);
     const classic = serveReviewThreads();
-    renderPanel();
-    await settle();
+    const { client } = renderPanel();
+    expectReviewThreadsOff(client);
     expect(classic).toEqual([]);
     cleanup();
 
@@ -3547,13 +3918,8 @@ describe("on the new pull request page", () => {
   it("reads no review threads on the classic page's Comments", async () => {
     pageV2.set(false);
     const reads = serveReviewThreads();
-    renderComments();
-    await act(
-      () =>
-        new Promise<void>((resolve) => {
-          setTimeout(resolve, 50);
-        }),
-    );
+    const { client } = renderComments();
+    expectReviewThreadsOff(client);
     expect(reads).toEqual([]);
     expect(screen.queryByRole("navigation", { name: "Views" })).toBeNull();
   });
@@ -3768,6 +4134,11 @@ describe("on the new pull request page", () => {
       await waitFor(() => expect(respond).toHaveLength(1));
       // The PR's next read includes it, as the posted comment's cache update does.
       state.info!.data!.pr!.comments = [...state.info!.data!.pr!.comments!, posted];
+      // The highlight's clock starts with the answer; it still ticks for the page's own waits.
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      onTestFinished(() => {
+        vi.useRealTimers();
+      });
       await act(async () => respond[0]!(new Response(JSON.stringify({ comment: posted }))));
 
       const comment = await within(activity()).findByRole("article", { name: "Comment by alice" });
@@ -3779,9 +4150,8 @@ describe("on the new pull request page", () => {
         "aria-pressed",
         "true",
       );
-      await waitFor(() => expect(row).not.toHaveClass("animate-message-highlight"), {
-        timeout: 3000,
-      });
+      await act(() => vi.advanceTimersByTimeAsync(ACTIVITY_HIGHLIGHT_MS + 1));
+      expect(row).not.toHaveClass("animate-message-highlight");
       // The posted comment's composer starts the next one empty.
       await waitFor(async () => expect((await commentBox()).value).toBe(""));
     });
@@ -3872,6 +4242,75 @@ describe("on the new pull request page", () => {
     }
     // One tab list: the layout's triggers are the details' only ones.
     expect(screen.getAllByRole("tablist")).toHaveLength(1);
+  });
+
+  describe("the header's account", () => {
+    const signedIn = (login: string) => {
+      state.info!.data!.auth = {
+        authenticated: true,
+        hint: null,
+        cli: null,
+        accounts: null,
+        selected_account: login,
+      };
+    };
+    // The PR the view reads: its own read, as a session-free view reads only a selected PR.
+    const selectPullRequest = ({ listed = true } = {}) => {
+      const pr = state.info!.data!.pr!;
+      state.info!.data!.selected_pr_url = pr.url;
+      if (listed) {
+        state.info!.data!.prs = [
+          {
+            url: pr.url,
+            host: "example.com",
+            repository: "acme/app",
+            number: pr.number,
+            relationship: "attached",
+          },
+        ];
+      }
+      signedIn("octo");
+      return pr.url;
+    };
+    const headerTop = () => document.querySelector<HTMLElement>(".pr-page-header-top")!;
+
+    it("names the account the PR's own read reports, in the top-right corner", () => {
+      const prUrl = selectPullRequest();
+      renderPanel();
+      expect(within(headerTop()).getByLabelText("Changes as @octo")).toHaveTextContent("@octo");
+      expect(vi.mocked(usePullRequestInfo)).toHaveBeenCalledWith(
+        "conv_1",
+        expect.objectContaining({ prUrl }),
+      );
+    });
+
+    it("names no account from the session's own read, which no PR was selected for", () => {
+      signedIn("octo");
+      renderPanel();
+      expect(screen.getByRole("heading", { level: 1, name: "chore: dummy PR" })).toBeVisible();
+      expect(screen.queryByLabelText(/^Changes as/)).toBeNull();
+    });
+
+    it("says the account is unknown while the session's read stands in for the PR's own", () => {
+      selectPullRequest();
+      state.info = { ...state.info!, isPlaceholderData: true } as never;
+      renderPanel();
+      expect(
+        within(headerTop()).getByLabelText("Changes as an account not known yet"),
+      ).toBeVisible();
+    });
+
+    it("names the linking session's account in a session-free view, and none without one", () => {
+      const prUrl = selectPullRequest({ listed: false });
+      renderPanel(false, undefined, undefined, {
+        id: "conv_1",
+        linkingSessionOf: (url) => (url === prUrl ? { id: "conv_auth", name: "auth" } : undefined),
+      });
+      expect(within(headerTop()).getByLabelText("Changes as @octo")).toBeVisible();
+      cleanup();
+      renderPanel(false, undefined, undefined, { id: "conv_1" });
+      expect(screen.queryByLabelText(/^Changes as/)).toBeNull();
+    });
   });
 
   it("shows nothing to choose about where it's read where only one source exists", () => {
@@ -4409,6 +4848,26 @@ describe("derivePullRequestPanelState", () => {
     expect(derivePullRequestPanelState(q({ data: { ...ready, repo: null } })).kind).toBe(
       "repo-unresolved",
     );
+    expect(
+      derivePullRequestPanelState(
+        q({ data: { ...ready, repo: null, pr: null, authenticated: false, reason: "no_remote" } }),
+      ).kind,
+    ).toBe("no-remote");
+    // Installing the CLI can't help a checkout with no remote either.
+    expect(
+      derivePullRequestPanelState(
+        q({
+          data: {
+            ...ready,
+            gh_available: false,
+            authenticated: false,
+            repo: null,
+            pr: null,
+            reason: "no_remote",
+          },
+        }),
+      ).kind,
+    ).toBe("no-remote");
     const noPr = derivePullRequestPanelState(q({ data: { ...ready, pr: null } }));
     expect(noPr).toEqual({ kind: "no-pr", branch: "feat/x" });
     expect(derivePullRequestPanelState(q({ data: ready }))).toEqual({ kind: "ready" });
@@ -4572,22 +5031,13 @@ describe("session PR selection", () => {
     });
   });
 
+  // Each merge state's readiness is mergeButtonState's own table (PullRequestMerge.test.tsx);
+  // these rows cover what the row menu adds: it asks that function, and checks state and checks.
   it.each([
     ["ready", {}, true],
-    ["draft", { is_draft: true }, false],
     ["blocked", { merge_state_status: "BLOCKED" }, false],
-    ["conflicts", { merge_state_status: "DIRTY" }, false],
-    ["behind", { merge_state_status: "BEHIND" }, false],
-    ["hooks", { merge_state_status: "HAS_HOOKS" }, true],
-    ["missing head", { head_sha: undefined }, false],
-    ["unknown", { merge_state_status: "UNKNOWN" }, false],
     ["unsupported checks", { checks_supported: false }, true],
     ["merged", { state: "MERGED" }, false],
-    [
-      "auto merge",
-      { auto_merge: { enabled_at: "today", enabled_by: "ada", merge_method: "SQUASH" } },
-      false,
-    ],
   ] as const)(
     "offers Merge in the row menu only when eligible: %s",
     async (_name, overrides, expected) => {
@@ -5440,17 +5890,14 @@ describe("pull request list", () => {
     await waitFor(() =>
       expect(client.getQueryData(sessionPullRequestsKey("conv_1"))).toBeDefined(),
     );
-    await act(async () => {
-      await new Promise((resolve) => {
-        setTimeout(resolve, 20);
-      });
-    });
+    // Any read this settled render starts is in the cache once its effects run.
+    await act(async () => {});
     expect(
       client.getQueryCache().find({ queryKey: ["conversation", "conv_1", "descendants"] }),
     ).toBeUndefined();
   });
 
-  it("opens a sub-agent's PR in a parent with no PRs of its own, with its details", async () => {
+  it("opens a sub-agent's PR in a parent with no PRs of its own to which sub-agent linked it", async () => {
     pageV2.set(true);
     const { prs, livePrFor } = linkThree();
     state.stored.conv_1 = [];
@@ -5468,9 +5915,12 @@ describe("pull request list", () => {
         truncated: false,
       });
     });
-    // The new page's details, with their sections, rather than the not-linked or empty state.
-    expect(await screen.findByRole("tab", { name: "Overview" })).toBeVisible();
-    expect(screen.getAllByText(String(livePrFor(OPEN)?.title)).length).toBeGreaterThan(0);
+    // This session's host won't read a PR it doesn't link: the panel names the sub-agent instead
+    // of the details, the not-linked state or the empty state.
+    const pointer = await screen.findByText("Child linked this pull request.");
+    expect(pointer.closest("[role='status']")).not.toBeNull();
+    expect(screen.queryByRole("tab", { name: "Overview" })).toBeNull();
+    expect(screen.queryByText(String(livePrFor(OPEN)?.title))).toBeNull();
     expect(screen.queryByText(/isn.t linked to this session/)).toBeNull();
     expect(screen.queryByRole("button", { name: "Link it" })).toBeNull();
   });
@@ -5607,7 +6057,7 @@ describe("pull request list", () => {
       return release;
     }
 
-    it("shows the loading state, then the details, when a sub-agent links it", async () => {
+    it("shows the loading state, then which sub-agent linked it, when only a sub-agent does", async () => {
       pageV2.set(true);
       const { prs, livePrFor } = linkThree();
       state.stored.conv_1 = prs.filter((pr) => pr.url !== OPEN);
@@ -5624,7 +6074,15 @@ describe("pull request list", () => {
         expect(screen.queryByText("Loading pull requests…")).not.toBeInTheDocument(),
       );
       expect(screen.queryByText(/isn.t linked to this session/)).toBeNull();
-      expect(screen.getAllByText(String(livePrFor(OPEN)?.title)).length).toBeGreaterThan(0);
+      // This session's host won't read a PR it doesn't link, so the panel points to the sub-agent.
+      const pointer = screen.getByRole("status");
+      expect(pointer).toHaveTextContent("auth linked this pull request.");
+      expect(within(pointer).getByRole("button", { name: "Open auth" })).toBeInTheDocument();
+      expect(within(pointer).getByRole("link", { name: "Open on GitHub" })).toHaveAttribute(
+        "href",
+        OPEN,
+      );
+      expect(screen.queryByText(String(livePrFor(OPEN)?.title))).toBeNull();
     });
 
     it("shows loading, then not linked, once the tree is known and no sub-agent links it", async () => {
@@ -5816,25 +6274,10 @@ describe("pull request list", () => {
       fireEvent.click(screen.getByRole("button", { name: /^acme\/app #1/ }));
       expect(mode.onOpenPullRequest).toHaveBeenCalledWith(OPEN, {
         background: false,
-        linkedCount: 3,
       });
       expect(reports.some((view) => view.showingDetails)).toBe(false);
       expect(screen.getByRole("list", { name: "Open" })).toBeVisible();
       expect(screen.queryByRole("tab", { name: "Summary" })).toBeNull();
-    });
-
-    it("counts the linked PRs the list shows, live ones included where the server stores none", () => {
-      const { prs, livePrFor } = linkThree();
-      // An older server keeps no list: the session's machine names its one PR.
-      state.storesPrs = false;
-      respondWith(prs.slice(0, 1), livePrFor);
-      const mode = overview();
-      renderInTab(LIST, mode);
-      fireEvent.click(screen.getByRole("button", { name: /^acme\/app #1/ }));
-      expect(mode.onOpenPullRequest).toHaveBeenCalledWith(OPEN, {
-        background: false,
-        linkedCount: 1,
-      });
     });
 
     it("publishes how many pull requests the overview lists for its tab's pill, as links change", async () => {
@@ -5877,32 +6320,28 @@ describe("pull request list", () => {
       fireEvent.click(row(), { metaKey: true });
       expect(mode.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
         background: true,
-        linkedCount: 3,
       });
       fireEvent.click(row(), { metaKey: true, shiftKey: true });
       expect(mode.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
         background: false,
         foreground: true,
-        linkedCount: 3,
       });
       fireEvent(row(), new MouseEvent("auxclick", { bubbles: true, button: 1 }));
       expect(mode.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
         background: true,
-        linkedCount: 3,
       });
       mode.onOpenPullRequest.mockClear();
       fireEvent.keyDown(row(), { key: "Enter", metaKey: true });
       expect(mode.onOpenPullRequest).toHaveBeenCalledTimes(1);
       expect(mode.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
         background: true,
-        linkedCount: 3,
       });
       // The overview itself stays the list throughout.
       expect(screen.getByRole("list", { name: "Open" })).toBeVisible();
       platform.mockRestore();
     });
 
-    it.each([true, false])(
+    it.each([true])(
       "⌘Enter on a focused row opens it behind the overview, never accepting a pending prompt (macOS: %s)",
       (mac) => {
         linkThree();
@@ -5912,7 +6351,6 @@ describe("pull request list", () => {
         page.pressCommandEnter(row);
         expect(page.onOpenPullRequest).toHaveBeenCalledWith(OPEN, {
           background: true,
-          linkedCount: 3,
         });
         expect(page.submitApproval).not.toHaveBeenCalled();
         // Anywhere else, the chord still answers the prompt.
@@ -5922,7 +6360,7 @@ describe("pull request list", () => {
       },
     );
 
-    it.each([true, false])(
+    it.each([false])(
       "⌘Enter on the new list opens its active row behind, never accepting a pending prompt (macOS: %s)",
       async (mac) => {
         pageV2.set(true);
@@ -5934,7 +6372,6 @@ describe("pull request list", () => {
         page.pressCommandEnter(grid);
         expect(page.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
           background: true,
-          linkedCount: 3,
         });
         expect(page.submitApproval).not.toHaveBeenCalled();
 
@@ -5944,7 +6381,6 @@ describe("pull request list", () => {
         page.pressCommandEnter(filter);
         expect(page.onOpenPullRequest).toHaveBeenLastCalledWith(DRAFT, {
           background: true,
-          linkedCount: 3,
         });
         expect(page.submitApproval).not.toHaveBeenCalled();
 
@@ -5955,7 +6391,7 @@ describe("pull request list", () => {
       },
     );
 
-    it.each([true, false])(
+    it.each([true])(
       "⇧⌘-click or ⇧⌘Enter on the new list opens or selects the row's tab in front (macOS: %s)",
       (mac) => {
         pageV2.set(true);
@@ -5970,7 +6406,6 @@ describe("pull request list", () => {
         expect(page.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
           background: false,
           foreground: true,
-          linkedCount: 3,
         });
         page.onOpenPullRequest.mockClear();
         act(() => grid.focus());
@@ -5984,7 +6419,6 @@ describe("pull request list", () => {
         expect(page.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
           background: false,
           foreground: true,
-          linkedCount: 3,
         });
         page.restore();
       },
@@ -6038,7 +6472,6 @@ describe("pull request list", () => {
       await user.click(await screen.findByRole("menuitem", { name: "Open in new tab" }));
       expect(mode.onOpenPullRequest).toHaveBeenLastCalledWith(OPEN, {
         background: true,
-        linkedCount: 3,
       });
       const row = paletteGroup("pull-requests:conv_1")!.commands.find((command) =>
         command.label.endsWith("in a new tab"),
@@ -6076,10 +6509,8 @@ describe("pull request list", () => {
       expect(screen.getByText("chore: dummy PR")).toBeVisible();
       expect(screen.queryByRole("tab", { name: "Summary" })).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: /^(?!Actions for).*#6000/ }));
-      // The branch's PR is the only one the list shows, so opening it folds the list too.
       expect(mode.onOpenPullRequest).toHaveBeenCalledWith("https://example.com/pr/6000", {
         background: false,
-        linkedCount: 1,
       });
     });
 
@@ -6250,8 +6681,8 @@ describe("pull request list", () => {
       expect(onShowAllPullRequests).toHaveBeenCalledTimes(1);
       // Linking another pull request belongs to the list and the overview, not this one's header,
       // whose menu refreshes this pull request alone.
-      expect(screen.getByRole("button", { name: "Pull Request Actions" })).toBeEnabled();
-      expect(screen.queryByRole("button", { name: "Refresh Pull Request" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Pull request actions" })).toBeEnabled();
+      expect(screen.queryByRole("button", { name: "Refresh pull request" })).toBeNull();
       expect(screen.queryByRole("button", { name: /^Link a PR/ })).toBeNull();
     });
 
@@ -6341,10 +6772,10 @@ describe("pull request list", () => {
         Object.values(usePaletteCommandsStore.getState().groups)
           .flatMap((group) => group.commands)
           .find((command) => /^Remove .* from this session$/.test(command.label));
-      // The header keeps Remove in its Pull Request Actions menu, with no standalone button.
+      // The header keeps Remove in its Pull request actions menu, with no standalone button.
       expect(screen.queryByRole("button", { name: "Remove from this session" })).toBeNull();
       const removeItem = () => {
-        const actions = screen.queryByRole("button", { name: "Pull Request Actions" });
+        const actions = screen.queryByRole("button", { name: "Pull request actions" });
         if (!actions || actions.hasAttribute("disabled")) return null;
         fireEvent.keyDown(actions, { key: "Enter" });
         const item = screen.queryByRole("menuitem", { name: "Remove from this session" });
@@ -6665,7 +7096,7 @@ describe("pull request list", () => {
     });
     expect(await screen.findByRole("menuitem", { name: /^GitHub link/ })).toBeVisible();
     fireEvent.keyDown(menu, { key: "Escape" });
-    expect(!!screen.queryByRole("button", { name: "Remove All" })).toBe(managesSessionLinks);
+    expect(!!screen.queryByRole("button", { name: "Remove all" })).toBe(managesSessionLinks);
     const removals = Object.values(usePaletteCommandsStore.getState().groups)
       .flatMap((group) => group.commands)
       .filter((command) => /from this session|^Unlink /.test(command.label));
@@ -6685,15 +7116,15 @@ describe("pull request list", () => {
     }
     const bar = screen.getByRole("toolbar", { name: "Selected pull requests" });
     expect(within(bar).getByRole("button", { name: /^Remove/ })).toBeVisible();
-    await user.click(within(bar).getByRole("button", { name: "More Actions" }));
-    expect(await screen.findByRole("menuitem", { name: "Copy Links" })).toBeVisible();
-    expect(screen.getByRole("menuitem", { name: "Copy Branch Names" })).toBeVisible();
+    await user.click(within(bar).getByRole("button", { name: "More actions" }));
+    expect(await screen.findByRole("menuitem", { name: "Copy links" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Copy branch names" })).toBeVisible();
     expect(
       Object.values(usePaletteCommandsStore.getState().groups)
         .flatMap((group) => group.commands)
         .map((command) => command.label),
-    ).toEqual(expect.arrayContaining(["Copy Links to 2 Pull Requests"]));
-    await user.click(screen.getByRole("menuitem", { name: "Copy Links" }));
+    ).toEqual(expect.arrayContaining(["Copy links to 2 pull requests"]));
+    await user.click(screen.getByRole("menuitem", { name: "Copy links" }));
     expect(await navigator.clipboard.readText()).toBe(`${OPEN}\n${MERGED}`);
   });
 
@@ -7191,6 +7622,50 @@ describe("pull request list", () => {
     expect(screen.queryByRole("list", { name: "Pull requests" })).toBeNull();
   });
 
+  describe("a row's reads in flight as it opens its PR", () => {
+    /** `session`'s read of `url`'s overview still in flight, and how many observers keep it alive. */
+    function readInFlight(client: QueryClient, url: string, session = "conv_1") {
+      const queryKey = ["pr-page-github-info", session, url];
+      void client.prefetchQuery({ queryKey, queryFn: () => new Promise<never>(() => {}) });
+      return {
+        observers: () => client.getQueryCache().find({ queryKey })!.getObserversCount(),
+        cancel: () => client.cancelQueries({ queryKey }),
+      };
+    }
+
+    it("on the new list, carry over to the page that opens for the row", async () => {
+      pageV2.set(true);
+      linkThree();
+      const onOpenPullRequest = vi.fn();
+      const { client } = renderControlled(
+        { selected: undefined, showingDetails: false, subtab: "summary" },
+        { kind: "overview", onOpenPullRequest },
+      );
+      const read = readInFlight(client, OPEN);
+      const other = readInFlight(client, MERGED);
+      const elsewhere = readInFlight(client, OPEN, "conv_2");
+      const grid = await screen.findByRole("grid", { name: "Linked pull requests" });
+      fireEvent.click(within(grid).getByText("Retry uploads"));
+      expect(onOpenPullRequest).toHaveBeenCalledWith(OPEN, expect.anything());
+      expect(read.observers()).toBe(1);
+      // Only this session's reads of the opened PR are held.
+      expect(other.observers()).toBe(0);
+      expect(elsewhere.observers()).toBe(0);
+      await Promise.all([read.cancel(), other.cancel(), elsewhere.cancel()]);
+    });
+
+    it("on the classic list, are left as they are", async () => {
+      const user = userEvent.setup();
+      linkThree();
+      const { client } = renderPanel();
+      const read = readInFlight(client, OPEN);
+      await user.click(screen.getByRole("button", { name: /^acme\/app #1/ }));
+      expect(screen.getByRole("tab", { name: "Summary" })).toBeVisible();
+      expect(read.observers()).toBe(0);
+      await read.cancel();
+    });
+  });
+
   it("says when a copy fails", async () => {
     const user = userEvent.setup();
     linkThree();
@@ -7325,6 +7800,14 @@ describe("pull request list", () => {
 
     const statsCalls = () =>
       githubQuery.mock.calls.filter(([operation]) => operation === "pull_request_list_stats");
+    /** Lets this render's effects run, then shows no stats read is under way and none more was sent. */
+    const expectNoNewStatsRead = async (client: QueryClient, sent: number) => {
+      await act(async () => {});
+      expect(
+        client.isFetching({ queryKey: ["github-fast-track", "pull_request_list_stats"] }),
+      ).toBe(0);
+      expect(statsCalls()).toHaveLength(sent);
+    };
     const headers = () =>
       within(screen.getByRole("table", { name: "Pull requests" }))
         .getAllByRole("columnheader")
@@ -7335,7 +7818,7 @@ describe("pull request list", () => {
         .filter((row) => row.hasAttribute("data-pull-request-row"))
         .map((row) => within(row).getByRole("button", { name: /^acme/ }).textContent);
 
-    it.each([true, false])(
+    it.each([false])(
       "⌘Enter on a focused table row opens it behind the overview, never accepting a pending prompt (macOS: %s)",
       async (mac) => {
         installShell(STATS_OPERATIONS);
@@ -7348,7 +7831,6 @@ describe("pull request list", () => {
         page.pressCommandEnter(row);
         expect(page.onOpenPullRequest).toHaveBeenCalledWith(OPEN, {
           background: true,
-          linkedCount: 3,
         });
         expect(page.submitApproval).not.toHaveBeenCalled();
         page.pressCommandEnter(document.body);
@@ -7527,15 +8009,14 @@ describe("pull request list", () => {
           ? ({ isLoading: true, error: null, isFetching: true, data: undefined } as never)
           : loaded(id, options),
       );
-      const { rerender } = renderPanel();
-      // Long enough for the shell to answer which reads it supports.
-      await act(
-        () =>
-          new Promise<void>((resolve) => {
-            setTimeout(resolve, 100);
-          }),
+      const { client, rerender } = renderPanel();
+      // The shell has said which reads it supports, so only the loading row holds the read back.
+      await waitFor(() =>
+        expect(
+          client.getQueryState(["github-fast-track", "support", "pull_request_list_stats"])?.status,
+        ).toBe("success"),
       );
-      expect(statsCalls()).toHaveLength(0);
+      await expectNoNewStatsRead(client, 0);
       draftLoaded = true;
       rerender(<PullRequestPanel conversationId="conv_1" />);
       await screen.findByText("+2.2k");
@@ -7646,14 +8127,7 @@ describe("pull request list", () => {
         }
         return answers.get(key) as never;
       });
-      const pause = () =>
-        act(
-          () =>
-            new Promise<void>((resolve) => {
-              setTimeout(resolve, 100);
-            }),
-        );
-      const { rerender } = renderPanel();
+      const { client, rerender } = renderPanel();
       await screen.findByText("+2.2k");
       expect(statsCalls()).toHaveLength(1);
 
@@ -7661,16 +8135,14 @@ describe("pull request list", () => {
       fetching.add(MERGED);
       heads[OPEN] = "pushed";
       rerender(<PullRequestPanel conversationId="conv_1" />);
-      await pause();
-      expect(statsCalls()).toHaveLength(1);
+      await expectNoNewStatsRead(client, 1);
       heads[MERGED] = "pushed";
       fetching.clear();
       rerender(<PullRequestPanel conversationId="conv_1" />);
       await waitFor(() => expect(statsCalls()).toHaveLength(2));
       // GitHub still answers the old heads; the list doesn't ask again for the same heads.
       rerender(<PullRequestPanel conversationId="conv_1" />);
-      await pause();
-      expect(statsCalls()).toHaveLength(2);
+      await expectNoNewStatsRead(client, 2);
     });
 
     it("reads once when GitHub already answers a newer head than the host reports", async () => {
@@ -7688,36 +8160,29 @@ describe("pull request list", () => {
           },
         };
       });
-      const { rerender } = renderPanel();
+      const { client, rerender } = renderPanel();
       await screen.findByText("+2.2k");
       // Rerenders hand the list fresh arrays, as live host answers do; no host head moved.
-      const rerenderAndWait = async () => {
-        rerender(<PullRequestPanel conversationId="conv_1" />);
-        await act(
-          () =>
-            new Promise<void>((resolve) => {
-              setTimeout(resolve, 100);
-            }),
-        );
-      };
-      await rerenderAndWait();
-      await rerenderAndWait();
-      await rerenderAndWait();
-      expect(statsCalls()).toHaveLength(1);
+      rerender(<PullRequestPanel conversationId="conv_1" />);
+      await expectNoNewStatsRead(client, 1);
+      rerender(<PullRequestPanel conversationId="conv_1" />);
+      await expectNoNewStatsRead(client, 1);
+      rerender(<PullRequestPanel conversationId="conv_1" />);
+      await expectNoNewStatsRead(client, 1);
     });
 
     it("joins the read a stale cache starts after a refresh instead of restarting it", async () => {
       installShell(STATS_OPERATIONS);
       linkThree();
-      // GitHub answers the latest heads, a little later, so a read is in flight for a while.
+      // GitHub answers the latest heads; once held, a read stays in flight until released.
       let githubHead = "head";
+      let held: Promise<void> | null = null;
+      let release = () => {};
       githubQuery.mockImplementation(async (operation, _account, params) => {
         if (operation !== "pull_request_list_stats") {
           return { ok: false, error: { code: "invalid_request", message: "no" } };
         }
-        await new Promise<void>((resolve) => {
-          setTimeout(resolve, 50);
-        });
+        await held;
         const { pull_requests } = params as { pull_requests: { number: number }[] };
         return {
           ok: true,
@@ -7745,16 +8210,14 @@ describe("pull request list", () => {
         }
         return answers.get(key) as never;
       });
-      const pause = () =>
-        act(
-          () =>
-            new Promise<void>((resolve) => {
-              setTimeout(resolve, 200);
-            }),
-        );
       const { client, rerender } = renderPanel();
       await screen.findByText("+2.2k");
       expect(statsCalls()).toHaveLength(1);
+      held = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      // A failed check still lets the held read finish.
+      onTestFinished(() => release());
 
       // The cached stats age past the list's 30 seconds, as between polls or on resume.
       for (const query of client
@@ -7766,13 +8229,18 @@ describe("pull request list", () => {
       hostHead = "pushed";
       githubHead = "pushed";
       rerender(<PullRequestPanel conversationId="conv_1" />);
-      await pause();
-      expect(statsCalls()).toHaveLength(1);
+      await expectNoNewStatsRead(client, 1);
       fetching = false;
       rerender(<PullRequestPanel conversationId="conv_1" />);
-      await pause();
+      await waitFor(() => expect(statsCalls()).toHaveLength(2));
       // The read re-enabling starts already covers the new heads: one read, not two.
-      expect(statsCalls()).toHaveLength(2);
+      act(() => release());
+      await waitFor(() =>
+        expect(
+          client.isFetching({ queryKey: ["github-fast-track", "pull_request_list_stats"] }),
+        ).toBe(0),
+      );
+      await expectNoNewStatsRead(client, 2);
     });
 
     it("doesn't read stats while the panel is hidden", async () => {
@@ -7928,8 +8396,8 @@ describe("pull request list", () => {
     }
 
     it.each([
-      ["Edit Labels…", "Filter labels"],
-      ["Request Review…", "Filter reviewers"],
+      ["Edit labels…", "Filter labels"],
+      ["Request review…", "Filter reviewers"],
     ])("%s on the list's row opens its picker in the PR beside it", async (label, picker) => {
       renderBeside();
       fireEvent.contextMenu(await screen.findByRole("row", { name: /Retry uploads/ }));
@@ -7937,12 +8405,12 @@ describe("pull request list", () => {
       expect(await screen.findByRole("combobox", { name: picker })).toBeVisible();
     });
 
-    it("Edit Labels on ⌘K opens the picker in the PR beside the list", async () => {
+    it("Edit labels on ⌘K opens the picker in the PR beside the list", async () => {
       renderBeside();
       await screen.findByRole("row", { name: /Retry uploads/ });
       const command = Object.values(usePaletteCommandsStore.getState().groups)
         .flatMap((group) => group.commands)
-        .find((candidate) => candidate.label === "Edit Labels on #1 Retry uploads…");
+        .find((candidate) => candidate.label === "Edit labels on #1 Retry uploads…");
       act(() => command!.run());
       expect(await screen.findByRole("combobox", { name: "Filter labels" })).toBeVisible();
     });
@@ -8198,10 +8666,16 @@ describe("Commits tab", () => {
     const answers = new Map<string, unknown>();
     const back = () =>
       userEvent.click(screen.getByRole("button", { name: "All pull requests (3)" }));
+    /** Mounted checks of whether a PR's account can read commits, still waiting to learn it. */
+    const commitsChecksAwaitingAccount = (client: QueryClient) =>
+      client
+        .getQueryCache()
+        .findAll({ queryKey: ["github-fast-track", "account_status"] })
+        .filter((check) => check.queryKey[2] === undefined && check.getObserversCount() > 0);
 
     it("keeps Commits asked for while the next PR is still being read", async () => {
       installShell(CAPABLE);
-      const { rerender } = renderPanel();
+      const { client, rerender } = renderPanel();
       await userEvent.click(
         await screen.findByRole("button", { name: "acme/app #6000 — chore: dummy PR" }),
       );
@@ -8211,12 +8685,9 @@ describe("Commits tab", () => {
       const answered = answers.get(NEXT);
       answers.set(NEXT, { isLoading: true, isFetching: true, error: null });
       await userEvent.click(row(6002));
-      await act(
-        () =>
-          new Promise<void>((resolve) => {
-            setTimeout(resolve, 300);
-          }),
-      );
+      // The panel shows the next PR: its Commits check waits for the PR's account, then effects run.
+      await waitFor(() => expect(commitsChecksAwaitingAccount(client)).toHaveLength(1));
+      await act(async () => {});
       if (answered) answers.set(NEXT, answered);
       else answers.delete(NEXT);
       rerender(<PullRequestPanel conversationId="conv_1" />);
@@ -8272,13 +8743,8 @@ describe("Commits tab", () => {
         "aria-selected",
         "true",
       );
-      // Once it's settled that this PR can't show Commits, not while that's still being read.
-      await act(
-        () =>
-          new Promise<void>((resolve) => {
-            setTimeout(resolve, 300);
-          }),
-      );
+      // Summary shows once it's settled that this PR can't show Commits; let that render's effects run.
+      await act(async () => {});
       await back();
       await userEvent.click(row(6002));
       expect(await screen.findByRole("tab", { name: "Summary" })).toHaveAttribute(
@@ -8478,7 +8944,7 @@ describe("Commits tab", () => {
       );
     });
 
-    it.each([true, false])(
+    it.each([true])(
       "⌘Enter on a focused commit opens it behind the tab, never accepting a pending prompt (macOS: %s)",
       async (mac) => {
         installShell(CAPABLE);
@@ -8851,7 +9317,7 @@ describe("Commits tab", () => {
       expect(diff.choose).toHaveBeenCalledWith("all");
     });
 
-    it("offer Try Again in the menu by the file count after a chosen comparison failed", async () => {
+    it("offer Try again in the menu by the file count after a chosen comparison failed", async () => {
       const diff = await stackedChanges({ kind: "all", fallback: "failed" });
       await screen.findByTestId("shared-review");
       expect(screen.queryByTestId("pull-request-stack-diff-bar")).toBeNull();
@@ -8898,7 +9364,7 @@ describe("Commits tab", () => {
       },
     );
 
-    it("keep a failed comparison's reason and Try Again where all changes have no files", async () => {
+    it("keep a failed comparison's reason and Try again where all changes have no files", async () => {
       state.changes = {
         data: { available: true, data: [] },
         isLoading: false,

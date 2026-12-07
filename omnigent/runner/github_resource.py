@@ -67,7 +67,7 @@ import time
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 from urllib.parse import quote
 
@@ -80,6 +80,7 @@ from omnigent.runner import pr_resource
 from omnigent.runner.git_providers import (
     COMMIT_OBJECT,
     MERGE_OPTIONS_OBJECT,
+    NO_REMOTE,
     PR_ATTACHMENT_OBJECT,
     PR_DETAILS_OBJECT,
     PR_DIFF_OBJECT,
@@ -214,7 +215,8 @@ class GhInvocation:
     """
 
     argv: list[str]
-    env: dict[str, str] | None
+    # Out of the repr, since it can hold GH_TOKEN.
+    env: dict[str, str] | None = field(repr=False)
     host: str | None = None
 
 
@@ -1177,7 +1179,8 @@ def _pr_view_json(root: str, fields: str, *, token: str | None = None) -> dict[s
     # manual `gh repo set-default` is never overridden; best-effort — resolution
     # itself doesn't need it (the explicit ``-R`` below carries the base).
     if not _resolved_base_nwo(root):
-        _gh(["repo", "set-default", base_repo], cwd=root, token=token)
+        # After `--`, the repository can't be read as one of gh's flags.
+        _gh(["repo", "set-default", "--", base_repo], cwd=root, token=token)
     return _gh_pr_view([str(number), "-R", base_repo], fields, cwd=root, token=token)
 
 
@@ -1200,7 +1203,9 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
 
     :param root: Absolute path to the session workspace.
     :returns: A ``session.github.info`` object. ``available`` is false only when
-        this isn't a git repo (``reason: not_a_git_repo``). ``gh_available`` /
+        this isn't a git repo (``reason: not_a_git_repo``). A checkout with no remote,
+        whose repo ``gh`` couldn't resolve otherwise or with no ``gh`` at all, stays
+        available with ``reason: no_remote`` and no accounts. ``gh_available`` /
         ``authenticated`` report whether the ``gh`` CLI is present and signed in;
         ``repo`` / ``pr`` / ``base_ref`` are null without it. ``accounts`` /
         ``selected_account`` are populated only when the repo can't be reached (to
@@ -1233,6 +1238,9 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
     # renders; the UI notes the missing CLI / sign-in from these flags.
     if shutil.which("gh") is None:
         payload.update(gh_available=False, authenticated=False)
+        # Installing gh can't help a checkout with no remote either.
+        if not _has_remote(root):
+            payload["reason"] = NO_REMOTE
         return payload
     payload["gh_available"] = True
 
@@ -1287,16 +1295,44 @@ def _workspace_github_info(root: str) -> dict[str, Any]:
             payload["workspace_repo"] = dict(payload["repo"])
             return payload  # -> no-pr
 
+    # With no remote and no repository gh found otherwise (e.g. ``GH_REPO``), there's
+    # nothing to look up, and no account choice would change that.
+    if not _has_remote(root):
+        payload["reason"] = NO_REMOTE
+        return payload
+
     # Repo unreachable / not signed in — enumerate accounts so the panel can offer
     # the account selector (the only state where it's shown).
     authenticated, accounts = _list_accounts(root)
     payload["authenticated"] = authenticated
-    payload["accounts"] = accounts
     workspace_key = _workspace_key(root)
     pref_login = _config.github_account_preference(workspace_key) if workspace_key else None
-    active_login = next((a["login"] for a in accounts if a.get("active")), None)
-    payload["selected_account"] = pref_login or active_login
+    payload["accounts"], payload["selected_account"] = _reported_accounts(accounts, pref_login)
     return payload
+
+
+def _has_remote(root: str) -> bool:
+    """Whether the checkout has a git remote; a failed check counts as having one."""
+    rc, out, _ = _git(["remote"], cwd=root)
+    return rc != 0 or bool(out.strip())
+
+
+def _reported_accounts(
+    accounts: list[dict[str, Any]], preferred: str | None
+) -> tuple[list[dict[str, Any]], str | None]:
+    """The accounts the info offers and the one it names, as the account writes run as.
+
+    A sandbox's writes run as its one identity, gh's active account, whatever login is
+    saved, so there it offers only that account and names it.
+
+    :param accounts: ``gh``'s accounts, e.g. ``[{"login": "octo", "active": True}]``.
+    :param preferred: The login saved for the repository or workspace, if any.
+    :returns: The accounts to list, and the selected login or ``None``.
+    """
+    active = next((a["login"] for a in accounts if a.get("active")), None)
+    if _in_sandbox():
+        return [a for a in accounts if a.get("active")], active
+    return accounts, preferred or active
 
 
 def _repo_argument(ref: PullRequestRef) -> str:
@@ -1412,10 +1448,9 @@ def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
     if not info["gh_available"]:
         return info
     _, accounts = _list_accounts(root)
-    info["accounts"] = [a for a in accounts if a.get("host") == reference.host]
-    preferred = _config.github_account_preference(_repo_argument(reference))
-    info["selected_account"] = preferred or next(
-        (a["login"] for a in info["accounts"] if a.get("active")), None
+    info["accounts"], info["selected_account"] = _reported_accounts(
+        [a for a in accounts if a.get("host") == reference.host],
+        _config.github_account_preference(_repo_argument(reference)),
     )
     data = _pr_json(
         root,
@@ -1550,7 +1585,8 @@ def _set_preference(
             _config.set_github_account_preference(_repo_argument(reference), account or None)
         return
     if remote:
-        _gh(["repo", "set-default", remote], cwd=root)
+        # After `--`, a remote can't be read as one of gh's flags.
+        _gh(["repo", "set-default", "--", remote], cwd=root)
     if account is not None:
         key = _workspace_key(root)
         if key:

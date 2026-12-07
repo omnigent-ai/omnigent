@@ -21,14 +21,24 @@ import type { ActiveSelection, SaveStatus } from "./codeViewerHelpers";
 // need the props, not a real DOM editor).
 const h = vi.hoisted(() => ({
   editorProps: null as {
-    options?: { readOnly?: boolean; fontWeight?: string; wordWrap?: string };
+    options?: {
+      readOnly?: boolean;
+      fontWeight?: string;
+      wordWrap?: string;
+      wordBasedSuggestions?: string;
+    };
     theme?: string;
     language?: string;
   } | null,
 }));
 vi.mock("@monaco-editor/react", () => ({
   Editor: (props: {
-    options?: { readOnly?: boolean; fontWeight?: string; wordWrap?: string };
+    options?: {
+      readOnly?: boolean;
+      fontWeight?: string;
+      wordWrap?: string;
+      wordBasedSuggestions?: string;
+    };
     theme?: string;
     language?: string;
   }) => {
@@ -141,6 +151,7 @@ function setupHooks(
 
 function renderEditor(
   props: {
+    path?: string;
     truncated?: boolean;
     onSaveStatusChange?: (s: SaveStatus) => void;
   } = {},
@@ -299,6 +310,22 @@ describe("MonacoCodeEditor read-only / truncated gating", () => {
     await waitFor(() => expect(h.editorProps).not.toBeNull());
     expect(h.editorProps?.options?.fontWeight).toBe("500");
   });
+});
+
+describe("MonacoCodeEditor word suggestions", () => {
+  it.each(["notes.md", "notes.markdown", "src/a.ts", "notes.txt"])(
+    "disables word suggestions only when %s is Markdown",
+    async (path) => {
+      renderEditor({ path });
+      await waitFor(() => expect(h.editorProps).not.toBeNull());
+
+      if (path === "notes.md" || path === "notes.markdown") {
+        expect(h.editorProps?.options?.wordBasedSuggestions).toBe("off");
+      } else {
+        expect(h.editorProps?.options).not.toHaveProperty("wordBasedSuggestions");
+      }
+    },
+  );
 });
 
 describe("MonacoCodeEditor word wrap", () => {

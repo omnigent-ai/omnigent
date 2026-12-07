@@ -23,7 +23,7 @@ import httpx
 import pytest
 
 from omnigent.db.account_authority import account_checks_scope
-from omnigent.entities import ScheduledTask, ScheduledTaskRun
+from omnigent.entities import ErrorData, ScheduledTask, ScheduledTaskRun
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -53,10 +53,15 @@ from omnigent.server.scheduled.schedule import (
 from omnigent.server.session_journal import open_store as open_journal_store
 from omnigent.server.startup_inputs import STARTUP_LABEL
 from omnigent.server.workflows import open_store as open_workflow_store
+from omnigent.stores.conversation_store import (
+    LOOP_TIMER_LABEL_KEY,
+    LOOP_TIMER_SUPERSEDED_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, CLOSED_LABEL_VALUE
+from tests.budgets import budget
 from tests.server.scheduled.test_dispatch_scheduler import _drain
 from tests.server.scheduled.test_fire import (
     _WORKFLOW_STEPS,
@@ -255,6 +260,57 @@ async def test_a_claimed_run_of_a_workflow_automation_starts_as_a_run_of_the_wor
 
 
 @pytest.mark.parametrize(
+    ("failed_stage", "retried"), [("runner_start", True), ("prompt_send", False)]
+)
+async def test_a_failed_startup_is_retried_only_if_its_prompt_was_never_sent(
+    store, monkeypatch, failed_stage, retried
+) -> None:
+    from omnigent.server.routes import sessions
+
+    claimed = _claim(store, max_retries=1)
+    deps = _deps(store, conversation_store=_ConversationStore())
+    failure = RuntimeError("delivery failed")
+    monkeypatch.setattr(
+        sessions,
+        "_ensure_runner_session_initialized",
+        AsyncMock(side_effect=failure if failed_stage == "runner_start" else None),
+    )
+    monkeypatch.setattr(
+        sessions,
+        "_dispatch_session_event_to_runner",
+        AsyncMock(side_effect=failure if failed_stage == "prompt_send" else None),
+    )
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+
+    async def dispatch(conv, task):
+        await fire_mod._send_prompt(deps, conv, object(), task)
+
+    await ClaimedRunExecutor(deps, launch_dispatch=dispatch).fire(claimed.task, claimed.lease)
+
+    runs = {run.trigger_key: run for run in _runs(store, claimed.task)}
+    first = runs.pop(scheduled_trigger_key(claimed.task.next_run_at))
+    assert (first.status, first.error_code) == ("failed", "launch_failed")
+    # A runner that may have taken the prompt could run it twice.
+    assert list(runs) == ([f"retry:1:schedule:{claimed.task.next_run_at}"] if retried else [])
+
+
+@pytest.mark.parametrize(
+    ("error_code", "retried"),
+    [("host_offline", True), ("session_cleanup_failed", True), ("host_not_found", False)],
+)
+async def test_only_a_failure_a_later_attempt_can_get_past_is_retried(
+    store, error_code, retried
+) -> None:
+    claimed = _claim(store, max_retries=1)
+    recorder = fire_mod._ClaimedRunRecorder(_deps(store), claimed.task, claimed.lease)
+
+    await recorder.finish("failed", error="the host can't run it", error_code=error_code)
+
+    # A host that no longer exists fails the retry the same way.
+    assert len(_runs(store, claimed.task)) == (2 if retried else 1)
+
+
+@pytest.mark.parametrize(
     "session_mode,failed_stage",
     [
         ("new", stage)
@@ -318,7 +374,11 @@ async def test_prompt_logs_measure_delivery_and_locate_failures(
             "_ensure_native_terminal_ready",
             AsyncMock(
                 return_value=sessions._NativeTerminalEnsureOutcome(
-                    error=RuntimeError("terminal failed")
+                    error=ErrorData(
+                        source="execution",
+                        code="native_terminal_start_failed",
+                        message="terminal failed",
+                    )
                 )
             ),
         )
@@ -439,9 +499,12 @@ async def test_prompt_logs_measure_delivery_and_locate_failures(
                 ),
             )
         )
-        assert await recovery.recover(run) == "failed"
+        # A send that had begun may have reached the runner before it was cancelled.
+        began = reported_stage == "prompt_send"
+        assert run.prompt_dispatch == ("started" if began else "not_started")
+        assert await recovery.recover(run) == ("failed" if began else "unsent")
         initialize.assert_awaited_once()
-        assert send.await_count == int(reported_stage == "prompt_send")
+        assert send.await_count == int(began)
     elif failed_stage and not native_refusal:
         assert not sent
         assert len(failed) == 1
@@ -500,7 +563,10 @@ async def test_delivery_log_failure_does_not_fail_the_run(store, monkeypatch) ->
 # A one-time task (a reminder) is already completed with no next run when its claimed
 # run continues the session; delivery and settlement must work the same.
 @pytest.mark.parametrize("one_time", [False, True])
-async def test_continued_session_fire_runs_on_the_claimed_run(store, one_time) -> None:
+@pytest.mark.parametrize("missing_pinned", [False, True])
+async def test_continued_session_fire_runs_on_the_claimed_run(
+    store, one_time, missing_pinned
+) -> None:
     claimed = _claim(store, one_time=one_time, session_mode="continue", session_id=_CONV_ID)
     if one_time:
         settled = store.get(claimed.task.id)
@@ -513,12 +579,20 @@ async def test_continued_session_fire_runs_on_the_claimed_run(store, one_time) -
     async def dispatch(conv: Any, task: ScheduledTask) -> None:
         seen.append((conv.id, store.list_runs(task.id)[0][0]))
 
+    if missing_pinned:
+        conversations.existing.clear()
+        claimed.lease.run.trigger_key = f"manual:{uuid.uuid4().hex}:session:{_CONV_ID}"
     executor = ClaimedRunExecutor(
         _deps(store, conversation_store=conversations), launch_dispatch=dispatch
     )
     await executor.fire(claimed.task, claimed.lease)
 
     assert conversations.created == []
+    if missing_pinned:
+        assert seen == []
+        [run] = _runs(store, claimed.task)
+        assert (run.status, run.error_code) == ("failed", "continued_session_missing")
+        return
     # The session goes on the run only once the prompt is delivered, so recovery
     # of an interrupted send fails the run instead of judging an earlier turn.
     assert [(conv_id, run.status, run.conversation_id) for conv_id, run in seen] == [
@@ -532,6 +606,37 @@ async def test_continued_session_fire_runs_on_the_claimed_run(store, one_time) -
     )
     assert store.get(claimed.task.id).session_id == _CONV_ID
     assert store.get(claimed.task.id).state == ("completed" if one_time else "active")
+
+
+@pytest.mark.parametrize("backing_off", [False, True])
+async def test_a_continued_run_is_not_retried_while_its_sandbox_relaunch_backs_off(
+    store, backing_off
+) -> None:
+    claimed = _claim(store, max_retries=1, session_mode="continue", session_id=_CONV_ID)
+    conversations = _ExistingConversationStore(
+        _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID, workspace="/repo")
+    )
+    tracker = ManagedLaunchTracker()
+    if backing_off:
+        # The session's sandbox has just failed to start.
+        tracker.begin(_CONV_ID)
+        tracker.fail(_CONV_ID, "the sandbox never connected")
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        raise RuntimeError("no runner can be reached or woken")
+
+    executor = ClaimedRunExecutor(
+        _deps(store, conversation_store=conversations, managed_launches=tracker),
+        launch_dispatch=dispatch,
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    runs = {run.trigger_key: run for run in _runs(store, claimed.task)}
+    first = runs.pop(scheduled_trigger_key(claimed.task.next_run_at))
+    assert (first.status, first.error_code) == ("failed", "launch_failed")
+    # A retry would wake the same session, and be refused at once while the backoff runs.
+    retry = f"retry:1:schedule:{claimed.task.next_run_at}"
+    assert list(runs) == ([] if backing_off else [retry])
 
 
 async def test_a_continued_fire_names_its_run_on_the_session_before_sending(store) -> None:
@@ -1026,6 +1131,57 @@ async def test_lost_lease_stops_before_the_prompt_is_sent(store) -> None:
     assert _runs(store, claimed.task)[0].status == "starting"
 
 
+@pytest.mark.parametrize("target", ["connected_host", "managed_sandbox"])
+async def test_a_lease_lost_as_dispatch_begins_keeps_the_prompt_here(
+    store, monkeypatch, target
+) -> None:
+    from omnigent.server.routes import sessions
+
+    managed = target == "managed_sandbox"
+    claimed = _claim(
+        store,
+        **({"execution_target": target, "host_id": None, "workspace": None} if managed else {}),
+    )
+    send, launch = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(sessions, "_ensure_runner_session_initialized", AsyncMock())
+    monkeypatch.setattr(sessions, "_dispatch_session_event_to_runner", send)
+    monkeypatch.setattr(sessions, "_run_managed_launch", launch)
+    monkeypatch.setattr(fire_mod, "_agent_revision", AsyncMock(return_value=None))
+    renew = store.renew_starting_run
+
+    def renew_as_the_lease_expires(*args: Any, **kwargs: Any) -> ScheduledTaskRun | None:
+        if kwargs.get("dispatching"):
+            claimed.clock.advance(_LEASE_SECONDS + 1)
+        return renew(*args, **kwargs)
+
+    monkeypatch.setattr(store, "renew_starting_run", renew_as_the_lease_expires)
+    startup = FakeStartupInputs()
+    deps = _deps(
+        store,
+        conversation_store=_ConversationStore(),
+        sandbox_config=_managed_sandbox_config() if managed else None,
+        managed_launches=ManagedLaunchTracker() if managed else None,
+        startup_inputs=startup if managed else None,
+    )
+
+    async def dispatch(conv, task):
+        await fire_mod._send_prompt(deps, conv, object(), task)
+
+    executor = ClaimedRunExecutor(deps, **({} if managed else {"launch_dispatch": dispatch}))
+    try:
+        with pytest.raises(StartupLeaseLost):
+            await executor.fire(claimed.task, claimed.lease)
+    finally:
+        await _drain_managed_launches()
+
+    # No runner or sandbox was given the prompt, and the run still says so.
+    send.assert_not_awaited()
+    launch.assert_not_awaited()
+    assert startup.enqueued == []
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.prompt_dispatch) == ("starting", "not_started")
+
+
 async def test_fire_runs_inside_the_owner_identity(store) -> None:
     claimed = _claim(store)
     events: list[str] = []
@@ -1141,13 +1297,31 @@ async def test_revoked_identity_of_a_deleted_owner_disables_the_task(store, monk
     assert store.get(claimed.task.id) is None
 
 
-@pytest.mark.parametrize("outcome", ["bound", "failed_after_binding", "tracker_failed", "raised"])
+@pytest.mark.parametrize(
+    "outcome",
+    [
+        "bound",
+        "failed_after_binding",
+        "rolled_back_after_binding",
+        "lost_its_host_after_launching",
+        "bound_as_the_wait_ran_out",
+        "still_binding_as_the_wait_ran_out",
+        "tracker_failed",
+        "raised",
+    ],
+)
 async def test_managed_fire_hands_off_once_the_sandbox_host_is_bound(
     store, monkeypatch, outcome: str
 ) -> None:
     from omnigent.server.routes import sessions
 
-    claimed = _claim(store, execution_target="managed_sandbox", host_id=None, workspace=None)
+    claimed = _claim(
+        store,
+        execution_target="managed_sandbox",
+        host_id=None,
+        workspace=None,
+        max_retries=1,
+    )
     calls: list[str] = []
     startup = FakeStartupInputs(calls)
     conversations = _ConversationStore()
@@ -1162,10 +1336,26 @@ async def test_managed_fire_hands_off_once_the_sandbox_host_is_bound(
             raise RuntimeError("allocation failed")
         if outcome == "tracker_failed":
             tracker.fail(session_id, "provider refused")
+            # The launch gets to record its own failure only after the executor is done.
+            await runner_started.wait()
             return
+        if outcome == "still_binding_as_the_wait_ran_out":
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                # A cancelled launch can still be committing its binding.
+                await runner_started.wait()
         conversations.hosts[session_id] = kwargs["host_id"]
         tracker.get(session_id).bound.set()
-        if outcome == "failed_after_binding":
+        if outcome == "rolled_back_after_binding":
+            # The failed launch drops its new host before the executor reads the session.
+            del conversations.hosts[session_id]
+        if outcome == "lost_its_host_after_launching":
+            # A launch that succeeds forgets its record; the session lost its host since.
+            tracker.finish(session_id)
+            del conversations.hosts[session_id]
+            return
+        if outcome not in ("bound", "bound_as_the_wait_ran_out"):
             # The runner launch fails before the executor records the handoff.
             tracker.fail(session_id, "harness not configured on the sandbox host")
             return
@@ -1173,7 +1363,31 @@ async def test_managed_fire_hands_off_once_the_sandbox_host_is_bound(
         await runner_started.wait()
         tracker.finish(session_id)
 
+    read_held, release_read = threading.Event(), threading.Event()
+    read = conversations.get_conversation
+
+    def read_held_once_bound(conversation_id: str) -> Any:
+        if conversations.hosts and not read_held.is_set():
+            # The executor's read of the bound session outlasts its registration wait,
+            # while the bound host is free to take the saved prompt.
+            read_held.set()
+            assert release_read.wait(10)
+        return read(conversation_id)
+
+    wait_ran_out = outcome.endswith("as_the_wait_ran_out")
+    if wait_ran_out:
+        monkeypatch.setattr(conversations, "get_conversation", read_held_once_bound)
+        monkeypatch.setattr(fire_mod, "_ABANDONED_LAUNCH_SETTLE_S", 0.05)
+
+    renew = store.renew_starting_run
+
+    def renew_noting_dispatch(*args: Any, **kwargs: Any) -> ScheduledTaskRun | None:
+        if kwargs.get("dispatching"):
+            calls.append("dispatch")
+        return renew(*args, **kwargs)
+
     monkeypatch.setattr(sessions, "_run_managed_launch", AsyncMock(side_effect=launch))
+    monkeypatch.setattr(store, "renew_starting_run", renew_noting_dispatch)
     executor = ClaimedRunExecutor(
         _deps(
             store,
@@ -1181,16 +1395,22 @@ async def test_managed_fire_hands_off_once_the_sandbox_host_is_bound(
             sandbox_config=_managed_sandbox_config(),
             managed_launches=ManagedLaunchTracker(),
             startup_inputs=startup,
-        )
+        ),
+        **({"registration_timeout_s": 0.2} if wait_ran_out else {}),
     )
     try:
         await asyncio.wait_for(executor.fire(claimed.task, claimed.lease), 10)
-        [run] = _runs(store, claimed.task)
+        runs = {run.trigger_key: run for run in _runs(store, claimed.task)}
+        run = runs.pop(scheduled_trigger_key(claimed.task.next_run_at))
+        failed_by_the_executor = [session for session, _ in startup.launch_failures]
     finally:
         runner_started.set()
+        release_read.set()
         await _drain_managed_launches()
 
-    assert calls == ["enqueue", "launch"]
+    # Recorded before the prompt is saved: from then on the sandbox's host can deliver it.
+    assert calls == ["dispatch", "enqueue", "launch"]
+    assert run.prompt_dispatch == "started"
     # The sandbox registers under the run's host ID, so its connection routes back here.
     assert launched_host_ids == [run.host_id]
     assert run.host_id == occurrence_host_id(claimed.task, scheduled_trigger_key(run.scheduled_at))
@@ -1206,11 +1426,50 @@ async def test_managed_fire_hands_off_once_the_sandbox_host_is_bound(
         # The failure stage: creating the sandbox, or starting its runner once bound.
         error_code, reason = {
             "failed_after_binding": ("runner_start_failed", "harness not configured"),
+            "rolled_back_after_binding": ("runner_start_failed", "harness not configured"),
+            "lost_its_host_after_launching": ("runner_start_failed", "before its host connected"),
+            "bound_as_the_wait_ran_out": ("sandbox_registration_timeout", "did not register"),
+            "still_binding_as_the_wait_ran_out": (
+                "sandbox_registration_timeout",
+                "did not register",
+            ),
             "tracker_failed": ("sandbox_create_failed", "provider refused"),
             "raised": ("sandbox_create_failed", "allocation failed"),
         }[outcome]
         assert (run.status, run.error_code) == ("failed", error_code)
         assert reason in (run.error or "")
+        # Once its host bound, the sandbox may have been given the saved prompt.
+        assert bool(runs) == (error_code == "sandbox_create_failed")
+        if runs:
+            # The executor fails the saved prompt before it records the retry, which must
+            # never find it waiting: the launch's own record can lag behind, or be lost.
+            assert conversations.ids[0] in failed_by_the_executor
+
+
+async def test_a_prompt_that_may_have_been_saved_for_a_sandbox_is_not_retried(store) -> None:
+    claimed = _claim(
+        store,
+        execution_target="managed_sandbox",
+        host_id=None,
+        workspace=None,
+        max_retries=1,
+    )
+    startup = FakeStartupInputs()
+    startup.enqueue = AsyncMock(side_effect=RuntimeError("commit outcome unknown"))
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=_ConversationStore(),
+            sandbox_config=_managed_sandbox_config(),
+            managed_launches=ManagedLaunchTracker(),
+            startup_inputs=startup,
+        )
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    # A save that landed anyway would be delivered once a host binds to the session.
+    [run] = _runs(store, claimed.task)
+    assert (run.status, run.error_code) == ("failed", "launch_failed")
 
 
 @pytest.mark.parametrize("hint_outcome", ["absent", "hint", "none", "empty", "raises", "blocked"])
@@ -1220,7 +1479,13 @@ async def test_sandbox_that_never_registers_is_abandoned_and_torn_down(
     from omnigent.server import managed_hosts
     from omnigent.server.routes import sessions
 
-    claimed = _claim(store, execution_target="managed_sandbox", host_id=None, workspace=None)
+    claimed = _claim(
+        store,
+        execution_target="managed_sandbox",
+        host_id=None,
+        workspace=None,
+        max_retries=1,
+    )
     host_id = claimed.lease.run.host_id
     terminate = AsyncMock()
     monkeypatch.setattr(managed_hosts, "terminate_managed_host", terminate)
@@ -1269,8 +1534,11 @@ async def test_sandbox_that_never_registers_is_abandoned_and_torn_down(
         release_hint.set()
         await _drain_managed_launches()
 
-    [run] = _runs(store, claimed.task)
+    runs = {run.id: run for run in _runs(store, claimed.task)}
+    run = runs.pop(claimed.lease.run.id)
     assert (run.status, run.error_code) == ("failed", "sandbox_registration_timeout")
+    # Its launch ended with no host bound, so nothing took the saved prompt.
+    assert [retry.status for retry in runs.values()] == ["scheduled"]
     assert cancelled.is_set()
     assert terminate.await_args.args[0] is hosts.hosts[host_id]
     # The saved prompt fails with the timeout first. The cancelled launch's later
@@ -1302,7 +1570,23 @@ async def test_replacement_registration_timeout_preserves_provider_guidance(
     )
     host_id = claimed.lease.run.host_id
     hosts = HostStore(db_uri)
-    fake = FakeSandboxLauncher()
+    loop = asyncio.get_running_loop()
+    registration_timeout = asyncio.timeout(None)
+
+    # Expire the registration timeout only after the fake has recorded the host start,
+    # so the test always checks the timeout's outcome.
+    def expire_registration(_invocation: Any) -> None:
+        loop.call_soon_threadsafe(registration_timeout.reschedule, loop.time())
+
+    fake = FakeSandboxLauncher(on_host_start=expire_registration)
+    # Only this module's asyncio binding is replaced; the event loop and other
+    # modules keep the real timeout.
+    # This relies on fire.py's only asyncio.timeout call being the registration wait.
+    monkeypatch.setattr(
+        fire_mod,
+        "asyncio",
+        SimpleNamespace(**(vars(asyncio) | {"timeout": lambda _delay: registration_timeout})),
+    )
     hosts.register_managed_host(
         host_id=host_id,
         name="durable-host",
@@ -1343,7 +1627,7 @@ async def test_replacement_registration_timeout_preserves_provider_guidance(
         registration_timeout_s=0.5,
     )
     try:
-        await asyncio.wait_for(executor.fire(claimed.task, claimed.lease), 10)
+        await asyncio.wait_for(executor.fire(claimed.task, claimed.lease), budget(10))
     finally:
         await _drain_managed_launches()
     [run] = _runs(store, claimed.task)
@@ -1360,11 +1644,11 @@ async def test_replacement_registration_timeout_preserves_provider_guidance(
 
 
 @pytest.mark.parametrize("same_server", [True, False])
+@pytest.mark.parametrize("failed_launches", [1, 3])
 async def test_the_run_after_an_unregistered_sandbox_starts_a_new_session(
-    store, db_uri, monkeypatch, same_server
+    store, db_uri, monkeypatch, same_server, failed_launches
 ) -> None:
-    """Nothing ran in a session whose sandbox never connected, so the next run of a
-    continue task starts a new session and sandbox instead of failing on it."""
+    """Retrying failed startups keeps one session and preserves each run's error."""
     from omnigent.server.routes import sessions
 
     claimed = _claim(
@@ -1374,51 +1658,110 @@ async def test_the_run_after_an_unregistered_sandbox_starts_a_new_session(
         host_id=None,
         workspace=None,
     )
-    second = _second_claim(store, claimed)
-    leases = (claimed.lease, second)
     conversations = SqlAlchemyConversationStore(db_uri)
     launched: list[str] = []
 
     async def launch(**kwargs: Any) -> None:
         session_id, tracker = kwargs["session_id"], kwargs["tracker"]
         launched.append(session_id)
-        if len(launched) == 1:
-            await asyncio.Event().wait()  # The first sandbox never registers.
+        if len(launched) <= failed_launches:
+            await asyncio.Event().wait()  # The sandbox never registers.
         conversations.set_host_id(session_id, kwargs["host_id"], workspace="/workspace")
         tracker.get(session_id).bound.set()
         tracker.finish(session_id)
 
     monkeypatch.setattr(sessions, "_run_managed_launch", AsyncMock(side_effect=launch))
     _bound_unstarted_session_waits(monkeypatch)
-
     tracker = ManagedLaunchTracker()
-    first = _unregistered_executor(store, conversations, tracker)
+    leases = []
     try:
-        await asyncio.wait_for(first.fire(claimed.task, claimed.lease), 10)
-        unstarted = store.get(claimed.task.id)
-        next_tracker = tracker if same_server else ManagedLaunchTracker()
-        # Only the stalled first sandbox should reach the short registration timeout.
-        replacement_executor = _unregistered_executor(
-            store, conversations, next_tracker, registration_timeout_s=5
-        )
-        await asyncio.wait_for(replacement_executor.fire(unstarted, second), 10)
+        for attempt in range(failed_launches + 1):
+            lease = claimed.lease if attempt == 0 else _second_claim(store, claimed)
+            leases.append(lease)
+            if not same_server:
+                tracker = ManagedLaunchTracker()
+            executor = _unregistered_executor(
+                store,
+                conversations,
+                tracker,
+                registration_timeout_s=0.2 if attempt < failed_launches else 5,
+            )
+            await asyncio.wait_for(executor.fire(store.get(claimed.task.id), lease), 10)
+            assert len(conversations.list_conversations().data) == 1
     finally:
         await _drain_managed_launches()
 
     replacement = store.get(claimed.task.id).session_id
     runs = {run.id: run for run in _runs(store, claimed.task)}
     assert [(runs[lease.run.id].status, runs[lease.run.id].error_code) for lease in leases] == [
-        ("failed", "sandbox_registration_timeout"),
+        *[("failed", "sandbox_registration_timeout")] * failed_launches,
         ("running", None),
     ]
-    assert replacement not in (None, unstarted.session_id)
-    assert runs[second.run.id].conversation_id == replacement
-    assert launched == [unstarted.session_id, replacement]
+    assert replacement == launched[-1]
+    assert len(set(launched)) == failed_launches + 1
+    assert runs[leases[-1].run.id].conversation_id == replacement
     assert conversations.get_conversation(replacement).host_id == continued_sandbox_host_id(
         claimed.task.id, claimed.task.workspace_id
     )
-    # The unstarted session stays, with the reason its prompt never ran.
-    assert conversations.get_conversation(unstarted.session_id).labels[STARTUP_LABEL] == "failed"
+    for session_id, lease in zip(launched[:-1], leases[:-1], strict=True):
+        assert conversations.get_conversation(session_id) is None
+        assert runs[lease.run.id].error == "the sandbox did not register within 0.2 seconds"
+
+
+async def test_a_failed_cleanup_keeps_the_session_until_a_later_run_removes_it(
+    store, db_uri, monkeypatch
+) -> None:
+    """A failed delete cannot lose the reference and create another abandoned session."""
+    claimed = _claim(
+        store,
+        execution_target="managed_sandbox",
+        session_mode="continue",
+        host_id=None,
+        workspace=None,
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    abandoned = conversations.create_conversation(
+        agent_id=claimed.task.agent_id,
+        labels={
+            fire_mod.SCHEDULED_TASK_ORIGIN_LABEL_KEY: claimed.task.id,
+            STARTUP_LABEL: "failed",
+        },
+    )
+    store.adopt_session(claimed.task.id, abandoned.id, snapshot=claimed.task)
+    delete = conversations.delete_conversation
+
+    async def unavailable(conversation_id: str) -> bool:
+        raise OSError("session storage unavailable")
+
+    # The external session backend can be unavailable independently of task persistence.
+    monkeypatch.setattr(conversations, "delete_conversation", unavailable)
+    executor = ClaimedRunExecutor(_deps(store, conversation_store=conversations))
+    await executor.fire(store.get(claimed.task.id), claimed.lease)
+
+    assert store.get(claimed.task.id).session_id == abandoned.id
+    assert [conv.id for conv in conversations.list_conversations().data] == [abandoned.id]
+    [failed] = _runs(store, claimed.task)
+    assert (failed.status, failed.error_code) == ("failed", "session_cleanup_failed")
+
+    monkeypatch.setattr(conversations, "delete_conversation", delete)
+    launched = []
+
+    async def dispatch(conv: Any, task: ScheduledTask) -> None:
+        launched.append(conv.id)
+
+    retry = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            sandbox_config=_managed_sandbox_config(),
+            startup_inputs=FakeStartupInputs(),
+        ),
+        launch_dispatch=dispatch,
+    )
+    await retry.fire(store.get(claimed.task.id), _second_claim(store, claimed))
+    assert conversations.get_conversation(abandoned.id) is None
+    assert launched == [store.get(claimed.task.id).session_id]
+    assert len(conversations.list_conversations().data) == 1
 
 
 async def test_a_run_during_an_unregistered_sandboxs_teardown_keeps_the_session(
@@ -1535,7 +1878,7 @@ async def test_an_unregistered_sandbox_whose_teardown_fails_still_settles_its_la
     assert abandoned.error == "the sandbox did not register within 0.2 seconds"
     run = next(run for run in _runs(store, claimed.task) if run.id == claimed.lease.run.id)
     assert (run.status, run.conversation_id) == ("starting", unstarted)
-    assert await executor.recover(run) == "failed"
+    assert await executor.recover(run) == "unsent"
 
 
 def _bound_unstarted_session_waits(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1665,8 +2008,12 @@ class _RecoveryConversationStore:
 
 
 def _expired_run(
-    task: ScheduledTask, *, conversation_id: str | None = _CONV_ID
+    task: ScheduledTask,
+    *,
+    conversation_id: str | None = _CONV_ID,
+    prompt_dispatch: str | None = "not_started",
 ) -> ScheduledTaskRun:
+    """An interrupted startup; by default one whose dispatch never began."""
     expired_at = int(time.time()) - 1
     trigger_key = scheduled_trigger_key(expired_at - 120)
     return ScheduledTaskRun(
@@ -1678,6 +2025,7 @@ def _expired_run(
         trigger_key=trigger_key,
         host_id=occurrence_host_id(task, trigger_key),
         lease_expires_at=expired_at,
+        prompt_dispatch=prompt_dispatch,
     )
 
 
@@ -1698,19 +2046,38 @@ def _saved_task(store: SqlAlchemyScheduledTaskStore, **kwargs: Any) -> Scheduled
     return store.get(task.id)
 
 
-async def test_recovery_fails_a_run_that_never_created_its_session(store) -> None:
+@pytest.mark.parametrize("conversation_id", [None, _CONV_ID], ids=["no-session", "session"])
+@pytest.mark.parametrize(
+    ("prompt_dispatch", "expected"),
+    [
+        ("not_started", "unsent"),
+        # A harness that writes its own transcript shows nothing of a prompt it has.
+        ("started", "failed"),
+        # Claimed by a release that records no dispatch, so nothing is proven.
+        (None, "failed"),
+    ],
+)
+async def test_recovery_takes_a_startup_as_unsent_only_if_its_dispatch_never_began(
+    store, conversation_id, prompt_dispatch, expected
+) -> None:
     task = _saved_task(store)
-    executor = ClaimedRunExecutor(_deps(store))
+    conversations = _RecoveryConversationStore(
+        _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, host_id=_HOST_ID),
+        live_status="idle",
+        items=[_RUNNER_STARTED],
+    )
+    executor = ClaimedRunExecutor(_deps(store, conversation_store=conversations))
+    run = _expired_run(task, conversation_id=conversation_id, prompt_dispatch=prompt_dispatch)
 
-    assert await executor.recover(_expired_run(task, conversation_id=None)) == "failed"
+    assert await executor.recover(run) == expected
 
 
 @pytest.mark.parametrize(
     ("items", "live_status", "expected"),
     [
-        ([], None, "failed"),
+        ([], None, "unsent"),
         # The runner connected but never got the prompt.
-        ([_RUNNER_STARTED], "idle", "failed"),
+        ([_RUNNER_STARTED], "idle", "unsent"),
         ([_PROMPT, _RUNNER_STARTED], None, "running"),
         ([_PROMPT, _RUNNER_STARTED], "running", "running"),
         ([], "waiting", "running"),
@@ -1719,6 +2086,7 @@ async def test_recovery_fails_a_run_that_never_created_its_session(store) -> Non
         ([_REPLY, _PROMPT, _RUNNER_STARTED], "idle", "succeeded"),
         ([_RUNNER_STARTED, _REPLY, _PROMPT], "idle", "succeeded"),
         ([_TOOL_CALL, _REPLY, _PROMPT], "idle", "running"),
+        # The agent got the prompt before the session failed, so a retry would run it twice.
         ([_PROMPT], "failed", "failed"),
     ],
 )
@@ -1768,13 +2136,83 @@ def test_a_continue_tasks_runs_share_one_sandbox_identity() -> None:
     assert fresh is not None and fresh != own
 
 
+@pytest.mark.parametrize("owned", [True, False])
+async def test_a_reminder_wakes_the_sandbox_its_session_runs_in(store, monkeypatch, owned) -> None:
+    """The run goes to the session's own sandbox and wakes it as a message would."""
+    from omnigent.server.routes import sessions
+
+    sandbox = uuid.uuid5(uuid.NAMESPACE_DNS, "session sandbox").hex
+    claimed = _claim(
+        store,
+        one_time=True,
+        kind="reminder",
+        execution_target="managed_sandbox",
+        host_id=sandbox,
+        workspace=None,
+        session_mode="continue",
+        session_id=_CONV_ID,
+    )
+    assert claimed.lease.run.host_id == sandbox
+    conversations = _ConversationStore()
+    # The session cloned a repository the reminder doesn't name; it still runs there.
+    conversations.existing[_CONV_ID] = _FakeConversation(
+        id=_CONV_ID,
+        agent_id=_AGENT_ID,
+        host_id=sandbox,
+        workspace="/sandbox/ws",
+        labels=fire_mod.managed_repo_labels(["https://github.com/example/repo"]),
+    )
+    permissions = FakePermissionStore()
+    if not owned:
+        permissions.unowned.add(_CONV_ID)
+    woken: list[tuple[str | None, bool]] = []
+
+    async def connect(*, conv: Any, unattended: bool = False, **_: Any) -> tuple[object, Any]:
+        # Stands in for the runner wake ladder; this test checks only what reaches it.
+        woken.append((conv.host_id, unattended))
+        return object(), conv
+
+    monkeypatch.setattr(sessions, "ensure_runner_connected", connect)
+    send = AsyncMock()
+    monkeypatch.setattr(fire_mod, "_send_prompt", send)
+    launch = AsyncMock()
+    monkeypatch.setattr(sessions, "_run_managed_launch", launch)
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=conversations,
+            permission_store=permissions,
+            host_store=FakeHostStore(
+                {sandbox: _FakeHost(sandbox, "local", sandbox_provider="agent_sandbox")}
+            ),
+            sandbox_config=_managed_sandbox_config(),
+            managed_launches=ManagedLaunchTracker(),
+            startup_inputs=FakeStartupInputs(),
+        )
+    )
+    await executor.fire(claimed.task, claimed.lease)
+
+    [run] = _runs(store, claimed.task)
+    launch.assert_not_awaited()
+    assert conversations.created == []
+    if not owned:
+        assert (run.status, run.error_code) == ("failed", "continued_session_forbidden")
+        assert woken == []
+        send.assert_not_awaited()
+        return
+    assert (run.status, run.conversation_id) == ("succeeded", _CONV_ID)
+    assert woken == [(sandbox, True)]
+    send.assert_awaited_once()
+
+
 async def test_recovery_fails_a_continued_run_that_never_recorded_its_session(store) -> None:
     """A continued run attaches its session only once its prompt is delivered; never resent."""
     task = _saved_task(store, session_mode="continue", session_id=_CONV_ID)
-    run = _expired_run(task, conversation_id=None)
+    run = _expired_run(task, conversation_id=None, prompt_dispatch="started")
     assert run.host_id == _HOST_ID
     executor = ClaimedRunExecutor(_deps(store))
 
+    # So no session on the run doesn't show the prompt was never sent.
     assert await executor.recover(run) == "failed"
 
 
@@ -1797,7 +2235,7 @@ async def test_recovery_fails_a_joined_sandbox_run_whose_prompt_was_never_sent(s
         )
     )
 
-    assert await executor.recover(run) == "failed"
+    assert await executor.recover(run) == "unsent"
 
 
 def _sandbox_hosts(task: ScheduledTask, run: ScheduledTaskRun, provider: str | None) -> Any:
@@ -1857,13 +2295,24 @@ async def test_recovery_waits_while_this_server_still_provisions_the_sandbox(sto
 
 
 @pytest.mark.parametrize("provider", ["agent_sandbox", None])
-async def test_recovery_cleans_up_an_unbound_managed_run(store, monkeypatch, provider) -> None:
+@pytest.mark.parametrize(
+    ("prompt_dispatch", "expected"),
+    [
+        # The executor stopped before it saved the prompt.
+        ("not_started", "unsent"),
+        # Another server ran the launch: its host may have bound and been dropped again.
+        ("started", "failed"),
+    ],
+)
+async def test_recovery_cleans_up_an_unbound_managed_run(
+    store, monkeypatch, provider, prompt_dispatch, expected
+) -> None:
     from omnigent.server import managed_hosts
 
     terminate = AsyncMock()
     monkeypatch.setattr(managed_hosts, "terminate_managed_host", terminate)
     task = _saved_task(store, execution_target="managed_sandbox")
-    run = _expired_run(task)
+    run = _expired_run(task, prompt_dispatch=prompt_dispatch)
     startup = FakeStartupInputs()
     hosts = _sandbox_hosts(task, run, provider)
     conversations = _RecoveryConversationStore(
@@ -1879,13 +2328,55 @@ async def test_recovery_cleans_up_an_unbound_managed_run(store, monkeypatch, pro
         )
     )
 
-    assert await executor.recover(run) == "failed"
+    assert await executor.recover(run) == expected
     assert [session for session, _ in startup.launch_failures] == [_CONV_ID]
     # Only a server-managed sandbox is torn down, never a user's own host.
     if provider is None:
         terminate.assert_not_awaited()
     else:
         assert terminate.await_args.args[0] is hosts.hosts[run.host_id]
+
+
+@pytest.mark.parametrize("prompt_dispatch", ["started", None])
+@pytest.mark.parametrize(
+    "seen", ["bound on this server", "prompt in the transcript", "prompt awaiting its echo"]
+)
+async def test_recovery_cannot_rule_out_a_send_once_the_launch_bound_its_host(
+    store, seen, prompt_dispatch
+) -> None:
+    """A launch that fails after binding drops its new host, so the session shows none."""
+    task = _saved_task(store, execution_target="managed_sandbox")
+    run = _expired_run(task, prompt_dispatch=prompt_dispatch)
+    tracker = ManagedLaunchTracker()
+    items, pending = [], []
+    if seen == "bound on this server":
+        tracker.begin(_CONV_ID)
+        tracker.get(_CONV_ID).scheduled_run_id = run.id
+        tracker.get(_CONV_ID).bound.set()
+        tracker.fail(_CONV_ID, "harness not configured on the sandbox host")
+    elif seen == "prompt in the transcript":
+        # Another server ran the launch, so only the session can show what happened.
+        items = [_PROMPT]
+    else:
+        # A native harness took the prompt, which is not in the transcript until echoed.
+        pending = [_Item("incomplete")]
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=_RecoveryConversationStore(
+                _FakeConversation(
+                    id=_CONV_ID, agent_id=_AGENT_ID, labels={STARTUP_LABEL: "pending"}
+                ),
+                items=items,
+                pending=pending,
+            ),
+            host_store=_sandbox_hosts(task, run, None),
+            managed_launches=tracker,
+            startup_inputs=FakeStartupInputs(),
+        )
+    )
+
+    assert await executor.recover(run) == "failed"
 
 
 async def test_recovery_cleans_up_the_sandbox_of_a_deleted_session(store, monkeypatch) -> None:
@@ -1907,23 +2398,56 @@ async def test_recovery_cleans_up_the_sandbox_of_a_deleted_session(store, monkey
     terminate.assert_awaited_once()
 
 
-@pytest.mark.parametrize("state", ["session deleted", "launch failed", "launch abandoned"])
+@pytest.mark.parametrize(
+    ("sandbox", "state"),
+    [
+        ("task", "session deleted"),
+        ("task", "launch failed"),
+        ("task", "launch abandoned"),
+        # A reminder in a sandbox session runs in the session's sandbox.
+        ("session", "session deleted"),
+        ("session", "launch failed"),
+    ],
+)
 async def test_recovery_never_tears_down_a_continue_tasks_shared_sandbox(
-    store, monkeypatch, state
+    store, monkeypatch, sandbox, state
 ) -> None:
-    """Another session of the task, such as one started after a reset, may be using it."""
+    """Another session of the task, such as one started after a reset, may be using it,
+    and the sandbox a reminder joined is its session's."""
     from omnigent.server import managed_hosts
 
     terminate = AsyncMock()
     monkeypatch.setattr(managed_hosts, "terminate_managed_host", terminate)
-    task = _saved_task(store, execution_target="managed_sandbox", session_mode="continue")
-    run = _expired_run(task)
-    assert run.host_id == continued_sandbox_host_id(task.id, task.workspace_id)
+    if sandbox == "task":
+        task = _saved_task(store, execution_target="managed_sandbox", session_mode="continue")
+        host_id = continued_sandbox_host_id(task.id, task.workspace_id)
+        bound = None
+    else:
+        host_id = bound = uuid.uuid5(uuid.NAMESPACE_DNS, "session sandbox").hex
+        created = store.create(
+            uuid.uuid4().hex,
+            "Reminder: check CI",
+            "check CI",
+            "FREQ=HOURLY;COUNT=1",
+            None,
+            _AGENT_ID,
+            "UTC",
+            execution_target="managed_sandbox",
+            host_id=host_id,
+            session_mode="continue",
+            session_id=_CONV_ID,
+            kind="reminder",
+        )
+        task = store.get(created.id)
+    run = _expired_run(task, prompt_dispatch="started")
+    assert run.host_id == host_id
     label = {"launch failed": "failed", "launch abandoned": "pending"}.get(state)
     conversations = _RecoveryConversationStore(
         None
         if state == "session deleted"
-        else _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, labels={STARTUP_LABEL: label})
+        else _FakeConversation(
+            id=_CONV_ID, agent_id=_AGENT_ID, host_id=bound, labels={STARTUP_LABEL: label}
+        )
     )
     executor = ClaimedRunExecutor(
         _deps(
@@ -1936,8 +2460,12 @@ async def test_recovery_never_tears_down_a_continue_tasks_shared_sandbox(
         )
     )
 
+    # Only a launch this server saw end unbound proves the prompt was not delivered: a
+    # deleted session shows nothing, and a launch another server ran or recorded as
+    # failed could have bound its host first.
     assert await executor.recover(run) == "failed"
     terminate.assert_not_awaited()
+    assert conversations.conversation is None or conversations.conversation.host_id == bound
 
 
 def _draining_sandbox_config(shutdown_drain_s: float) -> Any:
@@ -1953,8 +2481,21 @@ def _draining_sandbox_config(shutdown_drain_s: float) -> Any:
     )
 
 
+@pytest.mark.parametrize(
+    ("launch", "expected"),
+    [
+        ("never bound", "unsent"),
+        # A runner that failed to start after its host bound may have taken the prompt.
+        ("bound", "failed"),
+        # Another server recorded the failure, so nothing here shows when it failed.
+        ("unknown", "failed"),
+        # The run's launch bound and delivered. A later launch of the session then failed
+        # with no host, and its record is the one the tracker has now.
+        ("replaced", "failed"),
+    ],
+)
 async def test_recovery_fails_a_failed_managed_launch_and_tears_down_its_sandbox(
-    store, monkeypatch
+    store, monkeypatch, launch, expected
 ) -> None:
     from omnigent.server import managed_hosts
 
@@ -1962,6 +2503,16 @@ async def test_recovery_fails_a_failed_managed_launch_and_tears_down_its_sandbox
     monkeypatch.setattr(managed_hosts, "terminate_managed_host", terminate)
     task = _saved_task(store, execution_target="managed_sandbox")
     run = _expired_run(task)
+    tracker = ManagedLaunchTracker()
+    if launch != "unknown":
+        tracker.begin(_CONV_ID)
+        tracker.get(_CONV_ID).scheduled_run_id = run.id
+        if launch != "never bound":
+            tracker.get(_CONV_ID).bound.set()
+        if launch == "replaced":
+            tracker.finish(_CONV_ID)
+            tracker.begin(_CONV_ID)
+        tracker.fail(_CONV_ID, "harness not configured on the sandbox host")
     # Still inside another replica's shutdown drain: a known failure doesn't wait it out.
     clock = FakeClock(run.lease_expires_at + 1)
     # The sandbox bound after its prompt had already failed, so it can never deliver it.
@@ -1978,15 +2529,79 @@ async def test_recovery_fails_a_failed_managed_launch_and_tears_down_its_sandbox
             conversation_store=conversations,
             host_store=hosts,
             sandbox_config=_draining_sandbox_config(30),
+            managed_launches=tracker,
             startup_inputs=startup,
         ),
         now=clock.now,
     )
 
-    assert await executor.recover(run) == "failed"
+    assert await executor.recover(run) == expected
     assert startup.launch_failures == []
     assert conversations.conversation.host_id is None
     assert terminate.await_args.args[0] is hosts.hosts[run.host_id]
+
+
+@pytest.mark.parametrize(
+    ("launch", "never_bound"),
+    [
+        ("unbound", True),
+        ("bound", False),
+        # A binding is recorded on the session's current launch, which is no longer this one.
+        ("replaced", False),
+        # A launch that succeeds is forgotten.
+        ("finished", False),
+        ("unknown", False),
+    ],
+)
+async def test_only_a_runs_own_current_launch_shows_that_its_host_never_bound(
+    launch, never_bound
+) -> None:
+    tracker = ManagedLaunchTracker()
+    tracker.begin(_CONV_ID)
+    own = tracker.get(_CONV_ID)
+    if launch == "bound":
+        own.bound.set()
+    elif launch == "replaced":
+        tracker.begin(_CONV_ID)
+    elif launch == "finished":
+        tracker.finish(_CONV_ID)
+    elif launch == "unknown":
+        own = None
+
+    assert fire_mod._never_bound(tracker, _CONV_ID, own) is never_bound
+    code = fire_mod._launch_error_code(tracker, _CONV_ID, own, fire_mod._STAGED_LAUNCH_ERRORS)
+    assert (code == fire_mod._STAGED_LAUNCH_ERRORS.before_binding) is never_bound
+
+
+@pytest.mark.parametrize(("failed_by", "expected"), [("move", "failed"), ("create", "unsent")])
+async def test_recovery_cannot_rule_out_a_send_before_a_failed_move(
+    store, failed_by, expected
+) -> None:
+    """A session a failed move left behind ran before the move, unlike a failed create."""
+    from omnigent.server.startup_inputs import STARTUP_SETTLED_BY_LABEL
+
+    task = _saved_task(store, execution_target="managed_sandbox", session_mode="continue")
+    run = _expired_run(task, prompt_dispatch="started")
+    labels = {STARTUP_LABEL: "failed"}
+    if failed_by == "move":
+        labels[STARTUP_SETTLED_BY_LABEL] = "move-claim"
+    # This server saw the run's launch fail with no host bound, in both cases.
+    tracker = ManagedLaunchTracker()
+    tracker.begin(_CONV_ID)
+    tracker.get(_CONV_ID).scheduled_run_id = run.id
+    tracker.fail(_CONV_ID, "provider refused")
+    executor = ClaimedRunExecutor(
+        _deps(
+            store,
+            conversation_store=_RecoveryConversationStore(
+                _FakeConversation(id=_CONV_ID, agent_id=_AGENT_ID, labels=labels)
+            ),
+            host_store=_sandbox_hosts(task, run, "agent_sandbox"),
+            managed_launches=tracker,
+        )
+    )
+
+    assert await executor.recover(run) == expected
 
 
 async def test_recovery_waits_out_another_replicas_shutdown_drain(store, monkeypatch) -> None:
@@ -1995,7 +2610,7 @@ async def test_recovery_waits_out_another_replicas_shutdown_drain(store, monkeyp
     terminate = AsyncMock()
     monkeypatch.setattr(managed_hosts, "terminate_managed_host", terminate)
     task = _saved_task(store, execution_target="managed_sandbox")
-    run = _expired_run(task)
+    run = _expired_run(task, prompt_dispatch="started")
     config = _draining_sandbox_config(30)
     clock = FakeClock(run.lease_expires_at + 10)
     startup = FakeStartupInputs()
@@ -2019,6 +2634,7 @@ async def test_recovery_waits_out_another_replicas_shutdown_drain(store, monkeyp
     terminate.assert_not_awaited()
     assert startup.launch_failures == []
     clock.advance(30)
+    # That replica ran the launch, so nothing here shows whether its host ever bound.
     assert await executor.recover(run) == "failed"
     terminate.assert_awaited_once()
     assert [session for session, _ in startup.launch_failures] == [_CONV_ID]
@@ -2059,7 +2675,9 @@ async def test_recovery_follows_the_claimed_target_not_a_later_edit(
     terminate = AsyncMock()
     monkeypatch.setattr(managed_hosts, "terminate_managed_host", terminate)
     task = _saved_task(store, execution_target=claimed_target)
-    run = _expired_run(task)
+    managed = claimed_target == "managed_sandbox"
+    # A sandbox run saves its prompt, and so records its dispatch, before it launches.
+    run = _expired_run(task, prompt_dispatch="started" if managed else "not_started")
     if claimed_target == "connected_host":
         store.update(task.id, execution_target="managed_sandbox", host_id=None, workspace=None)
     else:
@@ -2086,8 +2704,9 @@ async def test_recovery_follows_the_claimed_target_not_a_later_edit(
         )
     )
 
-    assert await executor.recover(run) == "failed"
-    if claimed_target == "managed_sandbox":
+    # With no record of the dead replica's launch, nothing shows its sandbox never bound.
+    assert await executor.recover(run) == ("failed" if managed else "unsent")
+    if managed:
         # Its sandbox is torn down and its saved prompt failed, as for any sandbox run.
         terminate.assert_awaited_once()
         assert [session for session, _ in startup.launch_failures] == [_CONV_ID]
@@ -2248,18 +2867,23 @@ def _timer_deps(store: SqlAlchemyScheduledTaskStore, **overrides: Any) -> FireDe
 
 
 def _set_timer(
-    store: SqlAlchemyScheduledTaskStore, *, repeat: bool, host_id: str | None = _HOST_ID
+    store: SqlAlchemyScheduledTaskStore,
+    *,
+    repeat: bool,
+    host_id: str | None = _HOST_ID,
+    loop_prompt: str | None = None,
 ) -> ScheduledTask:
     """Save a 30-second timer due now for the test session, as its route does.
 
     :param host_id: The session's host when the timer was set, or ``None`` if it had none.
+    :param loop_prompt: Save a ``/loop`` timer repeating this prompt instead of an agent's.
     """
     now = int(time.time())
     task_id = uuid.uuid4().hex
     store.create(
         task_id,
-        "Timer",
-        f"[System: timer {task_id} fired]",
+        "Timer" if loop_prompt is None else f"Loop: {loop_prompt}",
+        f"[System: timer {task_id} fired]" if loop_prompt is None else loop_prompt,
         timer_rule(30, repeat=repeat),
         None,
         _AGENT_ID,
@@ -2276,9 +2900,11 @@ def _set_timer(
     return task
 
 
-def _claim_timer(store: SqlAlchemyScheduledTaskStore, *, repeat: bool) -> _Claimed:
+def _claim_timer(
+    store: SqlAlchemyScheduledTaskStore, *, repeat: bool, loop_prompt: str | None = None
+) -> _Claimed:
     """Save a 30-second timer due now for the test session, then claim it as a poll would."""
-    task = _set_timer(store, repeat=repeat)
+    task = _set_timer(store, repeat=repeat, loop_prompt=loop_prompt)
     now = task.next_run_at
     assert now is not None
     clock = FakeClock(now)
@@ -2493,6 +3119,59 @@ async def test_a_timer_stops_without_waking_a_session_it_may_no_longer_wake(
     # The timer is gone, so no later tick tries the session again.
     assert store.get(claimed.task.id) is None
     assert store.list_due_tasks(claimed.task.next_run_at + 3600) == []
+
+
+@pytest.mark.parametrize("names", ["another loop", "no loop", "this loop, but superseded"])
+async def test_a_loop_the_session_no_longer_names_retires_instead_of_ticking(
+    store, caplog, names
+) -> None:
+    """The session's labels, not the timer rows, say which loop runs for its user.
+
+    A replace or stop that failed after moving the label, or a server that died between
+    the two, leaves a timer the label no longer names; nothing else can reach it. Nor
+    does any loop run in a session another has superseded, even one armed as it was.
+    """
+    caplog.set_level(logging.INFO)
+    claimed = _claim_timer(store, repeat=True, loop_prompt="check CI")
+    labels = {
+        "another loop": {LOOP_TIMER_LABEL_KEY: "st_other"},
+        "no loop": {},
+        "this loop, but superseded": {
+            LOOP_TIMER_LABEL_KEY: claimed.task.id,
+            LOOP_TIMER_SUPERSEDED_LABEL_KEY: "1",
+        },
+    }[names]
+    dispatch = AsyncMock()
+    await ClaimedRunExecutor(
+        _timer_deps(
+            store, conversation_store=_ExistingConversationStore(_timer_session(labels=labels))
+        ),
+        launch_dispatch=dispatch,
+    ).fire(claimed.task, claimed.lease)
+    dispatch.assert_not_awaited()
+    assert _startup_outcomes(caplog) == [("skipped", "loop_superseded")]
+    assert store.get(claimed.task.id) is None
+    assert store.list_due_tasks(claimed.task.next_run_at + 3600) == []
+
+
+async def test_the_loop_the_session_names_ticks_and_an_agents_timer_needs_no_label(
+    store, caplog
+) -> None:
+    caplog.set_level(logging.INFO)
+    loop = _claim_timer(store, repeat=True, loop_prompt="check CI")
+    timer = _claim_timer(store, repeat=True)
+    sessions = _ExistingConversationStore(
+        _timer_session(labels={LOOP_TIMER_LABEL_KEY: loop.task.id})
+    )
+    dispatch = AsyncMock()
+    executor = ClaimedRunExecutor(
+        _timer_deps(store, conversation_store=sessions), launch_dispatch=dispatch
+    )
+    await executor.fire(loop.task, loop.lease)
+    await executor.fire(timer.task, timer.lease)
+    assert [call.args[1].id for call in dispatch.await_args_list] == [loop.task.id, timer.task.id]
+    assert _startup_outcomes(caplog) == [("succeeded", None), ("succeeded", None)]
+    assert store.get(loop.task.id).state == "active"
 
 
 @pytest.mark.parametrize("delivery", ["raises", "declined"])

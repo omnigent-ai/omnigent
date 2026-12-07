@@ -62,6 +62,7 @@ import { readSavedBrowserPage } from "@/lib/browserTabPages";
 import { browserViewOwnerId } from "@/lib/browserTabs";
 import { fetchSessionHostId } from "@/lib/fetchSessionHostId";
 import { resolveIdentity, subscribeIdentity } from "@/lib/identity";
+import { attachBrowserView, detachBrowserView } from "@/lib/browserViewAttachment";
 import { normalizeTypedUrl } from "@/lib/normalizeTypedUrl";
 import { previewHostOptions, withPreviewHostRetry } from "@/lib/previewHostOptions";
 import { cn } from "@/lib/utils";
@@ -666,7 +667,7 @@ export function BrowserPane({
     if (!browserSupported || !hasView || !active) return;
     const bridge = getBridge();
     if (!bridge?.browserSetActive) return;
-    void bridge.browserSetActive(conversationId);
+    void attachBrowserView(conversationId);
     // Measure after a couple of frames so any pane-open transition settles
     // before the first bounds land (the rAF loop below corrects stragglers).
     let frame = 0;
@@ -684,10 +685,10 @@ export function BrowserPane({
       cancelled = true;
       lastBoundsRef.current = null;
       if (designModeRef.current) void getBridge()?.browserDisableDesignMode?.(conversationId);
-      // Detach whatever is currently active (this pane owned it). The view
-      // survives in the registry; only an explicit close destroys it.
+      // Detach this pane's page, unless another page was shown since: the window shows one at a
+      // time. The view survives in the registry; only an explicit close destroys it.
       try {
-        void getBridge()?.browserSetActive?.(null);
+        void detachBrowserView(conversationId);
       } catch {
         /* swallow — window may be tearing down */
       }
@@ -700,7 +701,7 @@ export function BrowserPane({
     if (focus === "address") {
       addressBarRef.current?.focus();
     } else if (focus === "page" && hasView && active) {
-      void getBridge()?.browserSetActive?.(conversationId, { focus: true });
+      void attachBrowserView(conversationId, { focus: true });
     } else {
       return;
     }

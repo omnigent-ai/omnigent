@@ -486,7 +486,11 @@ describe("createSession", () => {
         created_at: 1704067200,
         items: [],
         pending_inputs: [
-          { pending_id: "pending_1", content: [{ type: "input_text", text: "queued" }] },
+          {
+            pending_id: "pending_1",
+            content: [{ type: "input_text", text: "queued" }],
+            origin: "loop",
+          },
         ],
         failed_inputs: [
           {
@@ -510,7 +514,7 @@ describe("createSession", () => {
 
     const session = await createSession("agent_xyz");
     expect(session.pendingInputs).toEqual([
-      { pendingId: "pending_1", content: [{ type: "input_text", text: "queued" }] },
+      { pendingId: "pending_1", content: [{ type: "input_text", text: "queued" }], origin: "loop" },
     ]);
     expect(session.failedInputs).toEqual([
       {
