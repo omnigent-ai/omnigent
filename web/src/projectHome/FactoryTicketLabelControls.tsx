@@ -137,7 +137,7 @@ export function TicketLabelChips({
   viewerId: string | null;
   compact?: boolean;
 }) {
-  const chips = (
+  return (
     <span className={cn("flex min-w-0 flex-wrap", compact ? "gap-1" : "gap-1.5")}>
       {orderedLabels(labels).map((label) =>
         compact ? (
@@ -148,10 +148,9 @@ export function TicketLabelChips({
       )}
     </span>
   );
-  return compact ? <TooltipProvider delayDuration={0}>{chips}</TooltipProvider> : chips;
 }
 
-/** Compact card labels keep their full text accessible and available on hover. */
+/** Each provider keeps an open tooltip from blocking a neighboring label's hover. */
 function CompactLabel({
   label,
   ask,
@@ -167,29 +166,31 @@ function CompactLabel({
       : `${label.key}${label.value ? `: ${label.value}` : ""}${label.retired ? " (retired)" : ""}`;
   const Icon = LABEL_ICONS.get(label.key) ?? TagIcon;
   return (
-    <Tooltip>
-      <TooltipTrigger asChild>
-        <span
-          role="img"
-          aria-label={text}
-          className="inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-md bg-muted/60 text-muted-foreground pointer-coarse:h-auto pointer-coarse:w-auto pointer-coarse:max-w-full pointer-coarse:px-1.5 pointer-coarse:py-1"
-        >
-          <Icon aria-hidden className="size-3.5 shrink-0" />
-          <span className="sr-only pointer-coarse:not-sr-only pointer-coarse:min-w-0 pointer-coarse:text-xs pointer-coarse:break-words">
-            {text}
+    <TooltipProvider delayDuration={0}>
+      <Tooltip>
+        <TooltipTrigger asChild>
+          <span
+            role="img"
+            aria-label={text}
+            className="inline-flex size-6 shrink-0 items-center justify-center gap-1 rounded-md bg-muted/60 text-muted-foreground pointer-coarse:h-auto pointer-coarse:w-auto pointer-coarse:max-w-full pointer-coarse:px-1.5 pointer-coarse:py-1"
+          >
+            <Icon aria-hidden className="size-3.5 shrink-0" />
+            <span className="sr-only pointer-coarse:not-sr-only pointer-coarse:min-w-0 pointer-coarse:text-xs pointer-coarse:break-words">
+              {text}
+            </span>
           </span>
-        </span>
-      </TooltipTrigger>
-      <TooltipContent
-        className="max-w-72 whitespace-pre-wrap wrap-anywhere"
-        onPointerDown={(event) => event.stopPropagation()}
-        onMouseDown={(event) => event.stopPropagation()}
-        onTouchStart={(event) => event.stopPropagation()}
-        onClick={(event) => event.stopPropagation()}
-      >
-        {text}
-      </TooltipContent>
-    </Tooltip>
+        </TooltipTrigger>
+        <TooltipContent
+          className="max-w-72 whitespace-pre-wrap wrap-anywhere"
+          onPointerDown={(event) => event.stopPropagation()}
+          onMouseDown={(event) => event.stopPropagation()}
+          onTouchStart={(event) => event.stopPropagation()}
+          onClick={(event) => event.stopPropagation()}
+        >
+          {text}
+        </TooltipContent>
+      </Tooltip>
+    </TooltipProvider>
   );
 }
 

@@ -4938,6 +4938,16 @@ describe("Factory board retained state", () => {
     fireEvent.mouseUp(document);
     fireEvent.click(tooltip);
     expect(card).not.toHaveAttribute("aria-current", "true");
+    const nextLabel = within(card).getByRole("img", {
+      name: "Needs a person: Choose a release window",
+    });
+    fireEvent.pointerLeave(label, { pointerType: "mouse" });
+    fireEvent.pointerMove(nextLabel, { pointerType: "mouse" });
+    await waitFor(() =>
+      expect(screen.getByRole("tooltip")).toHaveTextContent(
+        "Needs a person: Choose a release window",
+      ),
+    );
   });
 
   it("keeps tooltip touch events separate from enclosing actions", async () => {
