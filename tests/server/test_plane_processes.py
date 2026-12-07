@@ -265,12 +265,16 @@ def test_pair_process_outcomes(tmp_path: Path, case: str) -> None:
         observer = root / "observer"
         observer.mkdir()
         (observer / "sitecustomize.py").write_text("""
-import os, signal, socket, sys
+import json, os, signal, socket, sys
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from pathlib import Path
 if "--plane" in sys.argv:
+    from omnigent.planes.supervisor import _identity
     plane = sys.argv[sys.argv.index("--plane") + 1]
     root = Path(os.environ["OMNIGENT_DATA_DIR"])
+    identity_file = root / (plane + ".identity.tmp")
+    identity_file.write_text(json.dumps(_identity(os.getpid())))
+    identity_file.replace(root / (plane + ".identity.json"))
     def stop(*_):
         (root / (plane + ".stopped")).touch()
         os._exit(0)
@@ -320,6 +324,12 @@ if "--plane" in sys.argv:
             try:
                 record_path = root / "plane-pair.json"
 
+                def capture_children():
+                    for identity in root.glob("*.identity.json"):
+                        child = json.loads(identity.read_text())
+                        if child not in children:
+                            children.append(child)
+
                 def ready():
                     if record_path.exists():
                         record = json.loads(record_path.read_text())
@@ -329,6 +339,9 @@ if "--plane" in sys.argv:
 
                 if case.endswith("startup"):
                     parent.wait(timeout=20)
+                    # A startup failure may remove the pair record before it can be observed.
+                    capture_children()
+                    assert len(children) == (1 if case == "project-startup" else 2)
                 else:
                     poll_until(
                         lambda: ready() or parent.poll() is not None, timeout_s=20, interval_s=0.05
@@ -406,6 +419,7 @@ print(json.dumps([server_config_signature(), adoptable(Path(sys.argv[1]))]))
                 terminate_process(parent)
                 from omnigent.planes.supervisor import _process
 
+                capture_children()
                 for child in children:
                     process = _process(child)
                     if process is not None:

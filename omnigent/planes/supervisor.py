@@ -180,13 +180,23 @@ def recorded_local_pair(root: Path, *, signature: str | None, pid: int) -> bool:
     )
 
 
-def adoptable(root: Path) -> str | None:
-    """Use the combined server's runtime signature, plus both child identities."""
+def adoptable(
+    root: Path, *, expected_pid: int | None = None, expected_signature: str | None = None
+) -> str | None:
+    """Check runtime settings and child identities, optionally for a newly spawned supervisor."""
     from omnigent.host.local_server import server_config_signature
 
     try:
         record = _read(root / "plane-pair.json")
-        runtime = server_config_signature(two_process=True)
+        if expected_pid is not None:
+            parent = record.get("parent")
+            if not isinstance(parent, dict) or parent.get("pid") != expected_pid:
+                return None
+        runtime = (
+            expected_signature
+            if expected_signature is not None
+            else server_config_signature(two_process=True)
+        )
         if record.get("local_signature") != runtime or record.get("runtime_signature") != runtime:
             _logger.warning("Pair record is not adoptable: missing or incompatible local settings")
             return None

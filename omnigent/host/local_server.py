@@ -719,7 +719,12 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
         )
         startup_error: click.ClickException | None = None
         try:
-            _wait_for_local_omnigent_server(spawned.base_url, spawned.proc, spawned.log_path)
+            if two_process:
+                _wait_for_local_omnigent_server(
+                    spawned.base_url, spawned.proc, spawned.log_path, pair_signature=desired_sig
+                )
+            else:
+                _wait_for_local_omnigent_server(spawned.base_url, spawned.proc, spawned.log_path)
         except click.ClickException as exc:
             startup_error = exc
         foreign_owner = (
@@ -1158,6 +1163,8 @@ def _wait_for_local_omnigent_server(
     log_path: Path,
     timeout: float = _LOCAL_SERVER_READY_TIMEOUT_SECONDS,
     boot_ceiling: float = _LOCAL_SERVER_BOOT_CEILING_SECONDS,
+    *,
+    pair_signature: str | None = None,
 ) -> None:
     """Poll the background local server's ``/health`` until ready.
 
@@ -1176,6 +1183,7 @@ def _wait_for_local_omnigent_server(
         is visible.
     :param timeout: Seconds to wait before considering the boot slow.
     :param boot_ceiling: Cap on the total wait for a slow-but-alive boot.
+    :param pair_signature: Captured launch settings for a pair, requiring adoption readiness too.
     :raises click.ClickException: If the server exits or never answers.
     """
     import time
@@ -1205,7 +1213,18 @@ def _wait_for_local_omnigent_server(
                 trust_env=False,
             )
             if resp.status_code == 200:
-                return
+                if pair_signature is None:
+                    return
+                from omnigent.planes.supervisor import adoptable
+
+                # Public health can precede the ready record; publish only an adoptable pair.
+                pair_url = adoptable(
+                    _local_data_dir(), expected_pid=proc.pid, expected_signature=pair_signature
+                )
+                if pair_url is not None and _local_server_endpoint(
+                    pair_url
+                ) == _local_server_endpoint(base_url):
+                    return
         except httpx.TransportError:
             # Catch the whole transport family, not just ConnectError: a
             # slow-starting server also surfaces ConnectTimeout / ReadTimeout

@@ -546,18 +546,25 @@ def test_server_config_signature_changes_with_version(
     assert sig_new == local_server.server_config_signature()
 
 
+@pytest.mark.parametrize("mode", ["single", "pair-readiness", "pair-base-path"])
 def test_ensure_local_omnigent_server_spawns_when_none_healthy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    mode: str,
 ) -> None:
     """With no healthy server, spawn one on a loopback port and record it.
 
     Verifies the spawn path: a free port is bound, the server subprocess is
     launched as ``omnigent server`` on 127.0.0.1, the pidfile records
     ``pid\\nport``, and the chosen port is returned.
-    The readiness poll is stubbed so the test does not depend on a real boot.
+    The pair row delays readiness after public health, then immediately reuses the pair.
     """
-    monkeypatch.setattr(local_server, "local_server_url_if_healthy", lambda: None)
+    two_process = mode != "single"
+    base_path = "/proxy/8765" if mode == "pair-base-path" else ""
+    if not two_process:
+        monkeypatch.setattr(local_server, "local_server_url_if_healthy", lambda: None)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "")
     # ensure_local_omnigent_server picks the port via pick_local_port (prefers :8000,
     # falls back to a free one). Stub it to a fixed port so the assertion is
     # deterministic regardless of whether :8000 happens to be free on the box.
@@ -566,6 +573,11 @@ def test_ensure_local_omnigent_server_spawns_when_none_healthy(
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
     sig_file = tmp_path / "local_server.sig"
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_SIG_PATH", sig_file)
+    base_path_file = tmp_path / "local_server.base_path"
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_BASE_PATH_PATH", base_path_file)
+    if base_path:
+        base_path_file.write_text(base_path + "\n")
+        monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH")
     monkeypatch.setattr(
         local_server, "_LOCAL_SERVER_LOG_REF_PATH", tmp_path / "local_server.logpath"
     )
@@ -578,30 +590,90 @@ def test_ensure_local_omnigent_server_spawns_when_none_healthy(
     monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "ambient")
 
     captured: dict[str, object] = {}
+    spawns = []
+    pair_record = tmp_path / "plane-pair.json"
 
     class _Proc:
-        pid = 9001
+        pid = os.getpid() if two_process else 9001
 
         def __init__(self, args: list[str], *, env: dict[str, str], **_kwargs: object) -> None:
             captured["args"] = args
             captured["env"] = env
+            spawns.append(self)
+            if two_process:
+                from omnigent.planes.supervisor import _identity
+
+                identity = _identity(self.pid)
+                # A restart can remove the sidecar after the launch settings were captured.
+                base_path_file.unlink(missing_ok=True)
+                with monkeypatch.context() as child:
+                    child.setenv("OMNIGENT_WEB_BASE_PATH", env["OMNIGENT_WEB_BASE_PATH"])
+                    signature = local_server.server_config_signature(two_process=True)
+                pair_record.write_text(
+                    json.dumps(
+                        {
+                            "parent": identity,
+                            "children": [identity, identity],
+                            "ready": False,
+                            "url": "http://127.0.0.1:8765",
+                            "local_signature": signature,
+                            "runtime_signature": signature,
+                        }
+                    )
+                )
 
         def poll(self) -> None:
             return None
 
     monkeypatch.setattr(local_server.subprocess, "Popen", _Proc)
     # Skip the real health poll; we assert on spawn wiring, not boot.
-    monkeypatch.setattr(
-        local_server,
-        "_wait_for_local_omnigent_server",
-        lambda base_url, proc, log_path, timeout=45.0: None,
-    )
-    # Ownership probe confirms our own child holds the port (no contention).
-    monkeypatch.setattr(local_server, "_pid_listening_on_port", lambda port: 9001)
+    if not two_process:
+        monkeypatch.setattr(
+            local_server,
+            "_wait_for_local_omnigent_server",
+            lambda base_url, proc, log_path, timeout=45.0: None,
+        )
+    else:
+        # Public health can precede pair readiness; returning early breaks the next caller.
+        probes = 0
 
-    result = local_server.ensure_local_omnigent_server()
+        def health(url, **kwargs):
+            nonlocal probes
+            probes += 1
+            assert probes <= 4 or pid_file.exists(), (
+                "ready pair never accepted after sidecar removal"
+            )
+            record = json.loads(pair_record.read_text())
+            if not record["ready"]:
+                assert not pid_file.exists(), "published registration before pair readiness"
+            if probes >= 2:
+                record["ready"] = True
+                pair_record.write_text(json.dumps(record))
+            return httpx.Response(200)
+
+        monkeypatch.setattr(httpx, "get", health)
+        monkeypatch.setattr(
+            httpx,
+            "HTTPTransport",
+            lambda **kwargs: httpx.MockTransport(lambda request: httpx.Response(401)),
+        )
+
+        def no_stop(pid, signum):
+            assert signum == 0, "stopped the pair during startup or immediate reuse"
+
+        monkeypatch.setattr(os, "kill", no_stop)
+    # Ownership probe confirms our own child holds the port (no contention).
+    monkeypatch.setattr(local_server, "_pid_listening_on_port", lambda port: _Proc.pid)
+
+    result = local_server.ensure_local_omnigent_server(two_process=two_process)
+    if two_process:
+        assert json.loads(pair_record.read_text())["ready"], "returned before pair readiness"
+        reused = local_server.ensure_local_omnigent_server(two_process=True)
+        assert reused.url == result.url and reused.spawned is False
+        assert len(spawns) == 1
 
     assert result.url == "http://127.0.0.1:8765"
+    assert base_path_file.read_text().strip() == base_path
     # Spawned a fresh server (none was healthy) — reported as ours.
     assert result.spawned is True
     args = captured["args"]
@@ -611,10 +683,12 @@ def test_ensure_local_omnigent_server_spawns_when_none_healthy(
     assert "8765" in args
     # Pidfile records PID then port — the contract _read_local_server_pid_file
     # parses; a wrong order silently breaks reuse on the next run.
-    assert pid_file.read_text() == "9001\n8765\n"
+    assert pid_file.read_text() == f"{_Proc.pid}\n8765\n"
     # The config-signature sidecar is stamped so a later differently-configured
     # invocation respawns instead of reusing this server.
-    assert sig_file.read_text().strip() == local_server.server_config_signature()
+    assert sig_file.read_text().strip() == local_server.server_config_signature(
+        two_process=two_process
+    )
     env = captured["env"]
     assert isinstance(env, dict)
     # Ambient passthrough, no injection: the spawned server sees the
