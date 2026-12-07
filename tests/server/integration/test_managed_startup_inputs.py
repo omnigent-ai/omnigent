@@ -28,7 +28,7 @@ from omnigent.runtime import pending_inputs
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
 from omnigent.server.feature_flags import resolve_feature_flags
-from omnigent.server.managed_hosts import parse_sandbox_config
+from omnigent.server.managed_hosts import new_move_claim, parse_sandbox_config
 from omnigent.server.routes._sessions.helpers import _HostLaunchAttempt
 from omnigent.server.routes.sessions import routes_core
 from omnigent.server.scheduled.telemetry import scheduled_run_scope
@@ -42,12 +42,13 @@ from omnigent.server.startup_inputs import (
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID
+from omnigent.stores.conversation_store import MAX_PENDING_INPUTS, PENDING_INPUT_RESPONSE_ID
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from tests._helpers.polling import poll_until_async
+from tests._helpers.statements import recorded_statements
 from tests.budgets import budget
 from tests.server.helpers import (
     RecordingRunner,
@@ -155,6 +156,64 @@ async def _create(env: _Env, *, name: str = "startup-probe", **options: Any) -> 
     )
     assert response.status_code == 201, response.text
     return response.json()["id"]
+
+
+@pytest.mark.parametrize("cancelled,settle", [(False, False), (True, False), (True, True)])
+async def test_saved_queue_admission_matches_visible_waiting_inputs(
+    teardown_env: _Env, cancelled: bool, settle: bool
+) -> None:
+    # This real-store journey guards hidden leftovers filling admission while the view is empty.
+    env = teardown_env
+    agent = await create_test_agent(env.client)
+    session_id = env.conv_store.create_conversation(
+        agent_id=agent["id"],
+        runner_id=new_move_claim(),
+        labels={STARTUP_LABEL: "cancelled" if cancelled else "pending"},
+    ).id
+
+    def saved(status: str) -> NewConversationItem:
+        return NewConversationItem(
+            type="message",
+            response_id=PENDING_INPUT_RESPONSE_ID,
+            status=status,
+            stable_id=uuid4().hex,
+            data=MessageData(**_INPUT["data"]),
+        )
+
+    leftovers = env.conv_store.append(
+        session_id,
+        [
+            saved("incomplete" if cancelled and index % 2 else "failed")
+            for index in range(MAX_PENDING_INPUTS)
+        ],
+    )
+    snapshot = await env.client.get(f"/v1/sessions/{session_id}")
+    assert snapshot.status_code == 200, snapshot.text
+    assert snapshot.json()["pending_inputs"] == []
+    accepted = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+    assert accepted.status_code == 202, accepted.text
+    env.conv_store.append(
+        session_id, [saved("in_progress") for _ in range(MAX_PENDING_INPUTS - 1)]
+    )
+    snapshot = await env.client.get(f"/v1/sessions/{session_id}")
+    assert snapshot.status_code == 200, snapshot.text
+    assert len(snapshot.json()["pending_inputs"]) == MAX_PENDING_INPUTS
+    refused = await env.client.post(f"/v1/sessions/{session_id}/events", json=_INPUT)
+    assert refused.status_code == 409, refused.text
+    assert "Too many messages waiting for startup" in refused.text
+    assert len(env.conv_store.list_pending_inputs(session_id)) == MAX_PENDING_INPUTS * 2
+    if settle:
+        # Settlement must page past hidden rows without weakening its waiting-row guard.
+        with recorded_statements(engines=[env.conv_store._conv_engine]) as statements:
+            submitted = env.conv_store.settle_pending_inputs(session_id, cancel=True)
+        assert set(submitted) == {item.id for item in leftovers if item.status == "incomplete"}
+        reads = [
+            sql
+            for sql in statements
+            if sql.lstrip().upper().startswith("SELECT") and "FROM conversation_items" in sql
+        ]
+        assert len(reads) == 2 and all("LIMIT" in sql.upper() for sql in reads)
+        assert (await env.client.get(f"/v1/sessions/{session_id}")).json()["pending_inputs"] == []
 
 
 async def test_workflow_plan_is_available_while_managed_first_input_waits_for_host(

@@ -61,6 +61,7 @@ from omnigent.db.db_models import (
     uuid_to_bytes,
 )
 from omnigent.db.enum_codecs import (
+    ITEM_STATUS,
     decode_item_status,
     decode_item_type,
     decode_session_live_status,
@@ -157,6 +158,7 @@ from omnigent.stores.conversation_store import (
     SessionTodosUpdate,
     SpawnTreeUsage,
     family_pinned_label_key,
+    pending_input_is_waiting,
     pinned_label_key,
     runner_seen_is_fresh,
 )
@@ -3297,8 +3299,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         limit: int = MAX_PENDING_INPUTS,
     ) -> tuple[list[ConversationItem], int | None]:
         # The cursor is the last returned position. The response-id index bounds
-        # the read to the conversation's pending rows (append caps them at
-        # MAX_PENDING_INPUTS), so ordering them by position stays small.
+        # the read to the conversation's pending rows, including leftovers that
+        # no longer count toward the waiting cap.
         query = select(SqlConversationItem).where(
             SqlConversationItem.workspace_id == current_workspace_id(),
             SqlConversationItem.conversation_id == conversation_id,
@@ -3325,32 +3327,45 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> list[str]:
             self._lock_conversation(session, conversation_id)
-            rows = list(
-                session.scalars(
-                    select(SqlConversationItem)
-                    .where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == conversation_id,
-                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
-                    )
-                    .order_by(SqlConversationItem.id)
-                    .limit(MAX_PENDING_INPUTS + 1)
-                )
-            )
-            if len(rows) > MAX_PENDING_INPUTS:
-                raise OmnigentError("Too many startup inputs to settle", code=ErrorCode.CONFLICT)
-            submitted = [row.id for row in rows if row.status == encode_item_status("incomplete")]
-            remaining = rows
-            if cancel:
-                remaining = []
-                for row in rows:
-                    if row.status == encode_item_status("incomplete"):
-                        remaining.append(row)
-                    else:
-                        session.delete(row)
             label = session.get(
                 SqlConversationLabel, (current_workspace_id(), conversation_id, STARTUP_LABEL)
             )
+            startup_state = label.value if label is not None else None
+            query = select(SqlConversationItem).where(
+                SqlConversationItem.workspace_id == current_workspace_id(),
+                SqlConversationItem.conversation_id == conversation_id,
+                SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+            )
+            submitted: list[str] = []
+            remaining = False
+            waiting = 0
+            after = None
+            while True:
+                page = query if after is None else query.where(SqlConversationItem.id > after)
+                rows = list(
+                    session.scalars(
+                        page.order_by(SqlConversationItem.id).limit(MAX_PENDING_INPUTS + 1)
+                    )
+                )
+                waiting += sum(
+                    pending_input_is_waiting(decode_item_status(row.status), startup_state)
+                    for row in rows
+                )
+                if waiting > MAX_PENDING_INPUTS:
+                    raise OmnigentError(
+                        "Too many startup inputs to settle", code=ErrorCode.CONFLICT
+                    )
+                for row in rows:
+                    if row.status == encode_item_status("incomplete"):
+                        submitted.append(row.id)
+                        remaining = True
+                    elif cancel:
+                        session.delete(row)
+                    else:
+                        remaining = True
+                if len(rows) < MAX_PENDING_INPUTS + 1:
+                    break
+                after = rows[-1].id
             if not remaining:
                 if label is not None:
                     session.delete(label)
@@ -3937,12 +3952,21 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
 
             new_pending = {
-                cast(str, values["id"])
+                cast(str, values["id"]): item.status
                 for item, values, _ in prepared_rows
                 if item.response_id == PENDING_INPUT_RESPONSE_ID
                 and item.stable_id not in existing_by_id
             }
             if new_pending:
+                startup = session.get(
+                    SqlConversationLabel, (workspace_id, conversation_id, STARTUP_LABEL)
+                )
+                startup_state = startup.value if startup is not None else None
+                waiting_statuses = [
+                    code
+                    for status, code in ITEM_STATUS.items()
+                    if pending_input_is_waiting(status, startup_state)
+                ]
                 queued = list(
                     session.scalars(
                         select(SqlConversationItem.id)
@@ -3950,11 +3974,16 @@ class SqlAlchemyConversationStore(ConversationStore):
                             SqlConversationItem.workspace_id == workspace_id,
                             SqlConversationItem.conversation_id == conversation_id,
                             SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                            SqlConversationItem.status.in_(waiting_statuses),
                         )
                         .limit(MAX_PENDING_INPUTS)
                     )
                 )
-                if len(queued) + len(new_pending) > MAX_PENDING_INPUTS:
+                new_waiting = sum(
+                    pending_input_is_waiting(status, startup_state)
+                    for status in new_pending.values()
+                )
+                if len(queued) + new_waiting > MAX_PENDING_INPUTS:
                     raise OmnigentError(
                         "Too many messages waiting for startup", code=ErrorCode.CONFLICT
                     )

@@ -47,6 +47,7 @@ from omnigent.stores.conversation_store import (
     ConversationNotFoundError,
     ConversationStore,
     DeliveryClaim,
+    pending_input_is_waiting,
     runner_seen_is_fresh,
 )
 from omnigent.stores.host_store import host_is_live
@@ -747,7 +748,8 @@ class ManagedStartupInputs:
         queued: list[dict[str, Any]] = []
         failed: list[dict[str, Any]] = []
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
-            if conv.labels.get(STARTUP_LABEL) == "cancelled" and item.status == "incomplete":
+            waiting = pending_input_is_waiting(item.status, conv.labels.get(STARTUP_LABEL))
+            if not waiting and item.status != "failed":
                 continue
             entry = {
                 "pending_id": pending_inputs.make_pending_id(session_id, item.id),
@@ -756,7 +758,7 @@ class ManagedStartupInputs:
             }
             if isinstance(item.data, MessageData) and item.data.origin is not None:
                 entry["origin"] = item.data.origin
-            if item.status != "failed":
+            if waiting:
                 queued.append(entry)
                 continue
             neighbors = await asyncio.to_thread(self._neighbor_item_ids, session_id, item.id)

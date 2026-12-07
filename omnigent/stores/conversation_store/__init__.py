@@ -116,6 +116,11 @@ CODEX_NATIVE_COLLABORATION_MODE_LABEL_KEY = "omnigent.codex_native.collaboration
 PROJECT_LABEL_KEY = "omni_project"
 
 
+def pending_input_is_waiting(status: str, startup_state: str | None) -> bool:
+    """Whether a saved input appears in the session's waiting queue."""
+    return status != "failed" and not (startup_state == "cancelled" and status == "incomplete")
+
+
 class DailyCostState(TypedDict):
     """Daily cost state record returned by list_daily_cost_states.
 
@@ -649,7 +654,7 @@ class ConversationStore(ABC):
         return [], None
 
     def list_pending_inputs(self, conversation_id: str) -> list[ConversationItem]:
-        """Return all startup inputs (at most ``MAX_PENDING_INPUTS``) in submission order."""
+        """Return startup inputs in submission order, including failed and cancelled leftovers."""
         items: list[ConversationItem] = []
         after: int | None = None
         while True:
