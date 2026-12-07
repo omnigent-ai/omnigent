@@ -352,19 +352,26 @@ describe("opening Pull Requests from the composer", () => {
     expect(within(workspace).getByTestId("github-panel")).toBeInTheDocument();
   });
 
-  it("opens the mobile Pull Requests drawer when the workspace environment is unavailable", () => {
+  it("opens and closes the mobile Pull Requests drawer when the workspace environment is unavailable", () => {
     vi.mocked(isMobileViewport).mockReturnValue(true);
     vi.mocked(useWorkspaceEnvironment).mockReturnValue({
       data: { available: false, root: null, home: null, reachable: null },
       isLoading: false,
     } as ReturnType<typeof useWorkspaceEnvironment>);
     renderShell();
+    const drawer = screen.getByTestId("github-panel-drawer");
+    expect(drawer).toHaveAttribute("data-state", "closed");
 
     fireEvent.click(screen.getByRole("button", { name: "Open selected PR" }));
 
-    const drawer = screen.getByTestId("github-panel-drawer");
     expect(drawer).toHaveAttribute("data-state", "open");
     expect(within(drawer).getByTestId("github-panel")).toBeInTheDocument();
+
+    fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
+
+    // Stays mounted while closed so the drawer can slide out.
+    expect(drawer).toBeInTheDocument();
+    expect(drawer).toHaveAttribute("data-state", "closed");
   });
 
   it("offers no Pull Requests opener to a viewer the workspace isn't shared with", () => {

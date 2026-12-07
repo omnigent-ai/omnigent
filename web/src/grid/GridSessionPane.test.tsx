@@ -320,6 +320,7 @@ vi.mock("@/shell/WorkspacePanel", () => ({
         data-width={props.width}
         data-terminal={props.selectedTerminalKey ?? ""}
         data-tab={props.rightRailTab ?? ""}
+        data-github-tab={String(props.showGithubTab)}
         data-end-line={props.filePosition?.endLine}
       >
         <span>{props.selectedFilePath ?? "No file"}</span>
@@ -679,10 +680,9 @@ it("opens a pane's PRs while its workspace environment is unavailable, but not f
   fireEvent.click(
     within(screen.getByRole("region", { name: "first (active)" })).getByText("Open PR"),
   );
-  expect(screen.getByRole("complementary", { name: "Workspace" })).toHaveAttribute(
-    "data-tab",
-    "github",
-  );
+  const workspace = screen.getByRole("complementary", { name: "Workspace" });
+  expect(workspace).toHaveAttribute("data-tab", "github");
+  expect(workspace).toHaveAttribute("data-github-tab", "true");
   view.unmount();
 
   fixture.permissionLevel = LEVEL_READ;
