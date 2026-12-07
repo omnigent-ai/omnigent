@@ -839,18 +839,23 @@ describe("useIdleNotifications launch hand-over", () => {
     expect(showMock).toHaveBeenCalledOnce();
   });
 
-  it("holds one turn-end per startup label, so a label a failed input keeps can't silence later turns", async () => {
-    setConversations([launching("running", "pending")]);
-    const { rerender } = renderHook(() => useIdleNotifications());
-    setConversations([launching("idle", "ready")]);
-    rerender();
-    setConversations([launching("running", "ready")]);
-    rerender();
-    setConversations([launching("idle", "ready")]);
-    rerender();
-    await settle();
-    expect(showMock).toHaveBeenCalledOnce();
-  });
+  it.each([{ readWhileHeld: false }, { readWhileHeld: true }])(
+    "holds one turn-end per startup label, so a label a failed input keeps can't silence later turns (%o)",
+    async ({ readWhileHeld }) => {
+      setConversations([{ ...launching("running", "pending"), updated_at: 60 }]);
+      const { rerender } = renderHook(() => useIdleNotifications());
+      setConversations([{ ...launching("idle", "ready"), updated_at: 100 }]);
+      rerender();
+      // Reading the session drops its held turn-end before the input's turn starts.
+      if (readWhileHeld) act(() => markConversationSeen("a", 100));
+      setConversations([{ ...launching("running", "ready"), updated_at: 100 }]);
+      rerender();
+      setConversations([{ ...launching("idle", "ready"), updated_at: 200 }]);
+      rerender();
+      await settle();
+      expect(showMock).toHaveBeenCalledOnce();
+    },
+  );
 });
 
 describe("useIdleNotifications offline-runner suppression", () => {

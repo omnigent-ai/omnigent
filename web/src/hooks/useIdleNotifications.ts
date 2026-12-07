@@ -175,19 +175,21 @@ export function useIdleNotifications(activeConversationId?: string): void {
   // input, each with its time and whether it was already read when held; scheduled like
   // a fresh turn-end once the hold ends.
   const heldTurnEnds = useRef<Map<string, { updatedAt: number; seenWhenHeld: boolean }>>(new Map());
+  // Launches that held a turn-end, and those of them seen running since, so a startup
+  // label a failed input leaves behind holds at most one turn-end. Reset once it clears.
+  const launchHeld = useRef<Set<string>>(new Set());
+  const launchHoldsSpent = useRef<Set<string>>(new Set());
+  // A launch going idle before its queued input starts isn't a finished turn.
+  const isHeldForLaunch = (row: Conversation) =>
+    row.status !== "failed" && isHandingOverLaunch(row) && !launchHoldsSpent.current.has(row.id);
+  const isTurnEndHeld = (row: Conversation) => isHeldForBackgroundWork(row) || isHeldForLaunch(row);
   const holdTurnEnd = (row: Conversation) => {
     heldTurnEnds.current.set(row.id, {
       updatedAt: row.updated_at,
       seenWhenHeld: hasSeenSince(row.id, row.updated_at),
     });
+    if (isHeldForLaunch(row)) launchHeld.current.add(row.id);
   };
-  // Sessions that resumed after a launch hold, so a startup label a failed input
-  // leaves behind can't hold their later turn-ends too. Reset once the label clears.
-  const launchHoldsSpent = useRef<Set<string>>(new Set());
-  // A launch going idle before its queued input starts isn't a finished turn.
-  const isTurnEndHeld = (row: Conversation) =>
-    isHeldForBackgroundWork(row) ||
-    (row.status !== "failed" && isHandingOverLaunch(row) && !launchHoldsSpent.current.has(row.id));
 
   useLazyPermissionRequest();
 
@@ -303,10 +305,6 @@ export function useIdleNotifications(activeConversationId?: string): void {
     if (conversations === null) return;
     const rows = new Map(conversations.map((conversation) => [conversation.id, conversation]));
     const viewedId = windowFocusedRef.current ? activeIdRef.current : undefined;
-    for (const id of launchHoldsSpent.current) {
-      const row = rows.get(id);
-      if (row === undefined || !isHandingOverLaunch(row)) launchHoldsSpent.current.delete(id);
-    }
     for (const [id, held] of heldTurnEnds.current) {
       const row = rows.get(id);
       if (
@@ -320,7 +318,6 @@ export function useIdleNotifications(activeConversationId?: string): void {
         id === viewedId
       ) {
         heldTurnEnds.current.delete(id);
-        if (row?.status === "running" && isHandingOverLaunch(row)) launchHoldsSpent.current.add(id);
       } else if (!isTurnEndHeld(row)) {
         heldTurnEnds.current.delete(id);
         scheduleTurnEnd(row);
@@ -396,6 +393,17 @@ export function useIdleNotifications(activeConversationId?: string): void {
     for (const conversation of conversations) {
       if (isSessionMuted(conversation)) mutedSessions.current.add(conversation.id);
       else mutedSessions.current.delete(conversation.id);
+    }
+    // Spend a launch hold once its session runs, even if its held turn-end was dropped.
+    const rowsById = new Map(conversations.map((conversation) => [conversation.id, conversation]));
+    for (const id of launchHeld.current) {
+      const row = rowsById.get(id);
+      if (row === undefined || !isHandingOverLaunch(row)) {
+        launchHeld.current.delete(id);
+        launchHoldsSpent.current.delete(id);
+      } else if (row.status === "running") {
+        launchHoldsSpent.current.add(id);
+      }
     }
 
     // Badge first, before the empty-list bail below: an empty list must
