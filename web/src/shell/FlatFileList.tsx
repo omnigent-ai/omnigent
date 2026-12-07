@@ -15,7 +15,8 @@ import {
 import { CopyPathButton } from "./CopyPathButton";
 import { FileDownloadButton } from "./FileDownloadButton";
 import { useRevealMenu } from "./RevealInFileManager";
-import { useCursorTooltip } from "./useCursorTooltip";
+import { FileEditedTime } from "./FileEditedTime";
+import { FileRowTooltip } from "./FileRowTooltip";
 import {
   type VirtualRowPlacement,
   VirtualSessionRows,
@@ -99,14 +100,15 @@ function FileListItem({
   isDeleted,
   onFileSelect,
   conversationId,
+  showModifiedAt,
 }: {
   file: WorkspaceChangedFile;
   placement: VirtualRowPlacement;
   isDeleted: boolean;
   onFileSelect: (path: string) => void;
   conversationId: string | undefined;
+  showModifiedAt: boolean;
 }) {
-  const { handlers, tooltip } = useCursorTooltip(file.path);
   const reveal = useRevealMenu(isDeleted ? null : file.path);
   const displayPath =
     file.repository_root && file.path.startsWith(`${file.repository_root}/`)
@@ -129,18 +131,25 @@ function FileListItem({
           isDeleted ? "opacity-50" : "hover:bg-muted",
         )}
       >
-        <button
-          type="button"
-          className="flex min-w-0 flex-1 cursor-pointer items-baseline gap-1.5 text-left"
-          onClick={() => onFileSelect(file.path)}
-          aria-label={file.path}
+        <FileRowTooltip
+          path={file.path}
+          status={file.status}
+          linesAdded={file.lines_added}
+          linesRemoved={file.lines_removed}
+          modifiedAt={file.modified_at}
+          bytes={file.bytes}
         >
-          <WorkspaceFileIcon path={file.path} className="self-center" />
-          <span className={cn("truncate text-ui", isDeleted && "line-through")} {...handlers}>
-            {file.name}
-          </span>
-          {dir && <span className="truncate text-muted-foreground text-sm">{dir}</span>}
-        </button>
+          <button
+            type="button"
+            className="flex min-w-0 flex-1 cursor-pointer items-baseline gap-1.5 text-left"
+            onClick={() => onFileSelect(file.path)}
+            aria-label={file.path}
+          >
+            <WorkspaceFileIcon path={file.path} className="self-center" />
+            <span className={cn("truncate text-ui", isDeleted && "line-through")}>{file.name}</span>
+            {dir && <span className="truncate text-muted-foreground text-sm">{dir}</span>}
+          </button>
+        </FileRowTooltip>
         {/* Fixed-width and always rendered: a variable diffstat ("+7 −1" vs
             "+1204 −318") would otherwise shift the copy button and status
             letter to a different x on every row. */}
@@ -185,11 +194,13 @@ function FileListItem({
         <span
           className={cn("relative flex shrink-0 items-center justify-end", ROW_META_SLOT_CLASS)}
         >
-          {file.bytes !== null && !isDeleted && (
+          {showModifiedAt && file.modified_at !== null ? (
+            <FileEditedTime modifiedAt={file.modified_at} />
+          ) : file.bytes !== null && !isDeleted ? (
             <span className="text-muted-foreground text-sm group-hover:invisible">
               {formatBytes(file.bytes)}
             </span>
-          )}
+          ) : null}
           <span className="absolute inset-0 flex items-center justify-end gap-1">
             {hasDownload && conversationId ? (
               <FileDownloadButton conversationId={conversationId} path={file.path} />
@@ -201,7 +212,6 @@ function FileListItem({
         </span>
         {reveal.menu}
       </div>
-      {tooltip}
     </li>
   );
 }
@@ -245,11 +255,13 @@ function ChangedFileRows({
   scrollElementRef,
   onFileSelect,
   conversationId,
+  showModifiedAt,
 }: {
   files: WorkspaceChangedFile[];
   scrollElementRef: RefObject<HTMLElement | null>;
   onFileSelect: (path: string) => void;
   conversationId: string | undefined;
+  showModifiedAt: boolean;
 }) {
   const rows = useMemo(() => files.map((file) => ({ id: file.path, file })), [files]);
   return (
@@ -266,6 +278,7 @@ function ChangedFileRows({
           isDeleted={file.status === "deleted"}
           onFileSelect={onFileSelect}
           conversationId={conversationId}
+          showModifiedAt={showModifiedAt}
         />
       )}
     />
@@ -413,6 +426,7 @@ export function FlatFileList({
                   scrollElementRef={scrollElementRef}
                   onFileSelect={onFileSelect}
                   conversationId={conversationId}
+                  showModifiedAt={sort === "recent"}
                 />
               </RepositoryFileGroup>
             ))}
@@ -423,6 +437,7 @@ export function FlatFileList({
             scrollElementRef={scrollElementRef}
             onFileSelect={onFileSelect}
             conversationId={conversationId}
+            showModifiedAt={sort === "recent"}
           />
         )}
       </TooltipProvider>

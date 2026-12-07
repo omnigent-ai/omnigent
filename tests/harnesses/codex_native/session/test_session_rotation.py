@@ -83,8 +83,10 @@ def test_forwarder_ignores_thread_started_for_current_codex_thread(tmp_path: Pat
     assert state.thread_id == "thread_old"
 
 
+@pytest.mark.parametrize("as_role", [False, True], ids=["ordinary", "role"])
 def test_forwarder_rotates_session_on_new_codex_thread_and_posts_to_new_session(
     tmp_path: Path,
+    as_role: bool,
 ) -> None:
     """
     Native Codex thread switches create a replacement Omnigent session.
@@ -95,6 +97,15 @@ def test_forwarder_rotates_session_on_new_codex_thread_and_posts_to_new_session(
     resubscribe to the new thread, and send subsequent status/history
     events to the new AP session.
     """
+    role_labels = (
+        {
+            "omnigent.project_identity_id": "identity_role",
+            "omnigent.role_approval_required": "1",
+            "omnigent.role_continuation_source": "conv_old",
+        }
+        if as_role
+        else {}
+    )
     _write_forwarder_bridge(
         tmp_path, session_id="conv_old", thread_id="thread_old", active_turn_id=None
     )
@@ -121,6 +132,7 @@ def test_forwarder_rotates_session_on_new_codex_thread_and_posts_to_new_session(
                     "labels": {
                         "omnigent.wrapper": "codex-native-ui",
                         "omnigent.codex_native.bridge_id": "bridge_shared",
+                        **role_labels,
                     },
                     "title": "Fix login flow",
                     "project_id": "proj_alpha",
@@ -244,6 +256,7 @@ def test_forwarder_rotates_session_on_new_codex_thread_and_posts_to_new_session(
             "labels": {
                 "omnigent.wrapper": "codex-native-ui",
                 "omnigent.codex_native.bridge_id": "bridge_shared",
+                **role_labels,
             },
             "title": "Fix login flow",
             "project_id": "proj_alpha",

@@ -106,6 +106,7 @@ import {
 import {
   effectivePageSort,
   groupPageRows,
+  withHeldRow,
   pageSortOptions,
   pageDisplayModified,
   shownPageDisplay,
@@ -347,11 +348,21 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
   const filtersApply = narrowed || hiddenRepositories.length > 0;
   // With no PRs at all, the controls that narrow the list would only point at nothing.
   const controlsShown = placeholder !== undefined || emptyState === undefined || filtersApply;
+  // The row whose menu is open, as it was when the menu opened: a change that regroups or filters
+  // it out would draw it in another group, which closes its menu.
+  const [menuRow, setMenuRow] = useState<PullRequestListRow | null>(null);
+  const allRowsRef = useRef(allRows);
+  allRowsRef.current = allRows;
+  const onRowMenuOpenChange = useCallback((url: string, open: boolean) => {
+    if (open) setMenuRow(allRowsRef.current.find((row) => row.url === url) ?? null);
+    else setMenuRow((held) => (held?.url === url ? null : held));
+  }, []);
   const rows = useMemo(() => {
-    if (!narrowed) return allRows;
+    const held = withHeldRow(allRows, menuRow);
+    if (!narrowed) return held;
     const kept = new Set(listFilters.keep(viewEntries).map((entry) => entry.row.url));
-    return allRows.filter((row) => kept.has(row.url));
-  }, [allRows, listFilters, narrowed, viewEntries]);
+    return held.filter((row) => kept.has(row.url) || row === menuRow);
+  }, [allRows, menuRow, listFilters, narrowed, viewEntries]);
   const collapsed = useMemo(() => new Set(view.collapsed), [view.collapsed]);
   const [selection, setSelection] = useState<ReadonlySet<string>>(() => new Set());
   const [anchorUrl, setAnchorUrl] = useState<string>();
@@ -359,6 +370,12 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
   // The panel reuses one list across sessions, and the page reads as one account at a time:
   // another session's or account's selection isn't this one's.
   const scopeKey = `${conversationId}\n${selectionScope ?? ""}`;
+  // Another session's or account's list holds no row of this one for its menu.
+  const [menuScope, setMenuScope] = useState(scopeKey);
+  if (menuScope !== scopeKey) {
+    setMenuScope(scopeKey);
+    setMenuRow(null);
+  }
   const [selectionSession, setSelectionSession] = useState(scopeKey);
   if (selectionSession !== scopeKey) {
     setSelectionSession(scopeKey);
@@ -754,7 +771,7 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
       return {
         id: "page:stack-fold",
         section: "page",
-        label: folded ? "Expand Stack" : "Collapse Stack",
+        label: folded ? "Expand stack" : "Collapse stack",
         paletteLabel: `${folded ? "Expand" : "Collapse"} the stack under ${reference}`,
         icon: folded ? ChevronRightIcon : ChevronDownIcon,
         keywords: ["stack", "stacked", "fold", "collapse", "expand", "tree"],
@@ -938,7 +955,7 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
         const removable = cleansUp
           ? group.rows.map((row) => row.url).filter(canRemoveFromSession)
           : [];
-        // A finished group whose rows the user can't remove yet keeps Remove All, saying why.
+        // A finished group whose rows the user can't remove yet keeps Remove all, saying why.
         const removalBlocked =
           cleansUp && removable.length === 0
             ? (group.rows
@@ -946,7 +963,7 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
                 .map((removal) => removalDescription(removal).unavailableReason)
                 .find((reason) => reason !== null) ?? null)
             : null;
-        // The removal under way names the group's rows, so its Remove All says how far it got.
+        // The removal under way names the group's rows, so its Remove all says how far it got.
         const groupUrls = group.rows.map((row) => row.url);
         const inRemoval = unlinkPending && removalIncludes(removalProgress, groupUrls);
         const removalPending = unlinkPending
@@ -1231,7 +1248,7 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
     onEntriesChange?.(entriesByUrl);
   }, [entriesByUrl, onEntriesChange]);
   // Every list that selects rows can open and copy them, after what its caller offers.
-  // Each opens as its row's Open in Workspace Sidebar does, in the order the list shows them.
+  // Each opens as its row's Open in workspace sidebar does, in the order the list shows them.
   const openInWorkspace = useCallback(
     (checked: readonly string[]) => {
       for (const url of checked) onSelect(url, "foreground");
@@ -1404,7 +1421,7 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
       if (narrowed) {
         commands.push({
           id: "pull-requests.clear-filters",
-          label: "Clear Pull Request Filters",
+          label: "Clear pull request filters",
           icon: ListFilterIcon,
           keywords: ["filter", "clear", "reset", "remove", "chips"],
           run: listFilters.clear,
@@ -1634,7 +1651,7 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
                   {query ? (
                     <button
                       type="button"
-                      aria-label="Clear Filter"
+                      aria-label="Clear filter"
                       onClick={() => {
                         setQuery("");
                         searchRef.current?.focus();
@@ -1816,7 +1833,7 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
                     listFilters.clear();
                   }}
                 >
-                  Clear Filters
+                  Clear filters
                 </button>
               </div>
             )}
@@ -1941,6 +1958,7 @@ export function PullRequestListPage(props: PullRequestListPageProps) {
                                 onOpen={open}
                                 onToggle={toggle}
                                 onToggleStack={toggleStack}
+                                onMenuOpenChange={onRowMenuOpenChange}
                               />
                             </Fragment>
                           );
@@ -2080,7 +2098,7 @@ function ColumnHeader({
           <Checkbox
             className="pr-list-checkbox"
             checked={someSelected ? "indeterminate" : allSelected}
-            aria-label={allSelected ? "Deselect All" : "Select All"}
+            aria-label={allSelected ? "Deselect all" : "Select all"}
             onClick={(event) => {
               event.preventDefault();
               toggleAll();
@@ -2203,7 +2221,7 @@ export function withSelectionActions(
 }
 
 /**
- * A finished group's Remove All. Where it can't run, it stays focusable and does nothing, and
+ * A finished group's Remove all. Where it can't run, it stays focusable and does nothing, and
  * its tooltip, shown on focus as on hover, says why. While it removes and can be stopped,
  * it's the Stop button.
  */
@@ -2247,7 +2265,7 @@ function GroupRemoveAllButton({
             data-stoppable={stoppable ? true : undefined}
             onClick={stoppable ? onStop : unavailable ? undefined : onRemove}
           >
-            {busy ? <RemovalBusyFace label={busy} stoppable={stoppable} /> : "Remove All"}
+            {busy ? <RemovalBusyFace label={busy} stoppable={stoppable} /> : "Remove all"}
           </button>
         </TooltipTrigger>
         <TooltipContent className="max-w-xs whitespace-pre-line">
@@ -2259,7 +2277,7 @@ function GroupRemoveAllButton({
 }
 
 /**
- * A group's Remove All: its label, which its tooltip shows as it is, and the detail naming
+ * A group's Remove all: its label, which its tooltip shows as it is, and the detail naming
  * every session it unlinks from, which ⌘K shows under its label.
  */
 function groupRemoval(

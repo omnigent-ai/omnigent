@@ -14,6 +14,7 @@ import {
   supportsWidenWindowForRightSidebar,
 } from "@/lib/nativeBridge";
 import { usePaneCorners } from "@/shell/useFloatingPanes";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 
 import type { SettingsAvailability } from "./catalog/types";
 
@@ -50,6 +51,7 @@ export function useSettingsAvailability(): SettingsAvailability {
   const sessionTitleInstructions = loaded?.session_title_instructions === true;
   const proactiveAgent = loaded?.proactive_agent_available === true;
   const floatingPanes = usePaneCorners().available;
+  const pullRequestsV2 = usePullRequestsV2();
   return useMemo(
     () => ({
       globalShortcut,
@@ -66,6 +68,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       sessionTitleInstructions,
       proactiveAgent,
       floatingPanes,
+      pullRequestsV2,
     }),
     [
       globalShortcut,
@@ -83,6 +86,7 @@ export function useSettingsAvailability(): SettingsAvailability {
       sessionTitleInstructions,
       proactiveAgent,
       floatingPanes,
+      pullRequestsV2,
     ],
   );
 }

@@ -93,9 +93,12 @@ stores into ``create_app``):
            cpu: 4                 # optional; default: 2
            memory: 8              # optional; GiB, default: 4
            disk: 20               # optional; GiB, default: Daytona's
+           auto_stop_minutes: 60  # optional; idle minutes before Daytona
+                                  # stops a sandbox (default: never)
            auto_delete_interval: 60  # optional; minutes a STOPPED sandbox
                                      # lingers before Daytona deletes it
                                      # (default: never)
+           secrets: {ENV_VAR_NAME: daytona-secret-name}  # optional; pre-created Daytona secret
          blaxel:                  # optional block (provider: blaxel)
            image: blaxel/omnigent-host:TAG  # optional fixed tag override
            env: [OPENAI_API_KEY, GIT_TOKEN]  # SERVER env var NAMES
@@ -671,6 +674,42 @@ class ManagedLaunch:
     # The sandbox host this launch bound the session to, once it has.
     host_id: str | None = None
     host_online_failure_hint: Callable[[], str | None] | None = None
+    # The scheduled-task run that began this launch, if one did. The tracker keeps one
+    # entry per session, so that run tells its own launch from a later one by this.
+    scheduled_run_id: str | None = None
+
+
+@dataclass(eq=False)
+class ManagedLaunchWatch:
+    """
+    One caller's view of a session's launches while it decides whether to begin one.
+
+    Opened by :meth:`ManagedLaunchTracker.watch`. Compared by identity: two callers
+    watching one session hold equal fields and are still separate watches.
+
+    :param tracker: The tracker the watch was opened on.
+    :param session_id: Session/conversation identifier.
+    :param seen: The launch in flight when the watch opened, replaced by each
+        launch begun since. ``None`` when there has been none.
+    """
+
+    tracker: ManagedLaunchTracker
+    session_id: str
+    seen: ManagedLaunch | None = None
+
+    def joinable(self) -> ManagedLaunch | None:
+        """
+        Return the launch the caller should wait on instead of beginning one.
+
+        :returns: The session's in-flight launch, or one that succeeded since the
+            watch opened (the tracker no longer holds it). ``None`` when there is
+            no such launch or the latest one failed; the caller begins a new one.
+        """
+        tracked = self.tracker.get(self.session_id)
+        launch = tracked if tracked is not None else self.seen
+        if launch is None or launch.error is not None:
+            return None
+        return launch
 
 
 # An unattended caller (an automation run) does not wake a session's sandbox again
@@ -738,6 +777,7 @@ class ManagedLaunchTracker:
         """
         self._by_session: dict[str, ManagedLaunch] = {}
         self._failure_streaks: dict[str, LaunchFailureStreak] = {}
+        self._watches: dict[str, list[ManagedLaunchWatch]] = {}
         self._clock = clock
 
     def begin(self, session_id: str) -> None:
@@ -750,7 +790,35 @@ class ManagedLaunchTracker:
         :param session_id: Session/conversation identifier,
             e.g. ``"conv_abc123"``.
         """
-        self._by_session[session_id] = ManagedLaunch(settled=asyncio.Event())
+        launch = ManagedLaunch(settled=asyncio.Event())
+        self._by_session[session_id] = launch
+        for watch in self._watches.get(session_id, ()):
+            watch.seen = launch
+
+    @contextmanager
+    def watch(self, session_id: str) -> Iterator[ManagedLaunchWatch]:
+        """
+        Follow *session_id*'s launches while a caller decides whether to begin one.
+
+        A successful launch is forgotten as it settles, so a caller that awaits
+        between :meth:`get` and :meth:`begin` cannot tell "no launch" from "one ran
+        and succeeded meanwhile" and would begin a second. Open the watch before
+        the first await and ask it, not :meth:`get`, for the launch to join.
+
+        :param session_id: Session/conversation identifier.
+        :returns: A context manager yielding the caller's :class:`ManagedLaunchWatch`.
+        """
+        current = self._by_session.get(session_id)
+        in_flight = current if current is not None and not current.settled.is_set() else None
+        watch = ManagedLaunchWatch(tracker=self, session_id=session_id, seen=in_flight)
+        watches = self._watches.setdefault(session_id, [])
+        watches.append(watch)
+        try:
+            yield watch
+        finally:
+            watches.remove(watch)
+            if not watches:
+                self._watches.pop(session_id, None)
 
     def get(self, session_id: str) -> ManagedLaunch | None:
         """
@@ -1944,12 +2012,31 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
         )
         token_ttl_s = MODAL_MANAGED_TOKEN_TTL_S
     elif provider == "daytona":
+        from omnigent.onboarding.sandboxes.daytona import minimum_auto_stop_minutes
+
         section = _parse_provider_section(raw, "daytona")
         if section is not None:
             _reject_unknown_keys(
                 section,
-                {"image", "env", "cpu", "memory", "disk", "auto_delete_interval"},
+                {
+                    "image",
+                    "env",
+                    "cpu",
+                    "memory",
+                    "disk",
+                    "auto_stop_minutes",
+                    "auto_delete_interval",
+                    "secrets",
+                },
                 "sandbox.daytona",
+            )
+        auto_stop_minutes = _parse_provider_nonnegative_int(raw, "daytona", "auto_stop_minutes")
+        min_auto_stop_minutes = minimum_auto_stop_minutes()
+        if auto_stop_minutes and auto_stop_minutes < min_auto_stop_minutes:
+            raise ValueError(
+                "server config 'sandbox.daytona.auto_stop_minutes' must be 0 (disabled) or at "
+                f"least {min_auto_stop_minutes} (twice the keepalive interval), "
+                f"got {auto_stop_minutes}"
             )
         launcher_factory = _daytona_launcher_factory(
             image=_parse_provider_image(raw, "daytona"),
@@ -1957,9 +2044,11 @@ def _parse_single_provider_sandbox_config(raw: dict[str, object]) -> ManagedSand
             cpu=_parse_provider_positive_int(raw, "daytona", "cpu"),
             memory=_parse_provider_positive_int(raw, "daytona", "memory"),
             disk=_parse_provider_positive_int(raw, "daytona", "disk"),
+            auto_stop_minutes=auto_stop_minutes,
             auto_delete_interval=_parse_provider_nonnegative_int(
                 raw, "daytona", "auto_delete_interval"
             ),
+            secrets=_parse_provider_str_mapping(raw, "daytona", "secrets"),
         )
         token_ttl_s = DAYTONA_MANAGED_TOKEN_TTL_S
     elif provider == "blaxel":
@@ -2381,7 +2470,9 @@ def _daytona_launcher_factory(
     cpu: int | None,
     memory: int | None,
     disk: int | None,
+    auto_stop_minutes: int | None,
     auto_delete_interval: int | None,
+    secrets: dict[str, str] | None,
 ) -> Callable[[], SandboxHostLauncher]:
     """
     Build the launcher factory for the YAML ``provider: daytona`` path.
@@ -2400,9 +2491,13 @@ def _daytona_launcher_factory(
         launcher default.
     :param disk: Disk in GiB per sandbox, or ``None`` for Daytona's own
         default.
+    :param auto_stop_minutes: Idle minutes before Daytona stops a
+        sandbox, or ``None`` / ``0`` to keep idle auto-stop disabled.
     :param auto_delete_interval: Minutes a STOPPED sandbox lingers
         before Daytona deletes it server-side, or ``None`` to leave
         auto-delete disabled.
+    :param secrets: Sandbox environment variable names mapped to pre-created
+        Daytona secret names, or ``None`` to attach no secrets.
     :returns: A factory producing parameterized Daytona launchers.
     """
 
@@ -2416,7 +2511,9 @@ def _daytona_launcher_factory(
             cpu=cpu,
             memory=memory,
             disk=disk,
+            auto_stop_minutes=auto_stop_minutes,
             auto_delete_interval=auto_delete_interval,
+            secrets=secrets,
         )
 
     return _build
@@ -3405,7 +3502,7 @@ def _parse_provider_str_mapping(
         raise ValueError(
             f"server config 'sandbox.{provider}.{key}' must be a mapping of "
             "non-empty string keys to non-empty string values, e.g. "
-            "{'disktype': 'ssd'}"
+            "{'name': 'value'}"
         )
     return {k.strip(): v.strip() for k, v in value.items()}
 

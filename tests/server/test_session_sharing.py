@@ -18,8 +18,8 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server import session_sharing
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, SharingMode
 from omnigent.server.session_sharing import (
-    GADGET_EXTRA_READ_ONLY_LEVELS,
-    LEVEL_GADGET_TEMPLATE,
+    LEVEL_SPACE_TEMPLATE,
+    SPACE_EXTRA_READ_ONLY_LEVELS,
     require_public_grant_allowed,
     require_sharing_mode_allows_grant,
 )
@@ -207,17 +207,17 @@ def test_read_only_modes_refuse_template_use_unless_the_caller_allows_it(
 ) -> None:
     # Sessions, automations and workflows keep the read-only default, so level 0 stays refused.
     with pytest.raises(OmnigentError, match="read-only access"):
-        _check_mode(_state(mode), LEVEL_GADGET_TEMPLATE)
+        _check_mode(_state(mode), LEVEL_SPACE_TEMPLATE)
     require_sharing_mode_allows_grant(
         _state(mode),
-        level=LEVEL_GADGET_TEMPLATE,
+        level=LEVEL_SPACE_TEMPLATE,
         load_workspace=lambda: ORDINARY_WORKSPACE,
-        also_read_only=GADGET_EXTRA_READ_ONLY_LEVELS,
+        also_read_only=SPACE_EXTRA_READ_ONLY_LEVELS,
     )
     with pytest.raises(OmnigentError, match="read-only access"):
         require_sharing_mode_allows_grant(
             _state(mode),
             level=LEVEL_EDIT,
             load_workspace=lambda: ORDINARY_WORKSPACE,
-            also_read_only=GADGET_EXTRA_READ_ONLY_LEVELS,
+            also_read_only=SPACE_EXTRA_READ_ONLY_LEVELS,
         )

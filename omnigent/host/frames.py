@@ -296,6 +296,7 @@ class HostFrameKind(str, Enum):
     FS_RESULT = "host.fs_result"
     WORKSPACE_CALL = "host.workspace_call"
     WORKSPACE_REPLY = "host.workspace_reply"
+    WORKSPACE_CANCEL = "host.workspace_cancel"
     FS_WRITE_REQUEST = "host.fs_write_request"
     MODEL_OPTIONS = "host.model_options"
     MODEL_OPTIONS_RESULT = "host.model_options_result"
@@ -1363,6 +1364,18 @@ class HostWorkspaceCallFrame:
 
 
 @dataclass
+class HostWorkspaceCancelFrame:
+    """Server → host: the caller of a streaming read left, so its work can stop.
+
+    Sent only for methods in ``CANCELLABLE_STREAMS``; an older host ignores the kind.
+
+    :param request_id: The call to stop.
+    """
+
+    request_id: str
+
+
+@dataclass
 class HostWorkspaceReplyFrame:
     """Host → server: one response message of a workspace call, or its end.
 
@@ -1754,6 +1767,7 @@ HostFrame = (
     | HostFsRequestFrame
     | HostFsResultFrame
     | HostWorkspaceCallFrame
+    | HostWorkspaceCancelFrame
     | HostWorkspaceReplyFrame
     | HostFsWriteFrame
     | HostModelOptionsFrame
@@ -2335,6 +2349,10 @@ def encode_host_frame(frame: HostFrame) -> str:
                 ),
                 **({"account_rights": True} if frame.account_rights else {}),
             }
+        )
+    if isinstance(frame, HostWorkspaceCancelFrame):
+        return _encode_payload(
+            {"kind": HostFrameKind.WORKSPACE_CANCEL.value, "request_id": frame.request_id}
         )
     if isinstance(frame, HostWorkspaceReplyFrame):
         return _encode_payload(
@@ -2951,6 +2969,8 @@ def _decode_known_host_frame(
                 vouch=_optional_pull_request_vouch(msg, "vouch"),
                 account_rights=_optional_bool(msg, "account_rights"),
             )
+        case HostFrameKind.WORKSPACE_CANCEL:
+            return HostWorkspaceCancelFrame(request_id=_required_str(msg, "request_id"))
         case HostFrameKind.WORKSPACE_REPLY:
             message = _optional_nullable_str(msg, "message")
             return HostWorkspaceReplyFrame(

@@ -29,6 +29,7 @@ import {
   type QueryClient,
 } from "@tanstack/react-query";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { currentPendingOrder, streamPendingStateSince } from "@/lib/pendingStateLedger";
 import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
 import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import { startTimedInteraction } from "@/lib/analyticsEmit";
@@ -73,13 +74,15 @@ import {
   readPinnedConversationIds,
   setLegacyPinnedConversationId,
 } from "@/shell/sidebarNav";
-import { apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
+import { ApiError, apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
 import { isStaleCursorError, useRestartOnStaleCursor } from "@/lib/staleCursor";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
 import {
   createProject as apiCreateProject,
   deleteProject as apiDeleteProject,
+  deleteProjectTickets,
+  clearProjectTickets,
   getProject as apiGetProject,
   listProjects as apiListProjects,
   ProjectMembersNotMovedError,
@@ -111,6 +114,69 @@ export const PROJECTS_REFETCH_INTERVAL_MS = 60_000;
  * untouched.
  */
 export const SEARCH_FETCH_TIMEOUT_MS = 10_000;
+
+/**
+ * Client-side deadline for an ordinary session-list page fetch — plain
+ * `?after=` pagination, the pinned scopes, per page. These requests are
+ * indexed server-side and normally answer in well under a second, but a slow
+ * or stalled backend could otherwise hold the sidebar's spinner open for
+ * minutes (the fetch has no timeout of its own). Matches the search deadline:
+ * 10 s is generous headroom over the happy path while still ending a hung
+ * request, and combined with `retryListFetch`'s ≤3 retries the whole failure
+ * window stays bounded — at most four requests times the deadline plus the
+ * retry backoff, then the query settles into its normal error/retry UI.
+ * Unlike a search timeout, which is terminal (see
+ * {@link SEARCH_FETCH_TIMEOUT_MS}), a list timeout surfaces as a retryable
+ * gateway-timeout `ApiError` so a transient stall recovers through the
+ * existing retry policy.
+ */
+export const LIST_FETCH_TIMEOUT_MS = 10_000;
+
+/**
+ * Deadline signal for one list page fetch, layered on the query's cancellation
+ * signal: the deadline ends a hung request while the query signal still
+ * aborts a superseded or unmounted page walk. (Search pages replace the query
+ * signal with their own timeout instead, see `fetchConversationsPage`.)
+ */
+function listDeadlineSignal(requestSignal?: AbortSignal): AbortSignal {
+  const deadline = AbortSignal.timeout(LIST_FETCH_TIMEOUT_MS);
+  if (!requestSignal) return deadline;
+  // AbortSignal.any is missing on older Safari and iOS, so forward both aborts
+  // by hand (same workaround as the sign-in probe in chatStore).
+  const combined = new AbortController();
+  const forwardRequestAbort = () => combined.abort(requestSignal.reason);
+  const forwardDeadline = () => combined.abort(deadline.reason);
+  if (requestSignal.aborted) forwardRequestAbort();
+  else requestSignal.addEventListener("abort", forwardRequestAbort, { once: true });
+  deadline.addEventListener("abort", forwardDeadline, { once: true });
+  return combined.signal;
+}
+
+/**
+ * Re-raise a list page's deadline abort as a gateway-timeout `ApiError`.
+ * `retryListFetch` treats the search timeout's `TimeoutError` as terminal, but
+ * a list page that blows its deadline is an ordinary transient failure and
+ * must go through the same retry policy as a 5xx.
+ */
+function listTimeoutError(): ApiError {
+  return new ApiError(
+    `Session list request timed out after ${LIST_FETCH_TIMEOUT_MS / 1000}s`,
+    504,
+    null,
+  );
+}
+
+/**
+ * Convert a list page's deadline aborts into the retryable `ApiError`. Applied
+ * to both halves of a page read — the fetch (headers) and the `res.json()`
+ * body stream: the deadline signal governs both, so a deadline that fires
+ * while a slow body is still streaming must surface the same way as one that
+ * fires on the headers. The search path never converts — its TimeoutError is
+ * terminal.
+ */
+function rethrowListTimeout(error: unknown, convert: boolean): void {
+  if (convert && isAbortTimeout(error)) throw listTimeoutError();
+}
 
 /**
  * True for the DOMException a fetch raises when its `AbortSignal.timeout`
@@ -191,7 +257,8 @@ export class BulkConversationMutationError extends Error {
 export interface Conversation {
   family?: SessionFamily | null;
   id: string;
-  object: "conversation";
+  /** Set on rows the client builds; `GET /v1/sessions` rows don't carry it. */
+  object?: "conversation";
   title: string | null;
   created_at: number;
   updated_at: number;
@@ -216,6 +283,11 @@ export interface Conversation {
   harness?: string | null;
   /** Outstanding approval prompts — powers the sidebar "needs attention" badge. */
   pending_elicitations_count?: number;
+  /**
+   * Changes on every park and resolve of the session's prompts, even when the
+   * count reads the same. Absent from servers that predate it.
+   */
+  pending_elicitations_revision?: number;
   /**
    * Work outlives the session's ended turn, such as a background shell or a
    * Codex goal. The sidebar shows the session as working; `status` stays as
@@ -662,17 +734,49 @@ export async function fetchConversationsPage({
   // query key (which drops `project`) and the cache-membership check. This
   // list never requests the server's "unfiled" (`project=`) slice.
   if (project) params.set("project", project);
-  // Bound search fetches with a client-side deadline (see
-  // SEARCH_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
-  // hang, and the palette shows "Searching…" for the whole in-flight window.
-  // Plain list pagination is indexed/fast, so it keeps no timeout.
-  const signal = searchQuery ? AbortSignal.timeout(SEARCH_FETCH_TIMEOUT_MS) : requestSignal;
+  // Bound fetches with a client-side deadline (see SEARCH_FETCH_TIMEOUT_MS and
+  // LIST_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
+  // hang, and a stalled backend would otherwise hold the sidebar's spinner
+  // open for minutes. Search keeps its own, shorter-than-server timeout
+  // (terminal on expiry, so the abort re-raises untouched); plain list
+  // pagination layers the list deadline on the query's cancellation signal and
+  // retries a timeout like any other transient failure.
+  const url = `/v1/sessions?${params.toString()}`;
   const readMarker = muteReadMarker();
-  const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, { signal });
+  // Taken before the request, so a stream report that arrives while it is in flight can
+  // be told apart from the state this response describes.
+  const sinceOrder = currentPendingOrder();
+  // Bound fetches with a client-side deadline (see SEARCH_FETCH_TIMEOUT_MS and
+  // LIST_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
+  // hang, and a stalled backend would otherwise hold the sidebar's spinner
+  // open for minutes. Search keeps its own timeout (terminal on expiry);
+  // plain list pagination layers the list deadline on the query's cancellation
+  // signal and converts an expiry into a retryable gateway-timeout error.
+  let res: Response;
+  try {
+    res = await authenticatedFetch(url, {
+      signal: searchQuery
+        ? AbortSignal.timeout(SEARCH_FETCH_TIMEOUT_MS)
+        : listDeadlineSignal(requestSignal),
+    });
+  } catch (error) {
+    rethrowListTimeout(error, !searchQuery);
+    throw error;
+  }
   // Carries the server's `code`, so a dead cursor stays recognizable as
   // `stale_cursor` instead of an opaque "400 Bad Request".
   if (!res.ok) throw await apiErrorFromResponse(res);
-  const page = (await res.json()) as ConversationsPage;
+  // The deadline signal also governs the body stream; a mid-body expiry is
+  // converted the same way as the headers.
+  let wirePage: ConversationsPage;
+  try {
+    wirePage = (await res.json()) as ConversationsPage;
+  } catch (error) {
+    rethrowListTimeout(error, !searchQuery);
+    throw error;
+  }
+  // Main list reads preserve newer streamed pending fields; pinned and project-folder reads are not guarded.
+  const page = keepNewerPendingState(wirePage, sinceOrder);
   // Seed the session→host map from every list row, not just sessions the user
   // has opened (which is all `sessionFromWire` covers). Two payoffs: (1) the
   // modal-host pick (`resolveModalHost`, latched on this query's first settle)
@@ -726,6 +830,38 @@ export async function fetchConversationsPage({
 // none of which are the user "open the list" action. A module-scoped flag times
 // exactly one fetch regardless of observer count, then stays latched.
 let initialListLoadTimed = false;
+
+/**
+ * Keep the newer pending state of rows a list read returned.
+ *
+ * A list read can finish after a stream frame that changed a row it also read, and
+ * then restore the older count. A stream report keeps its place over the read only
+ * when it arrived after the read started and carries a newer revision. A report from
+ * before the read started loses, so a server that reset its revisions still wins.
+ *
+ * @param page - The page a list read just returned.
+ * @param sinceOrder - The stream order taken when the read started.
+ * @returns The page, with rows' pending fields replaced where a newer stream report exists.
+ */
+export function keepNewerPendingState(
+  page: ConversationsPage,
+  sinceOrder: number,
+): ConversationsPage {
+  let changed = false;
+  const data = page.data.map((row) => {
+    const fetchedRevision = row.pending_elicitations_revision;
+    if (fetchedRevision === undefined) return row;
+    const streamed = streamPendingStateSince(row.id, sinceOrder);
+    if (streamed === undefined || streamed.revision <= fetchedRevision) return row;
+    changed = true;
+    return {
+      ...row,
+      pending_elicitations_count: streamed.count,
+      pending_elicitations_revision: streamed.revision,
+    };
+  });
+  return changed ? { ...page, data } : page;
+}
 
 export async function timeInitialConversationLoad(
   pageParam: unknown,
@@ -1829,6 +1965,17 @@ export interface PinnedConversationsResult {
    */
   filterHonored: boolean;
   filterHonoredByScope?: { mine: boolean; shared?: boolean };
+  /**
+   * True when at least one requested scope failed (its fetch errored or blew
+   * its deadline). The rows from the scope that succeeded are still returned —
+   * a failed scope is never reported as an empty pin list. Consumers that
+   * act on the whole set destructively (the one-time localStorage pin
+   * migration, pin reorder) must stay inert while this is set, and the query
+   * keeps refetching until a complete result lands. Absent on a fully
+   * successful result; when every requested scope fails, the promise rejects
+   * instead so the query's retry policy and error UI apply.
+   */
+  partial?: boolean;
 }
 
 /**
@@ -1862,18 +2009,26 @@ async function fetchPinnedScope(
   let after: string | undefined;
   for (;;) {
     if (after) params.set("after", after);
-    // Each page advances the raw session cursor, including members of large families.
+    // Each page advances the raw session cursor, including members of large
+    // families. Bounded by the list deadline like the sidebar's pages (see
+    // LIST_FETCH_TIMEOUT_MS) — an unbounded pin page would stall the whole
+    // pinned query.
     const readMarker = muteReadMarker();
-    // eslint-disable-next-line no-await-in-loop
-    const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`);
-    // eslint-disable-next-line no-await-in-loop
-    if (!res.ok) throw await apiErrorFromResponse(res);
-    const page = applySessionTombstones(
+    let wirePage: ConversationsPage;
+    try {
       // eslint-disable-next-line no-await-in-loop
-      (await res.json()) as ConversationsPage,
-      readMarker,
-      true,
-    );
+      const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, {
+        signal: listDeadlineSignal(),
+      });
+      // eslint-disable-next-line no-await-in-loop
+      if (!res.ok) throw await apiErrorFromResponse(res);
+      // eslint-disable-next-line no-await-in-loop
+      wirePage = (await res.json()) as ConversationsPage;
+    } catch (error) {
+      rethrowListTimeout(error, true);
+      throw error;
+    }
+    const page = applySessionTombstones(wirePage, readMarker, true);
     for (const row of page.data) byId.set(row.id, row);
     if (
       !page.has_more ||
@@ -1913,12 +2068,28 @@ export async function fetchPinnedConversations(
   sharedEnabled = true,
   limit = sidebarConfig.pinCap,
 ): Promise<PinnedConversationsResult> {
-  const [mine, shared] = await Promise.all([
+  // The scopes settle independently: one slow or failed scope must not hide or
+  // delay the other scope's pins. A rejected scope's rows are unknown — never
+  // an empty pin list — so the surviving scope's rows are returned with
+  // `partial: true`. Only when every requested scope fails does this reject,
+  // leaving the query's retry policy and error state in charge.
+  const [mineSettled, sharedSettled] = await Promise.allSettled([
     fetchPinnedScope("mine", limit),
     sharedEnabled ? fetchPinnedScope("shared", limit) : Promise.resolve(undefined),
   ]);
+  // Nothing succeeded — reject with the mine scope's failure (the shared scope's,
+  // if any, is equally terminal).
+  if (
+    mineSettled.status === "rejected" &&
+    (sharedSettled.status === "rejected" || !sharedEnabled)
+  ) {
+    throw mineSettled.reason;
+  }
+  const mine = mineSettled.status === "fulfilled" ? mineSettled.value : undefined;
+  const shared = sharedSettled.status === "fulfilled" ? sharedSettled.value : undefined;
+  const partial = mine === undefined || (sharedEnabled && shared === undefined);
   const byId = new Map(
-    [...mine.conversations, ...(shared?.conversations ?? [])].map((row) => [row.id, row]),
+    [...(mine?.conversations ?? []), ...(shared?.conversations ?? [])].map((row) => [row.id, row]),
   );
   return {
     conversations: [...byId.values()].sort(
@@ -1927,11 +2098,19 @@ export async function fetchPinnedConversations(
           Number(a.family?.pinned_at ?? a.labels[PINNED_LABEL_KEY] ?? 0) ||
         b.id.localeCompare(a.id),
     ),
-    filterHonored: mine.filterHonored && (shared?.filterHonored ?? true),
+    // `filterHonored` means "the server applies the pinned filter" — a
+    // capability question, not a completeness one — so it is computed from the
+    // scopes that answered and assumed for a scope that failed (the caller
+    // gates the destructive localStorage migration and pin reorder on
+    // `partial` instead; a genuinely old server shows up in the scopes that
+    // DID answer).
+    filterHonored:
+      (mine?.filterHonored ?? true) && (sharedEnabled ? (shared?.filterHonored ?? true) : true),
     filterHonoredByScope: {
-      mine: mine.filterHonored,
-      ...(shared ? { shared: shared.filterHonored } : {}),
+      mine: mine?.filterHonored ?? true,
+      ...(sharedEnabled ? { shared: shared?.filterHonored ?? true } : {}),
     },
+    ...(partial ? { partial: true } : {}),
   };
 }
 
@@ -1950,6 +2129,10 @@ export function usePinnedConversations(sharedEnabled = true, limit = sidebarConf
             conversations: filterSessionScope(data.conversations, "mine", viewerId),
           },
     staleTime: 30_000,
+    // A partial result is a success with a scope missing, so the retry policy
+    // never ran for the failed scope — keep refetching (briefly paused) until
+    // the full set lands, instead of silently hiding that scope's pins.
+    refetchInterval: (q) => (q.state.data?.partial ? 5_000 : false),
   });
   const { refetch } = query;
   const previousSharedEnabled = useRef(sharedEnabled);
@@ -3092,7 +3275,8 @@ async function archiveAndUnfileConversation(id: string): Promise<Conversation> {
 
 export type DeleteProjectResult =
   | { status: "deleted"; succeeded: string[]; failed: string[] }
-  | { status: "needs_running_confirmation"; runningCount: number };
+  | { status: "needs_running_confirmation"; runningCount: number }
+  | { status: "needs_ticket_confirmation"; ticketCount: number | "unknown" };
 
 /**
  * Delete a project: archive AND unfile every member session, then delete the
@@ -3116,13 +3300,21 @@ export function useDeleteProject() {
       id,
       name,
       stopRunning = false,
+      deleteTickets = false,
+      onTicketProgress,
     }: Pick<ProjectSummary, "id" | "name"> & {
       stopRunning?: boolean;
+      deleteTickets?: boolean;
+      onTicketProgress?: (remaining: number) => void;
     }): Promise<DeleteProjectResult> => {
       const members = await fetchAllProjectSessions(name);
       if (!stopRunning) {
         const runningCount = members.filter(isSessionWorking).length;
         if (runningCount > 0) return { status: "needs_running_confirmation", runningCount };
+      }
+      const preview = id !== null ? await deleteProjectTickets(id, true) : null;
+      if (!deleteTickets && preview && (preview.remaining === "unknown" || preview.remaining > 0)) {
+        return { status: "needs_ticket_confirmation", ticketCount: preview.remaining };
       }
       const ids = members.map((member) => member.id);
       const representatives = new Map(
@@ -3167,12 +3359,24 @@ export function useDeleteProject() {
       // All members detached — remove the first-class container if present.
       // (A label-only folder has no row; clearing the labels above already
       // makes it vanish from the project list.)
-      if (id !== null) await apiDeleteProject(id);
+      if (id !== null) {
+        if (deleteTickets && preview?.remaining !== "unknown") {
+          await clearProjectTickets(id, onTicketProgress);
+        }
+        await apiDeleteProject(id);
+      }
       return { status: "deleted", succeeded, failed };
     },
-    onSettled: (result) => {
+    onSettled: (result, _error, variables) => {
       // Nothing was written while the caller is still confirming.
-      if (result?.status === "needs_running_confirmation") return;
+      if (
+        result?.status === "needs_running_confirmation" ||
+        result?.status === "needs_ticket_confirmation"
+      )
+        return;
+      if (variables.deleteTickets && variables.id !== null) {
+        void queryClient.invalidateQueries({ queryKey: ["factory", variables.id] });
+      }
       // Refresh regardless of partial failure so the sidebar reflects whatever
       // was actually archived.
       void queryClient.invalidateQueries({ queryKey: ["conversations"] });

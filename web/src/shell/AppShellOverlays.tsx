@@ -1,4 +1,4 @@
-import { lazy, Suspense } from "react";
+import { lazy, memo, Suspense } from "react";
 import { KeyboardShortcutsDialog } from "@/components/KeyboardShortcutsDialog";
 import { ImportReviewGate } from "@/components/onboarding/HostImportReview";
 import { Toaster } from "@/components/ui/sonner";
@@ -6,6 +6,7 @@ import { useLoadedConversationsSelector } from "@/hooks/useSidebarData";
 import { isFeatureEnabled, type ServerInfo } from "@/lib/capabilities";
 import { isElectronShell } from "@/lib/nativeBridge";
 import { updateOverlayToastOffset } from "@/lib/updateOverlayInset";
+import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { CommandPalette } from "./CommandPalette";
 import { OpenSessionPublisher } from "./openSession";
 import { RecentSessionsSwitcher } from "./RecentSessionsSwitcher";
@@ -45,6 +46,13 @@ const RecentSessionSwitchHost = lazy(() =>
   })),
 );
 
+// The link picker and its ⌘K command load only with Pull Requests v2, whose list opens it.
+const PullRequestLinkOverlays = lazy(() =>
+  import("./pullRequestLinks/PullRequestLinkOverlays").then((module) => ({
+    default: module.PullRequestLinkOverlays,
+  })),
+);
+
 // Dev-only preview; lazy so the sample data never ships in production bundles.
 const ImportContextPreview = import.meta.env.DEV
   ? lazy(() => import("@/components/onboarding/ImportContextPreview"))
@@ -58,6 +66,8 @@ export interface AppShellOverlaysProps {
   setCommandPaletteOpen: (open: boolean) => void;
   toggleLeftSidebar: () => void;
   toggleRightPanel: () => void;
+  /** Hides a transient left sidebar after the palette jumps to Inbox or Automations. */
+  dismissTransientSidebar: () => void;
   /** Switches the open palette to searching sessions only. */
   goToSession: () => void;
   gridRoute: boolean;
@@ -70,7 +80,7 @@ export interface AppShellOverlaysProps {
  * reference, host import prompts, the command palette, the recent-sessions
  * switcher and the toast stack.
  */
-export function AppShellOverlays({
+export const AppShellOverlays = memo(function AppShellOverlays({
   isEmbedded,
   serverInfo,
   sessionSearch,
@@ -78,6 +88,7 @@ export function AppShellOverlays({
   setCommandPaletteOpen,
   toggleLeftSidebar,
   toggleRightPanel,
+  dismissTransientSidebar,
   goToSession,
   gridRoute,
   serverConversationId,
@@ -86,6 +97,7 @@ export function AppShellOverlays({
   // Both palettes take the same props; the flag picks one for ⌘K and the session switcher.
   const quickPick = isFeatureEnabled(serverInfo, "quick_pick_palette");
   const Palette = quickPick ? QuickPickCommandPalette : CommandPalette;
+  const pullRequestsV2 = usePullRequestsV2();
   return (
     <>
       {/* Keyboard-shortcuts reference. Self-contained (owns its open state +
@@ -113,8 +125,14 @@ export function AppShellOverlays({
           onToggleRightSidebar={toggleRightPanel}
           rightSidebarShortcutEnabled={!gridRoute}
           onGoToSession={goToSession}
+          onDismissTransientSidebar={dismissTransientSidebar}
         />
       </Suspense>
+      {pullRequestsV2 && (
+        <Suspense fallback={null}>
+          <LoadedPullRequestLinkOverlays sessionId={serverConversationId} />
+        </Suspense>
+      )}
       {/* ⌘K's theme and UI feature-flag pickers. */}
       {quickPick && (
         <Suspense fallback={null}>
@@ -165,6 +183,12 @@ export function AppShellOverlays({
       />
     </>
   );
+});
+
+/** Reads the rows itself, so a row update re-renders the Link a PR picker but not the overlays. */
+function LoadedPullRequestLinkOverlays({ sessionId }: { sessionId: string | undefined }) {
+  const conversations = useLoadedConversationsSelector((loaded) => loaded.rows);
+  return <PullRequestLinkOverlays conversations={conversations} sessionId={sessionId} />;
 }
 
 /**

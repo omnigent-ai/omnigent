@@ -96,7 +96,7 @@ function keepSelection(event: React.MouseEvent) {
 
 /**
  * The popup's buttons on their own, for a selection tracked elsewhere, such as text selected
- * inside a sandboxed gadget frame. `position` is the selection's top center in viewport
+ * inside a sandboxed space frame. `position` is the selection's top center in viewport
  * coordinates.
  */
 export function SelectionPopupActions({
@@ -104,12 +104,15 @@ export function SelectionPopupActions({
   onReply,
   onAskInSideChat,
   onAddComment,
+  note,
 }: {
   position: { x: number; y: number };
   onReply: () => void;
   onAskInSideChat?: () => void;
   /** Comments on the selection, like a file's Add comment. */
   onAddComment?: () => void;
+  /** A line under the actions, for example that the selection was shortened. */
+  note?: string;
 }) {
   // Panel containment changes the fixed-position origin; use the viewport.
   return createPortal(
@@ -160,6 +163,11 @@ export function SelectionPopupActions({
           <MessageSquarePlusIcon className="size-3.5" />
           Add comment
         </Button>
+      ) : null}
+      {note ? (
+        <p className="mt-1 rounded-md bg-popover px-2 py-1 text-xs text-muted-foreground shadow-md">
+          {note}
+        </p>
       ) : null}
     </div>,
     getEmbedRoot() ?? document.body,

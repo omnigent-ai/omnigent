@@ -27,12 +27,16 @@ import { sentXhrs } from "@/test/fetchBackedXhr";
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   beginLocalConversation,
+  consumePendingInitialPrompt,
   handleSessionEvent,
+  holdsInitialDraft,
   hydrateLocalConversation,
   isTempConvId,
   releaseConversation,
   retryConversationLoad,
+  sendHandedOffPrompt,
   SESSION_READ_TIMEOUT_MS,
+  showHandedOffPrompt,
   useChatStore,
   type PendingUserMessage,
 } from "./chatStore";
@@ -47,6 +51,7 @@ import {
   conv,
   defaultFetchHandler,
   fetchMock,
+  holdNextSessionSnapshot,
   makeFakeSlotManager,
   mockResponse,
   pushableStream,
@@ -1542,7 +1547,7 @@ describe("chatStore — send (first-send ordering)", () => {
       status: "idle",
       sessionStatus: "idle",
     });
-    noteSessionCreatedHere("conv_existing", "gadget request");
+    noteSessionCreatedHere("conv_existing", "space request");
     const accepted: [string, string | null][] = [];
     const stop = onFirstInputAccepted((sessionId, text) => accepted.push([sessionId, text]));
     let reply: Record<string, unknown> = { queued: false, denied: true };
@@ -1553,7 +1558,7 @@ describe("chatStore — send (first-send ordering)", () => {
       return defaultFetchHandler(input, init);
     });
     try {
-      await useChatStore.getState().send("gadget request", "agent_xyz");
+      await useChatStore.getState().send("space request", "agent_xyz");
       expect(accepted).toEqual([]);
       reply = { queued: false };
       await useChatStore.getState().send("something else", "agent_xyz");
@@ -1722,33 +1727,58 @@ describe("chatStore — navigate-first first send (B1/B2 regressions)", () => {
     expect(posts).toHaveLength(1);
   });
 
-  it("binds an accepted managed first input without posting or retaining an unsent draft", async () => {
-    seedSession("conv_real");
-    const { tempConvId, pendingMsgTempId } = beginLocalConversation("saved on server", undefined)!;
-    hydrateLocalConversation(
-      tempConvId,
-      "conv_real",
-      "agent_xyz",
-      "saved on server",
-      undefined,
-      pendingMsgTempId,
-      null,
-      noopNavigate,
-      undefined,
-      undefined,
-      true,
-    );
-    await settle();
+  it.each<[string | null, string]>([
+    ["pending_first", "review"],
+    [null, "review"],
+    ["pending_first", "tools:review"],
+    [null, "tools:review"],
+  ])(
+    "binds an accepted managed first input (%s, %s) without posting or retaining an unsent draft",
+    async (clearedPendingId, name) => {
+      seedSession("conv_real");
+      const { tempConvId, pendingMsgTempId } = beginLocalConversation(
+        "/review the parser",
+        undefined,
+      )!;
+      hydrateLocalConversation(
+        tempConvId,
+        "conv_real",
+        "agent_xyz",
+        "/review the parser",
+        undefined,
+        pendingMsgTempId,
+        null,
+        noopNavigate,
+        undefined,
+        undefined,
+        true,
+      );
+      await settle();
 
-    const posts = fetchMock.mock.calls.filter(
-      ([u, init]) => String(u).endsWith("/events") && init?.method === "POST",
-    );
-    expect(posts).toHaveLength(0);
-    expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/conv_real/stream"))).toBe(true);
-    expect(useChatStore.getState().pendingUserMessages).toEqual([
-      expect.objectContaining({ posted: true, initialDraft: undefined }),
-    ]);
-  });
+      const posts = fetchMock.mock.calls.filter(
+        ([u, init]) => String(u).endsWith("/events") && init?.method === "POST",
+      );
+      expect(posts).toHaveLength(0);
+      expect(fetchMock.mock.calls.some(([u]) => String(u).endsWith("/conv_real/stream"))).toBe(
+        true,
+      );
+      expect(useChatStore.getState().pendingUserMessages).toEqual([
+        expect.objectContaining({ posted: true, initialDraft: undefined }),
+      ]);
+      handleSessionEvent({
+        type: "slash_command",
+        kind: "skill",
+        name,
+        arguments: "the parser",
+        output: null,
+        agentName: "claude-native-ui",
+        itemId: "managed_command",
+        responseId: "managed_response",
+        clearedPendingId,
+      });
+      expect(useChatStore.getState().pendingUserMessages).toEqual([]);
+    },
+  );
 
   it("B1: a failed first message settles to idle (not stuck streaming)", async () => {
     seedSession("conv_real");
@@ -1907,6 +1937,130 @@ describe("chatStore — navigate-first first send (B1/B2 regressions)", () => {
     expect(post).toBeDefined();
     const body = JSON.parse((post![1] as RequestInit).body as string);
     expect(body.data.stable_id).not.toBe("retry_visible");
+  });
+});
+
+describe("chatStore — a floating-panel launch shown on its routed page", () => {
+  const bubbleTexts = () =>
+    useChatStore
+      .getState()
+      .pendingUserMessages.map((p) => p.content.map((b) => ("text" in b ? b.text : "")).join(""));
+  const eventPosts = (id: string) =>
+    fetchMock.mock.calls
+      .filter(([u, init]) => String(u) === `/v1/sessions/${id}/events` && init?.method === "POST")
+      .map(([, init]) => JSON.parse((init as RequestInit).body as string) as { type: string });
+
+  it.each([
+    { text: "Fix the build", skill: null, posted: "message", sentBubble: "Fix the build" },
+    {
+      text: "/review 1",
+      skill: { name: "review", args: "1" },
+      posted: "slash_command",
+      sentBubble: "/review 1",
+    },
+  ])(
+    "keeps $text and Working through the cold load, then sends it under one bubble",
+    async ({ text, skill, posted, sentBubble }) => {
+      seedSession("conv_launched");
+      const releaseSnapshot = holdNextSessionSnapshot("conv_launched");
+
+      showHandedOffPrompt("conv_launched", { text, skill, files: [] });
+
+      expect(useChatStore.getState()).toMatchObject({
+        conversationId: "conv_launched",
+        loadingConversation: true,
+      });
+      expect(bubbleTexts()).toEqual([text]);
+      expect(holdsInitialDraft(useChatStore.getState())).toBe(true);
+
+      // The snapshot replaces the entry's session state; the shown prompt stays.
+      releaseSnapshot();
+      await vi.waitFor(() => expect(useChatStore.getState().loadingConversation).toBe(false));
+      expect(useChatStore.getState().boundAgentId).toBe("agent_xyz");
+      expect(bubbleTexts()).toEqual([text]);
+      expect(holdsInitialDraft(useChatStore.getState())).toBe(true);
+
+      const prompt = consumePendingInitialPrompt("conv_launched")!;
+      sendHandedOffPrompt("conv_launched", prompt, "agent_xyz");
+      expect(bubbleTexts()).toEqual([sentBubble]);
+      await vi.waitFor(() => expect(eventPosts("conv_launched")).toHaveLength(1));
+      expect(eventPosts("conv_launched")[0]!.type).toBe(posted);
+      expect(bubbleTexts()).toEqual([sentBubble]);
+    },
+  );
+
+  it("sends nothing once Stop has taken the shown prompt back", async () => {
+    seedSession("conv_stopped");
+    showHandedOffPrompt("conv_stopped", { text: "Fix the build", skill: null, files: [] });
+    await vi.waitFor(() => expect(useChatStore.getState().loadingConversation).toBe(false));
+
+    useChatStore.getState().stop();
+    sendHandedOffPrompt("conv_stopped", consumePendingInitialPrompt("conv_stopped")!, "agent_xyz");
+    await tick();
+
+    expect(eventPosts("conv_stopped")).toHaveLength(0);
+    expect(useChatStore.getState().failedSendDraft).toMatchObject({ text: "Fix the build" });
+  });
+
+  it("keeps the shown prompt through a startup idle status, then sends it once", async () => {
+    seedSession("conv_startup");
+    const releaseSnapshot = holdNextSessionSnapshot("conv_startup");
+    showHandedOffPrompt("conv_startup", { text: "Fix the build", skill: null, files: [] });
+
+    // A native pane can report idle before the snapshot marks the session native.
+    handleSessionEvent(
+      { type: "session_status", conversationId: "conv_startup", status: "idle" },
+      "conv_startup",
+    );
+    expect(bubbleTexts()).toEqual(["Fix the build"]);
+
+    releaseSnapshot();
+    await vi.waitFor(() => expect(useChatStore.getState().loadingConversation).toBe(false));
+    sendHandedOffPrompt("conv_startup", consumePendingInitialPrompt("conv_startup")!, "agent_xyz");
+
+    await vi.waitFor(() => expect(eventPosts("conv_startup")).toHaveLength(1));
+    expect(eventPosts("conv_startup")[0]!.type).toBe("message");
+    expect(bubbleTexts()).toEqual(["Fix the build"]);
+    expect(useChatStore.getState().failedSendDraft).toBeNull();
+  });
+
+  it("holds no draft after a handed-off /compact, so the next prompt sends", async () => {
+    const id = "conv_compact";
+    seedSession(id);
+    fetchMock.mockImplementation((input, init) =>
+      String(input).split("?")[0] === `/v1/sessions/${id}` && (init?.method ?? "GET") === "GET"
+        ? mockResponse({
+            id,
+            agent_id: "agent_xyz",
+            status: "idle",
+            created_at: 0,
+            harness: "codex-native",
+            labels: { "omnigent.wrapper": "codex-native-ui" },
+          })
+        : defaultFetchHandler(input, init),
+    );
+    showHandedOffPrompt(id, { text: "/compact", skill: null, files: [] });
+    await vi.waitFor(() => expect(useChatStore.getState().loadingConversation).toBe(false));
+    expect(useChatStore.getState().isNativeTerminalSession).toBe(true);
+
+    sendHandedOffPrompt(id, consumePendingInitialPrompt(id)!, "agent_xyz");
+    await vi.waitFor(() => expect(eventPosts(id).map((e) => e.type)).toEqual(["compact"]));
+    expect(holdsInitialDraft(useChatStore.getState())).toBe(false);
+    expect(bubbleTexts()).toEqual([]);
+
+    handleSessionEvent(
+      { type: "session_status", conversationId: id, status: "running", responseId: "resp_c" },
+      id,
+    );
+    handleSessionEvent({ type: "compaction_completed", totalTokens: null }, id);
+    handleSessionEvent(
+      { type: "session_status", conversationId: id, status: "idle", responseId: "resp_c" },
+      id,
+    );
+    await useChatStore.getState().send("Next prompt", "agent_xyz");
+
+    expect(eventPosts(id).map((e) => e.type)).toEqual(["compact", "message"]);
+    expect(useChatStore.getState().queuedMessages).toEqual([]);
   });
 });
 

@@ -7,11 +7,15 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 from collections.abc import Callable, Generator
 from pathlib import Path
+from weakref import WeakKeyDictionary
 
 import pytest
+from sqlalchemy import Engine, event
+from sqlalchemy.engine import Connection
 
 try:
     import resource as _resource  # POSIX-only; absent on Windows.
@@ -392,16 +396,16 @@ def _no_workspace_probe(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def _forget_gadget_grants() -> Generator[None, None, None]:
-    """Forget the in-memory gadget grants after each test that used them.
+def _forget_space_grants() -> Generator[None, None, None]:
+    """Forget the in-memory space grants after each test that used them.
 
     They are kept per database URI, and a shared test database keeps its URI while its
     tables are emptied between tests.
     """
     yield
-    grant_store = sys.modules.get("tests.gadgets.grant_store")
+    grant_store = sys.modules.get("tests.spaces.grant_store")
     if grant_store is not None:
-        grant_store.reset_gadget_grants()
+        grant_store.reset_space_grants()
 
 
 @pytest.fixture
@@ -465,6 +469,22 @@ def _reset_databricks_auth_memory() -> None:
     if executor is not None:
         with contextlib.suppress(FileNotFoundError):
             os.remove(_TEST_OMNIGENT_DATA_DIR / executor._REMEMBERED_PROFILES_FILE)
+
+
+@pytest.fixture(autouse=True)
+def _forget_live_claude_discovery() -> Generator[None, None, None]:
+    """
+    Forget remembered live Claude model discoveries after every test.
+
+    They are process-global and keyed by profile and workspace URL, which tests
+    share, so one test's stubbed discovery would answer another test's resolve.
+
+    :returns: None.
+    """
+    yield
+    module = sys.modules.get("omnigent.harnesses.claude_native.main")
+    if module is not None:
+        module._live_claude_discovery.clear()
 
 
 @pytest.fixture(autouse=True)
@@ -757,6 +777,142 @@ def cleanup_snapshot_failures(pytestconfig: pytest.Config) -> Generator[None, No
     yield
 
 
+# Modules that cache one store per database URL; each has ``clear_store_cache``.
+_DATABASE_STORE_CACHE_MODULES = (
+    "omnigent.server.session_pull_requests",
+    "omnigent.server.session_journal",
+    "omnigent.server.workflows",
+    "omnigent.stores.user_settings_store",
+)
+
+
+def _clear_cached_database_stores(
+    database_uri: str, *, predicate: Callable[[object], bool] | None = None
+) -> None:
+    """Release store references before the test database's engine is disposed."""
+    for name in _DATABASE_STORE_CACHE_MODULES:
+        module = sys.modules.get(name)
+        if module is not None:
+            module.clear_store_cache(database_uri, predicate=predicate)
+
+
+def _cached_database_uris() -> set[str]:
+    """Return every database URL that the engine cache or a store cache still holds.
+
+    A test that calls ``clear_engine_cache()`` empties only the engine cache, so the
+    store caches can still hold an engine that the engine cache no longer lists.
+    """
+    with _engine_lock:
+        database_uris = set(_engine_cache)
+    for name in _DATABASE_STORE_CACHE_MODULES:
+        module = sys.modules.get(name)
+        if module is None:
+            continue
+        database_uris.update(module.cached_database_urls())
+    return database_uris
+
+
+_relative_sqlite_paths: WeakKeyDictionary[Engine, Path] = WeakKeyDictionary()
+_relative_sqlite_paths_lock = threading.Lock()
+
+
+@event.listens_for(Engine, "engine_connect")
+def _record_relative_sqlite_path(connection: Connection) -> None:
+    """Remember the opened file when a test uses a relative SQLite URL."""
+    engine = connection.engine
+    database = engine.url.database
+    if (
+        engine.dialect.name != "sqlite"
+        or not database
+        or database == ":memory:"
+        or Path(database).is_absolute()
+    ):
+        return
+    with _relative_sqlite_paths_lock:
+        if engine in _relative_sqlite_paths:
+            return
+        # The driver knows the file's absolute path even if the test has changed directory.
+        with contextlib.closing(connection.connection.cursor()) as cursor:
+            cursor.execute("PRAGMA database_list")
+            for _, name, filename in cursor.fetchall():
+                if name == "main" and filename:
+                    _relative_sqlite_paths[engine] = Path(filename).resolve()
+
+
+def _release_test_databases(test_dir: Path) -> None:
+    """Close the cached engines and stores for SQLite files inside ``test_dir``.
+
+    The engine cache and the store caches are module-level and keyed by database
+    URL, so without this they keep every database a test opened until the worker
+    exits. Each engine's compiled-statement cache also holds a copy of the schema
+    from its migration run, so a long run builds up millions of live objects, and
+    every full garbage collection then pauses the worker for seconds.
+
+    :param test_dir: The test's own ``tmp_path``; no other test uses files in it.
+    """
+    from sqlalchemy.engine import make_url
+    from sqlalchemy.exc import ArgumentError
+
+    root = test_dir.resolve()
+    with _relative_sqlite_paths_lock:
+        relative_paths = dict(_relative_sqlite_paths)
+
+    def in_test_dir(database_uri: str, engines: list[Engine]) -> bool:
+        try:
+            url = make_url(database_uri)
+        except ArgumentError:
+            return False
+        database = url.database
+        if url.get_backend_name() != "sqlite" or not database or database == ":memory:":
+            return False
+        if Path(database).is_absolute():
+            return Path(database).resolve().is_relative_to(root)
+        matching_engines = [engine for engine in engines if engine.url == url]
+        if matching_engines:
+            return all(
+                (path := relative_paths.get(engine)) is not None and path.is_relative_to(root)
+                for engine in matching_engines
+            )
+        paths = {path for engine, path in relative_paths.items() if engine.url == url}
+        if len(paths) > 1:
+            return False
+        path = next(iter(paths), Path(database).resolve())
+        return path.is_relative_to(root)
+
+    def store_engines(store: object) -> list[Engine]:
+        candidates = [getattr(store, "engine", None), getattr(store, "_engine", None)]
+        for name in ("_session", "_label_session"):
+            candidates.append(getattr(getattr(store, name, None), "engine", None))
+        return [engine for engine in candidates if isinstance(engine, Engine)]
+
+    for database_uri in sorted(_cached_database_uris()):
+        _clear_cached_database_stores(
+            database_uri,
+            predicate=lambda store, uri=database_uri: in_test_dir(uri, store_engines(store)),
+        )
+        with _engine_lock:
+            engine = _engine_cache.get(database_uri)
+            if engine is None or not in_test_dir(database_uri, [engine]):
+                continue
+            _engine_cache.pop(database_uri)
+        engine.dispose()
+
+
+@pytest.hookimpl(wrapper=True, specname="pytest_runtest_teardown")
+def pytest_runtest_teardown_release_databases(item: pytest.Item) -> Generator[None, None, None]:
+    """After a test's fixtures are torn down, release the databases in its ``tmp_path``.
+
+    The ``db_uri`` fixture releases its own database. This also covers tests that
+    open a database file in ``tmp_path`` directly, for example by building an app.
+    """
+    try:
+        return (yield)
+    finally:
+        test_dir = (getattr(item, "funcargs", None) or {}).get("tmp_path")
+        if isinstance(test_dir, Path):
+            _release_test_databases(test_dir)
+
+
 @pytest.fixture(scope="session")
 def _worker_db_uri() -> Generator[str, None, None]:
     """
@@ -804,6 +960,7 @@ def _worker_db_uri() -> Generator[str, None, None]:
     engine = get_or_create_engine(uri)
     yield uri
 
+    _clear_cached_database_stores(uri)
     with _engine_lock:
         _engine_cache.pop(uri, None)
     engine.dispose()
@@ -848,6 +1005,7 @@ def db_uri(
         uri = f"sqlite:///{db_path}"
         engine = get_or_create_engine(uri)
         yield uri
+        _clear_cached_database_stores(uri)
         with _engine_lock:
             _engine_cache.pop(uri, None)
         engine.dispose()
@@ -858,13 +1016,25 @@ def db_uri(
     tables = [t for t in _sa.inspect(engine).get_table_names() if t != "alembic_version"]
     # No FK constraints exist (dropped in p1a2b3c4d5e6) so no need to toggle
     # FOREIGN_KEY_CHECKS — one less round-trip per test on MySQL.
-    operation = "DELETE FROM" if dialect == "cockroachdb" else "TRUNCATE TABLE"
-    with engine.begin() as conn:
-        for table in tables:
-            q = f"`{table}`" if dialect == "mysql" else f'"{table}"'
-            # CockroachDB implements TRUNCATE as a schema change. DELETE keeps
-            # per-test cleanup transactional and avoids seconds of DDL work.
-            conn.execute(_sa.text(f"{operation} {q}"))
+    if dialect == "cockroachdb":
+        from sqlalchemy.orm import Session
+
+        from omnigent.db.utils import make_named_managed_session_maker, run_write_transaction
+
+        def clear_tables(session: Session) -> None:
+            # DELETE avoids schema changes; replay all deletes if the transaction aborts.
+            for table in tables:
+                session.execute(_sa.text(f'DELETE FROM "{table}"'))
+
+        session_maker = make_named_managed_session_maker(
+            engine, query_name_prefix="omnigent.test_database", reuse_shared_reads=False
+        )
+        run_write_transaction(session_maker, "clear_tables", clear_tables)
+    else:
+        with engine.begin() as conn:
+            for table in tables:
+                q = f"`{table}`" if dialect == "mysql" else f'"{table}"'
+                conn.execute(_sa.text(f"TRUNCATE TABLE {q}"))
     yield _worker_db_uri
 
 

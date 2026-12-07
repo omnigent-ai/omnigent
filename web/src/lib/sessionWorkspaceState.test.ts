@@ -38,17 +38,17 @@ describe("sessionWorkspaceState", () => {
     });
   });
 
-  it("remembers a selected gadget tab", () => {
-    writeSessionWorkspaceState("conv_gadget", {
-      rightRailTab: "gadget",
-      selectedGadgetKey: "gadget:board",
+  it("remembers a selected space tab", () => {
+    writeSessionWorkspaceState("conv_space", {
+      rightRailTab: "space",
+      selectedSpaceKey: "space:board",
     });
-    expect(readSessionWorkspaceState("conv_gadget")).toEqual({
-      rightRailTab: "gadget",
-      selectedGadgetKey: "gadget:board",
+    expect(readSessionWorkspaceState("conv_space")).toEqual({
+      rightRailTab: "space",
+      selectedSpaceKey: "space:board",
     });
     resetSessionWorkspaceTabSelections();
-    expect(readSessionWorkspaceState("conv_gadget")).toEqual({});
+    expect(readSessionWorkspaceState("conv_space")).toEqual({});
   });
 
   it("remembers a selected GitHub tab", () => {

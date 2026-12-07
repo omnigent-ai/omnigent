@@ -202,7 +202,7 @@ class ToolManager:
         self._register_journal_tools()
         self._register_user_inbox_tools()
         self._register_memory_tools()
-        self._register_gadget_tools()
+        self._register_space_tools()
         self._register_browser_tools()
 
     def _register_policy_tools(self) -> None:
@@ -258,13 +258,13 @@ class ToolManager:
         for tool_class in JOURNAL_TOOLS:
             self._tools[tool_class.name()] = tool_class()
 
-    def _register_gadget_tools(self) -> None:
-        """Register the runner-dispatched gadget tools when enabled."""
-        if not self._spec.tool_groups.gadgets:
+    def _register_space_tools(self) -> None:
+        """Register the runner-dispatched space tools when enabled."""
+        if not self._spec.tool_groups.spaces:
             return
-        from omnigent.tools.builtins.gadgets import GADGET_TOOLS
+        from omnigent.tools.builtins.spaces import SPACE_TOOLS
 
-        for tool_class in GADGET_TOOLS:
+        for tool_class in SPACE_TOOLS:
             self._tools[tool_class.name()] = tool_class()
 
     def _register_user_inbox_tools(self) -> None:
@@ -372,13 +372,18 @@ class ToolManager:
         Registers ``read_skill_file`` only when at least one skill
         has bundled resource files.
         """
+        from omnigent.spec.skill_sources import framework_skills
+
+        # The same registry the runner's execution uses, so a framework skill with
+        # references (e.g. space) gets its reader advertised and granted.
         load_tool = LoadSkillTool(
             self._spec.skills,
             agent_root=self._workdir,
             skills_filter=self._spec.skills_filter,
+            fallback_skills=framework_skills(self._spec),
         )
         self._tools[load_tool.name()] = load_tool
-        # Combine bundled + discovered skills for resource check.
+        # Combine bundled, discovered and framework skills for the resource check.
         all_skills = load_tool.skills
         if any_skill_has_resources(all_skills):
             read_tool = ReadSkillFileTool(all_skills)
