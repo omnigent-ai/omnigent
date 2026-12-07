@@ -20,6 +20,11 @@ reattach when the session moves to another host.
   can use Claude inference automatically while parent credentials stay hidden.
 - `scrollback`: scroll back with the mouse wheel (including programs that track
   the mouse), by touch on phones, and by keyboard.
+- `find`: on macOS, ⌘F with focus in a terminal opens a find bar over it (⌘K
+  **Find…** opens it on every platform; elsewhere Ctrl+F stays the shell's). It
+  searches the scrollback newest match first, with case, whole-word and regular
+  expression toggles; Enter and Shift+Enter step, Esc closes and returns focus.
+  An older desktop app opens its own find bar instead, which can't see terminal text.
 - `reconnect`: after the terminal connection drops, the terminal shows that it
   is reconnecting and then reattaches without user action.
 - `host-switch-reattach`: after "Switch host…", both the terminal strip and the

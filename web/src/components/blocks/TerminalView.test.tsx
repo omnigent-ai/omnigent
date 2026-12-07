@@ -13,6 +13,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import { StrictMode, act, useMemo, useState, type ReactElement } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { Toaster } from "@/components/ui/sonner";
+import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { resetDesktopHostIdForTests } from "@/lib/desktopHostId";
@@ -91,6 +92,9 @@ const terminalSessionMock = vi.hoisted(() => ({
     setClipboardEnabled: ReturnType<typeof vi.fn>;
     focus: ReturnType<typeof vi.fn>;
     pasteCommand: ReturnType<typeof vi.fn>;
+    find: ReturnType<typeof vi.fn>;
+    clearFind: ReturnType<typeof vi.fn>;
+    findResults: ((results: { index: number; count: number }) => void) | null;
   }[],
 }));
 
@@ -106,6 +110,15 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
     pasteCommand = vi.fn((_text: string, onResult: (error: string | null) => void) => {
       onResult(null);
       return vi.fn();
+    });
+    find = vi.fn();
+    clearFind = vi.fn();
+    onFindResults = vi.fn((listener: (results: { index: number; count: number }) => void) => {
+      const instance = terminalSessionMock.instances.find((entry) => entry.find === this.find);
+      if (instance) instance.findResults = listener;
+      return () => {
+        if (instance?.findResults === listener) instance.findResults = null;
+      };
     });
 
     constructor(
@@ -137,6 +150,9 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
         setClipboardEnabled: this.setClipboardEnabled,
         focus: this.focus,
         pasteCommand: this.pasteCommand,
+        find: this.find,
+        clearFind: this.clearFind,
+        findResults: null,
       });
     }
   },
@@ -1442,6 +1458,123 @@ describe("shell command paste", () => {
       expect(terminal.pasteCommand).not.toHaveBeenCalled();
     },
   );
+});
+
+describe("find in terminal", () => {
+  function usePlatform(platform: "MacIntel" | "Linux x86_64") {
+    vi.stubGlobal("navigator", { ...navigator, platform, userAgentData: undefined });
+  }
+
+  // A connected terminal with focus in it, as xterm's input textarea holds it.
+  async function focusedTerminal(props: { active?: boolean } = {}) {
+    const view = render(
+      <TooltipProvider>
+        <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" {...props} />
+      </TooltipProvider>,
+    );
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(1));
+    const session = terminalSessionMock.instances[0]!;
+    act(() => session.onState({ kind: "connected" }));
+    const input = document.createElement("textarea");
+    session.container.appendChild(input);
+    input.focus();
+    return { view, session, input };
+  }
+
+  const findBar = () => screen.queryByRole("search", { name: "Find in terminal" });
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it("opens on ⌘F, searches as you type, steps with Enter, and closes with Esc", async () => {
+    usePlatform("MacIntel");
+    const { session, input } = await focusedTerminal();
+
+    const key = new KeyboardEvent("keydown", {
+      key: "f",
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      input.dispatchEvent(key);
+    });
+    expect(key.defaultPrevented).toBe(true);
+    const field = within(findBar()!).getByRole("textbox", { name: "Find in terminal" });
+    expect(field).toHaveFocus();
+
+    fireEvent.change(field, { target: { value: "build" } });
+    expect(session.find).toHaveBeenLastCalledWith(
+      "build",
+      expect.objectContaining({ caseSensitive: false, regex: false }),
+      "previous",
+    );
+    act(() => session.findResults?.({ index: 2, count: 3 }));
+    expect(screen.getByTestId("terminal-find-status")).toHaveTextContent("3 of 3");
+
+    fireEvent.keyDown(field, { key: "Enter" });
+    expect(session.find).toHaveBeenLastCalledWith("build", expect.anything(), "next");
+    fireEvent.keyDown(field, { key: "Enter", shiftKey: true });
+    expect(session.find).toHaveBeenLastCalledWith("build", expect.anything(), "previous");
+
+    fireEvent.click(within(findBar()!).getByRole("button", { name: "Use regular expression" }));
+    fireEvent.change(field, { target: { value: "build (" } });
+    expect(screen.getByTestId("terminal-find-status")).toHaveTextContent("Invalid expression");
+    expect(session.find).not.toHaveBeenLastCalledWith("build (", expect.anything(), "previous");
+
+    session.clearFind.mockClear();
+    fireEvent.keyDown(field, { key: "Escape" });
+    expect(findBar()).toBeNull();
+    expect(session.clearFind).toHaveBeenCalled();
+    expect(session.focus).toHaveBeenCalled();
+  });
+
+  it("claims the ⌘F the desktop menu replays at the window", async () => {
+    usePlatform("MacIntel");
+    await focusedTerminal();
+    const key = new KeyboardEvent("keydown", {
+      key: "f",
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      window.dispatchEvent(key);
+    });
+    expect(key.defaultPrevented).toBe(true);
+    expect(findBar()).not.toBeNull();
+  });
+
+  it("leaves Ctrl+F to the shell off the Mac", async () => {
+    usePlatform("Linux x86_64");
+    const { input } = await focusedTerminal();
+    const key = new KeyboardEvent("keydown", {
+      key: "f",
+      ctrlKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      input.dispatchEvent(key);
+    });
+    expect(key.defaultPrevented).toBe(false);
+    expect(findBar()).toBeNull();
+  });
+
+  it("offers no find while the terminal is hidden", async () => {
+    usePlatform("MacIntel");
+    const { input } = await focusedTerminal({ active: false });
+    const key = new KeyboardEvent("keydown", {
+      key: "f",
+      metaKey: true,
+      bubbles: true,
+      cancelable: true,
+    });
+    act(() => {
+      input.dispatchEvent(key);
+    });
+    expect(key.defaultPrevented).toBe(false);
+    expect(findBar()).toBeNull();
+  });
 });
 
 describe("hidden pre-warmed surface", () => {

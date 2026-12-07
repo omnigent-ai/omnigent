@@ -19,6 +19,7 @@ import {
 import { useTerminalSurfaceColors } from "@/components/theme/useTerminalIsDark";
 import { Button } from "@/components/ui/button";
 import { FileDropOverlay } from "@/components/FileDropOverlay";
+import { FindBar } from "@/components/FindBar";
 import { toast } from "sonner";
 import {
   isTerminalClipboardWritePending,
@@ -44,6 +45,7 @@ import { useDesktopHostId } from "@/lib/desktopHostId";
 import { TERMINAL_FILE_DROP_LABEL, TERMINAL_LOCAL_PATH_DROP_LABEL } from "@/lib/terminalFileInput";
 import { terminalLocalPathsAvailable } from "@/lib/terminalLocalPaths";
 import { type TerminalDropTarget, useTerminalFileInput } from "./useTerminalFileInput";
+import { useTerminalFind } from "./useTerminalFind";
 import { useFileViewer, useWorkspacePaths } from "@/shell/FileViewerContext";
 import { CLAUDE_TERMINAL_ID, registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
 import { ShellCommandDraftContext } from "@/shell/ShellCommandContext";
@@ -371,6 +373,15 @@ export function TerminalView({
   // otherwise holds a loopback socket open for its full timeout.
   const upgradeCtlRef = useRef<AbortController | null>(null);
   const mountedRef = useRef(false);
+  const rootRef = useRef<HTMLDivElement>(null);
+  const getFindTarget = useCallback(() => sessionRef.current, []);
+  const find = useTerminalFind({
+    root: rootRef,
+    getTarget: getFindTarget,
+    targetKey: `${connectAttempt}:${state.kind}`,
+    shown,
+    background: terminalBackground,
+  });
 
   useEffect(() => {
     clipboardMountedRef.current = true;
@@ -940,6 +951,7 @@ export function TerminalView({
   // can't paint over body-portaled UI such as the header's session menu.
   return (
     <div
+      ref={rootRef}
       data-testid="terminal-view"
       data-state={state.kind}
       data-terminal-id={terminalId}
@@ -962,6 +974,23 @@ export function TerminalView({
         style={{ backgroundColor: terminalBackground }}
       >
         <div key={connectAttempt} ref={attachSession} className="h-full w-full overflow-hidden" />
+        {find.open && (
+          <FindBar
+            label="Find in terminal"
+            query={find.query}
+            onQueryChange={find.setQuery}
+            options={find.options}
+            onOptionsChange={find.setOptions}
+            status={find.status}
+            hasMatches={find.hasMatches}
+            onNext={find.next}
+            onPrevious={find.previous}
+            onClose={find.close}
+            focusRequest={find.focusRequest}
+            testIdPrefix="terminal-find"
+            className="absolute top-2 right-2 z-20 max-w-[calc(100%-1rem)]"
+          />
+        )}
         {state.kind !== "connected" && (
           <StatusOverlay
             state={refusedDuringLaunch ? { kind: "connecting" } : state}

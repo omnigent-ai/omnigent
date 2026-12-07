@@ -32,6 +32,8 @@ import {
 } from "./TerminalSession";
 import { terminalSurfaceColors } from "@/lib/terminalPalette";
 import { PALETTES } from "@/lib/themePalette";
+import { DEFAULT_FIND_OPTIONS } from "@/components/FindBar";
+import { terminalFindColors, terminalSearchOptions } from "./terminalFind";
 
 describe("openTerminalLink", () => {
   afterEach(() => {
@@ -1277,6 +1279,47 @@ describe("TerminalSession", () => {
     socket.emit("message", { data: "text frame" });
     expect(onActivity).toHaveBeenCalledTimes(1); // unchanged — text ignored
     session.dispose();
+  });
+
+  it("finds text in the scrollback, newest match first, and steps through the matches", async () => {
+    // Terminal output is drawn on a canvas, so the page's own find can't see it.
+    const { session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    await new Promise<void>((resolve) => {
+      term.write("build one\r\nnothing here\r\nbuild two\r\nbuild three\r\n", resolve);
+    });
+    const results: { index: number; count: number }[] = [];
+    const stop = session.onFindResults((result) => results.push(result));
+    const options = terminalSearchOptions(
+      DEFAULT_FIND_OPTIONS,
+      terminalFindColors("#ffffff", "#d4972a"),
+    );
+
+    session.find("build", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 2, count: 3 });
+    expect(term.getSelection()).toBe("build");
+    expect(term.getSelectionPosition()?.start.y).toBe(3);
+
+    session.find("build", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 1, count: 3 });
+    session.find("build", options, "next");
+    session.find("build", options, "next");
+    // Past the last match it wraps to the first.
+    expect(results.at(-1)).toEqual({ index: 0, count: 3 });
+
+    // Typing on keeps the selected match while it still matches.
+    session.find("build o", options, "previous");
+    expect(results.at(-1)).toEqual({ index: 0, count: 1 });
+    expect(term.getSelectionPosition()?.start.y).toBe(0);
+
+    session.find("missing", options, "previous");
+    expect(results.at(-1)).toEqual({ index: -1, count: 0 });
+
+    stop();
+    session.clearFind();
+    session.dispose();
+    // A disposed session ignores find.
+    expect(() => session.find("build", options, "next")).not.toThrow();
   });
 
   it("does not trust raw pane OSC 52 clipboard writes", async () => {
