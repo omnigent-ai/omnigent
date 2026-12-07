@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import shlex
 import threading
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock
@@ -13,6 +14,7 @@ import pytest
 
 from omnigent.harnesses.claude_native import caller_settings as settings
 from omnigent.harnesses.claude_native import settings_validation as validation
+from omnigent.host.harness_startup import env_wrapper_launch
 from omnigent.inner.sandbox import SandboxPolicy
 from omnigent.inner.terminal import TerminalInstance
 
@@ -114,11 +116,13 @@ def test_settings_shaped_operands_stay_literal(flag: str) -> None:
 
 
 @pytest.mark.parametrize("source", ["file", "inline"])
+@pytest.mark.parametrize("split_wrapper", [False, True], ids=["plain", "env-split"])
 @pytest.mark.asyncio
 async def test_terminal_composition_keeps_baseline_and_isolates_outputs(
     tmp_path: Path,
     validator: AsyncMock,
     source: str,
+    split_wrapper: bool,
 ) -> None:
     bridge = tmp_path / "bridge"
     bridge.mkdir(mode=0o700)
@@ -132,14 +136,34 @@ async def test_terminal_composition_keeps_baseline_and_isolates_outputs(
         if source == "file":
             value = f"{name}.json"
             (tmp_path / value).write_text(content)
-        instance = _instance(
-            tmp_path, ["--settings", value, "--settings", str(baseline)], name=name
+        caller_args = (
+            ["-S", f"-i -u ERASE -C . EXAMPLE=wrapper claude --settings {shlex.quote(value)}"]
+            if split_wrapper
+            else ["--settings", value]
         )
-        await settings.prepare_claude_caller_settings(instance, bridge_dir=bridge, args_start=0)
+        instance = _instance(tmp_path, [*caller_args, "--settings", str(baseline)], name=name)
+        instance.command = "env" if split_wrapper else "claude"
+        wrapper = env_wrapper_launch(instance.command, instance.args, instance.env)
+        args_start = settings.claude_settings_args_start(
+            instance.command, instance.args, len(caller_args), instance.env
+        )
+        await settings.prepare_claude_caller_settings(
+            instance, bridge_dir=bridge, args_start=args_start
+        )
         output = instance.private_dir / "claude-caller-settings.json"
         assert json.loads(output.read_text())["env"] == {"CALLER": name, "BRIDGE": "yes"}
         assert output.stat().st_mode & 0o777 == 0o600
-        assert instance.args == ["--settings", str(baseline), "--settings", str(output)]
+        expected = ["--settings", str(baseline), "--settings", str(output)]
+        if wrapper is not None:
+            prepared = env_wrapper_launch(instance.command, instance.args, instance.env)
+            assert prepared is not None
+            assert prepared.environment == wrapper.environment
+            assert prepared.chdir == wrapper.chdir
+            assert prepared.command == wrapper.command
+            assert prepared.args == expected
+            assert validator.await_args.kwargs["wrapper_prefix"] == instance.args[:-4]
+        else:
+            assert instance.args == expected
         instances.append(instance)
     await instances[0].close()
     assert not instances[0].private_dir.exists()
@@ -219,6 +243,26 @@ async def test_no_caller_settings_does_not_start_validation_or_create_files(
     validator.assert_not_awaited()
 
 
+@pytest.mark.asyncio
+async def test_unsupported_env_split_settings_warn_without_disclosing_values(
+    tmp_path: Path, validator: AsyncMock, caplog: pytest.LogCaptureFixture
+) -> None:
+    baseline = tmp_path / "bridge" / "claude-settings.json"
+    args = ["-S", "-v claude --settings private-caller.json", "--settings", str(baseline)]
+    instance = _instance(tmp_path, list(args))
+    instance.command = "env"
+    await settings.prepare_claude_caller_settings(
+        instance,
+        bridge_dir=baseline.parent,
+        args_start=settings.claude_settings_args_start("env", args, 2, instance.env),
+    )
+    assert instance.args == args
+    assert list(instance.private_dir.iterdir()) == []
+    validator.assert_not_awaited()
+    assert "unsupported_env_wrapper" in caplog.text
+    assert "private-caller" not in caplog.text
+
+
 @pytest.mark.parametrize("payload", ['{"secret":"do-not-log"', '["do-not-log"]', '{"x":NaN}'])
 def test_unreadable_settings_fallback_is_redacted(
     payload: str, caplog: pytest.LogCaptureFixture
@@ -257,6 +301,8 @@ async def test_cancelled_writer_finishes_before_terminal_cleanup() -> None:
         ("wrapper", ["--settings", "wrapper.json", "--"], 3),
         ("wrapper", ["--settings", "wrapper.json"], 2),
         ("env", ["-C", "sub", "claude", "--settings", "configured.json"], 3),
+        ("env", ["-S", "claude --settings configured.json"], 0),
+        ("env", ["--split-string=claude --settings='{}'"], 0),
         ("sh", ["-c", "claude --settings hidden.json", "--"], 3),
     ],
 )

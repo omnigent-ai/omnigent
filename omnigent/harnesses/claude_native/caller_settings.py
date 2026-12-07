@@ -35,9 +35,10 @@ def claude_settings_args_start(
         if wrapper is None:
             return configured_count
         start = len(args) - len(wrapper.args)
-        if start < 0 or args[start:] != wrapper.args:
-            return configured_count
         name = Path(wrapper.command).name.removesuffix(".exe")
+        if start < 0 or args[start:] != wrapper.args:
+            # Split strings need semantic argument preparation in the terminal env.
+            return 0 if name == "claude" else configured_count
     if name == "claude":
         return start
     prefix = args[start:configured_count]
@@ -80,6 +81,32 @@ async def prepare_claude_caller_settings(
     )
     wrapper = env_wrapper_launch(instance.command, instance.args, launch_env)
     workspace: Path | None = environment.cwd
+    if wrapper is not None and Path(wrapper.command).name.removesuffix(".exe") == "claude":
+        args = wrapper.args
+        start = len(instance.args) - len(args)
+        if start >= 0 and instance.args[start:] == args:
+            prefix = instance.args[:start]
+        else:
+            prefix = [] if wrapper.environment.inherit else ["-i"]
+            for name in wrapper.environment.unset:
+                prefix.extend(["-u", name])
+            if wrapper.chdir is not None:
+                prefix.extend(["-C", wrapper.chdir])
+            prefix.extend(
+                [
+                    "--",
+                    *(f"{name}={value}" for name, value in wrapper.environment.variables.items()),
+                    wrapper.command,
+                ]
+            )
+    elif Path(instance.command).name == "env" and any(
+        "--settings" in arg
+        for index, arg in enumerate(instance.args)
+        if not (
+            arg == "--settings" and instance.args[index + 1 : index + 2] == [str(baseline_path)]
+        )
+    ):
+        _warn_unapplied_caller_settings("unsupported_env_wrapper")
     if Path(instance.command).name == "env" and wrapper is None:
         workspace = None
     elif wrapper is not None and wrapper.chdir is not None:
