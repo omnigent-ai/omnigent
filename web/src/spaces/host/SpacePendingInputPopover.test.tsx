@@ -1,4 +1,12 @@
-import { act, fireEvent, render, renderHook, screen, waitFor } from "@testing-library/react";
+import {
+  act,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useRef } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -6,6 +14,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import type { Conversation } from "@/hooks/useConversations";
 import * as viewport from "@/hooks/useIsMobileViewport";
+import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
 import type { InboxItem } from "@/lib/inbox";
 import { collectInboxItems } from "@/lib/inbox";
 import {
@@ -24,6 +33,9 @@ vi.mock("@/lib/sessionsApi", async (importActual) => ({
 vi.mock("@/hooks/useIsMobileViewport", async (importActual) => ({
   ...(await importActual<typeof viewport>()),
   useIsMobileViewport: vi.fn(() => false),
+}));
+vi.mock("@/hooks/useIOSNativeKeyboardInset", () => ({
+  useIOSNativeKeyboardInset: vi.fn(() => 0),
 }));
 
 function conversation(overrides: Partial<Conversation> = {}): Conversation {
@@ -62,6 +74,7 @@ function Harness({
   return (
     <div ref={areaRef}>
       <SpacePendingInputPopover
+        spaceName="Team board"
         title="Deploy check"
         items={list}
         failed={failed}
@@ -100,6 +113,37 @@ const press = (element: Element) => {
 };
 const waitUntilArmed = () => waitFor(() => expect(armed()).toBe(true));
 
+/** One AskUserQuestion prompt with two questions: framework (React, Vue) and bundler. */
+function questionItems(elicitationId: string): InboxItem[] {
+  return collectInboxItems([
+    {
+      row: conversation(),
+      pendingElicitations: [
+        {
+          elicitation_id: elicitationId,
+          params: {
+            message: "Pick two",
+            mode: "form",
+            requested_schema: {},
+            ask_user_question: {
+              questions: [
+                {
+                  question: "Which framework?",
+                  options: [{ label: "React" }, { label: "Vue" }],
+                },
+                {
+                  question: "Which bundler?",
+                  options: [{ label: "Vite" }, { label: "esbuild" }],
+                },
+              ],
+            },
+          },
+        },
+      ],
+    },
+  ]);
+}
+
 beforeEach(() => {
   vi.mocked(sessionsApi.approve).mockReset();
   vi.mocked(sessionsApi.approve).mockResolvedValue(
@@ -117,7 +161,10 @@ describe("SpacePendingInputPopover", () => {
     renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"], ["eli_2", "Then prod?"]));
 
     const popover = screen.getByTestId("space-pending-input-popover");
-    expect(popover).toHaveAttribute("aria-label", "Answer Deploy check");
+    expect(popover).toHaveAttribute("aria-label", "Team board needs you");
+    // The space and the session's title head the popover; the session's own cards follow.
+    expect(within(popover).getByText("Team board needs you")).toBeVisible();
+    expect(within(popover).getByText("Deploy check")).toBeVisible();
     const text = popover.textContent ?? "";
     expect(text.indexOf("Deploy to staging?")).toBeGreaterThanOrEqual(0);
     expect(text.indexOf("Then prod?")).toBeGreaterThan(text.indexOf("Deploy to staging?"));
@@ -170,31 +217,77 @@ describe("SpacePendingInputPopover", () => {
     }
   });
 
-  it("never arms while presses keep coming, then answers after a real pause", async () => {
-    renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
-    const approveButton = await screen.findByRole("button", { name: /^(Accept|Approve|Allow)/ });
-    const pause = (ms: number) =>
-      act(async () => {
-        await new Promise((resolve) => {
-          setTimeout(resolve, ms);
-        });
-      });
+  it("a stream of presses 200 ms apart never answers, but a press after a pause does", () => {
+    vi.useFakeTimers();
+    try {
+      renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+      const approveButton = screen.getByRole("button", { name: /^(Accept|Approve|Allow)/ });
 
-    // Presses 200 ms apart run past the first 600 ms: each held one starts the interval over.
-    press(approveButton);
-    await pause(200);
-    press(approveButton);
-    await pause(200);
-    press(approveButton);
-    await pause(200);
-    press(approveButton);
-    await pause(200);
-    press(approveButton);
-    expect(sessionsApi.approve).not.toHaveBeenCalled();
+      // Each press lands inside the wait that the one before it restarted, so none answers.
+      for (let index = 0; index < 4; index += 1) {
+        press(approveButton);
+        act(() => vi.advanceTimersByTime(200));
+      }
+      expect(sessionsApi.approve).not.toHaveBeenCalled();
 
+      // Once the viewer has paused past the wait, a press answers.
+      act(() => vi.advanceTimersByTime(100));
+      expect(armed()).toBe(true);
+      press(approveButton);
+      expect(sessionsApi.approve).toHaveBeenCalledWith(
+        "sess_1",
+        "eli_1",
+        expect.objectContaining({ action: "accept" }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("answers a tap spaced 300 ms after an early one", () => {
+    vi.useFakeTimers();
+    try {
+      renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+      const approveButton = screen.getByRole("button", { name: /^(Accept|Approve|Allow)/ });
+
+      press(approveButton);
+      expect(sessionsApi.approve).not.toHaveBeenCalled();
+      act(() => vi.advanceTimersByTime(300));
+      press(approveButton);
+      expect(sessionsApi.approve).toHaveBeenCalledWith(
+        "sess_1",
+        "eli_1",
+        expect.objectContaining({ action: "accept" }),
+      );
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the sheet's header above the on-screen keyboard on a phone", () => {
+    vi.mocked(viewport.useIsMobileViewport).mockReturnValue(true);
+    vi.mocked(useIOSNativeKeyboardInset).mockReturnValue(300);
+    try {
+      renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
+      const popover = screen.getByTestId("space-pending-input-popover");
+      expect(popover.style.bottom).toBe("300px");
+      expect(popover.style.maxHeight).toContain("100vh - 300px");
+      expect(popover.style.maxHeight).toContain("safe-area-inset-top");
+    } finally {
+      vi.mocked(useIOSNativeKeyboardInset).mockReturnValue(0);
+    }
+  });
+
+  it("answers a tap on an option's text, not only on its radio", async () => {
+    renderPopover(questionItems("eli_q"));
     await waitUntilArmed();
-    press(approveButton);
-    await waitFor(() => expect(sessionsApi.approve).toHaveBeenCalledTimes(1));
+
+    const optionText = screen.getByText("Vue");
+    fireEvent.pointerDown(optionText);
+    fireEvent.pointerUp(optionText);
+    fireEvent.click(optionText, { detail: 1 });
+
+    expect(screen.getByLabelText(/^Vue/)).toBeChecked();
   });
 
   it("doesn't count a press that went down before it armed and came up after", async () => {
@@ -210,34 +303,6 @@ describe("SpacePendingInputPopover", () => {
   });
 
   it("re-arms on any change inside it: Next turning into Submit, a late card, a resize", async () => {
-    const question = (id: string) =>
-      collectInboxItems([
-        {
-          row: conversation(),
-          pendingElicitations: [
-            {
-              elicitation_id: id,
-              params: {
-                message: "Pick two",
-                mode: "form",
-                requested_schema: {},
-                ask_user_question: {
-                  questions: [
-                    {
-                      question: "Which framework?",
-                      options: [{ label: "React" }, { label: "Vue" }],
-                    },
-                    {
-                      question: "Which bundler?",
-                      options: [{ label: "Vite" }, { label: "esbuild" }],
-                    },
-                  ],
-                },
-              },
-            },
-          ],
-        },
-      ]);
     const resized: (() => void)[] = [];
     vi.stubGlobal(
       "ResizeObserver",
@@ -253,7 +318,7 @@ describe("SpacePendingInputPopover", () => {
       // A late card: opened while the prompts load, armed, then the card arrives.
       const { setItems } = renderPopover([]);
       await waitUntilArmed();
-      setItems(question("eli_q"));
+      setItems(questionItems("eli_q"));
       // The DOM change is seen as it settles.
       await waitFor(() => expect(armed()).toBe(false));
       await waitUntilArmed();

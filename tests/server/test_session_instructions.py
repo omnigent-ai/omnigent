@@ -96,8 +96,11 @@ async def test_without_a_provider_the_init_message_is_unchanged(register: _Regis
     payload = build_runner_session_init_payload(_conversation(), server_version="1.0")
     envelope = payload[SESSION_INIT_PAYLOAD_KEY]
     assert isinstance(envelope, dict)
-    # The envelope has every field except session_instructions.
-    assert set(envelope) == set(RunnerSessionInitEnvelope.model_fields) - {"session_instructions"}
+    # The envelope has every field except the ones server-side helpers add later.
+    assert set(envelope) == set(RunnerSessionInitEnvelope.model_fields) - {
+        "session_instructions",
+        "execution_source",
+    }
     original = json.dumps(payload)
 
     # A semaphore with no free slot would make the call wait if it tried to take one.

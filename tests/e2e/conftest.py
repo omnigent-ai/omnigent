@@ -743,6 +743,8 @@ def live_server(
         "--artifact-location",
         str(artifact_dir),
     ]
+    if request.config.getoption("--two-process-server"):
+        server_args.append("--two-process")
     if using_mock_llm and mock_llm_server_url is not None:
         server_cfg = tmp_path_factory.mktemp("e2e_server_cfg") / "server.yaml"
         server_cfg.write_text(
