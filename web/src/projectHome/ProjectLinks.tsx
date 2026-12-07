@@ -17,7 +17,7 @@ import {
   updateProjectLink,
   type ProjectFile,
 } from "@/lib/factoryApi";
-import { FileError, refreshProjectFileLists } from "./ProjectFiles";
+import { FileError, fileReadDenied, refreshProjectFileLists } from "./ProjectFiles";
 import { ApiError } from "@/lib/sessionsApi";
 
 const UNAVAILABLE_MESSAGE = "Saved links are not available on this server. Uploads still work.";
@@ -94,12 +94,14 @@ export function ProjectLinkForm({
   folder,
   file,
   onDone,
+  onReadDenied,
 }: {
   projectId: string;
   ticketId?: string;
   folder?: string;
   file?: ProjectFile;
   onDone: () => void;
+  onReadDenied?: () => Promise<unknown>;
 }) {
   const [title, setTitle] = useState(file?.title ?? "");
   const [url, setUrl] = useState(file?.link_url ?? "");
@@ -121,6 +123,7 @@ export function ProjectLinkForm({
       onDone();
     },
     onError: (error) => {
+      if (file && fileReadDenied(error)) void onReadDenied?.();
       if (!file && error instanceof ApiError && [405, 501].includes(error.status)) {
         client.setQueryData(factoryKeys.savedLinksAvailable(projectId), false);
       }

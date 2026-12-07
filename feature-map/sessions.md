@@ -270,7 +270,7 @@ the header menu), and each place is a separate entry point.
   and revoking Editor access. The server refuses levels its sharing mode
   disallows (`tests/server/routes/test_factory_routes.py`).
   **Files**, immediately after **Team** (`?view=files`), opens a closable panel
-  beside the board, with a loaded-file count, Upload, New folder and folder
+  beside the board, with a loaded-file count, Upload, Save link, New folder and folder
   navigation. Narrow screens cover the board while keeping it mounted; closing
   Files restores the same board context. Ticket detail
   lists its attachment history, including unavailable deleted files. Viewers
@@ -284,6 +284,18 @@ the header menu), and each place is a separate entry point.
   Older ticket servers without file routes keep usable tickets and show a
   Files-unavailable state; Factory-off links show no files or attachments
   and make no Factory requests (`web/src/projectHome/ProjectFilesView.test.tsx`).
+  Editors choose **Save link** in Files or Ticket → Attachments to save an
+  HTTP(S) document/app destination with a title and optional description.
+  Files uses the current folder; Attachments associates the link with that ticket.
+  Viewers use **Open link** to open the destination explicitly in another tab;
+  Editors also get **Edit link**, move and delete. Links have no downloaded
+  content or in-app discussion preview; the generic file-comment API remains
+  compatible. A refused edit refetches the record and hides stale details if
+  read access is also refused. Other failed saves retain the draft, and a late save
+  cannot close a newer reopened draft. On an older server, a link-create
+  405/501 disables only Save link across both surfaces while uploads remain
+  available. The same component suite covers these states; destination safety
+  is covered by `web/src/lib/projectLinkUrl.test.ts`.
 - `factory-ticket-pull-requests`: a ticket lists the pull requests its comments
   and edits added as outputs. Editors can choose **Attach PR** in this section's
   header, even when it is empty, enter a URL, then **Attach** or **Cancel**.
@@ -730,6 +742,12 @@ the header menu), and each place is a separate entry point.
   the new-session composer opened from Files return to that folder on close;
   choosing **Files** dismisses the composer. Ticket attachments use the same
   preview and retain an unavailable history row after their file is deleted.
+  In Files or Ticket → Attachments, choose **Save link**, enter a title and
+  absolute HTTP(S) URL, then save. Open the record and choose **Open link**;
+  Editors can choose **Edit link** to update it. Viewers see opening only.
+  Links do not preview destination contents or discussions in the app.
+  If an older server refuses link creation, the draft stays and Save link is
+  disabled in both places; Upload and Upload file remain available.
   On desktop personal project boards, dismiss the
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the

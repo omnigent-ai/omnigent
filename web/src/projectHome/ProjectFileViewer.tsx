@@ -36,7 +36,7 @@ import { classifyImage, loadImageSource, mimeEssence } from "@/lib/imageSource";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { ApiError } from "@/lib/sessionsApi";
-import { parseHttpUrl } from "@/lib/openLinkInApp";
+import { safeProjectLinkUrl } from "@/lib/projectLinkUrl";
 import { decodePdfAnchor, displayAnchorContent } from "@/shell/pdfCommentHelpers";
 import type { ActiveSelection } from "@/shell/codeViewerHelpers";
 import { FileError, FilePages, fileReadDenied, refreshProjectFileLists } from "./ProjectFiles";
@@ -346,18 +346,7 @@ function FileBody({
   );
   const renderPreview = () => {
     if (isLink) {
-      const destination = file.link_url;
-      const parsed = destination ? parseHttpUrl(destination) : null;
-      const safe =
-        destination &&
-        parsed &&
-        !parsed.username &&
-        !parsed.password &&
-        /^https?:\/\//i.test(destination) &&
-        !/[\s\\]/.test(destination) &&
-        !Array.from(destination).some(
-          (character) => character.charCodeAt(0) < 32 || character.charCodeAt(0) === 127,
-        );
+      const destination = safeProjectLinkUrl(file.link_url);
       return (
         <div className="space-y-4">
           {canEdit && editingLink ? (
@@ -365,10 +354,11 @@ function FileBody({
               projectId={projectId}
               file={file}
               onDone={() => setEditingLink(false)}
+              onReadDenied={onReadDenied}
             />
           ) : (
             <>
-              {safe ? (
+              {destination ? (
                 <a
                   href={destination}
                   target="_blank"

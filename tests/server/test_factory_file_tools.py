@@ -130,6 +130,21 @@ async def test_file_tools_have_native_names_and_take_their_levels(
         assert failed != may_save, (level, output)
         if not may_save:
             assert "Editor" in output, output
+
+        failed, output = await _call(
+            client,
+            agent,
+            "link_update",
+            file_id=link["id"],
+            title="Updated document",
+            link_url=query_url,
+            parse_json=False,
+        )
+        assert failed != may_save, (level, output)
+        if may_save:
+            assert json.loads(_fenced(output))["title"] == "Updated document", output
+        else:
+            assert "Editor" in output, output
         failed, output = await _call(
             client,
             agent,

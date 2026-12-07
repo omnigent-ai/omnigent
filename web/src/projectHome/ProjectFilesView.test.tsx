@@ -1436,6 +1436,64 @@ it("opens and edits saved links without content or comment requests", async () =
   await waitFor(() =>
     expect(updated).toEqual({ title: "Revised title", link_url: saved.link_url, description: "" }),
   );
+  expect(await screen.findByRole("heading", { name: "Revised title" })).toBeInTheDocument();
+  expect(screen.queryByLabelText("Title")).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Edit link" })).toBeInTheDocument();
+});
+
+it.each([
+  [401, true],
+  [403, true],
+  [404, true],
+  [403, false],
+] as const)("refetches a denied link edit (%s, read denied: %s)", async (status, readDenied) => {
+  const saved = { ...file, type: "link", link_url: "https://example.com/doc" };
+  let denied = false;
+  let reads = 0;
+  serve((path, init) => {
+    if (path === `${base}/files/file/link` && init?.method === "PATCH") {
+      denied = true;
+      return json({ error: { code: "forbidden", message: "Edit refused" } }, status);
+    }
+    if (path === `${base}/files/file`) {
+      reads++;
+      return denied && readDenied
+        ? json({ error: { code: "not_found", message: "File unavailable" } }, status)
+        : json(saved);
+    }
+    return undefined;
+  });
+  const client = show(
+    <ProjectFileViewer
+      projectId="project"
+      fileId="file"
+      level={LEVEL_EDIT}
+      onClose={vi.fn()}
+      onDeleted={vi.fn()}
+    />,
+  );
+  expect(await screen.findByRole("link", { name: /Open link:/ })).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Edit link" }));
+  fireEvent.change(screen.getByLabelText("Title"), { target: { value: "Pending edit" } });
+  fireEvent.click(screen.getByRole("button", { name: "Save link" }));
+  await waitFor(() => {
+    expect(reads).toBe(2);
+    expect(client.isFetching()).toBe(0);
+  });
+  if (!readDenied) {
+    expect(screen.getByLabelText("Title")).toHaveValue("Pending edit");
+    expect(screen.getByRole("alert")).toHaveTextContent("Edit refused");
+    return;
+  }
+  expect(await screen.findByRole("heading", { name: "File" })).toBeInTheDocument();
+  expect(screen.queryByLabelText("Title")).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", { name: /Open link:/ })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Move" })).not.toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: "Delete file…" })).not.toBeInTheDocument();
+  denied = false;
+  fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+  expect(await screen.findByRole("link", { name: /Open link:/ })).toBeInTheDocument();
+  expect(screen.queryByLabelText("Title")).not.toBeInTheDocument();
 });
 
 it("keeps saved links read-only for viewers and refuses unsafe stored destinations", async () => {
