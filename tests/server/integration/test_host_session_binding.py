@@ -3926,9 +3926,11 @@ def _resumable_managed_wake_config() -> ManagedSandboxDeployment:
     )
 
 
+@pytest.mark.parametrize("bound_runner", ["runner_owning_replica", "runner_relaunched"])
 async def test_wake_on_the_owning_replica_launches_the_runner_before_ready(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    bound_runner: str,
 ) -> None:
     """When this replica holds the woken host's tunnel, the wake launches a runner, then ready."""
     from omnigent.server.routes import sessions as sessions_module
@@ -3952,8 +3954,9 @@ async def test_wake_on_the_owning_replica_launches_the_runner_before_ready(
         return sessions_module._HostLaunchAttempt(runner_id="runner_owning_replica")
 
     class _TunnelRegistry:
-        async def wait_for_runner(self, _runner_id: str, *, timeout_s: float) -> object:
+        async def wait_for_runner(self, runner_id: str, *, timeout_s: float) -> object:
             del timeout_s
+            assert runner_id == bound_runner
             return object()
 
     def _record_stage(
@@ -3970,7 +3973,12 @@ async def test_wake_on_the_owning_replica_launches_the_runner_before_ready(
         conv=conv,  # type: ignore[arg-type]
         sandbox_config=config,
         tracker=tracker,
-        conversation_store=SimpleNamespace(get_conversation=lambda _session_id: conv),  # type: ignore[arg-type]
+        conversation_store=SimpleNamespace(
+            get_conversation=lambda _sid: conv,
+            get_profile_host_binding=lambda _sid: SimpleNamespace(
+                host_id=conv.host_id, runner_id=bound_runner
+            ),
+        ),
         host_store=host_store,
         host_registry=SimpleNamespace(get=lambda _host_id: object()),  # type: ignore[arg-type]
         tunnel_registry=_TunnelRegistry(),  # type: ignore[arg-type]
@@ -4036,7 +4044,12 @@ async def test_managed_wake_fails_when_runner_never_reconnects(
             )
         ),
         tracker=tracker,
-        conversation_store=SimpleNamespace(get_conversation=lambda _sid: conv),
+        conversation_store=SimpleNamespace(
+            get_conversation=lambda _sid: conv,
+            get_profile_host_binding=lambda _sid: SimpleNamespace(
+                host_id=conv.host_id, runner_id="runner_never_connects"
+            ),
+        ),
         host_store=SimpleNamespace(),
         host_registry=_HostRegistry(),  # type: ignore[arg-type]
         tunnel_registry=_TunnelRegistry(),  # type: ignore[arg-type]
@@ -4115,7 +4128,12 @@ async def test_managed_wake_waits_longer_for_a_runner_the_host_spawned(
             )
         ),
         tracker=tracker,
-        conversation_store=SimpleNamespace(get_conversation=lambda _sid: conv),
+        conversation_store=SimpleNamespace(
+            get_conversation=lambda _sid: conv,
+            get_profile_host_binding=lambda _sid: SimpleNamespace(
+                host_id=conv.host_id, runner_id="runner_slow_handshake"
+            ),
+        ),
         host_store=SimpleNamespace(),
         host_registry=_HostRegistry(),  # type: ignore[arg-type]
         tunnel_registry=_TunnelRegistry(),  # type: ignore[arg-type]
@@ -4224,9 +4242,11 @@ async def test_managed_launch_fails_when_runner_never_connects(
         assert fake.terminated == [actual_id]
 
 
+@pytest.mark.parametrize("already_replaced", [False, True])
 async def test_managed_launch_waits_for_runner_a_message_relaunched(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    already_replaced: bool,
 ) -> None:
     """A message that replaces a slow first runner leaves the fresh sandbox serving it."""
     from omnigent.server.managed_hosts import launch_managed_host
@@ -4263,7 +4283,9 @@ async def test_managed_launch_waits_for_runner_a_message_relaunched(
     timeouts: list[float] = []
 
     async def _launch_runner(launched: Conversation, *_args: object, **_kwargs: object) -> object:
-        conversations.replace_runner_id(launched.id, "runner_slow_first")
+        conversations.replace_runner_id(
+            launched.id, "runner_message_relaunch" if already_replaced else "runner_slow_first"
+        )
         return sessions_module._HostLaunchAttempt(runner_id="runner_slow_first")
 
     class _HostRegistry:
@@ -4299,9 +4321,13 @@ async def test_managed_launch_waits_for_runner_a_message_relaunched(
         tunnel_registry=_TunnelRegistry(),  # type: ignore[arg-type]
     )
 
-    assert awaited == ["runner_slow_first", "runner_message_relaunch"]
+    assert awaited == (
+        ["runner_message_relaunch"]
+        if already_replaced
+        else ["runner_slow_first", "runner_message_relaunch"]
+    )
     # The replacement may still be booting; the launch waits as long as its message does.
-    assert timeouts[1] >= routes_events._relaunch_connect_timeout_s(acknowledged=True)
+    assert timeouts[-1] >= routes_events._relaunch_connect_timeout_s(acknowledged=True)
     assert launch.settled.is_set()
     assert launch.error is None
     assert stages[-1] == ("ready", None)
@@ -4458,7 +4484,7 @@ async def test_managed_runner_wait_does_not_follow_a_binding_it_cannot_serve(
 
     assert connected is False
     assert awaited == ["runner_launched"]
-    assert reads == ["session_1"]
+    assert reads == ["session_1"] * (1 if binding == "read_past_deadline" else 2)
 
 
 async def test_managed_runner_wait_follows_a_relaunch_at_once() -> None:
@@ -4500,10 +4526,11 @@ async def test_managed_runner_wait_follows_a_relaunch_at_once() -> None:
     await asyncio.wait_for(waiting.wait(), timeout=5)
     bound.runner_id = "runner_relaunched"
     # A relaunch for another session leaves this wait alone: it never re-reads the binding.
+    signals = helpers_module._runner_rebind_waiters.get("session_1")
+    assert signals
     helpers_module._notify_runner_rebound("session_2")
-    await asyncio.sleep(0.05)
-    assert not wait.done()
-    assert reads == []
+    assert not any(signal.is_set() for signal in signals)
+    assert reads == ["session_1"]
 
     helpers_module._notify_runner_rebound("session_1")
 

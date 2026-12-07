@@ -7742,7 +7742,8 @@ async def _wait_for_managed_runner_tunnel(
     :param settle_failure: Publish and settle a timeout immediately. Callers
         with rollback work can defer settlement until cleanup finishes.
     :param conversation_store: Store to re-read the session's runner binding
-        from after a timeout, or ``None`` to wait only for *runner_id*.
+        from at startup, on a rebind, or after a timeout. Pass ``None`` to wait
+        only for *runner_id*.
     :param host_id: Host the runner was launched on. A binding to any other
         host is not followed.
     :param acknowledged: Whether the host confirmed it spawned *runner_id*. A
@@ -7780,9 +7781,26 @@ async def _wait_for_managed_runner_tunnel(
         return bound.runner_id
 
     with _runner_rebind_signal(session_id) as rebound:
+        awaited_runner_ids.add(runner_id)
+        replacement = await replacement_runner_id()
         while True:
+            if replacement is not None:
+                _logger.info(
+                    "Managed runner %s was replaced by %s for session %s; "
+                    "waiting for the replacement",
+                    runner_id,
+                    replacement,
+                    session_id,
+                    extra={"session_id": session_id},
+                )
+                runner_id = replacement
+                connect_timeout_s = min(
+                    _facade._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S
+                    * _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
+                    follow_deadline - time.monotonic(),
+                )
             awaited_runner_ids.add(runner_id)
-            replacement: str | None = None
+            replacement = None
             connect = asyncio.ensure_future(
                 tunnel_registry.wait_for_runner(runner_id, timeout_s=connect_timeout_s)
             )
@@ -7809,20 +7827,6 @@ async def _wait_for_managed_runner_tunnel(
                 replacement = await replacement_runner_id()
             if replacement is None:
                 break
-            _logger.info(
-                "Managed runner %s was replaced by %s for session %s; waiting for the replacement",
-                runner_id,
-                replacement,
-                session_id,
-                extra={"session_id": session_id},
-            )
-            runner_id = replacement
-            # The message that relaunched it waits this long for a confirmed spawn.
-            connect_timeout_s = min(
-                _facade._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S
-                * _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
-                follow_deadline - time.monotonic(),
-            )
     _logger.error(
         "Managed runner connection timed out",
         extra=debug_event(
