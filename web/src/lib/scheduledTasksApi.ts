@@ -811,12 +811,13 @@ function isFactoryManagerPrompt(prompt: string | undefined): boolean {
  * Update mutable fields of a task (pause/reactivate/rename/reschedule). Only
  * the keys present in `input` are sent, matching the server's
  * `exclude_unset` semantics. The saved task identifies manager resets whose
- * PATCH omits the prompt.
+ * PATCH omits the prompt. Certified retries require the resolved Factory feature.
  */
 export async function updateScheduledTask(
   id: string,
   input: UpdateScheduledTaskInput,
   currentTask?: Pick<ScheduledTask, "prompt">,
+  factoryEnabled = false,
 ): Promise<ScheduledTask> {
   const body: Record<string, unknown> = {};
   if (input.name !== undefined) body.name = input.name;
@@ -842,9 +843,10 @@ export async function updateScheduledTask(
   if (input.workflowId !== undefined) body.workflow_id = input.workflowId;
   if (input.workflowDetails !== undefined) body.workflow_details = input.workflowDetails;
   if (input.projectId !== undefined) body.project_id = input.projectId;
-  const fetchUpdate = isFactoryManagerPrompt(input.prompt ?? currentTask?.prompt)
-    ? managerSetupFetch
-    : authenticatedFetch;
+  const fetchUpdate =
+    factoryEnabled && isFactoryManagerPrompt(input.prompt ?? currentTask?.prompt)
+      ? managerSetupFetch
+      : authenticatedFetch;
   const res = await fetchUpdate(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },

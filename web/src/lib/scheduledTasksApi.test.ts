@@ -527,10 +527,15 @@ describe("updateScheduledTask", () => {
     ["explicit host uncertified", [undefined], false, false],
     ["ordinary host edit", [undefined], true, false],
     ["ordinary host edit clears manager", [undefined], true, false],
+    ["factory off marker", [undefined], true, false],
   ] as const)(
     "routes a scheduled task edit with bounded retries (%s)",
     async (scenario, refusals, succeeds, replaySafe) => {
-      if (scenario === "explicit host uncertified" || scenario.startsWith("ordinary host edit")) {
+      if (
+        scenario === "explicit host uncertified" ||
+        scenario.startsWith("ordinary host edit") ||
+        scenario === "factory off marker"
+      ) {
         // Real routing must not replay before the manager wrapper checks certification.
         setOmnigentHostConfig({ fetcher: fetchMock, analytics });
       }
@@ -552,9 +557,14 @@ describe("updateScheduledTask", () => {
         );
       }
       fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
-      const ordinary = scenario.startsWith("ordinary host edit");
+      const factoryOff = scenario === "factory off marker";
+      const ordinary = scenario.startsWith("ordinary host edit") || factoryOff;
       const clearsManager = scenario === "ordinary host edit clears manager";
-      const host = clearsManager ? "ordinary-replaced-host" : "ordinary-edit-host";
+      const host = factoryOff
+        ? "factory-off-marker-host"
+        : clearsManager
+          ? "ordinary-replaced-host"
+          : "ordinary-edit-host";
       const resetting = updateScheduledTask(
         "st_1",
         ordinary
@@ -568,9 +578,12 @@ describe("updateScheduledTask", () => {
               ...(scenario === "named" ? { prompt: factoryManager.prompt } : {}),
               ...(scenario === "explicit host uncertified" ? { hostId: "chosen-host" } : {}),
             },
-        scenario === "ordinary task" || (ordinary && !clearsManager) || scenario === "named"
+        scenario === "ordinary task" ||
+          (ordinary && !clearsManager && !factoryOff) ||
+          scenario === "named"
           ? undefined
           : factoryManager,
+        !factoryOff,
       );
       if (ordinary) {
         // Flags-off ordinary edits keep main's keyless recovery and original PATCH body.
