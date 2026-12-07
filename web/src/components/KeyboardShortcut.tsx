@@ -52,6 +52,8 @@ export const COMMAND_PALETTE_KEYS = shortcutKeys("palette.commands");
 export const SIDEBAR_TOGGLE_KEYS = shortcutKeys("sidebar.left", { native: false });
 export const RIGHT_SIDEBAR_TOGGLE_KEYS = shortcutKeys("sidebar.right", { native: false });
 export const SETTINGS_KEYS = shortcutKeys("settings.open", { desktopMenu: false });
+/** Desktop shell only: View → Open in Browser (CmdOrCtrl+Alt+X in electron/src/main.js). */
+export const OPEN_IN_BROWSER_KEYS = [MOD_KEY, ALT_KEY, "X"] as const;
 
 /** A chord as plain text for native `title` tooltips: "⌘R" on macOS, "Ctrl+R" elsewhere. */
 export function shortcutText(keys: readonly string[]): string {

@@ -564,6 +564,16 @@ const APP_BINDINGS = {
     // A browser tab keeps its own Back and Forward.
     shownWhen: (context) => context.electron,
   },
+  "browser.openPage": {
+    handler: elsewhere(
+      "The desktop app's View menu item, which opens the page in the system browser.",
+    ),
+    group: "navigation",
+    label: "Open in browser",
+    chords: () => [],
+    menuChords: () => [{ mod: true, alt: true, code: "KeyX" }],
+    shownWhen: (context) => context.electron,
+  },
   "session.number": {
     handler: app("hooks/useSessionNumberHotkeys.ts"),
     group: "navigation",

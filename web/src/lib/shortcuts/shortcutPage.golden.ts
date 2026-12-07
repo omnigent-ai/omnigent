@@ -108,6 +108,7 @@ export const GOLDEN_ROWS: readonly GoldenRow[] = [
   /* 67 */ row("Previous session", "⌃ ⇧ Tab", "Ctrl ⇧ Tab"),
   /* 68 */ row("Next session", "⌃ ⌥ ⇧ ↓", "Ctrl Alt ⇧ ↓"),
   /* 69 */ row("Previous session", "⌃ ⌥ ⇧ ↑", "Ctrl Alt ⇧ ↑"),
+  /* 70 */ row("Open in browser", "⌘ ⌥ X", "Ctrl Alt X"),
 ];
 
 /**
@@ -169,12 +170,12 @@ export const GOLDEN_GROUPS: Record<string, GoldenGroup | null> = {
   },
   "Navigation: -": { title: "Navigation", rows: [23] },
   "Navigation: native": { title: "Navigation", rows: [33] },
-  "Navigation: electron": { title: "Navigation", rows: [36, 37, 38, 23] },
-  "Navigation: electron+native": { title: "Navigation", rows: [36, 37, 38, 33] },
+  "Navigation: electron": { title: "Navigation", rows: [36, 37, 38, 70, 23] },
+  "Navigation: electron+native": { title: "Navigation", rows: [36, 37, 38, 70, 33] },
   "Navigation: quickPick": { title: "Navigation", rows: [23] },
   "Navigation: native+quickPick": { title: "Navigation", rows: [33] },
-  "Navigation: electron+quickPick": { title: "Navigation", rows: [68, 69, 37, 38, 23] },
-  "Navigation: electron+native+quickPick": { title: "Navigation", rows: [66, 67, 37, 38, 33] },
+  "Navigation: electron+quickPick": { title: "Navigation", rows: [68, 69, 37, 38, 70, 23] },
+  "Navigation: electron+native+quickPick": { title: "Navigation", rows: [66, 67, 37, 38, 70, 33] },
   "View: -": { title: "View", rows: [24, 25, 26, 27, 28, 63] },
   "View: native": { title: "View", rows: [24, 34, 35, 27, 28, 63] },
   "View: browser": { title: "View", rows: [24, 25, 26, 27, 28, 63] },
