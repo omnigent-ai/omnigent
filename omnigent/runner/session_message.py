@@ -102,7 +102,10 @@ async def execute_message_tool(
     async def send(timeout: float) -> httpx.Response:
         path = f"/v1/sessions/{target}/events"
         payload = {"type": "session_message", "data": {"message": message}}
-        headers = {ORCHESTRATION_SOURCE_HEADER: source_id}
+        headers = {
+            ORCHESTRATION_SOURCE_HEADER: source_id,
+            "x-omnigent-hold-when-host-offline": "on",
+        }
         assert client is not None
         response = await client.post(path, headers=headers, json=payload, timeout=timeout)
         if response.status_code in (429, 503):

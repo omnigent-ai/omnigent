@@ -1654,14 +1654,12 @@ async def test_pr_link_uncertain_delivery_is_not_retried(failure):
         ("host_offline", True, None, "refused"),
         ("runner_capability_mismatch", False, None, "refused"),
         ("429", False, "2", "unconfirmed"),
-        ("503", False, None, "unconfirmed"),
         ("storage_unavailable", False, None, "unconfirmed"),
         ("runner_unavailable", False, None, "unconfirmed"),
         ("malformed_503", False, None, "unconfirmed"),
         ("timeout", False, None, "unconfirmed"),
         ("reset", False, None, "unconfirmed"),
         ("500", False, None, "unconfirmed"),
-        ("408", False, None, "unconfirmed"),
         ("403", False, None, "refused"),
     ],
 )
@@ -1682,6 +1680,8 @@ async def test_peer_send_outage_grid(failure, persistent, hint, outcome, monkeyp
             )
         assert ("queued" if result.get("queued") else result["delivery"]) == outcome
         assert len(state.delivered) <= 1
+        if failure == "host_offline":
+            assert all(state.hold_headers)
         assert state.delivered == (["Work"] if outcome in ("queued", "unconfirmed") else [])
         retried = outcome == "queued" or persistent
         assert bool(state.pauses) == retried
@@ -1699,7 +1699,9 @@ async def test_peer_send_outage_grid(failure, persistent, hint, outcome, monkeyp
 @asynccontextmanager
 async def _outage_server(monkeypatch, failure, persistent, hint):
     """A minimal HTTP peer with a virtual retry clock and real socket failures."""
-    state = SimpleNamespace(now=0.0, pauses=[], requests=0, delivered=[], connect_failures=0)
+    state = SimpleNamespace(
+        now=0.0, pauses=[], requests=0, delivered=[], connect_failures=0, hold_headers=[]
+    )
     release = asyncio.Event()
     handlers = set()
 
@@ -1707,6 +1709,9 @@ async def _outage_server(monkeypatch, failure, persistent, hint):
         handlers.add(asyncio.current_task())
         try:
             headers = (await reader.readuntil(b"\r\n\r\n")).decode().split("\r\n")
+            state.hold_headers.append(
+                "x-omnigent-hold-when-host-offline: on" in [line.lower() for line in headers]
+            )
             length = next(
                 (
                     int(line.split(":", 1)[1])

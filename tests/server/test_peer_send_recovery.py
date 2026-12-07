@@ -14,6 +14,7 @@ from omnigent.server.routes.sessions.routes_events import register_events_routes
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from omnigent.util import http_retry
 
 
 async def test_persisted_peer_send_is_accepted_once(auth_app, db_uri):
@@ -94,7 +95,6 @@ async def test_pre_save_route_refusals_store_no_input(
     from uuid import uuid4
 
     from omnigent._wrapper_labels import CODEX_NATIVE_WRAPPER_VALUE, WRAPPER_LABEL_KEY
-    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
     from omnigent.server.routes import sessions
     from omnigent.stores.host_store import HostStore
     from tests.server.helpers import build_agent_bundle, register_test_runner
@@ -108,9 +108,22 @@ async def test_pre_save_route_refusals_store_no_input(
     permissions.grant(owner, source.id, LEVEL_OWNER)
     previous = get_runner_client()
     set_runner_client(None)
+    app = auth_app
+    if code == "host_offline":
+        app = FastAPI(exception_handlers=auth_app.exception_handlers)
+        app.state = auth_app.state
+        router = APIRouter(prefix="/v1")
+        register_events_routes(
+            router,
+            conversation_store=conversations,
+            agent_store=SqlAlchemyAgentStore(db_uri),
+            permission_store=permissions,
+            auth_provider=UnifiedAuthProvider(source="header"),
+        )
+        app.include_router(router)
     try:
         async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=auth_app),
+            transport=httpx.ASGITransport(app=app),
             base_url="http://server",
             headers={"X-Forwarded-Email": owner, RUNNER_TUNNEL_TOKEN_HEADER: token},
         ) as client:
@@ -152,36 +165,84 @@ async def test_pre_save_route_refusals_store_no_input(
                 assert target is not None
                 register_test_runner(auth_app, "old-peer-runner", owner=owner)
                 conversations.set_runner_id(target.id, "old-peer-runner")
+            responses = []
+
+            async def record(response):
+                await response.aread()
+                responses.append(response)
+
+            client.event_hooks["response"] = [record]
+            message = "Recover this task after the host reconnects"
             if code == "runner_capability_mismatch":
-                responses = []
-
-                async def record(response):
-                    await response.aread()
-                    responses.append(response)
-
-                client.event_hooks["response"] = [record]
                 result = json.loads(
                     await execute_message_tool(
-                        {"session_id": target.id, "message": "Do not save this yet"},
-                        client,
-                        source.id,
+                        {"session_id": target.id, "message": message}, client, source.id
                     )
                 )
                 assert result["delivery"] == "refused"
                 assert "TCP egress support" in result["detail"]
                 [response] = responses
+                assert conversations.list_items(target.id).data == []
             else:
-                response = await client.post(
-                    f"/v1/sessions/{target.id}/events",
-                    headers={
-                        ORCHESTRATION_SOURCE_HEADER: source.id,
-                        "x-omnigent-hold-when-host-offline": "on",
-                    },
-                    json={"type": "session_message", "data": {"message": "Do not save this yet"}},
-                )
+                # Exercise the wire contract, recovery backoff, and native transcript boundary.
+                delivered = []
+                pauses = []
+                clock = [0.0]
+
+                async def native_runner(request):
+                    if request.url.path.endswith("/events"):
+                        event = json.loads(request.content)
+                        delivered.append(event)
+                        async with httpx.AsyncClient(
+                            transport=httpx.ASGITransport(app=app),
+                            base_url="http://server",
+                            headers={"X-Forwarded-Email": owner},
+                        ) as transcript:
+                            mirrored = await transcript.post(
+                                f"/v1/sessions/{target.id}/events",
+                                json={
+                                    "type": "external_conversation_item",
+                                    "data": {
+                                        "item_type": "message",
+                                        "item_data": {
+                                            "role": "user",
+                                            "content": event["content"],
+                                        },
+                                        "response_id": "resp_recovered_peer",
+                                    },
+                                },
+                            )
+                        assert mirrored.status_code == 202, mirrored.text
+                    return httpx.Response(202, json={})
+
+                async with httpx.AsyncClient(
+                    transport=httpx.MockTransport(native_runner), base_url="http://runner"
+                ) as runner:
+
+                    async def recover(seconds):
+                        assert responses[-1].json()["error"]["code"] == "host_offline"
+                        assert conversations.list_items(target.id).data == []
+                        pauses.append(seconds)
+                        clock[0] += seconds
+                        hosts.upsert_on_connect(host_id, "offline-peer-host", owner)
+                        set_runner_client(runner)
+
+                    monkeypatch.setattr(http_retry, "_clock", lambda: clock[0])
+                    monkeypatch.setattr(http_retry, "_sleep", recover)
+                    result = json.loads(
+                        await execute_message_tool(
+                            {"session_id": target.id, "message": message}, client, source.id
+                        )
+                    )
+                assert result.get("queued") is True, result
+                assert [entry.status_code for entry in responses] == [503, 202]
+                assert len(pauses) == len(delivered) == 1
+                [item] = conversations.list_items(target.id).data
+                assert item.type == "message" and item.data.role == "user"
+                assert message in item.data.content[0]["text"]
+                response = responses[0]
             assert response.status_code == 503, response.text
             assert response.json()["error"]["code"] == code, response.text
-            assert conversations.list_items(target.id).data == []
     finally:
         set_runner_client(previous)
         if code == "runner_capability_mismatch":
