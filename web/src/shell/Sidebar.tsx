@@ -1234,7 +1234,11 @@ function SidebarImpl({
     () => pinnedFamilyRows.filter(isPinOrderUnit),
     [pinnedFamilyRows],
   );
-  const pinnedFilterHonored = pinnedData?.filterHonored ?? false;
+  // A partial pinned result (one scope failed — see `fetchPinnedConversations`)
+  // must not trigger the one-time localStorage migration or pin reorder: both
+  // act on the full pin set, which is still missing a scope. The query keeps
+  // refetching while partial, so these re-enable once it completes.
+  const pinnedFilterHonored = (pinnedData?.filterHonored ?? false) && !pinnedData?.partial;
   // Membership is the union of the server's pinned rows and any pins still in
   // the legacy localStorage key — so a not-yet-migrated pin (server too old, or
   // a migration write that hasn't landed) keeps showing in the Pinned section

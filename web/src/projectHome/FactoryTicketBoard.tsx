@@ -527,6 +527,7 @@ function FactoryProjectHome({
                 ticketId={ticketId}
                 stages={stages}
                 canEdit={canEditBoard(level)}
+                ownerHandoffsAvailable={settings.data.ticket_owner_handoffs === true}
                 permissionLevel={level}
                 activityPaused={chatSessionId !== null}
                 onClose={closePanel}

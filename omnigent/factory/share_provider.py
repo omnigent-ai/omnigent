@@ -138,8 +138,34 @@ class SqlProjectShareProvider:
         if user_id is None:
             return None
         with self._session("select_project_share") as session:
-            row = session.get(SqlProjectShare, (current_workspace_id(), project.id, user_id))
-            return row.level if row is not None and row.level in GRANTABLE_LEVELS else None
+            return self._stored_level(session, project, user_id)
+
+    def level_in_transaction(
+        self, project: Project, user_id: str | None, *, session: Session
+    ) -> int | None:
+        """Check a locked project's opt-in and grant on the caller's write connection."""
+        if project.user_id == user_id:
+            return LEVEL_MANAGE
+        if (
+            user_id is None
+            or factory_settings(project.config).get("enabled") is not True
+            or session.get(
+                SqlProjectIdentity, (current_workspace_id(), project.id, LEAD_IDENTITY_UUID)
+            )
+            is None
+        ):
+            return None
+        return self._stored_level(session, project, user_id)
+
+    @staticmethod
+    def _stored_level(session: Session, project: Project, user_id: str) -> int | None:
+        row = session.get(SqlProjectShare, (current_workspace_id(), project.id, user_id))
+        # MySQL may match another opaque identity under its default collation.
+        return (
+            row.level
+            if row is not None and row.user_id == user_id and row.level in GRANTABLE_LEVELS
+            else None
+        )
 
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         ids = _batch(project_ids)
