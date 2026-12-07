@@ -255,7 +255,7 @@ The server derives the value when it initializes the session on its runner, from
 
 A tool that gates an action on a supervised session should act only on `interactive`, and treat `automation`, `unknown` and a missing variable alike. The variable is a guardrail against acting in the wrong context, not an authorization boundary: an agent that can run shell commands can set it for the commands it runs. It also reports provenance only, not whether a person is watching the session at that moment.
 
-The value is fixed when a harness launches. When a `continue` automation picks an existing session whose harness is already running, that harness keeps the value it launched with until it relaunches; the session's later launches read `automation`, because once a run's prompt is delivered its label stays on the session.
+The value is fixed when a harness launches, from the provenance the server found when it last initialized the session on its runner. When a `continue` automation picks an existing session whose harness is already running, that harness keeps the value it launched with until it relaunches.
 
 ## Runs
 
