@@ -1563,14 +1563,18 @@ function TicketCommentCount({ ticket }: { ticket: ProjectTicket }) {
     fresh > 0
       ? `${total} ${total === 1 ? "comment" : "comments"}, ${fresh} new`
       : `${total} ${total === 1 ? "comment" : "comments"}`;
+  // Long threads show "99+"; hovering still gives the exact count.
+  const capped = total > 99;
   return (
     <span
       data-testid={fresh > 0 ? "ticket-new-activity" : undefined}
-      title={fresh > 0 ? `${fresh} new since you last opened this ticket` : undefined}
+      title={
+        capped ? label : fresh > 0 ? `${fresh} new since you last opened this ticket` : undefined
+      }
       aria-label={label}
       className={cn(
         // One step below the caption size, following the Appearance setting (`text-xs` is an alias).
-        "flex shrink-0 items-center gap-0.5 text-[length:calc(var(--text-sm)-1px)] tabular-nums",
+        "flex shrink-0 items-center gap-1 text-[length:calc(var(--text-sm)-1px)] tabular-nums",
         fresh > 0 && "font-semibold text-brand-accent",
       )}
     >
@@ -1583,7 +1587,7 @@ function TicketCommentCount({ ticket }: { ticket: ProjectTicket }) {
           />
         )}
       </span>
-      {total}
+      {capped ? "99+" : total}
     </span>
   );
 }
