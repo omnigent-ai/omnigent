@@ -4,6 +4,7 @@ import asyncio
 import io
 import json
 import tarfile
+import threading
 from pathlib import Path
 
 import httpx
@@ -152,6 +153,82 @@ def test_read_only_agent_bundle_is_redacted(
         tool_result = asyncio.run(download_via_tool())
         assert Path(str(tool_result["path"])).read_bytes() == response.content
         assert tool_result["redacted"] is (level == LEVEL_READ)
+    finally:
+        clear_engine_cache()
+
+
+@pytest.mark.asyncio
+async def test_slow_bundle_download_keeps_server_responsive_and_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A slow artifact read must not block unrelated HTTP work or bypass READ redaction."""
+    monkeypatch.setattr(routes_agent, "local_single_user_enabled", lambda: False)
+    uri = f"sqlite:///{tmp_path / 'slow-agent-bundle.db'}"
+    conversations = SqlAlchemyConversationStore(uri)
+    permissions = SqlAlchemyPermissionStore(uri)
+    agents = SqlAlchemyAgentStore(uri)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    agent = agents.create("c" * 32, "slow-bundle", "agents/slow-bundle.tar.gz")
+    secret = "SLOW_BUNDLE_PRIVATE_VALUE"
+    bundle = _source_bundle(agent.name, secret)
+    artifacts.put(agent.bundle_location, bundle)
+    conversation = conversations.create_conversation(agent_id=agent.id)
+    permissions.grant("reader@example.com", conversation.id, LEVEL_READ)
+
+    started = threading.Event()
+    release = threading.Event()
+    original_get = artifacts.get
+
+    def slow_get(key: str) -> bytes:
+        started.set()
+        if not release.wait(3):
+            raise TimeoutError("test did not release the slow artifact read")
+        return original_get(key)
+
+    monkeypatch.setattr(artifacts, "get", slow_get)
+    router = APIRouter()
+    register_agent_routes(
+        router,
+        conversation_store=conversations,
+        agent_store=agents,
+        artifact_store=artifacts,
+        auth_provider=UnifiedAuthProvider(source="header", local_single_user=False),
+        permission_store=permissions,
+    )
+    app = FastAPI()
+    app.include_router(router, prefix="/v1")
+
+    @app.get("/health")
+    async def health() -> dict[str, str]:
+        return {"status": "ok"}
+
+    transport = httpx.ASGITransport(app=app)
+    headers = {"X-Forwarded-Email": "reader@example.com"}
+    try:
+        async with httpx.AsyncClient(
+            transport=transport, base_url="http://testserver", headers=headers
+        ) as client:
+            timer = threading.Timer(1.0, release.set)
+            timer.start()
+            download = asyncio.create_task(
+                client.get(f"/v1/sessions/{conversation.id}/agent/contents")
+            )
+            try:
+                assert await asyncio.to_thread(started.wait, 2)
+                before = asyncio.get_running_loop().time()
+                health_response = await client.get("/health")
+                health_elapsed = asyncio.get_running_loop().time() - before
+                assert health_response.status_code == 200
+                assert health_elapsed < 0.25
+                release.set()
+                response = await asyncio.wait_for(download, 3)
+            finally:
+                release.set()
+                timer.cancel()
+
+        assert response.status_code == 200, response.text
+        assert response.headers["x-agent-bundle-redacted"] == "true"
+        assert secret.encode() not in response.content
     finally:
         clear_engine_cache()
 
