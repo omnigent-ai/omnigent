@@ -1395,6 +1395,7 @@ describe("Factory ticket board levels", () => {
     };
     let linked = false;
     let listingReads = 0;
+    let attachmentReads = 0;
     const page = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
     serve({
       owned: true,
@@ -1406,14 +1407,24 @@ describe("Factory ticket board levels", () => {
           listingReads += 1;
           return [200, page(linked ? [{ url: pullRequest }] : [])];
         }
+        if (path === `${ticketPath}/attachments`) {
+          attachmentReads += 1;
+          return [404, { error: { code: "not_found", message: "Not found" } }];
+        }
         return undefined;
       },
     });
-    renderHome(true, "/projects/Payments", { push: true });
+    const client = renderHome(true, "/projects/Payments", { push: true });
     const panel = await openTicketCard();
     await within(panel).findByText("Seen on staging too.");
     // Editors can attach a PR even before any links arrive.
     await waitFor(() => expect(listingReads).toBe(1));
+    await waitFor(() =>
+      expect(
+        client.getQueryState(factoryKeys.ticketAttachments(PROJECT_ID, TICKET_ID))?.status,
+      ).toBe("error"),
+    );
+    expect(attachmentReads).toBe(1);
     const emptySection = await within(panel).findByRole("region", { name: "Pull requests" });
     expect(within(emptySection).getByRole("button", { name: "Attach PR" })).toBeEnabled();
     expect(within(emptySection).queryByRole("link")).toBeNull();
@@ -1431,6 +1442,8 @@ describe("Factory ticket board levels", () => {
     expect(
       await within(pullRequests).findByRole("link", { name: /example\/repo #7/ }),
     ).toHaveAttribute("href", pullRequest);
+    await waitFor(() => expect(listingReads).toBe(2));
+    expect(attachmentReads).toBe(1);
   });
 
   it.each([
@@ -1919,6 +1932,12 @@ describe("Factory board cursor and draft handling", () => {
     expect(await screen.findByRole("button", { name: /Linked notes/ })).toBeInTheDocument();
     expect(screen.getByTestId("location")).toHaveTextContent("view=files&folder=design%2Fresearch");
     expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
+    fireEvent.click(screen.getByRole("button", { name: /Linked notes/ }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByRole("region", { name: "Project files" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent("view=files&folder=design%2Fresearch");
   });
 
   it("opens a newly created ticket from Files", async () => {

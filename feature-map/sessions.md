@@ -252,7 +252,10 @@ the header menu), and each place is a separate entry point.
   preview raster images, PDFs, Markdown and text or download files; Editors
   upload, move, delete and review them. HTML and SVG offer download only.
   Markdown uses hardened Factory prose: remote images are blocked and raw HTML
-  stays text.
+  stays text. **Show source** exposes literal Markdown for text selection and
+  comments. Ticket → Attachments → **Upload file** accepts the server-supported
+  image, PDF, text and code extensions. Large files stay download-only instead
+  of allocating a browser preview.
   Older ticket servers without file routes keep usable tickets and show a
   Files-unavailable state; Factory-off links show no files or attachments
   and make no Factory requests (`web/src/projectHome/ProjectFilesView.test.tsx`).

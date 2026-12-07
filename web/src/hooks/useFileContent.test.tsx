@@ -333,15 +333,16 @@ describe("downloadWorkspaceFile", () => {
 
     vi.restoreAllMocks();
   });
-  it("propagates fetch errors to the caller", async () => {
+  it("propagates managed download refusal details to the caller", async () => {
     vi.mocked(isDatabricksWorkspace).mockReturnValueOnce(true);
-    fetchMock.mockResolvedValueOnce({
-      ok: false,
-      status: 404,
-      statusText: "Not Found",
-    } as Response);
+    fetchMock.mockResolvedValueOnce(
+      new Response(JSON.stringify({ error: { code: "forbidden", message: "Access removed" } }), {
+        status: 403,
+        statusText: "Forbidden",
+      }),
+    );
 
-    await expect(downloadWorkspaceFile("sess_x", "missing.txt")).rejects.toThrow("404");
+    await expect(downloadWorkspaceFile("sess_x", "missing.txt")).rejects.toThrow("Access removed");
   });
 });
 
