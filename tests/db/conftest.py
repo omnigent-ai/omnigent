@@ -55,10 +55,12 @@ def _crdb_schema_lock() -> BaseFileLock:
 
 def _runs_schema_ddl(node: pytest.Item) -> bool:
     """Whether a test changes the configured database's schema."""
+    fixtures = getattr(node, "fixturenames", ())
+    if "crdb_schema_lock" in fixtures:
+        return True
     name = node.path.name
     if not (name.startswith("test_migration") or name == "test_cockroachdb.py"):
         return False
-    fixtures = getattr(node, "fixturenames", ())
     parameters = getattr(getattr(node, "callspec", None), "params", {})
     # Scheduled-task tests also use scratch databases or request db_uri dynamically.
     return (

@@ -1,5 +1,6 @@
 """CockroachDB schema locks protect live DDL without consuming test timeouts."""
 
+from contextlib import AbstractContextManager
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -25,6 +26,7 @@ pytest_plugins = ["pytester"]
         ("test_migration_agents_session_id.py", ["db_engine"], {}, False),
         ("test_migration_preferences.py", ["migration_engine"], {}, False),
         ("test_crdb_core.py", ["db_uri"], {}, False),
+        ("test_schema_ddl_serialization.py", ["crdb_schema_lock"], {}, True),
     ],
 )
 def test_schema_ddl_selection(
@@ -120,8 +122,9 @@ def test_skips(record_outcome):
     ]
 
 
+@pytest.mark.parametrize("explicit_lock", [False, True])
 def test_schema_lock_wraps_timeout_timer(
-    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch, explicit_lock: bool
 ) -> None:
     monkeypatch.setenv("OMNIGENT_TEST_DB_URI", "cockroachdb://localhost/database")
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
@@ -159,12 +162,9 @@ def pytest_sessionfinish():
     with FileLock(schema_fixtures._CRDB_SCHEMA_LOCK, timeout=0):
         pass
 """)
-    pytester.makepyfile(
-        test_migration_example="""
-def test_configured_schema(db_uri):
-    assert db_uri == "sqlite://"
-"""
-    )
+    filename = "test_explicit_schema_lock" if explicit_lock else "test_migration_example"
+    fixture = "crdb_schema_lock" if explicit_lock else "db_uri"
+    pytester.makepyfile(**{filename: f"def test_configured_schema({fixture}):\n    pass\n"})
     pytester.runpytest_subprocess("-p", "pytest_timeout", "--timeout=1", "-q").assert_outcomes(
         passed=1
     )
@@ -274,19 +274,41 @@ def test_last_failure(db_uri):
 
 
 def test_crdb_commit_failure_does_not_poison_the_next_test(
-    pytester: pytest.Pytester, monkeypatch: pytest.MonkeyPatch
+    pytester: pytest.Pytester,
+    monkeypatch: pytest.MonkeyPatch,
+    request: pytest.FixtureRequest,
+    crdb_schema_lock: AbstractContextManager[object],
 ) -> None:
     if not schema_fixtures._uses_cockroachdb():
         pytest.skip("requires the configured CockroachDB test database")
 
-    from uuid import uuid4
+    from omnigent.db.utils import (
+        _get_current_db_revision,
+        _get_head_db_revision,
+        get_or_create_engine,
+    )
 
-    monkeypatch.setenv("PYTEST_XDIST_WORKER", f"recovery_{uuid4().hex}")
+    uri = request.getfixturevalue("db_uri")
+    engine = get_or_create_engine(uri)
+    monkeypatch.setenv("SCHEMA_RECOVERY_DB_URI", uri)
     monkeypatch.setenv("PYTEST_DISABLE_PLUGIN_AUTOLOAD", "1")
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[2]))
     pytester.makeini("[pytest]\n")
     pytester.makeconftest("""
+import os
+from pathlib import Path
+
+import pytest
+
+from tests.db import conftest as schema_fixtures
+
 pytest_plugins = ["tests.conftest", "tests.db.conftest"]
+# The parent holds the cluster-wide lock throughout the child run.
+schema_fixtures._CRDB_SCHEMA_LOCK = Path(__file__).with_suffix(".lock")
+
+@pytest.fixture(scope="session")
+def _worker_db_uri():
+    return os.environ["SCHEMA_RECOVERY_DB_URI"]
 """)
     pytester.makepyfile(
         test_migration_recovery="""
@@ -337,8 +359,13 @@ def test_next_test_has_a_clean_head_schema(db_uri):
     assert not any(name.startswith("_inference_snapshot") for name in columns)
 """
     )
-    result = pytester.runpytest_subprocess(
-        "-p", "pytest_playwright_visual_snapshot.plugin", "-q", timeout=240
-    )
-    result.assert_outcomes(failed=1, passed=1)
-    result.stdout.fnmatch_lines(["*SerializationFailure*", "*bind.commit()*"])
+    try:
+        result = pytester.runpytest_subprocess(
+            "-p", "pytest_playwright_visual_snapshot.plugin", "-q", timeout=240
+        )
+        result.assert_outcomes(failed=1, passed=1)
+        result.stdout.fnmatch_lines(["*SerializationFailure*", "*bind.commit()*"])
+    finally:
+        # The child replaced the database; reconnect the parent's pool to its new ID.
+        engine.dispose()
+    assert _get_current_db_revision(engine) == _get_head_db_revision(uri)
