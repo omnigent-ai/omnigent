@@ -7283,6 +7283,8 @@ async def _run_managed_wake(
                 runner_id,
                 tunnel_registry,
                 tracker,
+                conversation_store=conversation_store,
+                host_id=host_id,
                 acknowledged=runner_launch_acknowledged,
             )
             if not connected:
