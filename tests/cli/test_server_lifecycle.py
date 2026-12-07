@@ -172,41 +172,120 @@ def test_plane_commands_keep_config_credentials_private(tmp_path: Path, plane: s
 
 
 @pytest.mark.posix_only
-def test_identical_base_path_invocation_reuses_recorded_pair(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    # A held lease and live process identities expose config-order drift without a server boot.
+@pytest.mark.parametrize(
+    "case",
+    [
+        "loopback",
+        "non-loopback",
+        "agent",
+        "memory",
+        "timeout",
+        "auto-open",
+        "config-path",
+        "database",
+        "conversations",
+        "artifacts",
+        "drain",
+        "stopping",
+        "bad-key",
+        "unreadable-key",
+        "missing-key",
+        "admin-password",
+    ],
+)
+def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypatch, case):
+    # A held lease guards the whole effective-config boundary without booting another server.
     import contextlib
     import fcntl
     import os
 
     import httpx
     import psutil
+    import yaml
 
+    from omnigent.cli import _resolve_server_configuration
     from omnigent.host.local_server import server_config_signature
     from omnigent.planes.supervisor import signature
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "/proxy")
-    arguments = ["--two-process", "--port", "9100", "--base-path", "/proxy", "--no-open"]
+    monkeypatch.delenv("OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD", raising=False)
+    auth_vars = ("OMNIGENT_AUTH_PROVIDER", "OMNIGENT_AUTH_ENABLED", "OMNIGENT_LOCAL_SINGLE_USER")
+    for variable in auth_vars:
+        monkeypatch.delenv(variable, raising=False)
+    host = "0.0.0.0" if case == "non-loopback" else "127.0.0.1"
+    if host == "0.0.0.0":
+        monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "1")
+    config = tmp_path / "server.yaml"
+    settings = {
+        "sandbox": {"provider": "e2b", "server_url": "https://example.test", "shutdown_drain_s": 5}
+    }
+    config.write_text(yaml.safe_dump(settings))
+    arguments = [
+        "--two-process",
+        "--host",
+        host,
+        "--config",
+        str(config),
+        "--base-path",
+        "/proxy",
+        "--no-open",
+    ]
     with cli.commands["server"].make_context("server", list(arguments)) as ctx:
-        recorded_signature = signature(ctx.params)
+        effective = _resolve_server_configuration(str(config), None, None, None)
+        recorded_signature = signature(ctx.params, configuration=effective)
     runtime_signature = server_config_signature(two_process=True)
     monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH")
+    for variable in auth_vars:
+        monkeypatch.delenv(variable, raising=False)
+    changed = case not in {"loopback", "non-loopback", "admin-password"}
+    if case in {"agent", "memory", "timeout"}:
+        arguments += {
+            "agent": ["--agent", str(tmp_path)],
+            "memory": ["--memory-backend", "hindsight"],
+            "timeout": ["--execution-timeout", "50"],
+        }[case]
+    elif case == "auto-open":
+        arguments.remove("--no-open")
+    elif case == "config-path":
+        other = tmp_path / "other.yaml"
+        other.write_text(config.read_text())
+        arguments[arguments.index(str(config))] = str(other)
+    elif case in {"database", "conversations", "artifacts", "drain"}:
+        if case == "drain":
+            settings["sandbox"]["shutdown_drain_s"] = 20
+        else:
+            field = {
+                "database": "database_uri",
+                "conversations": "conversation_database_uri",
+                "artifacts": "artifact_location",
+            }[case]
+            settings[field] = (
+                str(tmp_path / "different") if case == "artifacts" else "sqlite:///different.db"
+            )
+        config.write_text(yaml.safe_dump(settings))
+    elif case == "bad-key":
+        (tmp_path / "plane-signature.key").write_bytes(b"malformed")
+    elif case == "unreadable-key":
+        (tmp_path / "plane-signature.key").chmod(0)
+    elif case == "missing-key":
+        (tmp_path / "plane-signature.key").unlink()
+    elif case == "admin-password":
+        arguments += ["--admin-password", "test-bootstrap-value"]
     health = httpx.MockTransport(lambda request: httpx.Response(200, json={"status": "ok"}))
     with contextlib.ExitStack() as stack:
-        # Only reuse's config matching is under test; all record slots refer to this live process.
         identity = {"pid": os.getpid(), "created": psutil.Process().create_time()}
-        identities = [identity, identity, identity]
         (tmp_path / "plane-pair.json").write_text(
             json.dumps(
                 {
                     "ready": True,
+                    "stopping": case == "stopping",
                     "signature": recorded_signature,
                     "runtime_signature": runtime_signature,
+                    "local_signature": runtime_signature,
                     "url": "http://127.0.0.1:9100",
-                    "parent": identities[0],
-                    "children": identities[1:],
+                    "parent": identity,
+                    "children": [identity, identity],
                 }
             )
         )
@@ -220,8 +299,25 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
 
         monkeypatch.setattr(httpx, "get", health_request)
         result = CliRunner().invoke(cli, ["server", *arguments])
-        assert result.exit_code == 0, result.output
-        assert "reusing" in result.output
+        if changed:
+            assert result.exit_code != 0, result.output
+            assert "reusing" not in result.output
+            assert (
+                "stopping"
+                if case == "stopping"
+                else "key"
+                if case in {"bad-key", "unreadable-key", "missing-key"}
+                else "already running"
+            ) in result.output
+        else:
+            assert result.exit_code == 0, result.output
+            assert "reusing" in result.output
+    if case == "missing-key":
+        assert not (tmp_path / "plane-signature.key").exists()
+    if case not in {"bad-key", "unreadable-key", "missing-key"}:
+        key = tmp_path / "plane-signature.key"
+        assert len(key.read_bytes()) == 32
+        assert key.stat().st_mode & 0o777 == 0o600
 
 
 def _record(
@@ -383,19 +479,16 @@ def test_server_background_spawns(monkeypatch: pytest.MonkeyPatch) -> None:
     assert "log: ~/.omnigent/logs/server/server-ab12.log" in result.output
 
 
-def test_server_background_rejects_a_memory_backend_it_would_ignore(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The detached server is spawned without the flag; it reads the global config instead."""
-    spawned: list[bool] = []
-    monkeypatch.setattr("omnigent.cli.ensure_local_omnigent_server", lambda: spawned.append(True))
-
-    result = CliRunner().invoke(cli, ["server", "--background", "--memory-backend", "hindsight"])
-
+@pytest.mark.parametrize("listen_fd", [None, -1])
+def test_server_background_rejects_a_memory_backend_it_would_ignore(listen_fd):
+    # Background mode ignores listener descriptors, but still refuses unsupported memory flags.
+    arguments = ["server", "--background", "--memory-backend", "hindsight"]
+    if listen_fd is not None:
+        arguments += ["--listen-fd", str(listen_fd)]
+    result = CliRunner().invoke(cli, arguments)
     assert result.exit_code == 2, result.output
     assert "--memory-backend can't be combined with --background" in result.output
     assert "memory.backend" in result.output
-    assert spawned == []
 
 
 def test_server_background_with_base_path_sets_env_before_spawning(

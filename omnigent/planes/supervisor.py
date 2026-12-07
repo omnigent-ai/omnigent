@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import hashlib
+import hmac
 import json
 import logging
 import math
@@ -98,22 +99,61 @@ def _read(path: Path) -> dict[str, Any]:
         return {}
 
 
-def signature(options: dict[str, Any]) -> str:
-    # Record a digest, never CLI secrets such as the initial admin password.
+def _signature_key(root: Path, *, create: bool) -> bytes:
+    """Read an existing private key, or initialize it before the first pair starts."""
+    path = root / "plane-signature.key"
+    try:
+        if create:
+            try:
+                descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                pass
+            else:
+                with os.fdopen(descriptor, "wb") as output:
+                    output.write(secrets.token_bytes(32))
+        key = path.read_bytes()
+    except OSError:
+        raise click.ClickException(
+            "Cannot read the private pair signature key; refusing reuse."
+        ) from None
+    if len(key) != 32:
+        raise click.ClickException("The private pair signature key is malformed; refusing reuse.")
+    return key
+
+
+def signature(options: dict[str, Any], *, configuration: dict[str, Any] | None = None) -> str:
+    """Digest effective settings without publishing a verifier for low-entropy secrets."""
+    from omnigent.host.local_server import _local_data_dir
+
+    root = _local_data_dir()
+    root.mkdir(parents=True, exist_ok=True)
+    previous = _read(root / "plane-pair.json").get("signature", "")
+    # Legacy records predate the key; a missing key for an HMAC record must fail closed.
+    keyed = isinstance(previous, str) and previous.startswith("hmac-sha256:")
+    key = _signature_key(root, create=not keyed)
     config = {
-        key: value for key, value in options.items() if key not in {"background", "auto_open"}
+        name: value
+        for name, value in options.items()
+        if name not in {"background", "admin_password"}
     }
-    return hashlib.sha256(json.dumps(config, sort_keys=True).encode()).hexdigest()
+    payload = json.dumps(
+        {"options": config, "configuration": configuration}, sort_keys=True, default=str
+    )
+    return "hmac-sha256:" + hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
 
 
-def reusable(root: Path, expected: str, *, canonical: bool = False) -> str | None:
+def reusable(root: Path, expected: str) -> str | None:
     record = _read(root / "plane-pair.json")
     from omnigent.host.local_server import server_config_signature
 
     runtime_signature = server_config_signature(two_process=True)
-    matches = record.get("runtime_signature") == runtime_signature and (
-        record.get("signature") == expected
-        or (canonical and record.get("local_signature") == runtime_signature)
+    if record.get("stopping") and _process(record.get("parent", {})):
+        raise click.ClickException(
+            "The two-process server is stopping; wait for shutdown to finish."
+        )
+    matches = (
+        record.get("runtime_signature") == runtime_signature
+        and record.get("signature") == expected
     )
     if not matches or not record.get("ready"):
         return None
@@ -125,6 +165,19 @@ def reusable(root: Path, expected: str, *, canonical: bool = False) -> str | Non
         return record["url"] if response.status_code == 200 else None
     except (KeyError, httpx.HTTPError):
         return None
+
+
+def adoptable(root: Path) -> str | None:
+    """Let the background command adopt a local pair without selecting its startup options."""
+    from omnigent.host.local_server import server_config_signature
+
+    record = _read(root / "plane-pair.json")
+    if record.get("local_signature") != server_config_signature(two_process=True):
+        return None
+    previous = record.get("signature", "")
+    keyed = isinstance(previous, str) and previous.startswith("hmac-sha256:")
+    _signature_key(root, create=not keyed)
+    return reusable(root, record.get("signature", ""))
 
 
 class PairLease:
@@ -156,17 +209,14 @@ class PairLease:
                 "The two-process server is already running or starting."
             ) from None
         old = _read(self.record)
-        children = [process for entry in old.get("children", []) if (process := _process(entry))]
-        for process in children:
-            with contextlib.suppress(psutil.Error):
-                process.terminate()
-        _, alive = psutil.wait_procs(children, timeout=10)
-        for process in alive:
-            with contextlib.suppress(psutil.Error):
-                process.kill()
-        psutil.wait_procs(alive, timeout=5)
-        for name in ("plane-session.sock", "plane-project.sock"):
-            (self.root / name).unlink(missing_ok=True)
+        grace = recorded_shutdown_grace(old)
+        try:
+            terminate_recorded(old.get("children", []), grace_s=grace if grace is not None else 10)
+            for name in ("plane-session.sock", "plane-project.sock"):
+                (self.root / name).unlink(missing_ok=True)
+        except BaseException:
+            self._lock.close()
+            raise
         return self
 
     def write(self, children: list[subprocess.Popen[bytes]], url: str, *, ready: bool) -> None:
@@ -184,18 +234,30 @@ class PairLease:
             value["local_signature"] = server_config_signature(two_process=True)
         if self.shutdown_grace_s is not None:
             value["shutdown_grace_s"] = self.shutdown_grace_s
+        self._write(value)
+
+    def _write(self, value: dict[str, Any]) -> None:
         temporary = self.record.with_suffix(".tmp")
         descriptor = os.open(temporary, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
         with os.fdopen(descriptor, "w") as output:
             json.dump(value, output)
         temporary.replace(self.record)
 
+    def mark_stopping(self) -> None:
+        record = _read(self.record)
+        if record.get("parent", {}).get("pid") == os.getpid():
+            self._write({**record, "ready": False, "stopping": True})
+
     def __exit__(self, *_exc: object) -> None:
-        self.record.unlink(missing_ok=True)
-        for name in ("plane-session.sock", "plane-project.sock"):
-            (self.root / name).unlink(missing_ok=True)
-        if self._lock is not None:
-            self._lock.close()
+        try:
+            record = _read(self.record)
+            if not any(_process(entry) for entry in record.get("children", [])):
+                self.record.unlink(missing_ok=True)
+                for name in ("plane-session.sock", "plane-project.sock"):
+                    (self.root / name).unlink(missing_ok=True)
+        finally:
+            if self._lock is not None:
+                self._lock.close()
 
 
 def watch_parent(descriptor: int) -> None:
@@ -264,35 +326,97 @@ def shutdown_grace(drain_s: float) -> float:
     return drain_s + SERVER_GRACEFUL_SHUTDOWN_TIMEOUT_S + _STOP_GRACE_S
 
 
+def recorded_shutdown_grace(record: dict[str, Any]) -> float | None:
+    """Read the optional pair budget without changing the fallback for older records."""
+    grace = record.get("shutdown_grace_s")
+    if isinstance(grace, (int, float)) and not isinstance(grace, bool):
+        if math.isfinite(grace) and grace >= 0:
+            return float(grace)
+    return None
+
+
+def terminate_recorded(entries: list[dict[str, Any]], *, grace_s: float) -> None:
+    """Terminate, wait and escalate only processes whose recorded identities still match."""
+    processes = [process for entry in entries if (process := _process(entry)) is not None]
+    for process in processes:
+        with contextlib.suppress(psutil.Error):
+            process.terminate()
+    _, alive = psutil.wait_procs(processes, timeout=grace_s)
+    for process in alive:
+        with contextlib.suppress(psutil.Error):
+            process.kill()
+    _, remaining = psutil.wait_procs(alive, timeout=PAIR_REAP_S)
+    if remaining:
+        raise click.ClickException(
+            "Recorded server processes survived SIGKILL; keeping their record."
+        )
+
+
+def clear_stopped_record(root: Path, record: dict[str, Any]) -> None:
+    """Exclude a new startup while removing the stopped pair's own files."""
+    import fcntl
+
+    descriptor = os.open(root / "plane-pair.lock", os.O_CREAT | os.O_RDWR, 0o600)
+    with os.fdopen(descriptor, "w"):
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            return
+        if _read(root / "plane-pair.json") == record:
+            (root / "plane-pair.json").unlink(missing_ok=True)
+            for name in ("plane-session.sock", "plane-project.sock"):
+                (root / name).unlink(missing_ok=True)
+
+
 def stop_recorded_pair(root: Path, pid: int) -> bool:
     """Stop a matching pair, falling back to legacy stop for older records."""
     record = _read(root / "plane-pair.json")
-    grace = record.get("shutdown_grace_s")
-    if (
-        not isinstance(grace, (float, int))
-        or isinstance(grace, bool)
-        or not math.isfinite(grace)
-        or grace < 0
-        or record.get("parent", {}).get("pid") != pid
-    ):
+    grace = recorded_shutdown_grace(record)
+    parent_entry = record.get("parent")
+    if grace is None or not isinstance(parent_entry, dict) or parent_entry.get("pid") != pid:
         return False
-    parent = _process(record["parent"])
+    parent = _process(parent_entry)
     if parent is None:
-        # A reused supervisor PID is unsafe even for the legacy pid-only stop path.
-        return True
+        try:
+            # A matching zombie is already dead; a different creation time means PID reuse.
+            if psutil.Process(pid).create_time() != parent_entry.get("created"):
+                _logger.warning("Not stopping reused supervisor PID %s", pid)
+                return True
+        except psutil.NoSuchProcess:
+            pass
+        except psutil.Error:
+            _logger.warning("Cannot verify recorded supervisor PID %s", pid)
+            return True
     # Keep the snapshot: the supervisor can remove its record while stop is waiting.
-    entries = [record["parent"], *record.get("children", [])]
-    with contextlib.suppress(psutil.Error):
-        parent.terminate()
-    psutil.wait_procs([parent], timeout=grace + PAIR_REAP_S + PAIR_STOP_MARGIN_S)
-    survivors = []
-    for entry in entries:
-        if (process := _process(entry)) is not None:
-            with contextlib.suppress(psutil.Error):
-                process.kill()
-            survivors.append(process)
-    psutil.wait_procs(survivors, timeout=PAIR_REAP_S)
+    if parent is not None:
+        with contextlib.suppress(psutil.Error):
+            parent.terminate()
+        psutil.wait_procs([parent], timeout=grace + PAIR_REAP_S + PAIR_STOP_MARGIN_S)
+    terminate_recorded(record.get("children", []), grace_s=grace if parent is None else 0)
+    if parent is not None and parent.is_running():
+        with contextlib.suppress(psutil.Error):
+            parent.kill()
+        psutil.wait_procs([parent], timeout=PAIR_REAP_S)
+    clear_stopped_record(root, record)
     return True
+
+
+def stop_untracked_pair(root: Path) -> int | None:
+    """Stop an identified local pair even when its managed pidfile has been lost."""
+    record = _read(root / "plane-pair.json")
+    entry = record.get("parent", {})
+    if not record.get("local_signature") or not isinstance(entry, dict):
+        return None
+    parent = _process(entry)
+    children = [process for child in record.get("children", []) if (process := _process(child))]
+    if parent is not None:
+        with contextlib.suppress(psutil.Error):
+            if not any(child.ppid() == parent.pid for child in children):
+                return None
+    elif not children:
+        return None
+    pid = entry.get("pid")
+    return pid if isinstance(pid, int) and stop_recorded_pair(root, pid) else None
 
 
 def validate_socket_paths(root: Path) -> None:
@@ -378,6 +502,8 @@ def run_pair(
                         "stopping the server pair."
                     )
     finally:
+        with contextlib.suppress(OSError):
+            lease.mark_stopping()
         os.close(write_fd)
         os.close(read_fd)
         # Both children share deadlines, including time for application lifespan cleanup.

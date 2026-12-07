@@ -655,19 +655,18 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
     if reused is not None:
         current_sig = _read_local_server_sig()
         reuse_pair = False
-        if (
-            not two_process
-            and (_local_data_dir() / "plane-pair.json").exists()
-            and current_sig == server_config_signature(two_process=True)
-        ):
-            from omnigent.planes.supervisor import reusable
+        pair_record = (
+            _local_data_dir() / "plane-pair.json"
+        ).exists() and current_sig == server_config_signature(two_process=True)
+        if pair_record:
+            from omnigent.planes.supervisor import adoptable
 
             # Reusing a live pair does not select pair mode for a later fresh start.
-            pair_url = reusable(_local_data_dir(), "", canonical=True)
+            pair_url = adoptable(_local_data_dir())
             reuse_pair = pair_url is not None and _local_server_endpoint(
                 pair_url
             ) == _local_server_endpoint(reused)
-        if current_sig == desired_sig or reuse_pair:
+        if (current_sig == desired_sig and not pair_record) or reuse_pair:
             return LocalServerStartup(
                 url=reused, spawned=False, log_path=_read_local_server_log_path()
             )

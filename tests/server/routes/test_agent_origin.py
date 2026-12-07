@@ -358,6 +358,22 @@ async def test_forwarding_preserves_agent_origin(
         unknown["X-Omnigent-Plane-Token"] = "plane-test-token"
         assert (await client.get(path, headers=unknown)).status_code == 403
 
+    # Private websockets must be refused before any application routing or identity handling.
+    messages = []
+
+    async def receive_websocket():
+        return {"type": "websocket.connect"}
+
+    async def send_websocket(message):
+        messages.append(message)
+
+    await project(
+        {"type": "websocket", "path": path, "headers": [], "query_string": b""},
+        receive_websocket,
+        send_websocket,
+    )
+    assert messages == [{"type": "websocket.close", "code": 1008}]
+
 
 def test_a_websocket_resolves_like_a_request(db_uri: str) -> None:
     for case in (CASES[0], _refused("unowned-source", _OWNED, grant=None)):

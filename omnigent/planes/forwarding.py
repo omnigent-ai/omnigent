@@ -61,6 +61,11 @@ class ProjectRoutesOnly:
         self.app, self.routes, self.auth, self.base_path = app, routes, auth, base_path
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] == "websocket":
+            await send({"type": "websocket.close", "code": 1008})
+            return
+        if scope["type"] not in {"http", "lifespan"}:
+            return
         if scope["type"] == "http":
             if not _matches(scope, self.routes, self.base_path):
                 await Response(status_code=404)(scope, receive, send)

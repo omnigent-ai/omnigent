@@ -621,7 +621,18 @@ def test_spawn_local_server_preserves_runtime_and_workspace(
 
 @pytest.mark.posix_only
 @pytest.mark.parametrize(
-    "record_kind", ["absent", "legacy", "pair", "wrong-child", "wrong-parent"]
+    "record_kind",
+    [
+        "absent",
+        "legacy",
+        "pair",
+        "wrong-child",
+        "wrong-parent",
+        "dead-parent",
+        "zombie-parent",
+        "recovery-drain",
+        "retain-live",
+    ],
 )
 def test_managed_stop_respects_recorded_pair_identities(tmp_path, monkeypatch, record_kind):
     # Real disposable processes reveal unsafe PID reuse and survivors after a supervisor timeout.
@@ -640,10 +651,18 @@ def test_managed_stop_respects_recorded_pair_identities(tmp_path, monkeypatch, r
         monkeypatch.setattr(local_server, attr, tmp_path / name)
     processes = []
 
-    def launch(ignore_term=False):
+    def launch(ignore_term=False, drain_s=0):
         script = "import signal, time\n"
         if ignore_term:
             script += "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        if drain_s:
+            script += (
+                "def drain(*args):\n"
+                f"    time.sleep({drain_s})\n"
+                f"    open({str(tmp_path / 'drained')!r}, 'w').write('complete')\n"
+                "    raise SystemExit(0)\n"
+                "signal.signal(signal.SIGTERM, drain)\n"
+            )
         script += "print('ready', flush=True)\ntime.sleep(120)\n"
         process = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE)
         processes.append(process)
@@ -652,7 +671,7 @@ def test_managed_stop_respects_recorded_pair_identities(tmp_path, monkeypatch, r
 
     try:
         parent = launch(record_kind in ("pair", "wrong-child"))
-        child = launch()
+        child = launch(drain_s=11 if record_kind == "recovery-drain" else 0)
         parent_identity = {"pid": parent.pid, "created": psutil.Process(parent.pid).create_time()}
         child_identity = {"pid": child.pid, "created": psutil.Process(child.pid).create_time()}
         if record_kind == "wrong-child":
@@ -660,23 +679,66 @@ def test_managed_stop_respects_recorded_pair_identities(tmp_path, monkeypatch, r
         if record_kind == "wrong-parent":
             parent_identity["created"] -= 1
         record = {"parent": parent_identity, "children": [child_identity], "shutdown_grace_s": 0}
+        if record_kind == "recovery-drain":
+            from omnigent.planes.supervisor import shutdown_grace
+
+            record["shutdown_grace_s"] = shutdown_grace(20)
         if record_kind == "legacy":
             del record["shutdown_grace_s"]
-        if record_kind != "absent":
+        if record_kind not in ("absent", "retain-live"):
             (tmp_path / "plane-pair.json").write_text(json.dumps(record))
         (tmp_path / "local_server.pid").write_text(f"{parent.pid}\n8000\n")
 
-        local_server.stop_local_omnigent_server()
+        if record_kind in ("dead-parent", "zombie-parent", "recovery-drain"):
+            parent.kill()
+            if record_kind == "zombie-parent":
+                from tests._helpers.polling import poll_until
+
+                poll_until(
+                    lambda: psutil.Process(parent.pid).status() == psutil.STATUS_ZOMBIE,
+                    timeout_s=2,
+                    interval_s=0.01,
+                )
+            else:
+                parent.wait(timeout=5)
+        if record_kind in ("dead-parent", "zombie-parent"):
+            import signal
+
+            os.kill(child.pid, signal.SIGSTOP)
+        if record_kind == "retain-live":
+            from omnigent.planes.supervisor import PairLease, reusable
+
+            with PairLease(tmp_path, "retention-contract") as lease:
+                record["parent"] = {"pid": os.getpid(), "created": psutil.Process().create_time()}
+                (tmp_path / "plane-pair.json").write_text(json.dumps(record))
+                lease.mark_stopping()
+                with pytest.raises(click.ClickException, match="stopping"):
+                    reusable(tmp_path, "retention-contract")
+            assert (tmp_path / "plane-pair.json").exists()
+            assert child.poll() is None
+            return
+        if record_kind == "recovery-drain":
+            from omnigent.planes.supervisor import PairLease
+
+            # This child needs more than the old ten seconds to finish its real signal handler.
+            with PairLease(tmp_path, "recovery-contract"):
+                assert child.wait(timeout=2) == 0
+                assert (tmp_path / "drained").read_text() == "complete"
+        else:
+            local_server.stop_local_omnigent_server()
 
         if record_kind == "wrong-parent":
             assert parent.poll() is None
         else:
             assert parent.wait(timeout=2) is not None
-        if record_kind == "pair":
+        if record_kind in ("pair", "dead-parent", "zombie-parent", "recovery-drain"):
             assert child.wait(timeout=2) is not None
         else:
             assert child.poll() is None
-        assert not (tmp_path / "local_server.pid").exists()
+        if record_kind != "recovery-drain":
+            assert not (tmp_path / "local_server.pid").exists()
+        if record_kind in ("dead-parent", "zombie-parent"):
+            assert not (tmp_path / "plane-pair.json").exists()
     finally:
         for process in processes:
             with contextlib.suppress(ProcessLookupError):

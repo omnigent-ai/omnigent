@@ -207,6 +207,7 @@ if "--plane" in sys.argv and sys.argv[sys.argv.index("--plane") + 1] == "project
             assert not list(harness_root.glob("ap-*"))
             assert psutil.Process(project_pid).children(recursive=True) == []
             assert psutil.Process(project_pid).is_running()
+            assert psutil.Process(project_pid).status() != psutil.STATUS_ZOMBIE
 
         statements = [json.loads(line) for line in sql_record.read_text().splitlines()]
         assert statements, "The recorder must observe the project's real database reads"
@@ -421,6 +422,17 @@ if "--plane" in sys.argv:
                     log.close()
                     poll_until(read_record, timeout_s=90, interval_s=0.1)
                     record = read_record()
+                    repeated = subprocess.run(
+                        [*command, "--host", "localhost"],
+                        env=env,
+                        cwd=_REPO,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    assert repeated.returncode == 0 and "reusing" in repeated.stdout, (
+                        repeated.stderr
+                    )
                 elif case == "inherited-listener-reuse":
                     import socket
 
@@ -484,7 +496,10 @@ if "--plane" in sys.argv:
                     reused = subprocess.run(
                         command, env=env, cwd=_REPO, capture_output=True, text=True, timeout=30
                     )
-                    assert reused.returncode == 0 and "reusing" in reused.stdout, reused.stderr
+                    # Background ignores --no-open; foreground must refuse that changed option.
+                    assert reused.returncode != 0 and "already running" in reused.stderr, (
+                        reused.stderr
+                    )
                     adopted = subprocess.run(
                         [*plain_command, "--background"],
                         env=env,
@@ -565,16 +580,35 @@ if "--plane" in sys.argv:
             parents.append(record["parent"]["pid"])
             project_pid, session_pid = [item["pid"] for item in record["children"]]
             os.kill(project_pid, signal.SIGSTOP)
+            (root / "local_server.pid").unlink()
             try:
-                stopped = subprocess.run(
+                stopped = subprocess.Popen(
                     [*plain_command, "stop"],
                     env=env,
                     cwd=_REPO,
-                    capture_output=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
                     text=True,
-                    timeout=30,
                 )
-                assert stopped.returncode == 0, stopped.stdout + stopped.stderr
+                try:
+                    poll_until(
+                        lambda: (
+                            record_path.exists()
+                            and json.loads(record_path.read_text()).get("stopping")
+                        ),
+                        timeout_s=10,
+                        interval_s=0.1,
+                    )
+                    for retry in (command, [*command, "--background"]):
+                        refused = subprocess.run(
+                            retry, env=env, cwd=_REPO, capture_output=True, text=True, timeout=10
+                        )
+                        assert refused.returncode != 0 and "stopping" in refused.stderr, (
+                            refused.stderr
+                        )
+                finally:
+                    stopped_out, stopped_error = stopped.communicate(timeout=30)
+                assert stopped.returncode == 0, stopped_out + stopped_error
                 poll_until(
                     lambda: gone(project_pid) and gone(session_pid), timeout_s=2, interval_s=0.1
                 )
