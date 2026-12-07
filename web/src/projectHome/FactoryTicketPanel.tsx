@@ -122,6 +122,7 @@ export function FactoryTicketPanel({
   projectId,
   ticketId,
   stages,
+  stageSettingsFingerprint,
   canEdit,
   ownerHandoffsAvailable = false,
   activityPaused = false,
@@ -133,6 +134,7 @@ export function FactoryTicketPanel({
   projectId: string;
   ticketId: string;
   stages: FactoryStage[];
+  stageSettingsFingerprint?: string;
   canEdit: boolean;
   ownerHandoffsAvailable?: boolean;
   /** While a chat covers the ticket, its activity unmounts, so nothing marks it read. */
@@ -545,7 +547,7 @@ export function FactoryTicketPanel({
             <FactoryTicketFinalResult
               projectId={projectId}
               ticket={ticket}
-              stages={stages}
+              fingerprint={stageSettingsFingerprint ?? null}
               active={!activityPaused}
               updating={ticketQuery.isFetching}
               fallbackSessionId={leadSessionId}

@@ -910,7 +910,12 @@ def test_work_rules_settings_validation_grid(
     # Guards atomic, fail-closed policy validation across schema, limits and owner authority.
     from copy import deepcopy
 
-    from omnigent.factory.work_rules import default_work_rules, project_work_rules
+    from omnigent.factory.work_rules import (
+        check_work_rules_change,
+        default_work_rules,
+        project_work_rules,
+        validate_work_rules,
+    )
 
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Rules", OWNER)
@@ -920,13 +925,24 @@ def test_work_rules_settings_validation_grid(
     with pytest.raises(OmnigentError, match="Unknown work_rules kind"):
         rules.kind("not_configured")
     document = rules.document()
+    boundary = document["kinds"] + [{"id": f"custom_{n}", "name": "Custom"} for n in range(24)]
+    assert len(validate_work_rules({"format": 1, "kinds": boundary[:-1]}).kinds) == 32
+
+    def changed_at(source: Any, path: tuple[Any, ...], value: Any) -> Any:
+        changed = deepcopy(source)
+        target = changed
+        for part in path[:-1]:
+            target = target[part]
+        target[path[-1]] = value
+        return changed
+
     invalid: list[tuple[tuple[Any, ...], Any]] = [
         (("format",), 2),
         (("format",), True),
         (("format",), "1"),
         (("approvers",), [MANAGER]),
         (("kinds",), []),
-        (("kinds",), document["kinds"] * 4),
+        (("kinds",), boundary),
         (("kinds",), document["kinds"] + [document["kinds"][0]]),
         (("kinds", 0, "id"), "Feature"),
         (("kinds", 0, "id"), "x" * 65),
@@ -951,11 +967,7 @@ def test_work_rules_settings_validation_grid(
         for n in range(23)
     ]
     for path, value in invalid:
-        changed = deepcopy(document)
-        target: Any = changed
-        for part in path[:-1]:
-            target = target[part]
-        target[path[-1]] = value
+        changed = changed_at(document, path, value)
         with pytest.raises(OmnigentError) as refused:
             settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": changed})
         assert refused.value.code == ErrorCode.INVALID_INPUT, (path, value)
@@ -977,6 +989,37 @@ def test_work_rules_settings_validation_grid(
     assert accepted is not None and project_work_rules(factory_settings(accepted.config)) == rules
     for bad_stored in (None, {}, {"format": 2, "kinds": []}):
         assert project_work_rules({"work_rules": bad_stored}).error
+
+    # Each independent relaxation must fail even when every other repair safeguard holds.
+    strict = deepcopy(document)
+    requirements = ["approved", "product-ok", "risk-ok", "owner-ok"]
+    for kind in strict["kinds"]:
+        kind["file_by"] = "owner"
+        kind["land"] = {
+            who: {"allowed": False, "requires": requirements} for who in ("owner", "non_owner")
+        }
+    strict["kinds"].append({**deepcopy(strict["kinds"][0]), "id": "incident"})
+    relaxations = [
+        (("kinds", -1, "file_by"), "existing_editors"),
+        (("kinds", -1, "land", "non_owner"), None),
+        *((("kinds", -1, "land", who, "allowed"), True) for who in ("owner", "non_owner")),
+        *(
+            (
+                ("kinds", -1, "land", who, "requires"),
+                [key for key in requirements if key != removed],
+            )
+            for who in ("owner", "non_owner")
+            for removed in requirements[1:]
+        ),
+    ]
+    for before in ({"work_rules": strict}, {"work_rules": {}}):
+        check_work_rules_change(before, strict)
+        for path, value in relaxations:
+            replacement = changed_at(strict, path, value)
+            validate_work_rules(replacement)
+            with pytest.raises(OmnigentError) as refused:
+                check_work_rules_change(before, replacement)
+            assert refused.value.code == ErrorCode.CONFLICT, (path, value)
 
 
 def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> None:
@@ -1033,7 +1076,7 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
         [{"key": "approved", "value": sha}], stage=stage, requested_by=None, owner=None
     ).may_land
 
-    # Golden bytes from cd836d6d cover every default, requester, overlay and spelling together.
+    # Preserve legacy decisions, asks and guidance across default-policy inputs.
     import dataclasses
     import hashlib
     import itertools
@@ -1087,9 +1130,10 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
         saved = read(labels, options, question, saved_defaults)
         assert row == saved
         # Invalid stored policy must not drop human gates while landing remains blocked.
-        invalid = read(labels, options, question, {"work_rules": {"format": 99, "kinds": []}})
-        assert [invalid[index] for index in (0, 2, 3)] == [row[index] for index in (0, 2, 3)]
-        assert not invalid[1]["may_land"]
+        for bad in (None, {}, {"format": 99, "kinds": []}):
+            invalid = read(labels, options, question, {"work_rules": bad})
+            assert [invalid[index] for index in (0, 2, 3)] == [row[index] for index in (0, 2, 3)]
+            assert not invalid[1]["may_land"]
         rows.append(row)
     rows.append(
         [

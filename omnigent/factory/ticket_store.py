@@ -16,7 +16,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar, cast
 
@@ -60,6 +60,7 @@ from omnigent.db.envelope_rows import (
     envelope_row_query,
     flush_envelope_rows,
     get_envelope_row,
+    open_envelope_rows,
     open_envelope_rows_with_values,
     record_unreadable_row,
     select_envelope_rows,
@@ -518,6 +519,8 @@ def _ticket(row: SqlProjectTicket) -> Ticket:
 
 
 def _event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> TicketEvent:
+    if not isinstance(row.payload, Mapping):
+        raise EnvelopeDecodeError("ticket event payload is not an object")
     return TicketEvent(
         workspace_id=row.workspace_id,
         project_id=row.project_id,
@@ -530,7 +533,7 @@ def _event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> TicketEve
             session_id=public_session_id(session_ids, row.session_id),
             agent_id=row.agent_id,
         ),
-        payload=dict(row.payload or {}),
+        payload=dict(row.payload),
         created_at=row.created_at,
         notification_state=row.notification_state,
     )
@@ -1436,6 +1439,35 @@ class SqlAlchemyProjectTicketStore:
         page = rows[:limit]
         next_cursor = f"{page[-1].position}:{page[-1].id}" if len(rows) > limit and page else None
         return Page([_event(row, self._session_ids) for row in page], next_cursor)
+
+    def board_asks(self, project_id: str, tickets: Sequence[Ticket]) -> dict[str, TicketEvent]:
+        """Read a bounded candidate page's latest asks.
+
+        Every event is one full-key index seek; envelopes open together so encrypted
+        responders do not require one external decryption request per ticket.
+        """
+        project_id = _require_id(project_id, "project")
+        if len(tickets) > TICKET_PAGE_MAX:
+            raise TicketStoreError("board context exceeds the ticket page limit")
+        if any(ticket.project_id != project_id for ticket in tickets):
+            raise TicketStoreError("board context is outside the project")
+        latest: dict[str, TicketEvent] = {}
+        if not tickets:
+            return latest
+        with self._session("select_board_filter_context") as session:
+            raw = []
+            for ticket in tickets:
+                if not any(label["key"] == "needs-human" for label in ticket.labels):
+                    continue
+                key = (current_workspace_id(), project_id, ticket.id)
+                raw.extend(
+                    session.execute(
+                        envelope_row_query(_latest_event_query(key, "ask"), SqlProjectTicketEvent)
+                    )
+                )
+            for row in open_envelope_rows(raw, SqlProjectTicketEvent):
+                latest[row.ticket_id] = _event(row, self._session_ids)
+        return latest
 
     def latest_event(self, project_id: str, ticket_id: str, kind: str) -> TicketEvent | None:
         """The ticket's latest event of *kind*, served by ``ix_project_ticket_events_kind``."""

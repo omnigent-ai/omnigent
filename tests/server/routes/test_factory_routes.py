@@ -130,12 +130,22 @@ async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db
     for method, path in routes:
         if (method, path) == CLEANUP:
             continue
-        with recorded_statements(db_uri) as statements:
-            response = await client.request(
-                method, _url(path, project_id), json={}, headers=AS_ALICE
+        # Action-filter parameters must remain dark before validation or any store read.
+        filters = (
+            ("", "needs=you", "needs=input", "needs=input&owner=owner@example.com")
+            if (
+                method == "GET"
+                and path.rsplit("/", 1)[-1] in ("tickets", "search", "summary", "counts")
             )
-        assert response.status_code == 404, (method, path, response.text)
-        assert _counted(statements) == [], (method, path)
+            else ("",)
+        )
+        for query in filters:
+            with recorded_statements(db_uri) as statements:
+                response = await client.request(
+                    method, _url(path, project_id), params=query, json={}, headers=AS_ALICE
+                )
+            assert response.status_code == 404, (method, path, response.text)
+            assert _counted(statements) == [], (method, path)
     assert provider.calls == []
 
 
@@ -691,23 +701,7 @@ async def test_work_rules_settings_keep_authority_and_profile_history(
     project_id = await _project(client, db_uri)
     _share(db_uri, project_id, LEVEL_MANAGE)
     url = f"/v1/projects/{project_id}/factory/settings"
-    kinds = []
-    for kind in ("feature", "bug", "chore", "design", "docs", "ops", "fix", "perf", "ux"):
-        kinds.append(
-            {
-                "id": kind,
-                "name": kind.title(),
-                "land": {
-                    "owner": {"allowed": True, "requires": ["approved"]},
-                    "non_owner": {
-                        "allowed": kind in {"fix", "perf", "ux", "feature"},
-                        "requires": ["approved", "product-ok"]
-                        if kind == "feature"
-                        else ["approved"],
-                    },
-                },
-            }
-        )
+    kinds = default_work_rules().document()["kinds"]
     document = {"format": 1, "kinds": [*kinds, {"id": "incident", "name": "Incident"}]}
     saved = await client.patch(url, json={"work_rules": document}, headers=AS_ALICE)
     assert saved.status_code == 200, saved.text

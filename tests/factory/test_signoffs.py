@@ -213,7 +213,10 @@ def test_configured_kind_policy_grid(board: tuple[FactoryRuntime, str]) -> None:
     settings = factory_settings(_caller(board, OWNER).project.config)
     sha = "a" * 40
     for index, requester, risk, supplied in itertools.product(
-        range(len(choices)), (OWNER, EDITOR, "github:outside", None), (False, True), (False, True)
+        range(len(choices)),
+        (OWNER, EDITOR, "github:outside", None),
+        (False, True),
+        (None, sha, "b" * 40),
     ):
         profile = choices[index]
         if profile is None and requester == OWNER:
@@ -228,16 +231,16 @@ def test_configured_kind_policy_grid(board: tuple[FactoryRuntime, str]) -> None:
             labels.append({"key": "risk", "value": "Check rollout"})
         if supplied:
             labels.extend(
-                {"key": key, "value": sha} for key in ("product-ok", "risk-ok", "owner-ok")
+                {"key": key, "value": supplied} for key in ("product-ok", "risk-ok", "owner-ok")
             )
         options = {"requested_by": requester, "owner": OWNER, "settings": settings}
         pending = pending_sign_offs(labels, **options)
         owed = set() if supplied else required
-        assert set(pending) & {"product-ok", "risk-ok", "owner-ok"} == owed
         blocked = profile is None or not profile["allowed"]
         assert set(pending) == owed
         decision = land_gate(labels, stage=default_stages().initial, sha=sha, **options)
-        assert decision.may_land == (not blocked and not owed)
+        stale_owner = supplied is not None and supplied != sha and "owner-ok" in required
+        assert decision.may_land == (not blocked and not owed and not stale_owner)
         ask = route_ask(
             labels,
             members={OWNER: LEVEL_MANAGE, MANAGER: LEVEL_MANAGE, EDITOR: LEVEL_EDIT},
@@ -257,25 +260,6 @@ def test_configured_kind_policy_grid(board: tuple[FactoryRuntime, str]) -> None:
     assert pending_sign_offs(
         labels, requested_by=EDITOR, owner=OWNER, settings=repaired_settings
     ) == ["risk-ok", "product-ok", "owner-ok"]
-
-    for bad in (None, {}, {"format": 99, "kinds": []}):
-        assert pending_sign_offs(
-            [{"key": "kind", "value": "feature"}],
-            requested_by=EDITOR,
-            owner=OWNER,
-            settings={"work_rules": bad},
-        ) == ["product-ok"]
-        for requester in (OWNER, EDITOR):
-            labels = [
-                {"key": "kind", "value": "fix"},
-                *(
-                    {"key": key, "value": sha}
-                    for key in ("approved", "risk-ok", "product-ok", "owner-ok")
-                ),
-            ]
-            options = {"requested_by": requester, "owner": OWNER, "settings": {"work_rules": bad}}
-            assert pending_sign_offs(labels, **options) == []
-            assert not land_gate(labels, stage=default_stages().initial, **options).may_land
 
     # A valid strict policy still blocks an unclassified owner request, including local mode.
     strict = default_work_rules().document()

@@ -12,6 +12,8 @@ the ticket-board prototype's Summary styles using the app's theme colors.
 - `navigation`: Board / Summary and section links preserve URL state, support
   direct links and keep the shared window and expanded daily values when switching.
   Files opens and closes independently of the selected Board / Summary tab.
+  View switches retain an open ticket and role chat. Summary can read beside a
+  desktop ticket; its reads pause when an open panel covers it on a phone.
   Entering a ticket query in Summary opens Board search, preserving the query,
   remembered Summary section and unrelated URL parameters.
 - `lazy-reads`: Only the selected Summary section starts reads; hidden insights
