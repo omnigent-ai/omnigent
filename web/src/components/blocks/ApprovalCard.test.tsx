@@ -2921,20 +2921,28 @@ describe("ApprovalCard — answers that didn't reach the server", () => {
     const onSubmit = vi.fn();
     render(approvalCard({ onSubmit, sendFailure: { reason: "offline", action: "accept" } }));
 
-    expect(screen.getByTestId("approval-send-failure")).toHaveTextContent("Not sent. You're offline.");
+    expect(screen.getByTestId("approval-send-failure")).toHaveTextContent(
+      "Not sent. You're offline.",
+    );
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
     expect(onSubmit).toHaveBeenCalledExactlyOnceWith("elic_x", "accept", undefined, undefined);
   });
 
   it("says a send failed for another reason, and offers Retry", () => {
-    render(approvalCard({ onSubmit: vi.fn(), sendFailure: { reason: "failed", action: "decline" } }));
+    render(
+      approvalCard({ onSubmit: vi.fn(), sendFailure: { reason: "failed", action: "decline" } }),
+    );
 
-    expect(screen.getByTestId("approval-send-failure")).toHaveTextContent("Not sent. Couldn't send.");
+    expect(screen.getByTestId("approval-send-failure")).toHaveTextContent(
+      "Not sent. Couldn't send.",
+    );
     expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
   });
 
   it("treats a refused send as read-only, with no Retry", () => {
-    render(approvalCard({ onSubmit: vi.fn(), sendFailure: { reason: "forbidden", action: "accept" } }));
+    render(
+      approvalCard({ onSubmit: vi.fn(), sendFailure: { reason: "forbidden", action: "accept" } }),
+    );
 
     expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
@@ -2957,6 +2965,11 @@ describe("ApprovalCard — answers that didn't reach the server", () => {
     rerender(question({ reason: "offline", action: "accept", content: { framework: "Vue" } }));
     expect(screen.getByLabelText("Vue")).toBeChecked();
     fireEvent.click(screen.getByRole("button", { name: "Retry" }));
-    expect(onSubmit).toHaveBeenCalledExactlyOnceWith("elic_q", "accept", { framework: "Vue" }, undefined);
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith(
+      "elic_q",
+      "accept",
+      { framework: "Vue" },
+      undefined,
+    );
   });
 });
