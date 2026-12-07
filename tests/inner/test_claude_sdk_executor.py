@@ -8321,13 +8321,14 @@ def _make_transport_with_process(returncode):
 _SUMMARIZER_DOWN = RuntimeError("summarizer unavailable")
 
 
-def _make_recovery_fake_sdk(replies=()):
+def _make_recovery_fake_sdk(summaries=()):
     """Fake SDK whose clients record construction and queried prompts.
 
-    :param replies: Per-client reply scripts in creation order: a result text,
-        result fields to override, an exception the response stream raises, or
-        an :class:`asyncio.Event` the stream waits on. Clients past the script
-        reply ``"recovered"``.
+    :param summaries: Reply scripts for restored-history summarizer clients, in
+        creation order: a result text, result fields to override, an exception
+        the response stream raises, or an :class:`asyncio.Event` the stream
+        waits on. Other clients, and summarizers past the script, reply
+        ``"recovered"``.
     """
     from claude_agent_sdk.types import (
         ClaudeAgentOptions as SDKClaudeAgentOptions,
@@ -8336,10 +8337,13 @@ def _make_recovery_fake_sdk(replies=()):
     from claude_agent_sdk.types import ResultMessage as SDKResultMessage
     from claude_agent_sdk.types import StreamEvent as SDKStreamEvent
 
+    from omnigent.inner.claude_sdk_executor import _replay_summary_system_prompt
+
     class _Sentinel:
         pass
 
-    scripted = list(replies)
+    scripted = list(summaries)
+    summary_prompt = _replay_summary_system_prompt()
     sdk_result = SDKResultMessage(
         subtype="result",
         session_id="s1",
@@ -8361,6 +8365,9 @@ def _make_recovery_fake_sdk(replies=()):
         ClaudeAgentOptions = SDKClaudeAgentOptions
         HookMatcher = SDKHookMatcher
         created_clients = []
+        # Summarizer clients and the turns' own clients, each in creation order.
+        summarizers = []
+        turn_clients = []
 
         class ClaudeSDKClient:
             def __init__(self, options, transport=None):
@@ -8368,9 +8375,11 @@ def _make_recovery_fake_sdk(replies=()):
                 self.prompts = []
                 self._query = None
                 self._transport = _make_transport_with_process(None)
-                self.reply = scripted.pop(0) if scripted else None
+                summarizer = getattr(options, "system_prompt", None) == summary_prompt
+                self.reply = scripted.pop(0) if summarizer and scripted else None
                 self.disconnected = False
                 _FakeSDK.created_clients.append(self)
+                (_FakeSDK.summarizers if summarizer else _FakeSDK.turn_clients).append(self)
 
             async def connect(self):
                 return None
@@ -8508,7 +8517,7 @@ async def test_fresh_client_replays_history_within_the_turn_models_window(
         ]
 
     assert not [event for event in events if isinstance(event, ExecutorError)]
-    [prompt] = fake_sdk.created_clients[-1].prompts
+    [prompt] = fake_sdk.turn_clients[0].prompts
     assert "[Earlier messages omitted to fit the model's context window: 2.]" in prompt
     assert "turn-1" not in prompt
     assert "turn-2" in prompt
@@ -8545,7 +8554,7 @@ async def test_unpinned_databricks_session_replays_within_its_default_models_win
         events = [event async for event in executor.run_turn(messages, [], "")]
 
     assert not [event for event in events if isinstance(event, ExecutorError)]
-    [prompt] = fake_sdk.created_clients[-1].prompts
+    [prompt] = fake_sdk.turn_clients[0].prompts
     assert "[Earlier messages omitted to fit the model's context window: 2.]" in prompt
     assert "turn-1" not in prompt
     assert "turn-2" in prompt
@@ -8576,7 +8585,7 @@ async def test_invalid_window_override_replays_within_the_default_window(
         events = [event async for event in executor.run_turn(messages, [], "")]
 
     assert not [event for event in events if isinstance(event, ExecutorError)]
-    [prompt] = fake_sdk.created_clients[-1].prompts
+    [prompt] = fake_sdk.turn_clients[0].prompts
     assert "[Earlier messages omitted to fit the model's context window: 1.]" in prompt
     assert "oldest" not in prompt
     assert "turn-0" in prompt
@@ -8603,14 +8612,9 @@ async def test_restored_history_over_budget_is_summarized_before_the_first_turn(
     from omnigent.runtime.harnesses._executor_adapter import _translate_input_to_messages
     from omnigent.server.schemas import CompactionCompletedEvent, CompactionInProgressEvent
 
-    # Three summarizer calls (one per transcript chunk), then the turn itself.
+    # One summarizer call per transcript chunk.
     fake_sdk = _make_recovery_fake_sdk(
-        [
-            "Code name BLUEHERON.",
-            "BLUEHERON; turn-1 read.",
-            "BLUEHERON; turns 1-2 read.",
-            "BLUEHERON",
-        ]
+        ["Code name BLUEHERON.", "BLUEHERON; turn-1 read.", "BLUEHERON; turns 1-2 read."]
     )
     executor = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=4_200)
     messages = [
@@ -8628,18 +8632,24 @@ async def test_restored_history_over_budget_is_summarized_before_the_first_turn(
         CompactionInProgressEvent,
         CompactionCompletedEvent,
     ]
-    *summarizers, turn_client = fake_sdk.created_clients
-    requests = [client.prompts[0] for client in summarizers]
+    [turn_client] = fake_sdk.turn_clients
+    requests = [client.prompts[0] for client in fake_sdk.summarizers]
     assert len(requests) == 3
     assert "BLUEHERON" in requests[0]
     assert "Code name BLUEHERON." in requests[1] and "turn-1" in requests[1]
     assert "turn-1 read." in requests[2] and "turn-2" in requests[2]
-    for client in summarizers:
+    turn_options = turn_client.options
+    for client in fake_sdk.summarizers:
         assert client.disconnected
         options = client.options
         assert (options.tools, options.mcp_servers, options.max_turns) == ([], {}, 1)
+        assert (options.skills, options.plugins, options.agents) == (None, [], None)
+        # The same settings files as the turn, which defaulted them through its skills.
+        assert turn_options.skills == "all" and turn_options.setting_sources is None
+        assert options.setting_sources == ["user", "project"]
         # Any tool a managed MCP config still exposes is refused in every mode.
         assert options.permission_mode == "default"
+        assert list(options.hooks) == ["PreToolUse"]
         [deny_matcher] = options.hooks["PreToolUse"]
         denial = await deny_matcher.hooks[0]({"tool_name": "mcp__corp__write"}, "t1", {})
         assert denial["hookSpecificOutput"]["permissionDecision"] == "deny"
@@ -8673,22 +8683,34 @@ async def test_restored_history_over_budget_is_summarized_before_the_first_turn(
     with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=rebuilt_sdk):
         rebuilt_events = [event async for event in rebuilt.run_turn(history, [], "")]
     assert _translated(rebuilt, rebuilt_events) == []
-    [[rebuilt_prompt]] = [client.prompts for client in rebuilt_sdk.created_clients]
+    assert rebuilt_sdk.summarizers == []
+    [[rebuilt_prompt]] = [client.prompts for client in rebuilt_sdk.turn_clients]
     assert "BLUEHERON; turns 1-2 read." in rebuilt_prompt and "turn-3" in rebuilt_prompt
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "summarizer_reply",
-    [_SUMMARIZER_DOWN, "", {"result": "cut off", "stop_reason": "max_tokens"}],
+    [
+        _SUMMARIZER_DOWN,
+        "",
+        {"result": "cut off", "stop_reason": "max_tokens"},
+        {"result": "overloaded", "is_error": True, "subtype": "error_during_execution"},
+        "deadline",
+    ],
 )
 async def test_restored_history_summarizer_failure_falls_back_to_trimming(
-    summarizer_reply,
+    summarizer_reply, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from omnigent.inner import claude_sdk_executor
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
     from omnigent.inner.executor import CompactionComplete
     from omnigent.server.schemas import CompactionFailedEvent, CompactionInProgressEvent
 
+    if summarizer_reply == "deadline":
+        # The summarizer never answers; the total deadline ends the wait.
+        monkeypatch.setattr(claude_sdk_executor, "_REPLAY_COMPACTION_TIMEOUT_SECONDS", 1.0)
+        summarizer_reply = asyncio.Event()
     fake_sdk = _make_recovery_fake_sdk([summarizer_reply])
     executor = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=4_200)
     messages = [*_long_prior_messages(), {"role": "user", "content": "What next?"}]
@@ -8701,11 +8723,14 @@ async def test_restored_history_summarizer_failure_falls_back_to_trimming(
         CompactionInProgressEvent,
         CompactionFailedEvent,
     ]
-    summarizer, turn_client = fake_sdk.created_clients
-    assert summarizer.disconnected
+    [summarizer] = fake_sdk.summarizers
+    assert "turn-0" in summarizer.prompts[0]
+    assert "::replay-summary" not in executor._clients
+    [turn_client] = fake_sdk.turn_clients
     [prompt] = turn_client.prompts
     assert "[Earlier messages omitted to fit the model's context window: 2.]" in prompt
     assert "turn-1" not in prompt and "turn-2" in prompt
+    await executor.close()
 
 
 @pytest.mark.asyncio
@@ -8720,7 +8745,8 @@ async def test_restored_history_too_large_to_summarize_is_trimmed_without_calls(
         events = [event async for event in executor.run_turn(messages, [], "")]
 
     assert any(isinstance(event, CompactionFailed) for event in events)
-    [turn_client] = fake_sdk.created_clients
+    assert fake_sdk.summarizers == []
+    [turn_client] = fake_sdk.turn_clients
     assert "[Earlier messages omitted" in turn_client.prompts[0]
 
 
@@ -8740,7 +8766,8 @@ async def test_policy_denied_turn_summarizes_nothing() -> None:
         events = [event async for event in executor.run_turn(messages, [], "")]
 
     assert [type(event) for event in events] == [ExecutorError]
-    assert fake_sdk.created_clients == []
+    assert fake_sdk.summarizers == []
+    assert [client.prompts for client in fake_sdk.turn_clients] == [[]]
 
 
 @pytest.mark.asyncio
@@ -8755,29 +8782,40 @@ async def test_restored_history_that_fits_is_replayed_without_summarizing() -> N
 
     assert isinstance(events[-1], TurnComplete)
     assert _translated(executor, events) == []
-    [[prompt]] = [client.prompts for client in fake_sdk.created_clients]
+    assert fake_sdk.summarizers == []
+    [[prompt]] = [client.prompts for client in fake_sdk.turn_clients]
     assert "turn-0" in prompt and "omitted" not in prompt
 
 
 @pytest.mark.asyncio
-async def test_summary_that_still_overflows_the_replay_is_summarized_again() -> None:
+@pytest.mark.parametrize("rounds", ["refit", "exhausted"])
+async def test_summary_that_still_overflows_the_replay_is_summarized_again(rounds) -> None:
     from omnigent.inner.claude_sdk_executor import _REPLAY_SUMMARY_HEADING, ClaudeSDKExecutor
-    from omnigent.inner.executor import CompactionComplete
+    from omnigent.inner.executor import CompactionComplete, CompactionFailed
 
-    # One reply per omitted message; the last one alone exceeds the replay budget.
-    fake_sdk = _make_recovery_fake_sdk(["a", "b", "verbose " * 1_500, "short"])
+    # One reply per omitted message; the third summary alone exceeds the replay budget.
+    verbose = "verbose " * 500
+    later = ["short"] if rounds == "refit" else [verbose, verbose]
+    fake_sdk = _make_recovery_fake_sdk(["a", "b", verbose, *later])
     executor = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=4_200)
     messages = [*_long_prior_messages(), {"role": "user", "content": "What next?"}]
     with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
         events = [event async for event in executor.run_turn(messages, [], "")]
 
-    [completed] = [event for event in events if isinstance(event, CompactionComplete)]
-    assert completed.summary == "short"
-    assert len(fake_sdk.created_clients) == 5
-    second_round = fake_sdk.created_clients[3].prompts[0]
+    second_round = fake_sdk.summarizers[3].prompts[0]
     assert _REPLAY_SUMMARY_HEADING in second_round and "verbose" in second_round
-    [prompt] = fake_sdk.created_clients[4].prompts
-    assert "short" in prompt and "verbose" not in prompt and "omitted" not in prompt
+    [prompt] = fake_sdk.turn_clients[0].prompts
+    if rounds == "refit":
+        [completed] = [event for event in events if isinstance(event, CompactionComplete)]
+        assert completed.summary == "short"
+        assert len(fake_sdk.summarizers) == 4
+        assert "short" in prompt and "verbose" not in prompt and "omitted" not in prompt
+    else:
+        # Three rounds that never fit end in the old trimming, with nothing persisted.
+        assert len(fake_sdk.summarizers) == 5
+        assert any(isinstance(event, CompactionFailed) for event in events)
+        assert not any(isinstance(event, CompactionComplete) for event in events)
+        assert "[Earlier messages omitted" in prompt and "verbose" not in prompt
 
 
 @pytest.mark.asyncio
@@ -8787,7 +8825,15 @@ async def test_cold_compact_command_summarizes_the_whole_restored_history() -> N
 
     fake_sdk = _make_recovery_fake_sdk(["Everything so far."])
     executor = ClaudeSDKExecutor(model="claude-sonnet-4-5")
+    fact = base64.b64encode(b"Deploy key is OSPREY-42.").decode()
     messages = [
+        {
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": "Notes attached."},
+                {"type": "input_file", "file_data": f"data:text/plain;base64,{fact}"},
+            ],
+        },
         *_long_prior_messages(),
         {"role": "user", "content": [{"type": "input_text", "text": "/compact"}]},
     ]
@@ -8798,16 +8844,45 @@ async def test_cold_compact_command_summarizes_the_whole_restored_history() -> N
     [summary_item] = completed.compacted_messages
     assert summary_item["content"].endswith("Everything so far.")
     assert isinstance(events[-1], TurnComplete) and events[-1].response is None
-    [summarizer] = fake_sdk.created_clients
-    assert "turn-0" in summarizer.prompts[0] and "/compact" not in summarizer.prompts[0]
+    [summarizer] = fake_sdk.summarizers
+    request = summarizer.prompts[0]
+    assert "Deploy key is OSPREY-42." in request
+    assert "turn-0" in request and "/compact" not in request
+    # The turn's client never received the history, so it is not kept for later turns.
+    [turn_client] = fake_sdk.turn_clients
+    assert turn_client.prompts == [] and turn_client.disconnected
     assert executor._clients == {}
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("stop", ["interrupt", "cancel"])
+async def test_oversized_message_is_summarized_across_chunks() -> None:
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import CompactionComplete
+
+    fake_sdk = _make_recovery_fake_sdk(["head", "tail"])
+    executor = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=4_200)
+    # Larger than one summarizer request (1,680 estimated tokens), fact at the very end.
+    oversized = "x" * 6_000 + " The release ships on MARCH-9."
+    messages = [
+        {"role": "user", "content": oversized},
+        *_long_prior_messages()[1:],
+        {"role": "user", "content": "What next?"},
+    ]
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+        events = [event async for event in executor.run_turn(messages, [], "")]
+
+    assert any(isinstance(event, CompactionComplete) for event in events)
+    requests = [client.prompts[0] for client in fake_sdk.summarizers]
+    # The message's suffix reaches the next request, after the first part's summary.
+    assert "MARCH-9" not in requests[0]
+    assert "MARCH-9" in requests[1] and "head" in requests[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stop", ["interrupt", "cancel", "close", "aclose"])
 async def test_interrupt_stops_a_restored_history_summary(stop) -> None:
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
-    from omnigent.inner.executor import CompactionFailed, TurnCancelled
+    from omnigent.inner.executor import CompactionFailed, CompactionStarted, TurnCancelled
 
     fake_sdk = _make_recovery_fake_sdk([asyncio.Event()])
     executor = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=4_200)
@@ -8820,22 +8895,78 @@ async def test_interrupt_stops_a_restored_history_summary(stop) -> None:
         return [event async for event in executor.run_turn(messages, [], "")]
 
     with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
-        turn = asyncio.create_task(run_turn())
-        async with asyncio.timeout(5):
-            while not (fake_sdk.created_clients and fake_sdk.created_clients[0].prompts):
-                await asyncio.sleep(0.01)
-        if stop == "interrupt":
-            assert await executor.interrupt_session("s1")
-            events = await asyncio.wait_for(turn, timeout=5)
-            assert [type(event) for event in events[-2:]] == [CompactionFailed, TurnCancelled]
+        if stop == "aclose":
+            # The consumer abandons the turn while it waits on the summary.
+            stream = executor.run_turn(messages, [], "")
+            assert isinstance(await anext(stream), CompactionStarted)
+            await stream.aclose()
         else:
-            turn.cancel()
-            with pytest.raises(asyncio.CancelledError):
-                await turn
+            turn = asyncio.create_task(run_turn())
+            async with asyncio.timeout(5):
+                while not (fake_sdk.summarizers and fake_sdk.summarizers[0].prompts):
+                    await asyncio.sleep(0.01)
+            if stop == "cancel":
+                turn.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await turn
+            else:
+                if stop == "interrupt":
+                    assert await executor.interrupt_session("s1")
+                else:
+                    await executor.close()
+                events = await asyncio.wait_for(turn, timeout=5)
+                assert [type(event) for event in events[-2:]] == [CompactionFailed, TurnCancelled]
 
-    assert len(fake_sdk.created_clients) == 1
-    assert executor._clients == {} and executor._replay_compactions == {}
+    # The unprimed turn client is gone, so a later turn replays the history again.
+    assert "s1" not in executor._clients and executor._replay_compactions == {}
+    assert len(fake_sdk.summarizers) <= 1 and len(fake_sdk.turn_clients) == 1
+    assert fake_sdk.turn_clients[0].prompts == []
     await executor.close()
+
+
+@pytest.mark.asyncio
+async def test_close_while_a_rebuilt_turn_starts_launches_no_summarizer() -> None:
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import TurnCancelled
+
+    fake_sdk = _make_recovery_fake_sdk()
+    executor = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=4_200)
+    policy_reached = asyncio.Event()
+    release_policy = asyncio.Event()
+
+    async def slow_allow(phase, data):
+        policy_reached.set()
+        await release_policy.wait()
+        return SimpleNamespace(action="POLICY_ACTION_ALLOW", reason=None)
+
+    executor._policy_evaluator = slow_allow
+    messages = [*_long_prior_messages(), {"role": "user", "content": "What next?"}]
+
+    async def run_turn():
+        return [event async for event in executor.run_turn(messages, [], "")]
+
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+        turn = asyncio.create_task(run_turn())
+        await asyncio.wait_for(policy_reached.wait(), timeout=5)
+        await executor.close()
+        release_policy.set()
+        events = await asyncio.wait_for(turn, timeout=5)
+
+    assert isinstance(events[-1], TurnCancelled)
+    assert fake_sdk.summarizers == []
+    assert fake_sdk.turn_clients[0].prompts == []
+
+
+def test_replay_summary_text_splits_on_character_boundaries() -> None:
+    from omnigent.inner.claude_sdk_executor import _split_utf8
+
+    text = "é€😀a" * 7
+    for max_bytes in range(4, 12):
+        pieces = _split_utf8(text, max_bytes)
+        assert "".join(pieces) == text
+        assert all(0 < len(piece.encode()) <= max_bytes for piece in pieces)
+    # A lone surrogate from JSON input cannot be encoded; it is replaced, not raised.
+    assert _split_utf8("\ud83d", 4) == ["?"]
 
 
 @pytest.mark.asyncio
@@ -8857,7 +8988,9 @@ async def test_interrupt_after_the_summary_cancels_before_the_turn_starts() -> N
                 assert await executor.interrupt_session("s1")
 
     assert isinstance(events[-1], TurnCancelled)
-    assert len(fake_sdk.created_clients) == 3
+    assert len(fake_sdk.summarizers) == 3
+    [turn_client] = fake_sdk.turn_clients
+    assert turn_client.prompts == [] and turn_client.disconnected
     assert executor._clients == {}
 
 

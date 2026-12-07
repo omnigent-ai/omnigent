@@ -177,10 +177,6 @@ _REPLAY_SUMMARY_KEY_SUFFIX = "::replay-summary"
 _REPLAY_SUMMARY_HEADING = (
     "[Summary of the earlier conversation, written when this session was restored:]"
 )
-_REPLAY_SUMMARY_SYSTEM_PROMPT = (
-    "You write faithful, compact summaries of conversations. You never continue "
-    "the conversation and never use tools."
-)
 
 # Claude Code forwards the ANTHROPIC_CUSTOM_HEADERS value verbatim as
 # request headers. The Databricks Unity Gateway only serves Claude requests
@@ -831,25 +827,46 @@ def _split_replayed_history(
     )
 
 
-def _replay_summary_text(message: Message, max_bytes: int) -> str:
+def _replay_summary_text(message: Message) -> str:
     """
     Render one message as plain text for the replay summarizer.
 
     :param message: A prior inner :class:`Message`.
-    :param max_bytes: Longest UTF-8 rendering kept, e.g. ``300000``.
-    :returns: The role-labelled text, with attachments named rather than inlined.
+    :returns: The role-labelled text, including a text document's decoded
+        contents; images and PDFs are named rather than inlined.
     """
     parts: list[str] = []
     for block in _render_prior_message(message):
+        source = block.get("source")
         if block.get("type") == "text":
             parts.append(str(block.get("text", "")))
+        elif isinstance(source, dict) and source.get("type") == "text":
+            parts.append(f"[document]\n{source.get('data', '')}")
         else:
             parts.append(f"[{block.get('type', 'attachment')}]")
-    text = "\n".join(parts)
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    return encoded[:max_bytes].decode("utf-8", errors="ignore") + "\n[message truncated]"
+    return "\n".join(parts)
+
+
+def _split_utf8(text: str, max_bytes: int) -> list[str]:
+    """
+    Split *text* into pieces of at most *max_bytes* UTF-8 bytes, losing nothing.
+
+    :param text: Text to split.
+    :param max_bytes: Largest piece size in bytes, at least ``4``.
+    :returns: The pieces in order.
+    """
+    # Lone surrogates from JSON input cannot be encoded; they are not readable text anyway.
+    encoded = text.encode("utf-8", errors="replace")
+    pieces: list[str] = []
+    start = 0
+    while start < len(encoded):
+        end = min(start + max_bytes, len(encoded))
+        # Back off to a character boundary: continuation bytes are 0b10xxxxxx.
+        while end < len(encoded) and encoded[end] & 0xC0 == 0x80:
+            end -= 1
+        pieces.append(encoded[start:end].decode("utf-8"))
+        start = end
+    return pieces
 
 
 def _replay_summary_chunks(messages: list[Message], chunk_tokens: int) -> list[str]:
@@ -858,20 +875,21 @@ def _replay_summary_chunks(messages: list[Message], chunk_tokens: int) -> list[s
 
     :param messages: Messages to summarize, in transcript order.
     :param chunk_tokens: Estimated tokens one transcript may use, e.g. ``40000``.
-    :returns: Newline-joined transcripts in order; an oversized message is cut.
+    :returns: Newline-joined transcripts in order; a message larger than one
+        transcript is split across consecutive ones.
     """
-    max_bytes = max(chunk_tokens, 1) * _REPLAYED_HISTORY_BYTES_PER_TOKEN
+    max_bytes = max(chunk_tokens * _REPLAYED_HISTORY_BYTES_PER_TOKEN, 4)
     chunks: list[str] = []
     current: list[str] = []
     current_bytes = 0
     for message in messages:
-        text = _replay_summary_text(message, max_bytes)
-        size = len(text.encode("utf-8"))
-        if current and current_bytes + size > max_bytes:
-            chunks.append("\n\n".join(current))
-            current, current_bytes = [], 0
-        current.append(text)
-        current_bytes += size
+        for piece in _split_utf8(_replay_summary_text(message), max_bytes):
+            size = len(piece.encode("utf-8"))
+            if current and current_bytes + size > max_bytes:
+                chunks.append("\n\n".join(current))
+                current, current_bytes = [], 0
+            current.append(piece)
+            current_bytes += size
     if current:
         chunks.append("\n\n".join(current))
     return chunks
@@ -888,16 +906,14 @@ def _replay_summary_request(transcript: str, previous_summary: str, summary_toke
     """
     # Ask for half the allowance: the replay estimate counts words generously.
     words = max(summary_tokens // 2, 50)
-    sections = [
-        "Summarize the earlier part of a conversation between a user and an AI "
-        "assistant so the assistant can continue the conversation without it. Keep "
-        "the user's goals and instructions, decisions, facts, names, file paths, "
-        "identifiers, results and unfinished work. Do not continue the conversation. "
-        f"Reply with the summary only, in at most {words} words."
-    ]
+    sections: list[str] = []
     if previous_summary:
         sections.append(f"Summary of the conversation before this part:\n{previous_summary}")
     sections.append(f"Conversation:\n{transcript}")
+    sections.append(
+        "Summarize the conversation above, including the earlier summary if there is "
+        f"one, in at most {words} words. Reply with the summary only."
+    )
     return "\n\n".join(sections)
 
 
@@ -964,6 +980,13 @@ def _replay_summary_message(summary: str) -> Message:
     return {"role": "user", "content": f"{_REPLAY_SUMMARY_HEADING}\n\n{summary}"}
 
 
+def _replay_summary_system_prompt() -> str:
+    """The shared summarization instructions, as the summarizer CLI's system prompt."""
+    from omnigent.llms.summarize import build_summarization_prompt
+
+    return build_summarization_prompt([])
+
+
 def _replay_summary_options(
     sdk: _ClaudeSDK, options: SdkOptions, *, strict_mcp_config: bool
 ) -> SdkOptions:
@@ -976,12 +999,13 @@ def _replay_summary_options(
     :param options: The turn's launch options; left unchanged.
     :param strict_mcp_config: Whether to skip the user's MCP servers; off where
         a managed MCP config makes Claude Code refuse the flag.
-    :returns: Options without tools, MCP servers, skills or plugins, where any
-        tool call that remains reachable is denied.
+    :returns: Options without tools, MCP servers, skills, plugins or Omnigent
+        hooks, reading the same settings files as the turn; any tool call that
+        remains reachable is denied.
     """
     summary_options = copy.copy(options)
     summary_options.env = dict(getattr(options, "env", None) or {})
-    summary_options.system_prompt = _REPLAY_SUMMARY_SYSTEM_PROMPT
+    summary_options.system_prompt = _replay_summary_system_prompt()
     summary_options.tools = []
     summary_options.allowed_tools = []
     summary_options.mcp_servers = {}
@@ -990,13 +1014,18 @@ def _replay_summary_options(
     summary_options.permission_mode = "default"
     summary_options.can_use_tool = _deny_replay_summary_tool
     hook_matcher = getattr(sdk, "HookMatcher", None)
-    if hook_matcher is None:
-        from claude_agent_sdk import HookMatcher as hook_matcher
-    summary_options.hooks = {
-        "PreToolUse": [hook_matcher(matcher=None, hooks=[_deny_replay_summary_hook])]
-    }
+    summary_options.hooks = (
+        {"PreToolUse": [hook_matcher(matcher=None, hooks=[_deny_replay_summary_hook])]}
+        if hook_matcher is not None
+        else None
+    )
     summary_options.agents = None
     summary_options.plugins = []
+    # Without skills the SDK stops defaulting the setting sources; keep the turn's.
+    setting_sources = getattr(options, "setting_sources", None)
+    if setting_sources is None and getattr(options, "skills", None) is not None:
+        setting_sources = ["user", "project"]
+    summary_options.setting_sources = setting_sources
     summary_options.skills = None
     summary_options.max_turns = 1
     summary_options.include_partial_messages = False
@@ -1005,8 +1034,10 @@ def _replay_summary_options(
 
 
 async def _deny_replay_summary_hook(
-    _input: _JsonObject, _tool_use_id: str | None, _context: object
-) -> _JsonObject:
+    _payload: Any,  # type: ignore[explicit-any]  # HookInput TypedDict
+    _tool_use_id: str | None,
+    _context: Any,  # type: ignore[explicit-any]  # HookContext
+) -> dict[str, Any]:  # type: ignore[explicit-any]  # HookJSONOutput
     return {
         "hookSpecificOutput": {
             "hookEventName": "PreToolUse",
@@ -1017,8 +1048,10 @@ async def _deny_replay_summary_hook(
 
 
 async def _deny_replay_summary_tool(
-    _tool_name: str, _tool_input: _JsonObject, _context: object
-) -> object:
+    _tool_name: str,
+    _tool_input: dict[str, Any],  # type: ignore[explicit-any]  # SDK tool input
+    _context: Any,  # type: ignore[explicit-any]  # ToolPermissionContext
+) -> Any:  # type: ignore[explicit-any]  # PermissionResult
     from claude_agent_sdk import PermissionResultDeny
 
     return PermissionResultDeny(message="Summarizing history uses no tools.")
@@ -3041,6 +3074,8 @@ class ClaudeSDKExecutor(Executor):
         # interrupt can stop one before the turn's client exists.
         self._replay_compactions: dict[str, asyncio.Task[_ReplayCompaction | None]] = {}
         self._interrupted_replays: set[str] = set()
+        # Set by close(): a turn still starting must not launch summarizer CLIs.
+        self._closed = False
 
         # True when the gateway transport was derived from a ~/.databrickscfg
         # profile (no gateway host or base URL supplied directly). Gates the
@@ -3722,6 +3757,8 @@ class ClaudeSDKExecutor(Executor):
         :returns: The summary text.
         :raises RuntimeError: If the CLI reports an error or returns no text.
         """
+        if self._closed:
+            raise RuntimeError("Claude SDK executor closed before summarizing")
         key = f"{session_key}{_REPLAY_SUMMARY_KEY_SUFFIX}"
         texts: list[str] = []
         result_text = ""
@@ -3743,6 +3780,11 @@ class ClaudeSDKExecutor(Executor):
                         block.text for block in message.content if isinstance(block, sdk.TextBlock)
                     )
                 elif isinstance(message, sdk.ResultMessage):
+                    usage = message.usage if isinstance(message.usage, dict) else {}
+                    tokens = [usage.get(name) for name in ("input_tokens", "output_tokens")]
+                    total = sum(value for value in tokens if isinstance(value, int))
+                    # Spent tokens count even when the summary is then rejected.
+                    _notify_usage_from_dict(model=model, usage={**usage, "total_tokens": total})
                     stop_reason = getattr(message, "stop_reason", None)
                     if message.is_error or stop_reason == "max_tokens":
                         raise RuntimeError(
@@ -3919,6 +3961,7 @@ class ClaudeSDKExecutor(Executor):
         await self._close_live_client(session_key, expected_client=state.client)
 
     async def close(self) -> None:
+        self._closed = True
         # A turn whose summary is stopped here ends cancelled instead of starting its turn.
         for session_key, compaction in self._replay_compactions.items():
             self._interrupted_replays.add(session_key)
@@ -5304,6 +5347,9 @@ class ClaudeSDKExecutor(Executor):
                 compacted_messages=compacted_messages,
             )
 
+        # Opening a client rewrites its options in place; summarizers start from the originals.
+        summary_base_options = copy.copy(options)
+        summary_base_options.env = dict(getattr(options, "env", None) or {})
         client_state = await self._open_client(
             sdk,
             session_key=session_key,
@@ -5362,57 +5408,65 @@ class ClaudeSDKExecutor(Executor):
             compact_command = _is_compact_command(latest_user.get("content"))
             if compact_command or _split_replayed_history(messages, replay_budget)[0]:
                 self._interrupted_replays.discard(session_key)
-                compaction_task = asyncio.create_task(
-                    self._compact_replayed_history(
-                        sdk,
-                        messages=messages,
-                        budget=replay_budget,
-                        compact_all=compact_command,
-                        session_key=session_key,
-                        options=options,
-                        model=model,
-                        static_api_key=static_api_key,
-                        managed_mcp=managed_mcp,
-                        prepare_cli=managed_mcp or brokered,
-                    )
-                )
-                # Registered until the summary ends, so an interrupt in between lands.
-                self._replay_compactions[session_key] = compaction_task
+                stopped = self._closed
                 try:
-                    yield CompactionStarted()
-                    try:
-                        compaction = await compaction_task
-                    except asyncio.CancelledError:
-                        current = asyncio.current_task()
-                        if current is not None and current.cancelling():
-                            raise
-                        compaction = None
-                    if compaction is None:
-                        yield CompactionFailed()
-                    else:
-                        yield CompactionComplete(
-                            summary=compaction.summary,
-                            token_count=sum(
-                                _estimated_replay_tokens(_render_prior_message(message))
-                                for message in compaction.messages
-                            ),
-                            model=model,
-                            compacted_messages=[
-                                _checkpoint_item(message) for message in compaction.messages
-                            ],
+                    if not stopped:
+                        compaction_task = asyncio.create_task(
+                            self._compact_replayed_history(
+                                sdk,
+                                messages=messages,
+                                budget=replay_budget,
+                                compact_all=compact_command,
+                                session_key=session_key,
+                                options=summary_base_options,
+                                model=model,
+                                static_api_key=static_api_key,
+                                managed_mcp=managed_mcp,
+                                prepare_cli=managed_mcp or brokered,
+                            )
                         )
-                        prompt = self._build_prompt(
-                            compaction.messages,
-                            resume_session=False,
-                            history_token_budget=replay_budget,
-                        )
-                finally:
-                    if not compaction_task.done():
-                        compaction_task.cancel()
-                    if self._replay_compactions.get(session_key) is compaction_task:
-                        del self._replay_compactions[session_key]
-                stopped = session_key in self._interrupted_replays
-                self._interrupted_replays.discard(session_key)
+                        # Registered until the summary ends, so an interrupt in between lands.
+                        self._replay_compactions[session_key] = compaction_task
+                        try:
+                            yield CompactionStarted()
+                            try:
+                                compaction = await compaction_task
+                            except asyncio.CancelledError:
+                                current = asyncio.current_task()
+                                if current is not None and current.cancelling():
+                                    raise
+                                compaction = None
+                            if compaction is None:
+                                yield CompactionFailed()
+                            else:
+                                yield CompactionComplete(
+                                    summary=compaction.summary,
+                                    token_count=sum(
+                                        _estimated_replay_tokens(_render_prior_message(message))
+                                        for message in compaction.messages
+                                    ),
+                                    model=model,
+                                    compacted_messages=[
+                                        _checkpoint_item(message)
+                                        for message in compaction.messages
+                                    ],
+                                )
+                                prompt = self._build_prompt(
+                                    compaction.messages,
+                                    resume_session=False,
+                                    history_token_budget=replay_budget,
+                                )
+                        finally:
+                            if not compaction_task.done():
+                                compaction_task.cancel()
+                            if self._replay_compactions.get(session_key) is compaction_task:
+                                del self._replay_compactions[session_key]
+                        stopped = self._closed or session_key in self._interrupted_replays
+                        self._interrupted_replays.discard(session_key)
+                except BaseException:
+                    # Cancelled or closed mid-summary: the unprimed client must not be resumed.
+                    self._evict_client_on_cancel(session_key, expected_client=client)
+                    raise
                 if stopped or compact_command:
                     # The fresh client never received the history, so a later turn must not
                     # resume on it.
