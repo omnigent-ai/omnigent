@@ -2953,6 +2953,7 @@ describe("ApprovalCard — shell command and working directory", () => {
     expect(screen.getByTestId("approval-card-command").textContent).toBe("ls");
     expect(screen.queryByTestId("approval-card-command-truncated")).toBeNull();
     expect(screen.getByTestId("approval-card-request-truncated")).toBeInTheDocument();
+    expect(screen.getByTestId("approval-card-request-text")).toHaveTextContent('"description"');
   });
 
   it("carries the working directory from a streamed prompt to the chat card", () => {

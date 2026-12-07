@@ -117,7 +117,13 @@ describe("approvalActionSummary", () => {
       elicitationWithPreview('Bash({"command": "git push origin release\\n# later"})'),
     );
 
-    expect(summary).toBe("Bash · git push origin release");
+    expect(summary).toBe("Bash · git push origin release …");
+  });
+
+  it("names a single-line command without a more-lines marker", () => {
+    expect(approvalActionSummary(elicitationWithPreview('Bash({"command": "ls -la"})'))).toBe(
+      "Bash · ls -la",
+    );
   });
 
   it("shortens a long first line with an ellipsis", () => {

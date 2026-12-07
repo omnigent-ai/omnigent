@@ -291,19 +291,13 @@ function ShellCommandView({
 }) {
   return (
     <div className="flex flex-col gap-2 text-sm">
-      {subject.command ? (
+      {subject.command && (
         <pre
           data-testid="approval-card-command"
           className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words"
         >
           {subject.command}
         </pre>
-      ) : (
-        preview && (
-          <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words">
-            {preview}
-          </pre>
-        )
       )}
       {subject.commandTruncated && (
         <span data-testid="approval-card-command-truncated" className="text-muted-foreground">
@@ -326,9 +320,19 @@ function ShellCommandView({
         </dl>
       )}
       {subject.requestTruncated && (
-        <span data-testid="approval-card-request-truncated" className="text-muted-foreground">
-          The request was cut off, so any later fields aren&apos;t shown here.
-        </span>
+        <>
+          <span data-testid="approval-card-request-truncated" className="text-muted-foreground">
+            The request was cut off. The text below is all of it that arrived.
+          </span>
+          {preview && (
+            <pre
+              data-testid="approval-card-request-text"
+              className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words"
+            >
+              {preview}
+            </pre>
+          )}
+        </>
       )}
     </div>
   );

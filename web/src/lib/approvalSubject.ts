@@ -82,11 +82,12 @@ export function bashCommandOf(contentPreview: string): BashCommandSubject | null
   };
 }
 
-/** The command's first non-empty line, shortened for a one-line summary. */
+/** The command's first non-empty line, shortened for a one-line summary; `…` marks more lines. */
 function firstLine(command: string): string {
-  const line = command.split("\n").find((part) => part.trim() !== "") ?? "";
-  const text = line.trim();
-  return text.length > SUMMARY_LIMIT ? `${text.slice(0, SUMMARY_LIMIT - 1)}…` : text;
+  const lines = command.split("\n").filter((part) => part.trim() !== "");
+  const text = (lines[0] ?? "").trim();
+  const shortened = text.length > SUMMARY_LIMIT ? `${text.slice(0, SUMMARY_LIMIT - 1)}…` : text;
+  return lines.length > 1 ? `${shortened} …` : shortened;
 }
 
 /** One-line label for a collapsed row, e.g. `Bash · git push origin release`. */
