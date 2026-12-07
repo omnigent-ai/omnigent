@@ -1490,7 +1490,8 @@ describe("the Factory Team", () => {
     },
   );
 
-  it("shows a refused save or start inline and keeps the draft", async () => {
+  it("shows a refused save or start inline, keeps the draft, and retries the start", async () => {
+    let starts = 0;
     serve({
       owned: true,
       override: (method, path) => {
@@ -1502,10 +1503,16 @@ describe("the Factory Team", () => {
             },
           ];
         }
-        if (method === "POST" && path.endsWith("/session")) {
+        // The role's session isn't ready the first time, as while a host is still starting.
+        if (method === "POST" && path.endsWith("/session") && (starts += 1) === 1) {
           return [
-            400,
-            { error: { code: "invalid_input", message: "Reviewer is retired; restore it" } },
+            503,
+            {
+              error: {
+                code: "unavailable",
+                message: "The role session has not finished starting; retry the request",
+              },
+            },
           ];
         }
         return undefined;
@@ -1531,9 +1538,13 @@ describe("the Factory Team", () => {
 
     fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
     await waitFor(() =>
-      expect(within(dialog).getByText("Reviewer is retired; restore it")).toBeInTheDocument(),
+      expect(
+        within(dialog).getByText("The role session has not finished starting; retry the request"),
+      ).toBeInTheDocument(),
     );
     expect(screen.getByTestId("location")).toHaveTextContent("/projects/Payments");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
+    await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent(NEW_SESSION));
   });
 });
 
@@ -2199,37 +2210,6 @@ describe("the Team's layout", () => {
     );
   });
 
-  it("shows a role start that isn't ready yet inline, and can try again", async () => {
-    let starts = 0;
-    serve({
-      owned: true,
-      override: (method, path) => {
-        if (method !== "POST" || !path.endsWith("/session")) return undefined;
-        starts += 1;
-        return starts === 1
-          ? [
-              503,
-              {
-                error: {
-                  code: "unavailable",
-                  message: "The role session has not finished starting; retry the request",
-                },
-              },
-            ]
-          : undefined;
-      },
-    });
-    renderHome();
-    const dialog = await openTeam();
-    pick(dialog, "Designer");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
-    expect(await within(dialog).findByRole("alert")).toHaveTextContent(
-      "The role session has not finished starting; retry the request",
-    );
-    fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
-    await waitFor(() => expect(screen.getByTestId("location")).toHaveTextContent(NEW_SESSION));
-  });
-
   it("counts instructions in the server's bytes once trimmed, and won't save past the limit", async () => {
     serve({ owned: true });
     renderHome();
@@ -2251,6 +2231,17 @@ describe("the Team's layout", () => {
       "8,000 / 8,000 bytes",
     );
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeEnabled();
+    // The server strips as Python does: a leading U+0085 (2 bytes) goes, a trailing BOM stays.
+    fireEvent.change(field, { target: { value: `\u0085${"x".repeat(7_999)}` } });
+    expect(within(dialog).getByTestId("factory-team-instructions-size")).toHaveTextContent(
+      "7,999 / 8,000 bytes",
+    );
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeEnabled();
+    fireEvent.change(field, { target: { value: `${"x".repeat(7_999)}\uFEFF` } });
+    expect(within(dialog).getByTestId("factory-team-instructions-size")).toHaveTextContent(
+      "8,002 / 8,000 bytes",
+    );
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
     // jsdom skips maxLength, which stands in for text past the routes' character cap.
     fireEvent.change(field, { target: { value: `${"x".repeat(7_990)}${" ".repeat(20)}` } });
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
@@ -2279,41 +2270,59 @@ describe("the Team's layout", () => {
     expect(writes(recorded)).toEqual([]);
   });
 
-  it.each([
-    { kind: "router", label: "Receives routed events" },
-    { kind: "reviewer", label: "Reviews changes" },
-  ])("keeps a pending $kind write locked while Routing closes and reopens", async ({ label }) => {
-    let finishWrite = () => {};
-    const pendingWrite = new Promise<void>((resolve) => {
-      finishWrite = resolve;
-    });
-    const recorded = serve({
-      owned: true,
-      override: async (method) => {
-        if (method === "PUT") await pendingWrite;
-        return undefined;
-      },
-    });
-    renderHome();
-    const dialog = await openTeam();
-    pick(dialog, "Routing");
-    fireEvent.change(within(dialog).getByRole("combobox", { name: label }), {
-      target: { value: DESIGNER_ID },
-    });
-    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+  it.each(
+    [
+      { kind: "router", label: "Receives routed events", ordered: false },
+      { kind: "reviewer", label: "Reviews changes", ordered: false },
+      { kind: "ordered reviewers", label: "Add reviewer", ordered: true },
+    ].flatMap((routing) => [
+      { ...routing, fails: false },
+      { ...routing, fails: true },
+    ]),
+  )(
+    "keeps a $kind write locked, and its failure shown, across a visit elsewhere (fails: $fails)",
+    async ({ label, ordered, fails }) => {
+      let finishWrite = () => {};
+      const pendingWrite = new Promise<void>((resolve) => {
+        finishWrite = resolve;
+      });
+      const recorded = serve({
+        owned: true,
+        ...(ordered && { reviewerIds: [] }),
+        override: async (method) => {
+          if (method !== "PUT") return undefined;
+          await pendingWrite;
+          return fails ? [503, { error: { message: "Routing unavailable" } }] : undefined;
+        },
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Routing");
+      fireEvent.change(within(dialog).getByRole("combobox", { name: label }), {
+        target: { value: DESIGNER_ID },
+      });
+      await waitFor(() => expect(writes(recorded)).toHaveLength(1));
 
-    pick(dialog, "Lead");
-    pick(dialog, "Routing");
-    const select = within(dialog).getByRole("combobox", { name: label });
-    expect(select).toBeDisabled();
-    fireEvent.change(select, { target: { value: REVIEWER_ID } });
-    expect(writes(recorded)).toHaveLength(1);
-    await act(async () => finishWrite());
-    await waitFor(() =>
-      expect(within(dialog).getByRole("combobox", { name: label })).toBeEnabled(),
-    );
-    expect(writes(recorded)).toHaveLength(1);
-  });
+      pick(dialog, "Lead");
+      pick(dialog, "Routing");
+      const select = within(dialog).getByRole("combobox", { name: label });
+      expect(select).toBeDisabled();
+      fireEvent.change(select, { target: { value: REVIEWER_ID } });
+      expect(writes(recorded)).toHaveLength(1);
+      // The write settles while another entry is open.
+      pick(dialog, "Lead");
+      await act(async () => finishWrite());
+      pick(dialog, "Routing");
+      await waitFor(() =>
+        expect(within(dialog).getByRole("combobox", { name: label })).toBeEnabled(),
+      );
+      if (fails) {
+        const routing = within(dialog).getByRole("region", { name: "Routing" });
+        expect(within(routing).getByRole("alert")).toHaveTextContent("Routing unavailable");
+      }
+      expect(writes(recorded)).toHaveLength(1);
+    },
+  );
 
   it("says why Save is off while the settings that block it are folded away", async () => {
     const unsafeMode = [...APPROVAL_SKIPPING_MODES][0];
