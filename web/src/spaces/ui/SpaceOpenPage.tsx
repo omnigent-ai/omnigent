@@ -72,10 +72,7 @@ export function SpaceOpenPage() {
 
   if (error === undefined) {
     return (
-      <div
-        role="status"
-        className="flex min-h-0 flex-1 items-center justify-center gap-2 text-ui text-muted-foreground"
-      >
+      <div className="flex min-h-0 flex-1 items-center justify-center gap-2 text-ui text-muted-foreground">
         <Loader2Icon className="size-4 animate-spin" />
         Opening space…
       </div>

@@ -1363,6 +1363,16 @@ describe("the space beside New session", () => {
     await waitFor(() => expect(screen.queryByText("shows Board")).toBeNull());
   });
 
+  it("gives way to an opening screen when the session never shows the space", async () => {
+    vi.mocked(getSessionSpaces).mockResolvedValue([BOARD]);
+    // The session leaves its panel on another tab each time, so the space is never shown.
+    beginSpaceOpening(BOARD.id, "Board");
+    renderWithSpaces(<Rail conversationId="conv_1" onShow={() => false} />, {
+      path: `/c/conv_1?space=${BOARD.id}`,
+    });
+    await waitFor(() => expect(useSpaceRailRequest.getState().opening).toBeNull());
+  });
+
   it("gives way to a space's notice when its poll finds it gone, while it opens", async () => {
     vi.mocked(getSpace).mockResolvedValue(BOARD);
     const queryClient = new QueryClient({

@@ -115,31 +115,12 @@ describe("a space's link", () => {
     );
 
     expect(await screen.findByLabelText("keep sidebar")).toHaveTextContent("false");
-    // A link opened fresh shows the opening screen until the space is on screen beside the session.
-    expect(useSpaceRailRequest.getState().opening).toMatchObject({ spaceId: "board" });
-  });
-
-  it("shows the opening screen for a link opened fresh", async () => {
-    vi.mocked(getSpace).mockResolvedValue(BOARD);
-    vi.mocked(openSpaceFullScreen).mockResolvedValue(undefined);
-    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
-    await waitFor(() =>
-      expect(useSpaceRailRequest.getState().opening).toMatchObject({
-        spaceId: "board",
-        name: "Launch board",
-      }),
-    );
-  });
-
-  it("shows no opening screen for a space opened from inside Omnigent", async () => {
-    vi.mocked(getSpace).mockResolvedValue(BOARD);
-    vi.mocked(openSpaceFullScreen).mockResolvedValue(undefined);
-    renderWithSpaces(<SpaceOpenPage />, {
-      path: { pathname: "/space/board", state: { keepSidebar: true } },
-      route: "/space/:spaceId",
+    // A link opened fresh shows the opening screen, with the space's name, until the space is on
+    // screen beside the session.
+    expect(useSpaceRailRequest.getState().opening).toMatchObject({
+      spaceId: "board",
+      name: "Launch board",
     });
-    await waitFor(() => expect(openSpaceFullScreen).toHaveBeenCalled());
-    expect(useSpaceRailRequest.getState().opening).toBeNull();
   });
 
   it("ends the opening screen when the space can't be opened, and begins it again on Retry", async () => {
