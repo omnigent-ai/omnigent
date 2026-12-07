@@ -1,7 +1,7 @@
 # Factory project Summary
 
 Factory projects with beta availability show a Board / Summary switch. Summary
-puts recorded KPI values, activity insights and pull request metrics in the main
+puts Highlights, recorded KPI values, spend allocations, activity insights and pull request metrics in the main
 project area, with section navigation beside the content on wide layouts and
 above it on narrow layouts.
 The section links, rounded cards, tinted icons and inset metric cells follow
@@ -10,13 +10,25 @@ the ticket-board prototype's Summary styles using the app's theme colors.
 ## Sub-features
 
 - `navigation`: Board / Summary and section links preserve URL state, support
-  direct links and keep the KPI window and expanded daily values when switching.
+  direct links and keep the shared window and expanded daily values when switching.
   Files opens and closes independently of the selected Board / Summary tab.
   Entering a ticket query in Summary opens Board search, preserving the query,
   remembered Summary section and unrelated URL parameters.
 - `lazy-reads`: Only the selected Summary section starts reads; hidden insights
   stop polling. Files covering Summary on a phone also pauses its reads without
   losing section controls. Factory and beta availability still gate the entire view.
+- `highlights`: Approximate recorded spend and collected ticket/session activity,
+  with real UTC ranges, daily values and explicit coverage or unavailable states.
+  Daily recorded values never fill a missing source day with zero. The shared
+  7/30-day Window drives Highlights, KPIs and Spend breakdown; Highlights includes
+  today, while KPIs end yesterday. People and contribution metrics remain unavailable.
+- `spend-breakdown`: Saved approximate allocations by role or ticket, with actual
+  snapshot dates and as-of time, generation totals and unattributed amounts kept
+  separate from loaded rows. Load more reads one bounded page, including empty
+  continuation pages. Expired cursors offer Restart from first page. Role names
+  come from one bounded identities read; missing/retired names use IDs. Only
+  Editors can manually Build/Continue; opening the section never starts a build.
+  A build-only 403 reports the rejected action while preserving readable tables.
 - `kpis`: Seven or thirty completed UTC days, daily details, target comparisons,
   refresh, partial results and unavailable or unreadable definitions. **KPI definitions**
   opens the saved targets; only the owner can add or edit up to six definitions.
@@ -35,9 +47,9 @@ the ticket-board prototype's Summary styles using the app's theme colors.
 ## How to get to it (user POV)
 
 - Open a Factory project with beta availability and choose Summary. KPIs opens
-  by default; choose Insights or Pull requests in Summary sections.
+  by default; choose Highlights, Spend breakdown, Insights or Pull requests in Summary sections.
 - Open a project URL with `tab=summary` and optional `section=kpis`,
-  `section=insights` or `section=prs`. Unknown sections fall back to KPIs.
+  `section=highlights`, `section=spend`, `section=insights` or `section=prs`. Unknown sections fall back to KPIs.
 - On a phone, choose Summary, tap the search button (labeled **Search tickets**),
   and enter a query to open matching Board results. Returning to Summary keeps
   its remembered section.
@@ -46,23 +58,26 @@ the ticket-board prototype's Summary styles using the app's theme colors.
 ## Driving it with the repro environment
 
 Preconditions: A Factory-enabled server and a project with beta availability;
-Viewers can read, while Editors can explicitly rebuild recorded PR lists.
+Viewers can read, while Editors can explicitly rebuild recorded PR lists and spend allocations.
 
 - Navigation and direct entry: `web/src/projectHome/FactoryTicketBoard.test.tsx`
   covers lazy section reads, retained window/details, URL state, Viewer/Editor
   controls, insight polling/refusal and feature gates.
+- Highlights and spend breakdown: `web/src/projectHome/FactoryProjectHighlights.test.tsx`
+  covers shared windows, actual UTC dates, daily missing values, shared-observer
+  refusals, bounded pages and manual-build permissions and 403 refusals.
 - KPI values: `web/src/projectHome/FactoryProjectKpiValues.test.tsx` covers
   value states, refresh, window changes and persistent refusal handling.
 - Pull requests: `web/src/projectHome/FactoryProjectPrMetrics.test.tsx` covers
   pagination, snapshot replacement, refusal races and bounded rebuild controls.
 - In the full styled app against a real backend, choose Summary and visit all
-  three sections. Change the KPI window and expand Daily values, then switch
+  sections. Change the shared window and expand Daily values, then switch
   sections and back; both selections remain. Reload a section link to confirm
   it opens directly. At a narrow window width, navigation stays above content.
 
 ## Gotchas
 
-- Summary reads recorded data; opening a section does not rebuild PR metrics.
+- Summary reads recorded data; opening a section does not rebuild PR metrics or spend allocations.
 - KPI values exclude today; insights include today in UTC. Commit counts are
   separate caller-reported records and are not attributed to individual PRs.
 - After access is restored, reload the page to check again. Insights also
@@ -71,4 +86,5 @@ Viewers can read, while Editors can explicitly rebuild recorded PR lists.
 - Saving definitions requires the saved base revision. Conflicts and failed
   reloads keep the draft; copy changes before **Discard draft and reload**.
   Unreadable saved definitions are preserved and cannot be replaced by the UI.
-  Spend retains its existing toolbar action.
+  Spend retains its existing toolbar action. Highlights and spend read refusals
+  persist across window changes; a build-only 403 does not revoke readable snapshots.
