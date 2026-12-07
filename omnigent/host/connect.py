@@ -974,6 +974,12 @@ async def _close_working_copy_snapshots() -> None:
         _logger.warning("Couldn't remove the working-copy snapshot stores", exc_info=True)
 
 
+def _log_capability_discovery_failure(task: asyncio.Task[None]) -> None:
+    """Log an unexpected startup discovery error; the next connection retries it."""
+    if not task.cancelled() and (error := task.exception()) is not None:
+        _logger.error("Host startup capability discovery failed", exc_info=error)
+
+
 class HostConnectError(Exception):
     """A non-retryable failure while opening the host tunnel.
 
@@ -1399,6 +1405,8 @@ class HostProcess:
         # to OMNIGENT_USER_ID so host/runner debug-log rows carry it. None until
         # resolved, or on a single-user server / managed host where it is absent.
         self._owner_user_id: str | None = None
+        # Background owner lookup; a launch waits for it so its runner is attributed.
+        self._owner_lookup_task: asyncio.Task[None] | None = None
         # The fronting Databricks workspace id for this server, published to
         # DATABRICKS_WORKSPACE_ID for the host's own debug-log rows and injected
         # into every runner this host spawns; None on a non-Databricks server.
@@ -2275,6 +2283,8 @@ class HostProcess:
         # The runner is 1:1 with this host's owner (cross-owner co-location is
         # rejected server-side), so hand it our resolved owner for user_id
         # attribution of runner-level log records.
+        if (owner_lookup := self._owner_lookup_task) is not None and not owner_lookup.done():
+            await asyncio.wait({owner_lookup})
         if self._owner_user_id:
             env[USER_ID_ENV_VAR] = self._owner_user_id
         # The workspace id is resolved from the same server URL the runner dials,
@@ -5165,6 +5175,7 @@ class HostProcess:
                 self._initialize_capabilities(),
                 name="host-capability-discovery",
             )
+            self._capability_init_task.add_done_callback(_log_capability_discovery_failure)
 
     async def _lifecycle_monitor_loop(self) -> None:
         """Self-terminate once this daemon no longer owns its registry record.
@@ -5506,6 +5517,11 @@ class HostProcess:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await self._capability_init_task
                 self._capability_init_task = None
+            if self._owner_lookup_task is not None:
+                self._owner_lookup_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._owner_lookup_task
+                self._owner_lookup_task = None
             if self._zygote_prestart_task is not None:
                 self._zygote_prestart_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -5696,7 +5712,7 @@ class HostProcess:
         disconnect_error: BaseException | None = None
         try:
             async with diagnostics.monitoring(report_diagnostics, connection_id=connection_id):
-                await self._ensure_owner_user_id(headers=headers)
+                self._start_owner_lookup(headers)
                 _logger.info(
                     "Host tunnel connected",
                     extra=debug_event(
@@ -5770,6 +5786,15 @@ class HostProcess:
             # ``async with`` this replaced; the manual enter is only so the
             # upgrade-time exception can be classified above.
             await ws_cm.__aexit__(*sys.exc_info())
+
+    def _start_owner_lookup(self, headers: dict[str, str]) -> None:
+        """Resolve the owner off the registration path; one lookup is shared across reconnects."""
+        if self._owner_user_id is not None:
+            return
+        if self._owner_lookup_task is None or self._owner_lookup_task.done():
+            self._owner_lookup_task = asyncio.create_task(
+                self._ensure_owner_user_id(headers=headers), name="host-owner-lookup"
+            )
 
     async def _ensure_owner_user_id(self, *, headers: dict[str, str] | None = None) -> None:
         """Resolve this host's owning user once and publish it for attribution.
@@ -5918,10 +5943,12 @@ class HostProcess:
     async def _serve_frames(
         self, ws: websockets.asyncio.client.ClientConnection, *, connection_id: str | None = None
     ) -> None:
-        """Wait for bounded startup discovery, register, then service the connection."""
+        """Register at once, then service the connection.
+
+        Startup capability discovery keeps running in the background; the
+        readiness loop publishes its result as soon as it finishes.
+        """
         self._start_capability_discovery()
-        if self._capability_init_task is not None:
-            await asyncio.shield(self._capability_init_task)
         _tel_opt_out = False
         try:
             from omnigent.telemetry.client import is_disabled as _tel_disabled
@@ -5965,7 +5992,11 @@ class HostProcess:
         # the server is offline. Successful or in-flight work is retained.
         self._ensure_model_options_prewarm()
         self._ws = ws
-        readiness_task = asyncio.create_task(self._harness_readiness_loop(ws))
+        readiness_task = asyncio.create_task(
+            self._harness_readiness_loop(
+                ws, published=(hello.configured_harnesses, hello.gateway_inference)
+            )
+        )
         recovery_task = asyncio.create_task(self._session_recovery_loop(ws))
         credential_probe_task = asyncio.create_task(self._credential_probe_loop())
         try:
@@ -6041,21 +6072,40 @@ class HostProcess:
     async def _harness_readiness_loop(
         self,
         ws: websockets.asyncio.client.ClientConnection,
+        *,
+        published: tuple[dict[str, HarnessAvailability] | None, dict[str, bool] | None]
+        | None = None,
     ) -> None:
-        """Refresh advisory capabilities without endangering the tunnel."""
-        published_configured = self._configured_harnesses
-        published_gateway = self._gateway_inference
+        """Refresh advisory capabilities without endangering the tunnel.
+
+        :param published: Readiness and gateway backing the hello already
+            reported; defaults to the current snapshot.
+        """
+        published_configured, published_gateway = (
+            published
+            if published is not None
+            else (self._configured_harnesses, self._gateway_inference)
+        )
         loop = asyncio.get_running_loop()
         next_quick = loop.time() + HARNESS_READINESS_REFRESH_INTERVAL_S
         next_full = loop.time() + HARNESS_READINESS_FULL_REFRESH_INTERVAL_S
+        # Publish startup discovery as soon as it lands rather than on the next tick.
+        startup_task = self._capability_init_task
         while True:
-            await asyncio.sleep(max(0.0, min(next_quick, next_full) - loop.time()))
+            publish_startup = False
+            if startup_task is not None:
+                # Also covers discovery that finished while the hello was sent.
+                publish_startup = True
+                await asyncio.wait({startup_task})
+            else:
+                await asyncio.sleep(max(0.0, min(next_quick, next_full) - loop.time()))
+            startup_task = None
             now = loop.time()
             generation = self._capability_generation
             configured = self._configured_harnesses
             gateway = self._gateway_inference
-            refresh_full = configured is None or now >= next_full
-            if now >= next_quick:
+            refresh_full = not publish_startup and (configured is None or now >= next_full)
+            if not publish_startup and now >= next_quick:
                 next_quick = now + HARNESS_READINESS_REFRESH_INTERVAL_S
                 if not refresh_full and configured is not None:
                     try:
@@ -6076,6 +6126,8 @@ class HostProcess:
                     self._replace_capabilities(new_configured, new_gateway)
             configured = self._configured_harnesses
             gateway = self._gateway_inference
+            # Gateway backing without readiness waits: the readiness frame needs
+            # readiness, which the next refresh or the next hello supplies.
             if configured is not None and (
                 configured != published_configured or gateway != published_gateway
             ):

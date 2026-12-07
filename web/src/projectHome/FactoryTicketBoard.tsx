@@ -239,7 +239,6 @@ function FactoryProjectHome({
   const selectedView = summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
   const teamButton = useRef<HTMLButtonElement>(null);
   const shareButton = useRef<HTMLButtonElement>(null);
-  const [teamSelection, setTeamSelection] = useState("orchestrator");
   const [rulesDialog, setRulesDialog] = useState<"stages" | "settings" | "mandate" | null>(null);
   if (
     rulesDialog !== null &&
@@ -483,10 +482,7 @@ function FactoryProjectHome({
                     active={rulesOpen && mainAreaVisible}
                     settings={settings.data}
                     owner={owner}
-                    onTeam={() => {
-                      setTeamSelection("orchestrator");
-                      teamButton.current?.click();
-                    }}
+                    onTeam={() => teamButton.current?.click()}
                     onMandate={() => setRulesDialog("mandate")}
                     onShare={() => shareButton.current?.click()}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
@@ -508,8 +504,6 @@ function FactoryProjectHome({
               teamButton={
                 <FactoryTeamButton
                   buttonRef={teamButton}
-                  initialSelection={teamSelection}
-                  onClosed={() => setTeamSelection("orchestrator")}
                   projectId={projectId}
                   projectName={projectName}
                   access={teamAccess(owner, level)}
