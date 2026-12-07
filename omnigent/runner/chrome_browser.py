@@ -144,13 +144,25 @@ class TabOwnership:
     session_id: str
     state_file: Path
 
-    async def claim(self, targets: list[Mapping[str, Any]]) -> set[str]:
+    async def recorded(self) -> set[str]:
+        """The tabs recorded for this session right now."""
+        state = await asyncio.to_thread(read_state, self.state_file)
+        return set(state.tabs.get(self.session_id, []))
+
+    async def claim(
+        self, targets: list[Mapping[str, Any]], *, recorded_before: set[str] | None = None
+    ) -> set[str]:
         """
         Record this session's tabs among *targets* and return their ids.
 
         Keeps the session's recorded tabs that still exist, and takes every page
-        no session owns yet: one a known tab opened goes to that tab's session,
-        the rest to this one.
+        no session owns yet: one opened from a known tab, however many pop-ups
+        deep, goes to that tab's session, the rest to this one.
+
+        :param recorded_before: The session's record read before *targets* was
+            listed. Only those tabs are dropped when *targets* lacks them; a tab
+            recorded since is newer than the list. ``None`` treats every
+            recorded tab as older.
         """
         pages = {
             str(target.get("targetId")): target
@@ -160,15 +172,37 @@ class TabOwnership:
         owned: set[str] = set()
 
         def change(state: ChromeBrowserState) -> None:
-            mine = [tab for tab in state.tabs.get(self.session_id, []) if tab in pages]
-            for target_id, target in pages.items():
-                if state.tab_owner(target_id) is not None or target_id in mine:
-                    continue
-                opener_owner = state.tab_owner(str(target.get("openerId") or ""))
-                if opener_owner is None or opener_owner == self.session_id:
+            mine = [
+                tab
+                for tab in state.tabs.get(self.session_id, [])
+                if tab in pages or (recorded_before is not None and tab not in recorded_before)
+            ]
+            assigned: dict[str, str] = {}
+
+            def owner(target_id: str) -> str | None:
+                if target_id in mine:
+                    return self.session_id
+                return assigned.get(target_id) or state.tab_owner(target_id)
+
+            unowned = [target_id for target_id in pages if owner(target_id) is None]
+            # Follow opener chains to a fixed point, so enumeration order doesn't matter.
+            progressed = True
+            while progressed:
+                progressed = False
+                for target_id in list(unowned):
+                    opener_owner = owner(str(pages[target_id].get("openerId") or ""))
+                    if opener_owner is not None:
+                        assigned[target_id] = opener_owner
+                        unowned.remove(target_id)
+                        progressed = True
+            # What's left has no known opener; its pop-ups follow it to this session.
+            for target_id in unowned:
+                assigned[target_id] = self.session_id
+            for target_id, session_id in assigned.items():
+                if session_id == self.session_id:
                     mine.append(target_id)
                 else:
-                    state.tabs[opener_owner].append(target_id)
+                    state.tabs[session_id].append(target_id)
             if mine:
                 state.tabs[self.session_id] = mine
             else:
@@ -543,11 +577,13 @@ class ChromeBrowserSession:
     async def run(self) -> None:
         """Serve the viewer until either side goes away."""
         await self._cdp.command("Target.setDiscoverTargets", {"discover": True})
+        # Read first: a tab this session records after the list is newer than it.
+        recorded = await self._ownership.recorded() if self._ownership is not None else None
         targets = (await self._cdp.command("Target.getTargets")).get("targetInfos", [])
         for target in targets:
             self._note_tab(target)
         if self._ownership is not None:
-            self._owned = await self._ownership.claim(targets)
+            self._owned = await self._ownership.claim(targets, recorded_before=recorded)
         await self._attach_first_usable()
         # Only once a page is shown, so a viewer can't mistake a failing attach for a stream.
         await self._send_json({"type": "ready", "read_only": self._read_only})

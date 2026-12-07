@@ -847,17 +847,50 @@ async def test_a_pop_up_belongs_to_the_session_whose_tab_opened_it(tmp_path: Pat
     await _finish(other, other_task)
 
 
+@pytest.mark.parametrize("descendants_first", [False, True], ids=["parent-first", "child-first"])
 async def test_a_pop_up_opened_while_no_viewer_watched_still_follows_its_opener(
-    tmp_path: Path,
+    tmp_path: Path, descendants_first: bool
 ) -> None:
     state_file = tmp_path / "state.json"
     update_state(state_file, lambda state: state.tabs.update({"session-a": ["page-1"]}))
     pop_up = {**_OTHER_PAGE, "openerId": "page-1"}
+    # A pop-up the pop-up opened.
+    nested = {"targetId": "page-3", "type": "page", "url": "about:blank", "openerId": "page-2"}
+    targets = [nested, pop_up, _PAGE] if descendants_first else [_PAGE, pop_up, nested]
 
-    viewer, task = await _start_owned(_FakeChrome(targets=[_PAGE, pop_up]), state_file, "b")
+    viewer, task = await _start_owned(_FakeChrome(targets=targets), state_file, "b")
 
-    assert read_state(state_file).tabs == {"session-a": ["page-1", "page-2"], "b": ["created-1"]}
+    tabs = read_state(state_file).tabs
+    assert sorted(tabs["session-a"]) == ["page-1", "page-2", "page-3"]
+    assert tabs["b"] == ["created-1"]
     await _finish(viewer, task)
+
+
+async def test_a_tab_recorded_after_the_target_list_keeps_its_owner(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    chrome = _FakeChrome(targets=[])
+    answer = chrome._result
+
+    def result(method: str) -> dict[str, Any]:
+        if method == "Target.getTargets":
+            # Another viewer of the session records a new tab after this list was made.
+            update_state(state_file, lambda state: state.tabs.update({"session-a": ["newer"]}))
+        return answer(method)
+
+    chrome._result = result  # type: ignore[method-assign]
+    viewer, task = await _start_owned(chrome, state_file, "session-a")
+
+    assert read_state(state_file).tabs == {"session-a": ["newer", "created-1"]}
+    other_chrome = _FakeChrome(
+        targets=[{"targetId": "newer", "type": "page", "url": "about:blank"}], created_id="b-1"
+    )
+    other, other_task = await _start_owned(other_chrome, state_file, "session-b")
+    assert read_state(state_file).tabs == {
+        "session-a": ["newer", "created-1"],
+        "session-b": ["b-1"],
+    }
+    await _finish(viewer, task)
+    await _finish(other, other_task)
 
 
 async def test_a_session_s_tabs_from_an_earlier_chrome_are_dropped(tmp_path: Path) -> None:
@@ -872,10 +905,9 @@ async def test_a_session_s_tabs_from_an_earlier_chrome_are_dropped(tmp_path: Pat
     await _finish(viewer, task)
 
 
-async def test_without_a_state_file_every_tab_is_shown(tmp_path: Path) -> None:
+async def test_without_a_state_file_every_tab_is_shown() -> None:
     chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
     viewer, task = await _start(chrome)
 
     assert _picker(viewer) == ["page-1", "page-2"]
-    assert not list(tmp_path.iterdir())
     await _finish(viewer, task)
