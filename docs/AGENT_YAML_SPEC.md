@@ -169,8 +169,8 @@ runners ignore the spec's tool switches on those routes.
 
 Codex sessions start from a private Codex home populated from the host user's
 `~/.codex` (or `$CODEX_HOME`), so they load that user's MCP servers, plugins,
-hooks, `AGENTS.md`, rules and other `config.toml` settings. To run an agent with
-only its own spec, set `minimal_config: true` in `executor.config`:
+hooks, `AGENTS.md`, rules and other `config.toml` settings. To leave out that
+ambient configuration, set `minimal_config: true` in `executor.config`:
 
 ```yaml
 spec_version: 1
@@ -184,10 +184,11 @@ skills: none
 ```
 
 The private home then keeps only the Codex login and the provider-routing
-settings (`model_provider`, `model_providers` and `profiles`). MCP servers from
-an explicitly selected Codex profile still load. Omnigent's own tools, the
-spec's MCP servers and Omnigent's policy hook are unaffected. Pair the option
-with `skills: none` to hide host skills as well.
+settings (`model_provider`, `model_providers` and `profiles`). An explicitly
+selected Codex profile still applies in full, including its MCP servers and
+`developer_instructions`. Omnigent's own tools, the spec's MCP servers and
+Omnigent's policy hook are unaffected. Pair the option with `skills: none` to
+hide host skills as well.
 
 The value must be a YAML boolean; omitting it or setting it to `null` keeps the
 default. `minimal_config: false` does not undo a runner operator's
