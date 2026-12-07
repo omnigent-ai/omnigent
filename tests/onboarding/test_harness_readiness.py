@@ -373,6 +373,41 @@ def test_auth_aware_native_harness_reports_binary_missing(
     assert result["opencode-native"] == "binary-missing"
 
 
+@pytest.mark.parametrize(
+    ("launched_command", "launcher_installed", "expected"),
+    [
+        ("claude-wrapper", True, True),
+        ("claude-wrapper", False, "binary-missing"),
+        ("claude", True, "binary-missing"),
+    ],
+)
+def test_configured_claude_launcher_decides_claude_native_readiness(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    launched_command: str,
+    launcher_installed: bool,
+    expected: HarnessAvailability,
+) -> None:
+    """A configured launcher replaces the ``claude`` check unless it runs ``claude`` itself."""
+    launcher_dir = tmp_path / "launcher-bin"
+    launcher_dir.mkdir()
+    if launcher_installed:
+        _write_fake_executable(launcher_dir, "claude-wrapper", None)
+    launch = {"command": "env", "args": ["WRAPPER_MODE=omni", launched_command, "--"]}
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump({"harness": {"claude-native": launch}}))
+    monkeypatch.delenv("OMNIGENT_CLAUDE_PATH", raising=False)
+    monkeypatch.setenv(
+        "PATH",
+        os.pathsep.join([str(tmp_path / "tmux-bin"), str(launcher_dir), "/usr/bin", "/bin"]),
+    )
+
+    result = configured_harness_map()
+
+    assert result["claude-native"] == expected
+    assert result["native-claude"] == expected
+    assert harness_is_configured("claude-native") is (expected is True)
+
+
 def test_auth_aware_native_harness_needs_auth_when_installed_not_signed_in(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
