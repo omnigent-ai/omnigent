@@ -41,6 +41,9 @@ import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { canReturnFocusTo } from "@/lib/focusReturn";
 import {
   commentOnTicket,
+  reassignTicketOwner,
+  canManageShares,
+  type TicketOwnerChange,
   factoryKeys,
   getTicket,
   updateTicket,
@@ -85,6 +88,8 @@ import {
   useFactoryDraftValue,
   type FactoryDraftSender,
 } from "./factoryTicketDrafts";
+
+import { FactoryTicketOwner } from "./FactoryTicketOwner";
 
 const NO_RELATED: string[] = [];
 const NO_ROLES: ProjectIdentity[] = [];
@@ -147,6 +152,9 @@ export function FactoryTicketPanel({
   const phone = useIsMobileViewport();
   const identities = useFactoryIdentities(projectId);
   const assigneeLabelId = useId();
+  const ownerWrite = useTicketWrite(projectId, ticketId, (change: TicketOwnerChange) =>
+    reassignTicketOwner(projectId, ticketId, change),
+  );
   const labelWrite = useTicketWrite(projectId, ticketId, (changes: TicketEdit) =>
     updateTicket(projectId, ticketId, changes),
   );
@@ -329,6 +337,12 @@ export function FactoryTicketPanel({
             </Button>
           )}
         </dd>
+        <FactoryTicketOwner
+          projectId={projectId}
+          ticket={ticket}
+          canManage={canManageShares(permissionLevel ?? 0)}
+          write={ownerWrite}
+        />
         {ticket.requested_by && (
           <>
             <dt className="text-muted-foreground">Requested by</dt>
