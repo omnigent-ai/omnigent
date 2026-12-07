@@ -642,7 +642,8 @@ export function GridSessionPane({
                     open={selected && workspacePanel.open}
                     inert={!selected || !workspacePanel.open}
                     showFilesPanel={showFiles}
-                    showGithubTab={showFiles || rightRailTab === "github"}
+                    showGithubTab={showFiles}
+                    showOpenedPullRequests={canBrowse}
                     showTasksTab={
                       (isFeatureEnabled(serverInfo, "workflows") &&
                         serverInfo !== "loading" &&

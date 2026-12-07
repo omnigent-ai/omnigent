@@ -279,6 +279,8 @@ const tabsRouting = vi.hoisted(() => ({
     bindsHistory?: boolean;
     open?: boolean;
     openTerminalTab?: (key: string) => void;
+    showGithubTab?: boolean;
+    showOpenedPullRequests?: boolean;
   }[],
 }));
 vi.mock("@/shell/workspaceTabsRouting", () => ({
@@ -288,6 +290,8 @@ vi.mock("@/shell/workspaceTabsRouting", () => ({
     bindsHistory?: boolean;
     open?: boolean;
     openTerminalTab?: (key: string) => void;
+    showGithubTab?: boolean;
+    showOpenedPullRequests?: boolean;
   }) => {
     tabsRouting.hosts.push(props);
     return <aside aria-label="Workspace tabs" data-testid={`tabs-${props.conversationId}`} />;
@@ -690,6 +694,33 @@ it("opens a pane's PRs while its workspace environment is unavailable, but not f
   expect(
     within(screen.getByRole("region", { name: "first (active)" })).getByText("Open PR"),
   ).toBeDisabled();
+});
+
+it("lets a pane's tabs show its opened PRs while its workspace environment is unavailable, but not for a viewer", async () => {
+  tabsRouting.enabled = true;
+  tabsRouting.routes = [];
+  tabsRouting.hosts = [];
+  onTestFinished(() => {
+    tabsRouting.enabled = false;
+  });
+  fixture.workspaceAvailable = false;
+  const latestFirstHost = () =>
+    tabsRouting.hosts.filter((host) => host.conversationId === "first").at(-1);
+  const view = render(twoCellGrid());
+  fireEvent.click(
+    within(screen.getByRole("region", { name: "first (active)" })).getByText("Open PR"),
+  );
+  await waitFor(() =>
+    expect(tabsRouting.routes).toEqual([
+      ["showWorkspacePullRequests", "first", { kind: "pull", url: LINKED_PR, overview: true }],
+    ]),
+  );
+  expect(latestFirstHost()).toMatchObject({ showGithubTab: false, showOpenedPullRequests: true });
+  view.unmount();
+
+  fixture.permissionLevel = LEVEL_READ;
+  render(twoCellGrid());
+  expect(latestFirstHost()).toMatchObject({ showOpenedPullRequests: false });
 });
 
 /** Renders the two-cell grid with both cells on claude-native sessions in "Manual" mode. */

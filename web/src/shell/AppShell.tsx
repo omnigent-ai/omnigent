@@ -3973,6 +3973,8 @@ function AppShellImpl() {
                         tabListRef={workspaceTabListRef}
                         showFilesPanel={showFilesPanel}
                         showGithubTab={railTabsAvailable.github}
+                        // The PRs come from the server, so an opened PR page needs no environment.
+                        showOpenedPullRequests={canBrowseWorkspace}
                         showTasksTab={railTabsAvailable.tasks}
                         showContentSearch={railTabsAvailable["content-search"]}
                         showBrowserTab={railTabsAvailable.browser}
