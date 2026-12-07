@@ -132,7 +132,7 @@ async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db
             continue
         # Action-filter parameters must remain dark before validation or any store read.
         filters = (
-            ("", "needs=you", "needs=input", "mine=true")
+            ("", "needs=you", "needs=input", "needs=input&owner=owner@example.com")
             if (
                 method == "GET"
                 and path.rsplit("/", 1)[-1] in ("tickets", "search", "summary", "counts")

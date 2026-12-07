@@ -242,7 +242,6 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         stage_id: StageFilter = None,
         owner: OwnerFilter = None,
         needs: NeedsFilter | None = None,
-        mine: bool = False,
         after: Cursor = None,
         limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
         completed_since: int | None = Query(default=None, ge=0, le=COMPLETED_SINCE_MAX),
@@ -256,9 +255,8 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         409 where the database doesn't compare owner ids exactly.
 
         ``needs=input`` selects open asks; ``needs=you`` selects asks routed to the
-        authenticated viewer, excluding their own questions. ``mine=true`` selects
-        the viewer's effective owner id (owner, or requester when absent). These
-        combine with stage and owner, but not completed_since. Reads examine at most
+        authenticated viewer, excluding their own questions. These combine with stage
+        and owner, but not completed_since. Reads examine at most
         500 candidates; an empty page can still have a continuation cursor. Action
         cursors bind the viewer, filters and endpoint.
         """
@@ -272,7 +270,6 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             limit=limit,
             completed_since=completed_since,
             needs=needs,
-            mine=mine,
         )
         return _listing(page)
 
@@ -291,7 +288,6 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         caller: reader,
         q: str = Query(min_length=1, max_length=_QUERY_MAX_CHARS),
         needs: NeedsFilter | None = None,
-        mine: bool = False,
         owner: OwnerFilter = None,
         stage_id: StageFilter = None,
         after: Cursor = None,
@@ -307,7 +303,6 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             tickets.search_tickets,
             q,
             needs=needs,
-            mine=mine,
             owner=owner,
             stage_id=stage_id,
             after=after,
@@ -320,18 +315,20 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         request: Request,
         caller: reader,
         needs: NeedsFilter | None = None,
-        mine: bool = False,
+        owner: OwnerFilter = None,
         q: str | None = Query(default=None, max_length=_QUERY_MAX_CHARS),
     ) -> dict[str, Any]:
         """How many tickets each stage holds, counted up to a bound per stage, with the
         delivered and cancelled totals of the end stages.
 
-        With ``needs``, ``mine`` or ``q``, all stages share a 500-candidate budget.
+        With ``needs``, ``owner`` or ``q``, all stages share a 500-candidate budget.
         ``complete=true`` proves an exact count; ``count=100, more=true`` proves
         at least 101 matches. Otherwise ``count=null, complete=false`` means unknown.
         Unfiltered summaries retain their existing 500 cap per stage.
         """
-        return await run(request, caller, tickets.ticket_summary, needs=needs, mine=mine, query=q)
+        return await run(
+            request, caller, tickets.ticket_summary, needs=needs, owner=owner, query=q
+        )
 
     @router.get(tickets_path + "/lanes")
     async def ticket_lanes(
@@ -359,19 +356,26 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         group: Group,
         values: LaneValues,
         needs: NeedsFilter | None = None,
-        mine: bool = False,
+        owner: OwnerFilter = None,
         q: str | None = Query(default=None, max_length=_QUERY_MAX_CHARS),
     ) -> dict[str, Any]:
         """How many tickets each ``value`` lane of ``group`` holds in each stage, counted
         up to a bound per cell; an empty ``value`` counts tickets without one. Owner counts
         are refused (409) where the database doesn't compare owner ids exactly.
 
-        ``needs``, ``mine`` and ``q`` use the same predicates as listing and search.
+        ``needs``, ``owner`` and ``q`` use the same predicates as listing and search.
         All requested cells share 500 candidates: counts are exact when complete,
         capped at 100 only after 101 matches, or null when the total is unknown.
         """
         return await run(
-            request, caller, tickets.ticket_counts, group, values, needs=needs, mine=mine, query=q
+            request,
+            caller,
+            tickets.ticket_counts,
+            group,
+            values,
+            needs=needs,
+            owner=owner,
+            query=q,
         )
 
     @router.get(ticket_path)

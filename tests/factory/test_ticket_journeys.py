@@ -848,7 +848,7 @@ async def test_board_action_filters_page_and_count_the_same_asks(
         monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
     call = board.request
     endpoints = ("?", "/search?q=needle&", "/summary?", "/counts?group=owner&value=" + ALICE + "&")
-    for query in ("needs=input", "needs=you", "mine=true"):
+    for query in ("needs=input", "needs=you", "needs=input&owner=" + ALICE):
         for endpoint in endpoints:
             await call("GET", endpoint + query, user=AS_BOB, status=404)
     _share(db_uri, board.project, LEVEL_EDIT)
@@ -878,16 +878,15 @@ async def test_board_action_filters_page_and_count_the_same_asks(
         ("needs=input", AS_ALICE, [second["id"], asked["id"]]),
         ("needs=you", AS_ALICE, []),
         ("needs=you", AS_BOB, [second["id"], asked["id"]]),
-        ("mine=true", AS_ALICE, [second["id"], asked["id"]]),
-        ("mine=true", AS_BOB, [other["id"]]),
-        ("needs=you&mine=true", AS_BOB, []),
+        ("needs=input&owner=" + ALICE, AS_ALICE, [second["id"], asked["id"]]),
+        ("needs=you&owner=" + ALICE, AS_BOB, [second["id"], asked["id"]]),
+        ("needs=you&owner=" + BOB, AS_BOB, []),
     ):
-        for endpoint in ("?", "/search?q=needle&", "?owner=" + ALICE + "&"):
-            expected = (
-                []
-                if endpoint.startswith("?owner=") and user == AS_BOB and query == "mine=true"
-                else ids
-            )
+        endpoints_for_query = ("?", "/search?q=needle&")
+        if "&owner=" not in query:
+            endpoints_for_query += ("?owner=" + ALICE + "&",)
+        for endpoint in endpoints_for_query:
+            expected = ids
             page = await call("GET", endpoint + query + "&limit=1", user=user)
             found = [row["id"] for row in page["data"]]
             cursor = page["next_cursor"]
@@ -895,7 +894,7 @@ async def test_board_action_filters_page_and_count_the_same_asks(
                 assert cursor
                 for changed, viewer in (
                     (endpoint + query + "&stage_id=review", user),
-                    (endpoint + "needs=input&mine=true", user),
+                    (endpoint + "needs=input&owner=" + BOB, user),
                     (endpoint + query, AS_BOB if user == AS_ALICE else AS_ALICE),
                     (
                         ("?" if endpoint.startswith("/search") else "/search?q=needle&") + query,
@@ -920,7 +919,7 @@ async def test_board_action_filters_page_and_count_the_same_asks(
         }
     await call("POST", "/" + asked["id"] + "/comments", user=AS_BOB, text="Answered")
     assert [row["id"] for row in (await call("GET", "?needs=input"))["data"]] == [second["id"]]
-    # A transferred projection takes precedence over requester; NULL keeps the legacy fallback.
+    # Exact owner matching excludes an unowned ticket even when its requester is the viewer.
     with board.factory.tickets._engine.begin() as connection:
         connection.execute(
             sa.update(SqlProjectTicket)
@@ -938,11 +937,14 @@ async def test_board_action_filters_page_and_count_the_same_asks(
             )
             .values(owner_id=None)
         )
-    assert [row["id"] for row in (await call("GET", "?mine=true"))["data"]] == [asked["id"]]
-    assert {row["id"] for row in (await call("GET", "?mine=true", user=AS_BOB))["data"]} == {
-        second["id"],
-        other["id"],
-    }
+    assert [row["id"] for row in (await call("GET", "?owner=" + ALICE))["data"]] == [asked["id"]]
+    for endpoint in ("?", "/search?q=needle&"):
+        assert [
+            row["id"]
+            for row in (await call("GET", endpoint + "owner=" + BOB, user=AS_BOB))["data"]
+        ] == [second["id"]]
+    assert [row["id"] for row in (await call("GET", "?owner="))["data"]] == [other["id"]]
+    assert (await call("GET", "/summary?owner=" + BOB))["stages"][0]["count"] == 1
     agent_ask = await call(
         "POST",
         title="Agent needle",
@@ -952,14 +954,14 @@ async def test_board_action_filters_page_and_count_the_same_asks(
     assert [row["id"] for row in (await call("GET", "?needs=you"))["data"]] == [agent_ask["id"]]
     assert board.factory._stores["usage_delivery"].flush()
     board.factory.settings.update(board.project, actor_user_id=ALICE, changes={"enabled": False})
-    for query in ("needs=input", "needs=you", "mine=true"):
+    for query in ("needs=input", "needs=you", "needs=input&owner=" + ALICE):
         for endpoint in endpoints:
             with recorded_statements(db_uri) as statements:
                 await call("GET", endpoint + query, status=404)
             assert not any("FROM project_tickets" in sql for sql in statements)
 
 
-@pytest.mark.parametrize("query", ["needs=input", "needs=you", "mine=true"])
+@pytest.mark.parametrize("query", ["needs=input", "needs=you", "needs=input&owner=" + ALICE])
 @pytest.mark.parametrize(
     "matches,candidates", [(99, 99), (100, 100), (101, 101), (100, 600), (100, 601)]
 )
@@ -1005,8 +1007,6 @@ async def test_board_action_filter_totals_are_proved_within_one_budget(
             }
         )
         connection.execute(sa.insert(table), rows)
-    if candidates >= 600 and query == "mine=true":
-        query += "&needs=input"
     expected = {"count": min(matches, 100), "more": matches > 100, "complete": matches <= 100}
     if candidates >= 600:
         expected = {"count": None, "more": False, "complete": False}
@@ -1017,7 +1017,14 @@ async def test_board_action_filter_totals_are_proved_within_one_budget(
             "GET", "/counts?group=owner&value=" + ALICE + "&value=" + BOB + "&" + query + suffix
         )
         assert grouped["lanes"][0]["stages"][0] == {"id": "open", **expected}
-        if candidates >= 600:
+        if "&owner=" in query:
+            assert grouped["lanes"][1]["stages"][0] == {
+                "id": "open",
+                "count": 0,
+                "more": False,
+                "complete": True,
+            }
+        elif candidates >= 600:
             assert grouped["lanes"][1]["stages"][0] == {"id": "open", **expected}
     if candidates >= 600:
         for endpoint in ("?", "/search?q=needle&", "?owner=" + ALICE + "&"):

@@ -1230,25 +1230,24 @@ def _store_cursor(after: str | None, fingerprint: str | None) -> str | None:
 @dataclass(frozen=True)
 class _BoardFilter:
     needs: str | None = None
-    mine: bool = False
     terms: tuple[str, ...] = ()
 
     @property
     def active(self) -> bool:
-        return self.needs is not None or self.mine or bool(self.terms)
+        return self.needs is not None or bool(self.terms)
 
 
 def _board_filter(
-    caller: FactoryCaller, needs: str | None, mine: bool, query: str | None = None
+    caller: FactoryCaller, needs: str | None, query: str | None = None
 ) -> _BoardFilter:
     if needs not in (None, "you", "input"):
         raise _invalid("needs must be you or input")
-    if (mine or needs == "you") and caller.user_id is None:
+    if needs == "you" and caller.user_id is None:
         raise _invalid("This filter requires an authenticated caller identity")
     terms = tuple(search_terms(query)) if query is not None else ()
     if query is not None and not terms:
         raise _invalid("Search for at least one word")
-    return _BoardFilter(needs, mine, terms)
+    return _BoardFilter(needs, terms)
 
 
 def _board_mark(
@@ -1264,7 +1263,6 @@ def _board_mark(
         caller.user_id,
         mode,
         selected.needs,
-        selected.mine,
         selected.terms,
         stage_id,
         owner,
@@ -1276,11 +1274,8 @@ def _board_hit(
     ticket: Ticket,
     caller: FactoryCaller,
     selected: _BoardFilter,
-    owners: dict[str, str | None],
     asks: dict[str, TicketEvent],
 ) -> dict[str, str] | None:
-    if selected.mine and owners.get(ticket.id) != caller.user_id:
-        return None
     if selected.needs is not None:
         ask = open_ask(
             ticket.labels,
@@ -1328,13 +1323,15 @@ def _board_scan(
                 limit=min(TICKET_PAGE_MAX, budget[0] - 1),
             )
             budget[0] -= len(page.items) + int(page.next_cursor is not None)
-            owners, asks = factory.tickets.board_context(
-                caller.project.id, page.items, owners=selected.mine, asks=selected.needs == "you"
+            asks = (
+                factory.tickets.board_asks(caller.project.id, page.items)
+                if selected.needs == "you"
+                else {}
             )
         more = page.next_cursor is not None
         for index, ticket in enumerate(page.items):
             cursor = ticket_cursor(ticket)
-            hit = _board_hit(ticket, caller, selected, owners, asks)
+            hit = _board_hit(ticket, caller, selected, asks)
             if hit is not None:
                 found.append((ticket, hit))
                 if len(found) == limit:
@@ -1383,13 +1380,17 @@ def _board_counts(
     caller: FactoryCaller,
     selected: _BoardFilter,
     owners: Sequence[str | None],
+    *,
+    owner_filter: str | None = None,
 ) -> dict[tuple[str | None, str], dict[str, Any]]:
     """Count cells with one shared candidate budget; unknown is never zero or a guess."""
     budget = [SCAN_MAX]
     result: dict[tuple[str | None, str], dict[str, Any]] = {}
     for owner in owners:
         for stage in _stages(caller.project).stages:
-            if budget[0] > 1:
+            if owner_filter is not None and owner != owner_filter:
+                n, exhausted = 0, True
+            elif budget[0] > 1:
                 found, cursor = _board_scan(
                     factory,
                     caller,
@@ -1422,7 +1423,6 @@ def list_tickets(
     limit: int = 50,
     completed_since: int | None = None,
     needs: str | None = None,
-    mine: bool = False,
 ) -> dict[str, Any]:
     """One page of the project's tickets, newest first, optionally in one stage and
     either finished since *completed_since* or with one owner.
@@ -1444,7 +1444,7 @@ def list_tickets(
         ``CONFLICT`` where this database can't compare owner ids exactly.
     """
     require_level(caller, LEVEL_READ)
-    selected = _board_filter(caller, needs, mine)
+    selected = _board_filter(caller, needs)
     if completed_since is not None:
         if selected.active:
             raise _invalid("completed_since doesn't combine with board action filters")
@@ -1618,7 +1618,7 @@ def ticket_summary(
     caller: FactoryCaller,
     *,
     needs: str | None = None,
-    mine: bool = False,
+    owner: str | None = None,
     query: str | None = None,
 ) -> dict[str, Any]:
     """How many tickets each of the project's stages holds, counted up to
@@ -1628,8 +1628,14 @@ def ticket_summary(
     cancelled one is no longer delivered."""
     require_level(caller, LEVEL_READ)
     stages = _stages(caller.project).stages
-    selected = _board_filter(caller, needs, mine, query)
-    filtered = _board_counts(factory, caller, selected, [None]) if selected.active else None
+    selected = _board_filter(caller, needs, query)
+    if owner is not None:
+        _require_exact(factory, "owner")
+    filtered = (
+        _board_counts(factory, caller, selected, [owner])
+        if selected.active or owner is not None
+        else None
+    )
     counts: dict[str, int] = (
         {}
         if filtered is not None
@@ -1644,7 +1650,7 @@ def ticket_summary(
             "is_complete": stage.is_complete,
             "outcome": stage.outcome,
             **(
-                filtered[None, stage.id]
+                filtered[owner, stage.id]
                 if filtered is not None
                 else {
                     "count": min(counts[stage.id], SUMMARY_STAGE_COUNT_MAX),
@@ -1729,7 +1735,7 @@ def ticket_counts(
     values: Sequence[str],
     *,
     needs: str | None = None,
-    mine: bool = False,
+    owner: str | None = None,
     query: str | None = None,
 ) -> dict[str, Any]:
     """How many tickets each of *values* (lanes of filter *field*) holds in each of the
@@ -1744,9 +1750,9 @@ def ticket_counts(
     if not 1 <= len(lanes) <= FILTER_COUNT_LANES_MAX:
         raise _invalid(f"Count between 1 and {FILTER_COUNT_LANES_MAX} lanes at once")
     stages = _stages(caller.project).stages
-    selected = _board_filter(caller, needs, mine, query)
-    if selected.active:
-        counted = _board_counts(factory, caller, selected, lanes)
+    selected = _board_filter(caller, needs, query)
+    if selected.active or owner is not None:
+        counted = _board_counts(factory, caller, selected, lanes, owner_filter=owner)
         return {
             "group": field,
             "lanes": [
@@ -1897,7 +1903,6 @@ def search_tickets(
     after: str | None = None,
     limit: int = SEARCH_PAGE_DEFAULT,
     needs: str | None = None,
-    mine: bool = False,
     owner: str | None = None,
 ) -> dict[str, Any]:
     """Tickets whose title or description holds every word of *query*, newest first.
@@ -1906,8 +1911,8 @@ def search_tickets(
     from the last one it read, so a long board is searched page by page.
     """
     require_level(caller, LEVEL_READ)
-    selected = _board_filter(caller, needs, mine, query)
-    if needs is not None or mine or owner is not None:
+    selected = _board_filter(caller, needs, query)
+    if needs is not None or owner is not None:
         return _board_listing(
             factory,
             caller,
