@@ -18,7 +18,10 @@ from omnigent.terminals.file_names import (
     parse_filename_header,
     staged_file_name,
 )
-from omnigent.util.tunnel_limits import RUNNER_TUNNEL_MAX_MESSAGE_BYTES
+from omnigent.util.tunnel_limits import (
+    RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
+    RUNNER_TUNNEL_SILENCE_TIMEOUT_S,
+)
 
 _REPO = Path(__file__).resolve().parents[2]
 _ENCODER = _REPO / "web" / "src" / "lib" / "terminalPathWord.ts"
@@ -114,6 +117,13 @@ def test_staged_file_name_keeps_case_and_everything_else() -> None:
 def test_one_capped_file_fits_one_tunnel_frame() -> None:
     envelope_budget = 64 * 1024
     assert -(-TERMINAL_FILE_MAX_BYTES // 3) * 4 + envelope_budget < RUNNER_TUNNEL_MAX_MESSAGE_BYTES
+
+
+def test_a_capped_file_reaches_the_runner_within_its_silence_deadline_on_a_slow_link() -> None:
+    # The file is one tunnel message, and the runner waits for a whole message only this long.
+    slow_link_bytes_per_s = 256 * 1024
+    wire_bytes = -(-TERMINAL_FILE_MAX_BYTES // 3) * 4
+    assert wire_bytes / slow_link_bytes_per_s < RUNNER_TUNNEL_SILENCE_TIMEOUT_S
 
 
 @pytest.mark.skipif(shutil.which("node") is None, reason="needs node to evaluate the page's regex")

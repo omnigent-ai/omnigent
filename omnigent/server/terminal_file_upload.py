@@ -24,7 +24,7 @@ if TYPE_CHECKING:
     from omnigent.inner.native_attachments import FilesystemAttachmentPolicy
 
 # A body must arrive at least this fast, and gets at least this long, so a stalled or
-# trickled upload can't hold a slot: 50 MB gets about 200 s.
+# trickled upload can't hold a slot: 10 MB gets 40 s.
 MIN_READ_BYTES_PER_S = 256 * 1024
 MIN_READ_DEADLINE_S = 30.0
 # The runner's answers are bounded here too: the tunnel ignores HTTPX timeouts, and a
@@ -38,7 +38,7 @@ REFUSAL_MESSAGES = {
     "invalid_name": "This file's name can't be used in a terminal.",
     "unsupported_type": "This type of file can't be added to a terminal.",
     "length_required": "The file's size wasn't sent.",
-    "too_large": "The file is too large to add to a terminal.",
+    "too_large": "Files over 10 MB can't be added to a terminal yet.",
     "incomplete": "The file didn't arrive in full. Try again.",
     "busy": "Another file is still being added.",
     "not_found": "The terminal isn't running.",

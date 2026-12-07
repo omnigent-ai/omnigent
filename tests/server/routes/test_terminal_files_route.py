@@ -288,6 +288,32 @@ async def test_refuses_a_declared_length_over_the_cap(runner: list[httpx.Request
     assert runner == []
 
 
+_TEN_MIB = 10 * 1024 * 1024
+
+
+@pytest.mark.asyncio
+async def test_takes_a_file_of_exactly_ten_mib_and_refuses_one_byte_more(
+    runner: list[httpx.Request], data_dir: Path
+) -> None:
+    del data_dir
+    # A PNG, whose composer cap is 50 MiB: the terminal's own 10 MiB cap is what refuses.
+    at_cap = await _post(_app(), b"\x89PNG" + b"x" * (_TEN_MIB - 4))
+    assert at_cap.status_code == 200, at_cap.text
+    runner.clear()
+
+    over = await _post(
+        _app(), _never_read(), headers={**_headers(), "Content-Length": str(_TEN_MIB + 1)}
+    )
+
+    # Refused from the headers: nothing read, nothing sent to the runner.
+    assert over.status_code == 413
+    assert over.json()["detail"] == {
+        "code": "too_large",
+        "message": "Files over 10 MB can't be added to a terminal yet.",
+    }
+    assert runner == []
+
+
 @pytest.mark.asyncio
 async def test_a_text_file_gets_the_composers_smaller_text_cap(
     runner: list[httpx.Request],
@@ -295,7 +321,7 @@ async def test_a_text_file_gets_the_composers_smaller_text_cap(
     from omnigent.runtime.content_resolver import attachment_upload_limit
 
     text_cap = attachment_upload_limit("text/plain")
-    assert text_cap is not None and text_cap < TERMINAL_FILE_MAX_BYTES
+    assert text_cap is not None and text_cap <= TERMINAL_FILE_MAX_BYTES
 
     resp = await _post(
         _app(),
@@ -413,10 +439,10 @@ def test_the_read_deadline_scales_with_the_size() -> None:
     from omnigent.server.terminal_file_upload import read_deadline_s, runner_stage_deadline_s
 
     assert read_deadline_s(10) == terminal_file_upload.MIN_READ_DEADLINE_S
-    assert read_deadline_s(TERMINAL_FILE_MAX_BYTES) == pytest.approx(200, abs=1)
+    assert read_deadline_s(50 * 1024 * 1024) == pytest.approx(200, abs=1)
     # The runner gets the same rate for the base64 the tunnel carries.
     assert runner_stage_deadline_s(10) == terminal_file_upload.MIN_RUNNER_STAGE_DEADLINE_S
-    assert runner_stage_deadline_s(TERMINAL_FILE_MAX_BYTES) == pytest.approx(267, abs=1)
+    assert runner_stage_deadline_s(50 * 1024 * 1024) == pytest.approx(267, abs=1)
 
 
 @pytest.mark.asyncio

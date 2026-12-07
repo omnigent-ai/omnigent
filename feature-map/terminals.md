@@ -57,8 +57,8 @@ reattach when the session moves to another host.
   notice offers Cancel. Unsandboxed shells stage under the data dir's
   `omnigent-terminal-files/`, sandboxed ones under their own private directory,
   and a sandbox without one is refused. Staged files go when the shell closes or
-  exits. Folders, more than 10 files, Windows hosts and refused types get a
-  notice instead. Text pastes are unchanged, including a copy that carries text
+  exits. Folders, more than 10 files, files over 10 MB, Windows hosts and
+  refused types get a notice instead. Text pastes are unchanged, including a copy that carries text
   beside an image (spreadsheet cells, rich text). With the flag off every gesture
   behaves as before.
 

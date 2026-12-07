@@ -12,8 +12,9 @@ import re
 import unicodedata
 from urllib.parse import unquote_to_bytes
 
-# The composer's own per-file cap, small enough that one base64 frame fits the tunnel.
-TERMINAL_FILE_MAX_BYTES = 50 * 1024 * 1024
+# One file crosses the runner tunnel as one base64 message, which the runner waits for only
+# RUNNER_TUNNEL_SILENCE_TIMEOUT_S: 10 MiB arrives in time down to about 256 KiB/s.
+TERMINAL_FILE_MAX_BYTES = 10 * 1024 * 1024
 # What the page sends for one drop or paste, one file at a time.
 TERMINAL_FILES_PER_GESTURE = 10
 # Staged bytes one terminal, and the whole runner, may hold before staging refuses.
