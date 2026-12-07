@@ -15,6 +15,7 @@ from omnigent.factory import ticket_store, tickets
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server import github_pr_status
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.feature_flags import resolve_feature_flags
 
 # Reuse the existing ASGI server fixtures.
 from tests._helpers.statements import recorded_statements
@@ -152,9 +153,26 @@ async def test_ticket_owner_handoff_preserves_requester_and_rejects_stale_or_rev
     path = "/" + created["id"]
     assert created["owner_id"] == created["requested_by"] == ALICE
     _share(db_uri, board.project, LEVEL_READ)
+    settings_path = f"/v1/projects/{board.project}/factory"
+
+    async def handoffs_available() -> bool:
+        response = await board.client.get(settings_path, headers=AS_ALICE)
+        assert response.status_code == 200
+        return response.json()["ticket_owner_handoffs"]
+
+    change = {"owner_id": BOB, "expected_owner_id": ALICE}
+    before = (await call("GET", path + "/events"))["data"]
+    assert not await handoffs_available()
+    await call("GET", "/owner-candidates", status=404)
+    await call("POST", path + "/owner", status=404, **change)
+    assert (await call("GET", path))["owner_id"] == ALICE
+    assert (await call("GET", path + "/events"))["data"] == before
+    board.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,factory_owner_handoffs"}
+    )
+    assert await handoffs_available()
     candidates = await call("GET", "/owner-candidates?limit=1")
     assert {p["user_id"] for p in candidates["data"]} == {ALICE, BOB}
-    change = {"owner_id": BOB, "expected_owner_id": ALICE}
     for level in (LEVEL_READ, LEVEL_EDIT):
         _share(db_uri, board.project, level)
         await call("POST", path + "/owner", user=AS_BOB, status=403, **change)
@@ -183,10 +201,16 @@ async def test_ticket_owner_handoff_preserves_requester_and_rejects_stale_or_rev
     )
     assert handed_back["owner_id"] == ALICE
     await call("POST", path + "/owner", **change)
+    board.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    assert not await handoffs_available()
+    await call("POST", path + "/owner", owner_id=ALICE, expected_owner_id=BOB, status=404)
     await call("PATCH", path, title="Edited by requester", stage_id="in_progress")
     await call("POST", path + "/comments", text="Ordinary comment")
     reread = await call("GET", path)
     assert reread["owner_id"] == BOB and reread["requested_by"] == ALICE
+    board.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,factory_owner_handoffs"}
+    )
     project = board.factory.project(board.project)
     assert project is not None
     board.factory.revoke_project(project, BOB, actor=ALICE)

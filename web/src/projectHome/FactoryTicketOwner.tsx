@@ -1,5 +1,11 @@
 import { useState } from "react";
-import { useInfiniteQuery, useQueryClient, type UseMutationResult } from "@tanstack/react-query";
+import {
+  skipToken,
+  useInfiniteQuery,
+  useQuery,
+  useQueryClient,
+  type UseMutationResult,
+} from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import {
@@ -9,7 +15,6 @@ import {
   type Ticket,
   type TicketOwnerChange,
 } from "@/lib/factoryApi";
-import { ApiError } from "@/lib/sessionsApi";
 import { FactoryAvatar } from "./FactoryAvatar";
 
 export function FactoryTicketOwner({
@@ -28,6 +33,13 @@ export function FactoryTicketOwner({
   const [reloading, setReloading] = useState(false);
   const [reloadError, setReloadError] = useState<Error | null>(null);
   const client = useQueryClient();
+  const reloadRequired = useQuery<Error | null>({
+    queryKey: factoryKeys.ticketOwnerReload(projectId, ticket.id),
+    queryFn: skipToken,
+    initialData: null,
+    enabled: false,
+    gcTime: Number.POSITIVE_INFINITY,
+  });
   const people = useInfiniteQuery({
     queryKey: ["factory", projectId, "ticket-owner-candidates"],
     queryFn: ({ pageParam }) => listTicketOwnerCandidates(projectId, pageParam),
@@ -38,7 +50,7 @@ export function FactoryTicketOwner({
   });
   const supported = ticket.owner_id !== undefined;
   const stale = open && expected !== ticket.owner_id;
-  const conflict = write.error instanceof ApiError && write.error.status === 409;
+  const conflict = reloadRequired.data !== null;
   const owner = ticket.owner_id;
   return (
     <>

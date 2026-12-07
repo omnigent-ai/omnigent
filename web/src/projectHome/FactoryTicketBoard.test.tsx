@@ -977,6 +977,7 @@ describe("Factory ticket owner", () => {
     const recorded = serve({
       owned: true,
       level: LEVEL_MANAGE,
+      extraSettings: () => ({ ticket_owner_handoffs: true }),
       override: (method, path, body, url) => {
         if (path === `/v1/projects/${PROJECT_ID}/tickets/owner-candidates`)
           return [
@@ -1001,10 +1002,10 @@ describe("Factory ticket owner", () => {
       },
     });
     renderHome(true);
-    const panel = await openTicketCard();
+    let panel = await openTicketCard();
     fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
-    const description = within(panel).getByRole("textbox", { name: "Description" });
-    const comment = within(panel).getByRole("textbox", { name: "Comment" });
+    let description = within(panel).getByRole("textbox", { name: "Description" });
+    let comment = within(panel).getByRole("textbox", { name: "Comment" });
     fireEvent.change(description, { target: { value: "Keep my description draft" } });
     fireEvent.change(comment, { target: { value: "Keep my comment" } });
     expect(recorded.some((r) => r.path.includes("owner-candidates"))).toBe(false);
@@ -1025,6 +1026,21 @@ describe("Factory ticket owner", () => {
     chooser = await screen.findByRole("dialog", { name: "Choose ticket owner" });
     expect(within(chooser).getByText("Reload unavailable")).toBeInTheDocument();
     expect(within(chooser).getByRole("button", { name: target })).toBeDisabled();
+    expect(description).toHaveValue("Keep my description draft");
+    expect(comment).toHaveValue("Keep my comment");
+    fireEvent.keyDown(chooser, { key: "Escape" });
+    await waitFor(() =>
+      expect(screen.queryByRole("dialog", { name: "Choose ticket owner" })).toBeNull(),
+    );
+    fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
+    await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
+    panel = await openTicketCard();
+    description = within(panel).getByRole("textbox", { name: "Description" });
+    comment = within(panel).getByRole("textbox", { name: "Comment" });
+    fireEvent.click(within(panel).getByRole("button", { name: "Ticket owner" }));
+    chooser = await screen.findByRole("dialog", { name: "Choose ticket owner" });
+    expect(within(chooser).getByRole("button", { name: target })).toBeDisabled();
+    expect(recorded.filter((r) => r.path === ticketPath + "/owner")).toHaveLength(1);
     reloadFails = false;
     fireEvent.click(within(chooser).getByRole("button", { name: "Reload ticket" }));
     await waitFor(() =>
@@ -1046,15 +1062,18 @@ describe("Factory ticket owner", () => {
     expect(recorded.some((r) => r.method !== "GET" && r.path.includes("/shares"))).toBe(false);
   });
   it.each([
-    [LEVEL_READ, true],
-    [LEVEL_EDIT, true],
-    [LEVEL_MANAGE, false],
+    [LEVEL_READ, true, true],
+    [LEVEL_EDIT, true, true],
+    [LEVEL_MANAGE, false, true],
+    [LEVEL_MANAGE, true, false],
+    [LEVEL_MANAGE, true, undefined],
   ] as const)(
-    "leaves ownership read-only without support or Manager access (%s, %s)",
-    async (level, supported) => {
+    "leaves ownership read-only without support, rollout or Manager access (%s, %s, %s)",
+    async (level, supported, rollout) => {
       const recorded = serve({
         owned: false,
         level,
+        extraSettings: () => ({ ticket_owner_handoffs: rollout }),
         override: (method, path) =>
           method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`
             ? [200, ticket({ ...(supported ? { owner_id: "responsible@example.test" } : {}) })]

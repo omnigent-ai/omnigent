@@ -77,6 +77,7 @@ class Feature(StrEnum):
     PULL_REQUESTS_V2 = "pull_requests_v2"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
 
@@ -481,6 +482,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
             "Reserve Factory ticket digests only after every reader sharing the database "
             "hides notification_batch metadata. Keep compatible readers during rollback "
             "until writers are fenced and all manifests are removed"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_OWNER_HANDOFFS,
+        description=(
+            "Allow ticket ownership handoffs only after every writer sharing the database "
+            "preserves independent owners; retain that writer floor during rollback"
         ),
         owner="server",
         review_by_release="0.30.0",

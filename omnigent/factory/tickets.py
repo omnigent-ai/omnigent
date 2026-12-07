@@ -1069,6 +1069,8 @@ def reassign_owner(
     require_level(caller, LEVEL_MANAGE)
     if caller.source_session_id is not None:
         raise OmnigentError("Ticket ownership needs a person", code=ErrorCode.FORBIDDEN)
+    if not factory.owner_handoffs_enabled():
+        raise OmnigentError("Ticket ownership handoffs are unavailable", code=ErrorCode.NOT_FOUND)
     if not isinstance(owner_id, str) or not owner_id or len(owner_id) > 256:
         raise _invalid("Choose an existing project member")
 
@@ -1107,6 +1109,8 @@ def owner_candidates(
     require_level(caller, LEVEL_MANAGE)
     if caller.source_session_id is not None:
         raise OmnigentError("Ticket ownership needs a person", code=ErrorCode.FORBIDDEN)
+    if not factory.owner_handoffs_enabled():
+        raise OmnigentError("Ticket ownership handoffs are unavailable", code=ErrorCode.NOT_FOUND)
     page = factory.project_grants(caller.project, after=after, limit=limit)
     people = [grant.user_id for grant in page.items if grant.level >= LEVEL_READ]
     if after is None and caller.project.user_id is not None:
