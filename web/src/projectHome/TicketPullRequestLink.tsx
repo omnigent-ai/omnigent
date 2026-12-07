@@ -1,5 +1,5 @@
 import { ExternalLinkIcon, GitPullRequestIcon } from "lucide-react";
-import type { TicketPullRequestStatus } from "@/lib/factoryApi";
+import type { TicketPullRequestRead } from "@/lib/factoryApi";
 import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
 import { cn } from "@/lib/utils";
 import { TicketPullRequestPills } from "./TicketPullRequestPills";
@@ -14,7 +14,7 @@ export function TicketPullRequestLink({
 }: {
   url: string;
   parsed: URL;
-  status?: TicketPullRequestStatus;
+  status?: TicketPullRequestRead;
   compact?: boolean;
 }) {
   const known = parseCodeHostPullRequestUrl(url);
@@ -40,12 +40,20 @@ export function TicketPullRequestLink({
         <span className={cn("block text-sm font-medium", compact ? "wrap-anywhere" : "truncate")}>
           {label}
         </span>
-        {status ? (
+        {status?.availability === "unavailable" ? (
+          <span className="block text-sm text-muted-foreground wrap-anywhere">
+            {status.reason === "unsupported_host"
+              ? "Unavailable: unsupported host"
+              : status.reason === "inaccessible"
+                ? "Unavailable: private or no access"
+                : "Status unavailable. Try again."}
+          </span>
+        ) : status ? (
           <span className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1">
             <TicketPullRequestPills status={status} />
           </span>
         ) : (
-          // Loading, or GitHub won't show it: no state is claimed.
+          // No state is claimed until the provider shows it.
           <span className="block text-sm text-muted-foreground wrap-anywhere">
             Pull request on {parsed.host}
           </span>

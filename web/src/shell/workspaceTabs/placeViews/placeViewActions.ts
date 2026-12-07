@@ -21,14 +21,19 @@ export type PlaceViewAction =
 const NONE: PlaceViewAction = { type: "none" };
 const USER: OpenOptions = { opener: "user" };
 
-/** A file chosen in the Files tab's own tree: shown there, or in a new tab when asked. */
-export function treeFileChosen(path: string, options: { newTab?: boolean } = {}): PlaceViewAction {
+/** A file chosen in a Files tab's own tree: shown in that tab, or in a new tab when asked. */
+export function treeFileChosen(
+  path: string,
+  options: { newTab?: boolean; tabId?: string } = {},
+): PlaceViewAction {
+  const place: WorkspacePlace = { kind: "files", path };
+  if (options.newTab) {
+    return { type: "open", link: { place }, options: { opener: "user", disposition: "new" } };
+  }
   return {
     type: "open",
-    link: { place: { kind: "files", path } },
-    options: options.newTab
-      ? { opener: "user", disposition: "new" }
-      : { opener: "user", origin: "files-tree" },
+    link: { place, ...(options.tabId !== undefined ? { tab: options.tabId } : {}) },
+    options: { opener: "user", origin: "files-tree" },
   };
 }
 

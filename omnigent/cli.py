@@ -4686,7 +4686,7 @@ def _adopt_cli_runner_process(proc: subprocess.Popen[bytes]) -> None:
 @contextlib.contextmanager
 def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
     """
-    Bind before app startup and retain the socket until the server exits.
+    Bind and listen before app startup, retaining the socket until the server exits.
 
     Mirrors uvicorn's TCP bind shape closely enough for CLI preflight:
     IPv6 is selected when the host contains ``":"``, and
@@ -4703,6 +4703,8 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
         listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
         try:
             listener.bind((host, port))
+            # Match uvicorn's default backlog while making the port exclusive during startup.
+            listener.listen(2048)
         except OSError as exc:
             reason = exc.strerror or str(exc)
             raise click.ClickException(
@@ -4732,6 +4734,12 @@ def _bind_server_listener(host: str, port: int) -> Iterator[socket.socket]:
     show_default=True,
     type=int,
     help="Port to listen on.",
+)
+@click.option(
+    "--listen-fd",
+    type=int,
+    default=None,
+    hidden=True,
 )
 @click.option(
     "--database-uri",
@@ -4833,6 +4841,7 @@ def server(
     plane: str,
     host: str,
     port: int,
+    listen_fd: int | None,
     database_uri: str | None,
     conversation_database_uri: str | None,
     artifact_location: str | None,
@@ -4927,7 +4936,13 @@ def server(
     port_source = ctx.get_parameter_source("port")
     port_was_explicit = port_source is click.core.ParameterSource.COMMANDLINE
     listener = None
-    if port_was_explicit:
+    if listen_fd is not None:
+        from omnigent.server_listener import inherited_server_listener
+
+        listener = ctx.with_resource(inherited_server_listener(listen_fd))
+        if listener.getsockname()[:2] != (host, port):
+            raise click.UsageError("Inherited listener does not match --host and --port")
+    elif port_was_explicit:
         listener = ctx.with_resource(_bind_server_listener(host, port))
         if port == 0:
             port = int(listener.getsockname()[1])

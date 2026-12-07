@@ -142,6 +142,7 @@ from omnigent.server.auth import (
     env_var_is_truthy,
 )
 from omnigent.server.background_session_titles import saved_workflow_run_title
+from omnigent.server.creation_logging import record_runner_connect_wait
 from omnigent.server.host_registry import (
     HostConnection,
     HostLaunchResult,
@@ -6573,11 +6574,21 @@ async def _wait_for_runner_client_impl(
     if tunnel_registry is None:
         return await _get_runner_client(session_id, runner_router)
     started = time.monotonic()
-    session = await _await_runner_connect(
-        tunnel_registry,
-        runner_id,
-        timeout_s=timeout_s,
-        runner_exit_reports=runner_exit_reports,
+    try:
+        session = await _await_runner_connect(
+            tunnel_registry,
+            runner_id,
+            timeout_s=timeout_s,
+            runner_exit_reports=runner_exit_reports,
+        )
+    except asyncio.CancelledError:
+        record_runner_connect_wait(time.monotonic() - started, "cancelled")
+        raise
+    except Exception:
+        record_runner_connect_wait(time.monotonic() - started, "error")
+        raise
+    record_runner_connect_wait(
+        time.monotonic() - started, "connected" if session is not None else "not_connected"
     )
     client: httpx.AsyncClient | None = None
     attempts = 0

@@ -26,6 +26,29 @@ import {
 } from "@/lib/factoryApi";
 import { ApiError } from "@/lib/sessionsApi";
 
+function slackChannelInput(value: string, teamInferred: boolean) {
+  const link = value.trim();
+  const client =
+    /^https:\/\/app\.slack\.com\/client\/([TE][A-Z0-9]{2,30})\/([CG][A-Z0-9]{2,30})\/?(?:[?#].*)?$/i.exec(
+      link,
+    );
+  if (client) {
+    return {
+      channel_id: client[2].toUpperCase(),
+      team_id: client[1].toUpperCase(),
+      teamInferred: true,
+    };
+  }
+  const archive =
+    /^https:\/\/(?:[a-z0-9-]+\.)+slack\.com\/archives\/([CG][A-Z0-9]{2,30})\/?(?:[?#].*)?$/i.exec(
+      link,
+    );
+  return {
+    channel_id: archive ? archive[1].toUpperCase() : value,
+    ...(teamInferred ? { team_id: "", teamInferred: false } : {}),
+  };
+}
+
 /** Mount Slack-link requests only for an owner whose Factory rollout and project are on. */
 export function FactorySlackLinksSettings({ projectId }: { projectId: string }) {
   const featureOn = isFeatureEnabled(useServerInfo(), "factory");
@@ -49,7 +72,12 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
   const linksKey = factoryKeys.slackLinks(projectId);
   const titleId = useId();
   const linkErrorId = useId();
-  const [draft, setDraft] = useState({ channel_id: "", team_id: "", channel_name: "" });
+  const [draft, setDraft] = useState({
+    channel_id: "",
+    team_id: "",
+    channel_name: "",
+    teamInferred: false,
+  });
   const links = useInfiniteQuery({
     queryKey: linksKey,
     queryFn: ({ pageParam }) => {
@@ -82,7 +110,7 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
         current.channel_id.trim() === submitted.channel_id &&
         current.team_id.trim() === (submitted.team_id ?? "") &&
         current.channel_name.trim() === (submitted.channel_name ?? "")
-          ? { channel_id: "", team_id: "", channel_name: "" }
+          ? { channel_id: "", team_id: "", channel_name: "", teamInferred: false }
           : current,
       );
     },
@@ -204,14 +232,17 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
 
       <div className="grid gap-2 sm:grid-cols-2">
         <label className="flex flex-col gap-1 text-sm">
-          <span>Channel ID</span>
+          <span>Channel link or ID</span>
           <Input
             value={draft.channel_id}
             onChange={(event) =>
-              setDraft((current) => ({ ...current, channel_id: event.target.value }))
+              setDraft((current) => ({
+                ...current,
+                ...slackChannelInput(event.target.value, current.teamInferred),
+              }))
             }
-            placeholder="C0123ABCD"
-            maxLength={32}
+            placeholder="https://example.slack.com/archives/C0123ABCD"
+            maxLength={512}
             onKeyDown={linkOnEnter}
             aria-describedby={link.isError ? linkErrorId : undefined}
           />
@@ -221,7 +252,11 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
           <Input
             value={draft.team_id}
             onChange={(event) =>
-              setDraft((current) => ({ ...current, team_id: event.target.value }))
+              setDraft((current) => ({
+                ...current,
+                team_id: event.target.value,
+                teamInferred: false,
+              }))
             }
             placeholder="T0123ABCD"
             maxLength={32}

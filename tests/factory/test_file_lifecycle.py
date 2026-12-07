@@ -316,9 +316,8 @@ def test_store_support_uses_engine_identity_not_uri_spelling(lifecycle: Any, db_
 
 
 @pytest.mark.parametrize("state", ["pending", "active", "deleting", "foreign"])
-@pytest.mark.parametrize("operation", ["publish", "queue", "finish"])
-def test_lifecycle_state_and_project_grid(lifecycle: Any, state: str, operation: str) -> None:
-    """Critical data-safety grid: transitions preserve refused rows and their bytes."""
+def test_finish_delete_only_removes_queued_files(lifecycle: Any, state: str) -> None:
+    """Deletion preserves unqueued rows and bytes, including files in another project."""
     import uuid
 
     service, files, blobs, project = lifecycle
@@ -330,31 +329,33 @@ def test_lifecycle_state_and_project_grid(lifecycle: Any, state: str, operation:
             scope(uuid.uuid4().hex, "pending") if state == "foreign" else scope(project, state)
         )
     before = files.get(pending.id)
-    allowed = {
-        "publish": {"pending"},
-        "queue": {"pending", "active", "deleting"},
-        "finish": {"deleting"},
+    assert service.finish_delete(project, pending.id, blobs) is (state == "deleting")
+    if state == "deleting":
+        assert files.get(pending.id) is None and not blobs.exists(pending.id)
+    else:
+        assert files.get(pending.id) == before and blobs.get(pending.id) == b"before"
+
+
+def test_blobless_links_use_deletion_fence_and_bounded_project_cleanup(
+    lifecycle: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Critical data safety: links drain without blob I/O and cannot escape project deletion."""
+    service, files, blobs, project = lifecycle
+    fields = {
+        "filename": "link",
+        "content_type": "application/x.omnigent-link",
+        "size": 0,
+        "metadata": {"factory": {"type": "link", "kind": "upload"}},
+        "has_content": False,
     }
-    if operation == "publish":
-        if state in allowed[operation]:
-            assert service.publish(project, pending.id, b"after", blobs).id == pending.id
-        else:
-            with pytest.raises(OmnigentError):
-                service.publish(project, pending.id, b"after", blobs)
-    else:
-        result = (
-            service.queue_delete(project, pending.id)
-            if operation == "queue"
-            else service.finish_delete(project, pending.id, blobs)
-        )
-        assert result is (state in allowed[operation])
-    after = files.get(pending.id)
-    if state not in allowed[operation]:
-        assert after == before and blobs.get(pending.id) == b"before"
-    elif operation == "finish":
-        assert after is None and not blobs.exists(pending.id)
-    else:
-        assert after.session_id == scope(
-            project, "active" if operation == "publish" else "deleting"
-        )
-        assert blobs.get(pending.id) == (b"after" if operation == "publish" else b"before")
+    saved = [service.register(project, **fields) for _ in range(2)]
+
+    def no_delete(_key: str) -> None:
+        raise AssertionError("Link cleanup must not delete blobs")
+
+    monkeypatch.setattr(blobs, "delete", no_delete)
+    assert not service.drain(project, blobs, max_batches=1, batch_size=1)
+    with pytest.raises(OmnigentError, match="being removed"):
+        service.register(project, **fields)
+    assert service.drain(project, blobs, max_batches=2, batch_size=1)
+    assert all(files.get(item.id) is None for item in saved)

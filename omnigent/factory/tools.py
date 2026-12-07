@@ -34,6 +34,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files, identities, tickets
 from omnigent.factory.access import FactoryCaller, not_found
 from omnigent.factory.board_reads import BoardRead, read_board
+from omnigent.factory.file_routes import LinkCreate, LinkEdit
 from omnigent.factory.identity_routes import IdentityCreate, IdentityEdit
 from omnigent.factory.identity_sessions import start_identity_session
 from omnigent.factory.identity_store import IDENTITY_PAGE_MAX, api_identity_id
@@ -48,6 +49,7 @@ from omnigent.factory.ticket_routes import (
     TicketEdit,
 )
 from omnigent.factory.ticket_store import EVENT_PAGE_MAX, TICKET_PAGE_MAX
+from omnigent.factory.work_rules import WORK_RULES_SETTING, project_work_rules
 from omnigent.runtime.content_resolver import MAX_TEXT_UPLOAD_BYTES
 from omnigent.server.auth import LEVEL_READ
 from omnigent.stores.conversation_store import (
@@ -192,6 +194,10 @@ class _ArtifactList(_Arguments):
     limit: int = Field(default=files.ATTACHMENT_PAGE_DEFAULT, ge=1, le=files.FILE_PAGE_MAX)
 
 
+class _LinkUpdate(LinkEdit):
+    file_id: str = Id
+
+
 class _FileView(_Arguments):
     file_id: str = Id
     offset: int = Field(
@@ -269,6 +275,15 @@ def _in_thread(action: Callable[..., Any], *names: str, **fixed: Any) -> _Run:
     return run
 
 
+def _fenced_file_write(action: Callable[..., Any], *names: str) -> _Run:
+    write = _in_thread(action, *names)
+
+    async def run(call: _Call, arguments: BaseModel) -> _ToolText:
+        return _ToolText(files.fenced(await write(call, arguments)))
+
+    return run
+
+
 async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
     """The project's mandate and stages, and the identity this session works as."""
     project = call.caller.project
@@ -281,7 +296,7 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
         if identity_id
         else None
     )
-    return {
+    result: dict[str, Any] = {
         "project_id": project.id,
         "name": project.name,
         "mandate": mandate if isinstance(mandate, str) else "",
@@ -296,6 +311,13 @@ async def _project(call: _Call, _arguments: BaseModel) -> dict[str, Any]:
             else None
         ),
     }
+
+    if WORK_RULES_SETTING in settings:
+        rules = project_work_rules(settings)
+        result["work_rules"] = rules.document()
+        if rules.error:
+            result["work_rules_error"] = rules.error
+    return result
 
 
 async def _link(call: _Call, arguments: BaseModel) -> Any:
@@ -595,6 +617,22 @@ TOOLS: tuple[_Tool, ...] = (
         "page can hold few files while next_cursor goes on." + _SCOPE,
         _ArtifactList,
         _artifact_list,
+    ),
+    _Tool(
+        "link_save",
+        "Save an HTTP or HTTPS link to a document or app as a project artifact (Editor). "
+        "Requires title and link_url; optional description, folder and ticket_id. "
+        "Never fetches the destination. Returns the saved record." + _SCOPE,
+        LinkCreate,
+        _fenced_file_write(files.save_link),
+    ),
+    _Tool(
+        "link_update",
+        "Edit title, link_url and description of an agent-authored saved link (Editor). "
+        "Omitting description clears it. Ticket association and provenance stay unchanged."
+        + _SCOPE,
+        _LinkUpdate,
+        _fenced_file_write(files.update_link, "file_id"),
     ),
     _Tool(
         "file_view",

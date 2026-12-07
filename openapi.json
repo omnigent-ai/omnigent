@@ -8812,6 +8812,11 @@
             "title": "Space Template Links",
             "type": "boolean"
           },
+          "space_template_sample_data": {
+            "default": false,
+            "title": "Space Template Sample Data",
+            "type": "boolean"
+          },
           "space_templates": {
             "default": false,
             "title": "Space Templates",
@@ -29956,13 +29961,16 @@
         ]
       },
       "post": {
-        "description": "Create a private space from `{\"name\", \"description\"?}`; answers the space with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space).",
+        "description": "Create a private space from `{\"name\", \"description\"?, \"as_template\"?}`; answers the\nspace with 201.\n\nA `description` is the build the viewer means to start: the space is an unbuilt\ndraft, listed as one until a session builds it (see `draft` on the space). With\n`as_template` true, the space is a template from the start, and stays one.",
         "operationId": "create_space_v1_spaces_post",
         "requestBody": {
           "content": {
             "application/json": {
               "schema": {
                 "properties": {
+                  "as_template": {
+                    "type": "boolean"
+                  },
                   "description": {
                     "type": "string"
                   },
@@ -30183,7 +30191,7 @@
     },
     "/v1/spaces/templates": {
       "get": {
-        "description": "A page of templates shared with the caller, `{\"items\", \"next_cursor\"}`, each as\n`GET /spaces/templates/{template_id}` answers it, with `shared_via`. A page can be\nshort and continue.",
+        "description": "A page of the caller's own published templates (`shared_via` `\"owner\"`), then\ntemplates shared with the caller, `{\"items\", \"next_cursor\"}`, each with `shared_via`\nand a summary of its published revision; `GET /spaces/templates/{template_id}` adds\nthe revision's page and defaults. A page can be short and continue.",
         "operationId": "space_templates_v1_spaces_templates_get",
         "parameters": [
           {
@@ -30220,7 +30228,7 @@
     },
     "/v1/spaces/templates/{template_id}": {
       "get": {
-        "description": "A template by the ID its link carries: `{\"template_id\", \"name\", \"owner_id\", \"owner_email\", \"browse_url\", \"revision\"}`, read from the space's code alone. Records\nthe link on the caller's shelf.",
+        "description": "A template by the ID its link carries: `{\"template_id\", \"name\", \"owner_id\", \"owner_email\", \"browse_url\", \"revision\"}`, where `revision` also has the published\n`html`, `sdk_version` and `collection_defaults`, read from the space's code alone.\nRecords the link on the caller's shelf.",
         "operationId": "space_template_v1_spaces_templates__template_id__get",
         "parameters": [
           {
@@ -30261,7 +30269,7 @@
     },
     "/v1/spaces/templates/{template_id}/use": {
       "post": {
-        "description": "Make a space the caller owns from a template, from `{\"name\"?}`: its published\ncode, with the revision's defaults as records. Answers the new space with 201.",
+        "description": "Make a space the caller owns from a template, from `{\"name\"?, \"sample_data\"?}`: its\npublished code, with the revision's defaults as records unless `sample_data` is\nfalse. Answers the new space with 201.",
         "operationId": "use_space_template_v1_spaces_templates__template_id__use_post",
         "parameters": [
           {
@@ -30281,6 +30289,9 @@
                 "properties": {
                   "name": {
                     "type": "string"
+                  },
+                  "sample_data": {
+                    "type": "boolean"
                   }
                 },
                 "required": [],
@@ -31015,7 +31026,7 @@
     },
     "/v1/spaces/{app_id}/copy": {
       "post": {
-        "description": "Make a copy the caller owns of a published space they can read, from\n`{\"name\"?, \"include_data\"?}`: its published code and, with `include_data`, its\nrecords. Answers the copy with 201.",
+        "description": "Make a copy the caller owns of a published space they can read, from\n`{\"name\"?, \"include_data\"?}`: its published code and, with `include_data`, its\nrecords. With `include_data` the space must also approve `data.read`, else 403.\nAnswers the copy with 201.",
         "operationId": "copy_space_v1_spaces__app_id__copy_post",
         "parameters": [
           {
@@ -31193,7 +31204,7 @@
     },
     "/v1/spaces/{app_id}/publish": {
       "post": {
-        "description": "Publish `{\"revision_id\", \"if_version\"}`; answers the space.",
+        "description": "Publish `{\"revision_id\", \"if_version\"}`; answers the space. An agent cannot publish\na template (403): its owner does.",
         "operationId": "publish_v1_spaces__app_id__publish_post",
         "parameters": [
           {
@@ -31579,7 +31590,7 @@
     },
     "/v1/spaces/{app_id}/share-mode": {
       "put": {
-        "description": "Share the space as a space or as a template (`{\"mode\"}`); needs manage, and is\nrefused (409) while it is shared with anyone. Answers the space.",
+        "description": "Answer the space's share mode (`{\"mode\"}`), which is fixed at creation: naming\nanother mode is refused (409 `mode_fixed`). Needs manage. Answers the space.",
         "operationId": "set_share_mode_v1_spaces__app_id__share_mode_put",
         "parameters": [
           {

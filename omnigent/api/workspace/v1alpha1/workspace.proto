@@ -449,6 +449,22 @@ enum FileSearchMode {
   FILE_SEARCH_MODE_SUBSTRING = 2;
 }
 
+// Which list of files a SearchFiles request searches in a Git repository.
+// Outside a repository the host walks the disk whichever is asked.
+enum FileSearchSource {
+  // The default: FILE_SEARCH_SOURCE_GIT_INDEX.
+  FILE_SEARCH_SOURCE_UNSPECIFIED = 0;
+  // Only the files in Git's index, as `git ls-files` lists them, without
+  // walking the disk, so a large checkout answers at once. Untracked and
+  // ignored files are left out and `untracked_unavailable` is set. Feature
+  // "search_files.git_index".
+  FILE_SEARCH_SOURCE_GIT_INDEX = 1;
+  // Git's index plus the untracked files found by walking the disk, and
+  // ignored files too with `include_git_ignored`. Feature
+  // "search_files.working_tree".
+  FILE_SEARCH_SOURCE_WORKING_TREE = 2;
+}
+
 message SearchFilesRequest {
   // A blank query returns nothing in substring mode. In fuzzy mode it returns
   // files in path order, so a picker can show them before anything is typed.
@@ -470,7 +486,7 @@ message SearchFilesRequest {
 
   repeated string exclude = 6;
 
-  // Also search files Git ignores.
+  // Also search files Git ignores. Only with FILE_SEARCH_SOURCE_WORKING_TREE.
   bool include_git_ignored = 7;
 
   // Workspace-relative directories: results come only from beneath an
@@ -479,8 +495,11 @@ message SearchFilesRequest {
   repeated string exclude_directories = 9;
 
   // Look for untracked files again now, even if a search just did. Send it
-  // once, for the user's retry, not on follow-up requests.
+  // once, for the user's retry, not on follow-up requests. Only with
+  // FILE_SEARCH_SOURCE_WORKING_TREE.
   bool retry_untracked = 10;
+
+  FileSearchSource source = 11;
 }
 
 // One match. The entry's path is relative to the request's `path`, and is
@@ -512,9 +531,14 @@ message SearchFilesResponse {
   // A newer list is being built or was published since; ask again shortly.
   bool refreshing = 5;
 
-  // Untracked files couldn't be listed, so new files not yet in Git may be
-  // missing. Ask again with `retry_untracked`.
+  // Untracked files were left out: FILE_SEARCH_SOURCE_GIT_INDEX was used, or
+  // they couldn't be listed. New files not yet in Git may be missing; ask
+  // again with FILE_SEARCH_SOURCE_WORKING_TREE and `retry_untracked`.
   bool untracked_unavailable = 6;
+
+  // The list the host searched. FILE_SEARCH_SOURCE_WORKING_TREE outside a
+  // repository, where it walks the disk. Unset from a host that predates it.
+  FileSearchSource source = 7;
 }
 
 enum SearchOrder {

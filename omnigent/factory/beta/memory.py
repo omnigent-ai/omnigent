@@ -16,7 +16,7 @@ import posixpath
 import re
 import unicodedata
 from collections.abc import Callable
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
@@ -28,9 +28,17 @@ from omnigent.factory.beta.store import (
     Doc,
     SqlAlchemyBetaFactoryStore,
 )
+from omnigent.factory.identity_store import api_identity_id
+from omnigent.factory.instructions import fenced_data
+
+if TYPE_CHECKING:
+    from omnigent.entities import Project
+    from omnigent.factory.identity_store import ProjectIdentity
+    from omnigent.factory.runtime import FactoryRuntime
 
 MAX_PATH_BYTES = 512
 MAX_TEXT_BYTES = 16 * 1024
+WORKING_STATE_GUIDANCE_BYTES = 8 * 1024
 MAX_HITS = 50
 #: The most entries that one store call returns. The store reads one more row to see
 #: whether another page follows, so each SQL LIMIT stays at 100.
@@ -46,6 +54,35 @@ MAX_TOKEN_CHARS = 80
 _TOKEN = re.compile(r"([0-9a-f]{16})((?:[0-9a-f]{2}){32})")
 _ROLE = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 _TOKEN_HELP = "The next_page_token from the previous page. Use the same filters as that page."
+
+
+def working_state_guidance(
+    runtime: FactoryRuntime, project: Project, identity: ProjectIdentity
+) -> str | None:
+    """Read one role's checkpoint and frame a bounded excerpt for its next launch."""
+    path = f"/identities/{api_identity_id(identity.id)}/working-state"
+    entry = ProjectMemory(runtime.beta, project.id).read(path)
+    if entry is None:
+        return None
+    prefix = (
+        "## Saved role working state\n"
+        "The following checkpoint was saved in project memory by an earlier session or "
+        "a person with Editor access. Check it against the current ticket board before "
+        "resuming. Save updated progress with Factory's memory_write tool at "
+        f"{path}.\n\n"
+    )
+    label = "ROLE_WORKING_STATE"
+    framed = fenced_data(label, "Saved project memory", entry["text"])
+    if len((prefix + framed).encode()) <= WORKING_STATE_GUIDANCE_BYTES:
+        return prefix + framed
+    ending = f"\n{label}>>>"
+    notice = (
+        "\n\nWorking state was truncated. Use Factory's memory_read tool at "
+        f"{path} for the full entry."
+    )
+    budget = WORKING_STATE_GUIDANCE_BYTES - len((prefix + ending + notice).encode())
+    excerpt = framed.removesuffix(ending).encode()[:budget].decode("utf-8", errors="ignore")
+    return prefix + excerpt + ending + notice
 
 
 class MemorySizeError(BetaCapError):
