@@ -70,6 +70,7 @@ from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailab
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
+    DISK_STATUS_MAX_VOLUMES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
@@ -2194,7 +2195,7 @@ class HostProcess:
             )
 
         workspace = Path(frame.workspace).expanduser()
-        self._disk_paths.add(workspace)
+        self._remember_disk_path(workspace)
         workspace_recreated = False
         if frame.recovery and not workspace.is_dir():
             return self._launch_failed(
@@ -6060,6 +6061,13 @@ class HostProcess:
                 await credential_probe_task
             await self._cancel_all_harness_logins()
 
+    def _remember_disk_path(self, path: Path) -> None:
+        if (
+            SERVER_CAP_DISK_STATUS in self._server_capabilities
+            and len(self._disk_paths) < DISK_STATUS_MAX_VOLUMES
+        ):
+            self._disk_paths.add(path)
+
     async def _disk_status_loop(
         self,
         ws: websockets.asyncio.client.ClientConnection,
@@ -6078,7 +6086,8 @@ class HostProcess:
             try:
                 volumes = await asyncio.to_thread(read_disk_volumes, [*host_disk_paths(), *paths])
                 self._disk_paths.difference_update(paths)
-                self._disk_paths.update(Path(v.path) for v in volumes)
+                for volume in volumes:
+                    self._remember_disk_path(Path(volume.path))
             except Exception:
                 _logger.exception("Host disk status probe failed")
                 volumes = []
@@ -6492,7 +6501,7 @@ class HostProcess:
             credentials_result = await asyncio.to_thread(self._handle_detect_credentials, frame)
             await self._send_text(ws, self._encode_frame(credentials_result))
         elif isinstance(frame, HostCreateWorktreeFrame):
-            self._disk_paths.add(Path(frame.repo_path).expanduser().parent)
+            self._remember_disk_path(Path(frame.repo_path).expanduser().parent)
             await self._send_text(
                 ws, self._encode_frame(await self._handle_create_worktree(frame))
             )

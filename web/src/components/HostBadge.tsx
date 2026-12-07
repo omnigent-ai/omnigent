@@ -1,3 +1,4 @@
+import { useHostDiskStatus } from "@/hooks/useHostDiskStatus";
 import { hostDiskWarning } from "@/lib/hostDiskStatus";
 import { useEffect, useRef, useState } from "react";
 
@@ -161,7 +162,10 @@ export function HostBadge({
         : undefined
       : liveOnline;
 
-  const diskWarning = hostDiskWarning(host);
+  const { data: diskStatus } = useHostDiskStatus(hostId, host?.disk_status !== undefined);
+  const diskWarning = hostDiskWarning(
+    host ? { ...host, disk_status: diskStatus ?? null } : undefined,
+  );
   const badge = resolveHostBadge({ hostId, host, online });
   const { switchHostDisabledReason } = useSessionActionRestrictions(sessionId);
   const canSwitch =

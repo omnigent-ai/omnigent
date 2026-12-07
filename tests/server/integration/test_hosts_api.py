@@ -21,6 +21,8 @@ from omnigent.host.frames import (
     CAP_LONG_SESSION_MESSAGES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostDiskStatusFrame,
+    HostDiskVolume,
     HostHelloFrame,
     HostLaunchRunnerResultFrame,
     HostProbeAccountsFrame,
@@ -606,7 +608,7 @@ async def test_list_and_get_host_report_online_from_other_replica(
     """
     app, registry_b, _hs, _cs = host_api_app
     # Replica B owns the WebSocket connection.
-    _comm = await _connect_host(app, registry_b)
+    comm = await _connect_host(app, registry_b)
 
     # Replica A: fresh app, fresh registry, same DB. It never sees
     # the host's WebSocket — only the persisted row.
@@ -642,6 +644,37 @@ async def test_list_and_get_host_report_online_from_other_replica(
         "GET /v1/hosts/{id} reported offline for a host connected to "
         "replica B — same bug as list_hosts."
     )
+
+    # A list can land on A; the edge routes host-scoped detail reads to B.
+    # This guards warnings disappearing when the list replica has no disk report.
+    try:
+        async with (
+            AsyncClient(transport=ASGITransport(app=app_a), base_url="http://test") as any_replica,
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as host_routed,
+        ):
+            for free_gib, level in [(1, "critical"), (30, "normal")]:
+                await comm.send_input(
+                    {
+                        "type": "websocket.receive",
+                        "text": encode_host_frame(
+                            HostDiskStatusFrame(
+                                [HostDiskVolume("/work", free_gib * 1024**3, 100 * 1024**3)]
+                            )
+                        ),
+                    }
+                )
+                async with asyncio.timeout(budget(5)):
+                    while True:
+                        detail = (await host_routed.get(f"/v1/hosts/{_HOST_ID}")).json()
+                        if detail["disk_status"] and detail["disk_status"]["level"] == level:
+                            break
+                        await asyncio.sleep(0.01)
+                assert detail["disk_status"]["volumes"][0]["level"] == level
+                listed = (await any_replica.get("/v1/hosts")).json()["hosts"][0]
+                assert listed["disk_status"] is None
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=5)
 
 
 async def test_list_hosts_reports_offline_after_disconnect(

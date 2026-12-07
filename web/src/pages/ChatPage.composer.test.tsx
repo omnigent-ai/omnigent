@@ -1,3 +1,4 @@
+import { renderWithQueryClient as render } from "@/test/renderWithQueryClient";
 import type { Comment } from "@/hooks/useComments";
 import { LEVEL_OWNER } from "@/lib/permissionsApi";
 import { COMMAND_TOKEN_CLASS } from "@/components/composer/commandToken";
@@ -38,7 +39,7 @@ import { insertComposerText } from "@/lib/composerText";
 import { quoteLine } from "@/lib/replyDraftDocument";
 import type * as ComposerMicButtonModule from "@/components/ComposerMicButton";
 
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import {
   createElement,
@@ -104,7 +105,7 @@ import {
 
 // Composer reads workspace files via a TanStack query hook (for "@"-file
 // mentions). These slash-command tests don't exercise that, so stub the hook
-// to avoid needing a QueryClientProvider around every bare render.
+// so workspace discovery stays outside these composer scenarios.
 // Counts renders of the composer's ⌘K settings, which render nothing themselves.
 const composerPaletteSettings = vi.hoisted(() => ({ renders: 0 }));
 // The dictation handlers the composer gives its mic button, which renders as usual.
@@ -154,7 +155,7 @@ vi.mock("@/lib/mcpRegistry", () => ({
 }));
 
 // ComposerStatusLine's PR link reads GitHub info via a TanStack query; stub it
-// (default: no PR) so bare Composer renders don't need a QueryClientProvider.
+// (default: no PR) to keep the composer scenarios focused.
 vi.mock("@/hooks/usePullRequests", () => ({
   usePullRequestInfo: () => ({ data: undefined }),
 }));
@@ -163,7 +164,7 @@ vi.mock("@/hooks/useSavedWorkflows", () => ({
   useSavedWorkflows: () => ({ workflows: [], refresh: () => {} }),
 }));
 // The workspace bar's git-status hook uses TanStack Query; stub it so the
-// composer renders in isolation (no QueryClient) with a neutral empty status.
+// composer renders in isolation with a neutral empty status.
 // The hoisted spy records the args so a test can assert the page passes the
 // real session id / host / workspace / creation branch (not fixtures).
 const { composerGitStatusArgsSpy, composerGitStatusSnapshot } = vi.hoisted(() => ({
@@ -237,7 +238,7 @@ vi.mock("@/hooks/useChildSessions", async (importOriginal) => ({
 }));
 // HostBadge now renders in the composer's status-line tray and reads the
 // session's host binding via TanStack Query. Stub the hooks so it self-hides
-// (no host bound) without needing a QueryClient provider around these renders.
+// (no host bound) in the isolated composer scenarios.
 const { composerSessionSnapshot } = vi.hoisted(() => ({
   composerSessionSnapshot: {
     hostId: null as string | null,

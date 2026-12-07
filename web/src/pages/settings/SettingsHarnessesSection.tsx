@@ -1,3 +1,4 @@
+import { useHostDiskStatus } from "@/hooks/useHostDiskStatus";
 import { hostDiskWarning } from "@/lib/hostDiskStatus";
 import { useEffect, useId, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -157,8 +158,16 @@ export const SettingsHarnessesSection = () => {
     () => sortedHosts.filter((h) => h.status === "online"),
     [sortedHosts],
   );
-  const selectedHost =
+  const listedHost =
     onlineHosts.find((h) => h.host_id === selectedHostId) ?? onlineHosts[0] ?? null;
+  const { data: diskStatus } = useHostDiskStatus(
+    listedHost?.host_id,
+    listedHost?.disk_status !== undefined,
+  );
+  const selectedHost = useMemo(
+    () => (listedHost ? { ...listedHost, disk_status: diskStatus ?? null } : null),
+    [listedHost, diskStatus],
+  );
   useRefreshHarnessAccounts(
     selectedHost?.host_id ?? null,
     canSetup && selectedHost?.harness_accounts_supported === true,
