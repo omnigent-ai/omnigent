@@ -2881,23 +2881,47 @@ class SqlAlchemyBetaFactoryStore:
                         session: Session, missing: list[Any] = missing, workspace: int = workspace
                     ) -> int:
                         removed = 0
-                        for row in sorted(missing, key=lambda row: (row.project_id, row.doc_key)):
-                            self._lock_kind(
-                                session, workspace, row.project_id, spec, int(self._clock())
-                            )
-                            pk = _doc_pk(workspace, row.project_id, spec.code, row.doc_key)
-                            if (
-                                session.execute(
-                                    select(docs.doc_key).where(*pk).with_for_update()
-                                ).first()
-                                is None
-                            ):
+                        for project in sorted({row.project_id for row in missing}):
+                            scope_removed = 0
+                            try:
+                                # Roll back the damaged scope, as in sweep_claims.
+                                with session.begin_nested():
+                                    for row in sorted(
+                                        (row for row in missing if row.project_id == project),
+                                        key=lambda row: row.doc_key,
+                                    ):
+                                        self._lock_kind(
+                                            session,
+                                            workspace,
+                                            row.project_id,
+                                            spec,
+                                            int(self._clock()),
+                                        )
+                                        pk = _doc_pk(
+                                            workspace, row.project_id, spec.code, row.doc_key
+                                        )
+                                        if (
+                                            session.execute(
+                                                select(docs.doc_key).where(*pk).with_for_update()
+                                            ).first()
+                                            is None
+                                        ):
+                                            continue
+                                        session.execute(delete(docs).where(*pk))
+                                        self._count(
+                                            session,
+                                            workspace,
+                                            row.project_id,
+                                            spec,
+                                            -1,
+                                            int(self._clock()),
+                                        )
+                                        scope_removed += 1
+                            except BetaUnreadableCounterError as error:
+                                if cipher_unavailable(error):
+                                    raise
                                 continue
-                            session.execute(delete(docs).where(*pk))
-                            self._count(
-                                session, workspace, row.project_id, spec, -1, int(self._clock())
-                            )
-                            removed += 1
+                            removed += scope_removed
                         return removed
 
                     if missing:

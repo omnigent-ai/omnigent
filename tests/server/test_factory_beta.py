@@ -413,6 +413,7 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
         "long-retired",
         "long-fair",
         "long-gated",
+        "long-damaged-counter",
         "long-principal",
         "bootstrap",
         "expired",
@@ -715,6 +716,74 @@ async def test_attention_turns_and_viewed_messages(
                 sa.event.remove(runtime.beta._engine, "before_cursor_execute", capture_payload)
             assert payload_reads == []
             return
+        if mode == "long-damaged-counter":
+            # One damaged scope must not pin discovery or starve unrelated pending attention.
+            from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+            from omnigent.db.db_models import SqlProject
+            from omnigent.factory.beta.attention import _cursor_key
+            from omnigent.factory.beta.kinds import DOC_KINDS
+            from omnigent.factory.beta.store import COUNTER_KIND_CODE
+
+            beta = app.state.factory.beta
+            projects = SqlAlchemyProjectStore(db_uri)
+            damaged = []
+            for n, counter in enumerate(
+                (DOC_KINDS["attention_cursor"].code.to_bytes(2, "big"), b"total"), 1
+            ):
+                project_id = "1" * 16 + f"{n:016x}"
+                projects.create(project_id, f"Damaged scope {n}", None)
+                SqlAlchemyFactorySettingsStore(db_uri).update(
+                    project_id, actor_user_id=None, changes={"enabled": True}
+                )
+                key = _cursor_key(f"{n + 10:032x}", None)
+                assert beta.put_doc(project_id, "attention_cursor", key, {"v": 1})
+                with beta._engine.begin() as connection:
+                    changed = connection.execute(
+                        sa.update(SqlBetaFactoryDoc)
+                        .where(
+                            SqlBetaFactoryDoc.workspace_id == 0,
+                            SqlBetaFactoryDoc.project_id == project_id,
+                            SqlBetaFactoryDoc.kind == COUNTER_KIND_CODE,
+                            SqlBetaFactoryDoc.doc_key == counter,
+                        )
+                        .values(payload=sa.type_coerce(b"damaged", sa.LargeBinary))
+                    )
+                    assert changed.rowcount == 1
+                damaged.append((project_id, key))
+            healthy_stale = _cursor_key("d" * 32, None)
+            assert beta.put_doc(_project, "attention_cursor", healthy_stale, {"v": 1})
+            orphan = "f" * 32
+            projects.create(orphan, "Later orphan", None)
+            SqlAlchemyFactorySettingsStore(db_uri).update(
+                orphan, actor_user_id=None, changes={"enabled": True}
+            )
+            assert beta.put_doc(
+                orphan, "memory", "a" * 32, {"v": 1, "text": "Retained until deletion"}
+            )
+            run_sweep(beta, holder="attention-counter-first", sleep=lambda _: None)
+            assert beta.get_doc(_project, "attention_cursor", healthy_stale) is None
+            assert all(
+                beta.get_doc(project_id, "attention_cursor", key) is not None
+                for project_id, key in damaged
+            )
+            # Only a restarted discovery walk can find this newly orphaned project.
+            with get_or_create_engine(db_uri).begin() as connection:
+                connection.execute(sa.delete(SqlProject).where(SqlProject.id == orphan))
+            for _ in range(2):
+                run_sweep(beta, holder="attention-counter-next", sleep=lambda _: None)
+            with beta._engine.connect() as connection:
+                assert (
+                    connection.execute(
+                        sa.select(SqlBetaFactoryDoc.doc_key).where(
+                            SqlBetaFactoryDoc.project_id == orphan
+                        )
+                    ).first()
+                    is None
+                )
+            assert all(
+                beta.get_doc(project_id, "attention_cursor", key) is not None
+                for project_id, key in damaged
+            )
         if mode == "long-fair":
             # Ten inaccessible predecessors must not starve a live unfinished completion.
             beta = app.state.factory.beta
