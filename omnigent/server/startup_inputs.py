@@ -272,6 +272,7 @@ async def deliver_turn_result(
         type="message",
         data={
             "role": "user",
+            **({"origin": automatic} if automatic else {}),
             "stable_id": stable_id,
             "content": [{"type": "input_text", "text": text}],
         },

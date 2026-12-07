@@ -1,3 +1,4 @@
+import type { FactoryAttentionItem } from "@/lib/factoryApi";
 /**
  * Inbox page (``/inbox``) — every approval prompt waiting on the user,
  * across loaded sessions, rendered as actionable cards.
@@ -201,6 +202,7 @@ const PREVIEW_MAX_CHARS = 280;
 
 /** One inbox card, tagged by kind, with the epoch-seconds time it sorts and groups by. */
 export type InboxEntry =
+  | { kind: "factory"; key: string; at: number; item: FactoryAttentionItem }
   | { kind: "approval"; key: string; at: number; item: InboxItem }
   | { kind: "comment"; key: string; at: number; item: CommentInboxItem }
   | { kind: "unread"; key: string; at: number; item: UnreadInboxItem }
@@ -232,6 +234,7 @@ export function InboxPage() {
     serverInboxRows: allRows,
     comments: commentInbox,
     automationInbox,
+    factoryAttention,
     identityReady,
   } = useSidebarData();
   const navigate = useNavigate();
@@ -275,6 +278,11 @@ export function InboxPage() {
   }, [proactiveInbox.enabled]);
   // True while "Mark all as read" is still listing or marking suggestions.
   const [markingAll, setMarkingAll] = useState(false);
+  const [markingFactory, setMarkingFactory] = useState(false);
+  const [factoryRemaining, setFactoryRemaining] = useState<{
+    items: FactoryAttentionItem[];
+    retryAt: number;
+  } | null>(null);
   // Manual expand/collapse toggles keyed by entry key. Anything not in
   // the map falls back to the default: expanded only for the newest
   // approval. Keying by id (not index) keeps a user's explicit toggles
@@ -299,7 +307,9 @@ export function InboxPage() {
   // sidebar) drops the row immediately instead of on the next list poll.
   useUnseenTick();
   useMutedProjects();
-  const unreadItems = collectUnreadInboxItems(allRows, isConversationUnseen);
+  const unreadItems = collectUnreadInboxItems(allRows, isConversationUnseen).filter(
+    ({ row }) => !factoryAttention.items.some((item) => item.session_id === row.id),
+  );
   const showApprovals = filter === "all" || filter === "awaiting";
   // Unread sessions, file comments, and automation results.
   const showUnread = filter === "all" || filter === "unread";
@@ -355,6 +365,7 @@ export function InboxPage() {
   const visibleComments = showUnread ? commentInbox.items : [];
   const visibleUnread = showUnread ? unreadItems : [];
   const visibleAutomations = showUnread ? automationInbox.items : [];
+  const visibleFactory = showUnread ? factoryAttention.items : [];
   const listedSuggestionIds = new Set(proactiveInbox.items.map((item) => item.id));
   // Only the Unread list drops a suggestion once it is read; elsewhere a
   // dismissal or action hides the card at once.
@@ -373,15 +384,19 @@ export function InboxPage() {
     visibleApprovals.length +
     visibleComments.length +
     visibleUnread.length +
+    visibleFactory.length +
     visibleAutomations.length +
     visibleSuggestions.length;
   const totalCount =
     items.length +
     commentInbox.items.length +
     unreadItems.length +
+    factoryAttention.items.length +
     automationInbox.items.length +
     proactiveInbox.items.length;
   const summary = [
+    factoryAttention.items.length > 0 &&
+      `${factoryAttention.items.length} Factory ${factoryAttention.items.length === 1 ? "session" : "sessions"}`,
     items.length > 0 && (items.length === 1 ? "1 approval" : `${items.length} approvals`),
     commentInbox.items.length > 0 &&
       (commentInbox.items.length === 1 ? "1 comment" : `${commentInbox.items.length} comments`),
@@ -417,6 +432,7 @@ export function InboxPage() {
       ? Math.max(0, proactiveInbox.unreadCount - unreadSuggestions.length)
       : 0;
   const markAllReadCount =
+    visibleFactory.length +
     visibleComments.length +
     unreadSessionsToClear.length +
     visibleAutomations.length +
@@ -476,6 +492,31 @@ export function InboxPage() {
       showToast(MARK_ALL_STOPPED_PARTWAY);
     }
   };
+  const markFactoryRead = async (targets: FactoryAttentionItem[]) => {
+    if (markingFactory || !factoryAttention.enabled) return;
+    setMarkingFactory(true);
+    try {
+      const result = await factoryAttention.acknowledgeMany(
+        targets,
+        factoryRemaining?.retryAt ?? 0,
+      );
+      for (const item of targets) {
+        if (
+          !result.remaining.some(
+            (row) => row.session_id === item.session_id && row.message_id === item.message_id,
+          )
+        )
+          markConversationRead(item.session_id, item.updated_at);
+      }
+      setFactoryRemaining(
+        result.remaining.length
+          ? { items: result.remaining, retryAt: Date.now() + result.retryAfterSeconds * 1000 }
+          : null,
+      );
+    } finally {
+      setMarkingFactory(false);
+    }
+  };
   const markAllRead = () => {
     const clearedKeys = new Set(unreadSessionsToClear.map(({ row }) => `unread:${row.id}`));
     const clearedSessions = new Set(unreadSessionsToClear.map(({ row }) => row.id));
@@ -485,6 +526,7 @@ export function InboxPage() {
     setReplyDrafts((prev) => keep(prev, clearedSessions));
     setReplyStatuses((prev) => keep(prev, clearedSessions));
     for (const { row } of unreadSessionsToClear) markConversationRead(row.id, row.updated_at);
+    if (visibleFactory.length) void markFactoryRead(visibleFactory);
     markCommentsSeen(visibleComments.map(({ comment }) => comment.id));
     for (const item of visibleAutomations) automationInbox.markRead(item.runId);
     if (unreadSuggestions.length > 0 || (showSuggestions && proactiveInbox.hasNextPage)) {
@@ -494,6 +536,12 @@ export function InboxPage() {
   };
 
   const groups = groupInboxEntries<InboxEntry>([
+    ...visibleFactory.map((item) => ({
+      kind: "factory" as const,
+      key: `factory:${item.session_id}`,
+      at: item.updated_at,
+      item,
+    })),
     ...visibleSuggestions.map((item) => ({
       kind: "suggestion" as const,
       key: `suggestion:${item.id}`,
@@ -541,7 +589,7 @@ export function InboxPage() {
         isFetchingNextPage ||
         snapshotQueries.some((q) => q.isLoading) ||
         commentInbox.isLoading)) ||
-    (showUnread && automationInbox.isLoading) ||
+    (showUnread && (automationInbox.isLoading || factoryAttention.isLoading)) ||
     (showSuggestions && (proactiveInbox.isLoading || (advisorOnly && advisorSettingsPending)));
   const failedSnapshots = snapshotQueries.filter((q) => q.isError);
   const failedSessionCount = advisorOnly
@@ -554,14 +602,18 @@ export function InboxPage() {
     setFilter(value);
     writeInboxFilter(value);
   };
-  const markUnreadRead = (entry: Extract<InboxEntry, { kind: "unread" }>) => {
-    const sessionId = entry.item.row.id;
+  const markUnreadRead = (entry: Extract<InboxEntry, { kind: "unread" | "factory" }>) => {
+    const sessionId = entry.kind === "factory" ? entry.item.session_id : entry.item.row.id;
+    const updatedAt =
+      entry.kind === "factory"
+        ? (rowsById.get(sessionId)?.updated_at ?? entry.item.updated_at)
+        : entry.item.row.updated_at;
     // Drop the toggle so a later reply re-surfaces the row collapsed, and
     // the reply state so it can't come back stale with the row.
     setExpandedOverrides(({ [entry.key]: _cleared, ...rest }) => rest);
     setReplyDrafts(({ [sessionId]: _draft, ...rest }) => rest);
     setReplyStatuses(({ [sessionId]: _status, ...rest }) => rest);
-    markConversationRead(sessionId, entry.item.row.updated_at);
+    markConversationRead(sessionId, updatedAt);
   };
   const replyTo = (entry: Extract<InboxEntry, { kind: "unread" }>) => {
     setExpandedOverrides((prev) => ({ ...prev, [entry.key]: true }));
@@ -683,6 +735,36 @@ export function InboxPage() {
                 {action.label}
               </Button>
             ))}
+          </InboxActions>
+        </InboxCard>
+      );
+    }
+    if (entry.kind === "factory") {
+      const { item } = entry;
+      return (
+        <InboxCard
+          key={entry.key}
+          testId="inbox-factory-item"
+          tile={<KindTile icon={CircleCheckIcon} tone="gray" />}
+          kindLabel="Factory · Ready for you"
+          title={item.title}
+          preview={item.project_name}
+          at={entry.at}
+          unread
+          expanded={expanded}
+          onToggle={onToggle}
+        >
+          <p className="text-ui text-muted-foreground">{item.project_name}</p>
+          <InboxActions>
+            <Button asChild size="xs" className={PRIMARY_ACTION}>
+              <Link
+                to={`/c/${encodeURIComponent(item.session_id)}`}
+                onClick={() => markUnreadRead(entry)}
+                componentId="inbox.factory.open"
+              >
+                Open session <ArrowRightIcon className="size-3.5" />
+              </Link>
+            </Button>
           </InboxActions>
         </InboxCard>
       );
@@ -1051,7 +1133,7 @@ export function InboxPage() {
             variant="outline"
             size="xs"
             className={`ml-auto ${OUTLINE_ACTION}`}
-            disabled={markingAll}
+            disabled={markingAll || markingFactory}
             onClick={markAllRead}
             componentId="inbox.mark_all_read"
             data-testid="inbox-mark-all-read"
@@ -1061,6 +1143,21 @@ export function InboxPage() {
         )}
       </div>
 
+      {showUnread && factoryAttention.enabled && factoryRemaining && (
+        <div role="status" className="mb-4 text-ui text-muted-foreground">
+          {factoryRemaining.items.length} Factory sessions are still unread.
+          <Button
+            variant="outline"
+            size="sm"
+            className="ml-2"
+            disabled={markingFactory}
+            onClick={() => void markFactoryRead(factoryRemaining.items)}
+            componentId="inbox.retry_factory_clear"
+          >
+            Retry remaining Factory sessions
+          </Button>
+        </div>
+      )}
       <Tabs
         value={filter}
         onValueChange={(value) => {
@@ -1162,8 +1259,22 @@ export function InboxPage() {
         </div>
       )}
 
+      {showUnread && factoryAttention.isError && (
+        <div role="alert" className="mb-4 text-ui text-destructive">
+          Couldn’t load Factory sessions.{" "}
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => void factoryAttention.refetch()}
+            componentId="inbox.retry_factory"
+          >
+            Retry
+          </Button>
+        </div>
+      )}
       {!assembling &&
         failedSessionCount === 0 &&
+        !(showUnread && factoryAttention.isError) &&
         !(showUnread && automationInbox.isError) &&
         !(advisorOnly && advisorSettingsFailed) &&
         !(showSuggestions && proactiveInbox.isError) &&

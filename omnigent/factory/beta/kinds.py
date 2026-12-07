@@ -160,6 +160,7 @@ class DocKind:
     :param held_by: For a workspace-wide claim, the project documents that hold it.
         The retention sweep renews a held claim, so only one whose holder is gone, or
         that the sweep can't check for *ttl_days*, expires.
+    :param system_record: Closed maintenance metadata that needs no customer-key cipher.
     """
 
     code: int
@@ -171,6 +172,7 @@ class DocKind:
     ttl_days: int | None = None
     held_by: HeldBy | None = None
     project_total_cap: int = PROJECT_DOC_CAP
+    system_record: bool = False
 
     def __post_init__(self) -> None:
         if self.held_by is not None and self.scope is not Scope.WORKSPACE:
@@ -210,8 +212,7 @@ RESERVED_QUEUE_CODES = frozenset({100})
 #: The first code a feature's kind or stream may take.
 FEATURE_CODE_MIN = 100
 
-#: Feature document kinds by name. A later change brings back the Inbox's attention
-#: list, so its code, 109, stays reserved. Never give it to another kind.
+#: Feature document kinds by name.
 DOC_KINDS: dict[str, DocKind] = {
     # KPI revisions: the project's, and each identity's.
     "kpi_rev": DocKind(code=100, cap=1_000, key=key_format(REVISION)),
@@ -244,6 +245,29 @@ DOC_KINDS: dict[str, DocKind] = {
         ttl_days=30,
     ),
     "mandate_proposal": DocKind(code=108, cap=50, key=key_format(ID)),
+    "attention": DocKind(
+        code=109, cap=500, key=key_format(SESSION_ID), scope=Scope.USER, ttl_days=30
+    ),
+    # Consumed transcript boundaries survive notification eviction for the retention window.
+    "attention_cursor": DocKind(
+        code=121,
+        cap=20_000,
+        ttl_days=30,
+        project_total_cap=20_000,
+        key=key_format(SESSION_ID, HASH),
+        writes_per_second=100,
+        burst=200,
+    ),
+    "attention_resume": DocKind(
+        code=122,
+        system_record=True,
+        cap=1,
+        key=key_format(literal("resume")),
+        scope=Scope.WORKSPACE,
+        ttl_days=30,
+        writes_per_second=100,
+        burst=200,
+    ),
     # Keyed by the sha256 of the memory's path; the path is in the payload.
     "memory": DocKind(code=110, cap=1_000, key=key_format(HASH)),
     # Day, then root session. Each holds that session tree's integer micro-dollar

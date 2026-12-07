@@ -323,13 +323,15 @@ async def test_kpi_definitions_routes_and_numeric_history(make: Any) -> None:
 @pytest.mark.asyncio
 @pytest.mark.parametrize("features", ["", "factory", "pilot"])
 async def test_turn_end_usage_follows_the_background_gate_after_startup(
-    make: Any, db_uri: str, features: str
+    make: Any, db_uri: str, features: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Guards late enablement, user-context isolation and closed-callback SQL budgets.
     import sqlalchemy as sa
 
     from omnigent.factory.beta import usage
     from tests._helpers.statements import recorded_statements
+
+    monkeypatch.setattr(hooks, "TURN_END", [hooks.record_turn_end])
 
     class PilotFlags(FeatureFlags):
         def enabled(self, feature: Feature) -> bool:
@@ -396,6 +398,960 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
         session_hooks.notify_turn_end(conversation, None, "completed")
         assert session_hooks.flush_session_hooks()
     assert statements == []
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "first-human",
+        "automatic",
+        "off",
+        "loop",
+        "long",
+        "long-owner-off",
+        "long-collaborator-off",
+        "long-retired",
+        "long-fair",
+        "long-gated",
+        "long-damaged-counter",
+        "long-principal",
+        "bootstrap",
+        "expired",
+        "ticket-delivery",
+        "scheduled",
+        "queued-human",
+        "subagent-wakes",
+        "relayed-human",
+    ],
+)
+@pytest.mark.asyncio
+async def test_attention_turns_and_viewed_messages(
+    make: Any, db_uri: str, mode: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Real turn delivery and compare-and-clear must not resurrect a read turn or clear a newer one.
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.entities import MessageData, NewConversationItem
+    from tests._helpers.statements import recorded_statements
+
+    owner_only = mode in {"long", "long-owner-off", "long-collaborator-off"}
+    event_owner = BOB if mode == "long-collaborator-off" else ALICE if owner_only else None
+    app, client, _project, session_id = await make(
+        "" if mode == "off" else "factory", opted_in=True, people=owner_only
+    )
+    store = SqlAlchemyConversationStore(db_uri)
+    if owner_only:
+        from omnigent.server.auth import LEVEL_OWNER
+
+        session_id = store.create_conversation(project_id=_project).id
+        SqlAlchemyPermissionStore(db_uri).grant(event_owner, session_id, LEVEL_OWNER)
+        if mode == "long-collaborator-off":
+            SqlProjectShareProvider(db_uri).grant(
+                app.state.factory.project(_project), BOB, LEVEL_READ, actor=ALICE
+            )
+    items = store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="r1",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "Please review"}],
+                    is_meta=mode == "automatic",
+                ),
+            ),
+            NewConversationItem(
+                type="message",
+                response_id="r1",
+                data=MessageData(
+                    role="assistant",
+                    agent="test-agent",
+                    content=[{"type": "output_text", "text": "Ready"}],
+                ),
+            ),
+        ],
+    )
+    if mode.startswith("long"):
+        # A persisted turn can exceed the per-callback transcript budget.
+        store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="r1",
+                    data=MessageData(
+                        role="assistant",
+                        agent="test-agent",
+                        content=[{"type": "output_text", "text": "More work"}],
+                    ),
+                )
+                for _ in range(1000)
+            ],
+        )
+    if mode == "first-human":
+        # A missing cursor must not suppress the first genuine human completion.
+        assert app.state.factory.beta.list_docs(_project, "attention_cursor").items == []
+    app.state.factory.start_beta_hooks()
+    conversation = store.get_conversation(session_id)
+    with recorded_statements(engines=[get_or_create_engine(db_uri)]) as statements:
+        session_hooks.notify_turn_end(conversation, event_owner, "completed")
+        assert session_hooks.flush_session_hooks()
+    if mode == "off":
+        assert statements == []
+        not_ready = FactoryRuntime(
+            db_uri,
+            enabled_for=lambda _owner: True,
+            access_provider=app.state.factory.access_provider,
+            conversation_store=store,
+            beta_ready=lambda: False,
+        )
+        background_closed = FactoryRuntime(
+            db_uri,
+            enabled_for=lambda _owner: True,
+            may_be_enabled=lambda: True,
+            background_enabled=lambda: False,
+            access_provider=app.state.factory.access_provider,
+            conversation_store=store,
+        )
+        app.state.factory_background_gate = lambda: True
+        try:
+            for runtime in (app.state.factory, not_ready, background_closed):
+                beta = runtime.beta
+                with recorded_statements(
+                    engines=[get_or_create_engine(db_uri), beta._engine]
+                ) as resume_sql:
+                    assert beta.attention_resume_lease("gated", 120) is None
+                    import time
+
+                    from omnigent.factory.beta.workers import DEFAULT_PACING, _resume_attention
+
+                    assert (
+                        _resume_attention(
+                            beta, "gated", DEFAULT_PACING, time.monotonic, lambda _: None
+                        )
+                        == 0
+                    )
+                assert resume_sql == []
+        finally:
+            not_ready.close()
+            background_closed.close()
+        with recorded_statements(engines=[get_or_create_engine(db_uri)]) as reads:
+            response = await client.get("/v1/factory/attention")
+        assert response.status_code == 404 and reads == []
+        return
+    response = await client.get("/v1/factory/attention?limit=1")
+    assert response.status_code == 200, response.text
+    if mode == "automatic":
+        assert response.json()["data"] == []
+        assert app.state.factory.beta.get_user_scope(None) is None
+        return
+    expected_message = items[0].id
+    fair_started = 0.0
+    if mode.startswith("long"):
+        assert (
+            sum(
+                "FROM conversation_items" in sql
+                and "ORDER BY conversation_items.position DESC" in sql
+                for sql in statements
+            )
+            <= 11  # Ten collector pages plus the existing terminal-event snapshot read.
+        )
+        assert response.json()["data"] == []
+        from omnigent.factory.beta.workers import run_sweep
+
+        if owner_only:
+            # Background admission must not borrow personal enablement from an absent caller.
+            from omnigent.db.account_authority import current_account_user
+            from omnigent.server.feature_flags import Feature, FeatureFlags
+
+            beta = app.state.factory.beta
+            [saved_cursor] = beta.list_docs(_project, "attention_cursor").items
+            owner_enabled = mode not in {"long-owner-off", "long-collaborator-off"}
+
+            class OwnerFlags(FeatureFlags):
+                def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+                    if feature is Feature.FACTORY:
+                        return (
+                            user_id == ALICE
+                            if mode == "long-collaborator-off"
+                            else (owner_enabled and user_id == ALICE)
+                        )
+                    return super().enabled_for(feature, user_id)
+
+            app.state.feature_flags = OwnerFlags()
+            app.state.factory_background_gate = lambda: True
+            assert current_account_user() is None
+            assert not app.state.feature_flags.enabled_for(Feature.FACTORY, None)
+            assert beta.attention_resume_ready()
+            if not owner_enabled:
+                with recorded_statements(
+                    engines=[get_or_create_engine(db_uri), beta._engine]
+                ) as maintenance_sql:
+                    run_sweep(beta, holder="attention-owner-off", sleep=lambda _: None)
+                owner_enabled = True
+                [unchanged] = beta.list_docs(_project, "attention_cursor").items
+                assert unchanged.payload == saved_cursor.payload
+                assert not any("FROM conversation_items" in sql for sql in maintenance_sql)
+                assert not any(
+                    "SELECT beta_factory_docs.doc_key" in sql
+                    and "payload" in sql
+                    and "expires_day" in sql
+                    for sql in maintenance_sql
+                )
+                from omnigent.db.account_authority import account_authority_scope
+
+                with account_authority_scope(ALICE, None):
+                    scope = beta.get_user_scope(ALICE)
+                    assert scope is None or beta.get_doc(scope, "attention", session_id) is None
+                # Header auth deliberately carries no account authority; keep its HTTP tail static.
+                app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+                assert (await client.get("/v1/factory/attention")).json()["data"] == []
+                return
+        if mode == "long-retired":
+            # Full pages of retired kinds must not permanently hide a later live cursor.
+            from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+            from omnigent.factory.beta import store as beta_store
+            from omnigent.factory.beta.store import WORKSPACE_SCOPE
+
+            beta = app.state.factory.beta
+            after_total = [0, WORKSPACE_SCOPE, 0, b"total".hex()]
+            assert beta.put_doc(
+                WORKSPACE_SCOPE,
+                "attention_resume",
+                "resume",
+                {"v": 1, "holder": "retired-probe", "lease_until": 0, "after": after_total},
+            )
+            with beta._engine.begin() as connection:
+                connection.execute(
+                    sa.insert(SqlBetaFactoryDoc),
+                    [
+                        {
+                            "workspace_id": 0,
+                            "project_id": WORKSPACE_SCOPE,
+                            "kind": kind,
+                            "doc_key": bytes([key]),
+                            "payload": {"v": 1},
+                            "updated_at": int(beta.now()),
+                            "expires_day": None,
+                        }
+                        for kind in (1, 2**15 - 1)
+                        for key in range(3)
+                    ],
+                )
+            monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
+            page = beta.sweep_attention_cursors(after_total, resume_limit=10)
+            assert page.cursor == [0, WORKSPACE_SCOPE, 2, ""]
+            assert beta.attention_resume_lease("retired-probe", 120) is not None
+            saved = beta.attention_resume_lease("retired-probe", 0, after=page.cursor)
+            assert saved is not None and saved["after"] == page.cursor
+        if mode == "long-principal":
+            # The Factory cipher requires a background principal for lease and cursor writes.
+            from contextlib import contextmanager
+
+            from omnigent.db.envelope import EnvelopeCipherUnavailableError, set_envelope_cipher
+            from omnigent.factory import background
+            from tests.db.test_envelope import _XorCipher
+
+            active = False
+
+            class PrincipalCipher(_XorCipher):
+                def encrypt(self, plaintext):
+                    if not active:
+                        raise EnvelopeCipherUnavailableError("principal required")
+                    return super().encrypt(plaintext)
+
+                def decrypt(self, metadata, ciphertext):
+                    if not active:
+                        raise EnvelopeCipherUnavailableError("principal required")
+                    return super().decrypt(metadata, ciphertext)
+
+            @contextmanager
+            def provider(_workspace):
+                nonlocal active
+                previous, active = active, True
+                try:
+                    yield
+                finally:
+                    active = previous
+
+            background.set_background_scope(provider)
+            set_envelope_cipher(PrincipalCipher(), domain="factory")
+            try:
+                run_sweep(
+                    app.state.factory.beta, holder="attention-principal", sleep=lambda _: None
+                )
+                with provider(0):
+                    response = await client.get("/v1/factory/attention?limit=1")
+                    assert response.json()["data"][0]["message_id"] == expected_message
+            finally:
+                background.set_background_scope(None)
+                set_envelope_cipher(None, domain="factory")
+            return
+        if mode == "long-gated":
+            # Opted-out projects must not decrypt cursor payloads during maintenance.
+            runtime = app.state.factory
+            runtime.settings.update(_project, actor_user_id=None, changes={"enabled": False})
+            runtime.project(_project)
+            payload_reads = []
+
+            def capture_payload(_conn, _cursor, sql, parameters, _context, _many):
+                values = (
+                    list(parameters.values()) if isinstance(parameters, dict) else list(parameters)
+                )
+                if (
+                    sql.lstrip().upper().startswith("SELECT")
+                    and "beta_factory_docs" in sql
+                    and "payload" in sql
+                    and any(
+                        value == _project or value == bytes.fromhex(_project) for value in values
+                    )
+                    and 121 in values
+                ):
+                    payload_reads.append(sql)
+
+            sa.event.listen(runtime.beta._engine, "before_cursor_execute", capture_payload)
+            try:
+                run_sweep(runtime.beta, holder="attention-gated", sleep=lambda _: None)
+            finally:
+                sa.event.remove(runtime.beta._engine, "before_cursor_execute", capture_payload)
+            assert payload_reads == []
+            return
+        if mode == "long-damaged-counter":
+            # One damaged scope must not pin discovery or starve unrelated pending attention.
+            from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+            from omnigent.db.db_models import SqlProject
+            from omnigent.factory.beta.attention import _cursor_key
+            from omnigent.factory.beta.kinds import DOC_KINDS
+            from omnigent.factory.beta.store import COUNTER_KIND_CODE
+
+            beta = app.state.factory.beta
+            projects = SqlAlchemyProjectStore(db_uri)
+            damaged = []
+            for n, counter in enumerate(
+                (DOC_KINDS["attention_cursor"].code.to_bytes(2, "big"), b"total"), 1
+            ):
+                project_id = "1" * 16 + f"{n:016x}"
+                projects.create(project_id, f"Damaged scope {n}", None)
+                SqlAlchemyFactorySettingsStore(db_uri).update(
+                    project_id, actor_user_id=None, changes={"enabled": True}
+                )
+                key = _cursor_key(f"{n + 10:032x}", None)
+                assert beta.put_doc(project_id, "attention_cursor", key, {"v": 1})
+                with beta._engine.begin() as connection:
+                    changed = connection.execute(
+                        sa.update(SqlBetaFactoryDoc)
+                        .where(
+                            SqlBetaFactoryDoc.workspace_id == 0,
+                            SqlBetaFactoryDoc.project_id == project_id,
+                            SqlBetaFactoryDoc.kind == COUNTER_KIND_CODE,
+                            SqlBetaFactoryDoc.doc_key == counter,
+                        )
+                        .values(payload=sa.type_coerce(b"damaged", sa.LargeBinary))
+                    )
+                    assert changed.rowcount == 1
+                damaged.append((project_id, key))
+            healthy_stale = _cursor_key("d" * 32, None)
+            assert beta.put_doc(_project, "attention_cursor", healthy_stale, {"v": 1})
+            orphan = "f" * 32
+            projects.create(orphan, "Later orphan", None)
+            SqlAlchemyFactorySettingsStore(db_uri).update(
+                orphan, actor_user_id=None, changes={"enabled": True}
+            )
+            assert beta.put_doc(
+                orphan, "memory", "a" * 32, {"v": 1, "text": "Retained until deletion"}
+            )
+            run_sweep(beta, holder="attention-counter-first", sleep=lambda _: None)
+            assert beta.get_doc(_project, "attention_cursor", healthy_stale) is None
+            assert all(
+                beta.get_doc(project_id, "attention_cursor", key) is not None
+                for project_id, key in damaged
+            )
+            # Only a restarted discovery walk can find this newly orphaned project.
+            with get_or_create_engine(db_uri).begin() as connection:
+                connection.execute(sa.delete(SqlProject).where(SqlProject.id == orphan))
+            for _ in range(2):
+                run_sweep(beta, holder="attention-counter-next", sleep=lambda _: None)
+            with beta._engine.connect() as connection:
+                assert (
+                    connection.execute(
+                        sa.select(SqlBetaFactoryDoc.doc_key).where(
+                            SqlBetaFactoryDoc.project_id == orphan
+                        )
+                    ).first()
+                    is None
+                )
+            assert all(
+                beta.get_doc(project_id, "attention_cursor", key) is not None
+                for project_id, key in damaged
+            )
+        if mode == "long-fair":
+            # Ten inaccessible predecessors must not starve a live unfinished completion.
+            beta = app.state.factory.beta
+            [saved] = beta.list_docs(_project, "attention_cursor").items
+            fair_started = beta.now()
+            from omnigent.factory.beta.attention import _cursor_key
+
+            for n in range(10):
+                archived = store.create_conversation(
+                    conversation_id=f"{n:032x}", project_id=_project
+                )
+                assert beta.put_doc(
+                    _project,
+                    "attention_cursor",
+                    _cursor_key(archived.id, ALICE),
+                    {**saved.payload, "owner_id": ALICE},
+                )
+            monkeypatch.setattr(beta, "_clock", lambda: fair_started + 20 * 86400)
+            for _ in range(2):
+                run_sweep(beta, holder="attention-long-fair", sleep=lambda _: None)
+        if mode == "long":
+            # A rolled-back server must not skip live cursors behind a legacy checkpoint.
+            from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+            from omnigent.factory.beta import store as beta_store
+            from omnigent.factory.beta.store import WORKSPACE_SCOPE
+
+            beta = app.state.factory.beta
+            from omnigent.db.account_authority import account_authority_scope
+
+            with account_authority_scope(ALICE, None):
+                assert beta.put_doc(
+                    WORKSPACE_SCOPE,
+                    "attention_resume",
+                    "resume",
+                    {"v": 1, "holder": "old-worker", "lease_until": 0, "after": None},
+                )
+            with beta._engine.begin() as connection:
+                connection.execute(
+                    sa.insert(SqlBetaFactoryDoc).values(
+                        workspace_id=0,
+                        project_id=WORKSPACE_SCOPE,
+                        kind=999,
+                        doc_key=b"unknown",
+                        payload={"v": 1},
+                        updated_at=int(beta.now()),
+                        expires_day=None,
+                    )
+                )
+            with monkeypatch.context() as page_patch:
+                page_patch.setattr(beta_store, "DELETE_BATCH", 4)
+                page = beta.sweep_attention_cursors(resume_limit=10)
+            expected = [0, WORKSPACE_SCOPE, 122, b"resume".hex()]
+            assert page.cursor == expected and page.resumed == 0
+            with monkeypatch.context() as page_patch:
+                page_patch.setattr(beta_store, "DELETE_BATCH", 1)
+                unknown_page = beta.sweep_attention_cursors(expected, resume_limit=10)
+            assert unknown_page.cursor == [0, WORKSPACE_SCOPE, 1000, ""]
+            assert unknown_page.resumed == 0
+            assert beta.attention_resume_lease("checkpoint-probe", 120) is not None
+            saved = beta.attention_resume_lease("checkpoint-probe", 0, after=page.cursor)
+            assert saved is not None and saved["after"] == expected
+            with beta._engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlBetaFactoryDoc)
+                    .where(
+                        SqlBetaFactoryDoc.workspace_id == 0,
+                        SqlBetaFactoryDoc.project_id == WORKSPACE_SCOPE,
+                        SqlBetaFactoryDoc.kind == 122,
+                    )
+                    .values(
+                        payload={
+                            "v": 1,
+                            "holder": "old-worker",
+                            "lease_until": 0,
+                            "after": [0, _project, 999, "61"],
+                        }
+                    )
+                )
+        # A completed long turn must arrive through maintenance without another input or turn end.
+        run_sweep(app.state.factory.beta, holder="attention-long-turn", sleep=lambda _: None)
+        if owner_only:
+            from omnigent.db.account_authority import account_authority_scope
+
+            with account_authority_scope(ALICE, None):
+                scope = beta.get_user_scope(ALICE)
+                assert scope is not None
+                marker = beta.get_doc(scope, "attention", session_id)
+                assert marker is not None and marker.payload["message_id"] == expected_message
+            # Header auth deliberately carries no account authority; keep its HTTP tail static.
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        response = await client.get("/v1/factory/attention?limit=1")
+    [entry] = response.json()["data"]
+    assert entry["session_id"] == session_id and entry["message_id"] == expected_message
+    path = f"/v1/factory/attention/{session_id}/clear"
+    assert (await client.post(path, json={"message_id": expected_message})).json() == {
+        "cleared": True
+    }
+    if mode in {"subagent-wakes", "relayed-human"}:
+        # Older runners persist wakes as user input; a genuine peer relay must still count.
+        import asyncio
+        import json
+
+        from omnigent.runner.subagent_work import (
+            _deliver_subagent_wake_post,
+            _format_async_result_wake_notice,
+            _format_subagent_wake_notice,
+        )
+        from omnigent.runtime.subagent_block_notifier import (
+            SubagentBlockNotifier,
+            _format_block_notice,
+            _format_resolution_notice,
+        )
+        from omnigent.server.routes._sessions.helpers import _build_new_item
+        from omnigent.server.schemas import SessionEventInput
+
+        child = store.create_conversation(parent_conversation_id=session_id, title="worker:review")
+        notices = (
+            ["[Message from session " + child.id + "]\nPlease check the user's requested change"]
+            if mode == "relayed-human"
+            else [
+                _format_block_notice(child, {"params": {"message": "Approve access"}}),
+                *[
+                    _format_resolution_notice(child, action)
+                    for action in (None, "accept", "decline", "cancel")
+                ],
+                *[
+                    _format_subagent_wake_notice(
+                        agent="worker", title=title, status=status, pending=1
+                    )
+                    for title in ("review", "")
+                    for status in ("completed", "failed", "cancelled")
+                ],
+                _format_async_result_wake_notice(
+                    handle_id="handle_123", tool_name="sys_os_shell", status="completed", pending=2
+                ),
+            ]
+        )
+
+        received = []
+
+        def receive(request):
+            event = SessionEventInput.model_validate(json.loads(request.content))
+            received.extend(store.append(session_id, [_build_new_item(event, "wake")]))
+            return httpx.Response(200, json={})
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(receive), base_url="http://runner"
+        ) as runner:
+
+            async def dispatch(parent_id, _child, notice):
+                return await _deliver_subagent_wake_post(runner, parent_id, notice)
+
+            notifier = SubagentBlockNotifier(
+                conversation_store=store, wake_dispatch=dispatch, loop=asyncio.get_running_loop()
+            )
+            try:
+                for notice in notices:
+                    await notifier._deliver_with_retry(session_id, child, notice, armed_id=None)
+                    session_hooks.notify_turn_end(
+                        store.get_conversation(session_id), event_owner, "completed"
+                    )
+                    assert session_hooks.flush_session_hooks()
+                    rows = (await client.get("/v1/factory/attention")).json()["data"]
+                    if mode == "relayed-human":
+                        assert len(rows) == 1 and rows[0]["message_id"] == received[-1].id
+                        assert (
+                            await client.post(path, json={"message_id": received[-1].id})
+                        ).json()["cleared"]
+                    else:
+                        assert rows == [], notice
+            finally:
+                notifier.close()
+    if mode in {"ticket-delivery", "scheduled", "queued-human"}:
+        # Real queue data must retain automatic provenance without changing queued human data.
+        from omnigent.server.routes._sessions.helpers import _build_new_item
+        from omnigent.server.schemas import SessionEventInput
+
+        if mode == "scheduled":
+            from omnigent.server.scheduled.fire import _prompt_event
+
+            event = _prompt_event("Check scheduled work")
+            [delivered] = store.append(session_id, [_build_new_item(event, "scheduled-fire")])
+        else:
+            from omnigent.server.host_registry import HostRegistry
+            from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn_result
+
+            inputs = ManagedStartupInputs(store, HostRegistry())
+            current = store.get_conversation(session_id)
+            original_registry = app.state.tunnel_registry
+            app.state.tunnel_registry = {current.runner_id: object()}
+            try:
+                await deliver_turn_result(
+                    app,
+                    inputs,
+                    current,
+                    "An accepted input",
+                    user_id=None,
+                    stable_id="f" * 32,
+                    automatic="ticket_update" if mode == "ticket-delivery" else None,
+                )
+                pending = store.get_item(session_id, "f" * 32)
+                assert isinstance(pending.data, MessageData)
+                if mode == "queued-human":
+                    assert pending.data.model_dump(exclude={"startup_options"}) == MessageData(
+                        role="user",
+                        user_authored=True,
+                        content=[{"type": "input_text", "text": "An accepted input"}],
+                    ).model_dump(exclude={"startup_options"})
+                # The dispatch boundary strips only startup options before storing the receipt.
+                event = SessionEventInput(
+                    type="message", data=pending.data.model_dump(exclude={"startup_options"})
+                )
+                receipt = _build_new_item(event, "accepted-input").model_copy(
+                    update={"stable_id": pending.id, "replaces_pending_id": pending.id}
+                )
+                [delivered] = store.append(session_id, [receipt])
+                assert delivered.data.content == [
+                    {"type": "input_text", "text": "An accepted input"}
+                ]
+            finally:
+                app.state.tunnel_registry = original_registry
+                await inputs.shutdown()
+        session_hooks.notify_turn_end(store.get_conversation(session_id), event_owner, "completed")
+        assert session_hooks.flush_session_hooks()
+        rows = (await client.get("/v1/factory/attention")).json()["data"]
+        if mode == "queued-human":
+            assert len(rows) == 1 and rows[0]["message_id"] == delivered.id
+            assert (await client.post(path, json={"message_id": delivered.id})).json() == {
+                "cleared": True
+            }
+        else:
+            assert rows == []
+    if mode in {"bootstrap", "expired"}:
+        # A pre-deploy clear or expired cursor must not let an automated turn replay old input.
+        beta = app.state.factory.beta
+        [cursor] = beta.list_docs(_project, "attention_cursor").items
+        scope = beta.get_user_scope(None)
+        assert scope is not None
+        assert beta.delete_doc(scope, "attention", session_id)  # The cleared marker was evicted.
+        if mode == "bootstrap":
+            assert beta.delete_doc(_project, "attention_cursor", cursor.key)
+        else:
+            now = beta.now()
+            monkeypatch.setattr(beta, "_clock", lambda: now + 31 * 86400)
+        store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="automatic-after-deploy",
+                    data=MessageData(
+                        role="user",
+                        origin="loop",
+                        content=[{"type": "input_text", "text": "Tick"}],
+                    ),
+                )
+            ],
+        )
+        session_hooks.notify_turn_end(store.get_conversation(session_id), event_owner, "completed")
+        assert session_hooks.flush_session_hooks()
+        assert (await client.get("/v1/factory/attention")).json()["data"] == []
+    if mode == "loop":
+        from dataclasses import replace
+
+        from omnigent.factory.beta.kinds import DOC_KINDS
+
+        beta = app.state.factory.beta
+        monkeypatch.setitem(DOC_KINDS, "attention", replace(DOC_KINDS["attention"], cap=1))
+        assert beta.put_attention(_project, None, "e" * 32, "other", "completed")
+        scope = beta.get_user_scope(None)
+        assert scope is not None and beta.get_doc(scope, "attention", session_id) is None
+        # A non-meta loop is marked user-authored by persistence, but no human sent it.
+        store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="loop-tick",
+                    data=MessageData(
+                        role="user",
+                        origin="loop",
+                        user_authored=True,
+                        content=[{"type": "input_text", "text": "Check again automatically"}],
+                    ),
+                ),
+                NewConversationItem(
+                    type="message",
+                    response_id="timer-wake",
+                    data=MessageData(
+                        role="user",
+                        is_meta=True,
+                        content=[{"type": "input_text", "text": "Automatic timer wake"}],
+                    ),
+                ),
+            ],
+        )
+        session_hooks.notify_turn_end(store.get_conversation(session_id), event_owner, "completed")
+        assert session_hooks.flush_session_hooks()
+        loop_response = await client.get("/v1/factory/attention")
+        assert loop_response.json().get("data") == [], loop_response.text
+    session_hooks.notify_turn_end(conversation, event_owner, "completed")
+    assert session_hooks.flush_session_hooks()
+    assert (await client.get("/v1/factory/attention")).json()["data"] == []
+    [new] = store.append(
+        session_id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id="r2",
+                data=MessageData(
+                    role="user",
+                    content=[{"type": "input_text", "text": "One more question"}],
+                    is_meta=mode == "loop",
+                    user_authored=mode == "loop",
+                ),
+            )
+        ],
+    )
+    session_hooks.notify_turn_end(store.get_conversation(session_id), event_owner, "failed")
+    assert session_hooks.flush_session_hooks()
+    assert (await client.post(path, json={"message_id": items[0].id})).json() == {"cleared": False}
+    [entry] = (await client.get("/v1/factory/attention")).json()["data"]
+    assert entry["message_id"] == new.id and entry["status"] == "failed"
+    # An older captured completion arriving late cannot restore an earlier message.
+    session_hooks.notify_turn_end(conversation, event_owner, "completed")
+    assert session_hooks.flush_session_hooks()
+    [entry] = (await client.get("/v1/factory/attention")).json()["data"]
+    assert entry["message_id"] == new.id
+    bulk = "/v1/factory/attention/clear"
+    assert (
+        await client.post(
+            bulk, json={"entries": [{"session_id": session_id, "message_id": items[0].id}]}
+        )
+    ).json()["cleared"] == []
+    result = await client.post(
+        bulk, json={"entries": [{"session_id": session_id, "message_id": new.id}]}
+    )
+    assert result.status_code == 200, result.text
+    assert result.json()["cleared"] == [{"session_id": session_id, "message_id": new.id}]
+    if mode == "loop":
+        now = beta.now()
+        monkeypatch.setattr(beta, "_clock", lambda: now + 31 * 86400)
+        beta.purge_steps()[0]()
+        assert beta.get_doc(scope, "attention", session_id) is None
+        store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="later-loop",
+                    data=MessageData(
+                        role="user",
+                        origin="loop",
+                        content=[{"type": "input_text", "text": "Tick"}],
+                    ),
+                )
+            ],
+        )
+        session_hooks.notify_turn_end(store.get_conversation(session_id), event_owner, "completed")
+        assert session_hooks.flush_session_hooks()
+        assert (await client.get("/v1/factory/attention")).json()["data"] == []
+        cursors = beta.list_docs(_project, "attention_cursor").items
+        assert len(cursors) == 1 and cursors[0].key.startswith(session_id + ":")
+        # Tiny maintenance pages must preserve continuation past live sessions and other kinds.
+        from omnigent.factory.beta import store as beta_store
+
+        monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
+        for n in range(3):
+            assert beta.put_doc(
+                _project, "attention_cursor", f"{n:032x}:" + "a" * 32, cursors[0].payload
+            )
+        after = None
+        pages = removed = 0
+        with recorded_statements(
+            engines=[get_or_create_engine(db_uri), beta._engine]
+        ) as cleanup_sql:
+            while True:
+                batch = beta.sweep_attention_cursors(after)
+                assert batch.scanned <= 1
+                removed += batch.deleted
+                pages += 1
+                if batch.cursor is None:
+                    break
+                assert batch.cursor != after
+                after = batch.cursor
+        label_sql = [sql for sql in cleanup_sql if "conversation_labels" in sql]
+        assert label_sql and all(
+            ".keyIN(" in sql.replace(" ", "").replace('"', "").replace("`", "")
+            and "1!=1" in sql.replace(" ", "")
+            for sql in label_sql
+        )
+        assert pages > 3 and removed == 3
+        assert beta.get_doc(_project, "attention_cursor", cursors[0].key) is not None
+        await store.delete_conversation(session_id)
+        from omnigent.factory.beta.workers import run_sweep
+
+        run_sweep(beta, holder="attention-session-cleanup", sleep=lambda _: None)
+        assert beta.list_docs(_project, "attention_cursor").items == []
+    if mode == "long-fair":
+        # Skips expire from creation, while the eligible cursor renewed at day twenty survives.
+        from omnigent.factory.beta.workers import run_purge
+
+        beta = app.state.factory.beta
+        monkeypatch.setattr(beta, "_clock", lambda: fair_started + 31 * 86400)
+        run_purge(beta, holder="attention-skipped-expiry", sleep=lambda _: None)
+        remaining = beta.list_docs(_project, "attention_cursor").items
+        assert len(remaining) == 1 and remaining[0].key.startswith(session_id + ":")
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "owner",
+        "other-user",
+        "archived",
+        "closed",
+        "moved",
+        "no-grant",
+        "agent",
+        "project-hidden",
+        "project-shared",
+        "payloads",
+    ],
+)
+@pytest.mark.asyncio
+async def test_attention_lists_only_live_owned_sessions(
+    make: Any, db_uri: str, state: str
+) -> None:
+    # A private marker must not reveal a session after ownership or visibility changes.
+    from omnigent.server.auth import LEVEL_OWNER
+    from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
+
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    if state in {"project-hidden", "project-shared"}:
+        project = (
+            await client.post(
+                "/v1/projects",
+                json={"name": "Another person's board"},
+                headers={"X-Forwarded-Email": BOB},
+            )
+        ).json()["id"]
+        SqlAlchemyFactorySettingsStore(db_uri).update(
+            project, actor_user_id=BOB, changes={"enabled": True}
+        )
+    if state == "project-shared":
+        entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=BOB)
+        assert entity is not None
+        SqlProjectShareProvider(db_uri).grant(entity, ALICE, LEVEL_READ, actor=BOB)
+    store = SqlAlchemyConversationStore(db_uri)
+    session = store.create_conversation(project_id=project, title="Private result")
+    if state == "payloads":
+        # An invalid first page must not hide a valid marker behind its continuation cursor.
+        beta = app.state.factory.beta
+        variants = [
+            {"v": 1, "pending": True, "project_id": project},
+            {
+                "v": 2,
+                "pending": True,
+                "project_id": project,
+                "message_id": "future",
+                "status": "completed",
+            },
+            {
+                "v": 1,
+                "pending": True,
+                "project_id": project,
+                "message_id": 42,
+                "status": "completed",
+            },
+            {
+                "v": 1,
+                "pending": True,
+                "project_id": [project],
+                "message_id": "bad",
+                "status": "completed",
+            },
+            {"v": 1, "pending": True, "project_id": project, "message_id": "bad", "status": []},
+        ]
+        sessions = sorted(
+            [session, *[store.create_conversation(project_id=project) for _ in variants]],
+            key=lambda row: row.id,
+        )
+        scope = beta.ensure_user_scope(ALICE)
+        assert scope is not None
+        for row, payload in zip(sessions, variants, strict=False):
+            SqlAlchemyPermissionStore(db_uri).grant(ALICE, row.id, LEVEL_OWNER)
+            assert beta.put_doc(scope, "attention", row.id, payload)
+        valid = sessions[-1]
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, valid.id, LEVEL_OWNER)
+        assert beta.put_attention(project, ALICE, valid.id, "valid-message", "completed")
+        after = None
+        for row in sessions:
+            page = beta.list_docs(scope, "attention", limit=1, after=after)
+            response = await client.get(
+                "/v1/factory/attention", params={"limit": 1, **({"after": after} if after else {})}
+            )
+            assert response.status_code == 200, response.text
+            result = response.json()
+            assert [entry["message_id"] for entry in result["data"]] == (
+                ["valid-message"] if row.id == valid.id else []
+            )
+            assert result["next_cursor"] == page.next_cursor
+            after = result["next_cursor"]
+            assert (after is None) == (row.id == valid.id)
+        return
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    if state != "no-grant":
+        permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    assert app.state.factory.beta.put_attention(project, ALICE, session.id, "message", "completed")
+    if state == "archived":
+        store.update_conversation(session.id, archived=True)
+    elif state == "closed":
+        store.set_labels(session.id, {CLOSED_LABEL_KEY: "true"})
+    elif state == "moved":
+        store.set_conversation_project(session.id, None)
+    headers = {"X-Forwarded-Email": BOB} if state == "other-user" else {}
+    if state == "agent":
+        headers["X-Omnigent-Orchestration-Source"] = session.id
+    # Check the actual SQL boundary, including the sole bound label key.
+    from sqlalchemy import event
+
+    label_reads: list[tuple[str, list[str]]] = []
+
+    def capture(
+        _conn: Any, _cursor: Any, sql: str, _params: Any, context: Any, _many: Any
+    ) -> None:
+        if "conversation_labels" in sql and sql.lstrip().upper().startswith("SELECT"):
+            values = [
+                value
+                for params in context.compiled_parameters
+                for key, value in params.items()
+                if key.startswith("key_")
+            ]
+            label_reads.append((sql.replace('"', "").replace("`", ""), values))
+
+    store.set_labels(session.id, {f"unrelated-{n}": "value" for n in range(30)})
+    event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        response = await client.get("/v1/factory/attention?limit=1", headers=headers)
+    finally:
+        event.remove(store._engine, "before_cursor_execute", capture)
+    if state == "owner":
+        assert label_reads and all(
+            ".key IN (" in sql and keys == [CLOSED_LABEL_KEY] for sql, keys in label_reads
+        )
+    if state == "agent":
+        assert response.status_code == 403
+    else:
+        assert response.status_code == 200, response.text
+        rows = response.json()["data"]
+        assert [row["session_id"] for row in rows] == (
+            [session.id] if state in {"owner", "project-shared"} else []
+        )
+    if state == "other-user":
+        assert app.state.factory.beta.get_user_scope(BOB) is None
+        assert (
+            await client.post(
+                f"/v1/factory/attention/{session.id}/clear",
+                headers=headers,
+                json={"message_id": "message"},
+            )
+        ).json() == {"cleared": False}
+        assert (
+            app.state.factory.beta.get_doc(
+                app.state.factory.beta.get_user_scope(ALICE), "attention", session.id
+            ).payload["pending"]
+            is True
+        )
 
 
 @pytest.mark.asyncio

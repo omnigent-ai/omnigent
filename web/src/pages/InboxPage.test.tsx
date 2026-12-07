@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
-import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import { SidebarDataProvider, useSidebarData } from "@/hooks/useSidebarData";
 // Tests for the Inbox page (`/inbox`) — the cross-session list of pending
 // approval prompts and unseen file comments.
 //
@@ -209,6 +209,7 @@ function renderPage(
       <CapabilitiesProvider
         info={{
           ...FALLBACK_SERVER_INFO,
+          factory_available: features.factory === true,
           features: { automations_v2: taskDetailsEnabled, ...features },
         }}
       >
@@ -216,6 +217,7 @@ function renderPage(
           <MemoryRouter>
             <InboxPage />
             <LocationProbe />
+            <InboxCountProbe />
           </MemoryRouter>
         </SidebarDataProvider>
       </CapabilitiesProvider>
@@ -878,26 +880,68 @@ describe("InboxPage unread sessions", () => {
     expect(screen.getByText("Nothing waiting on you")).toBeInTheDocument();
   });
 
-  it("clears an explicitly marked-unread session when opened from the inbox", async () => {
-    // WHY: a freshly mounted chat keeps an explicit "Mark as unread" override,
-    // so Open session must mark the session read itself or the row lingers.
-    const row = conversation({
-      id: "sess_flagged",
-      title: "Flagged Session",
-      status: "idle",
-      pending_elicitations_count: 0,
-    });
-    seedReadState([{ id: row.id, viewer_last_seen: row.updated_at - 1, viewer_unread: true }]);
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-unread");
-    fireEvent.click(within(item).getByRole("button", { name: /Flagged Session/ }));
-    fireEvent.click(within(item).getByRole("link", { name: /Open session/ }));
-
-    await waitFor(() => expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument());
-    expect(isExplicitlyUnread("sess_flagged")).toBe(false);
-  });
+  it.each(["unread", "factory-card", "factory-palette"])(
+    "clears an explicitly marked-unread session when opened from the inbox (%s)",
+    async (surface) => {
+      // A Factory marker must not hide an explicit unread override that reappears after opening.
+      const row = conversation({
+        id: "sess_flagged",
+        title: "Flagged Session",
+        status: "idle",
+        pending_elicitations_count: 0,
+      });
+      seedReadState([{ id: row.id, viewer_last_seen: row.updated_at - 1, viewer_unread: true }]);
+      vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
+      const factory = surface !== "unread";
+      let items = [
+        {
+          session_id: row.id,
+          message_id: "completion",
+          project_id: "board",
+          project_name: "Release board",
+          title: row.title,
+          status: "completed",
+          updated_at: row.updated_at,
+        },
+      ];
+      if (factory) {
+        vi.stubGlobal(
+          "fetch",
+          async () => new Response(JSON.stringify({ data: items, next_cursor: null })),
+        );
+        onTestFinished(() => {
+          vi.unstubAllGlobals();
+        });
+      }
+      const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      renderPage(queryClient, false, { factory, quick_pick_palette: true });
+      const item = await screen.findByTestId(factory ? "inbox-factory-item" : "inbox-unread");
+      if (surface === "factory-palette") {
+        act(() =>
+          registeredPaletteCommands()
+            .find((candidate) => candidate.label === "Open “Flagged Session”")!
+            .run(),
+        );
+      } else {
+        fireEvent.click(within(item).getByRole("button", { name: /Flagged Session/ }));
+        fireEvent.click(within(item).getByRole("link", { name: /Open session/ }));
+      }
+      await waitFor(() => expect(isExplicitlyUnread(row.id)).toBe(false));
+      expect(lastLocation.pathname).toBe(`/c/${row.id}`);
+      if (factory) {
+        // The opened conversation acknowledges its marker; the next feed refresh omits it.
+        items = [];
+        await act(async () => {
+          await queryClient.invalidateQueries({ queryKey: ["factory-attention"] });
+        });
+        await waitFor(() =>
+          expect(screen.queryByTestId("inbox-factory-item")).not.toBeInTheDocument(),
+        );
+      }
+      expect(screen.queryByTestId("inbox-unread")).not.toBeInTheDocument();
+      expect(screen.getByTestId("inbox-badge")).toHaveTextContent("0");
+    },
+  );
 
   it("re-surfaces a row collapsed after it was expanded and marked read", async () => {
     // WHY: the expand toggle is dropped on read, so a later reply on the same
@@ -2646,4 +2690,58 @@ describe("the Inbox in ⌘K", () => {
     expect(command("Open “Unread Session”")).toBeDefined();
     expect(command("Reply to “Unread Session”…")).toBeUndefined();
   });
+});
+
+// The component journey guards feed rendering and the shared sidebar badge together.
+function InboxCountProbe() {
+  const { inboxCount } = useSidebarData();
+  return <output data-testid="inbox-badge">{inboxCount}</output>;
+}
+
+it("shows Factory attention with the shared Inbox badge and marks it read", async () => {
+  let items = Array.from({ length: 50 }, (_, n) => ({
+    session_id: `factory-${n}`,
+    message_id: `message-${n}`,
+    project_id: "board",
+    project_name: "Release board",
+    title: n === 0 ? "Check the release" : `Release ${n}`,
+    status: "completed",
+    updated_at: 100,
+  }));
+  let batches = 0;
+  vi.stubGlobal("fetch", async (_url: string, init?: RequestInit) => {
+    if (init?.method === "POST") {
+      const requested = JSON.parse(init.body as string).entries;
+      const cleared = requested.slice(0, batches++ === 0 ? 20 : 100);
+      items = items.filter(
+        (item) =>
+          !cleared.some((entry: { session_id: string }) => entry.session_id === item.session_id),
+      );
+      return new Response(
+        JSON.stringify({
+          cleared,
+          deferred: requested.slice(cleared.length),
+          retry_after_seconds: 0,
+        }),
+      );
+    }
+    return new Response(JSON.stringify({ data: items, next_cursor: null }));
+  });
+  onTestFinished(() => {
+    vi.unstubAllGlobals();
+  });
+  renderPage(undefined, false, { factory: true });
+  expect(await screen.findByText("Check the release")).toBeInTheDocument();
+  expect(screen.getByTestId("inbox-badge")).toHaveTextContent("50");
+  fireEvent.click(screen.getByText("Check the release"));
+  expect(screen.getByRole("link", { name: /Open session/ })).toHaveAttribute(
+    "href",
+    "/c/factory-0",
+  );
+  fireEvent.click(screen.getByRole("button", { name: /Mark all as read/i }));
+  await waitFor(() => expect(screen.getByTestId("inbox-badge")).toHaveTextContent("30"));
+  expect(await screen.findByText(/30 Factory sessions are still unread/)).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: /Retry remaining Factory sessions/i }));
+  await waitFor(() => expect(screen.getByTestId("inbox-badge")).toHaveTextContent("0"));
+  expect(batches).toBe(2);
 });

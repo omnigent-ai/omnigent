@@ -48,6 +48,7 @@ import {
 } from "@/lib/sessionVisibility";
 import { useIdentityReady, useViewerId } from "./useViewerId";
 import { sumPendingApprovals } from "@/lib/inbox";
+import { useFactoryAttention } from "./useFactoryAttention";
 import { useAutomationInbox } from "./useAutomationInbox";
 import { useProactiveInbox } from "./useProactiveInbox";
 import { useCommentInbox } from "./useCommentInbox";
@@ -255,11 +256,13 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
   const comments = useCommentInbox(inboxRows);
   const automationInbox = useAutomationInbox(identityReady);
   const proactiveInbox = useProactiveInbox(identityReady);
+  const factoryAttention = useFactoryAttention(identityReady);
   const inboxCount =
     sumPendingApprovals(inboxRows) +
     comments.items.length +
     automationInbox.items.length +
-    proactiveInbox.unreadCount;
+    proactiveInbox.unreadCount +
+    factoryAttention.items.length;
   // The server stops counting unread suggestions at its limit.
   const inboxCountCapped = proactiveInbox.unreadCountCapped;
   const watchedIds = useMemo(() => loadedRows.map((row) => row.id), [loadedRows]);
@@ -406,11 +409,12 @@ function useSidebarSources(config: SidebarConfig, identityReady: boolean) {
     inboxRows,
     serverInboxRows,
     inboxCount,
-    inboxCountIncomplete: automationInbox.hasNextPage,
+    inboxCountIncomplete: automationInbox.hasNextPage || factoryAttention.hasNextPage,
     inboxCountCapped,
     comments,
     automationInbox,
     proactiveInbox,
+    factoryAttention,
     watchedIds,
     registerFolder,
     applyLocalResolutions,

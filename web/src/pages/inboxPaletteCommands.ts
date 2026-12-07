@@ -72,6 +72,20 @@ function actionId(
 /** The card's ⌘K actions, as its buttons offer them; suggestions offer none here. */
 export function inboxCardActions(entry: InboxEntry, context: InboxCardContext): InboxCardAction[] {
   switch (entry.kind) {
+    case "factory": {
+      const { item } = entry;
+      return [
+        {
+          id: actionId("open", entry, item.session_id, item.updated_at),
+          kind: "open",
+          label: `Open “${item.title}”`,
+          keywords: ["inbox", "factory", "session", item.title, item.project_name],
+          availability: AVAILABLE,
+          href: `/c/${encodeURIComponent(item.session_id)}`,
+          entry,
+        },
+      ];
+    }
     case "suggestion":
       return [];
     case "automation": {
@@ -176,8 +190,8 @@ export function inboxCardActions(entry: InboxEntry, context: InboxCardContext): 
 export interface InboxPaletteHandlers {
   chooseFilter: (filter: InboxFilter) => void;
   navigate: (href: string) => void;
-  /** The unread card's Mark as read, which also drops its toggle and reply state. */
-  markUnreadRead: (entry: Extract<InboxEntry, { kind: "unread" }>) => void;
+  /** Mark the session read and drop its toggle and reply state, as its card does. */
+  markUnreadRead: (entry: Extract<InboxEntry, { kind: "unread" | "factory" }>) => void;
   markAutomationRead: (runId: string) => void;
   /** Expands the unread card and focuses its reply field. */
   replyTo: (entry: Extract<InboxEntry, { kind: "unread" }>) => void;
@@ -192,7 +206,7 @@ export function runInboxCardAction(action: InboxCardAction, handlers: InboxPalet
   }
   if (action.kind === "open") {
     // Opening an unread session is reading it, as the card's Open session does.
-    if (entry.kind === "unread") handlers.markUnreadRead(entry);
+    if (entry.kind === "unread" || entry.kind === "factory") handlers.markUnreadRead(entry);
     if (action.href) handlers.navigate(action.href);
     return;
   }

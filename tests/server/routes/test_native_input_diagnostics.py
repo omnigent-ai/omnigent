@@ -285,9 +285,12 @@ def test_malformed_lifecycle_identity_does_not_fall_back_to_another_identifier(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("interrupted", [False, True])
+@pytest.mark.parametrize(
+    "interrupted,origin",
+    [(False, None), (True, None), (False, "ticket_update"), (False, "loop"), (True, "loop")],
+)
 async def test_uncertain_or_interrupted_input_does_not_report_missing_message(
-    db_uri: str, caplog: pytest.LogCaptureFixture, interrupted: bool
+    db_uri: str, caplog: pytest.LogCaptureFixture, interrupted: bool, origin: str | None
 ) -> None:
     store = SqlAlchemyConversationStore(db_uri)
     conv = store.create_conversation(title="Test", labels={"omnigent.wrapper": "claude-native-ui"})
@@ -295,6 +298,7 @@ async def test_uncertain_or_interrupted_input_does_not_report_missing_message(
         conv.id,
         [{"type": "input_text", "text": "original"}],
         stable_id="a" * 32,
+        origin=origin,
         background_titles_enabled=False,
     )
     uncertain = pending_inputs.record(
@@ -317,7 +321,7 @@ async def test_uncertain_or_interrupted_input_does_not_report_missing_message(
         )
         pending_inputs.mark_interrupted(conv.id, [uncertain])
     caplog.set_level(logging.INFO)
-    await _persist_external_conversation_item(
+    receipt_id = await _persist_external_conversation_item(
         conv.id,
         conv,
         SessionEventInput(
@@ -349,6 +353,8 @@ async def test_uncertain_or_interrupted_input_does_not_report_missing_message(
         "normalized_text" if interrupted else "fifo_fallback"
     )
     assert "error_item_id" not in record.attributes
+    # FIFO lacks trustworthy provenance; Factory-off loop behavior stays unchanged.
+    assert store.get_item(conv.id, receipt_id).data.origin == (origin if interrupted else None)
     later_id = await _persist_external_conversation_item(
         conv.id,
         conv,

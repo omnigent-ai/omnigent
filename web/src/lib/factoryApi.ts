@@ -1303,3 +1303,51 @@ export async function readProjectFileContent(url: string, signal?: AbortSignal):
   if (!response.ok) throw await apiErrorFromResponse(response);
   return response.blob();
 }
+
+export interface FactoryAttentionItem {
+  session_id: string;
+  message_id: string;
+  project_id: string;
+  project_name: string;
+  title: string;
+  status: string;
+  updated_at: number;
+}
+
+export interface FactoryAttentionPage {
+  available?: boolean;
+  data: FactoryAttentionItem[];
+  next_cursor: string | null;
+}
+
+export async function listFactoryAttention(after: string | null): Promise<FactoryAttentionPage> {
+  try {
+    return await request(
+      `/v1/factory/attention?limit=100${after ? `&after=${encodeURIComponent(after)}` : ""}`,
+    );
+  } catch (error) {
+    if (error instanceof ApiError && error.status === 404)
+      return { data: [], next_cursor: null, available: false };
+    throw error;
+  }
+}
+
+export type FactoryAttentionMarker = Pick<FactoryAttentionItem, "session_id" | "message_id">;
+export interface FactoryAttentionClearResult {
+  cleared: FactoryAttentionMarker[];
+  deferred: FactoryAttentionMarker[];
+  retry_after_seconds: number;
+}
+export function clearFactoryAttentionBatch(
+  entries: FactoryAttentionItem[],
+): Promise<FactoryAttentionClearResult> {
+  return send("/v1/factory/attention/clear", "POST", {
+    entries: entries.map(({ session_id, message_id }) => ({ session_id, message_id })),
+  });
+}
+
+export function clearFactoryAttention(item: FactoryAttentionItem): Promise<{ cleared: boolean }> {
+  return send(`/v1/factory/attention/${encodeURIComponent(item.session_id)}/clear`, "POST", {
+    message_id: item.message_id,
+  });
+}

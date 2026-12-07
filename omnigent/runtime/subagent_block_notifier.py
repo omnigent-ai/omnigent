@@ -462,6 +462,38 @@ def _format_resolution_notice(child: Conversation, action: str | None) -> str:
     )
 
 
+def is_subagent_approval_wake_text(text: str) -> bool:
+    """Recognize approval notices without backtracking over user-controlled labels."""
+    prefix = "[System: sub-agent "
+    if not text.startswith(prefix):
+        return False
+    body = text[len(prefix) :]
+    blocked_suffix = (
+        ". Its approval prompt is mirrored into this conversation but has gone "
+        "unanswered — surface the situation to the human and do not wait "
+        "silently. It cannot continue until the request is resolved.]"
+    )
+    if body.endswith(blocked_suffix):
+        detail = body[: -len(blocked_suffix)]
+        marker = " is blocked awaiting human approval"
+        return (detail.endswith(marker) and len(detail) > len(marker)) or detail.find(
+            marker + ": ", 1
+        ) != -1
+    resolved_suffix = (
+        " and it is continuing. No action is needed "
+        "on the earlier block notice — if you are waiting on its output, the "
+        "result will arrive in your inbox as usual.]"
+    )
+    if not body.endswith(resolved_suffix):
+        return False
+    label, separator, verdict = body[: -len(resolved_suffix)].rpartition(
+        "'s pending approval has been resolved "
+    )
+    return bool(label and separator) and verdict in {
+        _verdict_clause(action) for action in (None, *_VERDICT_ACTIONS)
+    }
+
+
 def _verdict_clause(action: str | None) -> str:
     """
     Render the human's verdict as an un-misreadable clause.
