@@ -579,6 +579,48 @@ def test_a_chat_pull_request_link_shows_its_hover_card(
     expect(card).to_be_visible(timeout=30_000)
     expect(card.get_by_test_id("pull-request-reference-card-title")).to_have_text(_TITLE)
     expect(card.get_by_test_id("pull-request-reference-card-state")).to_have_text("Open")
+    # A click on the link opens the sidebar, so the card offers the PR's other place.
+    expect(card.get_by_test_id("pull-request-reference-open-on-provider")).to_have_text(
+        "Open on GitHub"
+    )
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_a_plain_click_on_a_chat_pull_request_link_shows_it_in_the_sidebar(
+    page: Page, pull_request_session: PullRequestSession
+) -> None:
+    """A plain click on the agent's PR link shows the PR in a sidebar tab, not on GitHub.
+
+    Choosing GitHub in Settings › General › Open pull requests in makes the same click open
+    GitHub, and the hover card then offers the sidebar instead.
+    """
+    session = pull_request_session
+    link = _open_chat_pull_request_link(page, session)
+    expect(link).to_have_attribute("data-pull-request-state", "open", timeout=30_000)
+    pages_before = len(page.context.pages)
+    link.click()
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.locator(".pr-page-header[data-sections]")).to_be_visible(timeout=60_000)
+    expect(sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")).to_be_visible(
+        timeout=60_000
+    )
+    assert len(page.context.pages) == pages_before
+
+    page.goto(f"{session.base_url}/settings/general#pull-request-open-destination")
+    select = page.get_by_test_id("pull-request-open-destination-select")
+    expect(select).to_have_text("Automatic (Omnigent)", timeout=30_000)
+    select.click()
+    page.get_by_test_id("pull-request-open-destination-github").click()
+    expect(select).to_have_text("GitHub")
+
+    page.goto(f"{session.base_url}/c/{session.session_id}")
+    link = page.get_by_role("link", name="the fix")
+    expect(link).to_have_attribute("data-pull-request-state", "open", timeout=60_000)
+    with page.context.expect_page(timeout=30_000) as opened:
+        link.click()
+    opened.value.close()
+    link.hover()
+    card = page.get_by_test_id("pull-request-reference-card")
     card.get_by_test_id("pull-request-reference-open-in-sidebar").click()
     sidebar = page.get_by_role("complementary", name="Workspace")
     expect(sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")).to_be_visible(

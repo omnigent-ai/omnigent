@@ -405,6 +405,8 @@ const OMNI_ADVISOR_PROMPT: SettingsRoute = {
 const FLOATING_PANES_UNAVAILABLE =
   "Shows only where sidebar v2 or floating panes is on; the web › sidebar v2 scenario checks it.";
 const APPEARANCE_HIDES = { "pane-corners": FLOATING_PANES_UNAVAILABLE };
+const PULL_REQUESTS_V2_OFF =
+  "Shows only where Pull Requests v2 is on; the web › pull requests v2 scenario checks it.";
 const GENERAL_WEB_HIDES = {
   "open-links-in-app": DESKTOP_ONLY,
   "global-shortcut": DESKTOP_ONLY,
@@ -415,6 +417,7 @@ const GENERAL_WEB_HIDES = {
   "admin-view": ADMIN_VIEW_NOT_LOADED,
   "project-kanban-board": PROJECT_KANBAN_OFF,
   "proactive-agent": PROACTIVE_AGENT_OFF,
+  "pull-request-open-destination": PULL_REQUESTS_V2_OFF,
 };
 const TITLES_LOADED = "0 / 500 characters";
 const TITLES_SAVED = "16 / 500 characters";
@@ -694,6 +697,18 @@ const SCENARIOS: readonly SettingsAuditScenario[] = [
     scenario: "web",
     ready: [TITLES_LOADED],
     hides: GENERAL_WEB_HIDES,
+    states: { "session-title-instructions": ["loaded"] },
+  },
+  {
+    section: "general",
+    scenario: "web › pull requests v2",
+    info: {
+      features: { ...SERVER_INFO.features, workspace_sidebar_v2: true, pull_requests_v2: true },
+    },
+    ready: [TITLES_LOADED],
+    hides: Object.fromEntries(
+      Object.entries(GENERAL_WEB_HIDES).filter(([id]) => id !== "pull-request-open-destination"),
+    ),
     states: { "session-title-instructions": ["loaded"] },
   },
   {
