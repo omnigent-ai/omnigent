@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import re
+import time
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
@@ -34,6 +35,7 @@ if TYPE_CHECKING:
     from omnigent.entities import Project
     from omnigent.server.auth import AuthProvider
     from omnigent.stores import ProjectStore
+    from omnigent.stores.project_slack_relay_store import SlackRelayStore
     from omnigent.stores.project_slack_store import ProjectSlackStore
 
 CHANNEL_ID = re.compile(r"^[CG][A-Z0-9]{2,30}$")
@@ -200,11 +202,27 @@ def binding_json(
     }
 
 
+def can_manage_slack_link(
+    project: Project, user_id: str | None, project_store: ProjectStore
+) -> bool:
+    """Whether the person may change the project's Slack link and its queued posts.
+
+    The owner, a Manager or a product approver; anyone on a server without sign-in.
+    """
+    if user_id is None or user_id in product_approvers(project):
+        return True
+    return any(
+        same_user_id(share.user_id, user_id) and share.role == "manager"
+        for share in project_store.list_shares(project.id, user_id=user_id)
+    )
+
+
 def create_project_slack_router(
     project_store: ProjectStore,
     slack_store: ProjectSlackStore,
     *,
     auth_provider: AuthProvider | None = None,
+    relay_store: SlackRelayStore | None = None,
 ) -> APIRouter:
     router = APIRouter(prefix="/projects/{project_id}/slack")
 
@@ -213,15 +231,9 @@ def create_project_slack_router(
         project = await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
-        can_manage = user_id is None or user_id in product_approvers(project)
-        if not can_manage:
-            shares = await asyncio.to_thread(
-                project_store.list_shares, project.id, user_id=user_id
-            )
-            can_manage = any(
-                same_user_id(share.user_id, user_id) and share.role == "manager"
-                for share in shares
-            )
+        can_manage = await asyncio.to_thread(
+            can_manage_slack_link, project, user_id, project_store
+        )
         return user_id, project, can_manage
 
     async def load_manager(request: Request, project_id: str) -> tuple[str, Project]:
@@ -269,6 +281,13 @@ def create_project_slack_router(
         active = provisioner(request)
         if binding is not None and can_manage and active is not None:
             body["overlaps"] = active.known_overlaps(project, binding)
+        if binding is not None and can_manage and relay_store is not None:
+            from omnigent.server.routes.slack_relay import outbox_json
+
+            # What hasn't gone out yet and why, so people can fix the cause or cancel it.
+            items = await asyncio.to_thread(relay_store.unsent, binding.id)
+            now = time.time()
+            body["outbox"] = [outbox_json(item, now, binding) for item in items]
         return body
 
     async def answering_role_json(project: Project) -> dict[str, Any]:

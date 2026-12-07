@@ -3,9 +3,10 @@ import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/re
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { ProjectSlackSection } from "./ProjectSlackSection";
 import type * as SlackApiModule from "@/lib/projectSlackApi";
-import type { ProjectSlackLink } from "@/lib/projectSlackApi";
+import type { ProjectSlackLink, ProjectSlackOutboxItem } from "@/lib/projectSlackApi";
 
 const slackApi = vi.hoisted(() => ({
+  cancelProjectSlackItem: vi.fn(),
   getProjectSlack: vi.fn(),
   setProjectSlackAnsweringRole: vi.fn(),
   setProjectSlackAudience: vi.fn(),
@@ -13,6 +14,7 @@ const slackApi = vi.hoisted(() => ({
 
 vi.mock("@/lib/projectSlackApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SlackApiModule>()),
+  cancelProjectSlackItem: slackApi.cancelProjectSlackItem,
   getProjectSlack: slackApi.getProjectSlack,
   setProjectSlackAnsweringRole: slackApi.setProjectSlackAnsweringRole,
   setProjectSlackAudience: slackApi.setProjectSlackAudience,
@@ -150,5 +152,45 @@ describe("ProjectSlackSection setup progress", () => {
     expect(screen.getByRole("alert")).toHaveTextContent("then click Retry");
     expect(screen.getByTestId("project-slack-toggle")).toHaveTextContent("Retry");
     expect(screen.getByTestId("project-slack-toggle")).toBeEnabled();
+  });
+});
+
+describe("ProjectSlackSection posts not yet in Slack", () => {
+  const refused: ProjectSlackOutboxItem = {
+    id: "item-1",
+    kind: "post",
+    thread: null,
+    state: "pending",
+    posted: false,
+    queued_at: 1,
+    waited_s: 120,
+    attempts: 1,
+    stuck: false,
+    reason: "bot_not_in_channel",
+    preview: "Build 41 is out.",
+    note: "Not posted yet; queued 2 minutes ago. The last try failed: the @omni bot isn't in the channel; invite it to the channel.",
+  };
+  const linked = { linked: true, state: "active" as const, channel_name: "zz-eng" };
+
+  it("shows why a post was refused and lets a manager cancel it", async () => {
+    slackApi.getProjectSlack.mockResolvedValue(link({ ...linked, outbox: [refused] }));
+    slackApi.cancelProjectSlackItem.mockResolvedValue({ ...refused, state: "cancelled" });
+    renderSection();
+    const note = await screen.findByTestId("project-slack-outbox-note");
+    expect(note).toHaveTextContent("invite it to the channel");
+    expect(note).toHaveClass("text-destructive");
+    expect(screen.getByText("Build 41 is out.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel: Build 41 is out." }));
+    await waitFor(() =>
+      expect(slackApi.cancelProjectSlackItem).toHaveBeenCalledWith("p1", "item-1"),
+    );
+    await waitFor(() => expect(screen.queryByTestId("project-slack-outbox")).toBeNull());
+  });
+
+  it("shows nothing waiting to a member, who can't cancel", async () => {
+    slackApi.getProjectSlack.mockResolvedValue(link({ ...linked, can_manage: false }));
+    renderSection();
+    await screen.findByTestId("project-slack-link");
+    expect(screen.queryByTestId("project-slack-outbox")).toBeNull();
   });
 });

@@ -15,6 +15,12 @@ if TYPE_CHECKING:
     from omnigent.stores.project_slack_store import SlackBinding
 
 REPLY_MARKER_PREFIX = "#omni-reply-"
+# How a watcher names a refusal in its failure ack, so the factory can say why and the fix.
+REFUSAL_REASON_RULE = (
+    "For <code>, use the refusal's reason field exactly as sys_slack_reply returned it, such "
+    "as bot_not_in_channel, or tool_unavailable when you have no sys_slack_reply tool; "
+    "never Slack text or your own words."
+)
 DEFAULT_WORKER_MODEL = SLACK_WATCHER_MODELS.model_ids[1]
 # The native trigger asks for this record form, which privacy-filtered reads still return.
 RECORDS_PROMPT = (
@@ -169,8 +175,9 @@ Preserve its clickable links, delivery marker and italic footer. Never use a Sla
 Factory API payloads are transport records; don't add Slack attribution or other prose to them.
 The managed service supplies bot credentials; never fetch or copy its bot token.
 If sys_slack_reply is unavailable or refused, first ack with
-{{"failed":"bot reply unavailable or refused"}}, then report the prerequisite privately
-and end this turn. Never fall back to your identity.
+{{"failed":"bot reply unavailable or refused","reason":"<code>"}}, then report the
+prerequisite privately and end this turn. Never fall back to your identity.
+{REFUSAL_REASON_RULE}
 After success POST `{base}/replies/<id>/ack` with {{"slack_ts":"<returned ts>"}}.
 For an uncertain result use {{"uncertain":true}}; never blindly retry a post.
 5. After forwarding new messages, repeat steps 1, 2 and 4 every 15 seconds (each check
@@ -206,8 +213,10 @@ top-level message as the bot. Preserve its clickable links, delivery marker and 
 footer. After success POST `{base}/replies/<id>/ack` with {{"slack_ts":"<returned ts>"}}; the
 factory then tracks the post as a thread. For an uncertain result ack {{"uncertain":true}}
 and never post it again blindly. If sys_slack_reply is unavailable or refused, ack
-{{"failed":"bot post unavailable or refused"}}, report it privately and post no more of them
-this run. Post only these queued texts, never with a Slack posting tool or your own identity.
+{{"failed":"bot post unavailable or refused","reason":"<code>"}}, report it privately and
+post no more of them this run.
+{REFUSAL_REASON_RULE}
+Post only these queued texts, never with a Slack posting tool or your own identity.
 Then carry on with the steps below.
 2. New threads: follow the trigger steps above to read this channel's new top-level
 messages, never earlier than binding_created_at. A message matches only under the exact

@@ -201,6 +201,50 @@ def test_failed_replies_retry_then_stop(db_uri: str) -> None:
     assert states == ["pending", "pending", "failed"]
 
 
+def test_a_cancelled_item_is_never_leased_and_only_a_post_that_went_out_overrides_it(
+    db_uri: str, monkeypatch
+) -> None:
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.stores import project_slack_relay_store
+
+    relay = SlackRelayStore(db_uri)
+    binding = _binding(db_uri)
+    stale = relay.enqueue_post(binding, lambda post_id: f"Stale.\n_footer {post_id}_")
+    racing = relay.enqueue_post(binding, lambda post_id: f"Racing.\n_footer {post_id}_")
+    item, cancelled = relay.cancel(binding, stale)
+    assert (item.state, item.text, cancelled) == ("cancelled", f"Stale.\n_footer {stale}_", True)
+    assert relay.cancel(binding, stale)[1] is False
+    assert [post.id for post in relay.claim_posts(binding)] == [racing]
+    assert [unsent.id for unsent in relay.unsent(binding)] == [racing]
+
+    def refused(item_id: str, binding_id: str = binding) -> ErrorCode:
+        with pytest.raises(OmnigentError) as error:
+            relay.cancel(binding_id, item_id)
+        return error.value.code
+
+    # The watcher holds it, so it may be posting it right now; another link's item is unknown.
+    assert refused(racing) == ErrorCode.CONFLICT
+    other_link = ProjectSlackStore(db_uri).claim(
+        uuid.uuid4().hex,
+        slack_team_id="T01",
+        channel_id="C0002",
+        channel_name="ops",
+        destination={},
+        owner_user_id="owner@example.com",
+        actor_user_id="owner@example.com",
+    )
+    assert refused(racing, other_link.id) == ErrorCode.NOT_FOUND
+    # Once the lease runs out it can be cancelled. A late failure keeps it cancelled, but a
+    # post that did go out is recorded as posted.
+    later = project_slack_relay_store.now_epoch() + project_slack_relay_store.REPLY_LEASE_SECONDS
+    monkeypatch.setattr(project_slack_relay_store, "now_epoch", lambda: later + 1)
+    assert relay.cancel(binding, racing)[0].state == "cancelled"
+    assert relay.ack_reply(binding, racing, failed="bot_not_in_channel") == "cancelled"
+    assert relay.claim_posts(binding) == []
+    assert relay.ack_reply(binding, racing, slack_ts="1700000100.000100") == "posted"
+    assert refused(racing) == ErrorCode.CONFLICT
+
+
 def test_workers_only_lease_their_own_thread_and_registration_survives_restart(
     db_uri: str,
 ) -> None:

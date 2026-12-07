@@ -39,6 +39,8 @@ THREAD_OPEN_SECONDS = 7 * 24 * 3600
 BATCH_LIMIT = 40
 REPLY_LEASE_SECONDS = 300
 REPLY_ATTEMPTS_MAX = 3
+# A queued post or reply someone withdrew before it went out; it's never leased again.
+CANCELLED = "cancelled"
 # An outbox row for the Lead's new top-level post, which has no thread until it's posted.
 # Not a Slack ts, so no thread's worker ever leases it.
 TOP_LEVEL_POST = "top-level"
@@ -95,6 +97,8 @@ class OutboxItem:
     last_error: str | None
     created_at: int
     updated_at: int
+    # The text as queued for Slack, footer included.
+    text: str = ""
 
     @property
     def is_post(self) -> bool:
@@ -111,6 +115,7 @@ def _outbox_item(row: SqlProjectSlackOutbox) -> OutboxItem:
         row.last_error,
         row.created_at,
         row.updated_at,
+        row.text or "",
     )
 
 
@@ -451,12 +456,15 @@ class SlackRelayStore:
     def unsent(
         self, binding_id: str, *, thread_ts: str | None = None, limit: int = 20
     ) -> list[OutboxItem]:
-        """This link's posts and replies not yet posted, oldest first; failed ones included."""
+        """This link's posts and replies not yet posted, oldest first; failed ones included.
+
+        Cancelled ones are left out: they will never go out, and nobody waits on them.
+        """
         with self._session("list_unsent_slack_outbox") as session:
             query = select(SqlProjectSlackOutbox).where(
                 SqlProjectSlackOutbox.workspace_id == current_workspace_id(),
                 SqlProjectSlackOutbox.binding_id == binding_id,
-                SqlProjectSlackOutbox.state != "posted",
+                SqlProjectSlackOutbox.state.notin_(("posted", CANCELLED)),
             )
             if thread_ts is not None:
                 query = query.where(SqlProjectSlackOutbox.thread_ts == thread_ts)
@@ -530,6 +538,11 @@ class SlackRelayStore:
                 raise OmnigentError("No such reply", code=ErrorCode.NOT_FOUND)
             if row.state == "posted":
                 return row.state
+            if row.state == CANCELLED and not slack_ts:
+                # Withdrawn while the watcher held it; only a post that went out changes that.
+                row.lease_until = None
+                row.updated_at = now
+                return row.state
             if slack_ts:
                 row.state, row.slack_ts, row.last_error = "posted", slack_ts, None
                 if row.thread_ts == TOP_LEVEL_POST and (
@@ -557,3 +570,36 @@ class SlackRelayStore:
             return row.state
 
         return run_write_transaction(self._session_immediate, "ack_slack_reply", write)
+
+    def cancel(self, binding_id: str, item_id: str) -> tuple[OutboxItem, bool]:
+        """Withdraw a queued post or reply that hasn't gone out, so it's never leased again.
+
+        :returns: The item, and whether this call cancelled it (``False`` if it already was).
+        :raises OmnigentError: ``NOT_FOUND`` for another link's item; ``CONFLICT`` once it's
+            posted, or while the watcher holds it, since it may be posting it right now.
+        """
+        now = now_epoch()
+
+        def write(session: Session) -> tuple[OutboxItem, bool]:
+            row = session.get(SqlProjectSlackOutbox, (current_workspace_id(), item_id))
+            if row is None or row.binding_id != binding_id:
+                raise OmnigentError("No such Slack post or reply", code=ErrorCode.NOT_FOUND)
+            if row.state == "posted":
+                raise OmnigentError(
+                    "It's already posted in Slack, so it can't be cancelled",
+                    code=ErrorCode.CONFLICT,
+                )
+            if row.state == "claimed" and (row.lease_until or 0) > now:
+                raise OmnigentError(
+                    "The channel watcher is posting it right now; check again in a few "
+                    "minutes, and cancel it then if it didn't go out",
+                    code=ErrorCode.CONFLICT,
+                )
+            changed = row.state != CANCELLED
+            if changed:
+                row.state = CANCELLED
+                row.lease_until = None
+                row.updated_at = now
+            return _outbox_item(row), changed
+
+        return run_write_transaction(self._session_immediate, "cancel_slack_outbox_item", write)

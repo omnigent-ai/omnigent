@@ -30,6 +30,29 @@ export interface ProjectSlackLink {
   answering_role?: ProjectSlackAnsweringRole;
   /** Whether only project members are in the channel; answers may then use the board. */
   members_only?: boolean;
+  /** Posts and replies not yet in Slack, oldest first; only for people who manage the link. */
+  outbox?: ProjectSlackOutboxItem[];
+}
+
+export type ProjectSlackOutboxState = "pending" | "claimed" | "uncertain" | "failed" | "cancelled";
+
+/** A queued Slack post or reply that hasn't gone out, and why. */
+export interface ProjectSlackOutboxItem {
+  id: string;
+  kind: "post" | "reply";
+  thread: string | null;
+  state: ProjectSlackOutboxState;
+  posted: boolean;
+  queued_at: number;
+  waited_s: number;
+  attempts: number;
+  stuck: boolean;
+  /** Slack's managed-service refusal code for the last try, when the watcher gave one. */
+  reason: string | null;
+  /** The start of the text, without its footer. */
+  preview: string;
+  /** Where it stands and, when refused, why and the fix, in plain words. */
+  note: string;
 }
 
 export interface ProjectSlackAnsweringRole {
@@ -82,6 +105,19 @@ export async function setProjectSlackEnabled(
       method: "POST",
     }),
   );
+}
+
+/** Withdraw a queued post or reply that hasn't gone out; it's never posted. */
+export async function cancelProjectSlackItem(
+  projectId: string,
+  itemId: string,
+): Promise<ProjectSlackOutboxItem> {
+  const res = await authenticatedFetch(
+    slackPath(projectId, `/outbox/${encodeURIComponent(itemId)}/cancel`),
+    { method: "POST" },
+  );
+  if (!res.ok) throw await apiErrorFromResponse(res);
+  return (await res.json()) as ProjectSlackOutboxItem;
 }
 
 export async function unlinkProjectSlack(projectId: string): Promise<ProjectSlackLink> {

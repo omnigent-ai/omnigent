@@ -44,6 +44,7 @@ from omnigent.server.slack_watcher_prompt import REPLY_MARKER_PREFIX
 from omnigent.server.system_turns import system_turn
 from omnigent.stores.project_slack_relay_store import (
     ANONYMOUS_AUTHOR,
+    CANCELLED,
     LEAD_POST_AUTHOR,
     TOP_LEVEL_POST,
     OutboxItem,
@@ -68,6 +69,76 @@ SLACK_REPLY_MAX_CHARS = 2400
 DELIVERY_START_WAIT_S = 8.0
 # A post or reply still unsent this long after it was queued is reported as stuck.
 SLACK_STUCK_AFTER_S = 10 * 60
+_REFUSAL_REASON = re.compile(r"^[a-z][a-z0-9_]{0,39}$")
+# Marks a stored refusal code, so a watcher's free-text failure is never taken for one.
+_REASON_PREFIX = "reason:"
+# Why Slack's managed service refused a post or reply, and the fix, by its refusal code.
+# The watcher's own words are never shown: it reads untrusted Slack text.
+REFUSAL_NOTES: dict[str, str] = {
+    "tool_unavailable": (
+        "Slack's managed service didn't give the channel watcher its bot posting tool. The "
+        "watcher must run on a managed sandbox, in a workspace where the bot's posts are "
+        "turned on and that can post this kind of message"
+    ),
+    "invalid_request": (
+        "Slack's managed service didn't accept the request; it may not support this kind of "
+        "post yet, such as a new top-level message"
+    ),
+    "invalid_permalink": "Slack's managed service didn't accept the thread's link",
+    "not_authorized": (
+        "Slack's managed service refused the channel watcher's session, which must be the "
+        "owner's own private session; set the link up again from Sources"
+    ),
+    "not_on_sandbox": (
+        "the channel watcher isn't running on a managed sandbox, which bot posts need; set "
+        "the link up again from Sources"
+    ),
+    "bot_not_in_channel": "the @omni bot isn't in the channel; invite it to the channel",
+    "channel_not_allowed": (
+        "the bot can't post in this channel: direct messages and channels shared outside "
+        "the organization aren't allowed"
+    ),
+    "owner_not_in_channel": (
+        "the project owner isn't a member of the channel, which bot posts need; the owner "
+        "should join it"
+    ),
+    "content_refused": (
+        "Slack's managed service refused the text, for a tool name or something that looks "
+        "like a secret; rewrite it"
+    ),
+    "reply_too_long": "the text is over Slack's 3,000-character limit; shorten it",
+    "slack_error": "Slack returned an error",
+    "internal_error": "Slack's managed service had an internal error",
+    "outcome_unconfirmed": "Slack's managed service couldn't confirm whether it posted",
+}
+
+
+def refusal_reason(last_error: str | None) -> str | None:
+    """The refusal code the watcher reported for the last try, if it gave one."""
+    if last_error and last_error.startswith(_REASON_PREFIX):
+        code = last_error.removeprefix(_REASON_PREFIX)
+        return code if _REFUSAL_REASON.fullmatch(code) else None
+    return None
+
+
+def refusal_note(last_error: str | None) -> str | None:
+    """Why the last try failed, in plain words, or ``None`` when no try has failed."""
+    if not last_error:
+        return None
+    code = refusal_reason(last_error)
+    if code is None:
+        return "the channel watcher reported a failure"
+    return REFUSAL_NOTES.get(code, f"Slack's managed service refused it ({code})")
+
+
+def outbox_preview(text: str, limit: int = 140) -> str:
+    """The start of a queued text, without its footer, as plain words for a list."""
+    body = " ".join(
+        line.strip() for line in text.splitlines() if REPLY_MARKER_PREFIX not in line
+    ).strip()
+    return body if len(body) <= limit else body[: limit - 1].rstrip() + "…"
+
+
 _CHECK_HINT = " Check whether it went out with sys_slack_status."
 _DELIVERY_NOTES = {
     "scheduled": "Queued; the channel watcher posts it on its next run.",
@@ -121,6 +192,9 @@ class RelayAck(BaseModel):
 
     slack_ts: str | None = Field(default=None, pattern=_TS)
     failed: str | None = Field(default=None, max_length=500)
+    # The managed service's refusal code, or tool_unavailable when it offered no posting tool.
+    # Anything not shaped like a code is dropped rather than refused, so the ack still settles.
+    reason: str | None = Field(default=None, max_length=64)
     uncertain: bool = False
 
 
@@ -178,12 +252,15 @@ def outbox_json(item: OutboxItem, now: float, binding: SlackBinding) -> dict[str
     age = max(0, int(now - item.created_at))
     minutes = max(1, round(age / 60))
     waited = f"{minutes} minute{'' if minutes == 1 else 's'}"
-    stuck = item.state != "posted" and age >= SLACK_STUCK_AFTER_S
+    stuck = item.state not in ("posted", CANCELLED) and age >= SLACK_STUCK_AFTER_S
+    refused = refusal_note(item.last_error)
     if item.state == "posted":
         note = "Posted in Slack."
+    elif item.state == CANCELLED:
+        note = "Cancelled: it won't be posted."
     elif item.state == "failed":
         note = (
-            f"Not posted: {item.last_error or 'the channel watcher reported a failure'}. It "
+            f"Not posted: {refused or 'the channel watcher reported a failure'}. It "
             "won't be tried again; queue it again once that's fixed."
         )
     elif binding.state != "active":
@@ -195,7 +272,9 @@ def outbox_json(item: OutboxItem, now: float, binding: SlackBinding) -> dict[str
         )
     else:
         note = f"Not posted yet; queued {waited} ago."
-        if stuck:
+        if refused:
+            note += f" The last try failed: {refused}. It's tried again on the watcher's next run."
+        elif stuck:
             note += (
                 " That's longer than usual: the Slack link in the project's Sources settings "
                 "shows whether its watcher is running."
@@ -211,6 +290,8 @@ def outbox_json(item: OutboxItem, now: float, binding: SlackBinding) -> dict[str
         "waited_s": age,
         "attempts": item.attempts,
         "stuck": stuck,
+        "reason": refusal_reason(item.last_error),
+        "preview": outbox_preview(item.text),
         "note": note,
     }
 
@@ -775,23 +856,25 @@ def create_slack_relay_router(
             reply_hex = uuid_to_bytes(reply_id).hex()
         except InvalidUuidError:
             raise OmnigentError("No such reply", code=ErrorCode.NOT_FOUND) from None
+        reason = body.reason if body.reason and _REFUSAL_REASON.fullmatch(body.reason) else None
         state = await asyncio.to_thread(
             relay_store.ack_reply,
             binding.id,
             reply_hex,
             slack_ts=body.slack_ts,
-            failed=body.failed,
+            failed=f"{_REASON_PREFIX}{reason}" if reason else body.failed,
             uncertain=body.uncertain,
         )
         if state in ("posted", "failed"):
             post = await asyncio.to_thread(relay_store.is_lead_post, binding.id, reply_hex)
+            error = reason or body.failed
             await asyncio.to_thread(
                 slack_store.record,
                 project.id,
                 f"{'lead_post' if post else 'reply'}_{state}",
                 binding_id=binding.id,
-                detail={"reply_id": reply_hex, "error": body.failed}
-                if body.failed
+                detail={"reply_id": reply_hex, "error": error}
+                if error
                 else {"reply_id": reply_hex},
             )
         return {"id": reply_hex, "state": state}
@@ -1038,5 +1121,68 @@ def create_slack_relay_router(
             "link_state": binding.state,
             "data": [outbox_json(item, now, binding) for item in items],
         }
+
+    @router.post("/projects/{project_id}/slack/outbox/{item_id}/cancel")
+    async def cancel_slack_item(request: Request, project_id: str, item_id: str) -> dict[str, Any]:
+        """Withdraw a queued Slack post or reply that hasn't gone out; it's never posted.
+
+        For the project's Lead, or a person who may change the project's Slack link: its
+        owner, a Manager or a product approver. A thread's responder can't. A posted item,
+        or one the watcher is posting right now, can't be cancelled (409).
+        """
+        from omnigent.server.routes.project_lead_messages import calling_lead
+        from omnigent.server.routes.project_slack import can_manage_slack_link
+        from omnigent.server.routes.projects import is_agent_call
+
+        refusal = "Only the project's Lead or the people who manage its Slack link can cancel"
+        actor_user_id: str | None = None
+        by_lead = is_agent_call(request)
+        if by_lead:
+            if await asyncio.to_thread(calling_responder_lineage, request, conversations):
+                raise OmnigentError(refusal, code=ErrorCode.FORBIDDEN)
+            _, _, project = await calling_lead(
+                request,
+                "Cancelling a Slack post",
+                refusal=refusal,
+                people_hint="People cancel queued Slack posts in Sources settings",
+                auth_provider=auth_provider,
+                conversations=conversations,
+                projects=project_store,
+                permissions=permissions,
+            )
+            try:
+                path_project = uuid_to_bytes(project_id).hex()
+            except InvalidUuidError:
+                raise OmnigentError(refusal, code=ErrorCode.FORBIDDEN) from None
+            if path_project != project.id:
+                raise OmnigentError(refusal, code=ErrorCode.FORBIDDEN)
+        else:
+            actor_user_id = require_user(request, auth_provider)
+            found = await asyncio.to_thread(project_store.get, project_id, user_id=actor_user_id)
+            if found is None:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            project = found
+            if not await asyncio.to_thread(
+                can_manage_slack_link, project, actor_user_id, project_store
+            ):
+                raise OmnigentError(refusal, code=ErrorCode.FORBIDDEN)
+        binding = await asyncio.to_thread(slack_store.get, project.id)
+        if binding is None:
+            raise OmnigentError("This project has no Slack link", code=ErrorCode.NOT_FOUND)
+        try:
+            item_hex = uuid_to_bytes(item_id).hex()
+        except InvalidUuidError:
+            raise OmnigentError("No such Slack post or reply", code=ErrorCode.NOT_FOUND) from None
+        item, cancelled = await asyncio.to_thread(relay_store.cancel, binding.id, item_hex)
+        if cancelled:
+            await asyncio.to_thread(
+                slack_store.record,
+                project.id,
+                f"{'lead_post' if item.is_post else 'reply'}_cancelled",
+                binding_id=binding.id,
+                actor_user_id=actor_user_id,
+                detail={"reply_id": item.id, "by": "lead" if by_lead else "person"},
+            )
+        return {"object": "project.slack_outbox_item", **outbox_json(item, time.time(), binding)}
 
     return router

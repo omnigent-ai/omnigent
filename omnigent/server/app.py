@@ -5333,6 +5333,7 @@ def create_app(
                         project_store,
                         app.state.project_slack_store,
                         auth_provider=auth_provider,
+                        relay_store=app.state.project_slack_relay_store,
                     ),
                     prefix="/v1",
                     tags=["projects"],

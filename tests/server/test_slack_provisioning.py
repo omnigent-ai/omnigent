@@ -374,6 +374,12 @@ def test_create_sends_the_managed_contract(db_uri: str) -> None:
     flat_worker = " ".join(worker.split())
     assert "call sys_slack_reply ONLY with a queued Lead reply's text, unchanged" in flat_worker
     assert "report every blocker privately in this session" in flat_worker
+    # A refusal is acked with its code, so the factory can say why and the fix.
+    from omnigent.server.slack_watcher_prompt import REFUSAL_REASON_RULE
+
+    for prompt, failed in ((flat_worker, "bot reply"), (" ".join(manager.split()), "bot post")):
+        assert f'{{"failed":"{failed} unavailable or refused","reason":"<code>"}}' in prompt
+        assert " ".join(REFUSAL_REASON_RULE.split()) in prompt
     assert "not from memory, so compaction loses none" in " ".join(manager.split())
     from omnigent.server.slack_watcher_prompt import RECORDS_PROMPT
 

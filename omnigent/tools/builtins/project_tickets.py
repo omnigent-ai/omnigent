@@ -1312,6 +1312,26 @@ class SysSlackStatusTool(_TicketTool):
     arguments = CheckSlackOutbox
 
 
+class CancelSlackItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str = Field(
+        min_length=1,
+        max_length=64,
+        description="The queued post's or reply's id from sys_slack_reply or sys_slack_status.",
+    )
+
+
+class SysSlackCancelTool(_TicketTool):
+    tool_name = "sys_slack_cancel"
+    help_text = (
+        "As the project's Lead, cancel a Slack post or reply queued with sys_slack_reply that "
+        "hasn't gone out, such as one that became stale while it waited: it is never posted. "
+        "One already posted, or being posted right now, can't be cancelled; check it again "
+        "with sys_slack_status."
+    )
+    arguments = CancelSlackItem
+
+
 TICKET_TOOL_CLASSES = (
     SysTicketListTool,
     SysTicketGetTool,
@@ -1351,6 +1371,7 @@ TICKET_TOOL_CLASSES = (
     SysSessionInterruptTool,
     SysSlackReplyTool,
     SysSlackStatusTool,
+    SysSlackCancelTool,
 )
 TICKET_TOOLS = {tool.name(): tool for tool in TICKET_TOOL_CLASSES}
 READ_ONLY_TICKET_TOOLS: tuple[str, ...] = tuple(

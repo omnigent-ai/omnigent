@@ -18,9 +18,11 @@ import {
 } from "@/components/ui/select";
 import { useProjectIdentities } from "@/projectHome/useProjectIdentities";
 import {
+  cancelProjectSlackItem,
   getProjectSlack,
   linkProjectSlack,
   type ProjectSlackLink,
+  type ProjectSlackOutboxItem,
   type ProjectSlackState,
   setProjectSlackAnsweringRole,
   setProjectSlackAudience,
@@ -52,6 +54,8 @@ export function projectSlackQueryKey(projectId: string) {
 
 // How often the link is read again while its setup runs or waits to retry.
 const SETUP_POLL_MS = 3_000;
+// How often it's read again while posts wait to go out, to show each try's outcome.
+const OUTBOX_POLL_MS = 15_000;
 
 /** Whether the server is still setting up the link's watcher, now or on a retry. */
 export function slackSetupPending(link: ProjectSlackLink | undefined): boolean {
@@ -63,7 +67,10 @@ export function useProjectSlack(projectId: string | null) {
     queryKey: projectSlackQueryKey(projectId ?? ""),
     queryFn: () => getProjectSlack(projectId ?? ""),
     enabled: projectId !== null,
-    refetchInterval: (query) => (slackSetupPending(query.state.data) ? SETUP_POLL_MS : false),
+    refetchInterval: (query) => {
+      if (slackSetupPending(query.state.data)) return SETUP_POLL_MS;
+      return (query.state.data?.outbox ?? []).length > 0 ? OUTBOX_POLL_MS : false;
+    },
   });
 }
 
@@ -82,6 +89,11 @@ function savedDestination(link: ProjectSlackLink | undefined): Record<string, st
 
 export function slackChannelLabel(link: ProjectSlackLink): string {
   return link.channel_name ? `#${link.channel_name}` : (link.channel_id ?? "");
+}
+
+/** Whether a waiting item's last try was refused or it won't be tried again. */
+function outboxItemRefused(item: ProjectSlackOutboxItem): boolean {
+  return item.state === "failed" || item.reason !== null;
 }
 
 export function ProjectSlackSection({ projectId }: { projectId: string }) {
@@ -112,6 +124,18 @@ export function ProjectSlackSection({ projectId }: { projectId: string }) {
     mutationFn: () => unlinkProjectSlack(projectId),
     onSuccess: onDone,
   });
+  const cancel = useMutation({
+    mutationFn: (itemId: string) => cancelProjectSlackItem(projectId, itemId),
+    onSuccess: (cancelled) =>
+      queryClient.setQueryData<ProjectSlackLink>(projectSlackQueryKey(projectId), (current) =>
+        current
+          ? {
+              ...current,
+              outbox: (current.outbox ?? []).filter((item) => item.id !== cancelled.id),
+            }
+          : current,
+      ),
+  });
   const chooseRole = useMutation({
     mutationFn: (roleId: string | null) => setProjectSlackAnsweringRole(projectId, roleId),
     onSuccess: (role) =>
@@ -138,7 +162,7 @@ export function ProjectSlackSection({ projectId }: { projectId: string }) {
     unlink.isPending ||
     chooseRole.isPending ||
     chooseAudience.isPending;
-  const failure = [save, toggle, unlink, chooseRole, chooseAudience].find(
+  const failure = [save, toggle, unlink, chooseRole, chooseAudience, cancel].find(
     (mutation) => mutation.isError,
   )?.error as Error | undefined;
   const retry = data?.state !== undefined && RETRY_STATES.has(data.state);
@@ -254,6 +278,48 @@ export function ProjectSlackSection({ projectId }: { projectId: string }) {
               Open the channel watcher
               <ExternalLinkIcon aria-hidden className="size-3" />
             </a>
+          )}
+          {canManage && (data.outbox ?? []).length > 0 && (
+            <div className="flex flex-col gap-1.5 pt-1" data-testid="project-slack-outbox">
+              <span className="text-muted-foreground font-medium">Not posted yet</span>
+              <ul className="flex flex-col gap-1.5">
+                {(data.outbox ?? []).map((item) => (
+                  <li
+                    key={item.id}
+                    className="flex items-start justify-between gap-2 rounded-md border px-2 py-1.5"
+                    data-testid="project-slack-outbox-item"
+                  >
+                    <span className="flex min-w-0 flex-col gap-0.5">
+                      <span className="truncate">
+                        {item.kind === "reply" ? "Reply: " : ""}
+                        {item.preview}
+                      </span>
+                      <span
+                        className={
+                          outboxItemRefused(item) ? "text-destructive" : "text-muted-foreground"
+                        }
+                        data-testid="project-slack-outbox-note"
+                      >
+                        {item.note}
+                      </span>
+                    </span>
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="ghost"
+                      className="shrink-0"
+                      loading={cancel.isPending && cancel.variables === item.id}
+                      disabled={cancel.isPending}
+                      aria-label={`Cancel: ${item.preview}`}
+                      data-testid="project-slack-outbox-cancel"
+                      onClick={() => cancel.mutate(item.id)}
+                    >
+                      Cancel
+                    </Button>
+                  </li>
+                ))}
+              </ul>
+            </div>
           )}
           {canManage && (
             <div className="flex gap-2 pt-1">
