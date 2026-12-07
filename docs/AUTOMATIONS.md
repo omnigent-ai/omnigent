@@ -255,6 +255,8 @@ The server derives the value when it initializes the session on its runner, from
 
 A tool that gates an action on a supervised session should act only on `interactive`, and treat `automation`, `unknown` and a missing variable alike. The variable is a guardrail against acting in the wrong context, not an authorization boundary: an agent that can run shell commands can set it for the commands it runs. It also reports provenance only, not whether a person is watching the session at that moment.
 
+The value is fixed when a harness launches. When a `continue` automation picks an existing session whose harness is already running, that harness keeps the value it launched with until it relaunches; the session's later launches read `automation`, because once a run's prompt is delivered its label stays on the session.
+
 ## Runs
 
 `GET /v1/scheduled-tasks/{id}/runs` returns history in descending `scheduled_at` order as `{"runs": [...], "next_cursor": ...}`. The `limit` query parameter defaults to 100 and accepts 1–1,000. Pass the returned `next_cursor` as `after` to fetch the next page; a null cursor marks the end. For example, request `/runs?limit=1`, then `/runs?limit=1&after=<next_cursor>`.

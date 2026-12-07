@@ -6,9 +6,10 @@ import math
 from typing import Literal, TypeAlias
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from omnigent.entities import Conversation
+from omnigent.runner.identity import EXECUTION_SOURCES
 
 SessionInitProtocolVersion: TypeAlias = Literal[2]
 SESSION_INIT_PROTOCOL_VERSION: SessionInitProtocolVersion = 2
@@ -95,6 +96,14 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # The session's provenance from the server's ancestry walk. Left out by older
     # servers and by the builder; the runner reads its absence as "unknown".
     execution_source: str | None = None
+
+    @field_validator("execution_source", mode="before")
+    @classmethod
+    def _known_execution_source(cls, value: object) -> str | None:
+        """Read a malformed value as unknown rather than reject the whole init."""
+        if value is None:
+            return None
+        return value if isinstance(value, str) and value in EXECUTION_SOURCES else "unknown"
 
 
 def build_runner_session_init_payload(

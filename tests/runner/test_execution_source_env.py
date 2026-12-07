@@ -147,9 +147,11 @@ async def test_a_body_without_an_envelope_is_unchanged() -> None:
     assert await with_execution_source(body, Mock()) is body
 
 
-@pytest.mark.parametrize("value", [None, "", "Interactive", "interactive ", "yes"])
+@pytest.mark.parametrize(
+    "value", [None, "", "Interactive", "interactive ", "yes", True, 1, ["interactive"], {"v": 1}]
+)
 async def test_an_absent_or_invalid_envelope_value_launches_as_unknown(
-    db_uri: str, value: str | None
+    db_uri: str, value: object
 ) -> None:
     conversations = _store(db_uri)
     session = conversations.create_conversation(agent_id=_AGENT_ID)
