@@ -1661,11 +1661,12 @@ async def test_link_retention_keeps_authority_until_bounded_cleanup_finishes(
     assert SqlAlchemyProjectStore(db_uri).delete(project, user_id=ALICE)
     assert SqlAlchemyProjectStore(db_uri).delete(other_project, user_id=ALICE)
 
-    def unreadable(_conn: Any, _cursor: Any, sql: str, params: Any, *_args: Any) -> None:
+    def unreadable(
+        _conn: Any, _cursor: Any, sql: str, _params: Any, context: Any, *_args: Any
+    ) -> None:
+        # Compiled parameters precede driver-specific positional and mapping adaptation.
         if "FROM beta_factory_docs" in sql and any(
-            (bytes(value).hex() if isinstance(value, (bytes, memoryview)) else str(value))
-            == project
-            for value in params
+            value == project for row in context.compiled_parameters for value in row.values()
         ):
             raise envelope.EnvelopeCipherUnavailableError("private cipher detail")
 
