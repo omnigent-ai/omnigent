@@ -35,16 +35,40 @@ export interface StageEdit {
   moves: Record<string, string>;
 }
 
+/** Stored profiles describe configuration, not the resolved sign-off policy for a ticket. */
+export interface FactoryWorkRules {
+  format: number;
+  kinds: {
+    id: string;
+    name: string;
+    file_by?: string;
+    start?: { instructions?: string };
+    land?: { owner?: FactoryLandingProfile | null; non_owner?: FactoryLandingProfile | null };
+  }[];
+}
+
+export interface FactoryLandingProfile {
+  allowed: boolean;
+  requires: string[];
+}
+
 /** `GET /v1/projects/{id}/factory`: the settings, as the caller's level sees them. */
 export interface FactorySettings {
+  /** Completion identity from the same normalized stage settings as the final-result read. */
+  stage_settings_fingerprint?: string;
   enabled: boolean;
   /** Older servers omit this: beta views must wait for explicit availability. */
   beta_available?: boolean;
+  /** Explicit deployment opt-in after all ticket writers preserve independent owners. */
+  ticket_owner_handoffs?: boolean;
   mandate: string;
   stages: { stages: FactoryStage[] };
   /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
   review_stage?: string | null;
   permission_level: number;
+  work_rules?: FactoryWorkRules;
+  /** Returned only to the project owner; absence does not mean no readers. */
+  board_readers?: string[];
   /** Whether this server filters tickets by owner; older servers omit it. */
   ticket_filters?: boolean;
   /**
@@ -255,6 +279,8 @@ export interface Ticket {
   labels: TicketLabel[];
   latest_update: string | null;
   requested_by: string | null;
+  /** Recorded responsibility, independent of requester; older servers omit it. */
+  owner_id?: string | null;
   comment_count: number;
   last_position: number;
   updated_at: number;
@@ -382,7 +408,10 @@ export const factoryKeys = {
   identities: (projectId: string) => ["factory", projectId, "identities"] as const,
   optIn: (projectId: string) => ["factory", projectId, "opt-in"] as const,
   settings: (projectId: string) => ["factory", projectId, "settings"] as const,
+  highlightsRefusal: (projectId: string) => ["factory", projectId, "highlights-refused"] as const,
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
+  ticketSpend: (projectId: string, ticketId: string, days: number) =>
+    ["factory", projectId, "ticket-spend", ticketId, days] as const,
   telemetry: (projectId: string, days: number) =>
     ["factory", projectId, "telemetry", days] as const,
   kpiValues: (projectId: string, days: number) =>
@@ -398,6 +427,8 @@ export const factoryKeys = {
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
+  ticketOwnerReload: (projectId: string, ticketId: string) =>
+    ["factory", projectId, "ticket-owner-reload", ticketId] as const,
   /** The ticket's linked pull requests, under its `ticket` key. */
   ticketPullRequests: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId, "pull-requests"] as const,
@@ -408,6 +439,8 @@ export const factoryKeys = {
   tickets: (projectId: string) => ["factory", projectId, "ticket"] as const,
   files: (projectId: string) => ["factory", projectId, "files"] as const,
   fileList: (projectId: string) => ["factory", projectId, "files", "list"] as const,
+  savedLinksAvailable: (projectId: string) =>
+    ["factory", projectId, "files", "links-available"] as const,
   folders: (projectId: string) => ["factory", projectId, "files", "folders"] as const,
   file: (projectId: string, fileId: string) =>
     ["factory", projectId, "files", "detail", fileId] as const,
@@ -472,6 +505,8 @@ function query(
   return text ? `?${text}` : "";
 }
 
+export { request as factoryRequest };
+
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await authenticatedFetch(path, init);
   if (!res.ok) throw await apiErrorFromResponse(res);
@@ -486,12 +521,65 @@ function send<T>(path: string, method: string, body: unknown): Promise<T> {
   });
 }
 
+export interface TicketOwnerChange {
+  owner_id: string;
+  expected_owner_id: string | null;
+}
+
+export function reassignTicketOwner(
+  projectId: string,
+  ticketId: string,
+  change: TicketOwnerChange,
+): Promise<Ticket> {
+  return send(
+    projectPath(projectId, `/tickets/${encodeURIComponent(ticketId)}/owner`),
+    "POST",
+    change,
+  );
+}
+
+export function listTicketOwnerCandidates(
+  projectId: string,
+  after: string | null,
+): Promise<Page<{ user_id: string }>> {
+  return request(projectPath(projectId, `/tickets/owner-candidates${query({ after, limit: 50 })}`));
+}
+
 export function getFactorySettings(projectId: string): Promise<FactorySettings> {
   return request(projectPath(projectId, "/factory"));
 }
 
 export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
   return request(projectPath(projectId, `/factory/beta/spend${query({ days })}`));
+}
+
+/** One ticket's allocated share of a completed snapshot, never linked-session lifetime spend. */
+export interface FactoryTicketSpendSnapshot {
+  generation: string;
+  ticket_id: string;
+  micros: number | null;
+  first_day: number;
+  last_day: number;
+  as_of: number;
+  partial: boolean;
+  skipped: number;
+  page_skipped: number;
+  approximate: true;
+  approximation_reasons: string[];
+  limitations: string;
+}
+
+export function getFactoryTicketSpend(
+  projectId: string,
+  ticketId: string,
+  days: number,
+): Promise<FactoryTicketSpendSnapshot> {
+  return request(
+    projectPath(
+      projectId,
+      `/factory/beta/spend/attribution/tickets/${encodeURIComponent(ticketId)}${query({ days })}`,
+    ),
+  );
 }
 
 export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
@@ -905,10 +993,14 @@ function identityPath(projectId: string, identityId: string, rest = ""): string 
   return projectPath(projectId, `/identities/${encodeURIComponent(identityId)}${rest}`);
 }
 
-/** The project's identities, oldest first; one page holds them all. */
-export async function listIdentities(projectId: string): Promise<IdentityPage> {
+/** One bounded page of project identities, oldest first, with optional cancellation. */
+export async function listIdentities(
+  projectId: string,
+  { after = null, signal }: { after?: string | null; signal?: AbortSignal } = {},
+): Promise<IdentityPage> {
   const page = await request<IdentityPage>(
-    projectPath(projectId, `/identities${query({ limit: IDENTITY_PAGE })}`),
+    projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
+    { signal },
   );
   return { ...page, data: page.data.map(normalizeIdentity) };
 }
@@ -1044,6 +1136,8 @@ export interface ProjectFile {
   title: string;
   description: string;
   kind: "upload" | "artifact";
+  type?: "file" | "link";
+  link_url?: string | null;
   content_type: string;
   bytes: number;
   ticket_id: string | null;
@@ -1112,14 +1206,36 @@ export function uploadProjectFile(
   file: File,
   folder = "",
   ticketId?: string,
+  signal?: AbortSignal,
 ): Promise<ProjectFile> {
   const body = new FormData();
   body.append("file", file);
   body.append("folder", folder);
   return request(
     ticketId ? ticketPath(projectId, ticketId, "/attachments") : projectPath(projectId, "/files"),
-    { method: "POST", body },
+    { method: "POST", body, signal },
   );
+}
+
+export interface ProjectLinkFields {
+  title: string;
+  link_url: string;
+  description: string;
+}
+
+export function saveProjectLink(
+  projectId: string,
+  fields: ProjectLinkFields & { folder?: string; ticket_id?: string },
+): Promise<ProjectFile> {
+  return send(projectPath(projectId, "/files/links"), "POST", fields);
+}
+
+export function updateProjectLink(
+  projectId: string,
+  fileId: string,
+  fields: ProjectLinkFields,
+): Promise<ProjectFile> {
+  return send(filePath(projectId, fileId, "/link"), "PATCH", fields);
 }
 
 export function moveProjectFile(

@@ -1,4 +1,4 @@
-import { useEffect, useState, type FormEvent, type KeyboardEvent } from "react";
+import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
@@ -25,6 +25,7 @@ export function RenameSessionDialog({
 }) {
   const rename = useRenameConversation();
   const [title, setTitle] = useState(conversation.title ?? "");
+  const nameField = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     if (!open) setTitle(conversation.title ?? "");
@@ -41,14 +42,21 @@ export function RenameSessionDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent>
+      <DialogContent
+        // The name starts selected, so typing replaces it and → moves to its end to append.
+        onOpenAutoFocus={(event) => {
+          event.preventDefault();
+          nameField.current?.focus();
+          nameField.current?.select();
+        }}
+      >
         <form onSubmit={submit}>
           <DialogHeader>
             <DialogTitle>Rename session</DialogTitle>
             <DialogDescription>Choose a short name that is easy to find later.</DialogDescription>
           </DialogHeader>
           <input
-            autoFocus
+            ref={nameField}
             aria-label="Session name"
             data-testid={inputTestId}
             maxLength={USER_SESSION_TITLE_MAX_CHARS}

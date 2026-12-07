@@ -43,6 +43,12 @@ def scope(project_id: str, state: str = "active") -> str:
     return uuid.uuid5(FILES_NAMESPACE, name).hex
 
 
+def is_link(stored: StoredFile) -> bool:
+    """Whether this record represents a saved link with no owned blob."""
+    fields = (stored.source_metadata or {}).get("factory")
+    return isinstance(fields, dict) and fields.get("type") == "link"
+
+
 def supported(file_store: FileStore | None, project_storage_location: str) -> bool:
     """Require the same managed engine for project and file transitions."""
     engine = getattr(file_store, "transaction_engine", None)
@@ -109,6 +115,7 @@ class FactoryFileLifecycle:
         content_type: str,
         size: int,
         metadata: dict[str, Any],
+        has_content: bool = True,
     ) -> StoredFile:
         file_id = generate_file_id()
         created_at = now_epoch()
@@ -121,14 +128,15 @@ class FactoryFileLifecycle:
                 filename=filename,
                 bytes=size,
                 content_type=content_type,
-                session_id=scope(project_id, "pending"),
-                blob_key=file_id,
+                session_id=scope(project_id, "pending" if has_content else "active"),
+                blob_key=file_id if has_content else None,
                 source_metadata=json.dumps(metadata),
             )
             session.add(row)
             return _to_entity(row)
 
-        return run_write_transaction(self._session, "register_pending_file", write)
+        name = "register_pending_file" if has_content else "register_project_link"
+        return run_write_transaction(self._session, name, write)
 
     def publish(
         self, project_id: str, file_id: str, content: bytes, artifacts: ArtifactStore
@@ -185,7 +193,7 @@ class FactoryFileLifecycle:
                 return False
             key = _effective_blob_key(row)
             # Factory writers own fresh blobs; foreign keys never transfer ownership.
-            if key == row.id:
+            if key == row.id and not is_link(_to_entity(row)):
                 artifacts.delete(key)
             session.delete(row)
         return True

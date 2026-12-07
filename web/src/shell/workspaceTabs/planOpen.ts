@@ -22,7 +22,7 @@ export type Disposition = "auto" | "current" | "new" | "background" | "focus";
 export interface OpenOptions {
   opener: Opener;
   disposition?: Disposition;
-  /** A click in the Files tab's own tree, which always navigates that tab in place. */
+  /** A click in a Files tab's own tree, which navigates that tab in place. */
   origin?: "files-tree";
   /** Where a created tab goes: after the selected tab (default), or at the end, as "+" does. */
   position?: "after-selected" | "end";
@@ -216,11 +216,11 @@ function needsGuard(tab: PlanTab, place: WorkspacePlace): boolean {
 
 /**
  * An agent's (background) open of `tab`: shown as attention unless the tab is
- * unselected, clean, and not the Files tab the user browses with; then it moves silently.
+ * unselected, clean, and not a Files tab the user browses with; then it moves silently.
  */
 function backgroundOpen(state: OpenState, tab: PlanTab, place: WorkspacePlace): OpenPlan {
   if (samePlace(tab.place, place)) return navigate(state, tab, place, false);
-  if (tab.id === state.selectedTabId || tab.dirty || tab.role === "files") {
+  if (tab.id === state.selectedTabId || tab.dirty || isFilesTab(tab)) {
     return { action: "attention", tabId: tab.id, place };
   }
   return navigate(state, tab, place, false);
@@ -249,6 +249,11 @@ function navigate(
   };
 }
 
+/** A tab that browses with its tree, as opposed to a tab for one file. */
+function isFilesTab(tab: PlanTab): boolean {
+  return tab.role === "files";
+}
+
 function create(
   state: OpenState,
   place: WorkspacePlace,
@@ -257,6 +262,8 @@ function create(
   position: OpenOptions["position"] = "after-selected",
 ): PlanResult {
   if (state.tabs.length >= state.maxTabs) return { ok: false, reason: TAB_CAP_REASON };
+  // A tab opened on the tree is a Files tab, however it was asked for.
+  const tabRole = place.kind === "files" && place.path === undefined ? "files" : role;
   const binding = bindingForPlace(place);
   const plan: OpenPlan = {
     action: "create",
@@ -266,7 +273,7 @@ function create(
     history: select ? "append" : "none",
   };
   if (binding) plan.binding = binding;
-  if (role) plan.role = role;
+  if (tabRole) plan.role = tabRole;
   return { ok: true, plan };
 }
 
@@ -300,9 +307,8 @@ function reusableTab(state: OpenState, place: WorkspacePlace): PlanTab | undefin
             tab.place.url === place.url,
         );
   }
-  if (place.kind === "files" && place.path === undefined) {
-    return state.tabs.find((tab) => tab.role === "files");
-  }
+  // The Files tab used last; any of them shows the tree.
+  if (place.kind === "files" && place.path === undefined) return preferredTab(state, isFilesTab);
   if (bindingForPlace(place)) return preferredTab(state, (tab) => canShow(tab, place));
   const identity = placeIdentity(place);
   if (identity === null) return undefined;
@@ -383,9 +389,9 @@ export function planOpen(state: OpenState, link: WorkspaceLink, options: OpenOpt
     return create(state, place, true);
   }
 
-  // A click in the Files tab's own tree always shows there.
+  // A click in a Files tab's tree shows there; one that doesn't name its tab, in the one on screen.
   if (options.origin === "files-tree" && !background && place.kind === "files") {
-    const filesTab = state.tabs.find((tab) => tab.role === "files");
+    const filesTab = preferredTab(state, isFilesTab);
     if (filesTab) return { ok: true, plan: navigate(state, filesTab, place, true) };
     return create(state, place, true, "files");
   }
@@ -400,12 +406,11 @@ export function planOpen(state: OpenState, link: WorkspaceLink, options: OpenOpt
     place.kind === "files" &&
     place.path !== undefined &&
     !background &&
-    selected?.role === "files"
+    selected !== undefined &&
+    isFilesTab(selected)
   ) {
     return { ok: true, plan: navigate(state, selected, place, true) };
   }
 
-  if (place.kind === "files" && place.path === undefined)
-    return create(state, place, !background, "files");
   return create(state, place, !background);
 }

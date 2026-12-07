@@ -39,7 +39,7 @@ import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import { SPACES_INFO } from "../ui/testUtils";
-import { resetSpaceRailRequests, useSpaceRailRequest } from "@/lib/spaceRailTabs";
+import { resetSpaceRailRequests, spaceCount, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { forgetSpaceSessionStarts, setSpaceSessionStarting } from "./spaceSession";
 import {
   SPACE_CACHED_READS_MAX_BYTES,
@@ -1677,6 +1677,10 @@ describe("frame error reports and open timing", () => {
 
     expect(frame()).toBeInTheDocument();
     expect(reported()).toHaveBeenCalledExactlyOnceWith("app-1", { category: "connect_timeout" });
+    // The frame never came up, so a space opened from a link in this tab stops waiting on it. A
+    // failed start would end a handoff too, and a late hello still completes one.
+    expect(spaceCount(useSpaceRailRequest.getState().frameTimeouts, "app-1")).toBe(1);
+    expect(spaceCount(useSpaceRailRequest.getState().failedStarts, "app-1")).toBe(0);
   });
 
   it("does not report a connect timeout once the frame has said hello", () => {
@@ -1689,6 +1693,7 @@ describe("frame error reports and open timing", () => {
     });
 
     expect(reported()).not.toHaveBeenCalled();
+    expect(spaceCount(useSpaceRailRequest.getState().frameTimeouts, "app-1")).toBe(0);
   });
 
   it("reports a declined sessions read, and not an allowed one", async () => {

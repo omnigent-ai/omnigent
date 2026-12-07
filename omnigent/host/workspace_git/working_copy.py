@@ -65,6 +65,7 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     ResolveWorkingCopyBaseRequest,
     ResolveWorkingCopyBaseResponse,
     WorkingCopyBase,
+    WorkingCopySnapshot,
     WorkingFileMetadata,
 )
 from omnigent.entities.environment_filesystem import InvalidPath
@@ -81,7 +82,7 @@ from omnigent.host.workspace_git.runner import (
     is_object_name,
 )
 from omnigent.inner.async_utils import run_sync_on_thread
-from omnigent.runner.environment_filesystem import _lstat_beneath, _validate_path
+from omnigent.runner.environment_filesystem import _validate_path, lstat_beneath
 from omnigent.workspace_fs import guess_content_type
 
 LISTING_DEADLINE_S = 20.0
@@ -188,6 +189,7 @@ class ComparisonBase:
     :param base_display: For revisions, the base revision as asked for or defaulted.
     :param head_display: For revisions, the head revision as asked for; empty for the working copy.
     :param head_is_working_copy: For revisions, whether the head is the working copy.
+    :param snapshot: For a working-copy comparison listed from a snapshot, which one.
     """
 
     kind: ComparisonKind
@@ -198,6 +200,7 @@ class ComparisonBase:
     base_display: str = ""
     head_display: str = ""
     head_is_working_copy: bool = False
+    snapshot: WorkingCopySnapshot | None = None
 
     def to_message(self) -> WorkingCopyBase:
         message = WorkingCopyBase(
@@ -212,6 +215,8 @@ class ComparisonBase:
             message.base_display = self.base_display
             message.head_display = self.head_display
             message.head_is_working_copy = self.head_is_working_copy
+        if self.snapshot is not None:
+            message.snapshot.CopyFrom(self.snapshot)
         return message
 
 
@@ -769,7 +774,7 @@ def working_metadata(working_directory: Path, path: str) -> WorkingFileMetadata 
     No directory on the way may be a symlink, so nothing outside the
     working directory is ever described.
     """
-    metadata = _lstat_beneath(working_directory, path)
+    metadata = lstat_beneath(working_directory, path)
     if metadata is None:
         return None
     return WorkingFileMetadata(
@@ -790,7 +795,7 @@ def _record_working_metadata(working_directory: Path, entries: Sequence[ChangedF
 
 
 def _untracked_entry(working_directory: Path, path: str) -> ChangedFile:
-    metadata = _lstat_beneath(working_directory, path)
+    metadata = lstat_beneath(working_directory, path)
     is_link = metadata is not None and stat.S_ISLNK(metadata.st_mode)
     return ChangedFile(
         path=path,
@@ -966,18 +971,37 @@ async def resolve_working_copy_base(
 
 
 async def list_working_copy_changes(
-    root: Path, request: ListWorkingCopyChangesRequest, checked: CheckedRepository = None
+    root: Path,
+    request: ListWorkingCopyChangesRequest,
+    checked: CheckedRepository = None,
+    *,
+    workspace: Path | None = None,
 ) -> ListWorkingCopyChangesResponse:
     """The changes against the requested base, beneath ``root``.
 
-    A comparison that can't be made answers with its reason in ``base.unavailable``.
+    A comparison that can't be made answers with its reason in ``base.unavailable``. With
+    working-copy snapshots on, a working-copy comparison that asks ``from_snapshot`` is listed
+    from the latest snapshot.
 
     :param checked: The repository a folder check already found at ``root``, reused as is.
+    :param workspace: The workspace the request reads; defaults to ``root``.
     """
     deadline = Deadline(LISTING_DEADLINE_S)
     try:
         repository, base = await resolve_comparison(root, request.comparison, deadline, checked)
-        if base.kind == COMPARISON_KIND_REVISIONS:
+        # Imported here: the snapshot comparison builds on this module.
+        from omnigent.host.workspace_git.snapshot_comparison import snapshot_changes
+
+        working_copy_head = base.kind != COMPARISON_KIND_REVISIONS or base.head_is_working_copy
+        # Only a client that asks, since it must read the head side from the snapshot too.
+        from_snapshot = (
+            await snapshot_changes(repository, base, workspace or root, deadline)
+            if working_copy_head and request.from_snapshot
+            else None
+        )
+        if from_snapshot is not None:
+            changes = from_snapshot
+        elif base.kind == COMPARISON_KIND_REVISIONS:
             # Imported here: the revision comparison builds on this module.
             from omnigent.host.workspace_git.comparison import list_revision_changes
 
@@ -1016,6 +1040,10 @@ async def read_base_file(
         repository = await checked_or_discovered(root, deadline, checked)
         if repository is None:
             raise ConnectError(Code.FAILED_PRECONDITION, "The workspace isn't in a Git repository")
+        from omnigent.host.workspace_git.snapshot_comparison import snapshot_reader
+
+        # A snapshot commit lives in the host's store; read its blobs from there.
+        repository = await snapshot_reader(repository, request.commit, deadline) or repository
         size = await _blob_size_at(repository, request, relative, deadline)
         # Larger requests are lowered to the server's limit, as for ReadFile.
         limit = min(

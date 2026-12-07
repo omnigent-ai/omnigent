@@ -962,6 +962,17 @@ _LOGIN_REDIRECT_FATAL_ATTEMPTS = 3
 _UPGRADE_BODY_MAX_CHARS = 300
 
 
+async def _close_working_copy_snapshots() -> None:
+    """Remove this host's working-copy stores; a failure is logged, never ends shutdown."""
+    try:
+        # Imported here too, so even a failed import can't end shutdown early.
+        from omnigent.host.workspace_git import snapshots
+
+        await snapshots.close()
+    except Exception:
+        _logger.warning("Couldn't remove the working-copy snapshot stores", exc_info=True)
+
+
 class HostConnectError(Exception):
     """A non-retryable failure while opening the host tunnel.
 
@@ -5479,6 +5490,8 @@ class HostProcess:
             if self._workspace_socket is not None:
                 await self._workspace_socket.stop()
                 self._workspace_socket = None
+            # After the socket stops, so no request is left to ask for the stores again.
+            await _close_working_copy_snapshots()
             if self._lifecycle_task is not None:
                 self._lifecycle_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):

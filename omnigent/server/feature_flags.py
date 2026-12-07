@@ -77,8 +77,10 @@ class Feature(StrEnum):
     PULL_REQUESTS_V2 = "pull_requests_v2"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
+    WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
 
 
 class FeatureIntent(StrEnum):
@@ -478,9 +480,19 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         feature=Feature.FACTORY_DIGEST_WRITES,
         description=(
-            "Reserve Factory ticket digests only after every reader sharing the database "
-            "hides notification_batch metadata. Keep compatible readers during rollback "
-            "until writers are fenced and all manifests are removed"
+            "Reserve ticket digests by default when Factory is enabled. Opt out while any "
+            "reader sharing the database predates the compatible reader floor"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+        follows=Feature.FACTORY,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_OWNER_HANDOFFS,
+        description=(
+            "Allow ticket ownership handoffs only after every writer sharing the database "
+            "preserves independent owners; retain that writer floor during rollback"
         ),
         owner="server",
         review_by_release="0.30.0",
@@ -503,6 +515,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Take files pasted or dropped on a terminal instead of losing them",
         owner="web",
         review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.WORKING_COPY_SNAPSHOT,
+        description=(
+            "Capture each checkout's uncommitted work as a commit in a host-private Git store, "
+            "and serve the Diffs page's working-copy comparisons from it"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
     ),
 )
 
