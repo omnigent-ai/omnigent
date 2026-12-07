@@ -232,12 +232,15 @@ describe("Files tab", () => {
     expect(captured.tree?.activePath).toBeUndefined();
   });
 
-  it("opens tree clicks in this tab and ⌘-clicks in a new one", () => {
+  it("opens tree clicks in this tab, by its id, and ⌘-clicks in a new one", () => {
     const { onOpen } = renderView({ kind: "files" });
     captured.tree!.onFileSelect("src/a.ts");
     captured.tree!.onFileSelect("src/b.ts", { newTab: true });
     expect(onOpen.mock.calls).toEqual([
-      [{ place: { kind: "files", path: "src/a.ts" } }, { opener: "user", origin: "files-tree" }],
+      [
+        { place: { kind: "files", path: "src/a.ts" }, tab: "tab_1" },
+        { opener: "user", origin: "files-tree" },
+      ],
       [{ place: { kind: "files", path: "src/b.ts" } }, { opener: "user", disposition: "new" }],
     ]);
   });
