@@ -82,6 +82,13 @@ import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/cod
 import { isTempConvId } from "@/lib/tempConversationId";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { ChatPullRequestLinkMenu } from "@/shell/pullRequestLinks/ChatPullRequestLinkMenu";
+import { useChatPullRequestLinkBehavior } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
+import {
+  type PlainReferenceLook,
+  PullRequestReferenceLink,
+} from "@/shell/pullRequestReferences/PullRequestReferenceLink";
+import { usePullRequestReferenceScope } from "@/lib/pullRequestReferences/scope";
+import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
 import { showToast } from "@/components/ui/toast";
 import { FileCommandMenuItem } from "@/shell/fileCommands/FileCommandMenuItem";
 import { type FileCommandTarget, useFileCommandTarget } from "@/shell/fileCommands/target";
@@ -297,6 +304,8 @@ function WorkspacePathInlineCode({
 // index.css keys the pointer cursor and the table-cell `overflow-wrap` rule
 // (which stops a link-only table column collapsing to ~2ch) on the attribute.
 const STREAMDOWN_LINK_CLASS = "wrap-anywhere font-medium text-link underline";
+/** What Streamdown marks its links with, which the chat's link styles select. */
+const STREAMDOWN_LINK_DATA = { "data-streamdown": "link" };
 
 function githubPullRequest(href: string | undefined): string | null {
   if (!href) return null;
@@ -426,30 +435,50 @@ function WorkspaceFileLink({
     const blankHref = props.target === "_blank" && typeof rebased === "string" ? rebased : null;
     const pullRequest = githubPullRequest(rebased);
     const video = typeof href === "string" && isRemoteVideoUrl(href) ? href : null;
+    const linkTitle = title ?? (pullRequest || video ? rebased : undefined);
+    const onClick: React.MouseEventHandler<HTMLAnchorElement> | undefined =
+      blankHref === null
+        ? props.onClick
+        : (event) => {
+            props.onClick?.(event);
+            followLinkWithPopupFallback(event, blankHref, conversationId);
+          };
+    const label = pullRequest ? (
+      <PullRequestLinkLabel>{children === href ? pullRequest : children}</PullRequestLinkLabel>
+    ) : (
+      children
+    );
     const link = (
       <a
         href={rebased}
         className={cn(STREAMDOWN_LINK_CLASS, className)}
-        title={title ?? (pullRequest || video ? rebased : undefined)}
+        title={linkTitle}
         data-streamdown="link"
         {...props}
-        onClick={
-          blankHref === null
-            ? props.onClick
-            : (event) => {
-                props.onClick?.(event);
-                followLinkWithPopupFallback(event, blankHref, conversationId);
-              }
-        }
+        onClick={onClick}
       >
-        {pullRequest ? (
-          <PullRequestLinkLabel>{children === href ? pullRequest : children}</PullRequestLinkLabel>
-        ) : (
-          children
-        )}
+        {label}
       </a>
     );
-    if (!video) return <WithChatPullRequestMenu href={rebased}>{link}</WithChatPullRequestMenu>;
+    if (!video) {
+      return (
+        <WithChatPullRequestMenu
+          href={rebased}
+          reference={{
+            linkProps: { ...props, onClick },
+            plain: {
+              className: cn(STREAMDOWN_LINK_CLASS, className),
+              title: linkTitle,
+              attributes: STREAMDOWN_LINK_DATA,
+              children: label,
+            },
+            written: children === href ? undefined : children,
+          }}
+        >
+          {link}
+        </WithChatPullRequestMenu>
+      );
+    }
     return (
       <>
         {link}
@@ -606,8 +635,26 @@ function PullRequestRefLink({
     [url, prs],
   );
   if (!url) return <span className={className}>{children}</span>;
+  const onClick: React.MouseEventHandler<HTMLAnchorElement> = (event) => {
+    props.onClick?.(event);
+    followLinkWithPopupFallback(event, url, fileViewerConversationId);
+  };
+  const label = <PullRequestLinkLabel>{children}</PullRequestLinkLabel>;
   return (
-    <WithChatPullRequestMenu href={url} resolved={resolved}>
+    <WithChatPullRequestMenu
+      href={url}
+      resolved={resolved}
+      reference={{
+        linkProps: { ...props, onClick },
+        plain: {
+          className: cn(STREAMDOWN_LINK_CLASS, className),
+          title: title ?? url,
+          attributes: STREAMDOWN_LINK_DATA,
+          children: label,
+        },
+        written: children,
+      }}
+    >
       <a
         {...props}
         href={url}
@@ -616,29 +663,39 @@ function PullRequestRefLink({
         className={cn(STREAMDOWN_LINK_CLASS, className)}
         title={title ?? url}
         data-streamdown="link"
-        onClick={(event) => {
-          props.onClick?.(event);
-          followLinkWithPopupFallback(event, url, fileViewerConversationId);
-        }}
+        onClick={onClick}
       >
-        <PullRequestLinkLabel>{children}</PullRequestLinkLabel>
+        {label}
       </a>
     </WithChatPullRequestMenu>
   );
 }
 
+/** How a chat draws a PR link as a reference: what it shows in each look, and its handlers. */
+interface ChatPullRequestReferenceLook {
+  linkProps: Omit<React.ComponentProps<"a">, "href" | "children">;
+  /** The link as the chat draws it while the PR's status is unknown. */
+  plain: PlainReferenceLook;
+  /** The link's own text, where it isn't just the URL. */
+  written?: React.ReactNode;
+}
+
 /**
  * With Pull Requests v2, a pull request link in a session's chat opens the chat's PR menu: link it
- * to the session, open it, or copy it. A side chat's links act for the side chat's own session.
+ * to the session, open it, or copy it. Given the link's `reference` look in a chat that reads its
+ * PRs, it also shows the PR's status and a hover card with its title, state and an action. A
+ * side chat's links act for the side chat's own session.
  */
 function WithChatPullRequestMenu({
   href,
   resolved = null,
+  reference,
   children,
 }: {
   href: string | undefined;
   /** The PR as the session's own stored PR has it, for a reference resolved from one. */
   resolved?: CodeHostPullRequest | null;
+  reference?: ChatPullRequestReferenceLook;
   children: React.ReactElement;
 }) {
   const scopedConversationId = useContext(ConversationScopeContext);
@@ -646,6 +703,7 @@ function WithChatPullRequestMenu({
   const pullRequestsV2 = usePullRequestsV2();
   const sessionId = scopedConversationId ?? viewerConversationId;
   const githubHosts = useSessionGithubHosts(pullRequestsV2 ? sessionId : undefined);
+  const referenceScope = usePullRequestReferenceScope();
   // One identity per link while its text streams in, so a focused link's ⌘K target holds still.
   const pullRequest = useMemo(() => {
     if (!pullRequestsV2) return null;
@@ -653,11 +711,60 @@ function WithChatPullRequestMenu({
     return typeof href === "string" ? parseCodeHostPullRequestUrl(href, githubHosts) : null;
   }, [pullRequestsV2, resolved, href, githubHosts]);
   if (!pullRequest || !sessionId || isTempConvId(sessionId)) return children;
-  return (
+  const plainLink = (
     <ChatPullRequestLinkMenu sessionId={sessionId} url={pullRequest.url} pullRequest={pullRequest}>
       {children}
     </ChatPullRequestLinkMenu>
   );
+  if (!reference || !referenceScope?.hostSession || typeof href !== "string") return plainLink;
+  return (
+    <ChatPullRequestReferenceLink
+      sessionId={sessionId}
+      hostSession={referenceScope.hostSession}
+      pullRequest={pullRequest}
+      href={href}
+      reference={reference}
+    />
+  );
+}
+
+/**
+ * A chat PR link as a reference: its status and hover card where the session's host looks PRs
+ * up. Where it can't, nothing is read and no card opens, so the link stays as plain as before;
+ * it's the same element either way, so a menu open on it stays open as the host's answer comes.
+ */
+function ChatPullRequestReferenceLink({
+  sessionId,
+  hostSession,
+  pullRequest,
+  href,
+  reference,
+}: {
+  sessionId: string;
+  hostSession: string;
+  pullRequest: CodeHostPullRequest;
+  href: string;
+  reference: ChatPullRequestReferenceLook;
+}) {
+  const looksUp = usePullRequestMethodServed(hostSession, "lookupPullRequest");
+  const behavior = useChatPullRequestLinkBehavior(sessionId);
+  return (
+    <PullRequestReferenceLink
+      reference={{ target: pullRequest, label: shortPullRequestLabel(pullRequest) }}
+      href={href}
+      linkProps={reference.linkProps}
+      plain={reference.plain}
+      wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
+      cardAction={looksUp ? behavior.cardAction(pullRequest) : undefined}
+    >
+      {reference.written}
+    </PullRequestReferenceLink>
+  );
+}
+
+/** `repo#123`, as the chat labels a bare PR link, for a link with no text of its own. */
+function shortPullRequestLabel(pullRequest: CodeHostPullRequest): string {
+  return `${pullRequest.repository.split("/").pop()}#${pullRequest.number}`;
 }
 
 /**

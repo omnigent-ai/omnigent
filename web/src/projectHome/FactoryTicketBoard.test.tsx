@@ -14,7 +14,7 @@ import {
   type TicketGroupLane,
 } from "@/lib/factoryApi";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
-import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
+import { factoryUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
@@ -350,7 +350,7 @@ async function openTicketCard() {
 
 function captureSessionFrames() {
   const listeners = new Set<(frame: SessionUpdatesFrame) => void>();
-  vi.spyOn(sessionUpdatesSocket, "subscribe").mockImplementation((listener) => {
+  vi.spyOn(factoryUpdatesSocket, "subscribe").mockImplementation((listener) => {
     listeners.add(listener);
     return () => {
       listeners.delete(listener);
@@ -645,7 +645,7 @@ describe("Factory project home gate", () => {
         expect(within(panel).queryByRole("region", { name: "Attachments" })).toBeNull(),
       );
       expect(within(panel).queryByRole("button", { name: "Retry attachments" })).toBeNull();
-      expect(within(panel).getByRole("button", { name: "Edit title" })).toBeInTheDocument();
+      expect(within(panel).getByRole("button", { name: /^Edit title: / })).toBeInTheDocument();
       expect(within(panel).getByRole("button", { name: "Edit description" })).toBeInTheDocument();
       fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
       fireEvent.click(screen.getByRole("button", { name: "Files" }));
@@ -3638,9 +3638,37 @@ describe("Factory board retained state", () => {
   });
 
   it("opens a role's chat in the ticket's place, and Escape or Close returns to the ticket and its draft", async () => {
-    serve({ owned: true, level: LEVEL_EDIT, override: serveLead });
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        path.endsWith("/read-state")
+          ? [
+              200,
+              {
+                object: "list",
+                data: [
+                  {
+                    ticket_id: TICKET_ID,
+                    last_position: 1,
+                    seen_position: 0,
+                    unread: true,
+                  },
+                ],
+                next_cursor: null,
+              },
+            ]
+          : serveLead(method, path),
+    });
     renderHome(true);
     const panel = await openTicketCard();
+    const initialDivider = await within(panel).findByTestId("factory-ticket-unread-divider");
+    expect(initialDivider.nextElementSibling).toHaveAttribute("data-ticket-event-position", "1");
+    await waitFor(() =>
+      expect(screen.getByRole("link", { name: /Fix the login redirect/ })).not.toHaveTextContent(
+        "Unread",
+      ),
+    );
     fireEvent.change(await within(panel).findByRole("textbox", { name: "Comment" }), {
       target: { value: "Half-typed" },
     });
@@ -3656,6 +3684,9 @@ describe("Factory board retained state", () => {
     expect(screen.queryByTestId("project-session-panel")).toBeNull();
     expect(panel).toBeVisible();
     expect(within(panel).getByRole("textbox", { name: "Comment" })).toHaveValue("Half-typed");
+    const restoredDivider = await within(panel).findByTestId("factory-ticket-unread-divider");
+    expect(restoredDivider).not.toBe(initialDivider);
+    expect(restoredDivider.nextElementSibling).toHaveAttribute("data-ticket-event-position", "1");
     await waitFor(() =>
       expect(within(panel).getByRole("link", { name: /Lead.*Open chat/ })).toHaveFocus(),
     );

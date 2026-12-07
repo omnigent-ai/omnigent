@@ -68,7 +68,7 @@ export function FactoryTicketTitle({
         <button
           ref={triggerRef}
           type="button"
-          aria-label="Edit title"
+          aria-label={`Edit title: ${title}`}
           disabled={busy}
           className="group inline-flex max-w-full items-start gap-2 rounded-sm text-left outline-none hover:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
           onClick={() => onStart("title")}

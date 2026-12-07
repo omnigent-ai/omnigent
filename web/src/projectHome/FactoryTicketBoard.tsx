@@ -41,6 +41,7 @@ import {
   type StageCount,
   type Ticket,
   type TicketGroup,
+  type TicketReadState,
 } from "@/lib/factoryApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { FactoryShareButton } from "./FactoryShareDialog";
@@ -76,6 +77,7 @@ const SEARCH_DEBOUNCE_MS = 250;
 /** One loaded page of a lane: its tickets and which of them the caller hasn't read. */
 export interface LanePage {
   tickets: Ticket[];
+  readState: TicketReadState[];
   unread: string[];
   next_cursor: string | null;
 }
@@ -821,6 +823,7 @@ function TicketLane({
       ]);
       return {
         tickets: tickets.data,
+        readState: reads.data,
         unread: reads.data.filter((read) => read.unread).map((read) => read.ticket_id),
         next_cursor: tickets.next_cursor,
       };

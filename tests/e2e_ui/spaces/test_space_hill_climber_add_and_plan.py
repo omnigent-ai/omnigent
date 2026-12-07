@@ -32,7 +32,7 @@ def _now() -> str:
     return datetime.now(UTC).isoformat(timespec="seconds")
 
 
-def _seed_climb(base: str, space_id: str, stage: str) -> None:
+def _seed_climb(base: str, space_id: str, stage: str, plan: dict | None = None) -> None:
     """Write the one climb the page shows, at the stage the agent would have left it."""
     _rpc(
         base,
@@ -57,7 +57,9 @@ def _seed_climb(base: str, space_id: str, stage: str) -> None:
                     "clear_metric": "yes",
                     "environment": "local",
                 },
-                "plan": {
+                "plan": plan
+                if plan is not None
+                else {
                     "revision": 1,
                     "summary": "Cache the job summaries and batch the run lookups.",
                     "markdown": "Measure five runs, changing one thing at a time.",

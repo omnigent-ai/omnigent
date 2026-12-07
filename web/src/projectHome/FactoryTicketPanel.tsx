@@ -51,12 +51,13 @@ import {
 } from "@/lib/factoryApi";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
 import { ApiError } from "@/lib/sessionsApi";
-import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTickets";
 import { RoleMentionTextarea } from "./FactoryRoleMentions";
 import { StageIcon } from "./FactoryStageAppearance";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
+import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
 import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
 import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
 import {
@@ -187,7 +188,7 @@ export function FactoryTicketPanel({
   const [removedKey, setRemovedKey] = useState<string | null>(null);
   const unavailable = removedKey === ticketKey;
   useEffect(() => {
-    return sessionUpdatesSocket.subscribe((frame) => {
+    return factoryUpdatesSocket.subscribe((frame) => {
       if (
         frame.type === "ticket_removed" &&
         frame.project_id === projectId &&
@@ -487,11 +488,17 @@ function useTicketWrite<TVariables>(
   {
     onDone,
     mutationKey,
-  }: { onDone?: (variables: TVariables) => void; mutationKey?: MutationKey } = {},
+    keepFailures = false,
+  }: {
+    onDone?: (variables: TVariables) => void;
+    mutationKey?: MutationKey;
+    keepFailures?: boolean;
+  } = {},
 ) {
   const queryClient = useQueryClient();
   return useMutation({
     mutationKey,
+    ...(keepFailures ? { gcTime: Number.POSITIVE_INFINITY } : {}),
     mutationFn: write,
     onSuccess: (_result, variables) => {
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
@@ -602,11 +609,18 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
     ({ sent }: TicketEditSubmission) => updateTicket(projectId, ticketId, sent),
     {
       mutationKey,
+      keepFailures: true,
       onDone: ({ sent, sender, scope: submittedScope }) => {
         for (const field of ["title", "description"] as const) {
           const value = sent[field];
           if (value !== undefined)
             clearSentFactoryDrafts(projectId, ticketId, { [field]: value }, sender);
+        }
+        const cache = queryClient.getMutationCache();
+        for (const mutation of cache.findAll({ mutationKey, exact: true })) {
+          const earlier = mutation.state.variables as TicketEditSubmission | undefined;
+          if (mutation.state.status !== "pending" && earlier?.sender.owner === sender.owner)
+            cache.remove(mutation);
         }
         setLocalEdit((current) => (current?.scope === submittedScope ? null : current));
       },
@@ -725,6 +739,7 @@ function TicketActivity({
   // made twice.
   const mutationKey = [...factoryKeys.ticket(projectId, ticketId), "comment"];
   const posting = useIsMutating({ mutationKey }) > 0;
+  const firstUnreadPosition = useInitialUnreadPosition(projectId, ticketId, viewerId, paused);
   const comment = useTicketWrite(
     projectId,
     ticketId,
@@ -750,6 +765,7 @@ function TicketActivity({
           projectId={projectId}
           ticketId={ticketId}
           lastPosition={lastPosition}
+          firstUnreadPosition={firstUnreadPosition}
           viewerId={viewerId}
           fileSessionId={fileSessionId}
         />

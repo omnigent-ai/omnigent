@@ -1421,3 +1421,74 @@ describe("startSpaceBridge", () => {
     });
   });
 });
+
+describe("bridge reports", () => {
+  it("reports the wire code of a data call the server refused", async () => {
+    const onRpcFailed = vi.fn<(code: string) => void>();
+    const callRpc = vi
+      .fn<CallRpc>()
+      .mockRejectedValue(
+        new SpaceApiError({ status: 404, code: "NOT_FOUND", message: "Not found" }),
+      );
+    const { port } = start({ callRpc, onRpcFailed });
+
+    port.fromFrame(request("r1", "data.v1.get", { collection: "cards", id: "c1" }));
+
+    await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
+    expect(onRpcFailed).toHaveBeenCalledExactlyOnceWith("NOT_FOUND");
+  });
+
+  it("reports a call that never got an answer as UNAVAILABLE", async () => {
+    const onRpcFailed = vi.fn<(code: string) => void>();
+    const callRpc = vi.fn<CallRpc>().mockRejectedValue(new TypeError("Failed to fetch"));
+    const { port } = start({ callRpc, onRpcFailed });
+
+    port.fromFrame(request("r1", "data.v1.get", { collection: "cards", id: "c1" }));
+
+    await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
+    expect(onRpcFailed).toHaveBeenCalledExactlyOnceWith("UNAVAILABLE");
+  });
+
+  it("does not report a call whose deadline ended", async () => {
+    const onRpcFailed = vi.fn<(code: string) => void>();
+    // Answers only when the bridge aborts it, as a real request does at its deadline.
+    const callRpc = vi.fn<CallRpc>(
+      (_method, _params, signal) =>
+        new Promise((_resolve, reject) => {
+          signal.addEventListener("abort", () =>
+            reject(new DOMException("The call was aborted.", "AbortError")),
+          );
+        }),
+    );
+    const { port } = start({ callRpc, onRpcFailed });
+
+    port.fromFrame({
+      ...request("r1", "data.v1.get", { collection: "cards", id: "c1" }),
+      deadlineMs: 100,
+    });
+
+    await waitFor(() =>
+      expect(port.responseFor("r1")).toMatchObject({ error: { code: "DEADLINE_EXCEEDED" } }),
+    );
+    expect(onRpcFailed).not.toHaveBeenCalled();
+  });
+
+  it("does not report a revision change as a failed call", async () => {
+    const onRpcFailed = vi.fn<(code: string) => void>();
+    const onRevisionChanged = vi.fn<() => void>();
+    const callRpc = vi.fn<CallRpc>().mockRejectedValue(
+      new SpaceApiError({
+        status: 409,
+        code: "CONFLICT",
+        message: "The app was republished",
+        details: { reason: "REVISION_CHANGED", published_revision: "rev-2" },
+      }),
+    );
+    const { port } = start({ callRpc, onRpcFailed, onRevisionChanged });
+    port.fromFrame(request("r1", "data.v1.get", { collection: "cards", id: "c1" }));
+    await waitFor(() => expect(port.responseFor("r1")).toBeDefined());
+
+    expect(onRevisionChanged).toHaveBeenCalledOnce();
+    expect(onRpcFailed).not.toHaveBeenCalled();
+  });
+});

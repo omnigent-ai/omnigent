@@ -265,7 +265,7 @@ export function usePullRequestCommentEditing(
       },
       {
         onSuccess: () => {
-          // A change that retired meanwhile waits for Check Again; its late answer is ignored.
+          // A change that retired meanwhile waits for Check again; its late answer is ignored.
           if (!settle()) return;
           if (change === "delete") onDeleted?.();
           updateCommentEdit(key, (stored) => changeMade(stored, requestId));

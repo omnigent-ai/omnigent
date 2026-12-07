@@ -319,7 +319,7 @@ main { padding: 16px 18px 40px; max-width: 1180px; margin: 0 auto; }
 .sugg .actions { margin-top: auto; padding-top: 6px; }
 .group-title { margin: 22px 0 10px; font-size: 13px; color: var(--text-2); text-transform: uppercase; letter-spacing: 0.05em; }
 .stepper { display: flex; gap: 0; margin: 12px 0 16px; }
-.step { flex: 1; padding: 8px 10px; border-bottom: 3px solid var(--border); color: var(--muted); font-size: 13px; }
+.step { flex: 1; padding: 8px 10px; border-bottom: 3px solid var(--border); color: var(--text-2); font-size: 13px; }
 .step.done { border-color: var(--accent); color: var(--text-2); }
 .step.current { border-color: var(--accent); color: var(--text); font-weight: 600; }
 .step.failed { border-color: var(--crit); color: var(--crit-ink); font-weight: 600; }
@@ -643,6 +643,15 @@ const PAGE_SCRIPT = `
   function samePreStartBinding(key, binding, w) {
     return sameRecordBinding(binding, w, key === "eval" ? null : w && w.value.plan ? w.value.plan.revision ?? null : null);
   }
+  // A pre-start request's error applies only while the watch is still at a stage that request acts on.
+  // An unresolved request keeps its error, because its retry may still be needed.
+  const PRE_START_STAGES = { eval: ["new", "not_feasible", "evaluating"], rev: ["planned"], go: ["planned"] };
+  function clearStalePreStartErrors(w) {
+    const stage = w ? w.value.stage : null;
+    for (const key of Object.keys(PRE_START_STAGES)) {
+      if (errs.has(key) && !unresolved.has(key) && !PRE_START_STAGES[key].includes(stage)) errs.delete(key);
+    }
+  }
   function invalidatePreStartRetries(watches) {
     const current = newestWatch(watches);
     for (const key of ["eval", "rev", "go"]) {
@@ -732,6 +741,7 @@ const PAGE_SCRIPT = `
   function errLine(key) {
     const e = errs.get(key);
     if (!e) return null;
+    if (e.neutral) return h("p", { class: "sub small-text", role: "status" }, e.message);
     const blocked = e.retry && ["eval", "rev", "go"].includes(key) ? preStartRetryBlock(key) : "";
     return h("p", { class: "error", role: "alert" }, e.message + " ",
       e.retry ? h("button", { type: "button", class: "link", disabled: !!blocked, onclick: () => e.retry() }, "Retry") : null,
@@ -816,6 +826,19 @@ const PAGE_SCRIPT = `
     return null;
   }
   const planWaiting = (w) => !!w && w.value.stage === "planned" && !workingAction() && !busy.has("go") && !busy.has("rev") && unresolved.size === 0;
+  // Both edges count as inside. Safe integers are exact in binary, so they are compared as they are.
+  // Fractions such as 1.5 ± 0.3 are a few ulps off, so they get an allowance of a few ulps of the
+  // largest operand; operands near overflow are halved first, so the difference cannot overflow.
+  const withinBand = (value, center, half) => {
+    if ([value, center, half].every(Number.isSafeInteger)) return Math.abs(value - center) <= half;
+    const largest = Math.max(Math.abs(value), Math.abs(center), Math.abs(half));
+    const slack = 2 * Number.EPSILON * largest;
+    return largest < Number.MAX_VALUE / 4
+      ? Math.abs(value - center) <= half + slack
+      : Math.abs(value / 2 - center / 2) <= half / 2 + slack / 2;
+  };
+  // The finite edges of the band: an edge that overflows is not drawn or listed.
+  const bandEdgesOf = (st) => (isNum(st.target) && isNum(st.tolerance) ? [st.target - st.tolerance, st.target + st.tolerance] : []).filter(isNum);
   function stats(w) {
     const s = primaryOf(w);
     const metric = (w && w.value.metric) || {};
@@ -828,7 +851,7 @@ const PAGE_SCRIPT = `
     const latest = pts.length ? pts[pts.length - 1].value : null;
     const previous = pts.length > 1 ? pts[pts.length - 2].value : null;
     let inBand = null;
-    if (isNum(latest) && isNum(target)) inBand = !isNum(tolerance) || Math.abs(latest - target) <= tolerance;
+    if (isNum(latest) && isNum(target)) inBand = !isNum(tolerance) || withinBand(latest, target, tolerance);
     return { series: s, dir, unit, pts, target, tolerance, latest, previous, inBand, name: v.name || metric.name || "Metric" };
   }
   function openChanges(w) {
@@ -872,6 +895,7 @@ const PAGE_SCRIPT = `
     if (!ui.demo && !loaded.__first) content = [h("p", { class: "muted" }, h("span", { class: "spinner" }), " Loading…")];
     else {
       const w = theWatch();
+      if (!ui.demo) clearStalePreStartErrors(w);
       content = [ui.demo ? demoBanner() : null, w ? renderWatch(w) : renderPick()];
     }
     main.replaceChildren();
@@ -1284,7 +1308,6 @@ const PAGE_SCRIPT = `
         h("span", { class: "sub small-text" }, "Latest " + fmt(st.latest, st.unit)),
         h("button", { type: "button", class: "small", "aria-pressed": ui.open[tableKey] ? "true" : "false", onclick: () => { ui.open[tableKey] = !ui.open[tableKey]; scheduleRender(); } }, ui.open[tableKey] ? "Chart" : "Table")));
     if (!st.pts.length) return h("div", Object.assign({ class: "card" }, refAttrs("series", s, st.name || "metric")), head, h("p", { class: "muted" }, "No passes yet."));
-    const bandEdge = isNum(st.target) && isNum(st.tolerance) ? (st.dir === "higher" ? st.target - st.tolerance : st.target + st.tolerance) : null;
     let body;
     if (ui.open[tableKey]) body = pointsTable(st, w);
     else {
@@ -1293,7 +1316,7 @@ const PAGE_SCRIPT = `
         h("div", { class: "legend", "aria-hidden": "true" },
           h("span", {}, swatchDot(false), "Pass"),
           isNum(st.target) ? h("span", {}, swatchLine("var(--ref)", "1 3"), "Target (objective)") : null,
-          isNum(bandEdge) ? h("span", {}, swatchLine("var(--ref)", "1 3"), "Threshold (band edge)") : null),
+          bandEdgesOf(st).length ? h("span", {}, swatchLine("var(--ref)", "1 3"), "Threshold (band edge)") : null),
         h("div", { class: "chart-box", "data-chart": s.id, role: "img",
           "aria-label": st.name + ": " + st.pts.length + " passes, latest " + fmt(st.latest, st.unit) + (isNum(st.target) ? ", objective " + fmt(st.target, st.unit) : "") }),
       ];
@@ -1331,8 +1354,9 @@ const PAGE_SCRIPT = `
     const m = { l: 56, r: 74, t: 12, b: 26 };
     const pw = W - m.l - m.r, ph = H - m.t - m.b;
     const target = st.target;
-    const bandEdge = isNum(target) && isNum(st.tolerance) ? (st.dir === "higher" ? target - st.tolerance : target + st.tolerance) : null;
-    const vals = pts.map((p) => p.value).concat([target, bandEdge].filter(isNum));
+    // The plan's band is two-sided: target ± tolerance, so both edges are drawn.
+    const bandEdges = bandEdgesOf(st);
+    const vals = pts.map((p) => p.value).concat([target].concat(bandEdges).filter(isNum));
     const { lo, hi, scale } = chartHelpers.metricChartBounds(vals);
     const ticks = chartHelpers.niceTicks(lo, hi, 5).filter((t) => t >= lo && t <= hi && isNum(t * scale));
     const x = (i) => (pts.length <= 1 ? m.l + pw / 2 : m.l + (i * pw) / (pts.length - 1));
@@ -1344,9 +1368,25 @@ const PAGE_SCRIPT = `
       svg += '<text x="' + (m.l - 8) + '" y="' + (yScaled(t) + 4) + '" text-anchor="end" font-size="11" fill="var(--text-2)">' + esc(fmt(t * scale)) + "</text>";
     }
     svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + (H - m.b) + '" y2="' + (H - m.b) + '" stroke="var(--border)" stroke-width="1"/>';
-    const refs = chartHelpers.metricChartReferences({ target: target, threshold: bandEdge });
+    const refs = chartHelpers.metricChartReferences({ target: target });
+    for (const edge of bandEdges) refs.push({ v: edge, label: "Threshold", dash: "1 3" });
     const ly = refs.map((r) => y(r.v));
-    if (ly.length === 2 && Math.abs(ly[0] - ly[1]) < 26) { const mid = (ly[0] + ly[1]) / 2; const up = ly[0] <= ly[1] ? 0 : 1; ly[up] = mid - 13; ly[1 - up] = mid + 13; }
+    // Labels closer than 26 px form a cluster, spread 26 px apart around the cluster's middle.
+    const byHeight = refs.map((_, i) => i).sort((a, b) => ly[a] - ly[b]);
+    for (let start = 0; start < byHeight.length; ) {
+      let end = start + 1;
+      while (end < byHeight.length && ly[byHeight[end]] - ly[byHeight[end - 1]] < 26) end++;
+      const members = byHeight.slice(start, end);
+      if (members.length > 1) {
+        const mid = members.reduce((sum, i) => sum + ly[i], 0) / members.length;
+        members.forEach((i, k) => { ly[i] = mid + (k - (members.length - 1) / 2) * 26; });
+        // Keep the cluster's labels, and their values below them, inside the chart's height.
+        const lowest = Math.min(...members.map((i) => ly[i])), highest = Math.max(...members.map((i) => ly[i]));
+        const shift = lowest < 12 ? 12 - lowest : highest > H - 12 ? H - 12 - highest : 0;
+        for (const i of members) ly[i] += shift;
+      }
+      start = end;
+    }
     refs.forEach((r, i) => {
       svg += '<line x1="' + m.l + '" x2="' + (W - m.r) + '" y1="' + y(r.v) + '" y2="' + y(r.v) + '" stroke="var(--ref)" stroke-width="1.5" stroke-dasharray="' + r.dash + '"/>';
       svg += '<text x="' + (W - m.r + 6) + '" y="' + (ly[i] - 1) + '" font-size="11" fill="var(--text-2)">' + r.label + "</text>";
@@ -1376,12 +1416,14 @@ const PAGE_SCRIPT = `
       const p = pts[i];
       xh.setAttribute("x1", x(i)); xh.setAttribute("x2", x(i)); xh.setAttribute("visibility", "visible");
       const ch = p.change_id && store.changes.get(p.change_id);
-      tip.replaceChildren(
+      // replaceChildren stringifies null, so empty parts are dropped here.
+      tip.replaceChildren(...[
         h("div", { class: "muted" }, "Pass #" + (i + 1) + (p.at ? " · " + when(p.at) : "") + (p.env ? " · " + p.env : "")),
         h("div", { class: "tv" }, fmt(p.value, st.unit)),
         isNum(target) ? h("div", { class: "sub" }, "Objective " + fmt(target, st.unit)) : null,
         ch ? h("div", { style: "margin-top:4px" }, ch.value.title) : p.label ? h("div", { style: "margin-top:4px" }, p.label) : null,
-        p.note ? h("div", { class: "muted" }, p.note) : null);
+        p.note ? h("div", { class: "muted" }, p.note) : null,
+      ].filter(Boolean));
       tip.style.display = "block";
       const tw = tip.offsetWidth;
       let left = x(i) + 12;

@@ -19,6 +19,9 @@ const drafts = createWindowDrafts({ namespace: "factory-tickets", schema: z.stri
 const unstored = new Map<string, { text: string; early: boolean; exact?: boolean }>();
 /** Early text added after a saved draft, by key, so sending it can still leave the saved draft. */
 const joinedEarly = new Map<string, { saved: string; added: string; joined: string }>();
+/** Early values sent before sign-in settled, by key; the stored draft each replaced goes once it
+ * does, unless it's stored again first. */
+const sentBeforeSettling = new Set<string>();
 const listeners = new Set<() => void>();
 /** Counts drops, so a writer made before one can tell its drafts went. */
 let drops = 0;
@@ -26,7 +29,9 @@ let drops = 0;
 const droppedAt = new Map<string, number>();
 
 /** Fields that hold one value, where early text replaces the saved draft instead of joining it. */
-const SINGLE_VALUE_FIELDS: ReadonlySet<string> = new Set(["pullRequestUrl"]);
+const SINGLE_VALUE_FIELDS: ReadonlySet<string> = new Set([
+  "pullRequestUrl",
+] satisfies FactoryDraftField[]);
 
 /** A ticket's comment or PR URL, or a new ticket's title or description. */
 export type FactoryDraftField = "comment" | "title" | "description" | "pullRequestUrl";
@@ -88,6 +93,7 @@ function removeDraft(key: string, known: boolean) {
 /** Keep *text* under *key*; blank text is shown but not kept, and "" removes the draft. */
 function save(key: string, text: string, known: boolean) {
   if (text === "") return removeDraft(key, known);
+  if (known) keepNewerWrite(key);
   const blank = text.trim() === "";
   // Blank text kept as written by useFactoryDraftValue still stops being kept once written here.
   const keptBlank = blank && unstored.get(key)?.exact === true;
@@ -110,6 +116,7 @@ function storedValue(key: string): string | null {
 /** Keep *value* under *key* exactly as written, "" included; null removes the draft. */
 function saveValue(key: string, value: string | null, known: boolean) {
   if (value === null) return removeDraft(key, known);
+  if (known) keepNewerWrite(key);
   // Blank text the plain hook only showed is now kept as written.
   const shown = unstored.get(key);
   if (valueOf(key, known) === value && (!shown || shown.exact)) return;
@@ -134,9 +141,9 @@ function settleOnceSignedIn() {
   });
 }
 
-/** Stop listening once no early text is left, settled, cleared or dropped. */
+/** Stop listening once no early text or sent value is left to settle. */
 function stopSettlingIfDone() {
-  if (!stopAwaitingSettle) return;
+  if (!stopAwaitingSettle || sentBeforeSettling.size > 0) return;
   for (const { early } of unstored.values()) if (early) return;
   stopAwaitingSettle();
   stopAwaitingSettle = null;
@@ -150,6 +157,14 @@ function stopSettlingIfDone() {
 function settleEarlyText() {
   const owner = draftOwner();
   let moved = false;
+  // Stored drafts that sent values replaced go first; early text typed since takes their place.
+  for (const key of sentBeforeSettling) {
+    const target = settledKey(key, owner);
+    if (!target) continue;
+    sentBeforeSettling.delete(key);
+    drafts.save(target, null);
+    moved = true;
+  }
   for (const [key, { text, early, exact }] of unstored) {
     const scope = scopeOf(key);
     if (!early || !scope) continue;
@@ -175,7 +190,25 @@ function settleEarlyText() {
     }
     moved = true;
   }
+  stopSettlingIfDone();
   if (moved) changed();
+}
+
+/** Where early text under *key* goes once sign-in settles as *owner*, or null if it waits. */
+function settledKey(key: string, owner: string): string | null {
+  const scope = scopeOf(key);
+  if (!scope || (scope[0] !== owner && scope[0] !== SIGNED_OUT_DRAFT_OWNER)) return null;
+  return keyOf(owner, scope[1], scope[2], scope[3]);
+}
+
+/** A stored write to *key*, even of its current text, is newer than any early value sent. */
+function keepNewerWrite(key: string) {
+  const owner = scopeOf(key)?.[0];
+  if (owner === undefined) return;
+  for (const sent of sentBeforeSettling) {
+    if (settledKey(sent, owner) === key) sentBeforeSettling.delete(sent);
+  }
+  stopSettlingIfDone();
 }
 
 /** A field's text as the server gets it: titles and comments trimmed, descriptions as written. */
@@ -262,20 +295,35 @@ export function clearSentFactoryDrafts(
   const left = Object.entries(sent).map(([field, text]) => {
     const key = keyOf(owner, projectId, ticketId, field);
     const current = textOf(key, known);
-    if (asSent(field, current) === asSent(field, text)) return { key, rest: "" };
+    if (asSent(field, current) === asSent(field, text)) return { key, field, rest: "" };
     // A field sent blank before sign-in settled only hid the saved draft, which stays as is.
-    if (sentEarly && !text.trim()) return { key, rest: null };
+    if (sentEarly && !text.trim()) return { key, field, rest: null };
     const join = sentEarly ? joinedEarly.get(key) : undefined;
     const sentJoined =
       join?.joined === current && asSent(field, join.added) === asSent(field, text);
-    return sentJoined ? { key, rest: join.saved } : null;
+    return sentJoined ? { key, field, rest: join.saved } : null;
   });
   if (left.every((field) => field !== null)) {
-    for (const { key, rest } of left) {
+    for (const { key, field, rest } of left) {
       joinedEarly.delete(key);
-      if (rest !== null) save(key, rest, known);
+      if (rest === null) continue;
+      // Sent in place of a saved link or edit, which mustn't come back once sign-in settles.
+      const replaced = !known && replacesSaved(key, field);
+      save(key, rest, known);
+      if (replaced) {
+        sentBeforeSettling.add(key);
+        settleOnceSignedIn();
+      }
     }
   }
+}
+
+/** Whether sending early text under *key* supersedes the saved draft it would settle over. */
+function replacesSaved(key: string, field: string) {
+  const shown = unstored.get(key);
+  if (shown?.early !== true) return false;
+  // A value written whole, even a cleared one, or a link; other text joins the saved draft.
+  return shown.exact === true || (SINGLE_VALUE_FIELDS.has(field) && shown.text.trim() !== "");
 }
 
 /** Drop *owner*'s drafts for *projectId*, or for one of its tickets. */
@@ -297,6 +345,7 @@ export function dropFactoryDrafts(projectId: string, ticketId?: string, owner = 
   };
   for (const { key } of drafts.loadAll()) if (matches(key)) drafts.save(key, null);
   for (const [key, { early }] of unstored) if (matches(key, early)) unstored.delete(key);
+  // Sent values stay marked: removing a draft dropped here once sign-in settles changes nothing.
   stopSettlingIfDone();
   for (const key of joinedEarly.keys()) if (matches(key)) joinedEarly.delete(key);
   changed();
@@ -349,6 +398,7 @@ export function clearFactoryDraftsForTests() {
   drafts.clearForTests();
   unstored.clear();
   joinedEarly.clear();
+  sentBeforeSettling.clear();
   refusedBeforeSignIn.length = 0;
   stopAwaitingSignIn?.();
   stopAwaitingSignIn = null;

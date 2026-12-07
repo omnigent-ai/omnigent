@@ -38,7 +38,6 @@ from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, UnifiedAuthPro
 from omnigent.server.feature_flags import (
     Feature,
     FeatureFlags,
-    factory_enabled,
     resolve_feature_flags,
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -530,83 +529,96 @@ class _PilotOnlyFlags(FeatureFlags):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("flags", "started"),
-    [
-        (resolve_feature_flags({"OMNIGENT_FEATURES": ""}), False),
-        (_PilotOnlyFlags(), False),
-        (resolve_feature_flags({"OMNIGENT_FEATURES": "factory"}), True),
-    ],
-    ids=["flag-off", "per-user-flag", "deployment-wide"],
-)
-async def test_beta_retention_starts_only_where_factory_is_on_deployment_wide(
-    db_uri: str, flags: FeatureFlags, started: bool
-) -> None:
-    runtime = FactoryRuntime(
-        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
-    )
-    task = runtime.start_beta_retention(enabled=lambda: factory_enabled(flags))
-    assert (task is not None) is started and runtime._stores == {}
-    if task is not None:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("features", "started"), [("", False), ("factory", True), ("pilot", True)]
-)
+@pytest.mark.parametrize("features", ["", "factory", "pilot", "background-closed"])
 async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
-    runtime_init: None, db_uri: str, tmp_path: Path, features: str, started: bool
+    runtime_init: None, db_uri: str, tmp_path: Path, features: str
 ) -> None:
-    app = _app(db_uri, tmp_path, "" if features == "pilot" else features)
+    from omnigent.server import session_hooks
+
+    app = _app(
+        db_uri,
+        tmp_path,
+        "" if features == "pilot" else "factory" if features == "background-closed" else features,
+    )
     if features == "pilot":
         app.state.feature_flags = _PilotOnlyFlags()
         app.state.factory_background_gate = lambda: True
+    elif features == "background-closed":
+        app.state.factory_background_gate = lambda: False
     async with app.router.lifespan_context(app):
         task = app.state.factory_retention_task
-        assert (task is not None) is started
-    assert task is None or task.done()
+        assert task is not None and not task.done()
+        assert app.state.factory in session_hooks._hooks
+    assert task.cancelled()
+    assert app.state.factory not in session_hooks._hooks
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("opens_later", [False, True], ids=["closed", "opens-later"])
 async def test_retention_asks_the_gate_before_each_run(
-    db_uri: str, monkeypatch: pytest.MonkeyPatch
+    db_uri: str, beta_doc_kind: str, opens_later: bool
 ) -> None:
-    from omnigent.factory.beta import workers
+    # Real worker effects catch a startup-only gate that looks safe in loop-only tests.
+    from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 
-    runs: list[str] = []
-    gate_checked, swept = asyncio.Event(), asyncio.Event()
-    loop = asyncio.get_running_loop()
-    gate = {"on": False}
-
-    def enabled() -> bool:
-        loop.call_soon_threadsafe(gate_checked.set)
-        return gate["on"]
-
-    def sweep(store: Any, holder: str) -> int:
-        runs.append("sweep")
-        loop.call_soon_threadsafe(swept.set)
-        return 0
-
-    monkeypatch.setattr(workers, "run_purge", lambda store, holder: runs.append("purge") or 0)
-    monkeypatch.setattr(workers, "run_sweep", sweep)
+    expired, orphan = uuid.uuid4().hex, uuid.uuid4().hex
+    # Only purge can remove the live project's expired document; sweep owns the orphan.
+    SqlAlchemyProjectStore(db_uri).create(expired, "Live retention project", None)
+    store = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True)
+    for project in (expired, orphan):
+        assert store.put_doc(project, beta_doc_kind, "k", {"v": 1})
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlBetaFactoryDoc)
+            .where(SqlBetaFactoryDoc.project_id == expired)
+            .values(expires_day=0)
+        )
+    store.close()
     runtime = FactoryRuntime(
         db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
     )
-    task = asyncio.create_task(runtime.run_beta_retention(enabled=enabled, interval_seconds=0.01))
+    closed_ticks, pass_finished = asyncio.Event(), asyncio.Event()
+    gate_open, ran, checks = False, False, 0
+
+    def enabled() -> bool:
+        nonlocal checks, ran
+        checks += 1
+        if checks >= 3:
+            closed_ticks.set()
+        if gate_open and not ran:
+            ran = True
+            return True
+        if ran:
+            pass_finished.set()
+        return False
+
+    task = runtime.start_beta_retention(enabled=enabled, interval_seconds=0.01)
     try:
-        await asyncio.wait_for(gate_checked.wait(), 2)
-        assert runs == [] and runtime._stores == {}
-        gate["on"] = True
-        await asyncio.wait_for(swept.wait(), 2)
+        assert task is not None
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            await asyncio.wait_for(closed_ticks.wait(), 5)
+            assert statements == [] and runtime._stores == {} and not ran
+            if opens_later:
+                gate_open = True
+                await asyncio.wait_for(pass_finished.wait(), 5)
+                assert any("beta_factory_docs" in sql for sql in statements)
     finally:
-        task.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await task
+        if task is not None:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
         runtime.close()
-    assert runs[:2] == ["purge", "sweep"]
+    with get_or_create_engine(db_uri).connect() as connection:
+        remaining = connection.scalar(
+            sa.select(sa.func.count())
+            .select_from(SqlBetaFactoryDoc)
+            .where(
+                SqlBetaFactoryDoc.project_id.in_([expired, orphan]),
+                SqlBetaFactoryDoc.kind == kinds.DOC_KINDS[beta_doc_kind].code,
+            )
+        )
+    assert remaining == (0 if opens_later else 2)
+    assert task is not None and task.cancelled()
 
 
 @pytest.mark.asyncio
