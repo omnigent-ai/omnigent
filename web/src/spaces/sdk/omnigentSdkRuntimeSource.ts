@@ -1195,7 +1195,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       if (restoreFocusTimer !== null) clearTimeout(restoreFocusTimer);
       restoreFocusTimer = setTimeout(function () {
         restoreFocusTimer = null;
-        // Leave focus alone once the viewer has moved it somewhere else, or the client is gone.
+        // Leave focus alone once the viewer has moved it inside the space, or the client is gone.
         var active = document.activeElement;
         var stillWhereSheetLeftIt = !active || active === document.body || active === shown.trigger;
         if (disposed || !stillWhereSheetLeftIt) return;

@@ -418,6 +418,8 @@ function elicitationKey(raw: Record<string, unknown>): string {
 
 // How long a read of the sessions waiting for input waits for their prompts' kinds to load.
 const PENDING_INPUT_KINDS_WAIT_MS = 5_000;
+// How long the space gets to re-render the control that opened an answer sheet before focus returns.
+const PENDING_INPUT_FOCUS_RETURN_MS = 100;
 
 interface FrameMount {
   frameId: string;
@@ -793,11 +795,18 @@ export function SpaceFrame({
       setShownPendingInput(null);
       // Answered only once the server's count says so: a failed answer still waits, and a session
       // no longer loaded may still wait.
-      bridgeRef.current?.pendingInputClosed(
-        shown.token,
-        sessionState(shown.sessionId, { confirmed: true }) === "answered",
-        returnFocus,
-      );
+      const answered = sessionState(shown.sessionId, { confirmed: true }) === "answered";
+      if (!returnFocus) {
+        bridgeRef.current?.pendingInputClosed(shown.token, answered);
+        return;
+      }
+      // The space may re-render the control that opened the sheet, so the return waits for that to
+      // settle. It goes ahead only while the viewer's focus is still in the space's frame.
+      window.setTimeout(() => {
+        const spaceFrame = frameHostRef.current?.querySelector("iframe");
+        const focusStillInSpace = spaceFrame != null && document.activeElement === spaceFrame;
+        bridgeRef.current?.pendingInputClosed(shown.token, answered, focusStillInSpace);
+      }, PENDING_INPUT_FOCUS_RETURN_MS);
     },
     [sessionState],
   );

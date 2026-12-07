@@ -363,8 +363,11 @@ export function useResizablePanel(
       "aria-orientation": "vertical" as const,
       "aria-label": bounds?.label ?? "Resize panel",
       "aria-valuemin": Math.round(minimum),
-      // Unbounded outside a window, so there is no finite maximum to report.
-      "aria-valuemax": Number.isFinite(maximum) ? Math.round(maximum) : undefined,
+      // Unbounded outside a window, so there is no finite maximum to report. A minimum above the
+      // window's maximum wins the clamp, so the reported maximum is raised to match it.
+      "aria-valuemax": Number.isFinite(maximum)
+        ? Math.round(Math.max(maximum, minimum))
+        : undefined,
       "aria-valuenow": Math.round(resolvedWidth),
       tabIndex: 0,
     },

@@ -360,16 +360,7 @@ describe("SpacePendingInputPopover", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
     fireEvent.pointerDown(document.body);
 
-    expect(onClose).toHaveBeenCalledTimes(3);
-  });
-
-  it("asks for focus back on Escape and Close, but not after a click outside", () => {
-    const { onClose } = renderPopover(items(conversation(), ["eli_1", "Deploy to staging?"]));
-
-    fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
-    fireEvent.click(screen.getByRole("button", { name: "Close" }));
-    fireEvent.pointerDown(document.body);
-
+    // Escape and Close ask for focus back; a click outside leaves it where the viewer put it.
     expect(onClose.mock.calls).toEqual([[true], [true], [false]]);
   });
 

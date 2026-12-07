@@ -264,4 +264,17 @@ describe("useResizablePanel separator", () => {
     expect(Number(min)).toBeLessThanOrEqual(Number(now));
     expect(Number(now)).toBeLessThanOrEqual(Number(max));
   });
+
+  it("keeps the reported range ordered when the window is narrower than the minimum", () => {
+    setInnerWidth(600);
+    const { result } = renderHook(() => useResizablePanel(true, 50, 720, "pushPanelWidthPx"));
+    const {
+      "aria-valuemin": min,
+      "aria-valuenow": now,
+      "aria-valuemax": max,
+    } = result.current.handleProps;
+
+    expect(Number(min)).toBeLessThanOrEqual(Number(now));
+    expect(Number(now)).toBeLessThanOrEqual(Number(max));
+  });
 });
