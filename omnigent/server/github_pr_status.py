@@ -129,7 +129,7 @@ def _client_fetch(client: httpx.AsyncClient, token: str | None) -> Fetch:
         async with reads:
             # Checked as each read starts, so reads queued behind a refused one don't go out.
             if public and time.time() < _public_paused_until:
-                return None
+                raise GitHubReadError(path, reason="rate_limited")
             try:
                 response = await client.get(path, headers=headers)
             except httpx.TimeoutException as exc:
@@ -156,7 +156,13 @@ def _client_fetch(client: httpx.AsyncClient, token: str | None) -> Fetch:
 
 def _json(response: httpx.Response | None, path: str) -> Any:
     if response is None or response.status_code != 200:
-        raise GitHubReadError(path)
+        reason = "provider_error"
+        if response is not None:
+            if _rate_limited(response):
+                reason = "rate_limited"
+            elif response.status_code in (401, 403, 404):
+                reason = "inaccessible"
+        raise GitHubReadError(path, reason=reason)
     try:
         return response.json()
     except ValueError as exc:
@@ -267,9 +273,11 @@ async def _status(
     for key, (expires, _) in _cache.items():
         if expires <= current:
             _cache.pop(key, None)
-    # Failures are cached too, so an unreachable GitHub isn't asked again on every view.
-    ttl = PUBLIC_CACHE_TTL_S if scope == PUBLIC_SCOPE else CACHE_TTL_S
-    _cache[(scope, url)] = (current + ttl, status)
+    if status is not None and (
+        status.get("availability") != "unavailable" or status.get("reason") == "inaccessible"
+    ):
+        ttl = PUBLIC_CACHE_TTL_S if scope == PUBLIC_SCOPE else CACHE_TTL_S
+        _cache[(scope, url)] = (current + ttl, status)
     return status
 
 
@@ -285,8 +293,9 @@ async def pull_request_statuses(
 ) -> list[dict[str, Any]]:
     """The live status or unavailability of each GitHub PR at *urls*, in order.
 
-    Each status is cached under *scope*: :data:`CACHE_TTL_S` for an account's reads,
-    :data:`PUBLIC_CACHE_TTL_S` for reads without credentials. Reads still going at
+    Successful and inaccessible statuses are cached under *scope*:
+    :data:`CACHE_TTL_S` for an account's reads, :data:`PUBLIC_CACHE_TTL_S` for reads
+    without credentials. Transient failures remain uncached. Reads still going at
     *deadline_s* stop uncached and report that they timed out.
 
     :param urls: Canonical ``https://github.com/<owner>/<repo>/pull/<n>`` URLs; others

@@ -123,24 +123,30 @@ async def test_unreadable_ci_is_reported_as_unsupported() -> None:
     assert status["checks"]["partial"] is True
 
 
-async def test_unreachable_github_reports_unavailable_and_is_cached() -> None:
-    calls, fetch = _reader({})
+async def test_inaccessible_github_is_cached_until_each_scopes_ttl() -> None:
+    calls: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        calls.append(request.url.path)
+        return httpx.Response(404)
+
+    transport = httpx.MockTransport(handler)
     clock = [100.0]
-    unavailable = {"url": URL, "availability": "unavailable", "reason": "provider_error"}
-    assert await _one(fetch=fetch, now=lambda: clock[0]) == unavailable
-    assert await _one(fetch=fetch, now=lambda: clock[0]) == unavailable
-    assert calls == [PR_PATH]
+    unavailable = {"url": URL, "availability": "unavailable", "reason": "inaccessible"}
+    assert await _one(transport=transport, now=lambda: clock[0]) == unavailable
+    assert await _one(transport=transport, now=lambda: clock[0]) == unavailable
+    assert calls == [f"/{PR_PATH}"]
     # An account's reads go stale sooner than the shared ones made without credentials.
     clock[0] += github_pr_status.CACHE_TTL_S + 1
-    await _one(fetch=fetch, now=lambda: clock[0])
-    assert calls == [PR_PATH]
-    await _one(scope="user:alice", fetch=fetch, now=lambda: clock[0])
+    await _one(transport=transport, now=lambda: clock[0])
+    assert calls == [f"/{PR_PATH}"]
+    await _one(scope="user:alice", transport=transport, now=lambda: clock[0])
     clock[0] += github_pr_status.CACHE_TTL_S + 1
-    await _one(scope="user:alice", fetch=fetch, now=lambda: clock[0])
-    assert calls == [PR_PATH, PR_PATH, PR_PATH]
+    await _one(scope="user:alice", transport=transport, now=lambda: clock[0])
+    assert calls == [f"/{PR_PATH}"] * 3
     clock[0] += github_pr_status.PUBLIC_CACHE_TTL_S
-    await _one(fetch=fetch, now=lambda: clock[0])
-    assert calls == [PR_PATH, PR_PATH, PR_PATH, PR_PATH]
+    await _one(transport=transport, now=lambda: clock[0])
+    assert calls == [f"/{PR_PATH}"] * 4
 
 
 async def test_only_github_pr_urls_are_read() -> None:
@@ -186,7 +192,7 @@ async def test_reads_past_the_deadline_stop_uncached_and_the_finished_ones_show(
         "reason": "timeout",
     }
     assert stopped.is_set()
-    # Unlike a failed read, a stopped one isn't cached: the next view reads it again.
+    # A stopped read isn't cached: the next view reads it again.
     hang = False
     statuses = await github_pr_status.pull_request_statuses(
         [URL, slow_url], scope=PUBLIC, fetch=fetch
@@ -334,11 +340,11 @@ async def test_a_spent_public_allowance_pauses_public_reads_until_it_resets() ->
     )
     # Reads queued behind the refused ones don't go out, and later views send none.
     assert [status["url"] for status in statuses] == urls
-    assert all(status["availability"] == "unavailable" for status in statuses)
+    assert all(status["reason"] == "rate_limited" for status in statuses)
     assert len(seen) <= github_pr_status._CONCURRENT_READS
     sent = len(seen)
     other = "https://github.com/example/other/pull/1"
-    assert (await _one(other, transport=_github(handler)) or {})["availability"] == "unavailable"
+    assert (await _one(other, transport=_github(handler)) or {})["reason"] == "rate_limited"
     assert len(seen) == sent
 
 

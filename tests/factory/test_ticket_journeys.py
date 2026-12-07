@@ -1202,7 +1202,23 @@ async def test_list_card_session_facts_follow_live_read_access(
     }
 
 
-@pytest.mark.parametrize("github_reply", ["success", "timeout", "error", "batch_error"])
+@pytest.mark.parametrize(
+    "github_reply",
+    [
+        "success",
+        "timeout",
+        "error",
+        "batch_error",
+        "unauthorized",
+        "forbidden",
+        "not_found",
+        "rate_limited",
+        "primary_rate_limited",
+        "secondary_rate_limited",
+        "retry_timeout",
+        "retry_error",
+    ],
+)
 async def test_linked_status_dispatch_keeps_public_gitlab_reads_isolated(
     board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, github_reply: str
 ) -> None:
@@ -1242,16 +1258,29 @@ async def test_linked_status_dispatch_keeps_public_gitlab_reads_isolated(
         outputs=[{"type": "pull_request", "url": url} for url in urls],
     )
 
+    recovered = False
+
     def reply(request: httpx.Request) -> httpx.Response:
         assert request.url.host != "unknown.example.test"
         if request.url.host == "api.github.com":
             assert request.headers.get("authorization") in ("Bearer caller-github-token", None)
-            if github_reply == "timeout":
+            failure = github_reply.removeprefix("retry_") if not recovered else "success"
+            if failure == "timeout":
                 raise httpx.ReadTimeout("unavailable")
-            if github_reply == "error":
+            if failure == "error":
                 return httpx.Response(503)
-            if github_reply == "batch_error":
+            if failure == "batch_error":
                 raise RuntimeError("provider batch failed")
+            if failure in ("unauthorized", "forbidden", "not_found"):
+                return httpx.Response(
+                    {"unauthorized": 401, "forbidden": 403, "not_found": 404}[failure]
+                )
+            if failure == "rate_limited":
+                return httpx.Response(429, headers={"retry-after": "60"})
+            if failure == "primary_rate_limited":
+                return httpx.Response(403, headers={"x-ratelimit-remaining": "0"})
+            if failure == "secondary_rate_limited":
+                return httpx.Response(403, headers={"retry-after": "60"})
             return httpx.Response(200, json={"state": "closed", "merged_at": "today"})
         assert "authorization" not in request.headers and "private-token" not in request.headers
         number = int(request.url.path.rsplit("/", 1)[1])
@@ -1299,7 +1328,15 @@ async def test_linked_status_dispatch_keeps_public_gitlab_reads_isolated(
             assert by_url[urls[9]] == {
                 "url": urls[9],
                 "availability": "unavailable",
-                "reason": "timeout" if github_reply == "timeout" else "provider_error",
+                "reason": (
+                    "timeout"
+                    if github_reply in ("timeout", "retry_timeout")
+                    else "inaccessible"
+                    if github_reply in ("unauthorized", "forbidden", "not_found")
+                    else "rate_limited"
+                    if "rate_limited" in github_reply
+                    else "provider_error"
+                ),
             }
         await call("GET", ticket + "/pull-requests/status", user=AS_BOB, status=404)
         await call(
@@ -1307,6 +1344,11 @@ async def test_linked_status_dispatch_keeps_public_gitlab_reads_isolated(
         )
         _share(db_uri, board.project, LEVEL_READ)
         assert (await call("GET", ticket + "/pull-requests/status", user=AS_BOB))["data"] == data
+        if github_reply.startswith("retry_"):
+            recovered = True
+            for viewer in ({}, {"user": AS_BOB}):
+                retried = (await call("GET", ticket + "/pull-requests/status", **viewer))["data"]
+                assert retried[0]["state"] == "MERGED"
 
 
 async def test_public_gitlab_pipeline_summary_and_retry_grid(
