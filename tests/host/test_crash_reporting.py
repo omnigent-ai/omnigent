@@ -19,6 +19,7 @@ import pytest
 
 from omnigent.host import crash_reporting as cr
 from omnigent.process_logging import LOG_TTY_FD_ENV_VAR
+from tests.budgets import budget
 
 
 def _events(caplog: pytest.LogCaptureFixture, name: str) -> list[logging.LogRecord]:
@@ -396,13 +397,15 @@ def test_wedged_flush_still_dies_by_signal_after_the_deadline(tmp_path: Path) ->
 
 
 _STARTUP_CHILD = """
-import functools, json, sys, time
+import functools, json, signal, sys, time
 from pathlib import Path
 import omnigent.git_credential_github as git_credential_github
 import omnigent.host.connect as connect
 import omnigent.process_logging as process_logging
 
 rows_path = sys.argv[1]
+# An inherited SIG_IGN would make the host skip its stop-signal handler.
+signal.signal(signal.SIGTERM, signal.SIG_DFL)
 
 def send(batch):
     with open(rows_path, "a") as f:
@@ -442,7 +445,7 @@ def test_stop_signal_during_startup_is_reported(tmp_path: Path) -> None:
             line = proc.stdout.readline()
         assert line.strip() == "ready"
         proc.send_signal(signal.SIGTERM)
-        proc.wait(timeout=10)
+        proc.wait(timeout=budget(10))
     finally:
         if proc.poll() is None:
             proc.kill()
