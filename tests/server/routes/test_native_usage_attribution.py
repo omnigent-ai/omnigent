@@ -220,6 +220,23 @@ def test_policy_cost_follows_the_reporters_stream(
     assert policy_costs == expected_policy_costs
 
 
+def test_policy_cost_ignores_a_reporter_figure_another_writer_superseded(db_uri: str) -> None:
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(title="claude", agent_id=_AGENT_ID)
+    _persist_native_cumulative_usage(
+        conv.id, {"cumulative_cost_usd": 30.0, "policy_cost_usd": 30.0}, store
+    )
+    # An older server raises enforcement without recording the reporter's figure.
+    store.set_session_usage(conv.id, {**_usage(store, conv.id), "policy_cost_usd": 46.0})
+
+    _persist_native_cumulative_usage(conv.id, {"cumulative_cost_usd": 45.0}, store)
+    assert _usage(store, conv.id)["policy_cost_usd"] == 46.0
+    _persist_native_cumulative_usage(
+        conv.id, {"cumulative_cost_usd": 60.0, "policy_cost_usd": 60.0}, store
+    )
+    assert _usage(store, conv.id)["policy_cost_usd"] == 60.0
+
+
 def test_per_model_cost_sums_across_model_switch(db_uri: str) -> None:
     store = SqlAlchemyConversationStore(db_uri)
     conv = store.create_conversation(title="switch", agent_id=_AGENT_ID)
