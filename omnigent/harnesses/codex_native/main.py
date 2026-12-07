@@ -1975,10 +1975,11 @@ async def _ensure_local_codex_resume_rollout(
     keeps the server transcript authoritative when a previous local rollout
     has diverged. Before fetching that transcript, we best-effort replay any
     proven-undelivered dead letters so successful recovery is reflected in the
-    same snapshot. The fetch pages newest-first and stops at the newest
-    compaction that resets the rollout baseline, so a long compacted session
-    does not page history the rebuilt rollout discards. If server history is
-    temporarily unavailable, a valid local
+    same snapshot. The fetch pages newest-first and stops once the window
+    holds the compaction snapshot the rollout builder keeps and every tool
+    output stored after it can be paired with its call, so a long compacted
+    session does not page history the rebuilt rollout discards. If server
+    history is temporarily unavailable, a valid local
     rollout remains a best-effort fallback. A successful server fetch wins even
     when its committed history is empty or shorter than the local file;
     local-only records are intentionally discarded.
@@ -2176,6 +2177,82 @@ def _is_rollout_resetting_compaction_item(item: _JsonObject) -> bool:
     return item.get("type") == "compaction" and isinstance(compacted, list) and bool(compacted)
 
 
+def _codex_tail_window_anchor(items: Sequence[_JsonObject]) -> tuple[int, _JsonObject] | None:
+    """
+    Return the newest compaction in *items* that the rollout builder keeps.
+
+    The builder drops items of interrupted response groups before it processes
+    compactions, so a snapshot whose response id is marked interrupted never
+    becomes the baseline. Such a snapshot must not bound a tail read either:
+    the anchor is the newest snapshot the builder would actually apply.
+
+    :param items: Flat API item dicts in fetch order (newest first).
+    :returns: ``(index, item)`` of the newest builder-kept snapshot compaction
+        in *items*, or ``None`` when the window holds none.
+    """
+    interrupted = {
+        response_id
+        for response_id in (
+            _session_item_response_id(item)
+            for item in items
+            if _is_interrupted_assistant_session_item(item)
+        )
+        if response_id is not None
+    }
+    for index, item in enumerate(items):
+        if _is_rollout_resetting_compaction_item(item):
+            response_id = _session_item_response_id(item)
+            if response_id is not None and response_id in interrupted:
+                continue
+            return index, item
+    return None
+
+
+def _codex_tail_window_is_self_contained(items: Sequence[_JsonObject]) -> bool:
+    """
+    Whether older pages cannot change the rollout rebuilt from *items*.
+
+    The window is self-contained when it holds a builder-kept snapshot
+    compaction and every function_call_output stored after that compaction
+    already has its call — either as an item in the window or inside the
+    snapshot itself. Synthesis carries such an open call into the
+    replacement history so the later output pairs; without the call the
+    output would be dropped as an orphan. Older pages are read until both
+    hold, so a fetch that stops rebuilds the same rollout as a full read.
+
+    :param items: Flat API item dicts in fetch order (newest first).
+    :returns: ``True`` when the window is sufficient for rollout synthesis.
+    """
+    anchor = _codex_tail_window_anchor(items)
+    if anchor is None:
+        return False
+    anchor_index, anchor_item = anchor
+    known_calls = {
+        item.get("call_id")
+        for item in items
+        if item.get("type") == "function_call" and isinstance(item.get("call_id"), str)
+    }
+    snapshot = anchor_item.get("compacted_messages")
+    if isinstance(snapshot, list):
+        known_calls.update(
+            message.get("call_id")
+            for message in snapshot
+            if isinstance(message, dict)
+            and message.get("type") == "function_call"
+            and isinstance(message.get("call_id"), str)
+        )
+    for item in items[:anchor_index]:
+        call_id = item.get("call_id")
+        if (
+            item.get("type") == "function_call_output"
+            and isinstance(call_id, str)
+            and call_id
+            and call_id not in known_calls
+        ):
+            return False
+    return True
+
+
 async def _fetch_all_session_items_for_codex_resume(
     client: httpx.AsyncClient,
     session_id: str,
@@ -2187,15 +2264,17 @@ async def _fetch_all_session_items_for_codex_resume(
 
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
-    :param stop_after_latest_compaction: Page newest-first and stop at the
-        newest compaction that resets the rollout baseline. Rollout synthesis
-        drops every record before that compaction — its ``compacted_messages``
+    :param stop_after_latest_compaction: Page newest-first and stop once the
+        window holds a builder-kept compaction snapshot and every tool output
+        stored after it can be paired with its call. Rollout synthesis drops
+        every record before that compaction — its ``compacted_messages``
         becomes the context baseline — so on a long compacted session a
-        chronological fetch pages history the rebuilt rollout never uses while
-        cold resume waits. The page containing the compaction is fetched in
-        full: its pre-compaction items keep the open-call bookkeeping that
-        pairs a tool output stored after a snapshot with its call. Without a
-        resetting compaction the whole history is read, newest page first.
+        chronological fetch pages history the rebuilt rollout never uses
+        while cold resume waits. Older pages are read only while a
+        post-snapshot output's call is still missing or the newest snapshot
+        belongs to an interrupted group the builder would drop, so a fetch
+        that stops rebuilds the same rollout as a full read. Without a
+        usable compaction the whole history is read, newest page first.
     :returns: Flat API item dicts from
         ``GET /v1/sessions/{id}/items``.
     :raises _CodexResumeHistoryUnavailableError: If transport or server errors,
@@ -2275,11 +2354,10 @@ async def _fetch_all_session_items_for_codex_resume(
                     f"item at index {index}."
                 )
             items.append(item)
-        if stop_after_latest_compaction and any(
-            _is_rollout_resetting_compaction_item(item) for item in data
-        ):
-            # The newest resetting compaction is in this page, so older pages
-            # only feed the open-call bookkeeping this page already covers.
+        if stop_after_latest_compaction and _codex_tail_window_is_self_contained(items):
+            # The window holds the snapshot the builder keeps and every
+            # post-snapshot output's call, so older pages cannot change the
+            # rollout it rebuilds.
             items.reverse()
             return items
         if not payload.get("has_more"):

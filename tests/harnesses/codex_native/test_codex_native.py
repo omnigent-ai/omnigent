@@ -12504,11 +12504,12 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         assert request.url.path == "/v1/sessions/conv_codex/items"
         # Cold resume pages newest-first, so honor the real endpoint's
         # order/cursor contract instead of serving fixed chronological pages.
-        # Cap pages at three items to keep this scenario multi-page.
+        # Cap pages at two items so the tool call stays on the page before
+        # its output.
         return httpx.Response(
             200,
             json=_resume_items_page(
-                [*first_page, *second_page], {**dict(request.url.params), "limit": "3"}
+                [*first_page, *second_page], {**dict(request.url.params), "limit": "2"}
             ),
         )
 
@@ -12600,7 +12601,7 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
     restored_text = json.dumps(restored_payloads)
     assert "apply risky change" not in restored_text
     assert "partially applied" not in restored_text
-    assert any("after=msg_assistant_1" in url for url in requested_urls), (
+    assert any("after=fco_shell_1" in url for url in requested_urls), (
         f"history pagination was not followed; requests were {requested_urls!r}"
     )
 

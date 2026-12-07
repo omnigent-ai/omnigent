@@ -438,11 +438,12 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         assert request.url.path == "/v1/sessions/conv_codex/items"
         # Cold resume pages newest-first, so honor the real endpoint's
         # order/cursor contract instead of serving fixed chronological pages.
-        # Cap pages at three items to keep this scenario multi-page.
+        # Cap pages at two items so the tool call stays on the page before
+        # its output.
         return httpx.Response(
             200,
             json=_resume_items_page(
-                [*first_page, *second_page], {**dict(request.url.params), "limit": "3"}
+                [*first_page, *second_page], {**dict(request.url.params), "limit": "2"}
             ),
         )
 
@@ -534,7 +535,7 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
     restored_text = json.dumps(restored_payloads)
     assert "apply risky change" not in restored_text
     assert "partially applied" not in restored_text
-    assert any("after=msg_assistant_1" in url for url in requested_urls), (
+    assert any("after=fco_shell_1" in url for url in requested_urls), (
         f"history pagination was not followed; requests were {requested_urls!r}"
     )
 
@@ -1645,20 +1646,6 @@ async def _tail_items_via_http(
 
 
 @pytest.mark.asyncio
-async def test_tail_fetch_stops_at_the_page_containing_the_newest_compaction() -> None:
-    """A compacted history is read only back to its newest compaction."""
-    items = [_tail_item(i) for i in range(2500)]
-    items[2450] = _tail_compaction(2450, snapshot=[_user_message("summary")])
-    fetched, requests = await _tail_items_via_http(items, stop_after_latest_compaction=True)
-    # The compaction sits inside the first 1000-item newest page, so the
-    # fetch never pages past it; that page is served in full to keep the
-    # open-call bookkeeping that pairs a snapshot-straddling tool call.
-    assert [(r["order"], r["limit"], r["after"]) for r in requests] == [("desc", "1000", None)]
-    assert [item["id"] for item in fetched] == [f"item_{i}" for i in range(1500, 2500)]
-    assert all(item.get("type") != "compaction" or item["id"] == "item_2450" for item in fetched)
-
-
-@pytest.mark.asyncio
 async def test_tail_fetch_reads_the_whole_history_without_a_compaction() -> None:
     """An uncompacted history still reads every item, newest page first."""
     items = [_tail_item(i) for i in range(2500)]
@@ -1689,7 +1676,15 @@ async def test_tail_fetch_skips_compactions_without_a_snapshot(compaction: dict)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("compaction_index", "expected_pages"), [(1500, 1), (1499, 2)])
+@pytest.mark.parametrize(
+    ("compaction_index", "expected_pages"),
+    [
+        pytest.param(2499, 1, id="compaction-is-newest-item"),
+        pytest.param(2450, 1, id="compaction-inside-newest-page"),
+        pytest.param(1500, 1, id="compaction-on-newest-page-edge"),
+        pytest.param(1499, 2, id="compaction-just-below-newest-page"),
+    ],
+)
 async def test_tail_fetch_stops_at_either_side_of_a_page_boundary(
     compaction_index: int, expected_pages: int
 ) -> None:
@@ -1701,22 +1696,15 @@ async def test_tail_fetch_stops_at_either_side_of_a_page_boundary(
     fetched, requests = await _tail_items_via_http(items, stop_after_latest_compaction=True)
     window_start = 1500 - 1000 * (expected_pages - 1)
     assert len(requests) == expected_pages
+    assert [(r["order"], r["limit"], r["after"] is None) for r in requests] == [
+        ("desc", "1000", True)
+    ] + [("desc", "1000", False)] * (expected_pages - 1)
     assert [item["id"] for item in fetched] == [f"item_{i}" for i in range(window_start, 2500)]
 
 
 @pytest.mark.asyncio
-async def test_tail_fetch_stops_immediately_when_compaction_is_newest() -> None:
-    """A history that ends on its compaction reads a single newest page."""
-    items = [_tail_item(i) for i in range(2500)]
-    items[2499] = _tail_compaction(2499, snapshot=[_user_message("summary")])
-    fetched, requests = await _tail_items_via_http(items, stop_after_latest_compaction=True)
-    assert len(requests) == 1
-    assert [item["id"] for item in fetched] == [f"item_{i}" for i in range(1500, 2500)]
-
-
-@pytest.mark.asyncio
 async def test_tail_fetch_keeps_a_snapshot_straddling_tool_call(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """The tail window rebuilds the same rollout as the full history."""
     _pin_rollout_timestamp(monkeypatch)
@@ -1736,6 +1724,74 @@ async def test_tail_fetch_keeps_a_snapshot_straddling_tool_call(
         payload.get("call_id") == "call_straddle"
         for payload in compacted["payload"]["replacement_history"]
     )
+
+
+@pytest.mark.asyncio
+async def test_tail_fetch_pages_back_to_a_call_on_an_older_page(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An output's call one page below the snapshot page is still fetched.
+
+    A snapshot-straddling tool call can sit on an older page than the
+    compaction. The fetch must keep paging until the output's call is in the
+    window, or synthesis drops the output as an orphan.
+    """
+    _pin_rollout_timestamp(monkeypatch)
+    # 250-item pages: page 1 holds 599..350, page 2 holds 349..100.
+    items: list[dict[str, Any]] = [_tail_item(i) for i in range(600)]
+    items[350] = _tail_compaction(350, snapshot=[_user_message("summary")])
+    items[349] = {**_tool_call("call_older_page", "codex_turn_87"), "id": "item_349"}
+    items[500] = {**_tool_output("call_older_page", "codex_turn_125"), "id": "item_500"}
+    fetched, requests = await _tail_items_via_http(
+        items, stop_after_latest_compaction=True, page_limit=250
+    )
+
+    # The newest page holds the snapshot but not the call for the output at
+    # 500, so the fetch reads one more page before stopping.
+    assert len(requests) == 2
+    assert [item["id"] for item in fetched] == [f"item_{i}" for i in range(100, 600)]
+    assert _rollout_records(fetched) == _rollout_records(items)
+    compacted = next(
+        record for record in _rollout_records(fetched) if record["type"] == "compacted"
+    )
+    assert any(
+        payload.get("call_id") == "call_older_page"
+        for payload in compacted["payload"]["replacement_history"]
+    )
+
+
+@pytest.mark.asyncio
+async def test_tail_fetch_skips_a_snapshot_of_an_interrupted_group(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A snapshot the builder drops as interrupted must not bound the read.
+
+    Rollout synthesis excludes items of interrupted response groups before
+    it processes compactions, so a snapshot sharing an interrupted turn's
+    response id never becomes the baseline. The fetch must continue to the
+    older snapshot the builder would actually apply.
+    """
+    _pin_rollout_timestamp(monkeypatch)
+    items: list[dict[str, Any]] = [_tail_item(i) for i in range(2500)]
+    # Turn 612 spans items 2448..2451; an interrupted marker at 2451 makes the
+    # builder drop the whole group, including the snapshot at 2450.
+    items[2450] = _tail_compaction(2450, snapshot=[_user_message("interrupted summary")])
+    items[2451] = {
+        "id": "item_2451",
+        "response_id": "codex_turn_612",
+        "type": "message",
+        "role": "assistant",
+        "interrupted": True,
+        "content": [{"type": "output_text", "text": "cancelled mid-turn"}],
+    }
+    items[1200] = _tail_compaction(1200, snapshot=[_user_message("summary")])
+    fetched, requests = await _tail_items_via_http(items, stop_after_latest_compaction=True)
+
+    # Page 1 (2499..1500) holds only the interrupted group's snapshot, so the
+    # fetch continues to the page holding the usable boundary at 1200.
+    assert len(requests) == 2
+    assert [item["id"] for item in fetched] == [f"item_{i}" for i in range(500, 2500)]
+    assert _rollout_records(fetched) == _rollout_records(items)
 
 
 @pytest.mark.asyncio
