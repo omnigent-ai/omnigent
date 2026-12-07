@@ -146,6 +146,7 @@ async def test_shared_roles_hold_their_levels_and_owner_gates(board: Any, db_uri
 async def test_ticket_owner_handoff_preserves_requester_and_rejects_stale_or_revoked_targets(
     board: Any, db_uri: str
 ) -> None:
+    """Handoffs preserve exact identities even with case-insensitive share lookups."""
     call = board.request
     created = await call("POST", title="Owned work")
     path = "/" + created["id"]
@@ -159,15 +160,16 @@ async def test_ticket_owner_handoff_preserves_requester_and_rejects_stale_or_rev
         await call("POST", path + "/owner", user=AS_BOB, status=403, **change)
         await call("GET", "/owner-candidates", user=AS_BOB, status=403)
     await call("POST", path + "/owner", user=_from_agent(db_uri, ALICE), status=403, **change)
-    await call(
-        "POST",
-        path + "/owner",
-        owner_id="outsider@example.test",
-        expected_owner_id=ALICE,
-        status=400,
-    )
+    before = (await call("GET", path + "/events"))["data"]
+    for invalid_owner in ("outsider@example.test", BOB.upper(), BOB.replace("o", "ó", 1)):
+        await call(
+            "POST", path + "/owner", owner_id=invalid_owner, expected_owner_id=ALICE, status=400
+        )
+        assert (await call("GET", path))["owner_id"] == ALICE
+        assert (await call("GET", path + "/events"))["data"] == before
     assigned = await call("POST", path + "/owner", **change)
     assert assigned["owner_id"] == BOB and assigned["requested_by"] == ALICE
+    assert [item["id"] for item in (await call("GET", "?owner=" + BOB))["data"]] == [created["id"]]
     events = (await call("GET", path + "/events"))["data"]
     handoff = next(e for e in events if "owner" in e["payload"])
     assert handoff["user_id"] == ALICE

@@ -139,7 +139,12 @@ class SqlProjectShareProvider:
             return None
         with self._session("select_project_share") as session:
             row = session.get(SqlProjectShare, (current_workspace_id(), project.id, user_id))
-            return row.level if row is not None and row.level in GRANTABLE_LEVELS else None
+            # MySQL may match another opaque identity under its default collation.
+            return (
+                row.level
+                if row is not None and row.user_id == user_id and row.level in GRANTABLE_LEVELS
+                else None
+            )
 
     def levels(self, project_ids: Sequence[str], user_id: str) -> dict[str, int]:
         ids = _batch(project_ids)
