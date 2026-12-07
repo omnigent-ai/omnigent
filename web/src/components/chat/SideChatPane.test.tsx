@@ -3961,6 +3961,18 @@ describe("a side chat's pending question", () => {
     expect(form.closest('[data-testid="bottom-elicitation"]')).not.toBeNull();
     expect(follows(form, screen.getByTestId("side-chat-input"))).toBe(true);
 
+    const submitApproval = vi.fn();
+    useChatStore.setState({ submitApproval });
+    fireEvent.click(within(form).getByLabelText("Add to both matrices"));
+    fireEvent.click(within(form).getByTestId("ask-user-question-submit"));
+    expect(submitApproval).toHaveBeenCalledWith(
+      "elic_smart_tier",
+      "accept",
+      { [smartTier.question]: "Add to both matrices" },
+      undefined,
+      childId,
+    );
+
     act(() => entry.setState({ blocks: sideTurn(questionCard("responded")) }));
 
     expect(screen.queryByTestId("ask-user-question-form")).toBeNull();
