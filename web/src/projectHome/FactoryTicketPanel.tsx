@@ -49,6 +49,9 @@ import { insertComposerText } from "@/lib/composerText";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import {
   commentOnTicket,
+  reassignTicketOwner,
+  canManageShares,
+  type TicketOwnerChange,
   factoryKeys,
   getTicket,
   updateTicket,
@@ -94,6 +97,7 @@ import {
   type FactoryDraftSender,
 } from "./factoryTicketDrafts";
 
+import { FactoryTicketOwner } from "./FactoryTicketOwner";
 import { FactoryTicketMediaEditor, useFactoryTicketMedia } from "./FactoryTicketMediaEditor";
 
 import { ticketMediaEditorText, replaceTicketMediaText } from "./factoryTicketMediaFormat";
@@ -119,6 +123,7 @@ export function FactoryTicketPanel({
   ticketId,
   stages,
   canEdit,
+  ownerHandoffsAvailable = false,
   activityPaused = false,
   returnFocusSessionId = null,
   onFocusReturned,
@@ -129,6 +134,7 @@ export function FactoryTicketPanel({
   ticketId: string;
   stages: FactoryStage[];
   canEdit: boolean;
+  ownerHandoffsAvailable?: boolean;
   /** While a chat covers the ticket, its activity unmounts, so nothing marks it read. */
   activityPaused?: boolean;
   /** The role chat just closed, whose card takes focus back. */
@@ -160,6 +166,16 @@ export function FactoryTicketPanel({
   const phone = useIsMobileViewport();
   const identities = useFactoryIdentities(projectId);
   const assigneeLabelId = useId();
+  const ownerReloadKey = factoryKeys.ticketOwnerReload(projectId, ticketId);
+  const ownerWrite = useTicketWrite(projectId, ticketId, async (change: TicketOwnerChange) => {
+    try {
+      return await reassignTicketOwner(projectId, ticketId, change);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409)
+        client.setQueryData(ownerReloadKey, error);
+      throw error;
+    }
+  });
   const labelWrite = useTicketWrite(projectId, ticketId, (changes: TicketEdit) =>
     updateTicket(projectId, ticketId, changes),
   );
@@ -228,8 +244,13 @@ export function FactoryTicketPanel({
     queryFn: async () => {
       // Whoever reads the ticket is whose unsent comment a refusal drops, even after a switch.
       const reader = factoryDraftSender();
+      const ownerConflict = client.getQueryData(ownerReloadKey);
       try {
-        return await getTicket(projectId, ticketId);
+        const ticket = await getTicket(projectId, ticketId);
+        // An older in-flight read cannot clear a later conflict.
+        if (ownerConflict && client.getQueryData(ownerReloadKey) === ownerConflict)
+          client.setQueryData(ownerReloadKey, null);
+        return ticket;
       } catch (error) {
         dropDraftsOnRefusal(error, reader, projectId, ticketId);
         throw error;
@@ -351,6 +372,12 @@ export function FactoryTicketPanel({
             </Button>
           )}
         </dd>
+        <FactoryTicketOwner
+          projectId={projectId}
+          ticket={ticket}
+          canManage={canManageShares(permissionLevel ?? 0) && ownerHandoffsAvailable}
+          write={ownerWrite}
+        />
         {ticket.requested_by && (
           <>
             <dt className="text-muted-foreground">Requested by</dt>

@@ -113,6 +113,7 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 
 ## Features
 
+- [Factory ticket responsibility](./factory-ticket-owner.md) covers the ticket property and its access/recovery states.
 - [Factory ticket creation and media](./factory-ticket-media.md) covers inline
   filing and image/video context in descriptions and comments.
 - [Factory ticket cost](./factory-ticket-cost.md) covers the ticket property and its access/recovery states.
