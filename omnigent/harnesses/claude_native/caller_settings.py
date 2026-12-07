@@ -10,7 +10,7 @@ import logging
 import math
 import os
 import stat
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Mapping
 from contextvars import copy_context
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -23,7 +23,7 @@ _CALLER_SETTINGS_MAX_BYTES = 1024 * 1024
 
 
 def claude_settings_args_start(
-    command: str, args: list[str], configured_count: int, env: dict[str, str]
+    command: str, args: list[str], configured_count: int, env: Mapping[str, str]
 ) -> int:
     """Keep wrapper options and shell payloads outside Claude settings parsing."""
     from omnigent.host.harness_startup import env_wrapper_launch

@@ -7664,7 +7664,7 @@ def _claude_terminal_request(
     if args_start == 0:
         from omnigent.harnesses.claude_native.caller_settings import claude_settings_args_start
 
-        args_start = claude_settings_args_start(command, args, 0, dict(os.environ))
+        args_start = claude_settings_args_start(command, args, 0, os.environ)
     spec: _JsonObject = {
         "command": command,
         "args": args,
