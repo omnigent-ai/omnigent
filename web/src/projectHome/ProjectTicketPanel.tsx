@@ -51,6 +51,13 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useNow } from "@/hooks/useNow";
 import { useViewerId } from "@/hooks/useViewerId";
 import { isCommandEnterSubmitKey } from "@/lib/hotkeys";
+import {
+  isComposerAltNewlineKey,
+  isComposerSendKey,
+  readSubmitWithModEnter,
+} from "@/lib/composerSendShortcutPreferences";
+import { insertComposerText } from "@/lib/composerText";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { absoluteTime, relativeTime } from "@/lib/relativeTime";
 import { Link, useSearchParams, useReplaceSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
@@ -1143,6 +1150,24 @@ function TicketCommentComposer({
   const [tooLong, setTooLong] = useState<Error | null>(null);
   const [dropTarget, setDropTarget] = useState<HTMLDivElement | null>(null);
   const hasContent = Boolean(text.trim()) || images.images.length > 0;
+  const mobile = useIsMobileViewport();
+  /** Enter in the comment box follows chat's send-key setting; on a phone it adds a line. */
+  const commentKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    if (event.key !== "Enter" || event.defaultPrevented) return;
+    // The box handles its own Enter; the form's Ctrl/Cmd+Enter stays for the link field.
+    event.stopPropagation();
+    if (isImeCompositionKeyEvent(event)) return;
+    if (isComposerAltNewlineKey(event)) {
+      event.preventDefault();
+      const input = event.currentTarget;
+      const kept = input.value.length - (input.selectionEnd - input.selectionStart);
+      if (input.maxLength < 0 || kept < input.maxLength) insertComposerText(input, "\n");
+    } else if (isComposerSendKey(event, readSubmitWithModEnter(), mobile)) {
+      event.preventDefault();
+      // Nothing to send does nothing, rather than raising the browser's required-field prompt.
+      if (!event.repeat && hasContent) event.currentTarget.form?.requestSubmit();
+    }
+  };
   return (
     <form
       ref={formRef}
@@ -1202,6 +1227,7 @@ function TicketCommentComposer({
           value={text}
           disabled={comment.isPending}
           onValueChange={setText}
+          onKeyDown={commentKeyDown}
           onPaste={images.onPaste}
           placeholder="Add a comment… type @ to cc a team member or person"
         />

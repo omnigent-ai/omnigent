@@ -9,6 +9,7 @@ import { ProjectOrchestratorPanel, ProjectTicketPanel } from "./ProjectTicketPan
 import { TicketCommentBody } from "./TicketCommentBody";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { writeSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
 import { useIsPhoneViewport } from "@/hooks/useIsPhoneViewport";
 import { fetchConversationById } from "@/hooks/useOpenSessionRow";
 import { conversation } from "@/test/sidebarMockHelpers";
@@ -1518,7 +1519,7 @@ describe("Project ticket board", () => {
     expect(projectsApi.createProject).not.toHaveBeenCalled();
   });
 
-  it("submits the new ticket and a comment with Ctrl+Enter but not plain Enter", async () => {
+  it("files a new ticket with Ctrl+Enter but not plain Enter", async () => {
     const onCreated = vi.fn();
     const { unmount } = renderBoard(
       <ProjectTicketPanel
@@ -1544,29 +1545,61 @@ describe("Project ticket board", () => {
       description: "Line one",
     });
     unmount();
+  });
 
-    renderBoard(
-      <ProjectTicketPanel
-        projectName="Shipping"
-        ticketId="ticket"
-        onClose={vi.fn()}
-        onCreated={vi.fn()}
-      />,
-    );
-    const box = await screen.findByLabelText("Add a comment");
-    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
-    fireEvent.change(box, { target: { value: "Looks good" } });
-    fireEvent.keyDown(box, { key: "Enter" });
-    expect(api.commentOnTicket).not.toHaveBeenCalled();
-    fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
-    await waitFor(() =>
+  // The comment box and its form both see Enter; a send that also reached the form's
+  // Ctrl/Cmd+Enter would post twice, which reading the handler alone doesn't show.
+  it.each([
+    {
+      setting: "Enter",
+      mobile: false,
+      send: { key: "Enter" },
+      notSend: { key: "Enter", shiftKey: true },
+    },
+    {
+      setting: "Enter",
+      mobile: false,
+      send: { key: "Enter", ctrlKey: true },
+      notSend: { key: "Enter", altKey: true },
+    },
+    {
+      setting: "Ctrl+Enter",
+      mobile: false,
+      send: { key: "Enter", ctrlKey: true },
+      notSend: { key: "Enter" },
+    },
+    { setting: "Enter", mobile: true, send: null, notSend: { key: "Enter", ctrlKey: true } },
+  ])(
+    "posts a comment with the chat send key ($setting, mobile $mobile)",
+    async ({ setting, mobile, send, notSend }) => {
+      if (setting === "Ctrl+Enter") writeSubmitWithModEnter(true);
+      vi.mocked(useIsMobileViewport).mockReturnValue(mobile);
+      renderBoard(
+        <ProjectTicketPanel
+          projectName="Shipping"
+          ticketId="ticket"
+          onClose={vi.fn()}
+          onCreated={vi.fn()}
+        />,
+      );
+      const box = await screen.findByLabelText<HTMLTextAreaElement>("Add a comment");
+      // An empty box sends nothing, and the key is still taken rather than reaching the form.
+      fireEvent.keyDown(box, send ?? { key: "Enter" });
+      fireEvent.change(box, { target: { value: "Looks good" } });
+      for (const held of [notSend, { ...(send ?? notSend), keyCode: 229 }])
+        fireEvent.keyDown(box, held);
+      if (send) fireEvent.keyDown(box, { ...send, repeat: true });
+      expect(api.commentOnTicket).not.toHaveBeenCalled();
+      if (notSend.altKey) expect(box).toHaveValue("Looks good\n");
+      if (send) fireEvent.keyDown(box, send);
+      else fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+      await waitFor(() => expect(api.commentOnTicket).toHaveBeenCalledTimes(1));
       expect(api.commentOnTicket).toHaveBeenCalledWith("project", "ticket", {
         text: "Looks good",
         outputs: [],
-      }),
-    );
-    expect(api.commentOnTicket).toHaveBeenCalledTimes(1);
-  });
+      });
+    },
+  );
 
   it("lists saved links with the ticket's files, newest first, opening in a new tab", async () => {
     const fileUrl = `/v1/projects/${"a".repeat(32)}/files/${"b".repeat(32)}/content`;

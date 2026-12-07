@@ -284,7 +284,9 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   which then uses its own Dictation controls, and is absent elsewhere.
 - `send-shortcut`: Enter or Mod+Enter, chosen in settings; only one gesture sends.
   Shift+Enter and Alt/Option+Enter insert a newline in both composers. The
-  Inbox reply box follows the same shortcut.
+  Inbox reply box and a project ticket's comment box follow the same shortcut;
+  on a phone Enter adds a line there. Ctrl/Cmd+Enter in a ticket's title and
+  description editor still saves it.
 - `blocked-start`: hovering or focusing disabled Start explains the missing
   setup. Clicking, tapping, or trying to submit pins that explanation until
   dismissed or the missing setup is completed.
