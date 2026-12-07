@@ -1050,6 +1050,13 @@ class ManagedStartupInputs:
         self._receipt_watches[key] = watch
         watch.add_done_callback(lambda _done: self._receipt_watches.pop(key, None))
 
+    async def resume_receipt_watches(self, session_id: str) -> None:
+        """Restore bounded receipt deadlines without resubmitting an uncertain input."""
+        await restore_pending_inputs(self.conversations, session_id)
+        for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
+            if item.status == "incomplete":
+                self._watch_receipt(session_id, item.id)
+
     async def _expire_unconfirmed(self, session_id: str, item_id: str, pending_id: str) -> None:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
         await asyncio.sleep(_RECEIPT_TIMEOUT_S)

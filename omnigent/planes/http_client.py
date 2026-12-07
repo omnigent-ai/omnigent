@@ -142,31 +142,12 @@ class HttpRoleSessions(_HttpPlaneClient):
 
     _timeout = 40.0
 
-    async def supports_seed(self, host_id: str | None = None) -> bool:
-        """Probe before creating a role so an older receiver cannot ignore its seed."""
-        try:
-            response = await self._client.options(
-                "/internal/v1/role-sessions",
-                headers={OMNIGENT_SLICE_KEY_HEADER: host_id} if host_id else {},
-            )
-        except httpx.RequestError:
-            return False
-        version = HttpSessionEvents._minor(response)
-        return response.status_code in (200, 204, 405) and version is not None and version >= 2
-
     async def discard(self, session_id: str) -> None:
         """Keep the unused session until a remote discard endpoint is available."""
         _record_kept_role_session()
         _logger.debug("Remote discard is unavailable; keeping role session %s", session_id)
 
     async def create(self, request: RoleSessionRequest) -> RoleSessionReply:
-        request = RoleSessionRequest.model_validate(request.model_dump())
-        if request.seed is not None and not await self.supports_seed(
-            request.fields.get("host_id")
-        ):
-            raise OmnigentError(
-                "Role session history seeds are unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
-            )
         if self._clock() < self._auth_retry_at:
             raise OmnigentError("Plane authentication failed", code=ErrorCode.FORBIDDEN)
         if request.authority is None:
@@ -182,7 +163,7 @@ class HttpRoleSessions(_HttpPlaneClient):
                             json=request.model_dump(
                                 exclude={
                                     field
-                                    for field in ("client_surface", "browser_agent_tools", "seed")
+                                    for field in ("client_surface", "browser_agent_tools")
                                     if getattr(request, field) is None
                                 }
                             ),

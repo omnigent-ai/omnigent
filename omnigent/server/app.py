@@ -2857,9 +2857,7 @@ def create_app(
         )
         if factory_notifications is not None:
             factory_notifications.start(turn_end_enabled=factory_background_open)
-        factory_rollover = (
-            LeadRollover(app) if app.state.factory is not None and plane != "project" else None
-        )
+        factory_rollover = app.state.factory_rollover
         if factory_rollover is not None:
             factory_rollover.start(enabled=lambda: True)
         try:
@@ -3022,6 +3020,8 @@ def create_app(
                 project_id=session.project_id,
             ),
         )
+
+    app.state.deliver_factory_turn = deliver_factory_turn
 
     def factory_owner_scope(owner_id: str | None) -> AbstractContextManager[None]:
         """A project owner's account scope, at their account's current generation."""
@@ -3214,6 +3214,13 @@ def create_app(
         if plane == "project"
         else app.state.role_session_create
     )
+    app.state.factory_rollover = (
+        LeadRollover(app, factory_inputs)
+        if app.state.factory is not None and plane != "project"
+        else None
+    )
+    if app.state.factory_rollover is not None:
+        app.state.factory_rollover.register_delivery()
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():
         inputs.session_access = app.state.factory

@@ -129,6 +129,10 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                     factory.session_active, conv, None
                 ):
                     return _error(404, "gone", "Factory delivery is disabled")
+                if body.automatic != "lead_rollover" and not await factory.before_role_delivery(
+                    conv
+                ):
+                    return _error(503, "retry", "The role handoff is pending")
                 result = await deliver_turn_result(
                     session_app,
                     inputs,

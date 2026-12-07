@@ -103,6 +103,10 @@ async def test_delivery_acceptance_grid(
         )
         SqlAlchemyProjectStore(db_uri).create(PROJECT, "Delivery project", None)
         app.state.factory.settings.update(PROJECT, actor_user_id=None, changes={"enabled": True})
+        with recorded_statements(db_uri) as statements:
+            assert await app.state.factory.before_role_delivery(conv)
+        # Neither adapter adds Factory storage work for an ordinary session.
+        assert statements == []
         request = TurnDeliveryRequest(
             workspace_id=WORKSPACE if target != "other-workspace" else WORKSPACE + 1,
             project_id=PROJECT if target != "other-project" else "b" * 32,
@@ -141,7 +145,7 @@ async def test_delivery_acceptance_grid(
                         json=request.model_dump(),
                         headers={"X-Omnigent-Plane-Token": TOKEN},
                     )
-                assert response.headers["X-Omnigent-Plane-Api"] == "1.2"
+                assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
                 assert response.status_code == (
                     200 if expected else 404 if expected is False else 503
                 )
@@ -186,13 +190,13 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, p
                 )
             assert response.status_code == 401
             assert response.json()["code"] == "unauthorized"
-            assert response.headers["X-Omnigent-Plane-Api"] == "1.2"
+            assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
             assert statements == []
         response = await client.post(
             "/internal/v1/missing", headers={"X-Omnigent-Plane-Token": TOKEN}
         )
         assert response.status_code == 404 and response.json()["code"] == "not_found"
-        assert response.headers["X-Omnigent-Plane-Api"] == "1.2"
+        assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
         app.state.feature_flags = FeatureFlags()
         with recorded_statements(db_uri) as statements:
             response = await client.post(
@@ -200,6 +204,20 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, p
                 json={"workspace_id": 41},
                 headers={"X-Omnigent-Plane-Token": TOKEN},
             )
+            if path.endswith("/turns"):
+                assert (
+                    await InProcessTurnDelivery(app, inputs).deliver(
+                        "d" * 32,
+                        TurnDeliveryRequest(
+                            workspace_id=current_workspace_id(),
+                            project_id=PROJECT,
+                            stable_id="c" * 32,
+                            text="Disabled Factory",
+                            user_id=None,
+                        ),
+                    )
+                    is False
+                )
         disabled_status = 503 if path == "/internal/v1/role-sessions" else 404
         assert response.status_code == disabled_status
         assert response.json()["code"] == ("retry" if disabled_status == 503 else "gone")
@@ -267,7 +285,7 @@ async def test_golden_requests_and_replies(
                         headers={"X-Omnigent-Plane-Token": TOKEN, "X-Workspace-Id": "999"},
                     )
                     assert response.status_code == 200 and response.json() == reply
-                    assert response.headers["X-Omnigent-Plane-Api"] == "1.2"
+                    assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
                 async with HttpTurnDelivery(
                     token=TOKEN, transport=httpx.ASGITransport(app=internal)
                 ) as client:

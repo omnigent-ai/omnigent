@@ -311,6 +311,7 @@ class FactoryRuntime:
         self._working_state_provider: Callable[[Project, ProjectIdentity], str | None] | None = (
             None
         )
+        self._role_delivery: Callable[[Conversation], Awaitable[bool]] | None = None
         self._cost_callbacks: list[Callable[[SessionCostDelta], None]] = []
         self._turn_callbacks: list[Callable[[SessionTurnEnd], None]] = []
         self._local_turn_callbacks: list[Callable[[SessionTurnEnd], None]] = []
@@ -416,6 +417,30 @@ class FactoryRuntime:
                     self._working_state_provider = None
 
         return stop
+
+    def register_before_role_delivery(
+        self, provider: Callable[[Conversation], Awaitable[bool]]
+    ) -> Callable[[], None]:
+        """Register the session process's optional Factory handoff fence."""
+        self._role_delivery = provider
+
+        def stop() -> None:
+            if self._role_delivery is provider:
+                self._role_delivery = None
+
+        return stop
+
+    async def before_role_delivery(self, conversation: Conversation) -> bool:
+        """Return without IO unless an enabled Factory role needs its delivery fence."""
+        provider = self._role_delivery
+        if (
+            provider is None
+            or not self.may_be_enabled()
+            or not self.background_enabled()
+            or not conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+        ):
+            return True
+        return await provider(conversation)
 
     def working_state_guidance(self, project: Project, identity: ProjectIdentity) -> str | None:
         """Read a verified role's state after its caller checked the project gate."""

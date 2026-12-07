@@ -1,13 +1,11 @@
 """Requests and replies shared by the plane interfaces."""
 
-import json
 from datetime import date
 from typing import Any, Literal, Protocol
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field
 
-PLANE_API_VERSION = "1.2"
-ROLE_SEED_MAX_BYTES = 24 * 1024
+PLANE_API_VERSION = "1.1"
 PLANE_API_HEADER = "X-Omnigent-Plane-Api"
 PLANE_TOKEN_HEADER = "X-Omnigent-Plane-Token"
 
@@ -138,24 +136,12 @@ class RoleSessionRequest(BaseModel):
     user_id: str | None
     title: str
     fields: dict[str, Any] = Field(default_factory=dict)
-    seed: list[dict[str, Any]] | None = None
     identity_source: str | None = None
     authority: RoleSessionAuthority | None = None
     client_surface: str | None = Field(
         default=None, pattern=r"^(web|desktop|ios|android|mobile|cli|unknown)$"
     )
     browser_agent_tools: str | None = Field(default=None, pattern=r"^(on|trusted)$")
-
-    @field_validator("seed")
-    @classmethod
-    def bounded_seed(cls, value: list[dict[str, Any]] | None) -> list[dict[str, Any]] | None:
-        """Apply the same byte bound at the sender and receiver."""
-        if (
-            value is not None
-            and len(json.dumps(value, ensure_ascii=False).encode()) > ROLE_SEED_MAX_BYTES
-        ):
-            raise ValueError("Role session seed exceeds 24 KiB")
-        return value
 
 
 class RoleSessionReply(BaseModel):

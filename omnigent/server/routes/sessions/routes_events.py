@@ -1682,6 +1682,12 @@ def register_events_routes(
             context = await asyncio.to_thread(
                 peer_message_context, request.app.state, source, session_id
             )
+            factory = getattr(request.app.state, "factory", None)
+            if factory is not None and not await factory.before_role_delivery(conv):
+                raise OmnigentError(
+                    "The role handoff is still pending; retry this message",
+                    code=ErrorCode.CONFLICT,
+                )
             if context is not None:
                 forwarding_source_id = source.id
             body = orchestration_message(source.id, body.data.get("message"), context=context)

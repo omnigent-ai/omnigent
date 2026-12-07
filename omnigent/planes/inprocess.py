@@ -60,11 +60,22 @@ class InProcessTurnDelivery:
         self._inputs = inputs
 
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
+        from omnigent.server.feature_flags import factory_may_be_enabled
+
         if self._inputs is None or request.workspace_id != current_workspace_id():
+            return False
+        if not factory_may_be_enabled(self._app.state.feature_flags):
             return False
         conv = await asyncio.to_thread(self._inputs.conversations.get_conversation, session_id)
         if conv is None or conv.project_id != request.project_id:
             return False
+        factory = getattr(self._app.state, "factory", None)
+        if (
+            request.automatic != "lead_rollover"
+            and factory is not None
+            and not await factory.before_role_delivery(conv)
+        ):
+            return None
         return await deliver_turn(
             self._app,
             self._inputs,
@@ -178,7 +189,6 @@ class InProcessRoleSessions:
             self._starts.clear()
 
     async def create(self, request: RoleSessionRequest) -> RoleSessionReply:
-        request = RoleSessionRequest.model_validate(request.model_dump())
         if request.authority is not None:
             with account_authority_scope(request.authority.user_id, request.authority.generation):
                 return await self._join(request)

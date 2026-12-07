@@ -14363,21 +14363,6 @@ async def _create_session_from_existing_agent(
             persisted = conv
             if on_persisted is not None:
                 on_persisted(conv.id, conv, remove_created_worktree)
-            if role_session is not None and role_session.seed:
-                # History is durable before readiness, runner initialization or role binding.
-                # Unlike initial items, a handoff must never dispatch an unbound role.
-                await to_thread_joined(
-                    conversation_store.append,
-                    conv.id,
-                    [
-                        _build_new_item(
-                            SessionEventInput.model_validate(item),
-                            "seed",
-                            created_by=_attribution_user(user_id),
-                        )
-                        for item in role_session.seed
-                    ],
-                )
             if workflow is not None:
                 # Joined like the create's other writes: the journal entry and its marker
                 # land before an undo after a cancellation.

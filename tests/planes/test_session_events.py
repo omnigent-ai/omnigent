@@ -523,7 +523,7 @@ async def test_private_event_auth_gate_and_validation_grid(
                         headers={} if token is None else {"X-Omnigent-Plane-Token": token},
                     )
                 assert response.status_code == expected
-                assert response.headers["X-Omnigent-Plane-Api"] == "1.2"
+                assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
                 if expected != 200:
                     assert not statements
             response = await client.post(

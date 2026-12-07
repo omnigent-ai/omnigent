@@ -262,6 +262,7 @@ def test_fork_does_not_copy_undelivered_messages(db_uri, cancelled):
 
 
 def test_pending_payload_and_options_use_item_encoding_hooks(db_uri):
+    # Opaque storage and copied attachment references must survive lifecycle transfer too.
     class EncodedStore(SqlAlchemyConversationStore):
         def _encode_item_data(self, data_json: str) -> str:
             return base64.b64encode(data_json.encode()).decode("ascii")
@@ -299,6 +300,41 @@ def test_pending_payload_and_options_use_item_encoding_hooks(db_uri):
     )
     assert restarted.list_pending_inputs(session.id) == []
     assert restarted.list_items(session.id).data == [receipt]
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        PROJECT_IDENTITY_ROLLOVER_PREFIX,
+    )
+
+    target = restarted.create_conversation()
+    role = uuid4().hex
+    restarted.set_labels(
+        session.id,
+        {
+            PROJECT_IDENTITY_LABEL_KEY: role,
+            PROJECT_IDENTITY_ROLLOVER_PREFIX + "successor": target.id,
+        },
+    )
+    restarted.set_labels(
+        target.id,
+        {
+            PROJECT_IDENTITY_LABEL_KEY: role,
+            PROJECT_IDENTITY_ROLLOVER_PREFIX + "predecessor": session.id,
+        },
+    )
+    source_file, copied_file = uuid4().hex, uuid4().hex
+    opaque = _input("encoded attachment")
+    opaque.data.content.append({"type": "input_file", "file_id": source_file})
+    [pending] = restarted.append(session.id, [opaque])
+    assert restarted.transfer_pending_inputs(session.id, target.id, close_only=True)
+    assert restarted.transfer_pending_inputs(
+        session.id, target.id, file_id_map={source_file: copied_file}
+    )
+    [moved] = EncodedStore(db_uri).list_pending_inputs(target.id)
+    assert moved.id == pending.id
+    assert moved.data.content == [
+        {"type": "input_text", "text": "encoded attachment"},
+        {"type": "input_file", "file_id": copied_file},
+    ]
 
 
 def test_pending_input_pages_continue_in_submission_order(db_uri):

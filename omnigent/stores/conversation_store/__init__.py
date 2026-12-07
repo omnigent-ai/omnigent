@@ -28,6 +28,7 @@ _logger = logging.getLogger(__name__)
 
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
+TRANSFERRED_INPUT_RESPONSE_ID = "rollover_transferred"
 STARTUP_LABEL = "omnigent.startup"
 MAX_PENDING_INPUTS = 100
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
@@ -639,6 +640,22 @@ class ConversationStore(ABC):
         status: str | None,
     ) -> bool:
         """Compare-and-set delivery state; None discards a canceled, unsent input."""
+        raise NotImplementedError
+
+    def transfer_pending_inputs(
+        self,
+        conversation_id: str,
+        successor_id: str,
+        *,
+        close_only: bool = False,
+        file_id_map: Mapping[str, str] | None = None,
+    ) -> bool:
+        """Move unsent inputs between linked role sessions and close predecessor admission.
+
+        With close_only, only fence new admission and claims. Submitted inputs
+        stay with their original receipt stream. Return false
+        while any is unconfirmed or the successor's bounded queue is full.
+        """
         raise NotImplementedError
 
     def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:

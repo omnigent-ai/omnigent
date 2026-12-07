@@ -1375,7 +1375,7 @@ async def test_role_session_golden_requests_and_replies(client_for: Any, db_uri:
                 )
                 assert response.status_code == 200, response.text
                 assert {**response.json(), "session_id": "<allocated>"} == reply
-                assert response.headers["X-Omnigent-Plane-Api"] == "1.2"
+                assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
                 retried = await client.create(body)
                 assert retried.session_id == response.json()["session_id"] and retried.joined
             assert not [sql for sql in statements if "project_identities" in sql.lower()]
@@ -3613,124 +3613,104 @@ async def test_lead_handoff_reads_bounded_open_ticket_history(
     assert handoff.count('"ticket_id"') <= 30
 
 
-@pytest.mark.parametrize("form", ["inprocess", "http"])
-async def test_role_seed_is_history_only_until_the_project_binds_and_sends_a_turn(
-    client_for: Any, db_uri: str, form: str
+@pytest.mark.parametrize("harness", ["claude-sdk", "codex-native"])
+async def test_role_handoff_is_only_executable_after_binding(
+    client_for: Any, db_uri: str, harness: str
 ) -> None:
-    # The transport journey guards against a seeded losing candidate executing as Lead.
+    # A latest-input-only native model must receive the handoff, while losing candidates never run.
     from omnigent.db.db_models import current_workspace_id
+    from omnigent.db.utils import now_epoch
+    from omnigent.factory.lead_rollover import (
+        PREDECESSOR,
+        RESERVATION,
+        LeadRollover,
+    )
+    from omnigent.factory.ticket_store import EventActor
 
     client = client_for("factory")
     project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
     app = client._transport.app
-    _use_role_form(client, form)
+    factory = app.state.factory
+    agent_id = uuid.uuid4().hex
+    location = f"{agent_id}/bundle"
+    factory.artifact_store.put(
+        location,
+        bundle_files(
+            {
+                "config.yaml": _spec(
+                    "handoff-agent",
+                    f"harness: {harness}"
+                    + ("\n    permission_mode: default" if harness == "claude-sdk" else ""),
+                )
+            }
+        ),
+    )
+    factory.agent_store.create(agent_id, "handoff-agent", location)
+    store = factory.conversation_store
+    old = store.create_conversation(
+        project_id=project_id,
+        agent_id=agent_id,
+        labels={
+            PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID,
+            RESERVATION: json.dumps({"at": 0, "position": 0}),
+        },
+    )
+    app.state.permission_store.grant(ALICE, old.id, LEVEL_OWNER)
+    assert factory.identities.set_active_session(
+        project_id, LEAD_IDENTITY_UUID, old.id, expected=None
+    )
+    factory.tickets.create_ticket(
+        project_id,
+        title="Review freeze checkpoint",
+        description="Keep this work open",
+        stage_id="open",
+        actor=EventActor(user_id=ALICE),
+    )
     role_request = RoleSessionRequest(
         workspace_id=current_workspace_id(),
         project_id=project_id,
         identity_id=LEAD_IDENTITY_UUID,
-        start_key=f"rollover:{uuid.uuid4().hex}",
+        start_key=f"rollover:{old.id}",
         user_id=ALICE,
         title="Lead",
-        fields={"agent_id": PROJECT_AGENT_ID},
-        seed=[_message("History-only handoff")],
+        fields={"agent_id": agent_id},
     )
+    assert "seed" not in RoleSessionRequest.model_fields
     first, joined = await asyncio.gather(
         app.state.role_sessions.create(role_request), app.state.role_sessions.create(role_request)
     )
     assert first.session_id == joined.session_id
-    store = app.state.factory.conversation_store
-    history = store.list_items(first.session_id).data
-    assert len(history) == 1 and history[0].response_id == "seed"
-    assert history[0].data.content[0]["text"] == "History-only handoff"
+    assert store.list_items(first.session_id).data == []
     assert store.list_pending_inputs(first.session_id) == []
-    identity = app.state.factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID)
-    assert identity is not None and identity.active_session_id is None
-    assert app.state.factory.identities.set_active_session(
-        project_id, LEAD_IDENTITY_UUID, first.session_id, expected=None
+    unbound = store.get_conversation(first.session_id)
+    with recorded_statements(db_uri) as statements:
+        assert await factory.before_role_delivery(unbound)
+    assert statements == []
+    store.set_labels(first.session_id, {PREDECESSOR: old.id})
+    assert not await factory.before_role_delivery(store.get_conversation(first.session_id))
+    assert store.list_pending_inputs(first.session_id) == []
+    assert factory.identities.set_active_session(
+        project_id, LEAD_IDENTITY_UUID, first.session_id, expected=old.id
     )
-    if form == "inprocess":
-        loser = await app.state.role_sessions.create(
-            role_request.model_copy(update={"start_key": "losing-rollover"})
-        )
-        assert not app.state.factory.identities.set_active_session(
-            project_id, LEAD_IDENTITY_UUID, loser.session_id, expected=None
-        )
-        await app.state.role_sessions.discard(loser.session_id)
-        assert store.get_conversation(loser.session_id).archived
-        assert store.list_pending_inputs(loser.session_id) == []
-
-
-async def test_role_seed_size_is_rejected_by_the_internal_http_receiver(
-    client_for: Any, db_uri: str
-) -> None:
-    # The receiver must enforce its own limit even when a sender bypasses validation.
-    from pydantic import ValidationError
-
-    from omnigent.db.db_models import current_workspace_id
-
-    client = client_for("factory")
-    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
-    payload = {
-        "workspace_id": current_workspace_id(),
-        "project_id": project_id,
-        "identity_id": LEAD_IDENTITY_UUID,
-        "start_key": "oversized-seed",
-        "user_id": ALICE,
-        "title": "Lead",
-        "fields": {"agent_id": PROJECT_AGENT_ID},
-        "seed": [_message("漢" * 9000)],
-    }
-    with pytest.raises(ValidationError):
-        RoleSessionRequest.model_validate(payload)
-    internal = create_session_plane_app(client._transport.app, auth=SharedTokenAuth("seed-token"))
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app=internal), base_url="http://internal"
-    ) as remote:
-        response = await remote.post(
-            "/internal/v1/role-sessions",
-            json=payload,
-            headers={"X-Omnigent-Plane-Token": "seed-token"},
-        )
-    assert response.status_code == 422
-
-
-async def test_role_seed_keeps_the_current_lead_when_http_receiver_is_older(
-    client_for: Any, db_uri: str
-) -> None:
-    # A real older-version HTTP boundary guards against silently dropping the handoff.
-    from omnigent.db.db_models import current_workspace_id
-    from omnigent.planes.api import PLANE_API_HEADER
-
-    client = client_for("factory")
-    project_id, _ = await _project_with_identity(client, db_uri, factory_on=True)
-    app = client._transport.app
-    internal = create_session_plane_app(app, auth=SharedTokenAuth("old-seed-token"))
-
-    @internal.middleware("http")
-    async def older_version(request: Request, call_next: Any) -> Any:
-        response = await call_next(request)
-        response.headers[PLANE_API_HEADER] = "1.1"
-        return response
-
-    before = app.state.factory.conversation_store.list_conversations().data
-    async with HttpRoleSessions(
-        token="old-seed-token", transport=httpx.ASGITransport(app=internal)
-    ) as remote:
-        with pytest.raises(OmnigentError) as refused:
-            await remote.create(
-                RoleSessionRequest(
-                    workspace_id=current_workspace_id(),
-                    project_id=project_id,
-                    identity_id=LEAD_IDENTITY_UUID,
-                    start_key="old-receiver",
-                    user_id=ALICE,
-                    title="Lead",
-                    fields={"agent_id": PROJECT_AGENT_ID},
-                    seed=[_message("Handoff")],
-                )
-            )
-    assert refused.value.code == ErrorCode.RUNNER_UNAVAILABLE
-    assert app.state.factory.conversation_store.list_conversations().data == before
+    loser = await app.state.role_sessions.create(
+        role_request.model_copy(update={"start_key": "losing-rollover"})
+    )
+    assert not factory.identities.set_active_session(
+        project_id, LEAD_IDENTITY_UUID, loser.session_id, expected=old.id
+    )
+    await app.state.role_sessions.discard(loser.session_id)
+    assert store.get_conversation(loser.session_id).archived
+    assert store.list_pending_inputs(loser.session_id) == []
+    app.state.host_sharded = True
+    runner_id = f"runner-{uuid.uuid4().hex}"
+    store.set_runner_id(first.session_id, runner_id)
+    store.touch_runner_liveness([runner_id], now_epoch())
+    assert await LeadRollover(app, app.state.session_inputs).check(old.id, ALICE)
+    [takeover] = store.list_pending_inputs(first.session_id)
+    text = takeover.data.content[0]["text"]
+    assert "Review freeze checkpoint" in text and "LEAD_HANDOFF" in text
+    assert len(text.encode()) <= 24 * 1024
+    assert store.list_items(first.session_id).data == []
 
 
 @pytest.mark.parametrize(
@@ -3741,14 +3721,24 @@ async def test_role_seed_keeps_the_current_lead_when_http_receiver_is_older(
         "reserved",
         "swapped",
         "two-replicas",
+        "pending",
+        "retried-before-transfer",
+        "submitted",
+        "unconfirmed-timeout",
+        "attachment",
+        "confirmed",
+        "deleted-predecessor",
+        "next-touch",
+        "next-touch-http",
         "overflow",
         "disabled",
         "http",
         "off",
+        "background-off",
     ],
 )
 async def test_lead_rollover_crash_and_delivery_contract(
-    client_for: Any, db_uri: str, phase: str
+    client_for: Any, db_uri: str, phase: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Durable phase recovery and real queues guard against lost or duplicated late inputs.
     from omnigent.db.db_models import current_workspace_id
@@ -3760,7 +3750,6 @@ async def test_lead_rollover_crash_and_delivery_contract(
         RESERVATION,
         SUCCESSOR,
         LeadRollover,
-        history_seed,
     )
 
     client = client_for("factory" if phase != "off" else "")
@@ -3802,11 +3791,14 @@ async def test_lead_rollover_crash_and_delivery_contract(
     )
     if phase == "http":
         _use_role_form(client, "http")
-    rollover = LeadRollover(app)
-    if phase in {"off", "http", "disabled"}:
+    if phase == "background-off":
+        app.state.factory_background_gate = lambda: False
+    rollover = LeadRollover(app, app.state.session_inputs)
+    if phase in {"off", "background-off", "http", "disabled"}:
         with recorded_statements(db_uri) as statements:
+            assert await factory.before_role_delivery(old)
             assert await rollover.check(old.id, ALICE)
-        if phase == "off":
+        if phase in {"off", "background-off"}:
             assert statements == []
         assert not [
             sql
@@ -3842,6 +3834,50 @@ async def test_lead_rollover_crash_and_delivery_contract(
             )
         ],
     )
+    pending = None
+    if phase in {
+        "pending",
+        "retried-before-transfer",
+        "submitted",
+        "unconfirmed-timeout",
+        "attachment",
+        "confirmed",
+    }:
+        from starlette.datastructures import Headers
+
+        from omnigent.server.schemas import SessionEventInput
+        from omnigent.server.startup_inputs import session_inputs
+
+        event = SessionEventInput.model_validate(_message("Durably accepted request"))
+        if phase == "attachment":
+            attached = factory.file_store.create("context.txt", 7, "text/plain", session_id=old.id)
+            factory.artifact_store.put(attached.blob_key or attached.id, b"context")
+            event.data["content"].append({"type": "input_file", "file_id": attached.id})
+        pending = await session_inputs(app).enqueue(
+            old.id,
+            event,
+            user_id=ALICE,
+            headers=Headers(),
+            first=False,
+        )
+        if phase in {"submitted", "unconfirmed-timeout", "confirmed"}:
+            assert store.transition_pending_input(
+                old.id, pending.id, expected="in_progress", status="incomplete"
+            )
+        if phase == "confirmed":
+            store.append(
+                old.id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id="receipt",
+                        stable_id=pending.id,
+                        replaces_pending_id=pending.id,
+                        data=pending.data,
+                        created_by=ALICE,
+                    )
+                ],
+            )
     if phase == "overflow":
         store.append(
             old.id,
@@ -3858,7 +3894,13 @@ async def test_lead_rollover_crash_and_delivery_contract(
                 for index in range(40)
             ],
         )
-    if phase == "swapped":
+    if phase in {
+        "swapped",
+        "next-touch",
+        "next-touch-http",
+        "deleted-predecessor",
+        "retried-before-transfer",
+    }:
         candidate = await app.state.role_sessions.create(
             RoleSessionRequest(
                 workspace_id=current_workspace_id(),
@@ -3868,7 +3910,6 @@ async def test_lead_rollover_crash_and_delivery_contract(
                 user_id=ALICE,
                 title="Lead",
                 fields={"agent_id": PROJECT_AGENT_ID},
-                seed=history_seed("Saved handoff"),
             )
         )
         store.set_labels(candidate.session_id, {PREDECESSOR: old.id})
@@ -3876,45 +3917,195 @@ async def test_lead_rollover_crash_and_delivery_contract(
             project_id, LEAD_IDENTITY_UUID, candidate.session_id, expected=old.id
         )
     if phase == "two-replicas":
-        await asyncio.gather(rollover.check(old.id, ALICE), LeadRollover(app).check(old.id, ALICE))
-    else:
+        await asyncio.gather(
+            rollover.check(old.id, ALICE),
+            LeadRollover(app, app.state.session_inputs).check(old.id, ALICE),
+        )
+    elif phase not in {
+        "next-touch",
+        "next-touch-http",
+        "deleted-predecessor",
+        "retried-before-transfer",
+    }:
         assert not await rollover.check(old.id, ALICE)  # No runner can receive a turn yet.
     active = factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID).active_session_id
     assert active != old.id
-    assert store.get_conversation(old.id).archived
-    assert store.get_conversation(old.id).labels[SUCCESSOR] == active
+    assert not store.get_conversation(old.id).archived
+    assert store.get_conversation(old.id).labels.get(SUCCESSOR) == (
+        None
+        if phase
+        in {"next-touch", "next-touch-http", "deleted-predecessor", "retried-before-transfer"}
+        else active
+    )
     assert store.get_conversation(active).labels[PREDECESSOR] == old.id
-    history = store.list_items(active).data
-    assert len(history) == 1 and history[0].response_id == "seed"
+    assert store.list_items(active).data == []
     assert store.list_pending_inputs(active) == []
     # A remote session heartbeat makes the real durable turn queue available without a runner.
     app.state.host_sharded = True
     runner_id = f"runner-{uuid.uuid4().hex}"
     store.set_runner_id(active, runner_id)
     store.touch_runner_liveness([runner_id], now_epoch())
-    recovered = LeadRollover(app)
-    assert await recovered.check(old.id, ALICE)
+    recovered = LeadRollover(app, app.state.session_inputs)
+    if phase == "next-touch-http":
+        from omnigent.planes.http_client import HttpTurnDelivery
+
+        internal = create_session_plane_app(app, auth=SharedTokenAuth("rollover-touch-token"))
+        app.state.turn_delivery = HttpTurnDelivery(
+            token="rollover-touch-token", transport=httpx.ASGITransport(app=internal)
+        )
+    if phase == "retried-before-transfer":
+        from omnigent.db.db_models import SqlConversationItem
+
+        retry = SessionEventInput.model_validate(_message("Durably accepted request"))
+        retry.data["stable_id"] = pending.id
+        await session_inputs(app).enqueue(
+            active, retry, user_id=ALICE, headers=Headers(), first=False
+        )
+        # A retry accepted a second later has the same stable id but a different partition key.
+        with store._conv_engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlConversationItem)
+                .where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == active,
+                    SqlConversationItem.id == pending.id,
+                )
+                .values(created_at=pending.created_at + 1)
+            )
+    if phase == "deleted-predecessor":
+        assert await store.delete_conversation(old.id)
+    if phase in {"submitted", "unconfirmed-timeout"}:
+        if phase == "unconfirmed-timeout":
+            from omnigent.server import startup_inputs
+
+            monkeypatch.setattr(startup_inputs, "_RECEIPT_TIMEOUT_S", 1.0)
+        assert not await recovered.check(old.id, ALICE)
+        assert not store.get_conversation(old.id).archived
+        assert store.get_item(old.id, pending.id).status == "incomplete"
+        assert not any(
+            "Durably accepted request" in str(item.data)
+            for item in store.list_pending_inputs(active)
+        )
+        if phase == "unconfirmed-timeout":
+            from tests._helpers.polling import poll_until_async
+
+            await poll_until_async(
+                lambda: store.get_item(old.id, pending.id).status == "failed", timeout_s=5
+            )
+        else:
+            store.append(
+                old.id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id="receipt",
+                        stable_id=pending.id,
+                        replaces_pending_id=pending.id,
+                        data=pending.data,
+                        created_by=ALICE,
+                    )
+                ],
+            )
+    if phase in {"next-touch", "next-touch-http", "deleted-predecessor"}:
+        # A real notification delivery is the first touch after the CAS and service recreation.
+        from omnigent.factory.notifications import TurnActor
+
+        session = store.get_conversation(active)
+        assert await app.state.deliver_factory_turn(
+            session,
+            "A ticket needs attention",
+            actor=TurnActor(ALICE),
+            stable_id=uuid.uuid4().hex,
+            automatic="ticket_update",
+        )
+        with recorded_statements(db_uri) as statements:
+            assert await factory.before_role_delivery(session)
+        reads = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
+        assert len(reads) == 1 and "conversation_labels" in reads[0]
+    else:
+        assert await recovered.check(old.id, ALICE)
+    if phase != "deleted-predecessor":
+        assert store.get_conversation(old.id).archived
     # Simulate a crash after the inputs committed but before completion was recorded.
     store.delete_label(active, FINISHED)
-    assert await recovered.check(old.id, ALICE)
+    assert await recovered.check(active if phase == "deleted-predecessor" else old.id, ALICE)
     queued = store.list_pending_inputs(active)
     if phase == "overflow":
         assert len(queued) == 32
         assert "41 transcript items" in str(queued[-1].data)
     elif phase in {"items", "ratio"}:
         assert len(queued) == 1
+    elif phase in {"pending", "retried-before-transfer", "submitted", "attachment", "confirmed"}:
+        assert len(queued) == 3
+        assert sum("Durably accepted request" in str(item.data) for item in queued) == 1
+        assert store.list_pending_inputs(old.id) == []
+        if phase == "attachment":
+            moved = store.get_item(active, pending.id)
+            copied_id = moved.data.content[1]["file_id"]
+            assert copied_id != attached.id
+            copied = factory.file_store.get(copied_id, session_id=active)
+            assert copied is not None
+            factory.file_store.delete(attached.id, session_id=old.id)
+            assert not factory.file_store.is_blob_key_orphaned(copied.blob_key)
+            assert factory.artifact_store.get(copied.blob_key) == b"context"
+        if phase == "pending":
+            from starlette.datastructures import Headers
+
+            from omnigent.server.schemas import SessionEventInput
+            from omnigent.server.startup_inputs import session_inputs
+
+            retry_event = SessionEventInput.model_validate(_message("Durably accepted request"))
+            retry_event.data["stable_id"] = pending.id
+            original = await session_inputs(app).enqueue(
+                old.id, retry_event, user_id=ALICE, headers=Headers(), first=False
+            )
+            assert original.deduplicated and original.id == pending.id
+            replay = await session_inputs(app).enqueue(
+                active, retry_event, user_id=ALICE, headers=Headers(), first=False
+            )
+            assert replay.deduplicated and replay.id == pending.id
+            assert not store.transition_pending_input(
+                old.id, pending.id, expected="in_progress", status="incomplete"
+            )
+            with pytest.raises(OmnigentError) as closed:
+                await session_inputs(app).enqueue(
+                    old.id,
+                    SessionEventInput.model_validate(_message("Too late")),
+                    user_id=ALICE,
+                    headers=Headers(),
+                    first=False,
+                )
+            assert closed.value.code == ErrorCode.CONFLICT
+    elif phase == "unconfirmed-timeout":
+        assert len(queued) == 3
+        assert store.get_item(old.id, pending.id).status == "failed"
+        assert "verify whether they ran" in str(queued[-1].data)
+        assert not any("Durably accepted request" in str(item.data) for item in queued)
+    elif phase == "deleted-predecessor":
+        assert len(queued) == 2
+        assert "A ticket needs attention" in str(queued[-1].data)
+    elif phase in {"next-touch", "next-touch-http"}:
+        assert len(queued) == 3
+        assert "A ticket needs attention" in str(queued[-1].data)
     else:
         assert len(queued) == 2
         assert sum("Preserve this late request" in str(item.data) for item in queued) == 1
-    assert "active Lead" in str(queued[0].data)
+    takeover = [item for item in queued if "active Lead" in str(item.data)]
+    assert len(takeover) == 1
+    assert "LEAD_HANDOFF" in str(takeover[0].data)
+    assert "ticket board" in str(takeover[0].data)
+    assert len(str(takeover[0].data.content[0]["text"]).encode()) <= 24 * 1024
     assert store.get_conversation(active).labels[FINISHED] == "1"
-    assert (
-        len(
-            [
-                session
-                for session in store.list_conversations(include_archived=True).data
-                if session.project_id == project_id
-            ]
-        )
-        == 2
-    )
+    assert len(
+        [
+            session
+            for session in store.list_conversations(include_archived=True).data
+            if session.project_id == project_id
+        ]
+    ) == (1 if phase == "deleted-predecessor" else 2)
+    if phase in {"submitted", "unconfirmed-timeout"}:
+        from omnigent.server.startup_inputs import session_inputs
+
+        await session_inputs(app).shutdown()
+    if phase == "next-touch-http":
+        await app.state.turn_delivery.aclose()

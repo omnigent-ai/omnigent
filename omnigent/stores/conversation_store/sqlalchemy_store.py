@@ -129,6 +129,7 @@ from omnigent.stores.conversation_store import (
     PINNED_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    PROJECT_IDENTITY_ROLLOVER_PREFIX,
     PROJECT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
@@ -139,6 +140,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_COPY_ID_PREFIX_LEN,
     SIDE_CHAT_LABEL_KEY,
     STARTUP_LABEL,
+    TRANSFERRED_INPUT_RESPONSE_ID,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     ConversationStore,
@@ -3276,6 +3278,180 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         return run_write_transaction(self._conv_session_immediate, "settle_pending_inputs", write)
 
+    def transfer_pending_inputs(
+        self,
+        conversation_id: str,
+        successor_id: str,
+        *,
+        close_only: bool = False,
+        file_id_map: Mapping[str, str] | None = None,
+    ) -> bool:
+        """Fence a linked role's unsent queue against appends, claims and receipts."""
+        if conversation_id == successor_id:
+            return False
+        prepared: dict[str, str] = {}
+        source_items = (
+            {}
+            if close_only
+            else {
+                item.id: item
+                for item in self.list_pending_inputs(conversation_id)
+                if item.status == "in_progress"
+            }
+        )
+        expected_data = {}
+        for item in source_items.values():
+            data = item.data.model_dump(exclude_none=True)
+            if file_id_map and _remap_item_file_references(data, file_id_map, successor_id):
+                prepared[item.id] = self._encode_item_data(json.dumps(data))
+            expected_data[item.id] = data
+        snapshots: dict[str, tuple[int, str, bool]] = {}
+        if source_items:
+            with self._conv_session("prepare_pending_input_transfer") as read:
+                existing = list(
+                    read.scalars(
+                        select(SqlConversationItem)
+                        .where(
+                            SqlConversationItem.workspace_id == current_workspace_id(),
+                            SqlConversationItem.conversation_id == successor_id,
+                            SqlConversationItem.id.in_(source_items),
+                        )
+                        .limit(MAX_PENDING_INPUTS + 1)
+                    )
+                )
+            decoded = self._decode_item_data_batch([row.data for row in existing])
+            for row, data in zip(existing, decoded, strict=True):
+                expected = dict(expected_data[row.id])
+                found = parse_item_data(decode_item_type(row.type), json.loads(data)).model_dump(
+                    exclude_none=True
+                )
+                if row.response_id != PENDING_INPUT_RESPONSE_ID:
+                    expected.pop("startup_options", None)
+                    found.pop("startup_options", None)
+                snapshots[row.id] = (
+                    row.created_at,
+                    row.data,
+                    row.type == encode_item_type(source_items[row.id].type)
+                    and row.created_by == source_items[row.id].created_by
+                    and expected == found,
+                )
+
+        def write(session: Session) -> bool:
+            for session_id in sorted((conversation_id, successor_id)):
+                self._lock_conversation(session, session_id)
+            source = session.get(SqlConversation, (current_workspace_id(), conversation_id))
+            target = session.get(SqlConversation, (current_workspace_id(), successor_id))
+            if source is None or target is None or target.archived:
+                return False
+            prefix = PROJECT_IDENTITY_ROLLOVER_PREFIX
+            source_labels = _fetch_labels(session, conversation_id)
+            target_labels = _fetch_labels(session, successor_id)
+            if (
+                source_labels.get(prefix + "successor") != successor_id
+                or target_labels.get(prefix + "predecessor") != conversation_id
+                or not source_labels.get(PROJECT_IDENTITY_LABEL_KEY)
+                or source_labels.get(PROJECT_IDENTITY_LABEL_KEY)
+                != target_labels.get(PROJECT_IDENTITY_LABEL_KEY)
+            ):
+                return False
+            _upsert_labels(
+                session, conversation_id, {prefix + "inputs_closed": successor_id}, now_epoch()
+            )
+            if close_only:
+                return True
+            rows = list(
+                session.scalars(
+                    select(SqlConversationItem)
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == conversation_id,
+                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                    )
+                    .order_by(SqlConversationItem.position)
+                    .limit(MAX_PENDING_INPUTS + 1)
+                )
+            )
+            if len(rows) > MAX_PENDING_INPUTS or any(
+                row.status == encode_item_status("incomplete") for row in rows
+            ):
+                return False
+            unsent = [row for row in rows if row.status == encode_item_status("in_progress")]
+            if any(row.id not in source_items for row in unsent):
+                return False
+            existing_by_id: dict[str, SqlConversationItem] = {}
+            if unsent:
+                for found in session.scalars(
+                    select(SqlConversationItem)
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == successor_id,
+                        SqlConversationItem.id.in_([row.id for row in unsent]),
+                    )
+                    .limit(MAX_PENDING_INPUTS + 1)
+                ):
+                    snapshot = snapshots.get(found.id)
+                    if (
+                        found.id in existing_by_id
+                        or snapshot is None
+                        or snapshot[:2] != (found.created_at, found.data)
+                    ):
+                        return False
+                    if not snapshot[2]:
+                        raise OmnigentError(
+                            "A successor input id belongs to different content",
+                            code=ErrorCode.CONFLICT,
+                        )
+                    existing_by_id[found.id] = found
+            queued = list(
+                session.scalars(
+                    select(SqlConversationItem.id)
+                    .where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == successor_id,
+                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
+                    )
+                    .limit(MAX_PENDING_INPUTS + 1)
+                )
+            )
+            if len(queued) + len(unsent) - len(existing_by_id) > MAX_PENDING_INPUTS:
+                return False
+            position = target.next_position
+            if position is None:
+                position = (
+                    session.execute(
+                        select(func.coalesce(func.max(SqlConversationItem.position), -1)).where(
+                            SqlConversationItem.workspace_id == current_workspace_id(),
+                            SqlConversationItem.conversation_id == successor_id,
+                        )
+                    ).scalar_one()
+                    + 1
+                )
+            for row in unsent:
+                # The bytes are already encoded; no encryption or artifact IO runs under locks.
+                values = {
+                    column.name: getattr(row, column.name)
+                    for column in SqlConversationItem.__table__.columns
+                }
+                values.update(
+                    conversation_id=successor_id,
+                    position=position,
+                    data=prepared.get(row.id, row.data),
+                )
+                if row.id not in existing_by_id:
+                    session.execute(insert(SqlConversationItem).values(**values))
+                    position += 1
+                # Keep a non-executable receipt at the original id for lost-response retries.
+                row.response_id = TRANSFERRED_INPUT_RESPONSE_ID
+                row.status = encode_item_status("completed")
+            target.next_position = position
+            if unsent and target_labels.get(STARTUP_LABEL) in (None, "ready"):
+                _upsert_labels(session, successor_id, {STARTUP_LABEL: "ready"}, now_epoch())
+            return True
+
+        return run_write_transaction(
+            self._conv_session_immediate, "transfer_pending_inputs", write
+        )
+
     def transition_pending_input(
         self,
         conversation_id: str,
@@ -3290,15 +3466,28 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> bool:
             self._lock_conversation(session, conversation_id)
-            row = session.get(
-                SqlConversationItem,
-                (
-                    current_workspace_id(),
-                    conversation_id,
-                    item_id,
-                    item.created_at,
-                ),
+            closed = (
+                select(SqlConversationLabel.value)
+                .where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key == PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed",
+                )
+                .scalar_subquery()
             )
+            found = session.execute(
+                select(SqlConversationItem, closed).where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == conversation_id,
+                    SqlConversationItem.id == item_id,
+                    SqlConversationItem.created_at == item.created_at,
+                )
+            ).first()
+            if found is None:
+                return False
+            row, destination = found
+            if status in {"in_progress", "incomplete"} and destination:
+                return False
             if (
                 row is None
                 or row.response_id != PENDING_INPUT_RESPONSE_ID
@@ -3827,18 +4016,36 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and item.stable_id not in existing_by_id
             }
             if new_pending:
-                queued = list(
-                    session.scalars(
-                        select(SqlConversationItem.id)
-                        .where(
-                            SqlConversationItem.workspace_id == workspace_id,
-                            SqlConversationItem.conversation_id == conversation_id,
-                            SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
-                        )
-                        .limit(MAX_PENDING_INPUTS)
+                pending_rows = (
+                    select(SqlConversationItem.id)
+                    .where(
+                        SqlConversationItem.workspace_id == workspace_id,
+                        SqlConversationItem.conversation_id == conversation_id,
+                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
                     )
+                    .limit(MAX_PENDING_INPUTS)
+                    .subquery()
                 )
-                if len(queued) + len(new_pending) > MAX_PENDING_INPUTS:
+                closed = (
+                    select(SqlConversationLabel.value)
+                    .where(
+                        SqlConversationLabel.workspace_id == workspace_id,
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key
+                        == PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed",
+                    )
+                    .scalar_subquery()
+                )
+                queued, destination = session.execute(
+                    select(
+                        select(func.count()).select_from(pending_rows).scalar_subquery(), closed
+                    )
+                ).one()
+                if destination:
+                    raise OmnigentError(
+                        "This role's input queue moved to its successor", code=ErrorCode.CONFLICT
+                    )
+                if queued + len(new_pending) > MAX_PENDING_INPUTS:
                     raise OmnigentError(
                         "Too many messages waiting for startup", code=ErrorCode.CONFLICT
                     )
