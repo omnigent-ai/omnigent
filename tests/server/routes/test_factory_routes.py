@@ -130,12 +130,22 @@ async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db
     for method, path in routes:
         if (method, path) == CLEANUP:
             continue
-        with recorded_statements(db_uri) as statements:
-            response = await client.request(
-                method, _url(path, project_id), json={}, headers=AS_ALICE
+        # Action-filter parameters must remain dark before validation or any store read.
+        filters = (
+            ("", "needs=you", "needs=input", "needs=input&owner=owner@example.com")
+            if (
+                method == "GET"
+                and path.rsplit("/", 1)[-1] in ("tickets", "search", "summary", "counts")
             )
-        assert response.status_code == 404, (method, path, response.text)
-        assert _counted(statements) == [], (method, path)
+            else ("",)
+        )
+        for query in filters:
+            with recorded_statements(db_uri) as statements:
+                response = await client.request(
+                    method, _url(path, project_id), params=query, json={}, headers=AS_ALICE
+                )
+            assert response.status_code == 404, (method, path, response.text)
+            assert _counted(statements) == [], (method, path)
     assert provider.calls == []
 
 

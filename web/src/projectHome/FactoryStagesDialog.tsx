@@ -112,7 +112,7 @@ export function FactoryStagesDialog({
       const stages = await editStages(projectId, edit);
       queryClient.setQueryData<FactorySettings>(
         factoryKeys.settings(projectId),
-        (current) => current && { ...current, stages },
+        (current) => current && { ...current, stages, stage_settings_fingerprint: undefined },
       );
       void queryClient.invalidateQueries({ queryKey: factoryKeys.board(projectId) });
       // Tickets in a removed stage moved, so an open ticket's stage may have changed.

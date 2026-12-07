@@ -55,6 +55,7 @@ vi.mock("./useFactoryProject", async (importOriginal) => {
             owner: mocks.owner,
             projectId: null,
             canEdit: false,
+            permissionLevel: null,
             canCreateSession: mocks.canCreateSession,
             pending: mocks.pending,
             error: mocks.error,
@@ -182,9 +183,12 @@ describe("ProjectHomeTitle", () => {
   });
 
   it.each([
-    { name: "Viewer", level: 1, menu: [] },
-    // A shared Editor still edits the stages, from a menu without the owner's actions.
-    { name: "Editor", level: 2, menu: ["Edit stages"] },
+    // A shared member still reads the mandate, from a menu without the owner's actions.
+    { name: "Viewer", level: 1, menu: ["View mandate"] },
+    // A shared Editor also edits the stages.
+    { name: "Editor", level: 2, menu: ["Edit stages", "View mandate"] },
+    // A shared Manager changes the mandate too.
+    { name: "Manager", level: 3, menu: ["Edit stages", "Edit mandate"] },
   ])("keeps a shared $name's header from creating a personal project", async ({ level, menu }) => {
     mocks.factoryFeature = true;
     mocks.realFactoryProject = true;
@@ -207,10 +211,10 @@ describe("ProjectHomeTitle", () => {
     expect(
       Object.values(usePaletteCommandsStore.getState().groups).flatMap((group) => group.commands),
     ).toEqual([]);
-    const actions = screen.queryAllByRole("button", { name: "Project actions for Payments" });
-    expect(actions).toHaveLength(menu.length > 0 ? 1 : 0);
-    for (const button of actions) fireEvent.pointerDown(button, { button: 0 });
-    expect(screen.queryAllByRole("menuitem").map((item) => item.textContent)).toEqual(menu);
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
+      button: 0,
+    });
+    expect(screen.getAllByRole("menuitem").map((item) => item.textContent)).toEqual(menu);
   });
 
   it.each(["pending", "error"])("keeps owner actions hidden while membership is %s", (state) => {

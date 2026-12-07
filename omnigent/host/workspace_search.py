@@ -67,10 +67,10 @@ from omnigent.inner.async_utils import run_sync_on_thread
 from omnigent.runner.environment_filesystem import (
     _SEARCH_SCAN_BUDGET,
     _glob_to_regex,
-    _lstat_beneath,
     _validate_path,
     describe_indexed_path,
     indexed_path_filter,
+    lstat_beneath,
     merge_entries,
     paths_under,
     search_indexed_paths,
@@ -127,7 +127,7 @@ def real_directory(root: Path, path: str, field: str) -> bool:
     """
     if not path:
         return True
-    found = _lstat_beneath(root, path)
+    found = lstat_beneath(root, path)
     if found is None:
         if os.path.lexists(root / path):
             raise ConnectError(
@@ -199,7 +199,7 @@ def _link_entry(workspace: Path, location: str, path: str, own: os.stat_result) 
     except (OSError, RuntimeError):
         resolved = None
     if resolved is not None and resolved.is_relative_to(workspace) and resolved != workspace:
-        target = _lstat_beneath(workspace, resolved.relative_to(workspace).as_posix())
+        target = lstat_beneath(workspace, resolved.relative_to(workspace).as_posix())
     is_dir = target is not None and stat.S_ISDIR(target.st_mode)
     described = target or own
     return FilesystemEntry(

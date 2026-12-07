@@ -157,3 +157,110 @@ def test_terminal_leaves_file_gestures_alone_with_the_feature_off(
     expect(page.get_by_text(_NOTICE)).to_have_count(0)
     if evidence is not None:
         page.screenshot(path=str(evidence / "before-drop.png"))
+
+
+# A desktop shell that answers dropped items' own paths, as main does for a session on this
+# machine; it records what the page asked. The names carry spaces, quotes and shell syntax.
+_LOCAL_PATHS_SHELL = """
+window.terminalLocalPathRequests = [];
+window.omnigentDesktop = {
+  kind: "electron",
+  setBadgeCount() {},
+  notify() { return Promise.resolve(false); },
+  onNotificationActivated() { return () => {}; },
+  getServerPicker() { return Promise.resolve(null); },
+  switchServer() { return Promise.resolve(); },
+  openServerSetup() {},
+  getHostIdentity() {
+    return Promise.resolve({ cliInstalled: true, hostId: "host_this_machine" });
+  },
+  onHostStatusChanged() { return () => {}; },
+  getDesktopFeatures() { return Promise.resolve({ terminalLocalPaths: { version: 1 } }); },
+  terminalLocalPaths(request) {
+    window.terminalLocalPathRequests.push({
+      sessionHostId: request.sessionHostId,
+      names: request.files.map((file) => file.name),
+    });
+    return Promise.resolve({
+      ok: true,
+      paths: request.files.map(() => "/tmp/drops/it's $HOME;(x) shot.png"),
+    });
+  },
+  cancelTerminalLocalPaths() {},
+};
+"""
+
+
+_THIS_MACHINE = "host_this_machine"
+
+
+def _route_session_host(page: Page, session_id: str, host_id: str) -> None:
+    """Report the session as running on ``host_id``, as a host-bound session's record does."""
+
+    def answer(route: Route) -> None:
+        response = route.fetch()
+        session = response.json()
+        session["host_id"] = host_id
+        route.fulfill(response=response, json=session)
+
+    page.route(re.compile(rf".*/v1/sessions/{re.escape(session_id)}(\?.*)?$"), answer)
+
+
+def test_terminal_types_the_own_paths_of_items_dropped_on_this_machine(
+    page: Page, terminal_session: tuple[str, str], tmp_path: Path
+) -> None:
+    """A capable desktop shell's paths reach a real shell as words it reads back unchanged."""
+    base_url, session_id = terminal_session
+    page.add_init_script(_LOCAL_PATHS_SHELL)
+    _route_flag(page, True)
+    _route_session_host(page, session_id, _THIS_MACHINE)
+    terminal = _open_shell(page, base_url, session_id, tmp_path)
+
+    textarea = terminal.locator(_INPUT)
+    typed = tmp_path / "typed.txt"
+    # Non-canonical, so each typed byte reaches the file at once, with no Enter. Bracketed paste
+    # stays on for ``cat``, so the typed word always comes framed, as at a shell prompt.
+    textarea.focus()
+    page.keyboard.insert_text(
+        f"stty -icanon min 1 -echo; printf '\\033[?2004h'; cat -v > {typed.name}"
+    )
+    page.keyboard.press("Enter")
+    poll_until(typed.exists, timeout_s=10, interval_s=0.05)
+    claimed = page.evaluate(_GESTURE, ["drop", _SCREEN, ""])
+    assert claimed == {"dragenter": False, "dragover": True, "drop": True}
+
+    expected = "/tmp/drops/it\\'s\\ \\$HOME\\;\\(x\\)\\ shot.png "
+    # The word arrives as one paste, inside xterm's own bracketed-paste framing.
+    framed = f"^[[200~{expected}^[[201~"
+    poll_until(lambda: typed.read_text() == framed, timeout_s=10, interval_s=0.05)
+    textarea.focus()
+    page.keyboard.press("Control+C")
+    page.keyboard.insert_text("stty sane")
+    page.keyboard.press("Enter")
+
+    # The shell reads each typed word back as exactly the path the desktop shell answered.
+    word = tmp_path / "word.txt"
+    word.write_text(typed.read_text().removeprefix("^[[200~").removesuffix("^[[201~"))
+    printed = tmp_path / "printed.txt"
+    page.keyboard.insert_text(f"eval \"printf '[%s]\\\\n' $(cat {word.name})\" > {printed.name}")
+    page.keyboard.press("Enter")
+    poll_until(lambda: printed.exists() and printed.read_text().endswith("\n"), timeout_s=10)
+    assert printed.read_text() == "[/tmp/drops/it's $HOME;(x) shot.png]\n"
+    requests = page.evaluate("window.terminalLocalPathRequests")
+    assert requests == [{"sessionHostId": _THIS_MACHINE, "names": ["shot one.png"]}]
+    expect(page.get_by_text(_NOTICE)).to_have_count(0)
+
+    evidence = _evidence_dir()
+    if evidence is not None:
+        # Evidence only: the drop cue, then the path typed at a live prompt.
+        page.keyboard.insert_text("clear")
+        page.keyboard.press("Enter")
+        page.evaluate(_GESTURE, ["drag", _SCREEN, ""])
+        expect(terminal.get_by_test_id("file-drop-overlay")).to_contain_text(
+            "Drop to add the path"
+        )
+        terminal.screenshot(path=str(evidence / "local-drag.png"))
+        page.evaluate(_GESTURE, ["drop", _SCREEN, ""])
+        page.wait_for_function("window.terminalLocalPathRequests.length === 2")
+        page.wait_for_timeout(500)
+        page.screenshot(path=str(evidence / "local-drop.png"))

@@ -71,6 +71,7 @@ vi.mock("./TerminalPaneSurface", () => ({
   TerminalPaneSurface: ({
     terminal,
     active,
+    shown,
     focusOnConnect,
     focusRequest,
   }: TerminalPaneSurfaceProps) => {
@@ -85,6 +86,7 @@ vi.mock("./TerminalPaneSurface", () => ({
       <div
         data-testid={`terminal-${terminal.id}`}
         data-active={String(active)}
+        data-shown={String(shown ?? active)}
         data-focus-request={focusRequest ?? ""}
       >
         <div {...{ [TERMINAL_SURFACE_ATTRIBUTE]: "" }}>
@@ -231,6 +233,8 @@ describe("SidebarTerminalPanes", () => {
     );
     expect((await screen.findByTestId("terminal-a")).dataset.active).toBe("true");
     expect(screen.getByTestId("terminal-b").dataset.active).toBe("false");
+    // Mounted but not selected: off screen, so it takes no drop.
+    expect(screen.getByTestId("terminal-b").dataset.shown).toBe("false");
 
     rerender(<Sidebar conversationId={id} shownKey="terminal:b" mountedKeys={["terminal:a"]} />);
     expect(screen.getByTestId("terminal-a").dataset.active).toBe("false");
@@ -244,6 +248,8 @@ describe("SidebarTerminalPanes", () => {
     render(<Sidebar conversationId={id} shownKey="terminal:a" />);
     expect((await screen.findByTestId("terminal-a")).dataset.active).toBe("true");
     expect(screen.getByTestId("terminal-b").dataset.active).toBe("false");
+    // The split's other pane is on screen without the keyboard, so a drop on it is for it.
+    expect(screen.getByTestId("terminal-b").dataset.shown).toBe("true");
     expect(readTerminalGroups(id)[0].split.focusedKey).toBe("terminal:a");
   });
 
