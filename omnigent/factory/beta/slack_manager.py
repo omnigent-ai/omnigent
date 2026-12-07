@@ -483,11 +483,19 @@ class _ManagerTargetChanged(_ManagerRetirementConflict):
 
 
 def _require_retirement_snapshot(current: ScheduledTask | None, previous: ScheduledTask) -> None:
-    if current != previous:
+    try:
+        if current is None or any(
+            getattr(current, name) != getattr(previous, name)
+            for name in ("id", "workspace_id", "user_id", "account_generation")
+        ):
+            raise OmnigentError("The Slack manager changed; retry", code=ErrorCode.CONFLICT)
+        # Scheduler timestamps and firing history do not change the owner's configuration.
+        _require_snapshot(current, previous, previous.state)
+    except OmnigentError as error:
         raise _ManagerRetirementConflict(
             "The automation changed while it was being repaired; try again",
             code=ErrorCode.CONFLICT,
-        )
+        ) from error
 
 
 RetirementAction = Literal[

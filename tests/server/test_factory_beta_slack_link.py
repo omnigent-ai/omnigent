@@ -346,11 +346,17 @@ async def test_gated_off_link_routes_run_no_beta_statement(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    ("people", "durable", "local_owner"),
-    [(True, False, False), (True, True, False), (False, False, False), (False, False, True)],
+    ("people", "durable", "local_owner", "later_page"),
+    [
+        (True, False, False, False),
+        (True, True, False, False),
+        (False, False, False, False),
+        (False, False, True, False),
+        (True, False, False, True),
+    ],
 )
 async def test_link_provisions_one_private_continuing_manager(
-    make: Any, durable: bool, people: bool, local_owner: bool
+    make: Any, durable: bool, people: bool, local_owner: bool, later_page: bool
 ) -> None:
     """Local and authenticated owners must see and control their manager through Automations."""
     from omnigent.factory.beta.slack_forwarding import factory_target, trigger_config
@@ -360,8 +366,24 @@ async def test_link_provisions_one_private_continuing_manager(
         "factory", opted_in=True, people=people, local_owner=local_owner
     )
     app.state.picker_curation = replace(
-        app.state.picker_curation, default_agent_name="slack-default"
+        app.state.picker_curation,
+        default_agent_name=None if later_page else "slack-default",
+        restrict_to_agent_names=("slack-default",),
     )
+    if later_page:
+        # Eligible agents beyond page one were missed in review; use the real indexed store.
+        from omnigent.db.db_models import SqlAgent
+
+        agents = app.state.agent_store
+        selected = agents.get_by_name("slack-default")
+        for index in range(100):
+            agents.create(uuid.uuid4().hex, f"excluded-{index}", selected.bundle_location)
+        with agents._engine.begin() as connection:
+            connection.execute(sa.update(SqlAgent).values(created_at=1))
+            connection.execute(
+                sa.update(SqlAgent).where(SqlAgent.id == selected.id).values(created_at=2)
+            )
+        assert selected.id not in {item.id for item in agents.list(limit=100, order="asc").data}
     scheduled, removed = [], []
     app.state.scheduled_task_dispatch_enabled = durable
     app.state.scheduled_task_store.configure_dispatch(durable)
@@ -1076,7 +1098,16 @@ async def test_manager_reservation_cannot_overwrite_a_changed_association(make: 
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("change", ["rollback-pause", "retargeted", "edit-before-retire"])
+@pytest.mark.parametrize(
+    "change",
+    [
+        "rollback-pause",
+        "retargeted",
+        "edit-before-retire",
+        "bookkeeping-auto",
+        "bookkeeping-manual",
+    ],
+)
 async def test_unlink_preserves_accepted_manager_changes(make: Any, change: str) -> None:
     """Unlink must not reactivate, delete or retire configuration accepted from the owner."""
     import asyncio
@@ -1090,6 +1121,14 @@ async def test_unlink_preserves_accepted_manager_changes(make: Any, change: str)
     tasks = app.state.scheduled_task_store
     task_id = binding["manager_task_id"]
     path = f"{_links(project)}/{binding['id']}"
+    if change == "bookkeeping-manual":
+        assert app.state.factory.beta.update_claim_metadata(
+            project,
+            slack_link.BINDING_KIND,
+            binding["id"],
+            {"created_manager_task_id": None},
+            claim_kind=slack_link.CLAIM_KIND,
+        )
     if change == "retargeted":
         other = (await client.post(_links(project), json={"channel_id": "C0OTHER"})).json()
         updated = await client.patch(
@@ -1138,9 +1177,20 @@ async def test_unlink_preserves_accepted_manager_changes(make: Any, change: str)
     try:
         await asyncio.wait_for(reached.wait(), 30)
         assert (await client.post(f"{path}/repair")).status_code == 409
-        patch = {"state": "paused"} if change == "rollback-pause" else {"name": "Owner edit"}
-        edited = await client.patch(f"/v1/scheduled-tasks/{task_id}", json=patch)
-        assert edited.status_code == 200, edited.text
+        if change.startswith("bookkeeping-"):
+            # Bookkeeping-only races escaped review; retirement must still delete or pause.
+            from omnigent.db.db_models import SqlScheduledTask
+
+            with tasks._engine.begin() as connection:
+                connection.execute(
+                    sa.update(SqlScheduledTask)
+                    .where(SqlScheduledTask.id == task_id)
+                    .values(next_run_at=now_epoch() + 120, last_run_at=now_epoch(), updated_at=1)
+                )
+        else:
+            patch = {"state": "paused"} if change == "rollback-pause" else {"name": "Owner edit"}
+            edited = await client.patch(f"/v1/scheduled-tasks/{task_id}", json=patch)
+            assert edited.status_code == 200, edited.text
         winner = tasks.get(task_id)
     finally:
         release.set()
@@ -1153,7 +1203,14 @@ async def test_unlink_preserves_accepted_manager_changes(make: Any, change: str)
         sa.event.remove(engine, "after_cursor_execute", after_marker)
     if change != "rollback-pause":
         assert removed is not None and removed.status_code == 200, removed.text if removed else ""
-    assert tasks.get(task_id) == winner
+    if change == "bookkeeping-auto":
+        assert tasks.get(task_id) is None
+    elif change == "bookkeeping-manual":
+        assert tasks.get(task_id) == replace(
+            winner, state="paused", next_run_at=None, updated_at=tasks.get(task_id).updated_at
+        )
+    else:
+        assert tasks.get(task_id) == winner
 
 
 @pytest.mark.asyncio

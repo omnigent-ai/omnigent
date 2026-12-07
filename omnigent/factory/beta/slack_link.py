@@ -58,6 +58,8 @@ BINDING_KIND, CLAIM_KIND, AUDIT_STREAM = "slack_binding", "slack_channel", "slac
 #: make a lookup read more pages.
 LINK_LOOKUP_LIMIT = 100
 MANAGER_OPERATION_TIMEOUT_SECONDS = 10 * 60
+MANAGER_AGENT_PAGE_SIZE = 100
+MANAGER_AGENT_MAX_PAGES = 10
 #: A Slack channel id: ``C…`` for a public channel, ``G…`` for an older private one.
 CHANNEL_ID = re.compile(r"[CG][A-Z0-9]{2,30}")
 #: A Slack workspace (team) id, ``T…``, or ``E…`` for an Enterprise Grid org.
@@ -459,22 +461,30 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         if agent is None and curation.default_agent_name:
             raise _invalid("The configured default agent is unavailable; choose another default")
         if agent is None:
-            page = await asyncio.to_thread(agents.list, limit=100, order="asc")
-            agent = next(
-                (
-                    item
-                    for item in page.data
-                    if item.session_id is None
-                    and item.project_id is None
-                    and (item.kind == "server" or item.created_by == caller.user_id)
-                    and item.name not in getattr(state, "suppressed_agent_names", ())
-                    and (
-                        not curation.restrict_to_agent_names
-                        or item.name in curation.restrict_to_agent_names
-                    )
-                ),
-                None,
-            )
+            # Bound each indexed page and the total discovery work; a default skips the walk.
+            after = None
+            for _ in range(MANAGER_AGENT_MAX_PAGES):
+                page = await asyncio.to_thread(
+                    agents.list, limit=MANAGER_AGENT_PAGE_SIZE, after=after, order="asc"
+                )
+                agent = next(
+                    (
+                        item
+                        for item in page.data
+                        if item.session_id is None
+                        and item.project_id is None
+                        and (item.kind == "server" or item.created_by == caller.user_id)
+                        and item.name not in getattr(state, "suppressed_agent_names", ())
+                        and (
+                            not curation.restrict_to_agent_names
+                            or item.name in curation.restrict_to_agent_names
+                        )
+                    ),
+                    None,
+                )
+                if agent is not None or not page.has_more:
+                    break
+                after = page.last_id
         if agent is None:
             raise _invalid("Choose a default agent before linking Slack")
         reject_proactive_agent_id(agent.id)
