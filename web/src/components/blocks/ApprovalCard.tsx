@@ -728,9 +728,13 @@ export function ApprovalCard({
   const requesterLine = requester ? <SubagentRequesterLine {...requester} /> : null;
 
   if (status === "pending" && terminalPrompt) {
-    // Mirrored from another session, the button would open the wrong terminal.
+    // The toggle opens the terminal of the chat it sits in, so only that chat's own card gets
+    // the button: not a copy in a pending list or popover, which can show another session's
+    // prompt, and not a mirrored or scoped child's card (a sub-agent tab).
     const openTerminal =
-      terminalFirst?.isTerminalFirst && !requester ? () => terminalFirst.setView("terminal") : null;
+      inChat && terminalFirst?.isTerminalFirst && !requester && !scopedConversationId
+        ? () => terminalFirst.setView("terminal")
+        : null;
     return (
       <Alert
         data-testid="approval-card"

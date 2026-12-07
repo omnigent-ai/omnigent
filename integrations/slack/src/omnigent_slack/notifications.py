@@ -246,22 +246,28 @@ class SlackNotifier:
         await self.post_ephemeral(client, key, user_id, text)
 
     def _session_web_link(self, session_id: str) -> str:
-        # Link to the session's conversation page in the Omnigent web UI, where a
-        # user can continue a thread that's mid-turn in Slack (the web UI accepts
-        # concurrent input and shows any pending actions).
-        #
-        # A Databricks workspace-hosted server is configured by its API proxy
-        # mount (``https://<ws>/api/2.0/omnigent``), but the web UI lives on the
-        # workspace SPA mount (``https://<ws>/omnigent``) — linking to the API
-        # mount answers JSON, not the UI. Map the path and keep any ``?o=<org>``
-        # workspace selector from the configured URL so multi-workspace (SPOG)
-        # hosts open in the right workspace. (This bot is standalone — it can't
-        # import ``omnigent.util.server_url`` — so the mount mapping is mirrored
-        # here.)
-        parts = urlsplit(self._server_url.rstrip("/"))
-        if parts.path == "/api/2.0/omnigent":
-            return urlunsplit(
-                (parts.scheme, parts.netloc, f"/omnigent/c/{session_id}", parts.query, "")
-            )
-        base = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
-        return f"{base}/c/{session_id}"
+        return session_web_link(self._server_url, session_id)
+
+
+def session_web_link(server_url: str, session_id: str) -> str:
+    """Link to the session's conversation page in the Omnigent web UI.
+
+    There a user can continue a thread that's mid-turn in Slack (the web UI
+    accepts concurrent input and shows any pending actions) or open the
+    agent's terminal.
+    """
+    # A Databricks workspace-hosted server is configured by its API proxy
+    # mount (``https://<ws>/api/2.0/omnigent``), but the web UI lives on the
+    # workspace SPA mount (``https://<ws>/omnigent``) — linking to the API
+    # mount answers JSON, not the UI. Map the path and keep any ``?o=<org>``
+    # workspace selector from the configured URL so multi-workspace hosts
+    # open in the right workspace. (This bot is standalone — it can't
+    # import ``omnigent.util.server_url`` — so the mount mapping is mirrored
+    # here.)
+    parts = urlsplit(server_url.rstrip("/"))
+    if parts.path == "/api/2.0/omnigent":
+        return urlunsplit(
+            (parts.scheme, parts.netloc, f"/omnigent/c/{session_id}", parts.query, "")
+        )
+    base = urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
+    return f"{base}/c/{session_id}"

@@ -2,13 +2,13 @@
 
 from __future__ import annotations
 
-import time
 from collections.abc import Callable
 from typing import Any
 
 import pytest
 
 from omnigent.db.db_models import workspace_scope
+from omnigent.harnesses.opencode_native.forwarder import provider_retry_label
 from omnigent.runtime import pending_elicitations
 from omnigent.server.routes.sessions import _publish_status
 from omnigent.server.terminal_prompts import (
@@ -16,6 +16,7 @@ from omnigent.server.terminal_prompts import (
     TerminalPromptTracker,
     terminal_prompts,
 )
+from tests._helpers.polling import poll_until
 
 _SID = "conv_terminal_prompt"
 _PROMPT = "Hook PreToolUse:Bash requires confirmation for this command: ls /tmp"
@@ -90,8 +91,16 @@ def test_a_new_prompt_replaces_the_old_one_and_a_quick_answer_never_shows(
     assert _prompts(_SID) == []
 
 
-@pytest.mark.parametrize("reason", ["dialog open", "terminal prompt"])
-def test_a_dialog_the_user_opened_or_a_guessed_prompt_shows_nothing(
+@pytest.mark.parametrize(
+    "reason",
+    [
+        "dialog open",
+        "terminal prompt",
+        provider_retry_label(2, "rate limited"),
+        provider_retry_label(None, None),
+    ],
+)
+def test_a_dialog_the_user_opened_a_guessed_prompt_or_a_retry_shows_nothing(
     timers: _Timers, reason: str
 ) -> None:
     _publish_status(_SID, "running", blocked_on=reason)
@@ -99,7 +108,9 @@ def test_a_dialog_the_user_opened_or_a_guessed_prompt_shows_nothing(
     assert _prompts(_SID) == []
 
 
-def test_a_card_from_the_harness_itself_is_not_doubled(timers: _Timers) -> None:
+def test_a_card_from_the_harness_itself_is_not_doubled_and_the_prompt_follows_it(
+    timers: _Timers,
+) -> None:
     harness_card = {
         "type": "response.elicitation_request",
         "elicitation_id": "elicit_claude_harness",
@@ -111,6 +122,24 @@ def test_a_card_from_the_harness_itself_is_not_doubled(timers: _Timers) -> None:
     assert [event["elicitation_id"] for event in pending_elicitations.snapshot_for(_SID)] == [
         "elicit_claude_harness"
     ]
+    # The harness card stops waiting while the terminal still shows the dialog.
+    pending_elicitations.resolve(_SID, "elicit_claude_harness")
+    timers.fire_all()
+    assert [prompt["content_preview"] for prompt in _prompts(_SID)] == [_PROMPT]
+
+
+def test_a_replica_that_loses_the_session_neither_publishes_nor_keeps_its_prompt(
+    timers: _Timers,
+) -> None:
+    _publish_status(_SID, "running", blocked_on="first prompt")
+    terminal_prompts.relinquish(_SID)
+    timers.fire_all()
+    assert _prompts(_SID) == []
+    _publish_status(_SID, "running", blocked_on="second prompt")
+    timers.fire_all()
+    assert len(_prompts(_SID)) == 1
+    terminal_prompts.relinquish(_SID)
+    assert _prompts(_SID) == []
 
 
 def test_a_publish_off_the_event_loop_lands_in_the_sessions_workspace() -> None:
@@ -118,12 +147,12 @@ def test_a_publish_off_the_event_loop_lands_in_the_sessions_workspace() -> None:
     try:
         with workspace_scope(424242):
             tracker.track(_SID, _PROMPT)
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline:
+
+        def published_in_workspace() -> int:
             with workspace_scope(424242):
-                if pending_elicitations.count_for(_SID):
-                    break
-            time.sleep(0.01)
+                return pending_elicitations.count_for(_SID)
+
+        poll_until(published_in_workspace, timeout_s=5, interval_s=0.01)
         with workspace_scope(424242):
             assert pending_elicitations.count_for(_SID) == 1
         assert pending_elicitations.count_for(_SID) == 0

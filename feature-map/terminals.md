@@ -52,6 +52,10 @@ with their own terminal retain the switcher.
 - Use the Chat/Terminal switcher in the session header.
 - Press ⌘/Ctrl+Alt+\ to toggle between Chat and Terminal view. The chord is
   off while a rail-opened shell owns the main view.
+- Click **Open terminal** on a "Waiting for an answer in the terminal" card, shown
+  when the agent stops on a dialog only its terminal shows. It opens the chat's own
+  session terminal, so a sub-agent tab's or mirrored child's card, and a copy in a
+  pending list or popover, have no button.
 - On a phone, use the view mode choice in the header menu.
 - Choose Resume when the terminal shows as stopped.
 - On desktop with `grid_sessions_display_ui` on (the default), use each grid cell's header switch.

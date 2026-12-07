@@ -292,7 +292,11 @@ shows "May need input" in Needs attention until the dialog closes. Claude
 reports done after the turn, so a dialog opened then leaves the row unchanged.
 A prompt only the terminal shows, such as a hook asking for confirmation, also
 becomes a pending question after about 15 seconds, so the Lead, the Inbox and
-tickets see it; its card says to answer in the terminal and clears once it is.
+tickets see it; a sub-agent's also shows in its parent's chat and pending count.
+Its card says to answer in the terminal, offers
+**Open terminal** for the chat's own session, takes no verdict (the server
+refuses one, and Slack only links to the session), and clears once it's answered.
+A provider retry status is not such a prompt.
 
 **Pi Smart Routing:** enable Smart Routing for the session, then send a task
 from Chat or type it into the native Pi terminal. Follow a completed tool call

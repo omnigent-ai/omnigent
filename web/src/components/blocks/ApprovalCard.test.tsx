@@ -25,6 +25,7 @@ import type { AnyBlock } from "@/lib/blocks";
 import { BlockStream } from "@/lib/blockStream";
 import { buildBubbles, type RenderItem } from "@/lib/renderItems";
 import { parseEventLines } from "@/lib/sse";
+import { ConversationScopeContext } from "@/components/chat/conversationScope";
 import {
   TerminalFirstContextProvider,
   type TerminalFirstContextValue,
@@ -2802,5 +2803,51 @@ describe("ApprovalCard — a prompt only the terminal shows", () => {
     expect(screen.queryByRole("button", { name: /approve|reject/i })).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Open terminal" }));
     expect(setView).toHaveBeenCalledWith("terminal");
+  });
+
+  it("offers no Open terminal in a sub-agent tab, whose toggle opens the parent's terminal", () => {
+    render(
+      <TooltipProvider>
+        <TerminalFirstContextProvider
+          value={
+            { isTerminalFirst: true, setView: vi.fn() } as unknown as TerminalFirstContextValue
+          }
+        >
+          <ConversationScopeContext.Provider value="conv_child">
+            <ElicitationCard item={terminalPromptEvent()} />
+          </ConversationScopeContext.Provider>
+        </TerminalFirstContextProvider>
+      </TooltipProvider>,
+    );
+    expect(screen.getByText("Waiting for an answer in the terminal")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open terminal" })).toBeNull();
+  });
+
+  it("offers no Open terminal on a pending-list copy, which may be another session's prompt", () => {
+    // A pending-input popover inside session A's terminal view can list session B's prompt.
+    render(
+      <TooltipProvider>
+        <TerminalFirstContextProvider
+          value={
+            { isTerminalFirst: true, setView: vi.fn() } as unknown as TerminalFirstContextValue
+          }
+        >
+          <ApprovalCard
+            elicitationId="elicit_terminal_other"
+            message="The agent is waiting for an answer in its terminal"
+            phase="tool_call"
+            policyName="terminal_prompt"
+            contentPreview="Hook PreToolUse:Bash requires confirmation"
+            requestedSchema={{}}
+            terminalPrompt
+            status="pending"
+            response={null}
+            onSubmit={vi.fn()}
+          />
+        </TerminalFirstContextProvider>
+      </TooltipProvider>,
+    );
+    expect(screen.getByText("Waiting for an answer in the terminal")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Open terminal" })).toBeNull();
   });
 });
