@@ -1,4 +1,5 @@
 // Ticket board journeys guard permissions, live updates, editing and responsive panel navigation.
+import { useState } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation, useNavigate } from "react-router-dom";
@@ -19,6 +20,7 @@ import { factoryUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpd
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { saveScrollTop } from "@/shell/useScrollRestore";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
+import { TicketLabelChips } from "./FactoryTicketLabelControls";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
@@ -4208,7 +4210,15 @@ describe("Factory board groups", () => {
     serveGroups({
       lanePages: [[{ value: "pat@example.com" }]],
       cells: {
-        "pat@example.com|cancelled": [[ticket({ title: "Dropped ticket", stage_id: "cancelled" })]],
+        "pat@example.com|cancelled": [
+          [
+            ticket({
+              title: "Dropped ticket",
+              stage_id: "cancelled",
+              labels: [{ key: "priority", value: "Revisit the cancelled work" }],
+            }),
+          ],
+        ],
       },
       stages: [
         { id: "open", name: "Open", is_complete: false, outcome: null },
@@ -4221,6 +4231,9 @@ describe("Factory board groups", () => {
       name: /Dropped ticket/,
     });
     expect(card).toHaveAttribute("data-cancelled");
+    expect(
+      within(card).getByRole("img", { name: "priority: Revisit the cancelled work" }),
+    ).toBeInTheDocument();
   });
 
   it("folds end stages into Finished in every lane, reading none of their cells until opened", async () => {
@@ -5018,9 +5031,42 @@ describe("Factory board retained state", () => {
     });
     expect(screen.getAllByTestId("factory-ticket-card")).toHaveLength(1);
     fireEvent.mouseUp(document);
-    fireEvent.touchStart(tooltip);
     fireEvent.click(tooltip);
     expect(card).not.toHaveAttribute("aria-current", "true");
+    const nextLabel = within(card).getByRole("img", {
+      name: "Needs a person: Choose a release window",
+    });
+    fireEvent.pointerLeave(label, { pointerType: "mouse" });
+    fireEvent.pointerMove(nextLabel, { pointerType: "mouse" });
+    await waitFor(() =>
+      expect(screen.getByRole("tooltip")).toHaveTextContent(
+        "Needs a person: Choose a release window",
+      ),
+    );
+  });
+
+  it("keeps tooltip touch events separate from enclosing actions", async () => {
+    function TouchAction() {
+      const [touched, setTouched] = useState(false);
+      return (
+        <button type="button" aria-pressed={touched} onTouchStart={() => setTouched(true)}>
+          <TicketLabelChips
+            compact
+            labels={[{ key: "priority", value: "Check the redirect" }]}
+            ask={undefined}
+            viewerId={null}
+          />
+        </button>
+      );
+    }
+    render(<TouchAction />);
+    const action = screen.getByRole("button");
+    const label = screen.getByRole("img", { name: "priority: Check the redirect" });
+    fireEvent.pointerMove(label, { pointerType: "mouse" });
+    fireEvent.touchStart(await screen.findByRole("tooltip"));
+    expect(action).toHaveAttribute("aria-pressed", "false");
+    fireEvent.touchStart(label);
+    expect(action).toHaveAttribute("aria-pressed", "true");
   });
 
   it("pages lane tickets and markers with their shared cursor and retains both pages", async () => {
