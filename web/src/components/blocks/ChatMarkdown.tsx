@@ -1188,6 +1188,7 @@ export function FilePathAwareMessageResponse({
   leadingCommand,
   isStreaming = false,
   linkPullRequestRefs = false,
+  components: componentOverrides,
   ...props
 }: React.ComponentProps<typeof MessageResponse> & {
   breaks?: boolean;
@@ -1195,8 +1196,11 @@ export function FilePathAwareMessageResponse({
   linkPullRequestRefs?: boolean;
   leadingCommand?: string;
 }) {
-  const components =
-    leadingCommand === undefined ? FILE_PATH_AWARE_COMPONENTS : LEADING_COMMAND_COMPONENTS;
+  const components = useMemo(() => {
+    const defaults =
+      leadingCommand === undefined ? FILE_PATH_AWARE_COMPONENTS : LEADING_COMMAND_COMPONENTS;
+    return componentOverrides ? { ...defaults, ...componentOverrides } : defaults;
+  }, [leadingCommand, componentOverrides]);
   const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
 
   // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
@@ -1280,12 +1284,24 @@ const PROSE_MARKDOWN_CLASS =
  * size, its line breaks stay, and raw HTML, such as a `<date>` placeholder,
  * shows as written.
  */
-export function ProseMarkdown({ children, className }: { children: string; className?: string }) {
+export function ProseMarkdown({
+  children,
+  className,
+  components,
+  allowWorkspaceImages,
+}: {
+  children: string;
+  className?: string;
+  components?: React.ComponentProps<typeof MessageResponse>["components"];
+  allowWorkspaceImages?: boolean;
+}) {
   return (
     <FilePathAwareMessageResponse
       mode="static"
       breaks
       literalHtml
+      components={components}
+      allowWorkspaceImages={allowWorkspaceImages}
       className={cn(PROSE_MARKDOWN_CLASS, className)}
     >
       {children}

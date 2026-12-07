@@ -42,6 +42,9 @@ import type { ActiveSelection } from "@/shell/codeViewerHelpers";
 import { FileError, FilePages, fileReadDenied, refreshProjectFileLists } from "./ProjectFiles";
 import { ProjectLinkForm } from "./ProjectLinks";
 
+import { allowedVideoType } from "@/lib/videoFetch";
+import { FACTORY_MEDIA_MAX_BYTES } from "./factoryTicketMediaFormat";
+
 const COMMENT_ANCHOR_MAX_CHARS = 2_000;
 const TEXT_PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
 const PDF_PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
@@ -165,6 +168,7 @@ function FileBody({
   const mime = mimeEssence(file.content_type);
   const isPdf = mime === "application/pdf";
   const isImage = classifyImage(mime).kind === "raster";
+  const videoType = allowedVideoType(mime, file.filename);
   const isMarkdown =
     mime === "text/markdown" || (mime === "text/plain" && /\.md$/i.test(file.filename));
   const isText =
@@ -173,12 +177,15 @@ function FileBody({
   let previewLimit = TEXT_PREVIEW_MAX_BYTES;
   if (isPdf) previewLimit = PDF_PREVIEW_MAX_BYTES;
   else if (isImage) previewLimit = IMAGE_PREVIEW_MAX_BYTES;
-  const supportedPreview = isImage || isPdf || isText;
+  else if (videoType) previewLimit = FACTORY_MEDIA_MAX_BYTES;
+  const supportedPreview = isImage || isPdf || isText || Boolean(videoType);
   const previewable = !isLink && supportedPreview && file.bytes <= previewLimit;
   const content = useQuery({
     queryKey: [...factoryKeys.file(projectId, file.id), "content"],
     queryFn: async ({ signal }) => {
       const blob = await readProjectFileContent(file.url, signal);
+      if (videoType && blob.size > FACTORY_MEDIA_MAX_BYTES)
+        throw new Error("File is too large to preview. Download to open it.");
       return {
         blob,
         text: isText ? await blob.text() : "",
@@ -192,12 +199,18 @@ function FileBody({
   const [imageUrl, setImageUrl] = useState<string | null>(null);
   const [imageError, setImageError] = useState<unknown>(null);
   useEffect(() => {
-    if (!isImage || !content.data) return;
+    if ((!isImage && !videoType) || !content.data || content.isError) return;
     const controller = new AbortController();
     setImageUrl(null);
     setImageError(null);
     let objectUrl: string | null = null;
-    void loadImageSource(content.data.blob, { type: mime, signal: controller.signal })
+    void (
+      videoType
+        ? Promise.resolve({
+            url: URL.createObjectURL(new Blob([content.data.blob], { type: videoType })),
+          })
+        : loadImageSource(content.data.blob, { type: mime, signal: controller.signal })
+    )
       .then((image) => {
         if (controller.signal.aborted) URL.revokeObjectURL(image.url);
         else {
@@ -212,7 +225,7 @@ function FileBody({
       controller.abort();
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
-  }, [isImage, mime, content.data]);
+  }, [isImage, videoType, mime, content.data, content.isError]);
   const comments = useInfiniteQuery({
     queryKey: [...factoryKeys.file(projectId, file.id), "comments"],
     queryFn: ({ pageParam }) => listProjectFileComments(projectId, file.id, pageParam),
@@ -398,6 +411,16 @@ function FileBody({
         </>
       );
     if (lostAccess || !content.data) return null;
+    if (videoType)
+      return imageUrl ? (
+        <video
+          src={imageUrl}
+          controls
+          preload="metadata"
+          aria-label={file.title || file.filename}
+          className="max-h-full max-w-full"
+        />
+      ) : null;
     if (isImage)
       return imageUrl ? (
         <img src={imageUrl} alt={file.title || file.filename} className="max-w-full" />

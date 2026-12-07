@@ -1147,13 +1147,14 @@ export function uploadProjectFile(
   file: File,
   folder = "",
   ticketId?: string,
+  signal?: AbortSignal,
 ): Promise<ProjectFile> {
   const body = new FormData();
   body.append("file", file);
   body.append("folder", folder);
   return request(
     ticketId ? ticketPath(projectId, ticketId, "/attachments") : projectPath(projectId, "/files"),
-    { method: "POST", body },
+    { method: "POST", body, signal },
   );
 }
 
