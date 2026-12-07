@@ -113,6 +113,7 @@ from omnigent.runner.resource_registry import (
     OMNIGENT_REPL_TERMINAL_ROLE,
     OPENCODE_NATIVE_TERMINAL_ROLE,
     PI_NATIVE_TERMINAL_ROLE,
+    PRIME_NATIVE_TERMINAL_ROLE,
     QWEN_NATIVE_TERMINAL_ROLE,
     SessionResourceRegistry,
     redacted_terminal_output,
@@ -11015,6 +11016,9 @@ async def _delete_native_bridge_dirs(
     from omnigent.harnesses.pi_native.bridge import (
         bridge_dir_for_session_id as pi_bridge_dir,
     )
+    from omnigent.harnesses.prime_native.bridge import (
+        bridge_dir_for_session_id as prime_bridge_dir,
+    )
     from omnigent.harnesses.qwen_native.bridge import (
         bridge_dir_for_session_id as qwen_bridge_dir,
     )
@@ -11037,6 +11041,7 @@ async def _delete_native_bridge_dirs(
         cursor_bridge_dir(session_id),
         goose_bridge_dir(session_id),
         hermes_bridge_dir(session_id),
+        prime_bridge_dir(session_id),
         kimi_bridge_dir(session_id),
         kiro_bridge_dir(session_id),
         opencode_bridge_dir(labels.get(OPENCODE_NATIVE_BRIDGE_ID_LABEL_KEY) or session_id),
@@ -11316,6 +11321,136 @@ async def _launch_opencode(ctx: NativeLaunchContext) -> SessionResourceView:
 async def _launch_goose(ctx: NativeLaunchContext) -> SessionResourceView:
     """Adapter: build the goose-native terminal from a launch context."""
     return await _auto_create_goose_terminal(
+        ctx.session_id,
+        ctx.resource_registry,
+        ctx.publish_event,
+        server_client=ctx.server_client,
+        ensure_comment_relay=ctx.ensure_comment_relay,
+        agent_spec=ctx.agent_spec,
+    )
+
+
+async def _auto_create_prime_terminal(
+    session_id: str,
+    resource_registry: SessionResourceRegistry,
+    publish_event: Callable[[str, _JsonObject], None],
+    *,
+    server_client: httpx.AsyncClient | None,
+    ensure_comment_relay: _EnsureCommentRelay | None = None,
+    agent_spec: AgentSpec | ResolvedSpec | None = None,
+) -> SessionResourceView:
+    """Auto-create the Prime Agent TUI terminal for a prime-native session."""
+    del ensure_comment_relay
+    from omnigent.harnesses.prime_native.bridge import (
+        bridge_dir_for_session_id,
+        clear_prime_session_info,
+        write_tmux_target,
+    )
+    from omnigent.harnesses.prime_native.forwarder import (
+        clear_prime_bridge_state,
+        supervise_prime_forwarder,
+    )
+    from omnigent.harnesses.prime_native.main import resolve_prime_executable
+    from omnigent.inner.datamodel import OSEnvSpec, TerminalEnvSpec
+
+    await _cancel_auto_forwarder_task(session_id)
+
+    bridge_dir = bridge_dir_for_session_id(session_id)
+    clear_prime_bridge_state(bridge_dir)
+    clear_prime_session_info(bridge_dir)
+
+    launch_config = await _pi_native_launch_config(
+        harness="prime-native",
+        session_id=session_id,
+        server_client=server_client,
+    )
+    workspace = os.path.realpath(str(launch_config.workspace))
+    prime_command = resolve_prime_executable()
+    launch_epoch_s = time.time()
+    prime_args = [*(launch_config.terminal_launch_args or [])]
+
+    explicit_session_id: str | None = None
+    has_session_flag = any(
+        a in ("-r", "--resume", "-c", "--continue", "--fork")
+        or a.startswith(("--resume=", "--fork="))
+        for a in prime_args
+    )
+    if not has_session_flag:
+        if launch_config.external_session_id:
+            explicit_session_id = launch_config.external_session_id
+            prime_args.extend(["--resume", explicit_session_id])
+        elif launch_config.fork_carry_history and launch_config.fork_source_external_id:
+            prime_args.extend(["--fork", launch_config.fork_source_external_id])
+
+    agent_os_env = _agent_os_env_from_spec(agent_spec)
+    terminal_view = await resource_registry.launch_required_terminal(
+        session_id=session_id,
+        terminal_name="prime",
+        session_key="main",
+        resource_role=PRIME_NATIVE_TERMINAL_ROLE,
+        parent_os_env=agent_os_env,
+        spec=TerminalEnvSpec(
+            os_env=OSEnvSpec(
+                type="caller_process",
+                cwd=workspace,
+                sandbox=(agent_os_env.sandbox if agent_os_env is not None else None),
+            ),
+            command=prime_command,
+            args=prime_args,
+            env={},
+            scrollback=100_000,
+            tmux_allow_passthrough=True,
+            tmux_start_on_attach=False,
+        ),
+    )
+
+    terminal_registry = resource_registry.terminal_registry
+    if terminal_registry is not None:
+        instance = terminal_registry.get(session_id, "prime", "main")
+        if instance is not None and instance.running:
+            write_tmux_target(
+                bridge_dir,
+                socket_path=instance.socket_path,
+                tmux_target=instance.tmux_target,
+                workspace=workspace,
+                launch_epoch_s=launch_epoch_s,
+            )
+
+    publish_event(
+        session_id,
+        {
+            "type": "session.resource.created",
+            "resource": session_resource_view_to_dict(terminal_view),
+        },
+    )
+
+    from omnigent.runner._entry import _make_auth_token_factory, _RunnerDatabricksAuth
+
+    server_url = _required_runner_env("RUNNER_SERVER_URL")
+    _runner_auth = _RunnerDatabricksAuth(await asyncio.to_thread(_make_auth_token_factory))
+
+    _register_auto_forwarder_task(
+        session_id,
+        asyncio.create_task(
+            supervise_prime_forwarder(
+                base_url=server_url,
+                headers={},
+                auth=_runner_auth,
+                session_id=session_id,
+                bridge_dir=bridge_dir,
+                workspace=workspace,
+                launch_epoch_s=launch_epoch_s,
+                explicit_session_id=explicit_session_id,
+            ),
+            name=f"prime-native-forwarder:{session_id}",
+        ),
+    )
+    return terminal_view
+
+
+async def _launch_prime(ctx: NativeLaunchContext) -> SessionResourceView:
+    """Adapter: build the prime-native terminal from a launch context."""
+    return await _auto_create_prime_terminal(
         ctx.session_id,
         ctx.resource_registry,
         ctx.publish_event,

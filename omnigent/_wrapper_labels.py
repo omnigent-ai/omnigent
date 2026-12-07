@@ -90,3 +90,6 @@ DEVIN_NATIVE_WRAPPER_VALUE = "devin-native-ui"
 # Value the ``omnigent hermes`` wrapper writes into
 # ``conversations.labels[WRAPPER_LABEL_KEY]``.
 HERMES_NATIVE_WRAPPER_VALUE = "hermes-native-ui"
+# Value the ``omnigent prime`` / ``omnigent prime-agent`` wrapper writes into
+# ``conversations.labels[WRAPPER_LABEL_KEY]``.
+PRIME_NATIVE_WRAPPER_VALUE = "prime-native-ui"

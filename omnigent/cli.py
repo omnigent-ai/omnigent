@@ -1895,6 +1895,7 @@ _HARNESS_COMMANDS: frozenset[str] = frozenset(
         "opencode",
         "pi",
         "polly",
+        "prime",
         "qwen",
     }
 )
@@ -2257,6 +2258,8 @@ _CLICK_SUBCOMMANDS: frozenset[str] = frozenset(
         "pane-split",
         "pi",
         "polly",
+        "prime",
+        "prime-agent",
         "qwen",
         "resume",
         "run",
@@ -8717,6 +8720,12 @@ _NATIVE_TERMINAL_DISPATCH_SPECS: dict[str, _NativeTerminalDispatchSpec] = {
     "hermes": _NativeTerminalDispatchSpec(
         module="omnigent.harnesses.hermes_native.main",
         function="run_hermes_native",
+        args_param="extra_args",
+        model_strategy="explicit_passthrough",
+    ),
+    "prime": _NativeTerminalDispatchSpec(
+        module="omnigent.harnesses.prime_native.main",
+        function="run_prime_native",
         args_param="extra_args",
         model_strategy="explicit_passthrough",
     ),

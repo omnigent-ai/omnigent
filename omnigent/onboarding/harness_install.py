@@ -190,6 +190,10 @@ DEVIN_KEY = "devin"
 
 _DEVIN_INSTALL_HINT = "curl -fsSL https://cli.devin.ai/install.sh | bash"
 
+PRIME_KEY = "prime"
+
+_PRIME_INSTALL_HINT = "install prime-agent so 'prime-agent' is on PATH"
+
 # Anthropic recommends its native installer over ``npm install -g``: it writes
 # to a user-writable ``~/.local/bin`` and self-updates, so it sidesteps the
 # EACCES failure on a root-owned npm global prefix.
@@ -356,6 +360,15 @@ _HARNESS_INSTALL: dict[str, HarnessInstallSpec] = {
         install_command=("bash", "-c", _DEVIN_INSTALL_HINT),
         auth_hint="run `devin auth login` (Omnigent stores no Devin credential)",
     ),
+    PRIME_KEY: HarnessInstallSpec(
+        "Prime Agent",
+        "prime-agent",
+        package=None,
+        install_hint=_PRIME_INSTALL_HINT,
+        auth_hint=(
+            "configure prime-agent in ~/.prime/agent/ (Omnigent stores no Prime Agent credential)"
+        ),
+    ),
 }
 
 
@@ -427,6 +440,10 @@ _HARNESS_NAME_TO_KEY: dict[str, str] = {
     # gates on the same binary through the catalog.
     "devin-native": DEVIN_KEY,
     "native-devin": DEVIN_KEY,
+    PRIME_KEY: PRIME_KEY,
+    "prime-agent": PRIME_KEY,
+    "prime-native": PRIME_KEY,
+    "native-prime": PRIME_KEY,
 }
 
 
