@@ -69,6 +69,8 @@ class WorkingCopySnapshot:
     :param captured_at: Unix time the capture finished.
     :param skipped_files: Changed or untracked files left out by the size limits.
     :param index_state: The checkout's index state when the capture started.
+    :param nested_repositories: Untracked repositories inside the checkout, relative to its
+        top level; a listing of a folder holding one refuses, as the live listing does.
     """
 
     head: str
@@ -76,6 +78,7 @@ class WorkingCopySnapshot:
     captured_at: float
     skipped_files: int
     index_state: tuple[int, ...] | None
+    nested_repositories: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -90,6 +93,7 @@ class CapturePaths:
     added: list[bytes]
     removed: list[bytes]
     skipped: int
+    nested_repositories: tuple[str, ...] = ()
 
 
 def capture_paths(
@@ -116,7 +120,11 @@ def capture_paths(
     records = status_output.split(b"\0")
     if truncated:
         records.pop()  # cut at the cap; a complete last record ends in NUL, leaving b""
+    nested: list[str] = []
     for record in records:
+        if record[:3] == b"?? " and record.endswith(b"/"):
+            # With every untracked file listed, only a nested repository is listed as ``dir/``.
+            nested.append(os.fsdecode(record[3:-1]))
         path = record[3:].rstrip(b"/")  # an untracked repository is listed as ``dir/``
         if len(record) < 4 or not path:
             continue
@@ -145,7 +153,7 @@ def capture_paths(
         else:
             total += found.st_size
             added.append(path)
-    return CapturePaths(added, removed, skipped)
+    return CapturePaths(added, removed, skipped, tuple(nested))
 
 
 def _index_state(git_directory: Path) -> tuple[int, ...] | None:
@@ -332,6 +340,7 @@ async def capture(
         captured_at=time.time(),
         skipped_files=paths.skipped + (1 if status.overflowed else 0),
         index_state=index_state,
+        nested_repositories=paths.nested_repositories,
     )
 
 

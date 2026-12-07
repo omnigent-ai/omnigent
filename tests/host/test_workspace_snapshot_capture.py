@@ -234,6 +234,7 @@ def test_capture_paths_sorts_listed_paths_by_what_is_on_disk(tmp_path: Path) -> 
         b"pipe",
     ]
     assert paths.skipped == 0
+    assert paths.nested_repositories == ("vendor",)
 
 
 def test_capture_paths_leaves_out_an_unreadable_file(tmp_path: Path) -> None:
