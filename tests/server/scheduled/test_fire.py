@@ -585,8 +585,11 @@ class FakeHostStore:
 
 
 class FakeHostConn:
-    def __init__(self, registered_with_managed_token: bool = False) -> None:
+    def __init__(self, registered_with_managed_token: bool = False, host=None) -> None:
         self.registered_with_managed_token = registered_with_managed_token
+        self.owner = host.user_id if host is not None else None
+        self.account_generation = host.account_generation if host is not None else None
+        self.last_frame_at = 0
 
 
 class FakeHostRegistry:
@@ -594,15 +597,24 @@ class FakeHostRegistry:
         self, online: set[str] | None = None, sandbox_hosts: set[str] | None = None
     ) -> None:
         self.online = online or set()
+        self.hosts = {}
         # Hosts whose live connection authenticated with a managed launch token.
         self.sandbox_hosts = sandbox_hosts or set()
 
     def get(self, host_id: str) -> object | None:
-        if host_id in self.sandbox_hosts:
-            return FakeHostConn(registered_with_managed_token=True)
-        if host_id in self.online:
-            return FakeHostConn()
+        host = self.hosts.get(host_id)
+        if host_id in self.sandbox_hosts or host_id in self.online:
+            return FakeHostConn(
+                registered_with_managed_token=(
+                    host_id in self.sandbox_hosts
+                    or (host is not None and host.sandbox_provider is not None)
+                ),
+                host=host,
+            )
         return None
+
+    def online_host_ids(self):
+        return sorted(self.online | self.sandbox_hosts)
 
 
 class FakePolicyStore:
@@ -687,14 +699,18 @@ class FakePolicyStore:
 
 
 def _deps(sched_store: FakeScheduledTaskStore, **overrides: Any) -> FireDeps:
+    host_store = overrides.get("host_store", FakeHostStore())
+    host_registry = overrides.get("host_registry", FakeHostRegistry())
+    if isinstance(host_registry, FakeHostRegistry) and isinstance(host_store, FakeHostStore):
+        host_registry.hosts = host_store.hosts
     return FireDeps(
         scheduled_task_store=sched_store,
         agent_store=overrides.get("agent_store", FakeAgentStore()),
         conversation_store=overrides.get("conversation_store", FakeConversationStore()),
         permission_store=overrides.get("permission_store", FakePermissionStore()),
         policy_store=overrides.get("policy_store"),
-        host_store=overrides.get("host_store", FakeHostStore()),
-        host_registry=overrides.get("host_registry", FakeHostRegistry()),
+        host_store=host_store,
+        host_registry=host_registry,
         agent_cache=overrides.get("agent_cache"),
         runner_router=overrides.get("runner_router"),
         tunnel_registry=overrides.get("tunnel_registry"),

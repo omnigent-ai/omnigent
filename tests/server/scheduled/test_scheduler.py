@@ -489,6 +489,10 @@ async def test_ten_minute_timer_by_execution(execution_target, session_mode):
         "offline",
         "missed",
         "reporter_failure",
+        "host_reads",
+        "host_reads_reconnect",
+        "run_now",
+        "run_now_claimed",
         "gone",
         "paused",
         "changed_prompt",
@@ -599,6 +603,14 @@ async def test_host_reconnect_and_missed_run_history(
             **scheduler_options,
         )
 
+    if scenario in {"host_reads", "host_reads_reconnect"}:
+        # Offline registrations must not make an online fire read more host rows.
+        for index in range(64):
+            hosts.upsert_on_connect(uuid.uuid4().hex, f"offline-host-{index}", "local")
+        task = store.update(task.id, host_id=None)
+        if scenario == "host_reads":
+            hosts.upsert_on_connect(host_id, "scheduled-host", "local")
+            conn = registry.register(host_id, FakeWebSocket(), _make_hello(), owner="local")
     engine = scheduler()
     if scenario == "reporter_failure":
         # Reporting faults must not disable this task or its neighbors at startup or misfire.
@@ -658,7 +670,64 @@ async def test_host_reconnect_and_missed_run_history(
                 return
 
     peer = None
+    manual_fire = None
+    capture = contextlib.ExitStack()
     try:
+        if scenario in {"run_now", "run_now_claimed"}:
+            # Manual runs must fail promptly while scheduled runs retain their grace.
+            if scenario == "run_now":
+                await fire_module.build_run_now(deps)(task.workspace_id, task.id)
+            else:
+                from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+                from omnigent.server.scheduled.schedule import manual_trigger_key
+
+                store.configure_dispatch(True)
+                run = store.request_manual_run(
+                    task,
+                    now=int(clock.now()),
+                    trigger_key=manual_trigger_key(),
+                    host_id=host_id,
+                )
+                claimed_task, run = store.claim_pending_run(
+                    run,
+                    now=int(clock.now()),
+                    lease_seconds=120,
+                )
+                lease = StartupLease(store, run, now=clock.now, lease_seconds=120)
+                manual_fire = asyncio.create_task(
+                    fire_module.ClaimedRunExecutor(deps).fire(
+                        claimed_task,
+                        lease,
+                    )
+                )
+            await poll_until_async(
+                lambda: (
+                    checked_clock.is_set()
+                    or any(row.status == "failed" for row in store.list_runs(task.id)[0])
+                ),
+                timeout_s=5,
+                interval_s=0.01,
+            )
+            assert not checked_clock.is_set(), "Manual Run now entered the reconnect grace"
+            rows, _ = store.list_runs(task.id)
+            assert len(rows) == 1 and rows[0].error_code == "host_offline"
+            assert rows[0].status == "failed" and rows[0].conversation_id is None
+            return
+        if scenario in {"host_reads", "host_reads_reconnect"}:
+            from tests._helpers.statements import recorded_statements
+
+            statements = capture.enter_context(recorded_statements(db_uri))
+        if scenario == "host_reads":
+            await fire_module._await_host_reconnect(deps, task)
+            assert not statements, "An online host added preflight database reads"
+            peer = asyncio.create_task(host_peer())
+            await timers.fire_latest()
+            await poll_until_async(lambda: bool(launch_frames), timeout_s=10, interval_s=0.01)
+            host_reads = [query for query in statements if "from hosts" in query.lower()]
+            assert host_reads and len(host_reads) <= 6, host_reads
+            assert all("hosts.host_id =" in query for query in host_reads), host_reads
+            assert not checked_clock.is_set(), "An online host entered the reconnect grace"
+            return
         await timers.fire_latest()
         await poll_until_async(
             lambda: checked_clock.is_set() or bool(store.list_runs(task.id)[0]),
@@ -688,7 +757,7 @@ async def test_host_reconnect_and_missed_run_history(
                 }[scenario]
                 updated = store.update(task.id, **changes)
                 assert updated.updated_at == task.updated_at
-        if scenario == "reconnect" or changed_during_wait:
+        if scenario in {"reconnect", "host_reads_reconnect"} or changed_during_wait:
             hosts.upsert_on_connect(host_id, "scheduled-host", "local")
             conn = registry.register(host_id, FakeWebSocket(), _make_hello(), owner="local")
             peer = asyncio.create_task(host_peer())
@@ -707,6 +776,10 @@ async def test_host_reconnect_and_missed_run_history(
             session = deps.conversation_store.get_conversation(launch_frames[0]["session_id"])
             assert session is not None and session.host_id == host_id
             assert session.workspace == "/repo"
+            if scenario == "host_reads_reconnect":
+                host_reads = [query for query in statements if "from hosts" in query.lower()]
+                assert host_reads and len(host_reads) <= 6, host_reads
+                assert all("hosts.host_id =" in query for query in host_reads), host_reads
         else:
             clock.advance(1)
             await poll_until_async(
@@ -718,8 +791,13 @@ async def test_host_reconnect_and_missed_run_history(
             assert rows[0].scheduled_at == due and rows[0].fired_at >= due + 180
             assert not launch_frames
     finally:
+        capture.close()
         engine.stop()
         registry.deregister(host_id)
+        if manual_fire is not None:
+            manual_fire.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await manual_fire
         for pending in list(fire_module._PENDING_FIRES):
             pending.cancel()
             with contextlib.suppress(asyncio.CancelledError):

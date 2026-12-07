@@ -149,6 +149,7 @@ from omnigent.server.scheduled.schedule import (
     is_trigger_automation,
     joins_session_sandbox,
     manual_session_id,
+    original_trigger_key,
     strip_trigger_header,
     task_timezone,
     timer_origin,
@@ -788,6 +789,7 @@ def build_run_now(
         returns ``True`` if a fire was started, ``False`` if it was skipped
         (row gone, or a fire for that task is already in flight).
     """
+    deps = replace(deps, host_reconnect_grace_s=0)
     fire_dispatch = _build_fire_dispatch(deps, launch_dispatch)
 
     async def run_now(
@@ -1983,32 +1985,48 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
     return replace(task, host_id=host_id, workspace=workspace)
 
 
+def _online_owner_host(deps: FireDeps, task: ScheduledTask) -> str | None:
+    """Find the owner's most recently active eligible connection on this replica."""
+    registry = deps.host_registry
+    if registry is None:
+        return None
+    owner = task.user_id or RESERVED_USER_LOCAL
+    connections = ((host_id, registry.get(host_id)) for host_id in registry.online_host_ids())
+    eligible = (
+        (host_id, conn)
+        for host_id, conn in connections
+        if conn is not None
+        and (conn.owner == owner or (task.user_id is None and conn.owner is None))
+        and (task.user_id is None or conn.account_generation == task.account_generation)
+        and not conn.registered_with_managed_token
+    )
+    chosen = max(eligible, key=lambda candidate: candidate[1].last_frame_at, default=None)
+    return chosen[0] if chosen is not None else None
+
+
 async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> None:
     """Give a registered host a bounded chance to reconnect before resolving it."""
     registry, store = deps.host_registry, deps.host_store
     grace_s = deps.host_reconnect_grace_s
     if registry is None or store is None or grace_s <= 0:
         return
-    if task.host_id is not None:
-        # Keep ownership and account checks ahead of the wait and any host RPC.
-        await _authorize_pinned_host(deps, task, task.host_id)
-        candidates = [task.host_id]
-    else:
-        hosts = await asyncio.to_thread(store.list_hosts, task.user_id or RESERVED_USER_LOCAL)
-        candidates = [
-            host.host_id
-            for host in hosts
-            if (task.user_id is None or host.account_generation == task.account_generation)
-            and host.sandbox_provider is None
-        ]
-    if not candidates or any(registry.get(host_id) is not None for host_id in candidates):
+
+    def online() -> bool:
+        if task.host_id is not None:
+            return registry.get(task.host_id) is not None
+        return _online_owner_host(deps, task) is not None
+
+    # The normal resolution and preflight already authorize an online host.
+    if online():
         return
+    if task.host_id is not None:
+        await _authorize_pinned_host(deps, task, task.host_id)
     _logger.info("scheduled fire: task %s waiting up to %.0fs for its host", task.id, grace_s)
     before_wait = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
     deadline = time.monotonic() + grace_s
     while (remaining := deadline - time.monotonic()) > 0:
         await asyncio.sleep(min(1.0, remaining))
-        if any(registry.get(host_id) is not None for host_id in candidates):
+        if online():
             break
     current = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
     if current is None or before_wait is None or current.state == "deleted":
@@ -2041,9 +2059,8 @@ async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> None:
 async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
     """Pick the owner's most-recently-active online host for an unpinned task.
 
-    ``list_hosts`` returns the owner's hosts most-recently-active first and
-    includes offline ones, so the first that is live in the registry is the
-    natural default. First-online is the v1 tiebreak.
+    Discovery uses this replica's live connections. Only the selected host
+    is read from the store, by its unique key, before any host RPC.
 
     Server-managed sandbox hosts (``sandbox_provider`` set) are skipped: they
     are launch targets the server creates on demand, not machines a
@@ -2057,17 +2074,10 @@ async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
             "connected host registry/store is not configured",
             error_code="host_registry_unavailable",
         )
-    owner = task.user_id or RESERVED_USER_LOCAL
-    hosts = await asyncio.to_thread(deps.host_store.list_hosts, owner)
-    for host in hosts:
-        # Skip stale-generation hosts (owner account rotated) and server-managed
-        # sandbox hosts (never silently reuse a warm interactive sandbox).
-        if task.user_id is not None and host.account_generation != task.account_generation:
-            continue
-        if getattr(host, "sandbox_provider", None) is not None:
-            continue
-        if deps.host_registry.get(host.host_id) is not None:
-            return str(host.host_id)
+    host_id = _online_owner_host(deps, task)
+    if host_id is not None:
+        await _authorize_pinned_host(deps, task, host_id)
+        return host_id
     raise _CannotLaunchScheduledFire(
         "no online host is available for the scheduled task owner",
         error_code="no_online_host",
@@ -3831,8 +3841,11 @@ class ClaimedRunExecutor:
                     self._fire_dispatch.reuse or _make_reuse_dispatch(self._deps),
                 )
                 return
+            deps = self._deps
+            if original_trigger_key(lease.run.trigger_key or "").startswith("manual:"):
+                deps = replace(deps, host_reconnect_grace_s=0)
             await _run_fire_for_task(
-                self._deps,
+                deps,
                 task,
                 self._fire_dispatch,
                 recorder,
