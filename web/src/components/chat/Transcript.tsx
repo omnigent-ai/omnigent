@@ -17,8 +17,6 @@ import {
   ConversationEmptyState,
   ConversationScrollButton,
 } from "@/components/ai-elements/conversation";
-import { Message, MessageContent } from "@/components/ai-elements/message";
-import { ElicitationCard } from "@/components/blocks/ApprovalCard";
 import { TaskMarkersProvider } from "@/components/blocks/TaskActivityMessage";
 import { readTaskActivity, taskMarkerId } from "@/lib/taskActivity";
 import { cn } from "@/lib/utils";
@@ -62,6 +60,7 @@ import {
   JumpToTopButton,
   KeepBottomOnResize,
   LatestTurnSpacer,
+  PendingElicitationCards,
   ScrollToBottomOnSend,
   WorkingIndicatorRow,
   bubbleKey,
@@ -548,22 +547,8 @@ function TranscriptImpl({
                   messageId={messageId}
                   onGeometryChange={onGeometryChange}
                 />
-                {/* Pending elicitation cards, floated to the bottom of the chat
-                so an outstanding question stays in view. Newest renders last,
-                nearest the composer. Above the Working… indicator. */}
-                {display.pendingElicitations.map((item) => (
-                  <Message
-                    key={item.elicitationId}
-                    from="assistant"
-                    className="max-w-full"
-                    data-testid="bottom-elicitation"
-                    data-message-id={item.elicitationId}
-                  >
-                    <MessageContent className="w-full">
-                      <ElicitationCard item={item} />
-                    </MessageContent>
-                  </Message>
-                ))}
+                {/* Pending elicitation cards, above the Working… indicator. */}
+                <PendingElicitationCards items={display.pendingElicitations} />
                 {/* Working… shimmer, lit for the whole busy turn. */}
                 <WorkingIndicatorRow
                   key={display.conversationId ?? "landing"}

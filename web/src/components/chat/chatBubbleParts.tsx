@@ -53,6 +53,7 @@ import {
   type DesignRequest,
 } from "@/components/BrowserPane/designTools/parseDesignRequest";
 import { SessionMessageLabel } from "@/components/blocks/SessionMessageCard";
+import { ElicitationCard } from "@/components/blocks/ApprovalCard";
 import {
   BlockRenderer,
   FilePathAwareMessageResponse,
@@ -586,6 +587,30 @@ export function collectPendingElicitations(bubbles: Bubble[]): ElicitationItem[]
     }
   }
   return pending;
+}
+
+/**
+ * Pending elicitation cards docked below the transcript so an outstanding
+ * question stays in view. Newest renders last, nearest the composer.
+ */
+export function PendingElicitationCards({ items }: { items: ElicitationItem[] }) {
+  return (
+    <>
+      {items.map((item) => (
+        <Message
+          key={item.elicitationId}
+          from="assistant"
+          className="max-w-full"
+          data-testid="bottom-elicitation"
+          data-message-id={item.elicitationId}
+        >
+          <MessageContent className="w-full">
+            <ElicitationCard item={item} />
+          </MessageContent>
+        </Message>
+      ))}
+    </>
+  );
 }
 
 // Drop the pending elicitation cards from the transcript bubbles so they
