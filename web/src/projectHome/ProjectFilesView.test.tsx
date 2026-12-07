@@ -920,11 +920,20 @@ describe("Factory files", () => {
       />,
     );
     expect(await screen.findByRole("heading", { name: "Design notes" })).toBeInTheDocument();
+    fireEvent.change(screen.getByLabelText("File comment"), {
+      target: { value: "Discard after access loss" },
+    });
+    expect(screen.getByLabelText("File comment")).toHaveValue("Discard after access loss");
     metadataDenied = true;
     fireEvent.click(screen.getByRole("button", { name: "Download" }));
     expect(await screen.findByRole("heading", { name: "File" })).toBeInTheDocument();
     expect(screen.queryByRole("heading", { name: "Design notes" })).toBeNull();
     expect(screen.queryByLabelText("File comment")).toBeNull();
+
+    metadataDenied = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+    expect(await screen.findByRole("heading", { name: "Design notes" })).toBeInTheDocument();
+    expect(screen.getByLabelText("File comment")).toHaveValue("");
   });
 
   it("keeps cached file details when metadata remains readable after a missing download", async () => {
@@ -959,28 +968,46 @@ describe("Factory files", () => {
     expect(screen.getByLabelText("File comment")).toBeInTheDocument();
   });
 
-  it("does not download a PDF that exceeds the preview memory budget", async () => {
-    serve((path) =>
-      path === `${base}/files/file`
-        ? json({ ...file, content_type: "application/pdf", bytes: 8 * 1024 * 1024 + 1 })
-        : undefined,
-    );
-    show(
-      <ProjectFileViewer
-        projectId="project"
-        fileId="file"
-        level={LEVEL_READ}
-        onClose={() => {}}
-        onDeleted={() => {}}
-      />,
-    );
-    expect(
-      await screen.findByText("File is too large to preview. Download to open it."),
-    ).toBeInTheDocument();
-    expect(vi.mocked(authenticatedFetch).mock.calls.some(([path]) => path === file.url)).toBe(
-      false,
-    );
-  });
+  it.each([
+    ["text", "text/plain", 2 * 1024 * 1024, true],
+    ["text", "text/plain", 2 * 1024 * 1024 + 1, false],
+    ["PDF", "application/pdf", 8 * 1024 * 1024, true],
+    ["PDF", "application/pdf", 8 * 1024 * 1024 + 1, false],
+    ["image", "image/png", 10 * 1024 * 1024, true],
+    ["image", "image/png", 10 * 1024 * 1024 + 1, false],
+  ])(
+    "%s (%s) preview at %i bytes fetches content: %s",
+    async (_kind, content_type, bytes, fetchesContent) => {
+      serve((path) =>
+        path === `${base}/files/file` ? json({ ...file, content_type, bytes }) : undefined,
+      );
+      show(
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={LEVEL_READ}
+          onClose={() => {}}
+          onDeleted={() => {}}
+        />,
+      );
+
+      await screen.findByRole("heading", { name: "Design notes" });
+      if (fetchesContent) {
+        await waitFor(() =>
+          expect(vi.mocked(authenticatedFetch).mock.calls.some(([path]) => path === file.url)).toBe(
+            true,
+          ),
+        );
+      } else {
+        expect(
+          await screen.findByText("File is too large to preview. Download to open it."),
+        ).toBeInTheDocument();
+        expect(vi.mocked(authenticatedFetch).mock.calls.some(([path]) => path === file.url)).toBe(
+          false,
+        );
+      }
+    },
+  );
 
   it("renders text as inert text using the returned authorized URL", async () => {
     show(
