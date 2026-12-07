@@ -4980,6 +4980,8 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
     }
     # (tool name, result text, is_error) of each MCP call the next turn makes.
     calls: list[tuple[str, str, bool]] = []
+    # The next init message's ``data``, when it should differ from the live servers.
+    init_data: dict[str, object] | None = None
     fake_sdk = _make_recovery_fake_sdk()
     for name in (
         "AssistantMessage",
@@ -5002,8 +5004,11 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
 
         async def receive_response(self):
             # The CLI names its MCP servers as each query starts.
+            nonlocal init_data
             servers = [{"name": n, "status": s} for n, s in live.items()]
-            yield sdk_types.SystemMessage(subtype="init", data={"mcp_servers": servers})
+            data = init_data if init_data is not None else {"mcp_servers": servers}
+            init_data = None
+            yield sdk_types.SystemMessage(subtype="init", data=data)
             for index, (tool, text, is_error) in enumerate(calls):
                 tool_id = f"toolu_{index}"
                 yield sdk_types.AssistantMessage(
@@ -5077,7 +5082,7 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
         )
         # The run path hands the CLI the hook that tells the model.
         assert "PostToolUseFailure" in executor._clients["mcp"].client.options.hooks
-        assert "ghost" not in executor._clients["mcp"].mcp_server_outcomes
+        assert "ghost" not in executor._clients["mcp"].mcp_server_refusals
         current = await statuses()
         assert current["crm"] == LiveMcpServerStatus(
             name="crm", status="forbidden", error="Forbidden"
@@ -5117,6 +5122,20 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
         await turn()
         assert (await statuses())["crm__eu"].status == "connected"
 
+        # An init without a server list keeps the known names and refusals; one that no
+        # longer lists a server drops its refusal and ignores its later 403s.
+        await turn(("mcp__crm__eu__lookup", forbidden, True))
+        init_data = {"mcp_servers": "malformed"}
+        await turn()
+        assert executor._clients["mcp"].mcp_server_refusals["crm__eu"] == "Forbidden"
+        without_eu = [{"name": n, "status": s} for n, s in live.items() if n != "crm__eu"]
+        init_data = {"mcp_servers": without_eu}
+        await turn()
+        assert "crm__eu" not in executor._clients["mcp"].mcp_server_refusals
+        init_data = {"mcp_servers": without_eu}
+        await turn(("mcp__crm__eu__lookup", forbidden, True))
+        assert "crm__eu" not in executor._clients["mcp"].mcp_server_refusals
+
         # A reconnect succeeds for a refused account, so it proves nothing about access.
         await turn(("mcp__crm__lookup", forbidden, True))
         await executor.reconnect_live_mcp_server("mcp", "crm")
@@ -5134,37 +5153,50 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
 
 
 def test_mcp_refusal_outlives_other_servers_successes_at_the_outcome_cap() -> None:
-    """Outcomes are kept per server, so calls to other tools never evict a refusal."""
+    """Only refusals are kept, so successes on any number of other servers never evict one."""
     from omnigent.inner.claude_sdk_executor import (
-        _MCP_SERVER_OUTCOMES_MAX,
         _ClaudeClientState,
         _note_mcp_tool_outcome,
+        _set_mcp_server_names,
         _with_forbidden,
     )
     from omnigent.inner.executor import LiveMcpServerStatus
 
     refused = "Error POSTing to endpoint (HTTP 403): Forbidden"
-    state = _ClaudeClientState(
-        client=SimpleNamespace(), model=None, mcp_server_names=("crm", "docs", "wiki")
-    )
+    # Hundreds of distinct servers succeeding never push a refusal out.
+    others = [f"server{index}" for index in range(300)]
+    state = _ClaudeClientState(client=SimpleNamespace(), model=None)
+    _set_mcp_server_names(state, ["crm", "docs", "wiki", *others])
     _note_mcp_tool_outcome(state, "mcp__crm__lookup", True, refused)
     # A server that recovered keeps its recovery.
     _note_mcp_tool_outcome(state, "mcp__docs__read", True, refused)
     _note_mcp_tool_outcome(state, "mcp__docs__search", False, "")
     # Namespaced tool names (``__`` inside the tool's own name) all belong to ``wiki``.
-    for index in range(_MCP_SERVER_OUTCOMES_MAX + 5):
+    for index in range(300):
         _note_mcp_tool_outcome(state, f"mcp__wiki__group_{index}__read", False, "")
-    assert list(state.mcp_server_outcomes) == ["crm", "docs", "wiki"]
-    statuses = [
-        LiveMcpServerStatus(name="crm", status="connected"),
-        LiveMcpServerStatus(name="docs", status="connected"),
-        LiveMcpServerStatus(name="wiki", status="connected"),
-    ]
-    assert [s.status for s in _with_forbidden(statuses, state.mcp_server_outcomes)] == [
-        "forbidden",
-        "connected",
-        "connected",
-    ]
+    for name in others:
+        _note_mcp_tool_outcome(state, f"mcp__{name}__read", False, "")
+    assert state.mcp_server_refusals == {"crm": "Forbidden"}
+
+    def shown() -> dict[str, str]:
+        statuses = [
+            LiveMcpServerStatus(name=name, status="connected")
+            for name in ("crm", "docs", "wiki", *others)
+        ]
+        return {s.name: s.status for s in _with_forbidden(statuses, state.mcp_server_refusals)}
+
+    assert shown()["crm"] == "forbidden"
+    assert {name for name, status in shown().items() if status != "connected"} == {"crm"}
+    # The refused server's own success still clears it.
+    _note_mcp_tool_outcome(state, "mcp__crm__lookup", False, "")
+    assert shown()["crm"] == "connected"
+    # A refusal for a server the CLI no longer lists is dropped with it.
+    _note_mcp_tool_outcome(state, "mcp__crm__lookup", True, refused)
+    _set_mcp_server_names(state, ["docs", "wiki"])
+    assert state.mcp_server_refusals == {}
+    # A gone server's later 403 isn't recorded either.
+    _note_mcp_tool_outcome(state, "mcp__crm__lookup", True, refused)
+    assert state.mcp_server_refusals == {}
 
 
 @pytest.mark.asyncio
@@ -5223,7 +5255,7 @@ async def test_mcp_refusal_tells_the_model_the_account_lacks_access() -> None:
     for tool_name, error in not_refusals:
         assert await failure(tool_name, error) == {}
         _note_mcp_tool_outcome(state, tool_name, True, error)
-    assert state.mcp_server_outcomes == {}
+    assert state.mcp_server_refusals == {}
 
 
 # The relay round trips read the serve-mcp pipe with select(), and the relay keeps its
