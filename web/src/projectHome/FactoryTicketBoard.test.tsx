@@ -761,6 +761,7 @@ describe("Factory project spend", () => {
       expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull();
       expect(screen.queryByRole("button", { name: "KPI values · Beta" })).toBeNull();
       expect(recorded.some(({ path }) => path.includes("/kpis/values"))).toBe(false);
+      expect(screen.queryByRole("button", { name: "PR metrics · Beta" })).toBeNull();
     },
   );
 
@@ -954,6 +955,7 @@ describe("Factory project insights", () => {
     renderHome(false, undefined, { factoryAvailable: true });
     const button = await screen.findByRole("button", { name: "Insights · Beta" });
     expect(screen.getByRole("button", { name: "KPI values · Beta" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "PR metrics · Beta" })).toBeInTheDocument();
     expect(recorded.some(({ path }) => path.startsWith(telemetryPath))).toBe(false);
     fireEvent.click(button);
     const dialog = await screen.findByRole("dialog", {
