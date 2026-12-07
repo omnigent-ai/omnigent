@@ -1027,10 +1027,10 @@ export function UserSuggestionCombobox({
     } else if (e.key === "ArrowUp") {
       if (!isOpen) return;
       e.preventDefault();
-      setActiveIndex((i) => Math.max(i - 1, 0));
+      setActiveIndex((i) => (suggestions.length > 0 ? Math.max(i - 1, 0) : -1));
     } else if (e.key === "Enter") {
       // Ordinary sharing permits typed IDs; callers can opt into stricter selection.
-      if (isOpen && activeIndex >= 0) {
+      if (isOpen && suggestions[activeIndex]) {
         e.preventDefault();
         if (!requireSuggestionSelection || !isLoading) commit(activeIndex);
       } else if (

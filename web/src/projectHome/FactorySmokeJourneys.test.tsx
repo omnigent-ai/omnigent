@@ -693,7 +693,8 @@ it.each(["standalone", "host", "host with member"])(
         });
         await within(dialog).findByText("No matches");
       }
-      await user.keyboard("{Enter}");
+      // Empty-list navigation must still allow native submission of an unmatched ID.
+      await user.keyboard("{ArrowUp}{Enter}");
       await within(dialog).findByRole("button", {
         name: "Stop sharing with stranger@example.test",
       });
