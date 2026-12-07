@@ -1497,14 +1497,15 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "first_comment, refused",
+    "first_comment, refused, comment_delay",
     [
-        (None, False),
-        (OWNER, False),
-        (EDITOR, False),
-        (OWNER, True),
-        ("multi", False),
-        ("inserted", False),
+        (None, False, 0),
+        (OWNER, False, 0),
+        (EDITOR, False, 0),
+        (OWNER, True, 0),
+        (OWNER, True, notifications.NO_ROUTER_MAX_AGE_SECONDS - 20),
+        ("multi", False, 0),
+        ("inserted", False, 0),
     ],
 )
 @pytest.mark.parametrize("first_lane", [0, 1])
@@ -1514,6 +1515,7 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
     first_comment: str | None,
     first_lane: int,
     refused: bool,
+    comment_delay: int,
 ) -> None:
     """Lane-order and replica races cannot duplicate creation and first-mention deliveries."""
     from omnigent.factory.identity_store import ROUTER_SETTING
@@ -1535,6 +1537,7 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
             board.factory, board.person(project), title="Another ticket"
         )
     elif first_comment != "inserted":
+        clock[0] += comment_delay
         board.share(project, EDITOR, LEVEL_EDIT)
         if first_comment == "multi":
             other_role = board.role(project, "Worker")
@@ -1578,15 +1581,28 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
             board.factory.tickets, "reserve_notification_batch", insert_before_reservation
         )
     if refused:
+        if comment_delay:
+            clock[0] += 10
         board.sent.refused.add(router.active_session_id)
         await board.worker.run_pass()
         assert board.sent.turns == []
-        assert board.states(project, first["id"], "created") == [
-            ticket_store.NOTIFICATION_BATCH_PENDING
-        ]
-        assert board.states(project, first["id"]) == [ticket_store.NOTIFICATION_BATCH_PENDING]
+        creation_state = board.states(project, first["id"], "created")
+        assert creation_state == [ticket_store.NOTIFICATION_BATCH_PENDING] or (
+            comment_delay and creation_state == [NOTIFICATION_DIGEST_PENDING]
+        )
+        if not comment_delay:
+            assert board.states(project, first["id"]) == [ticket_store.NOTIFICATION_BATCH_PENDING]
         board.sent.refused.clear()
         clock[0] += notifications.RETRY_SECONDS
+        if comment_delay:
+            # Restart after creation expires; the refused mention is only 40 seconds old.
+            await replica.run_pass()
+            await replica.run_pass()
+            assert board.sent.to() == [router.active_session_id]
+            assert "please triage this new ticket" in board.sent.turns[0].text
+            assert board.states(project, first["id"]) == [NOTIFICATION_QUEUED]
+            assert board.states(project, first["id"], "created") == [NOTIFICATION_SKIPPED]
+            return
     if first_comment == OWNER and not refused:
         from threading import Event
 
@@ -1888,6 +1904,9 @@ async def test_a_frozen_digest_survives_a_crash_and_an_arrival_before_settlement
     """Retries preserve frozen digest members and recipient despite router changes and arrivals."""
     from omnigent.factory.identity_store import ROUTER_SETTING
 
+    clock = [1_800_000_001]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
     project = board.project()
     lead = board.lead(project)
     first = tickets.create_ticket(board.factory, board.person(project), title="First")
@@ -2211,10 +2230,13 @@ async def test_singleton_metadata_failures_are_paced_without_blocking_later_page
             replacement = (
                 board.role(current, "Coordinator") if failure == "router-change" else None
             )
+            clock[0] = (
+                clock[0] // notifications.PERSON_UPDATE_SECONDS + 1
+            ) * notifications.PERSON_UPDATE_SECONDS
             pair = tickets.create_ticket(
                 board.factory, board.person(current), title="Creation fallback"
             )
-            clock[0] += 61
+            clock[0] += 1
             board.comment(current, pair["id"], "@Lead comment fallback")
             created = board.factory.tickets.first_event(current.id, pair["id"], "created")
             assert created is not None

@@ -787,6 +787,8 @@ class FactoryNotifications:
             or created.actor != comment.actor
             or created.actor.session_id
             or created.actor.agent_id
+            or created.created_at // PERSON_UPDATE_SECONDS
+            != comment.created_at // PERSON_UPDATE_SECONDS
         ):
             return False, first_comment
         if comment.notification_state != NOTIFICATION_PENDING:
@@ -848,7 +850,7 @@ class FactoryNotifications:
             EnvelopeDecodeError,
             EnvelopeCipherUnavailableError,
         ):
-            # If combining fails, deliver the events separately at once, as before.
+            # Combining failed; deliver each event on its own lane now.
             _logger.warning("Could not reserve creation handoff for event %s", created.id)
             return False, first_comment
         if batch is not None:
