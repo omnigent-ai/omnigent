@@ -350,9 +350,11 @@ class LeadRollover:
         ) or 0
         if not over_threshold(old, settings, compacted_position=position):
             return True
-        if state is None:
-            state = {"position": old.next_position or 0}
-        state = {**state, "at": now_epoch(), "token": uuid.uuid4().hex}
+        state = {
+            "position": old.next_position or 0,
+            "at": now_epoch(),
+            "token": uuid.uuid4().hex,
+        }
         claim = json.dumps(state)
         if not await asyncio.to_thread(
             store.replace_label_if, old.id, RESERVATION, expected=previous_claim, value=claim
@@ -479,7 +481,7 @@ class LeadRollover:
                 ):
                     await self.app.state.role_sessions.discard(ready.session_id)
                 return True
-            return await self._finish(project, old, ready.session_id)
+            return await self._finish(project, current_old, ready.session_id)
         finally:
             await asyncio.to_thread(
                 store.replace_label_if,

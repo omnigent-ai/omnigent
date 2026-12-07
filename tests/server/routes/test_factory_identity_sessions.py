@@ -4078,7 +4078,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
             assert active == old.id
             assert not store.get_conversation(old.id).archived
             if phase == "placement-missing":
-                # A skipped reservation must not outlive compaction's trigger reset.
+                # A released reservation must not bypass compaction's threshold reset.
                 from omnigent.entities.conversation import CompactionData
 
                 released = store.get_conversation(old.id).labels[RESERVATION]
@@ -4098,7 +4098,8 @@ async def test_lead_rollover_crash_and_delivery_contract(
                         )
                     ],
                 )
-                store.set_host_id(old.id, _online_host(app, monkeypatch))
+                reclaim_host = _online_host(app, monkeypatch)
+                store.set_host_id(old.id, reclaim_host)
                 await rollover.check(old.id, ALICE)
                 assert (
                     factory.identities.get_identity(
@@ -4107,6 +4108,41 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     == old.id
                 )
                 assert store.get_conversation(old.id).labels[RESERVATION] == released
+                # Once the threshold is reached again, prior handled work is not late input.
+                store.append(
+                    old.id,
+                    [
+                        NewConversationItem(
+                            type="message",
+                            response_id="handled-before-reclaim",
+                            data=MessageData(
+                                role="user",
+                                content=[
+                                    {
+                                        "type": "input_text",
+                                        "text": "Already handled before reclaim",
+                                    }
+                                ],
+                            ),
+                            created_by=ALICE,
+                        )
+                    ],
+                )
+                await rollover.check(old.id, ALICE)
+                successor_id = factory.identities.get_identity(
+                    project_id, LEAD_IDENTITY_UUID
+                ).active_session_id
+                assert successor_id != old.id
+                app.state.host_registry.deregister(reclaim_host)
+                app.state.host_sharded = True
+                runner_id = f"runner-{uuid.uuid4().hex}"
+                store.set_runner_id(successor_id, runner_id)
+                store.touch_runner_liveness([runner_id], now_epoch())
+                assert await rollover.check(old.id, ALICE)
+                queued = store.list_pending_inputs(successor_id)
+                assert len(queued) == 1
+                assert "LEAD_HANDOFF" in str(queued[0].data)
+                assert "Already handled before reclaim" not in str(queued[0].data)
         else:
             assert active != old.id
             assert store.get_conversation(active).host_id == placement_host
@@ -4157,20 +4193,17 @@ async def test_lead_rollover_crash_and_delivery_contract(
         store.set_labels(
             old.id, {"omnigent.last_context_tokens": "500", "omnigent.last_context_window": "1000"}
         )
-    store.append(
-        old.id,
-        [
-            NewConversationItem(
-                type="message",
-                response_id="late",
-                data=MessageData(
-                    role="user",
-                    content=[{"type": "input_text", "text": "Preserve this late request"}],
-                ),
-                created_by=ALICE,
-            )
-        ],
+    late_input = NewConversationItem(
+        type="message",
+        response_id="late",
+        data=MessageData(
+            role="user", content=[{"type": "input_text", "text": "Preserve this late request"}]
+        ),
+        created_by=ALICE,
     )
+    # Fresh triggers already include this handled message in their snapshot.
+    if phase in {"items", "ratio"}:
+        store.append(old.id, [late_input])
     pending = None
     if phase in {
         "pending",
@@ -4186,7 +4219,6 @@ async def test_lead_rollover_crash_and_delivery_contract(
         "attachment",
         "attachment-reopened",
         "attachment-retried",
-        "confirmed",
         "finish-writers-off",
         "resume-writers-on",
         "archive-flag",
@@ -4216,40 +4248,10 @@ async def test_lead_rollover_crash_and_delivery_contract(
                 headers=Headers(),
                 first=False,
             )
-        if phase in {"submitted", "submitted-gate-off", "unconfirmed-timeout", "confirmed"}:
+        if phase in {"submitted", "submitted-gate-off", "unconfirmed-timeout"}:
             assert store.transition_pending_input(
                 old.id, pending.id, expected="in_progress", status="incomplete"
             )
-        if phase == "confirmed":
-            store.append(
-                old.id,
-                [
-                    NewConversationItem(
-                        type="message",
-                        response_id="receipt",
-                        stable_id=pending.id,
-                        replaces_pending_id=pending.id,
-                        data=pending.data,
-                        created_by=ALICE,
-                    )
-                ],
-            )
-    if phase == "overflow":
-        store.append(
-            old.id,
-            [
-                NewConversationItem(
-                    type="message",
-                    response_id="late",
-                    data=MessageData(
-                        role="user",
-                        content=[{"type": "input_text", "text": f"Late request {index}"}],
-                    ),
-                    created_by=ALICE,
-                )
-                for index in range(40)
-            ],
-        )
     if phase in {
         "swapped",
         "next-touch",
@@ -4300,6 +4302,54 @@ async def test_lead_rollover_crash_and_delivery_contract(
         assert not await rollover.check(old.id, ALICE)  # No runner can receive a turn yet.
     active = factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID).active_session_id
     assert active != old.id
+    # These messages arrive after the swap; a reclaimed trigger now takes a fresh snapshot.
+    if phase not in {"items", "ratio"}:
+        store.append(old.id, [late_input])
+    if phase == "overflow":
+        store.append(
+            old.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="late",
+                    data=MessageData(
+                        role="user",
+                        content=[{"type": "input_text", "text": f"Late request {index}"}],
+                    ),
+                    created_by=ALICE,
+                )
+                for index in range(40)
+            ],
+        )
+    if phase == "confirmed":
+        from starlette.datastructures import Headers
+
+        from omnigent.server.schemas import SessionEventInput
+        from omnigent.server.startup_inputs import session_inputs
+
+        pending = await session_inputs(app).enqueue(
+            old.id,
+            SessionEventInput.model_validate(_message("Durably accepted request")),
+            user_id=ALICE,
+            headers=Headers(),
+            first=False,
+        )
+        assert store.transition_pending_input(
+            old.id, pending.id, expected="in_progress", status="incomplete"
+        )
+        store.append(
+            old.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="receipt",
+                    stable_id=pending.id,
+                    replaces_pending_id=pending.id,
+                    data=pending.data,
+                    created_by=ALICE,
+                )
+            ],
+        )
     assert not store.get_conversation(old.id).archived
     # The predecessor link is deferred until the takeover has been durably accepted.
     assert store.get_conversation(old.id).labels.get(SUCCESSOR) is None
@@ -4886,10 +4936,13 @@ async def test_lead_rollover_crash_and_delivery_contract(
     elif phase in {"items", "ratio"}:
         assert len(queued) == 1
     elif phase in {"pending", "retried-before-transfer", "submitted", "attachment", "confirmed"}:
-        assert len(queued) == (4 if phase == "submitted" else 3)
+        assert len(queued) == 3
         if phase == "submitted":
+            # Confirmation settles pre-snapshot work; only its waiting successor transfers.
             assert store.get_item(active, waiting.id).status == "in_progress"
-        assert sum("Durably accepted request" in str(item.data) for item in queued) == 1
+        assert sum("Durably accepted request" in str(item.data) for item in queued) == (
+            0 if phase == "submitted" else 1
+        )
         assert store.list_pending_inputs(old.id) == []
         if phase == "attachment":
             moved = store.get_item(active, pending.id)
