@@ -1735,6 +1735,57 @@ describe("where was I timeline", () => {
       params: { next_step: "b-hidden", label: "Hidden beta step", task: "beta" },
     });
   });
+
+  it("shows depends_on relationships on the timeline and focuses the target change on click", async () => {
+    const { emit, ready } = startRadar({ html: WHERE_WAS_I_HTML });
+    await waitFor(() => expect(ready()).toBe(true));
+    emit("radar", [
+      {
+        id: "current",
+        version: "v1",
+        value: {
+          ...TIMELINE,
+          tasks: [
+            {
+              id: "change-a",
+              title: "Change A",
+              state: "blocked",
+              stage: "post_pr",
+              step: "ci",
+              depends_on: ["change-b"],
+            },
+            {
+              id: "change-b",
+              title: "Change B",
+              state: "active",
+              stage: "post_pr",
+              step: "ci",
+            },
+          ],
+        },
+      },
+    ]);
+
+    // Both changes share the Pass CI row (ordered dependency-first), with visible and navigable
+    // dependency chips.
+    await waitFor(() =>
+      expect(chipTitles(timelineRow("Pass CI"))).toEqual(["Change B", "Change A"]),
+    );
+    const cardA = byId("card-change-a");
+    const cardB = byId("card-change-b");
+    expect(cardA.textContent).toContain("Waits on Change B");
+    expect(cardB.textContent).toContain("Blocks Change A");
+
+    const scrollIntoView = vi.fn();
+    cardB.scrollIntoView = scrollIntoView;
+    const waitsButton = [...cardA.querySelectorAll("button")].find(
+      (btn) => btn.textContent === "Waits on Change B",
+    );
+    expect(waitsButton).toBeDefined();
+    waitsButton?.click();
+    expect(scrollIntoView).toHaveBeenCalledTimes(1);
+    expect(cardB.getAttribute("data-focused")).toBe("true");
+  });
 });
 
 describe("where was I designs", () => {

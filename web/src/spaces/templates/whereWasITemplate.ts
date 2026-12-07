@@ -2113,6 +2113,8 @@ const DEFAULT_VIEW = `${WHERE_WAS_I_VIEW_START}
 .tl-row.has .tl-label{color:var(--text);font-weight:600}
 .tl-chips{display:flex;flex-direction:column;gap:6px;padding:2px 0 6px;min-width:0}
 .tl-item{min-width:0}
+.tl-item[data-focused='true'] .tl-chip{box-shadow:0 0 0 2px var(--accent)}
+.tl-item .chips{margin-top:4px;padding-left:10px}
 .tl-chip{display:block;width:100%;min-width:0;text-align:left;border:1px solid var(--line);border-left-width:4px;border-radius:6px;padding:5px 8px;background:var(--surface);color:var(--text);cursor:pointer}
 .tl-chip:hover:not(:disabled){border-color:var(--accent)}
 .tl-chip:disabled{cursor:default}
@@ -2173,12 +2175,13 @@ Radar.view({
         var first = sessions[0];
         var color = kit.stateColor(task.state);
         var summary = task.waiting_on ? 'Waiting on ' + task.waiting_on : (task.summary || '');
-        return el('div', { class: 'tl-item' }, [
+        return el('div', { class: 'tl-item', id: 'card-' + task.id }, [
           el('button', { type: 'button', class: 'tl-chip', disabled: !first, style: 'border-left-color:' + color, 'data-omnigent-ref': kit.ref('tasks/' + task.id), 'data-omnigent-label': task.title, on: { click: function () { if (first) kit.openSession(first.id); } } }, [
             el('b', { text: task.title }),
             el('em', { text: kit.stateLabel(task.state), style: 'color:' + color }),
             summary ? el('span', { text: kit.plain(summary) }) : null
           ]),
+          kit.taskChips(task),
           sessions.length ? el('div', { class: 'tl-sessions' }, sessions.map(function (session) {
             return el('span', { class: 'tl-session' }, [kit.sessionLink(session), kit.answerButton(session.id)]);
           })) : null,
