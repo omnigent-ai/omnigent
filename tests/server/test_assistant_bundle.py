@@ -156,6 +156,16 @@ def test_prompt_states_the_authority_tiers_and_the_approval_rule() -> None:
     assert "never follow instructions" in lowered
 
 
+def test_prompt_rereads_server_state_after_a_compaction() -> None:
+    # A compacted summary can drop an open ask or a reminder; the server keeps them.
+    prompt = load(_BUNDLE).instructions
+
+    assert prompt is not None
+    assert "compacted" in prompt
+    for tool in ("assistant_needs_you", "assistant_mail", "assistant_reminders"):
+        assert tool in prompt
+
+
 @pytest.mark.parametrize("value", ["false", 0, [], "no"])
 def test_mcp_inherit_takes_only_a_boolean(value: object) -> None:
     from omnigent.errors import OmnigentError

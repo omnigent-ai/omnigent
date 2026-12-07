@@ -1769,24 +1769,26 @@ def _claude_settings_payload(
     model_overrides: dict[str, str],
     *,
     disable_claude_ai_connectors: bool = False,
-) -> str | None:
+) -> str:
     """Serialize the invocation-local settings Claude Code launches with.
 
     :param api_key_helper: The gateway ``apiKeyHelper`` command, or ``None``.
     :param model_overrides: Canonical-to-served model id rewrites.
     :param disable_claude_ai_connectors: Stop the CLI from auto-fetching the
         logged-in account's claude.ai MCP connectors.
-    :returns: Compact JSON for ``ClaudeAgentOptions.settings``, or ``None``
-        when there is nothing to configure.
+    :returns: Compact JSON for ``ClaudeAgentOptions.settings``.
     """
-    settings: dict[str, Any] = {}
+    # With auto-compaction off, a full context refuses every turn until someone
+    # types /compact, which a woken or scheduled turn never does. Flag settings
+    # outrank the user's; DISABLE_AUTO_COMPACT and managed policy still win.
+    settings: dict[str, Any] = {"autoCompactEnabled": True}
     if api_key_helper:
         settings["apiKeyHelper"] = api_key_helper
     if model_overrides:
         settings["modelOverrides"] = model_overrides
     if disable_claude_ai_connectors:
         settings["disableClaudeAiConnectors"] = True
-    return json.dumps(settings, separators=(",", ":")) if settings else None
+    return json.dumps(settings, separators=(",", ":"))
 
 
 # The helper carries only a path; the client owns the private credential file.

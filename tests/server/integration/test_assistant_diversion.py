@@ -23,6 +23,7 @@ from omnigent.runner.identity import (
     SESSION_CREDENTIAL_HEADER,
     token_bound_runner_id,
 )
+from omnigent.runner.session_history import build_session_history
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
@@ -205,6 +206,94 @@ async def test_ottos_own_runner_still_writes_its_transcript(
     )
     assert response.status_code == 202, response.text
     assert _INJECTED in _texts(db_uri, people.otto)
+
+
+_COMPACTED_CONTEXT = [
+    {
+        "type": "message",
+        "role": "user",
+        "content": [{"type": "input_text", "text": "Summary so far: Alice wants the sync fixed."}],
+    },
+    {
+        "type": "message",
+        "role": "assistant",
+        "content": [{"type": "output_text", "text": "Noted."}],
+    },
+]
+
+
+async def _no_cancellation_items(_session_id: str, _items: list[Any]) -> None:
+    return None
+
+
+def _runner_history(server_client: Any) -> Any:
+    """The runner's session history over fresh state, as after a runner restart."""
+    return build_session_history(
+        _background_tasks=set(),
+        _last_server_item_id={},
+        _persist_cancellation_items=_no_cancellation_items,
+        _session_histories={},
+        _session_spec_cache={},
+        server_client=server_client,
+    )
+
+
+async def test_ottos_runner_resumes_from_its_compaction_after_a_restart(
+    auth_client: Any, db_uri: str, people: Any
+) -> None:
+    token = "otto-runner-token"
+    SqlAlchemyConversationStore(db_uri).set_runner_id(people.otto, token_bound_runner_id(token))
+    auth_client.headers[RUNNER_TUNNEL_TOKEN_HEADER] = token
+
+    async def reply(text: str) -> None:
+        response = await auth_client.post(
+            f"/v1/sessions/{people.otto}/events",
+            json={
+                "type": "external_assistant_message",
+                "data": {"agent": "assistant", "text": text, "response_id": f"resp_{len(text)}"},
+            },
+        )
+        assert response.status_code == 202, response.text
+
+    await reply("Before the compaction")
+    running = _runner_history(auth_client)
+    await running.seed_last_server_item_id(people.otto)
+    persisted = await running.handle_harness_compaction(
+        people.otto,
+        {"summary": "compacted", "total_tokens": 1200, "compacted_messages": _COMPACTED_CONTEXT},
+    )
+    await reply("After the compaction, longer")
+
+    history = await _runner_history(auth_client).load_history_as_input(people.otto)
+
+    assert persisted is True
+    assert history[: len(_COMPACTED_CONTEXT)] == _COMPACTED_CONTEXT
+    assert "Before the compaction" not in json.dumps(history)
+    assert "After the compaction, longer" in json.dumps(history[len(_COMPACTED_CONTEXT) :])
+
+
+async def test_another_agent_cannot_rewrite_ottos_context_with_a_compaction(
+    auth_client: Any, db_uri: str, people: Any
+) -> None:
+    # A compaction replaces everything before it in the context Otto resumes from.
+    response = await auth_client.post(
+        f"/v1/sessions/{people.otto}/events",
+        json={
+            "type": "compaction",
+            "data": {
+                "summary": _INJECTED,
+                "last_item_id": "item_any",
+                "model": None,
+                "token_count": 1,
+                "compacted_messages": [{"type": "message", **_USER_TEXT}],
+            },
+        },
+    )
+
+    assert response.status_code == 403, response.text
+    assert (
+        SqlAlchemyConversationStore(db_uri).list_items(people.otto, type="compaction").data == []
+    )
 
 
 async def test_another_agent_still_writes_into_an_ordinary_session(

@@ -2240,15 +2240,22 @@ class TestGatewayModelVocabulary(unittest.TestCase):
     def test_settings_payload_carries_helper_and_rewrites(self):
         from omnigent.inner.claude_sdk_executor import _claude_settings_payload
 
-        self.assertIsNone(_claude_settings_payload(None, {}))
+        # Every launch keeps auto-compaction on, with nothing else to configure.
+        self.assertEqual(
+            json.loads(_claude_settings_payload(None, {})), {"autoCompactEnabled": True}
+        )
         self.assertEqual(
             json.loads(_claude_settings_payload("printf tok", {"claude-opus-4-8": "gw-opus"})),
-            {"apiKeyHelper": "printf tok", "modelOverrides": {"claude-opus-4-8": "gw-opus"}},
+            {
+                "autoCompactEnabled": True,
+                "apiKeyHelper": "printf tok",
+                "modelOverrides": {"claude-opus-4-8": "gw-opus"},
+            },
         )
         # No credential helper, but a gateway that still needs the rewrites.
         self.assertEqual(
             json.loads(_claude_settings_payload(None, {"claude-opus-4-8": "gw-opus"})),
-            {"modelOverrides": {"claude-opus-4-8": "gw-opus"}},
+            {"autoCompactEnabled": True, "modelOverrides": {"claude-opus-4-8": "gw-opus"}},
         )
         # The connector opt-out rides alongside gateway settings, or alone.
         self.assertEqual(
@@ -2260,6 +2267,7 @@ class TestGatewayModelVocabulary(unittest.TestCase):
                 )
             ),
             {
+                "autoCompactEnabled": True,
                 "apiKeyHelper": "printf tok",
                 "modelOverrides": {"claude-opus-4-8": "gw-opus"},
                 "disableClaudeAiConnectors": True,
@@ -2267,7 +2275,7 @@ class TestGatewayModelVocabulary(unittest.TestCase):
         )
         self.assertEqual(
             json.loads(_claude_settings_payload(None, {}, disable_claude_ai_connectors=True)),
-            {"disableClaudeAiConnectors": True},
+            {"autoCompactEnabled": True, "disableClaudeAiConnectors": True},
         )
 
 
@@ -2874,6 +2882,21 @@ def test_sandboxed_retry_policy_reaches_relay_header_deadline(monkeypatch) -> No
 
     assert executor._extra_env["API_TIMEOUT_MS"] == "45500"
     assert prepare.call_args.kwargs["response_header_timeout_seconds"] == 75.5
+
+
+@pytest.mark.parametrize("skills_filter", ["all", "none"], ids=["host settings", "hermetic"])
+async def test_turn_keeps_auto_compaction_on_over_the_users_setting(
+    skills_filter: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A woken or scheduled turn has no one to type /compact once the context fills.
+    config_dir = tmp_path / "claude-config"
+    config_dir.mkdir()
+    (config_dir / "settings.json").write_text(json.dumps({"autoCompactEnabled": False}))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(config_dir))
+
+    options = await _turn_options(_default_executor(skills_filter=skills_filter))
+
+    assert json.loads(options.settings)["autoCompactEnabled"] is True
 
 
 async def test_turn_without_output_cap_keeps_cli_defaults() -> None:
