@@ -1202,10 +1202,11 @@ async def test_list_card_session_facts_follow_live_read_access(
     }
 
 
+@pytest.mark.parametrize("github_reply", ["success", "timeout", "error", "batch_error"])
 async def test_linked_status_dispatch_keeps_public_gitlab_reads_isolated(
-    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, github_reply: str
 ) -> None:
-    """Guards provider/access isolation across mixed pages and caller credentials."""
+    """Guards partial answers and credential isolation across mixed-provider failures."""
     import httpx
     import respx
 
@@ -1245,6 +1246,12 @@ async def test_linked_status_dispatch_keeps_public_gitlab_reads_isolated(
         assert request.url.host != "unknown.example.test"
         if request.url.host == "api.github.com":
             assert request.headers.get("authorization") in ("Bearer caller-github-token", None)
+            if github_reply == "timeout":
+                raise httpx.ReadTimeout("unavailable")
+            if github_reply == "error":
+                return httpx.Response(503)
+            if github_reply == "batch_error":
+                raise RuntimeError("provider batch failed")
             return httpx.Response(200, json={"state": "closed", "merged_at": "today"})
         assert "authorization" not in request.headers and "private-token" not in request.headers
         number = int(request.url.path.rsplit("/", 1)[1])
@@ -1286,7 +1293,14 @@ async def test_linked_status_dispatch_keeps_public_gitlab_reads_isolated(
         assert by_url[urls[6]]["reason"] == "timeout"
         assert by_url[urls[7]]["reason"] == "provider_error"
         assert by_url[urls[8]]["reason"] == "provider_error"
-        assert by_url[urls[9]]["state"] == "MERGED"
+        if github_reply == "success":
+            assert by_url[urls[9]]["state"] == "MERGED"
+        else:
+            assert by_url[urls[9]] == {
+                "url": urls[9],
+                "availability": "unavailable",
+                "reason": "timeout" if github_reply == "timeout" else "provider_error",
+            }
         await call("GET", ticket + "/pull-requests/status", user=AS_BOB, status=404)
         await call(
             "GET", ticket + "/pull-requests/status", user=_from_agent(db_uri, ALICE), status=403
