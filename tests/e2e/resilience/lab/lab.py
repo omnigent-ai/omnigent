@@ -30,6 +30,7 @@ import re
 import secrets
 import shutil
 import signal
+import socket
 import stat
 import sys
 import tempfile
@@ -84,6 +85,7 @@ _DIAGNOSTIC_LIMIT = 4096
 _DIAGNOSTIC_SESSION_LIMIT = 8
 _DIAGNOSTIC_SNAPSHOT_BUDGET_S = 2.0
 _STATUS_PUBLICATION_LIMIT = 40
+_STATUS_PUBLICATION_LOOKBACK_S = 30.0
 _STATUS_LOG_TAIL_BYTES = 256 * 1024
 _STATUS_PUBLICATION = re.compile(
     r"(?P<stamp>\d{2}-\d{2} \d{2}:\d{2}:\d{2}\.\d{3})\s+"
@@ -455,7 +457,7 @@ class Lab:
     def status_publications(
         self, session_id: str, observations: list[Observation], failed_at: float
     ) -> list[dict[str, Any]]:
-        """Project publications from the last completion before a failed check."""
+        """Project publications around the last completion before a failed check."""
         if not observations or not _DIAGNOSTIC_ID.fullmatch(session_id):
             return []
         start = min(obs.wall for obs in observations)
@@ -470,7 +472,9 @@ class Lab:
             and start <= hook.get("recorded_at", -1) <= before
         ]
         idles = [obs.wall for obs in observations if obs.status == "idle" and obs.wall <= before]
-        start = max(stops, default=max(idles, default=start))
+        completion = max(stops, default=max(idles, default=start))
+        # Reconnect can deliver statuses that were published before the turn completed.
+        start = max(start, completion - _STATUS_PUBLICATION_LOOKBACK_S)
         paths = sorted((self.root / "data" / "logs" / "runner").glob("runner-*.log"))[-16:]
         paths.append(self.root / "logs" / "runner-process.log")
         publications: list[dict[str, Any]] = []
@@ -1003,7 +1007,14 @@ class Lab:
             path.write_text("")
         return path
 
-    def _spawn(self, name: str, argv: list[str], env: dict[str, str]) -> ManagedProcess:
+    def _spawn(
+        self,
+        name: str,
+        argv: list[str],
+        env: dict[str, str],
+        *,
+        listener: socket.socket | None = None,
+    ) -> ManagedProcess:
         process = ManagedProcess(
             name,
             argv,
@@ -1011,6 +1022,7 @@ class Lab:
             cwd=self.root,
             log_path=self.logs / f"{name}.log",
             events=self.events,
+            listener=listener,
         )
         process.start()
         self._processes.append(process)
@@ -1068,8 +1080,10 @@ class Lab:
             "--config",
             str(config_home / "server.yaml"),
         ]
-        self._server_port_reservation.close()
-        self._server = self._spawn("server", argv, env)
+        try:
+            self._server = self._spawn("server", argv, env, listener=self._server_port_reservation)
+        finally:
+            self._server_port_reservation.close()
         self._wait_server_healthy()
 
     def _wait_server_healthy(self) -> None:
@@ -1210,7 +1224,10 @@ class Lab:
         def _online() -> bool | None:
             if not runner.running:
                 raise RuntimeError(f"runner exited:\n{runner.log_tail()}")
-            response = observer.get(f"/v1/runners/{self.runner_id}/status")
+            try:
+                response = observer.get(f"/v1/runners/{self.runner_id}/status")
+            except httpx.TransportError:
+                return None
             return True if response.status_code == 200 and response.json().get("online") else None
 
         wait_for(_online, timeout=_STARTUP_TIMEOUT_S, what="the runner to come online")

@@ -20,15 +20,20 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { browserViewId } from "@/lib/browserTabs";
+import { resetDesktopCommandsForTests, useDesktopCommand } from "@/lib/desktopCommands";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
 import type { PullRequest, PullRequestAssociation } from "@/hooks/usePullRequests";
+import { pullRequestRecordKey, sessionRecordOwner } from "@/lib/pullRequestRecord";
+import type * as PullRequestPageRouteModule from "@/pullRequestPage/pullRequestPageRoute";
+import type { PullRequestPageRoute } from "@/pullRequestPage/pullRequestPageRoute";
 import type * as PanesViewGateModule from "../panesViewGate";
 import {
   appPaneTabActions,
   useAppPaneTitles,
   openTabAsPane,
   resetAppPanes,
+  setAppPaneHidden,
   setAppPaneHost,
   usePendingAppPaneDrop,
 } from "../appPanes";
@@ -55,6 +60,7 @@ import { resetTerminalGroupsCache, updateTerminalGroups } from "../terminalGroup
 import { requestTerminalOpen, resetTerminalOpenRequestsForTests } from "../terminalOpenRequest";
 import { resetTerminalPlacement, usePublishMainTerminalKeys } from "../terminalPlacement";
 import { MOUNTED_SHELL_TAB_LIMIT } from "./shellTabBudget";
+import { SWITCH_APP_LABEL } from "../workspaceCommands/model";
 import { LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ } from "@/lib/permissionsApi";
 import { terminalsQueryKey } from "@/lib/terminals";
 import { readRecentWorkspaceFiles } from "@/lib/recentWorkspaceFiles";
@@ -140,6 +146,17 @@ vi.mock("../ContentSearchPanel", () => ({
     return <input aria-label="Search text in workspace" ref={props.inputRef} />;
   },
 }));
+// Off as these tests' server reports it, with no route to the new page; a test turns them on.
+const pullRequestPage = vi.hoisted(() => ({
+  v2: false,
+  route: null as null | "loading" | PullRequestPageRoute,
+}));
+vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequestPage.v2 }));
+vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
+  ...(await importOriginal<typeof PullRequestPageRouteModule>()),
+  // As the real hook, a view with no session asks for no route.
+  usePullRequestPageRoute: (sessionId: string) => (sessionId ? pullRequestPage.route : null),
+}));
 // Pull request facts a test knows already, as if the session had read them; null reads the cache.
 const knownPullRequests = vi.hoisted(() => ({
   facts: null as null | RecentPullRequestFacts,
@@ -154,7 +171,9 @@ vi.mock("./useRecentPullRequestFacts", async (importOriginal) => {
   };
 });
 vi.mock("@/components/BrowserPane/BrowserPane", () => ({
-  BrowserPane: () => <div data-testid="browser-pane-stub" />,
+  BrowserPane: ({ active }: { active?: boolean }) => (
+    <div data-testid="browser-pane-stub" data-active={String(active ?? true)} />
+  ),
 }));
 vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
   ...(await importOriginal<typeof UseTerminalsModule>()),
@@ -298,6 +317,8 @@ afterEach(() => {
   queryClient.clear();
   resetSessionResumes();
   knownPullRequests.facts = null;
+  pullRequestPage.v2 = false;
+  pullRequestPage.route = null;
   panesGate.shown = false;
   resetPaneSplitsCache();
   resetTerminalPlacement();
@@ -865,6 +886,81 @@ describe("pinning a tab from its menu", () => {
   });
 });
 
+describe("Switch app from a tab's menu", () => {
+  const menuOf = (tabId: string) =>
+    fireEvent.contextMenu(
+      document
+        .querySelector(`[data-workspace-tab-id="${tabId}"]`)!
+        .closest("[data-tab-strip-entry]")!,
+    );
+
+  it("closes the tab and shows a New tab in its spot, and Reopen brings the tab back", async () => {
+    renderPanels([{ conversationId: "s-switch-app" }]);
+    const { store } = workspaceTabsSession("s-switch-app");
+    const ids: Record<string, string> = {};
+    await act(async () => {
+      for (const kind of ["changes", "files"] as const) {
+        // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
+        const opened = await store.open(
+          { place: { kind } },
+          { opener: "user", disposition: "new" },
+        );
+        if (opened.ok) ids[kind] = opened.tabId;
+      }
+    });
+    const order = () => store.tabs().map((each) => each.id);
+    const changesAt = order().indexOf(ids.changes);
+    expect(store.selectedTabId()).toBe(ids.files);
+
+    menuOf(ids.changes);
+    fireEvent.click(await screen.findByRole("menuitem", { name: SWITCH_APP_LABEL }));
+    await waitFor(() => expect(store.findTab(ids.changes)).toBeUndefined());
+    const newTab = order()[changesAt];
+    expect(store.findTab(newTab)?.place).toEqual({ kind: "new" });
+    expect(store.selectedTabId()).toBe(newTab);
+    expect(order()).toHaveLength(2);
+
+    // A New tab has no Switch app of its own.
+    menuOf(newTab);
+    expect(await screen.findByRole("menuitem", { name: /^Close other tabs/ })).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+
+    let reopened: string | null = null;
+    act(() => {
+      reopened = store.reopenClosed();
+    });
+    expect(store.findTab(reopened!)?.place).toEqual({ kind: "changes" });
+    expect(order()[changesAt]).toBe(reopened);
+  });
+
+  it("offers no Switch app on a pinned tab", async () => {
+    renderPanels([{ conversationId: "s-switch-app-pinned" }]);
+    const { store } = workspaceTabsSession("s-switch-app-pinned");
+    let pinnedTab = "";
+    await act(async () => {
+      const opened = await store.open({ place: { kind: "changes" } }, { opener: "user" });
+      if (opened.ok) pinnedTab = opened.tabId;
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    });
+    act(() => store.setPinned([pinnedTab], true));
+    menuOf(pinnedTab);
+    expect(await screen.findByRole("menuitem", { name: /^Unpin tab/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+  });
+
+  it("offers no Switch app on a shell's tab, which can't show another app", async () => {
+    renderPanels([{ conversationId: "s-switch-app-shell", terminalKeys: ["terminal:term_1"] }]);
+    const { store } = workspaceTabsSession("s-switch-app-shell");
+    await act(async () => {
+      await store.open({ place: { kind: "terminal", key: "terminal:term_1" } }, { opener: "user" });
+    });
+    menuOf(store.selectedTabId()!);
+    expect(await screen.findByRole("menuitem", { name: /^Close other tabs/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: SWITCH_APP_LABEL })).toBeNull();
+  });
+});
+
 describe("a browser view's tab", () => {
   it("forgets its view once closing the tab closed it, so a link opens a fresh page", async () => {
     const { openBrowserTab, readBrowserTabsState } = await import("@/hooks/useBrowserTabs");
@@ -923,6 +1019,123 @@ describe("a browser view's tab", () => {
       Reflect.deleteProperty(window, "omnigentDesktop");
       localStorage.clear();
     }
+  });
+});
+
+describe("the desktop app's Close (⌘W)", () => {
+  type CommandListener = (event: { command: string; browserViewId: string | null }) => void;
+  let sendCommand: CommandListener = () => {};
+  const close = (focusedViewId: string | null = null) =>
+    act(() => sendCommand({ command: "close", browserViewId: focusedViewId }));
+
+  beforeEach(() => {
+    Object.assign(window, {
+      omnigentDesktop: {
+        kind: "electron",
+        onDesktopCommand: (callback: CommandListener) => {
+          sendCommand = callback;
+          return () => {};
+        },
+        setDesktopCommandState: () => {},
+        browserClose: vi.fn().mockResolvedValue({ ok: true }),
+      },
+    });
+  });
+
+  afterEach(() => {
+    resetDesktopCommandsForTests();
+    Reflect.deleteProperty(window, "omnigentDesktop");
+  });
+
+  /** Two tabs open, Files then Diffs, which the strip selects; and the session's own Close. */
+  async function twoTabs(conversationId: string, overrides: Partial<PanelOverrides> = {}) {
+    const leaveSession = vi.fn();
+    renderHook(() => useDesktopCommand("close", leaveSession));
+    renderPanels([{ conversationId, ...overrides }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+      await store.open({ place: { kind: "changes" } }, { opener: "user", disposition: "new" });
+    });
+    const kinds = () => store.tabs().map((tab) => ("place" in tab ? tab.place.kind : "unknown"));
+    return { store, kinds, leaveSession };
+  }
+
+  it("closes the selected tab while focus is in the sidebar, and keeps the session", async () => {
+    const { store, kinds, leaveSession } = await twoTabs("s-desktop-close");
+    const diffs = await screen.findByRole("tab", { name: /^Diffs/ });
+    act(() => diffs.focus());
+
+    close();
+    await waitFor(() => expect(kinds()).not.toContain("changes"));
+    expect(kinds()).toContain("files");
+    expect(leaveSession).not.toHaveBeenCalled();
+    // Focus stays in the sidebar, so the next Close closes the tab shown next.
+    await waitFor(() =>
+      expect(screen.getByRole("complementary", { name: "Workspace" })).toContainElement(
+        document.activeElement as HTMLElement,
+      ),
+    );
+    const next = store.snapshot().selectedTabId;
+    expect(next).not.toBeNull();
+
+    close();
+    await waitFor(() => expect(store.tabs().map((tab) => tab.id)).not.toContain(next));
+    expect(leaveSession).not.toHaveBeenCalled();
+  });
+
+  it("leaves Close to the session while focus is elsewhere", async () => {
+    const { kinds, leaveSession } = await twoTabs("s-desktop-close-elsewhere");
+    const outside = document.body.appendChild(document.createElement("button"));
+    onTestFinished(() => outside.remove());
+    act(() => outside.focus());
+
+    close();
+    expect(leaveSession).toHaveBeenCalledTimes(1);
+    expect(kinds()).toEqual(expect.arrayContaining(["files", "changes"]));
+  });
+
+  it("closes a web page's tab while the page has focus, and only the sidebar's own pages", async () => {
+    const conversationId = "s-desktop-close-page";
+    const { store, kinds, leaveSession } = await twoTabs(conversationId);
+    act(() => {
+      store.openBrowserView("v1", { select: true, opener: "user" });
+    });
+    expect(kinds()).toContain("web");
+
+    // Another session's page passes Close on.
+    close(browserViewId("s-other", "v1"));
+    expect(leaveSession).toHaveBeenCalledTimes(1);
+    expect(kinds()).toContain("web");
+
+    close(browserViewId(conversationId, "v1"));
+    await waitFor(() => expect(kinds()).not.toContain("web"));
+    expect(leaveSession).toHaveBeenCalledTimes(1);
+  });
+
+  it("leaves Close from a web page shown as a pane to the session, though the sidebar has focus", async () => {
+    panesGate.shown = true;
+    const conversationId = "s-desktop-close-pane-page";
+    const { store, kinds, leaveSession } = await twoTabs(conversationId, {
+      appPaneAgentKey: PANE_AGENT_KEY,
+    });
+    act(() => {
+      store.openBrowserView("v1", { select: true, opener: "user" });
+    });
+    const pageTab = store.snapshot().selectedTabId!;
+    const host = document.body.appendChild(document.createElement("div"));
+    onTestFinished(() => host.remove());
+    act(() => {
+      openTabAsPane(conversationId, pageTab, { agentKey: PANE_AGENT_KEY });
+      setAppPaneHost(conversationId, pageTab, host);
+    });
+    // The page shows in its pane; the renderer's focus is still on a sidebar tab.
+    const diffs = await screen.findByRole("tab", { name: /^Diffs/ });
+    act(() => diffs.focus());
+
+    close(browserViewId(conversationId, "v1"));
+    expect(leaveSession).toHaveBeenCalledTimes(1);
+    expect(kinds()).toEqual(expect.arrayContaining(["web", "changes"]));
   });
 });
 
@@ -2039,6 +2252,59 @@ describe("closing a group of tabs", () => {
   });
 });
 
+describe("a pull request tab's label", () => {
+  const url = "https://github.example.com/acme/repo/pull/12";
+  const title = "Show who wrote each comment";
+  const newPageRoute: PullRequestPageRoute = {
+    route: "server",
+    key: "server:s",
+    served: new Set(),
+  };
+
+  /** The new pull request page's read of `url` in `conversationId`, as its query caches it. */
+  function newPageReads(conversationId: string) {
+    act(() => {
+      queryClient.setQueryData(
+        pullRequestRecordKey("pr-page-github-info", url, sessionRecordOwner(conversationId)),
+        { object: "session.github.info", available: true, pr: { url, number: 12, title } },
+      );
+    });
+  }
+
+  async function openPullRequestTab(conversationId: string) {
+    renderPanels([{ conversationId }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "pull", url, view: "summary" } }, { opener: "user" });
+    });
+  }
+
+  it("is the PR's title once the new page reads it, and its number until then", async () => {
+    pullRequestPage.v2 = true;
+    pullRequestPage.route = newPageRoute;
+    await openPullRequestTab("s-pull-title");
+    expect(await screen.findByRole("tab", { name: /^Pull request #12/ })).toBeInTheDocument();
+
+    // The PR isn't linked to the session: only the new page's own read knows its title.
+    newPageReads("s-pull-title");
+    const tab = await screen.findByRole("tab", { name: new RegExp(`^${title}`) });
+    expect(tab).not.toHaveTextContent("#12");
+  });
+
+  it.each([
+    { case: "with Pull Requests v2 off", v2: false, route: newPageRoute },
+    { case: "on a host the new page can't read through", v2: true, route: null },
+    { case: "while the page's route is still asked", v2: true, route: "loading" as const },
+  ])("keeps its number on the classic pull request page $case", async ({ v2, route }) => {
+    pullRequestPage.v2 = v2;
+    pullRequestPage.route = route;
+    await openPullRequestTab("s-pull-title-classic");
+    newPageReads("s-pull-title-classic");
+    expect(await screen.findByRole("tab", { name: /^Pull request #12/ })).toBeInTheDocument();
+    expect(screen.queryByRole("tab", { name: new RegExp(`^${title}`) })).toBeNull();
+  });
+});
+
 describe("a browser tab's label", () => {
   afterEach(() => {
     delete (window as unknown as { omnigentDesktop?: unknown }).omnigentDesktop;
@@ -2315,6 +2581,26 @@ describe("dragging a tab onto the session's panes", () => {
       setAppPaneHost(conversationId, tabId, host);
     });
   }
+
+  it("detaches a browser tab's page while its pane is hidden, as behind a maximized pane", async () => {
+    const conversationId = "s-browser-pane-hidden";
+    renderPanels([{ conversationId, appPaneAgentKey: PANE_AGENT_KEY }]);
+    const { store } = workspaceTabsSession(conversationId);
+    await act(async () => {
+      await store.open({ place: { kind: "web", url: "https://example.com" } }, { opener: "user" });
+    });
+    const tabId = store.snapshot().selectedTabId!;
+    showAsPane(conversationId, tabId);
+    const page = await screen.findByTestId("browser-pane-stub");
+    // On screen beside the chat, though the sidebar shows another tab.
+    expect(page).toHaveAttribute("data-active", "true");
+
+    act(() => setAppPaneHidden(conversationId, tabId, true));
+    expect(page).toHaveAttribute("data-active", "false");
+
+    act(() => setAppPaneHidden(conversationId, tabId, false));
+    expect(page).toHaveAttribute("data-active", "true");
+  });
 
   it("reorders the strip by a drag while another tab shows as a pane", async () => {
     const conversationId = "s-drag-reorder-with-pane";
@@ -2685,7 +2971,8 @@ describe("a tab shown as a pane", () => {
       const opened = store.openRecent(newId, placeIdentity({ kind: "files" })!);
       shownId = opened.ok ? opened.tabId : "";
     });
-    if (files === "open") expect(shownId).toBe(filesId);
+    // Picked on the New tab, Files is a fresh tab; a Recent row stands for the open one.
+    if (files === "open") expect(shownId).toBe(how === "chosen on the New tab" ? newId : filesId);
     expect(shownId).not.toBe("");
     // The pane shows the tab its New tab became.
     await waitFor(() =>
@@ -2735,7 +3022,7 @@ describe("a tab shown as a pane", () => {
     });
     const tabId = session.store.snapshot().selectedTabId!;
     openMenuOf(/^Diffs/);
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Open as Pane" }));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Move out of sidebar" }));
     expect(readPaneSplit(conversationId)).toEqual({
       layout: { axis: "columns", ratio: 0.5, children: [AGENT_KEY, `app:${tabId}`] },
       focusedKey: `app:${tabId}`,
@@ -3022,7 +3309,7 @@ describe("a tab shown as a pane", () => {
     const command = registeredPaletteCommands().find(
       (each) => each.id === `workspace:${conversationId}:tab-action:open-as-pane`,
     );
-    expect(command?.label).toBe("Open workspace tab as pane");
+    expect(command?.label).toBe("Move workspace tab out of sidebar");
     expect(isCommandAvailable(command!.availability)).toBe(true);
     act(() => command!.run());
     expect(readPaneSplit(conversationId)?.layout).toEqual({
@@ -3035,7 +3322,7 @@ describe("a tab shown as a pane", () => {
   it.each([
     ["the session's view can't split", { panes: false, agentKey: AGENT_KEY }],
     ["the panes can split but the session has no agent's pane", { panes: true, agentKey: null }],
-  ] as const)("offers no Open as Pane where %s", async (_case, { panes, agentKey }) => {
+  ] as const)("offers no Move out of sidebar where %s", async (_case, { panes, agentKey }) => {
     panesGate.shown = panes;
     const conversationId = `s-no-open-as-pane-${String(panes)}`;
     renderPanels([{ conversationId, appPaneAgentKey: agentKey, permissionLevel: LEVEL_OWNER }]);
@@ -3045,7 +3332,7 @@ describe("a tab shown as a pane", () => {
     });
     openMenuOf(/^Diffs/);
     expect((await screen.findAllByRole("menuitem", { name: /^Close/ })).length).toBeGreaterThan(0);
-    expect(screen.queryByRole("menuitem", { name: "Open as Pane" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Move out of sidebar" })).toBeNull();
     expect(
       registeredPaletteCommands().some((each) => each.id.endsWith("tab-action:open-as-pane")),
     ).toBe(false);
@@ -3069,7 +3356,7 @@ describe("a tab shown as a pane", () => {
       await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
     });
     openMenuOf(/zsh/);
-    const open = await screen.findByRole("menuitem", { name: "Open as Pane" });
+    const open = await screen.findByRole("menuitem", { name: "Move out of sidebar" });
     expect(open).not.toHaveAttribute("data-disabled");
     fireEvent.click(open);
     expect(readPaneSplit(conversationId)).toEqual({
@@ -3079,7 +3366,7 @@ describe("a tab shown as a pane", () => {
     expect(endShell).not.toHaveBeenCalled();
   });
 
-  it("offers Open as Pane, disabled, for a shell tab whose shell has ended", async () => {
+  it("offers Move out of sidebar, disabled, for a shell tab whose shell has ended", async () => {
     const conversationId = "s-ended-shell-open-as-pane";
     await listRunningShells([]);
     renderPanels([
@@ -3095,14 +3382,14 @@ describe("a tab shown as a pane", () => {
       await store.open({ place: { kind: "terminal", key: "terminal:a" } }, { opener: "user" });
     });
     fireEvent.contextMenu(screen.getAllByRole("tab")[0]!.closest("[data-tab-strip-entry]")!);
-    const item = await screen.findByRole("menuitem", { name: "Open as Pane" });
+    const item = await screen.findByRole("menuitem", { name: "Move out of sidebar" });
     expect(item).toHaveAttribute("data-disabled");
     // The menu says why, as ⌘K does.
     expect(item).toHaveAccessibleDescription("This shell has ended.");
     expect(readPaneSplit(conversationId)).toBeUndefined();
   });
 
-  it("offers Open as Pane, disabled and saying why, where the split has no room left", async () => {
+  it("offers Move out of sidebar, disabled and saying why, where the split has no room left", async () => {
     const conversationId = "s-no-room-open-as-pane";
     renderPanels([{ conversationId, appPaneAgentKey: AGENT_KEY, permissionLevel: LEVEL_OWNER }]);
     // The split holds two panes, and its size rule has room for no more.
@@ -3125,7 +3412,7 @@ describe("a tab shown as a pane", () => {
       await store.open({ place: { kind: "changes" } }, { opener: "user" });
     });
     openMenuOf(/^Diffs/);
-    const item = await screen.findByRole("menuitem", { name: "Open as Pane" });
+    const item = await screen.findByRole("menuitem", { name: "Move out of sidebar" });
     expect(item).toHaveAttribute("data-disabled");
     expect(item).toHaveAccessibleDescription("No room for another column.");
     expect(readPaneSplit(conversationId)?.layout).toEqual(split);
@@ -3178,7 +3465,7 @@ describe("a tab shown as a pane", () => {
       return entry!;
     });
     fireEvent.contextMenu(splitEntry);
-    const item = await screen.findByRole("menuitem", { name: "Open as Pane" });
+    const item = await screen.findByRole("menuitem", { name: "Move out of sidebar" });
     expect(item).toHaveAttribute("data-disabled");
     expect(item).toHaveAccessibleDescription("No room for another column.");
     expect(readPaneSplit(conversationId)?.layout).toEqual(mainLayout);
@@ -3212,7 +3499,7 @@ describe("a tab shown as a pane", () => {
     await waitFor(() => expect(screen.getAllByRole("tab")).toHaveLength(1));
     openMenuOf(/\+1/);
     expect(await screen.findByRole("menuitem", { name: "Close split" })).toBeVisible();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Open as Pane" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Move out of sidebar" }));
     expect(readPaneSplit(conversationId)?.layout).toEqual({
       axis: "columns",
       ratio: 0.5,

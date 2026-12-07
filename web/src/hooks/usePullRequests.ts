@@ -250,9 +250,16 @@ export interface PullRequestCapabilities {
  *  - `unsupported_remote` — no supported provider serves the workspace's
  *    remote (see `remote_host`).
  *  - `host_outdated` — the host predates the `/resources/github` route and
- *    404s "Resource 'github' not found"; synthesized in {@link fetchPullRequestInfo}. */
+ *    404s "Resource 'github' not found"; synthesized in {@link fetchPullRequestInfo}.
+ *  - `no_remote` — with `available: true`, a checkout with no git remote, so there's
+ *    no repository to look up. */
 export type PullRequestUnavailableReason =
-  "not_a_git_repo" | "no_os_env" | "unsupported_remote" | "provider_unavailable" | "host_outdated";
+  | "not_a_git_repo"
+  | "no_os_env"
+  | "unsupported_remote"
+  | "provider_unavailable"
+  | "host_outdated"
+  | "no_remote";
 
 export interface PullRequestAssociation {
   url: string;

@@ -10,6 +10,8 @@ export const SPACE_HELLO_MESSAGE_TYPE = "omnigentSpace:hello";
 export const SPACE_CONNECT_MESSAGE_TYPE = "omnigentSpace:connect";
 /** Sent by the frame as its document is about to leave the page; the host stops the frame. */
 export const SPACE_LEAVING_MESSAGE_TYPE = "omnigentSpace:leaving";
+/** Sent by the frame to report an error in its own document; carries enumerated values only. */
+export const SPACE_REPORT_MESSAGE_TYPE = "omnigentSpace:report";
 
 /**
  * Budgets enforced by both sides. The server is the authorization boundary; these only
@@ -177,6 +179,46 @@ export const SPACE_ERROR_CODES: ReadonlySet<string> = new Set<SpaceErrorCode>([
   "DISPOSED",
   "INTERNAL",
 ]);
+
+/**
+ * In-frame errors a frame or its host reports to the server. Each category lists the details it
+ * may carry; a category with none takes no detail. The server accepts exactly these values, so
+ * a report never carries content. Keep `server` in `omnigent/spaces/frame_errors.py` in step.
+ */
+export const SPACE_FRAME_ERROR_DETAILS = {
+  /** An uncaught error or rejected promise in the frame's script, by its error name. */
+  script_error: ["Error", "TypeError", "ReferenceError", "SyntaxError", "RangeError", "other"],
+  /** A Content Security Policy violation in the frame, by the directive it broke. */
+  policy_blocked: [
+    "default-src",
+    "script-src",
+    "style-src",
+    "img-src",
+    "font-src",
+    "media-src",
+    "connect-src",
+    "frame-src",
+    "child-src",
+    "worker-src",
+    "object-src",
+    "form-action",
+    "manifest-src",
+    "base-uri",
+    "other",
+  ],
+  /** A data call the server refused or failed, by its error code. */
+  rpc_failed: [...SPACE_ERROR_CODES, "other"],
+  /** The frame's revision was replaced while it ran. */
+  revision_changed: ["REVISION_CHANGED"],
+  /** The frame never said hello, so its SDK never connected. */
+  connect_timeout: [],
+  /** The viewer declined to let the space read their sessions. */
+  consent_declined: ["sessions_read"],
+  /** The host closed the frame's port after too many invalid messages. */
+  protocol_violations: ["protocol_violations"],
+} as const satisfies Record<string, readonly string[]>;
+
+export type SpaceFrameErrorCategory = keyof typeof SPACE_FRAME_ERROR_DETAILS;
 
 /**
  * Codes as they travel to the frame. A well-formed code the web app does not know yet is

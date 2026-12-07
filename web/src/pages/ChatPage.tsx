@@ -1,3 +1,4 @@
+import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/ChatPullRequestReferenceScope";
 import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
 import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
 import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
@@ -1947,7 +1948,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   // preserve. The chat surface still unmounts entirely while the
   // terminal is shown (a heavy transcript shouldn't render behind it).
   return (
-    <>
+    <ChatPullRequestReferenceScope sessionId={isTempConvId(conversationId) ? null : conversationId}>
       {terminalSurfaces}
       {/* A tab dragged over a chat shown alone: its panes wait hidden, so it previews here. */}
       {floatingPanesShown && !showTerminal && !chatInPanes && conversationId && mountTerminal && (
@@ -2051,7 +2052,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
           <ConnectionIndicator liveness={liveness} onShowReconnectHelp={onShowReconnectHelp} />
         </ChatPaneBody>
       )}
-    </>
+    </ChatPullRequestReferenceScope>
   );
 });
 

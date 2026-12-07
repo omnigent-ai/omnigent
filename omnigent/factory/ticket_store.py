@@ -16,7 +16,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar, cast
 
@@ -24,6 +24,8 @@ from sqlalchemy import (
     LargeBinary,
     delete,
     func,
+    inspect,
+    literal,
     select,
     text,
     tuple_,
@@ -58,6 +60,7 @@ from omnigent.db.envelope_rows import (
     envelope_row_query,
     flush_envelope_rows,
     get_envelope_row,
+    open_envelope_rows,
     open_envelope_rows_with_values,
     record_unreadable_row,
     select_envelope_rows,
@@ -126,6 +129,9 @@ ACTIVITY_COUNTER_MAX_EXECUTION_MS = 1000
 NOTIFICATION_PAGE_MAX_EXECUTION_MS = 1000
 # Session membership checks use at most SESSION_PAGE_MAX primary keys.
 SESSION_LOOKUP_MAX_EXECUTION_MS = 1000
+CARD_SESSIONS_MAX = 3
+# Totals are exact through this cap; one extra key records overflow.
+CARD_AGENTS_TOTAL_MAX = 500
 
 #: Largest page each listing returns.
 TICKET_PAGE_MAX = 100
@@ -273,6 +279,7 @@ class Ticket:
     next_event_position: int
     created_at: int
     updated_at: int
+    owner_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -411,6 +418,7 @@ class TicketChange:
     the same write, so the reply and those marks are saved or fail together.
     """
 
+    owner_id: str | None = None
     title: str | None = None
     description: str | None = None
     stage_id: str | None = None
@@ -502,6 +510,7 @@ def _ticket(row: SqlProjectTicket) -> Ticket:
         related_ids=_unpack_related(row.related_ids),
         latest_update=row.latest_update,
         requested_by=row.requested_by,
+        owner_id=row.owner_id,
         comment_count=row.comment_count,
         next_event_position=row.next_event_position,
         created_at=row.created_at,
@@ -510,6 +519,8 @@ def _ticket(row: SqlProjectTicket) -> Ticket:
 
 
 def _event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> TicketEvent:
+    if not isinstance(row.payload, Mapping):
+        raise EnvelopeDecodeError("ticket event payload is not an object")
     return TicketEvent(
         workspace_id=row.workspace_id,
         project_id=row.project_id,
@@ -522,7 +533,7 @@ def _event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> TicketEve
             session_id=public_session_id(session_ids, row.session_id),
             agent_id=row.agent_id,
         ),
-        payload=dict(row.payload or {}),
+        payload=dict(row.payload),
         created_at=row.created_at,
         notification_state=row.notification_state,
     )
@@ -1182,6 +1193,7 @@ class SqlAlchemyProjectTicketStore:
         actor: EventActor,
         edit: TicketEdit,
         lock_project: bool = False,
+        check_project: Callable[[Session, Project], None] | None = None,
         latest_kind: str | None = None,
     ) -> tuple[Ticket, list[TicketEvent]] | None:
         """Apply the change *edit* chooses from the locked ticket, with its events, at once.
@@ -1192,11 +1204,14 @@ class SqlAlchemyProjectTicketStore:
         is read under the ticket's lock and passed too. A stage move on its own, and a
         comment that belongs to it, may use the events :data:`STAGE_MOVE_RESERVE` keeps.
         A comment that settles a session's handoffs settles them in this transaction.
+        *check_project* runs under both locks using the write session.
 
         :returns: The ticket and the events recorded, or ``None`` when the ticket (or,
             with *lock_project*, its project) is missing.
         :raises TicketEventCapError: When the ticket has no room for the events.
         """
+        if check_project is not None and not lock_project:
+            raise ValueError("A transactional project check requires the project lock")
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return None
@@ -1211,6 +1226,8 @@ class SqlAlchemyProjectTicketStore:
             row = get_envelope_row(session, SqlProjectTicket, key, with_for_update=True)
             if row is None:
                 return None
+            if check_project is not None and project is not None:
+                check_project(session, project)
             latest = (
                 session.execute(_latest_event_query(key, latest_kind)).scalars().first()
                 if latest_kind is not None
@@ -1330,8 +1347,9 @@ class SqlAlchemyProjectTicketStore:
         since_position: int | None = None,
         limit: int = 50,
         newest_first: bool = False,
+        before_position: int | None = None,
     ) -> Page[TicketEvent]:
-        """Page events by position, reading the same index backwards for *newest_first*."""
+        """Page events by position, optionally below a ticket snapshot's watermark."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return Page([])
@@ -1366,6 +1384,8 @@ class SqlAlchemyProjectTicketStore:
             )
         if since_position is not None and (newest_first or not use_cursor):
             stmt = stmt.where(SqlProjectTicketEvent.position > since_position)
+        if before_position is not None:
+            stmt = stmt.where(SqlProjectTicketEvent.position < before_position)
         order = (SqlProjectTicketEvent.position, SqlProjectTicketEvent.id)
         stmt = stmt.order_by(
             *(column.desc() if newest_first else column for column in order)
@@ -1419,6 +1439,35 @@ class SqlAlchemyProjectTicketStore:
         page = rows[:limit]
         next_cursor = f"{page[-1].position}:{page[-1].id}" if len(rows) > limit and page else None
         return Page([_event(row, self._session_ids) for row in page], next_cursor)
+
+    def board_asks(self, project_id: str, tickets: Sequence[Ticket]) -> dict[str, TicketEvent]:
+        """Read a bounded candidate page's latest asks.
+
+        Every event is one full-key index seek; envelopes open together so encrypted
+        responders do not require one external decryption request per ticket.
+        """
+        project_id = _require_id(project_id, "project")
+        if len(tickets) > TICKET_PAGE_MAX:
+            raise TicketStoreError("board context exceeds the ticket page limit")
+        if any(ticket.project_id != project_id for ticket in tickets):
+            raise TicketStoreError("board context is outside the project")
+        latest: dict[str, TicketEvent] = {}
+        if not tickets:
+            return latest
+        with self._session("select_board_filter_context") as session:
+            raw = []
+            for ticket in tickets:
+                if not any(label["key"] == "needs-human" for label in ticket.labels):
+                    continue
+                key = (current_workspace_id(), project_id, ticket.id)
+                raw.extend(
+                    session.execute(
+                        envelope_row_query(_latest_event_query(key, "ask"), SqlProjectTicketEvent)
+                    )
+                )
+            for row in open_envelope_rows(raw, SqlProjectTicketEvent):
+                latest[row.ticket_id] = _event(row, self._session_ids)
+        return latest
 
     def latest_event(self, project_id: str, ticket_id: str, kind: str) -> TicketEvent | None:
         """The ticket's latest event of *kind*, served by ``ix_project_ticket_events_kind``."""
@@ -1950,6 +1999,98 @@ class SqlAlchemyProjectTicketStore:
 
     # ── Linked sessions ─────────────────────────────────────────────────────
 
+    def card_session_ids(self, project_id: str, ticket_ids: Sequence[str]) -> dict[str, list[str]]:
+        """The three newest links per card, in one indexed batch with explicit ordering."""
+        project_id = _require_id(project_id, "project")
+        ids = list(dict.fromkeys(_require_id(value, "ticket") for value in ticket_ids))
+        if len(ids) > TICKET_PAGE_MAX:
+            raise ValueError("Too many ticket cards")
+        if not ids:
+            return {}
+        link = SqlProjectTicketSession
+        ranges = [
+            select(
+                select(link.ticket_id, link.session_id, link.created_at)
+                .with_hint(
+                    link, "FORCE INDEX (ix_project_ticket_sessions_created)", dialect_name="mysql"
+                )
+                .where(
+                    link.workspace_id == current_workspace_id(),
+                    link.project_id == project_id,
+                    link.ticket_id == ticket_id,
+                )
+                .order_by(link.created_at.desc(), link.session_id.desc())
+                .limit(CARD_SESSIONS_MAX)
+                .subquery()
+            )
+            for ticket_id in ids
+        ]
+        found: dict[str, list[str]] = {ticket_id: [] for ticket_id in ids}
+        candidates = union_all(*ranges).subquery()
+        statement = select(candidates.c.ticket_id, candidates.c.session_id).order_by(
+            candidates.c.ticket_id, candidates.c.created_at.desc(), candidates.c.session_id.desc()
+        )
+        with self._session("read_card_session_links") as session:
+            for ticket_id, session_id in session.execute(statement):
+                found[ticket_id].append(self._session_ids.to_public(session_id))
+        return found
+
+    def card_session_totals(self, project_id: str, ticket_ids: Sequence[str]) -> dict[str, int]:
+        """Count at most 501 link keys per ticket in one batch; 501 means more than 500."""
+        project_id = _require_id(project_id, "project")
+        ids = list(dict.fromkeys(_require_id(value, "ticket") for value in ticket_ids))
+        if len(ids) > TICKET_PAGE_MAX:
+            raise ValueError("Too many ticket cards")
+        if not ids:
+            return {}
+        link = SqlProjectTicketSession
+        ranges = []
+        for ticket_id in ids:
+            limited = (
+                select(link.session_id)
+                .with_hint(link, "FORCE INDEX (PRIMARY)", dialect_name="mysql")
+                .where(
+                    link.workspace_id == current_workspace_id(),
+                    link.project_id == project_id,
+                    link.ticket_id == ticket_id,
+                )
+                .order_by(link.session_id)
+                .limit(CARD_AGENTS_TOTAL_MAX + 1)
+                .subquery()
+            )
+            ranges.append(select(literal(ticket_id), func.count()).select_from(limited))
+        with self._session("count_card_session_links") as session:
+            return dict(session.execute(union_all(*ranges)).tuples().all())
+
+    def card_asks(self, project_id: str, ticket_ids: Sequence[str]) -> dict[str, TicketEvent]:
+        """The latest ask per requested card, using bounded index seeks in one statement."""
+        project_id = _require_id(project_id, "project")
+        ids = list(dict.fromkeys(_require_id(value, "ticket") for value in ticket_ids))
+        if len(ids) > TICKET_PAGE_MAX:
+            raise ValueError("Too many ticket cards")
+        if not ids:
+            return {}
+        event = SqlProjectTicketEvent
+        ranges = [
+            select(
+                _latest_event_query((current_workspace_id(), project_id, ticket_id), "ask")
+                .with_only_columns(event.ticket_id, event.id)
+                .subquery()
+            )
+            for ticket_id in ids
+        ]
+        keys = union_all(*ranges).subquery()
+        statement = (
+            select(event)
+            .join(keys, (event.ticket_id == keys.c.ticket_id) & (event.id == keys.c.id))
+            .where(event.workspace_id == current_workspace_id(), event.project_id == project_id)
+        )
+        with self._session("read_card_asks") as session:
+            return {
+                row.ticket_id: _event(row, self._session_ids)
+                for row in select_envelope_rows(session, statement, event)
+            }
+
     def link_session(
         self,
         project_id: str,
@@ -2375,7 +2516,8 @@ def _keep_filter_columns(session: Session, row: SqlProjectTicket) -> None:
     from omnigent.factory.assignees import assigned_identity
 
     labels = {label["key"]: label.get("value", "") for label in row.labels}
-    row.owner_id = owner_filter_id(row.requested_by)
+    if inspect(row).transient:
+        row.owner_id = owner_filter_id(row.requested_by)
     row.assignee_id = assigned_identity(labels.get("assignee"))
     kind = labels.get("kind")
     config: dict[str, Any] = {}
@@ -2400,7 +2542,7 @@ def _lock_project(session: Session, project_id: str) -> Project | None:
 def _changed_fields(row: SqlProjectTicket, change: TicketChange) -> dict[str, Any]:
     """The columns *change* sets to a new value, in their stored form."""
     changed: dict[str, Any] = {}
-    for name in ("title", "description", "stage_id"):
+    for name in ("title", "description", "stage_id", "owner_id"):
         value = getattr(change, name)
         if value is not None and value != getattr(row, name):
             changed[name] = value

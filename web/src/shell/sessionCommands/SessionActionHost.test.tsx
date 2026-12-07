@@ -221,7 +221,10 @@ describe("SessionActionHost", () => {
   it("renames from its dialog", async () => {
     renderHost();
     act(() => requestSessionAction(SESSION, "rename"));
-    const field = await screen.findByTestId("rename-session-input");
+    const field = await screen.findByTestId<HTMLInputElement>("rename-session-input");
+    // ⌘K's Rename opens with the name selected, ready to replace.
+    await waitFor(() => expect(field).toHaveFocus());
+    expect([field.selectionStart, field.selectionEnd]).toEqual([0, "Fix the parser".length]);
     fireEvent.change(field, { target: { value: "Parser rewrite" } });
     fireEvent.submit(field.closest("form")!);
     expect(writes.rename).toHaveBeenCalledWith({ id: "c1", title: "Parser rewrite" });

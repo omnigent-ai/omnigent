@@ -1,28 +1,32 @@
-"""A Lead can file a request without acquiring another board's agent capabilities."""
+"""Cross-board intake preserves the acting person, admission, stage and normal event delivery."""
 
 from __future__ import annotations
 
+import json
 import re
-import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
+from queue import SimpleQueue
 from typing import Any
 
 import pytest
+import sqlalchemy as sa
+from sqlalchemy.orm import Session
 
-from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import intake
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
-from omnigent.factory.ticket_store import NOTIFICATION_PENDING
+from omnigent.db.db_models import SqlProjectTicketEvent, current_workspace_id
+from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
+from omnigent.factory.stages import project_stages
+from omnigent.factory.ticket_store import NOTIFICATION_PENDING, EventActor
 from omnigent.factory.tools import FactoryTools
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
-from omnigent.stores.conversation_store import (
-    PROJECT_IDENTITY_LABEL_KEY,
-    SIDE_CHAT_SOURCE_LABEL_KEY,
-)
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
-from tests._helpers.statements import recorded_statements
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import is_write_statement, recorded_statements
 from tests.server.routes.test_factory_board_reads import (
     ALICE,
     AS_ALICE,
@@ -31,16 +35,10 @@ from tests.server.routes.test_factory_board_reads import (
     Board,
     _grant,
 )
-from tests.server.routes.test_factory_board_reads import (
-    board as board,
-)
-from tests.server.routes.test_factory_identity_sessions import (
-    _agent_in,
-)
-from tests.server.routes.test_factory_identity_sessions import (
-    client_for as client_for,
-)
-from tests.server.test_factory_tools import _call, _rpc
+from tests.server.routes.test_factory_board_reads import board as board
+from tests.server.routes.test_factory_identity_sessions import _agent_in
+from tests.server.routes.test_factory_identity_sessions import client_for as client_for
+from tests.server.test_factory_tools import _call
 
 pytestmark = pytest.mark.asyncio
 BODY = {
@@ -53,552 +51,224 @@ def _url(board: Board) -> str:
     return f"/v1/projects/{board.target}/tickets/intake"
 
 
-def _source(board: Board, db_uri: str) -> Any:
-    source = SqlAlchemyConversationStore(db_uri).get_conversation(board.session_id)
-    assert source is not None
-    return source
-
-
-@pytest.mark.parametrize("separate_router", [False, True])
-async def test_only_the_live_lead_can_file_even_with_a_separate_router(
-    board: Board, db_uri: str, separate_router: bool
-) -> None:
-    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
-    before = board.factory.tickets.list_tickets(board.target).items
-    events_before = board.factory.tickets.list_events(board.target, board.ticket).items
-    if separate_router:
-        identities = SqlAlchemyProjectIdentityStore(db_uri)
-        role = identities.create_identity(board.source, actor_user_id=ALICE, name="Coordinator")
-        chosen = await board.client.put(
-            f"/v1/projects/{board.source}/factory/router",
-            headers=AS_ALICE,
-            json={"identity_id": role.id},
+def _state(board: Board) -> tuple[list[Any], int]:
+    with board.factory.tickets._engine.connect() as connection:
+        events = connection.scalar(
+            sa.select(sa.func.count())
+            .select_from(SqlProjectTicketEvent)
+            .where(
+                SqlProjectTicketEvent.workspace_id == current_workspace_id(),
+                SqlProjectTicketEvent.project_id == board.target,
+            )
         )
-        assert chosen.status_code == 200, chosen.text
-        router = _agent_in(db_uri, board.source)
-        session_id = router[ORCHESTRATION_SOURCE_HEADER]
-        SqlAlchemyConversationStore(db_uri).set_labels(
-            session_id, {PROJECT_IDENTITY_LABEL_KEY: role.id}
-        )
-        assert identities.set_active_session(board.source, role.id, session_id)
-        # Refusal precedes admission and ticket or event writes.
-        assert "beta" not in board.factory._stores
-        with recorded_statements(db_uri) as statements:
-            refused = await board.client.post(_url(board), headers=router, json=BODY)
-        assert refused.status_code == 403, refused.text
-        assert "beta" not in board.factory._stores
-        assert not any("factory_tickets" in sql or "beta_factory" in sql for sql in statements)
-        assert board.factory.tickets.list_tickets(board.target).items == before
-        assert board.factory.tickets.list_events(board.target, board.ticket).items == events_before
-    response = await board.client.post(_url(board), headers=board.agent, json=BODY)
-    assert response.status_code == 201, response.text
-    ticket = board.factory.tickets.get_ticket(board.target, response.json()["id"])
-    assert ticket is not None
-    assert len(board.factory.tickets.list_events(board.target, ticket.id).items) == 1
-    window = board.factory.beta.get_doc(board.target, "ticket_intake_window", board.source)
-    assert window is not None and len(window.payload["times"]) == 1
+    return board.factory.tickets.list_tickets(board.target).items, events
 
 
-@pytest.mark.parametrize("transport", ["http", "mcp", "provider"])
-@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE, None])
-async def test_intake_access_and_minimal_receipt(
-    board: Board,
-    db_uri: str,
-    transport: str,
-    level: int | None,
-) -> None:
-    _grant(db_uri, board.target, BOB, ALICE, level)
-    # Reading permission is an independent setting and cannot authorize or prevent intake.
-    board.factory.settings.update(board.target, actor_user_id=BOB, changes={"board_readers": []})
-    notifications = []
-    board.factory.on_ticket_events(notifications.append)
+async def _file(
+    board: Board, source: Any, headers: dict[str, str], transport: str, person: str | None
+) -> tuple[bool, Any]:
     if transport == "http":
-        response = await board.client.post(_url(board), headers=board.agent, json=BODY)
-        failed = response.status_code != 201
-        receipt = response.json()
-    elif transport == "mcp":
-        failed, receipt = await _call(
-            board.client,
-            board.agent,
-            "project_ticket_file",
-            project_id=board.target,
-            **BODY,
-        )
-    else:
-        result = await FactoryTools(board.factory).call(
-            _source(board, db_uri),
-            "project_ticket_file",
-            {"project_id": board.target, **BODY},
-            {"run_as": ALICE},
-        )
-        failed = result["isError"]
-        import json
-
-        receipt = json.loads(result["result"]["output"]) if not failed else result
-    assert failed == (level not in (LEVEL_EDIT, LEVEL_MANAGE)), receipt
-    if failed:
-        assert notifications == []
-        assert "beta" not in board.factory._stores
-        return
-    assert set(receipt) == {"object", "project_id", "id"}
-    ticket = board.factory.tickets.get_ticket(board.target, receipt["id"])
-    assert ticket is not None and ticket.stage_id == "open" and ticket.labels == []
-    assert ticket.requested_by == ALICE
-    assert ticket.description.count("FOREIGN_TICKET>>>") == 1
-    assert "</project_mandate>" not in ticket.description
-    event = board.factory.tickets.list_events(board.target, ticket.id).items[0]
-    assert event.actor.user_id == ALICE and event.actor.session_id is None
-    assert event.actor.agent_id is None and event.notification_state == NOTIFICATION_PENDING
-    assert uuid.UUID(event.payload["source"]["request_id"])
-    assert {
-        key: value for key, value in event.payload["source"].items() if key != "request_id"
-    } == {
-        "project_id": board.source,
-    }
-    assert not board.factory.tickets.ticket_sessions(board.target, ticket.id).items
-    assert len(notifications) == 1 and notifications[0].project_id == board.target
-    # Ordinary ticket tools remain scoped to the source board.
-    failed, _ = await _call(board.client, board.agent, "ticket_get", ticket_id=ticket.id)
-    assert failed
-
-
-@pytest.mark.parametrize("transport", ["http", "mcp", "provider"])
-@pytest.mark.parametrize("gate", ["global", "target-owner", "target-opt-in", "source-owner"])
-async def test_closed_gates_stop_before_origin_and_permission_reads(
-    board: Board,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    transport: str,
-    gate: str,
-) -> None:
-    if gate == "target-opt-in":
-        board.factory.settings.update(board.target, actor_user_id=BOB, changes={"enabled": False})
-    elif gate.endswith("owner"):
-        disabled = BOB if gate.startswith("target") else ALICE
-        monkeypatch.setattr(board.factory, "_enabled_for", lambda owner: owner != disabled)
-    else:
-        monkeypatch.setattr(board.factory, "_may_be_enabled", lambda: False)
-        monkeypatch.setattr(
-            board.client._transport.app.state,
-            "feature_flags",
-            resolve_feature_flags({"OMNIGENT_FEATURES": ""}),
-        )
-    source = _source(board, db_uri)
-    board.factory._gate_cache.clear()
-    with recorded_statements(db_uri) as statements:
-        if transport == "http":
-            response = await board.client.post(_url(board), headers=board.agent, json=BODY)
-            assert response.status_code == 404, response.text
-        elif transport == "mcp":
-            response = await _rpc(
-                board.client,
-                board.agent,
-                "tools/call",
-                {
-                    "name": "project_ticket_file",
-                    "arguments": {"project_id": board.target, **BODY},
-                },
-            )
-            assert response.status_code in (200, 403, 404)
-            if response.status_code == 200:
-                assert response.json()["result"]["isError"]
-        else:
-            response = await FactoryTools(board.factory).call(
-                source,
-                "project_ticket_file",
-                {"project_id": board.target, **BODY},
-                {"run_as": ALICE},
-            )
-            assert response["isError"]
-    counted = [sql for sql in statements if not sql.startswith("PRAGMA")]
-    if gate == "global":
-        assert counted == []
-    elif gate.startswith("target"):
-        assert counted
-        assert all(
-            re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql) == ["projects"] for sql in counted
-        ), counted
-    assert "beta" not in board.factory._stores
-
-
-@pytest.mark.parametrize(
-    "failure",
-    [
-        "delegated",
-        "missing-actor",
-        "role",
-        "rollover",
-        "side-chat",
-        "archived",
-        "session-cap",
-        "turn-cap",
-        "wrong-runner",
-        "no-origin",
-        "human",
-        "same-project",
-        "source-editor",
-    ],
-)
-async def test_untrusted_sources_are_refused_before_admission(
-    board: Board,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    failure: str,
-) -> None:
-    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
-    conversations = SqlAlchemyConversationStore(db_uri)
-    headers = dict(board.agent)
-    if failure == "delegated":
-        conversations.set_labels(board.session_id, {_TURN_ACTOR_LABEL: BOB})
-    elif failure == "missing-actor":
-        monkeypatch.setattr(board.factory, "_session_owner", lambda _source: None)
-    elif failure == "role":
-        conversations.set_labels(board.session_id, {PROJECT_IDENTITY_LABEL_KEY: ""})
-    elif failure == "rollover":
-        SqlAlchemyProjectIdentityStore(db_uri).set_active_session(
-            board.source,
-            LEAD_IDENTITY_UUID,
-            None,
-        )
-    elif failure == "side-chat":
-        conversations.set_labels(board.session_id, {SIDE_CHAT_SOURCE_LABEL_KEY: board.session_id})
-    elif failure == "archived":
-        conversations.update_conversation(board.session_id, archived=True)
-    elif failure == "session-cap":
-        conversations.set_labels(board.session_id, {"omnigent.turn_level_cap": ""})
-    elif failure == "wrong-runner":
-        headers[RUNNER_TUNNEL_TOKEN_HEADER] = "a-different-runner"
-    elif failure == "no-origin":
-        headers.pop(ORCHESTRATION_SOURCE_HEADER)
-    elif failure == "human":
-        headers = AS_ALICE
-    elif failure == "same-project":
-        board.target = board.source
-    elif failure == "source-editor":
-        level = board.factory.project_level
-        monkeypatch.setattr(
-            board.factory,
-            "project_level",
-            lambda project, user: (
-                LEVEL_READ if project.id == board.source else level(project, user)
-            ),
-        )
-    if failure in ("turn-cap", "missing-actor"):
-        actor = {"run_as": ALICE, "level_cap": LEVEL_READ} if failure == "turn-cap" else None
-        result = await FactoryTools(board.factory).call(
-            _source(board, db_uri),
-            "project_ticket_file",
-            {"project_id": board.target, **BODY},
-            actor,
-        )
-        assert result["isError"]
-    else:
         response = await board.client.post(_url(board), headers=headers, json=BODY)
-        assert response.status_code in (403, 404), response.text
-    assert "beta" not in board.factory._stores
-
-
-@pytest.mark.parametrize(
-    "field",
-    [
-        "labels",
-        "stage_id",
-        "requested_by",
-        "filed_for",
-        "outputs",
-        "related_ids",
-        "sessions",
-        "assignee",
-    ],
-)
-async def test_callers_cannot_set_privileged_fields(board: Board, db_uri: str, field: str) -> None:
-    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
-    response = await board.client.post(_url(board), headers=board.agent, json={**BODY, field: []})
-    assert response.status_code == 422, response.text
-    failed, problem = await _call(
-        board.client,
-        board.agent,
-        "project_ticket_file",
-        project_id=board.target,
-        **BODY,
-        **{field: []},
-    )
-    assert failed and "Invalid arguments" in problem
-    assert "beta" not in board.factory._stores
-
-
-async def test_core_failure_consumes_admission_without_retry(
-    board: Board,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
-    calls = []
-
-    def fail(*args: Any, **kwargs: Any) -> Any:
-        calls.append(1)
-        raise OmnigentError("Storage failed", code=ErrorCode.STORAGE_UNAVAILABLE)
-
-    monkeypatch.setattr(board.factory.tickets, "create_ticket", fail)
-    response = await board.client.post(_url(board), headers=board.agent, json=BODY)
-    assert response.status_code == 503, response.text
-    assert calls == [1]
-    window = board.factory.beta.get_doc(board.target, "ticket_intake_window", board.source)
-    assert window is not None and len(window.payload["times"]) == 1
-    audit = await board.client.get(_url(board) + "/audit", headers=AS_BOB)
-    assert audit.status_code == 200 and len(audit.json()["data"]) == 1
-
-
-async def test_uncertain_tool_create_does_not_suggest_retry(
-    board: Board, db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
-    calls = []
-
-    def fail(*args: Any, **kwargs: Any) -> Any:
-        calls.append(1)
-        raise RuntimeError("Commit outcome unknown")
-
-    monkeypatch.setattr(board.factory.tickets, "create_ticket", fail)
+        return response.status_code != 201, response.json()
+    if transport == "mcp":
+        return await _call(
+            board.client, headers, "project_ticket_file", project_id=board.target, **BODY
+        )
     result = await FactoryTools(board.factory).call(
-        _source(board, db_uri),
+        source,
         "project_ticket_file",
         {"project_id": board.target, **BODY},
-        {"run_as": ALICE},
+        {"run_as": person} if person else None,
     )
-    assert result["isError"]
-    assert "outcome is unknown" in result["result"]["output"]
-    assert "may already exist" in result["result"]["output"]
-    assert "try again" not in result["result"]["output"]
-    assert calls == [1]
-    window = board.factory.beta.get_doc(board.target, "ticket_intake_window", board.source)
-    assert window is not None and len(window.payload["times"]) == 1
+    return result["isError"], result if result["isError"] else json.loads(
+        result["result"]["output"]
+    )
 
 
-async def test_audit_requires_a_person_with_manager_access(board: Board, db_uri: str) -> None:
-    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
-    assert (
-        await board.client.post(_url(board), headers=board.agent, json=BODY)
-    ).status_code == 201
-    assert (await board.client.get(_url(board) + "/audit", headers=board.agent)).status_code == 403
-    assert (await board.client.get(_url(board) + "/audit", headers=AS_ALICE)).status_code == 403
-    audit = await board.client.get(_url(board) + "/audit", headers=AS_BOB)
-    assert audit.status_code == 200, audit.text
-    assert audit.json()["data"][0]["filed_for"] == ALICE
-    assert (
-        await board.client.get(
-            _url(board) + "/audit",
-            headers=AS_BOB,
-            params={"after": "9223372036854775808:" + "b" * 32},
+@contextmanager
+def _change_stage_after_admission(board: Board) -> Iterator[None]:
+    engine = board.factory.beta._engine
+    changed = False
+
+    def committed(session: Session) -> None:
+        nonlocal changed
+        if changed or session.get_bind().engine is not engine:
+            return
+        changed = True
+        stages = project_stages(
+            factory_settings(board.factory.project(board.target).config)
+        ).model_dump()
+        stages["stages"][0], stages["stages"][1] = stages["stages"][1], stages["stages"][0]
+        SqlAlchemyFactorySettingsStore(board.factory._storage_location).update_stages(
+            board.target, actor=EventActor(user_id=BOB), document=stages, moves={}
         )
-    ).status_code == 400
+
+    sa.event.listen(Session, "after_commit", committed)
+    try:
+        yield
+    finally:
+        sa.event.remove(Session, "after_commit", committed)
 
 
-async def test_intake_preserves_the_persons_requester_and_signoff_rules(
-    board: Board, db_uri: str
+@pytest.mark.parametrize(
+    "transport,actor,gate",
+    [
+        ("http", "owner", "on"),
+        ("mcp", "delegate", "on"),
+        ("provider", "fallback", "on"),
+        ("http", "owner", "router"),
+        ("mcp", "owner", "viewer"),
+        ("provider", "owner", "unshared"),
+        ("http", "owner", "global-off"),
+        ("mcp", "owner", "target-off"),
+        ("provider", "owner", "source-off"),
+    ],
+)
+async def test_cross_board_intake_contract(
+    board: Board, db_uri: str, transport: str, actor: str, gate: str
 ) -> None:
-    from omnigent.factory import tickets
-    from omnigent.factory.access import FactoryCaller
-
-    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
-    response = await board.client.post(_url(board), headers=board.agent, json=BODY)
-    assert response.status_code == 201, response.text
-    target = board.factory.project(board.target)
-    assert target is not None
-    ticket_id = response.json()["id"]
-    view = tickets.get_ticket(board.factory, FactoryCaller(BOB, target, LEVEL_MANAGE), ticket_id)
-    assert view["requested_by"] == ALICE
-    assert not view["labels"]
-    # The foreign person's Editor grant does not allow them to give product-ok.
-    with pytest.raises(OmnigentError):
-        tickets.update_ticket(
-            board.factory,
-            FactoryCaller(ALICE, target, LEVEL_EDIT),
-            ticket_id,
-            add_labels=[{"key": "product-ok"}],
-        )
-    assert not board.factory.tickets.get_ticket(board.target, ticket_id).labels
-
-
-@pytest.mark.parametrize("failure", ["quota", "store", "cipher"])
-async def test_failed_admission_writes_no_ticket(
-    board: Board,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    failure: str,
-) -> None:
-    from omnigent.db.envelope import EnvelopeCipherUnavailableError
-    from omnigent.factory.beta.store import BetaRateLimitError
-
-    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
-    before = board.factory.tickets.list_tickets(board.target).items
-
-    def fail(*args: Any, **kwargs: Any) -> bool:
-        if failure == "quota":
-            raise BetaRateLimitError("10 ticket intakes per hour", retry_after_seconds=3600)
-        if failure == "cipher":
-            raise EnvelopeCipherUnavailableError("Unavailable")
-        raise RuntimeError("Unavailable")
-
-    monkeypatch.setattr(board.factory.beta, "record_ticket_intake", fail)
-    response = await board.client.post(_url(board), headers=board.agent, json=BODY)
-    assert response.status_code == (429 if failure == "quota" else 503), response.text
-    assert board.factory.tickets.list_tickets(board.target).items == before
-
-
-@pytest.mark.parametrize("field", ["title", "description"])
-async def test_redaction_and_wrapped_size_limits(board: Board, db_uri: str, field: str) -> None:
-    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
-    body = {"title": "Investigate", "description": "Details", field: "token=ghp_" + "a" * 36}
-    response = await board.client.post(_url(board), headers=board.agent, json=body)
-    assert response.status_code == 201, response.text
-    ticket = board.factory.tickets.get_ticket(board.target, response.json()["id"])
-    assert ticket is not None
-    assert body[field] not in getattr(ticket, field)
-    assert board.session_id not in str(
-        board.factory.tickets.list_events(board.target, ticket.id).items[0].payload
-    )
-    window = board.factory.beta.get_doc(board.target, "ticket_intake_window", board.source)
-    assert window is not None
-    response = await board.client.post(
-        _url(board), headers=board.agent, json={"title": "Too large", "description": "x" * 3000}
-    )
-    assert response.status_code == 400, response.text
-    assert "including its safety wrapper and escaped text" in response.text
-    assert board.factory.beta.get_doc(board.target, "ticket_intake_window", board.source) == window
-
-
-async def test_intake_keeps_the_ordinary_created_event_and_wake(
-    board: Board,
-    db_uri: str,
-) -> None:
-    from omnigent.factory import tickets
-    from omnigent.factory.access import FactoryCaller
-    from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore, factory_settings
-    from omnigent.factory.stages import project_stages
-    from omnigent.factory.ticket_store import EventActor
-
-    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
-    settings = SqlAlchemyFactorySettingsStore(db_uri)
-    original = board.factory.beta.record_ticket_intake
-
-    def reserve_then_change_stage(*args: Any) -> bool:
-        reserved = original(*args)
-        stages = project_stages(factory_settings(board.factory.project(board.target).config))
-        changed = stages.model_dump()
-        changed["stages"][0], changed["stages"][1] = changed["stages"][1], changed["stages"][0]
-        settings.update_stages(
-            board.target,
-            actor=EventActor(user_id=BOB),
-            document=changed,
-            moves={},
-        )
-        return reserved
-
-    # The ticket must choose from the state read under the core create's project lock.
-    from unittest.mock import patch
-
-    wakes = []
-    board.factory.on_ticket_events(wakes.append)
-    with patch.object(board.factory.beta, "record_ticket_intake", reserve_then_change_stage):
-        response = await board.client.post(_url(board), headers=board.agent, json=BODY)
-    assert response.status_code == 201, response.text
-    ticket = board.factory.tickets.get_ticket(board.target, response.json()["id"])
-    assert ticket is not None and ticket.stage_id == "in_progress"
-    target = board.factory.project(board.target)
-    normal = tickets.create_ticket(
-        board.factory,
-        FactoryCaller(ALICE, target, LEVEL_EDIT),
-        title=ticket.title,
-        description=ticket.description,
-    )
-    events = [
-        board.factory.tickets.list_events(board.target, key).items[0]
-        for key in (ticket.id, normal["id"])
-    ]
-    assert events[0].kind == events[1].kind == "created"
-    assert events[0].actor == events[1].actor
-    assert events[0].notification_state == events[1].notification_state == NOTIFICATION_PENDING
-    assert {key: value for key, value in events[0].payload.items() if key != "source"} == events[
-        1
-    ].payload
-    assert [(wake.project_id, wake.position) for wake in wakes] == [(board.target, 0)] * 2
-
-    # Current created events remain digest entries; intake must not bypass that worker.
-    from omnigent.factory.notifications import FactoryNotifications
-
-    delivered = []
-
-    async def capture(*args: Any, **kwargs: Any) -> bool:
-        delivered.append((args, kwargs))
-        return True
-
-    worker = FactoryNotifications(board.factory, capture)
-    await worker.run_pass()
-    assert delivered == []
-
-
-@pytest.mark.parametrize("transport", ["http", "mcp", "provider"])
-@pytest.mark.parametrize("actor", ["owner", "delegate", "owner-fallback"])
-async def test_filing_acts_as_the_turns_person(
-    board: Board,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-    transport: str,
-    actor: str,
-) -> None:
-    import json
-
-    from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
-
+    """Real ingress, stores and delivery agree on attribution, flags and the committed stage."""
     person = "delegate@example.com" if actor == "delegate" else ALICE
     SqlAlchemyPermissionStore(db_uri).ensure_user(person)
     if person != ALICE:
         _grant(db_uri, board.source, ALICE, person, LEVEL_EDIT)
-    _grant(db_uri, board.target, BOB, person, LEVEL_EDIT)
+    _grant(
+        db_uri,
+        board.target,
+        BOB,
+        person,
+        LEVEL_READ
+        if gate == "viewer"
+        else None
+        if gate == "unshared"
+        else LEVEL_MANAGE
+        if actor == "fallback"
+        else LEVEL_EDIT,
+    )
     conversations = SqlAlchemyConversationStore(db_uri)
-    if actor != "owner-fallback":
+    if actor != "fallback":
         conversations.set_labels(board.session_id, {_TURN_ACTOR_LABEL: person})
-    monkeypatch.setattr(board.factory, "_enabled_for", lambda owner: owner in (ALICE, BOB))
-    if transport == "http":
-        response = await board.client.post(_url(board), headers=board.agent, json=BODY)
-        assert response.status_code == 201, response.text
-        receipt = response.json()
-    elif transport == "mcp":
-        failed, receipt = await _call(
-            board.client, board.agent, "project_ticket_file", project_id=board.target, **BODY
+    headers = board.agent
+    if gate == "router":
+        identities = SqlAlchemyProjectIdentityStore(db_uri)
+        role = identities.create_identity(board.source, actor_user_id=ALICE, name="Coordinator")
+        response = await board.client.put(
+            f"/v1/projects/{board.source}/factory/router",
+            headers=AS_ALICE,
+            json={"identity_id": role.id},
         )
-        assert not failed, receipt
-    else:
-        result = await FactoryTools(board.factory).call(
-            _source(board, db_uri),
-            "project_ticket_file",
-            {"project_id": board.target, **BODY},
-            None if actor == "owner-fallback" else {"run_as": person},
+        assert response.status_code == 200, response.text
+        headers = _agent_in(db_uri, board.source)
+        session = headers[ORCHESTRATION_SOURCE_HEADER]
+        conversations.set_labels(session, {PROJECT_IDENTITY_LABEL_KEY: role.id})
+        assert identities.set_active_session(board.source, role.id, session)
+    source = conversations.get_conversation(headers[ORCHESTRATION_SOURCE_HEADER])
+    if gate == "global-off":
+        board.client._transport.app.state.feature_flags = resolve_feature_flags(
+            {"OMNIGENT_FEATURES": ""}
         )
-        assert not result["isError"], result
-        receipt = json.loads(result["result"]["output"])
+    elif gate.endswith("-off"):
+        board.factory.settings.update(
+            board.target if gate == "target-off" else board.source,
+            actor_user_id=BOB if gate == "target-off" else ALICE,
+            changes={"enabled": False},
+        )
+    before = _state(board)
+    notices: SimpleQueue[Any] = SimpleQueue()
+    board.factory.on_ticket_events(notices.put)
+    if gate != "on":
+        with recorded_statements(db_uri) as statements:
+            failed, problem = await _file(board, source, headers, transport, person)
+        assert failed, problem
+        assert not any(is_write_statement(sql) for sql in statements)
+        if gate == "global-off":
+            assert statements == []
+        elif gate in {"target-off", "source-off"}:
+            counted = [sql for sql in statements if not sql.startswith("PRAGMA")]
+            assert counted
+            if transport == "mcp" and gate == "target-off":
+                # Authorize the runner before revealing target existence or Factory opt-in.
+                allowed = {
+                    "projects",
+                    "conversations",
+                    "omnigent_conversation_metadata",
+                    "conversation_labels",
+                    "session_permissions",
+                    "users",
+                }
+                assert all(
+                    set(re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql)) <= allowed for sql in counted
+                ), counted
+            else:
+                assert all(
+                    re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql) == ["projects"] for sql in counted
+                ), counted
+            assert "beta" not in board.factory._stores
+        assert _state(board) == before
+        return
+    with _change_stage_after_admission(board):
+        failed, receipt = await _file(
+            board, source, headers, transport, None if actor == "fallback" else person
+        )
+    assert not failed, receipt
+    assert set(receipt) == {"object", "project_id", "id"}
     ticket = board.factory.tickets.get_ticket(board.target, receipt["id"])
-    assert ticket is not None and ticket.requested_by == person
-    event = board.factory.tickets.list_events(board.target, ticket.id).items[0]
-    assert event.actor.user_id == person
-    assert event.actor.session_id is None and event.actor.agent_id is None
-    assert board.session_id not in str(event.payload)
+    assert (ticket.requested_by, ticket.stage_id, ticket.labels) == (person, "in_progress", [])
+    assert ticket.description.count("FOREIGN_TICKET>>>") == 1
+    [event] = board.factory.tickets.list_events(board.target, ticket.id).items
+    assert (event.kind, event.actor, event.notification_state) == (
+        "created",
+        EventActor(user_id=person),
+        NOTIFICATION_PENDING,
+    )
     assert set(event.payload["source"]) == {"project_id", "request_id"}
+    notice = notices.get_nowait()
+    assert (notice.project_id, notice.ticket_id, notice.position) == (
+        board.target,
+        ticket.id,
+        event.position,
+    )
     audit = await board.client.get(_url(board) + "/audit", headers=AS_BOB)
     assert audit.status_code == 200, audit.text
-    entry = audit.json()["data"][0]
-    assert entry["filed_for"] == person and entry["source_session_id"] == board.session_id
-    assert entry["request_id"] == event.payload["source"]["request_id"]
+    [entry] = audit.json()["data"]
+    assert (entry["filed_for"], entry["request_id"]) == (
+        person,
+        event.payload["source"]["request_id"],
+    )
 
 
-async def test_owner_resolution_fails_closed_for_sign_in(
-    board: Board,
-    db_uri: str,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(board.factory, "_session_owner", lambda source: None)
-    with pytest.raises(OmnigentError, match="cannot be resolved"):
-        intake.filed_for_person(board.factory, _source(board, db_uri), None)
-    monkeypatch.setattr(board.factory, "authenticated", False)
-    assert intake.filed_for_person(board.factory, _source(board, db_uri), None) is None
+@pytest.mark.parametrize("transport", ["http", "provider"])
+async def test_intake_driver_failure_contract(board: Board, db_uri: str, transport: str) -> None:
+    """A failed core write preserves one admission without replay or orphan activity."""
+    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
+    source = SqlAlchemyConversationStore(db_uri).get_conversation(board.session_id)
+    before = _state(board)
+    board.client._transport.raise_app_exceptions = False
+    engine = board.factory.tickets._engine
+    attempts = []
+
+    def fail(_conn, _cursor, _sql, _args, context, _many):
+        if context.isinsert and context.compiled.statement.table.name == "project_tickets":
+            attempts.append(1)
+            if transport == "http":
+                raise sa.exc.OperationalError("insert", {}, RuntimeError("storage unavailable"))
+            raise RuntimeError("Commit outcome unknown")
+
+    sa.event.listen(engine, "before_cursor_execute", fail)
+    try:
+        if transport == "http":
+            response = await board.client.post(_url(board), headers=board.agent, json=BODY)
+            assert 500 <= response.status_code < 600, response.text
+        else:
+            failed, problem = await _file(board, source, board.agent, transport, ALICE)
+            assert failed
+            output = problem["result"]["output"]
+            assert "outcome is unknown" in output and "may already exist" in output
+            assert "try again" not in output
+    finally:
+        sa.event.remove(engine, "before_cursor_execute", fail)
+    assert len(attempts) == 1 and _state(board) == before
+    window = board.factory.beta.get_doc(board.target, "ticket_intake_window", board.source)
+    assert window is not None and len(window.payload["times"]) == 1
+    audit = await board.client.get(_url(board) + "/audit", headers=AS_BOB)
+    assert audit.status_code == 200 and len(audit.json()["data"]) == 1

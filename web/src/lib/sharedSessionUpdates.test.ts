@@ -128,6 +128,10 @@ class FakeTransport implements UpdatesTransport {
   setWatchedTickets(tickets: TicketWatch[], options?: { force?: boolean }): void {
     this.setWatched(this.watched, { tickets, forceTickets: options?.force });
   }
+  refreshes = 0;
+  refreshRouting(): void {
+    this.refreshes += 1;
+  }
   serverLags = false;
   /** Every watch-set sent to the server, in order. */
   readonly watches: string[][] = [];
@@ -810,6 +814,46 @@ describe("SharedSessionUpdates", () => {
     expect(first.transport.watched).toEqual(["a"]);
     first.transport.push({ type: "changed", items: [row("b")] });
     expect(other.frames).toEqual([]);
+  });
+
+  it("moves a follower to the group of its new routing key", async () => {
+    const leader = openTab(["a"]);
+    const followerEnvironment = { scope: "server-a|user-a" };
+    const follower = openTab(["b", "c"], followerEnvironment);
+    await settle();
+    expect(follower.transport.running).toBe(false);
+    expect(leader.transport.watched.toSorted()).toEqual(["a", "b", "c"]);
+
+    // The follower's own list resolves a different routing key than the leader's.
+    followerEnvironment.scope = "server-a|user-a|host-b";
+    follower.updates.refreshRouting();
+    await settle();
+
+    expect(follower.transport.running).toBe(true);
+    expect(follower.transport.watched.toSorted()).toEqual(["b", "c"]);
+    expect(leader.transport.watched).toEqual(["a"]);
+    follower.transport.push({ type: "changed", items: [row("b")] });
+    expect(follower.frames).toHaveLength(1);
+  });
+
+  it("leaves a tab in its group and reconnects its own socket when the scope is unchanged", async () => {
+    const leader = openTab(["a"]);
+    const follower = openTab(["b"]);
+    await settle();
+
+    follower.updates.refreshRouting();
+    leader.updates.refreshRouting();
+    await settle();
+
+    expect(follower.transport.running).toBe(false);
+    expect(leader.transport.watched.toSorted()).toEqual(["a", "b"]);
+    expect(leader.transport.refreshes).toBe(1);
+  });
+
+  it("reconnects the socket of a tab that doesn't share", async () => {
+    const only = openTab(["a"], null);
+    only.updates.refreshRouting();
+    expect(only.transport.refreshes).toBe(1);
   });
 
   it("starts sharing, without a restart, once the server's features have loaded", async () => {

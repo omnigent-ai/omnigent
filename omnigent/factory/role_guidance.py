@@ -12,7 +12,10 @@ All of it is Factory's own fixed text, so nobody edits it, and it names only the
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from collections.abc import Mapping
+from typing import TYPE_CHECKING, Any
+
+from omnigent.factory.work_rules import WORK_RULES_SETTING, has_default_landing, project_work_rules
 
 if TYPE_CHECKING:
     from omnigent.factory.identity_store import ProjectIdentity
@@ -322,10 +325,60 @@ ROUTER_GUIDANCE = "\n\n".join(
 )
 
 
-def for_session(identity: ProjectIdentity | None, *, router_id: str | None) -> str:
+def kind_section(settings: Mapping[str, Any]) -> str:
+    """Router classification guidance from the same policy used by sign-off decisions."""
+    rules = project_work_rules(settings)
+    if rules.error:
+        return (
+            "### Kind\nStored work_rules is invalid. Ask the owner to repair it; "
+            "landing is blocked."
+        )
+    lines = [
+        "### Kind",
+        "Give tickets a kind ID from the project registry below. Only the router, reviewer "
+        "or a person with Manager access can set kind. Filing and classification keep their "
+        "existing permissions; landing decisions remain advisory.",
+    ]
+    for kind in rules.kinds:
+        profiles = []
+        for requester, profile in (
+            ("owner", kind.land.owner),
+            ("other requesters", kind.land.non_owner),
+        ):
+            decision = (
+                "blocked (unconfigured)"
+                if profile is None
+                else ("requires " + ", ".join(profile.requires) if profile.allowed else "blocked")
+            )
+            profiles.append(f"{requester}: {decision}")
+        lines.append(f"- `{kind.id}` — {'; '.join(profiles)}.")
+    lines.append(
+        "Unknown kinds do not acquire a landing profile. Risk always adds risk-ok; outside "
+        "github: requests always need owner-ok for the exact commit. Review must match the "
+        "commit. A blocked profile stays blocked even with every sign-off. Ask for required "
+        "product-ok with needs-human after review; it still comes from a Manager in person."
+    )
+    return "\n".join(lines)
+
+
+def for_session(
+    identity: ProjectIdentity | None,
+    *,
+    router_id: str | None,
+    settings: Mapping[str, Any] | None = None,
+) -> str:
     """The guidance for a session working as *identity*, or as no role."""
     if identity is not None and identity.is_lead:
-        return LEAD_SKILL
-    if identity is not None and identity.id == router_id:
-        return ROUTER_GUIDANCE
-    return TICKET_WORK_INSTRUCTIONS
+        text = LEAD_SKILL
+    elif identity is not None and identity.id == router_id:
+        text = ROUTER_GUIDANCE
+    else:
+        return TICKET_WORK_INSTRUCTIONS
+    if (
+        settings is not None
+        and WORK_RULES_SETTING in settings
+        and not has_default_landing(settings)
+    ):
+        old_section = ROUTING_SECTION[ROUTING_SECTION.index("### Kind\n") :]
+        return text.replace(old_section, kind_section(settings))
+    return text

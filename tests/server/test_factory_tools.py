@@ -19,8 +19,10 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
+from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+from omnigent.spec.types import AgentSpec, MCPServerConfig
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -56,11 +58,16 @@ def _session_of(headers: dict[str, str]) -> tuple[str, str]:
 
 
 async def _rpc(
-    client: httpx.AsyncClient, headers: dict[str, str], method: str, params: Any = None
+    client: httpx.AsyncClient,
+    headers: dict[str, str],
+    method: str,
+    params: Any = None,
+    *,
+    endpoint: str = "/v1/factory/mcp",
 ) -> httpx.Response:
     session_id, token = _session_of(headers)
     return await client.post(
-        f"/v1/mcp/{FACTORY_MCP_SERVICE}",
+        endpoint,
         headers={
             **HEADERS,
             "X-Omnigent-Session-Id": session_id,
@@ -142,10 +149,13 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
             called = await _rpc(
                 client, agent, "tools/call", {"name": name, "arguments": arguments}
             )
-            assert called.status_code == 403, (name, called.text)
+            assert called.status_code == (403 if features else 404), (name, called.text)
     assert contents.status_code == 200, contents.text
+    assert any(route.path == "/v1/factory/mcp" for route in client._transport.app.routes) == bool(
+        features
+    )
     assert FACTORY_MCP_SELECTION not in json.loads(contents.headers[MCP_SELECTION_HEADER])
-    assert listed.status_code == 403
+    assert listed.status_code == (403 if features else 404)
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
     assert not any(re.search(r"\b(files|comments)\b", statement) for statement in statements)
 
@@ -169,8 +179,50 @@ async def test_tools_call_the_board_in_process_as_the_session(
         session_id, {PROJECT_IDENTITY_LABEL_KEY: identity_id}
     )
     listed = await _rpc(client, agent, "tools/list")
+    # Gateway and runner agree on Factory tool namespaces.
+    legacy = await _rpc(client, agent, "tools/list", endpoint=f"/v1/mcp/{FACTORY_MCP_SERVICE}")
+    assert listed.json() == legacy.json()
+    runner_paths: list[str] = []
+
+    async def record_request(request: httpx.Request) -> None:
+        runner_paths.append(request.url.path)
+
+    async with httpx.AsyncClient(
+        transport=client._transport,
+        base_url="http://test",
+        headers={**HEADERS, RUNNER_TUNNEL_TOKEN_HEADER: _token},
+        event_hooks={"request": [record_request]},
+    ) as runner:
+        manager = ProxyMcpManager(session_id, runner)
+        discovered = await manager.schemas_for(
+            AgentSpec(
+                spec_version=1,
+                name="factory-tools",
+                mcp_servers=[
+                    MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry"),
+                ],
+            )
+        )
+        result = await manager.call_tool(None, f"{FACTORY_MCP_SERVICE}__project_get", {})
+        legacy_result = await _rpc(
+            client,
+            agent,
+            "tools/call",
+            {"name": "project_get", "arguments": {}},
+            endpoint=f"/v1/mcp/{FACTORY_MCP_SERVICE}",
+        )
+        assert result == legacy_result.json()["result"]["content"][0]["text"]
+    assert runner_paths == ["/v1/factory/mcp"] * 2
+    expected_names = {
+        f"{FACTORY_MCP_SERVICE}__{tool['name']}" for tool in legacy.json()["result"]["tools"]
+    }
+    assert discovered.failures == {} and discovered.tool_names == expected_names
+    assert len(discovered.schemas) == len(expected_names)
     assert [tool["name"] for tool in listed.json()["result"]["tools"]] == [
+        "line_stats_record",
         "kpis_get",
+        "kpi_values_get",
+        "spend_attribution_get",
         "kpis_set",
         "mandate_propose",
         "project_telemetry",
@@ -222,7 +274,7 @@ async def test_tools_call_the_board_in_process_as_the_session(
     assert not failed and [(row["id"], row["completed_at"]) for row in page["data"]] == [
         (ticket["id"], finished_at)
     ], page
-    assert sent == [f"/v1/mcp/{FACTORY_MCP_SERVICE}"] * 7
+    assert sent == ["/v1/factory/mcp"] * 7
 
 
 async def test_each_tool_takes_the_level_its_service_requires(
@@ -350,7 +402,7 @@ async def test_the_identity_start_tool_works_like_its_route(
 
     # Only the session's own runner reaches the tools; a bare token reaches nothing.
     bare = await client.post(
-        f"/v1/mcp/{FACTORY_MCP_SERVICE}",
+        "/v1/factory/mcp",
         headers={**HEADERS, RUNNER_TUNNEL_TOKEN_HEADER: f"runner-{uuid.uuid4().hex}"},
         json={
             "jsonrpc": "2.0",
@@ -362,6 +414,61 @@ async def test_the_identity_start_tool_works_like_its_route(
     assert bare.status_code >= 400, bare.text
     stranger = {**agent, RUNNER_TUNNEL_TOKEN_HEADER: f"runner-{uuid.uuid4().hex}"}
     assert (await _rpc(client, stranger, "tools/list")).status_code == 404
+    # An unfiled source passes project scope, so only the endpoint's binding check rejects it.
+    source = _agent_in(db_uri, project_id)
+    source_id, _ = _session_of(source)
+    conversations.set_conversation_project(source_id, None)
+    for token, status in (
+        (stranger[RUNNER_TUNNEL_TOKEN_HEADER], 403),
+        (_session_of(agent)[1], 200),
+    ):
+        conversations.set_runner_id(source_id, token_bound_runner_id(token))
+        client._transport.app.state.runner_tunnel_tokens = {token}
+        response = await client.post(
+            "/v1/factory/mcp",
+            headers={
+                **source,
+                "X-Omnigent-Session-Id": session_id,
+                RUNNER_TUNNEL_TOKEN_HEADER: token,
+            },
+            json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"},
+        )
+        assert response.status_code == status, response.text
+    # Target refusals must not bypass runner auth.
+    refused = []
+    for endpoint, token, status in (
+        ("/v1/factory/mcp", None, 403),
+        ("/v1/factory/mcp", stranger[RUNNER_TUNNEL_TOKEN_HEADER], 404),
+        ("/v1/factory/mcp", _token, 200),
+        (f"/v1/mcp/{FACTORY_MCP_SERVICE}", None, 200),
+    ):
+        response = await client.post(
+            endpoint,
+            headers={
+                **HEADERS,
+                "X-Omnigent-Session-Id": session_id,
+                **({RUNNER_TUNNEL_TOKEN_HEADER: token} if token else {}),
+            },
+            json={
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "project_board_read",
+                    "arguments": {"project_id": "0" * 32},
+                },
+            },
+        )
+        refused.append((status, response))
+    assert [response.status_code for _, response in refused] == [status for status, _ in refused]
+    for status, response in refused:
+        if status == 200:
+            assert response.json()["result"] == {
+                "content": [{"type": "text", "text": "Project not found"}],
+                "isError": True,
+            }
+        else:
+            assert "result" not in response.json(), response.text
     assert session_id != started["session_id"]
 
 
