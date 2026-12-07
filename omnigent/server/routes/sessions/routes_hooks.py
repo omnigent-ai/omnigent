@@ -1260,7 +1260,17 @@ def register_hooks_routes(
         # a relay flush, and skipping the write otherwise keeps background /
         # non-relayed evaluations from growing the unbounded marker dict
         # (its cleanup rides the relay's teardown).
-        if result.action == PolicyAction.DENY and phase == Phase.LLM_RESPONSE and not is_read_only:
+        # A restored-history summary is a side call: its denial drops only the
+        # summary, never the turn's own reply.
+        side_call = isinstance(data, dict) and data.get("replay_summary") is True
+        if side_call:
+            add_audit_attrs(policy_side_call=True)
+        if (
+            result.action == PolicyAction.DENY
+            and phase == Phase.LLM_RESPONSE
+            and not is_read_only
+            and not side_call
+        ):
             _relay = _runner_relay_tasks.get(session_id)
             if _relay is not None and not _relay.task.done():
                 _llm_response_denied_turns[session_id] = result.denial_reason

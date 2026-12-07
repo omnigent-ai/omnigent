@@ -42,6 +42,7 @@ import tempfile
 import time
 import uuid
 from collections.abc import (
+    AsyncGenerator,
     AsyncIterator,
     Awaitable,
     Callable,
@@ -51,7 +52,7 @@ from collections.abc import (
     MutableMapping,
     Sequence,
 )
-from contextlib import ExitStack, contextmanager, suppress
+from contextlib import ExitStack, aclosing, contextmanager, suppress
 from dataclasses import dataclass, field, replace
 from types import ModuleType
 from typing import Any, NamedTuple, Protocol, TypeAlias, cast
@@ -882,16 +883,18 @@ def _replay_summary_chunks(messages: list[Message], chunk_tokens: int) -> list[s
     chunks: list[str] = []
     current: list[str] = []
     current_bytes = 0
+    separator = "\n\n"
     for message in messages:
         for piece in _split_utf8(_replay_summary_text(message), max_bytes):
             size = len(piece.encode("utf-8"))
-            if current and current_bytes + size > max_bytes:
-                chunks.append("\n\n".join(current))
+            # Joining adds a separator before every piece but the first.
+            if current and current_bytes + len(separator) + size > max_bytes:
+                chunks.append(separator.join(current))
                 current, current_bytes = [], 0
+            current_bytes += size + (len(separator) if current else 0)
             current.append(piece)
-            current_bytes += size
     if current:
-        chunks.append("\n\n".join(current))
+        chunks.append(separator.join(current))
     return chunks
 
 
@@ -968,6 +971,99 @@ class _ReplayCompaction:
 
     summary: str
     messages: list[Message]
+
+
+# Billing buckets a summarizer call adds to its turn; window fill is measured separately.
+_SUMMARY_BILLING_KEYS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_creation_input_tokens",
+    "cache_read_input_tokens",
+)
+
+
+@dataclass
+class _SummaryBilling:
+    """Usage of the restored-history summarizer calls one turn made.
+
+    :param usage: Summed billing buckets, e.g. ``{"input_tokens": 900}``.
+    :param model: Model the summarizer ran on, for pricing.
+    """
+
+    usage: dict[str, int] = field(default_factory=dict)
+    model: str | None = None
+
+    def add(self, usage: object, model: str | None) -> None:
+        """
+        Add one summarizer call's ``ResultMessage.usage``.
+
+        :param usage: The call's usage dict as the SDK reported it.
+        :param model: The model the call ran on.
+        """
+        if not isinstance(usage, dict):
+            return
+        for key in _SUMMARY_BILLING_KEYS:
+            value = usage.get(key)
+            if isinstance(value, int):
+                self.usage[key] = self.usage.get(key, 0) + value
+        self.model = self.model or model
+
+    def merged_into(
+        self,
+        turn_usage: dict[str, Any] | None,  # type: ignore[explicit-any]
+    ) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+        """
+        Add the summarizer's billing to a terminal event's usage.
+
+        :param turn_usage: The turn's own usage, or ``None``.
+        :returns: Usage whose billing buckets and ``total_tokens`` include the
+            summarizer's calls; ``context_tokens`` is left as the turn measured it.
+        """
+        if not self.usage:
+            return turn_usage
+        merged = dict(turn_usage or {})
+        for key, value in self.usage.items():
+            merged[key] = (merged.get(key) or 0) + value
+        merged["total_tokens"] = (merged.get("input_tokens") or 0) + (
+            merged.get("output_tokens") or 0
+        )
+        merged["model"] = merged.get("model") or self.model
+        return merged
+
+
+def _llm_request_policy_data(
+    *,
+    model: str | None,
+    prompt: str | list[_JsonObject],
+    tools_count: int,
+    system_prompt: str | None,
+) -> _JsonObject:
+    """
+    Build the ``PHASE_LLM_REQUEST`` payload for one model round trip.
+
+    :param model: The request's model, e.g. ``"claude-sonnet-4-5"``.
+    :param prompt: The prompt sent, as text or Anthropic content blocks.
+    :param tools_count: How many tools the request advertises.
+    :param system_prompt: The request's system prompt, if any.
+    :returns: The payload the policy evaluator receives.
+    """
+    last_user_message = ""
+    if isinstance(prompt, str):
+        last_user_message = prompt[:500]
+    else:
+        parts: list[str] = []
+        for block in prompt:
+            text = block.get("text")
+            if block.get("type") in ("text", "input_text") and isinstance(text, str):
+                parts.append(text)
+        last_user_message = " ".join(parts)[:500]
+    return {
+        "model": model,
+        "messages_count": len(prompt) if isinstance(prompt, list) else 1,
+        "tools_count": tools_count,
+        "system_prompt_preview": (system_prompt[:200] if system_prompt else ""),
+        "last_user_message": last_user_message,
+    }
 
 
 def _replay_summary_message(summary: str) -> Message:
@@ -3623,6 +3719,7 @@ class ClaudeSDKExecutor(Executor):
         static_api_key: str | None,
         managed_mcp: bool,
         prepare_cli: bool,
+        billing: _SummaryBilling,
     ) -> _ReplayCompaction | None:
         """
         Summarize the restored history a fresh client's replay cannot fit.
@@ -3635,7 +3732,9 @@ class ClaudeSDKExecutor(Executor):
         :param compact_all: Summarize every message before the latest user
             message, for a ``/compact`` command, which is itself dropped.
         :param managed_mcp: Whether an enterprise MCP config is present.
-        :returns: The compacted history, or ``None`` when summarizing failed or
+        :param billing: Collects every summarizer call's usage, failed ones included.
+        :returns: The compacted history, or ``None`` when summarizing failed, a
+            policy rejected a summary request or response, or
             the result still does not fit, so the caller trims as before.
         """
         summary_limit = _REPLAY_SUMMARY_MAX_TOKENS
@@ -3661,6 +3760,7 @@ class ClaudeSDKExecutor(Executor):
                     static_api_key=static_api_key,
                     managed_mcp=managed_mcp,
                     prepare_cli=prepare_cli,
+                    billing=billing,
                 )
         except Exception:  # any summarizer failure falls back to trimming
             logger.warning(
@@ -3686,6 +3786,7 @@ class ClaudeSDKExecutor(Executor):
         static_api_key: str | None,
         managed_mcp: bool,
         prepare_cli: bool,
+        billing: _SummaryBilling,
     ) -> _ReplayCompaction | None:
         """
         Summarize in rounds until the summary and retained history fit *budget*.
@@ -3719,16 +3820,30 @@ class ClaudeSDKExecutor(Executor):
                     model=model,
                     static_api_key=static_api_key,
                     prepare_cli=prepare_cli,
+                    billing=billing,
                 )
-            compacted = [_replay_summary_message(summary), *retained]
-            if compact_all or not _split_replayed_history(compacted, budget)[0]:
+            summary_message = _replay_summary_message(summary)
+            compacted = [summary_message, *retained]
+            if compact_all:
+                # A lone message is never split out of a replay, so measure it, leaving
+                # the summary allowance for the conversation that follows.
+                fits = (
+                    _estimated_replay_tokens(_render_prior_message(summary_message))
+                    <= chunk_tokens
+                )
+            else:
+                fits = not _split_replayed_history(compacted, budget)[0]
+            if fits:
                 logger.info(
                     "ClaudeSDKExecutor: summarized %d restored messages for session %s",
                     len(omitted),
                     session_key,
                 )
                 return _ReplayCompaction(summary=summary, messages=compacted)
-            omitted, retained = _split_replayed_history(compacted, chunk_tokens)
+            if compact_all:
+                omitted = [summary_message]
+            else:
+                omitted, retained = _split_replayed_history(compacted, chunk_tokens)
         logger.warning(
             "ClaudeSDKExecutor: restored history for session %s still exceeds %d tokens "
             "after summarizing; replaying only the newest messages that fit.",
@@ -3747,21 +3862,40 @@ class ClaudeSDKExecutor(Executor):
         model: str | None,
         static_api_key: str | None,
         prepare_cli: bool,
+        billing: _SummaryBilling,
     ) -> str:
         """
         Run one summarizer request on its own short-lived CLI.
 
+        The turn's LLM policies apply to each request and response, as to any
+        round trip; a request they do not allow is never sent.
+
         :param request: Prompt from :func:`_replay_summary_request`.
         :param session_key: The session whose history is summarized.
         :param options: Options from :func:`_replay_summary_options`.
+        :param billing: Receives the call's usage, even when the summary is rejected.
         :returns: The summary text.
-        :raises RuntimeError: If the CLI reports an error or returns no text.
+        :raises RuntimeError: If a policy rejects the request or response, or the
+            CLI reports an error or returns no text.
         """
         if self._closed:
             raise RuntimeError("Claude SDK executor closed before summarizing")
+        await self._check_replay_summary_policy(
+            "PHASE_LLM_REQUEST",
+            {
+                **_llm_request_policy_data(
+                    model=model,
+                    prompt=request,
+                    tools_count=0,
+                    system_prompt=getattr(options, "system_prompt", None),
+                ),
+                "replay_summary": True,
+            },
+        )
         key = f"{session_key}{_REPLAY_SUMMARY_KEY_SUFFIX}"
         texts: list[str] = []
         result_text = ""
+        call_usage = _SummaryBilling()
         try:
             client_state = await self._open_client(
                 sdk,
@@ -3780,11 +3914,10 @@ class ClaudeSDKExecutor(Executor):
                         block.text for block in message.content if isinstance(block, sdk.TextBlock)
                     )
                 elif isinstance(message, sdk.ResultMessage):
-                    usage = message.usage if isinstance(message.usage, dict) else {}
-                    tokens = [usage.get(name) for name in ("input_tokens", "output_tokens")]
-                    total = sum(value for value in tokens if isinstance(value, int))
                     # Spent tokens count even when the summary is then rejected.
-                    _notify_usage_from_dict(model=model, usage={**usage, "total_tokens": total})
+                    billing.add(message.usage, model)
+                    call_usage.add(message.usage, model)
+                    _notify_usage_from_dict(model=model, usage=call_usage.merged_into(None))
                     stop_reason = getattr(message, "stop_reason", None)
                     if message.is_error or stop_reason == "max_tokens":
                         raise RuntimeError(
@@ -3800,7 +3933,41 @@ class ClaudeSDKExecutor(Executor):
         summary = (result_text or "".join(texts)).strip()
         if not summary:
             raise RuntimeError("Claude summarizer returned no text")
+        await self._check_replay_summary_policy(
+            "PHASE_LLM_RESPONSE",
+            {
+                "model": model,
+                "text_preview": summary[:500],
+                "tool_calls_count": 0,
+                "usage": call_usage.merged_into(None) or {},
+                "replay_summary": True,
+            },
+        )
         return summary
+
+    async def _check_replay_summary_policy(self, phase: str, data: _JsonObject) -> None:
+        """
+        Apply the turn's LLM policy to one summarizer round trip.
+
+        The server resolves an approval verdict into allow or deny before
+        answering; any verdict still not allowing the call rejects the summary,
+        and the turn trims instead. Policies see the first 500 characters of a
+        request, as for the turn's own request; the summarized messages already
+        passed policy when they were first sent.
+
+        :param phase: ``"PHASE_LLM_REQUEST"`` or ``"PHASE_LLM_RESPONSE"``.
+        :param data: The phase's payload.
+        :raises RuntimeError: If the verdict is anything but allow.
+        """
+        policy_eval = getattr(self, "_policy_evaluator", None)
+        if policy_eval is None:
+            return
+        verdict = await policy_eval(phase, data)
+        if verdict.action not in ("POLICY_ACTION_ALLOW", "POLICY_ACTION_UNSPECIFIED"):
+            raise RuntimeError(
+                f"Summary {phase} not allowed by policy ({verdict.action}): "
+                f"{verdict.reason or 'no reason given'}"
+            )
 
     async def _reconnect_signed_in_mcp_servers(self, state: _ClaudeClientState) -> bool:
         """Reconnect servers the host reports signed in since this client last checked.
@@ -4937,8 +5104,26 @@ class ClaudeSDKExecutor(Executor):
         The SDK receives the latest user message as a prompt and runs its full
         agent loop (which may include multiple internal tool calls).  We
         observe the message stream and yield ExecutorEvents for the Session
-        to record in History.
+        to record in History. The turn's terminal event also bills any calls
+        that summarized a restored history.
         """
+        billing = _SummaryBilling()
+        events = self._run_turn_events(messages, tools, system_prompt, config, billing)
+        async with aclosing(events):
+            async for event in events:
+                if isinstance(event, (TurnComplete, TurnCancelled, ExecutorError)):
+                    event.usage = billing.merged_into(event.usage)
+                yield event
+
+    async def _run_turn_events(
+        self,
+        messages: list[Message],
+        tools: list[ToolSpec],
+        system_prompt: str,
+        config: ExecutorConfig | None,
+        billing: _SummaryBilling,
+    ) -> AsyncGenerator[ExecutorEvent, None]:
+        """The events of :meth:`run_turn`, before summarizer usage is billed."""
         sdk = cast(_ClaudeSDK, _ensure_sdk())
         from claude_agent_sdk.types import StreamEvent as _StreamEvent
 
@@ -5368,24 +5553,9 @@ class ClaudeSDKExecutor(Executor):
         # can evaluate LLM_REQUEST policies before the LLM call.
         _policy_eval = getattr(self, "_policy_evaluator", None)
         if _policy_eval is not None:
-            # Extract the user prompt text for PII scanning.
-            _last_user_msg = ""
-            if isinstance(prompt, str):
-                _last_user_msg = prompt[:500]
-            elif isinstance(prompt, list):
-                _parts: list[str] = []
-                for block in prompt:
-                    text = block.get("text")
-                    if block.get("type") in ("text", "input_text") and isinstance(text, str):
-                        _parts.append(text)
-                _last_user_msg = " ".join(_parts)[:500]
-            _req_data: _JsonObject = {
-                "model": model,
-                "messages_count": len(prompt) if isinstance(prompt, list) else 1,
-                "tools_count": len(tools),
-                "system_prompt_preview": (system_prompt[:200] if system_prompt else ""),
-                "last_user_message": _last_user_msg,
-            }
+            _req_data = _llm_request_policy_data(
+                model=model, prompt=prompt, tools_count=len(tools), system_prompt=system_prompt
+            )
             _req_verdict = await _policy_eval("PHASE_LLM_REQUEST", _req_data)
             if _req_verdict.action == "POLICY_ACTION_DENY":
                 _deny_reason = _req_verdict.reason or "no reason given"
@@ -5423,6 +5593,7 @@ class ClaudeSDKExecutor(Executor):
                                 static_api_key=static_api_key,
                                 managed_mcp=managed_mcp,
                                 prepare_cli=managed_mcp or brokered,
+                                billing=billing,
                             )
                         )
                         # Registered until the summary ends, so an interrupt in between lands.
@@ -5436,6 +5607,28 @@ class ClaudeSDKExecutor(Executor):
                                 if current is not None and current.cancelling():
                                     raise
                                 compaction = None
+                            if (
+                                compaction is not None
+                                and _policy_eval is not None
+                                and not compact_command
+                            ):
+                                # The turn will send the summary, which its request check never
+                                # saw; a denial keeps the trimmed replay it allowed.
+                                rebuilt_verdict = await _policy_eval(
+                                    "PHASE_LLM_REQUEST",
+                                    _llm_request_policy_data(
+                                        model=model,
+                                        prompt=self._build_prompt(
+                                            compaction.messages,
+                                            resume_session=False,
+                                            history_token_budget=replay_budget,
+                                        ),
+                                        tools_count=len(tools),
+                                        system_prompt=system_prompt,
+                                    ),
+                                )
+                                if rebuilt_verdict.action == "POLICY_ACTION_DENY":
+                                    compaction = None
                             if compaction is None:
                                 yield CompactionFailed()
                             else:
