@@ -1,7 +1,7 @@
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { useFileDropTarget } from "./useFileDropTarget";
+import { useBlockStrayFileDrops, useFileDropTarget } from "./useFileDropTarget";
 
 /** A dataTransfer for an OS file drag. */
 function fileDrag(files: File[] = []) {
@@ -123,5 +123,49 @@ describe("useFileDropTarget", () => {
     fireEvent.drop(target, { dataTransfer: fileDrag([new File(["x"], "a.txt")]) });
 
     expect(onFiles).not.toHaveBeenCalled();
+  });
+});
+
+function GuardedHarness({ onFiles }: { onFiles: (files: File[]) => void }) {
+  useBlockStrayFileDrops();
+  return <Harness onFiles={onFiles} />;
+}
+
+describe("useBlockStrayFileDrops", () => {
+  // Otherwise the browser opens the file over the app, losing the ticket being written.
+  it("makes a file dropped outside every target do nothing", () => {
+    render(<GuardedHarness onFiles={vi.fn()} />);
+    const outside = screen.getByTestId("outside");
+    const over = { ...fileDrag(), dropEffect: "copy" };
+
+    expect(fireEvent.dragOver(outside, { dataTransfer: over })).toBe(false);
+    expect(over.dropEffect).toBe("none");
+    expect(fireEvent.drop(outside, { dataTransfer: fileDrag([new File(["x"], "a.png")]) })).toBe(
+      false,
+    );
+  });
+
+  it("leaves a target's own drop and non-file drags alone", () => {
+    const onFiles = vi.fn();
+    render(<GuardedHarness onFiles={onFiles} />);
+    const over = { ...fileDrag(), dropEffect: "copy" };
+
+    fireEvent.dragOver(screen.getByTestId("inside"), { dataTransfer: over });
+    expect(over.dropEffect).toBe("copy");
+    fireEvent.drop(screen.getByTestId("inside"), {
+      dataTransfer: fileDrag([new File(["x"], "a.png")]),
+    });
+    expect(onFiles).toHaveBeenCalledTimes(1);
+
+    const text = { types: ["text/plain"], files: [] };
+    expect(fireEvent.drop(screen.getByTestId("outside"), { dataTransfer: text })).toBe(true);
+  });
+
+  it("stops guarding once unmounted", () => {
+    const view = render(<GuardedHarness onFiles={vi.fn()} />);
+    view.unmount();
+    const elsewhere = document.body.appendChild(document.createElement("div"));
+    expect(fireEvent.dragOver(elsewhere, { dataTransfer: fileDrag() })).toBe(true);
+    elsewhere.remove();
   });
 });

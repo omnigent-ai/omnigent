@@ -1,16 +1,11 @@
-import {
-  useEffect,
-  useRef,
-  useState,
-  type ClipboardEvent,
-  type DragEvent,
-  type ReactNode,
-} from "react";
+import { useEffect, useRef, useState, type ClipboardEvent, type ReactNode } from "react";
 import { Maximize2Icon, PaperclipIcon } from "lucide-react";
 import { ProseMarkdown } from "@/components/blocks/ChatMarkdown";
 import { ComposerAttachments } from "@/components/ComposerAttachments";
+import { FileDropOverlay } from "@/components/FileDropOverlay";
 import { SessionImage } from "@/components/SessionImage";
 import { Button } from "@/components/ui/button";
+import { useBlockStrayFileDrops, useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { clipboardFiles } from "@/lib/attachments";
 import { TicketReferencesContext } from "@/lib/ticketReferences";
 import { authenticatedFetch } from "@/lib/identity";
@@ -21,6 +16,8 @@ import { useProjectContentViewer } from "./ProjectFileViewer";
 
 const TICKET_IMAGE_TYPES = new Set(["image/png", "image/jpeg", "image/gif", "image/webp"]);
 const TICKET_VIDEO_TYPES = new Set(["video/mp4", "video/webm", "video/quicktime"]);
+const UNSUPPORTED_MEDIA =
+  "Only images and videos can be attached: PNG, JPEG, GIF, WebP, MP4, WebM or MOV.";
 // Marks an attachment link as a video, since the content path alone doesn't say.
 const VIDEO_MARKER = "?type=video";
 // Only images and videos uploaded to this server's ticket attachments render inline.
@@ -263,22 +260,14 @@ export function useTicketImageUpload(resolveProjectId: () => Promise<string>) {
       if (!links.length) return text;
       return text.trim() ? `${text.trimEnd()}\n\n${links.join("\n")}` : links.join("\n");
     },
+    /** Picked or dropped files; any that isn't an image or video is left out, with an error. */
     attach: (files: File[]) => {
       const accepted = imageFiles(files);
       if (accepted.length) upload(accepted);
+      if (accepted.length < files.length) setError(new Error(UNSUPPORTED_MEDIA));
     },
     onPaste: (event: ClipboardEvent<HTMLTextAreaElement>) => {
       const files = imageFiles(clipboardFiles(event.clipboardData));
-      if (!files.length) return;
-      event.preventDefault();
-      upload(files);
-    },
-    onDragOver: (event: DragEvent<HTMLTextAreaElement>) => {
-      if ([...event.dataTransfer.items].some((item) => item.kind === "file"))
-        event.preventDefault();
-    },
-    onDrop: (event: DragEvent<HTMLTextAreaElement>) => {
-      const files = imageFiles([...event.dataTransfer.files]);
       if (!files.length) return;
       event.preventDefault();
       upload(files);
@@ -301,6 +290,27 @@ export function TicketImagePreviews({
       className={className}
     />
   );
+}
+
+/**
+ * Files dropped anywhere on *target* attach through *onFiles*, with the chat composer's
+ * drop cue. While it's mounted, a file dropped outside every target does nothing, and
+ * while *disabled* a drop on the target does nothing too.
+ */
+export function TicketImageDropZone({
+  target,
+  onFiles,
+  disabled,
+}: {
+  target: HTMLElement | null;
+  onFiles: (files: File[]) => void;
+  disabled?: boolean;
+}) {
+  const dragging = useFileDropTarget(disabled ? null : target, onFiles);
+  useBlockStrayFileDrops();
+  return dragging && target ? (
+    <FileDropOverlay container={target} label="Drop images or videos" />
+  ) : null;
 }
 
 /** Picks images from disk for {@link useTicketImageUpload}, beside paste and drop. */
@@ -333,7 +343,7 @@ export function TicketImageAttachButton({
         size="sm"
         className="text-muted-foreground"
         disabled={disabled}
-        title="Attach images or videos. You can also paste or drop them into the text box."
+        title="Attach images or videos. You can also paste them, or drop them here."
         onClick={() => input.current?.click()}
       >
         <PaperclipIcon aria-hidden />

@@ -107,6 +107,7 @@ import { useMentionForms } from "./useProjectPeople";
 import { TicketFileLinks } from "./TicketFileLinks";
 import {
   TicketImageAttachButton,
+  TicketImageDropZone,
   TicketImagePreviews,
   TicketMarkdown,
   useTicketImageUpload,
@@ -475,11 +476,13 @@ function TicketEditor({
   const mobile = useIsMobileViewport();
   const images = useTicketImageUpload(resolveProjectId);
   const [tooLong, setTooLong] = useState<Error | null>(null);
+  const [dropTarget, setDropTarget] = useState<HTMLFormElement | null>(null);
   const editsTitle = fields !== "description";
   const editsDescription = fields !== "title";
   return (
     <form
-      className="space-y-4"
+      ref={setDropTarget}
+      className="relative space-y-4"
       onKeyDown={submitOnCommandEnter}
       onSubmit={(event) => {
         event.preventDefault();
@@ -532,8 +535,6 @@ function TicketEditor({
               value={description}
               onValueChange={setDescription}
               onPaste={images.onPaste}
-              onDragOver={images.onDragOver}
-              onDrop={images.onDrop}
               placeholder="What should change? Done when… type @ to cc a team member or person"
               disabled={pending}
             />
@@ -547,14 +548,15 @@ function TicketEditor({
               value={description}
               onChange={(event) => setDescription(event.target.value)}
               onPaste={images.onPaste}
-              onDragOver={images.onDragOver}
-              onDrop={images.onDrop}
               placeholder="What should change? Done when…"
               disabled={pending}
             />
           )}
           <TicketImagePreviews upload={images} className="px-0 pb-0" />
         </label>
+      )}
+      {editsDescription && (
+        <TicketImageDropZone target={dropTarget} onFiles={images.attach} disabled={pending} />
       )}
       {images.uploading && <p className="text-xs text-muted-foreground">Uploading image…</p>}
       {extraFields}
@@ -1139,6 +1141,7 @@ function TicketCommentComposer({
   const [outputType, setOutputType] = useState<TicketOutput["type"]>("pull_request");
   const images = useTicketImageUpload(async () => projectId);
   const [tooLong, setTooLong] = useState<Error | null>(null);
+  const [dropTarget, setDropTarget] = useState<HTMLDivElement | null>(null);
   const hasContent = Boolean(text.trim()) || images.images.length > 0;
   return (
     <form
@@ -1179,7 +1182,15 @@ function TicketCommentComposer({
           );
       }}
     >
-      <div className="rounded-xl border border-input bg-background focus-within:border-ring">
+      <div
+        ref={setDropTarget}
+        className="relative rounded-xl border border-input bg-background focus-within:border-ring"
+      >
+        <TicketImageDropZone
+          target={dropTarget}
+          onFiles={images.attach}
+          disabled={comment.isPending}
+        />
         <MentionTextarea
           projectId={projectId}
           name="comment"
@@ -1192,8 +1203,6 @@ function TicketCommentComposer({
           disabled={comment.isPending}
           onValueChange={setText}
           onPaste={images.onPaste}
-          onDragOver={images.onDragOver}
-          onDrop={images.onDrop}
           placeholder="Add a comment… type @ to cc a team member or person"
         />
         <TicketImagePreviews upload={images} className="px-3" />

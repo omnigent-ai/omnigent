@@ -80,3 +80,25 @@ export function useFileDropTarget(
 
   return isDragActive;
 }
+
+/**
+ * While mounted, a file dropped where no target took it does nothing, instead of
+ * the browser opening the file and leaving the page. Targets that handle the drag
+ * themselves are left alone.
+ */
+export function useBlockStrayFileDrops(): void {
+  useEffect(() => {
+    const block = (e: DragEvent): void => {
+      if (e.defaultPrevented || !carriesFiles(e.dataTransfer)) return;
+      e.preventDefault();
+      // Shows the no-drop cursor, and the drag ends with no drop.
+      if (e.dataTransfer) e.dataTransfer.dropEffect = "none";
+    };
+    window.addEventListener("dragover", block);
+    window.addEventListener("drop", block);
+    return () => {
+      window.removeEventListener("dragover", block);
+      window.removeEventListener("drop", block);
+    };
+  }, []);
+}
