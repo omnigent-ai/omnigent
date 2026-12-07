@@ -228,7 +228,7 @@ implements them separately, so a fix for one harness does not reach the others.
   more opens Harnesses and dismisses the modal. Import sessions contains only
   session imports.
 
-## Status reports for attached terminals
+### Status reports for attached terminals
 
 Native Claude and Codex terminals always forward validated OSC 7501 reports
 through tmux to the attached terminal emulator. Terminal emulators that support
