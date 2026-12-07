@@ -1998,7 +1998,7 @@ describe("hill climber template", () => {
     expect(writes).toEqual([]);
   });
 
-  it("points to the task's session when Omnigent reports nothing waiting there", async () => {
+  it("shows an answered request as answered, once its session no longer waits", async () => {
     const { load, pendingInput, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
     await load({ climbs: { c1: CLIMBING }, tasks: { t1: { ...WAITING_TASK, session_id: "w1" } } });
@@ -2007,13 +2007,47 @@ describe("hill climber template", () => {
     pendingInput.report(["w1"]);
     await waitFor(() => expect(byId("answer-t1")).not.toBeNull());
 
-    // Answered elsewhere, or its runner ended: the report drops the session.
+    // Answered in the session, or its runner ended: the report drops the session. The agent has
+    // not rewritten the task yet, so the space says so instead of asking again.
     pendingInput.report([]);
-    await waitFor(() => expect(document.getElementById("answer-t1")).toBeNull());
-    expect(byId("needs-t1").textContent).toContain("Blocked · open its session to answer");
-    expect([...byId("needs-t1").querySelectorAll("button")].map((b) => b.textContent)).toEqual([
-      "Open session",
-    ]);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Answered · the agent is continuing"),
+    );
+    expect(document.getElementById("needs-t1")).toBeNull();
+    expect(document.body.textContent).not.toContain("Waiting on you (1)");
+    expect(button("Answer")).toBeUndefined();
+  });
+
+  it("counts a running task whose session asks, and answers it in that session", async () => {
+    const { load, pendingInput, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    // t2 keeps the panel, and its Show what to answer button, on the page.
+    await load({
+      climbs: { c1: CLIMBING },
+      tasks: {
+        t1: { ...WAITING_TASK, status: "running", session_id: "w1" },
+        t2: { ...WAITING_TASK, title: "Ask about the target", status: "needs_input" },
+      },
+    });
+    await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    button("Show what to answer")?.click();
+    pendingInput.report(["w1"]);
+    await waitFor(() => expect(byId("answer-t1")).not.toBeNull());
+    expect(document.body.textContent).toContain("Waiting on you (2)");
+  });
+
+  it("does not count a task whose record says it needs input when its session asks nothing", async () => {
+    const { load, pendingInput, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: CLIMBING },
+      tasks: { t1: { ...WAITING_TASK, status: "needs_input", session_id: "w1" } },
+    });
+    await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    button("Show what to answer")?.click();
+    pendingInput.report([]);
+    await waitFor(() => expect(document.body.textContent).not.toContain("Waiting on you (1)"));
+    expect(button("Answer")).toBeUndefined();
   });
 
   it("answers in each session once the viewer does not let the space see their sessions", async () => {

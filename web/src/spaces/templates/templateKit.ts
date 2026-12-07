@@ -782,8 +782,14 @@ export const SPACE_TASK_HELPERS = `
       list.sort((a, b) => p(a) - p(b) || (a.value.order || 0) - (b.value.order || 0) || (b.updatedAt || "").localeCompare(a.updatedAt || ""));
       const activeList = list.filter((t) => !["done", "skipped"].includes(t.value.status));
       const finished = list.filter((t) => ["done", "skipped"].includes(t.value.status));
+      // A task whose session answered its request keeps its record's status until the agent
+      // rewrites it; the row says the agent is continuing instead of repeating that status.
+      const settled = (t) => !waiting(t) && NEEDS.includes(t.value.status) && pending.answeredInSession(t);
       const counts = {};
-      for (const t of list) counts[t.value.status] = (counts[t.value.status] || 0) + 1;
+      for (const t of list) {
+        const key = settled(t) ? "answered" : t.value.status;
+        counts[key] = (counts[key] || 0) + 1;
+      }
       const row = (t) => {
         const v = t.value, sx = TASK[v.status] || [v.status, ""];
         const hy = getRelated(t);
@@ -791,7 +797,7 @@ export const SPACE_TASK_HELPERS = `
         return h("div", Object.assign({ class: "item" }, refAttrs(t, v.title)),
           h("div", { class: "row" }, waits
             ? h("button", { type: "button", class: "badge warn badge-button", title: "Go to it in Waiting on you", onclick: () => goToAnswer(t) }, h("span", { class: "dot" }), sx[0] + " ↑")
-            : badge(sx[0], sx[1]), v.status === "running" ? h("span", { class: "spinner", "aria-hidden": "true" }) : null,
+            : settled(t) ? h("span", { class: "muted small-text" }, "Answered · the agent is continuing") : badge(sx[0], sx[1]), v.status === "running" ? h("span", { class: "spinner", "aria-hidden": "true" }) : null,
             h("span", { class: "t" }, v.title), h("span", { class: "muted small-text", style: "margin-left:auto" }, rel(v.updated_at || t.updatedAt))),
           hy ? h("div", { class: "muted small-text" }, "For: " + hy.value.title) : null,
           v.result ? h("div", { class: "sub small-text" }, v.result) : (v.detail && !NEEDS.includes(v.status) ? h("div", { class: "sub small-text" }, v.detail) : null),
@@ -819,22 +825,41 @@ export const SPACE_TASK_HELPERS = `
     const supported = !!(sessions && sessions.canList && sessions.onPendingInputChange && sessions.showPendingInput);
     let status = supported ? "off" : "unsupported";
     let waitingIds = new Set();
+    // Sessions that stopped waiting while this page watched them, until they wait again.
+    let settledIds = new Set();
     let stop = null;
     return {
       get status() { return status; },
       waits: (sessionId) => waitingIds.has(sessionId),
+      // Whether a task waits on the viewer. Once the page watches the viewer's sessions, a task with
+      // a session follows that session's live requests, so its record can neither keep it waiting
+      // nor hide a request. Without that list the task's record decides.
+      taskWaits(task, recordWaits) {
+        const sessionId = task.value.session_id;
+        if (status !== "watching" || typeof sessionId !== "string" || !sessionId) return recordWaits;
+        return waitingIds.has(sessionId) && !["done", "skipped"].includes(task.value.status);
+      },
+      // The task's session answered its request while this page watched it.
+      answeredInSession(task) {
+        const sessionId = task.value.session_id;
+        return status === "watching" && typeof sessionId === "string" && settledIds.has(sessionId);
+      },
       start() {
         if (status !== "off" && status !== "denied") return;
         status = "watching";
         scheduleRender();
         stop = sessions.onPendingInputChange((items) => {
-          waitingIds = new Set((items || []).map((item) => item && item.sessionId).filter((id) => typeof id === "string"));
+          const next = new Set((items || []).map((item) => item && item.sessionId).filter((id) => typeof id === "string"));
+          for (const id of waitingIds) if (!next.has(id)) settledIds.add(id);
+          for (const id of next) settledIds.delete(id);
+          waitingIds = next;
           scheduleRender();
         }, () => {
           if (stop) stop();
           stop = null;
           status = "denied";
           waitingIds = new Set();
+          settledIds = new Set();
           scheduleRender();
         });
       },

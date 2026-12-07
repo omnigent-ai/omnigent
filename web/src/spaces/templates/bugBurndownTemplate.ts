@@ -529,7 +529,7 @@ const PAGE_SCRIPT = `
   const mine = (name, c) => [...store()[name].values()].filter((doc) => c && doc.value.queue_id === c.id);
   // A waiting task's session asks the person; Answer shows that session's own question there.
   const pendingInput = createPendingInput(client, errs, scheduleRender, msg);
-  const waiting = (task) => NEEDS.includes(task.value.status) && taskIssueActive(task, store());
+  const waiting = (task) => pendingInput.taskWaits(task, NEEDS.includes(task.value.status)) && taskIssueActive(task, store());
   const { needsPanel, tasksCard } = createTaskCards({ h, ui, refAttrs, badge, TASK, NEEDS, md, errLine, getTasks: (c) => mine("tasks", c), getRelated: (task) => task.value.issue_id && store().issues.get(task.value.issue_id), waiting, rel, openSessionBtn, detailsBox, pending: pendingInput });
   async function addFeedback(c, text, kind, draftId) {
     return saveTextEntry({ text, draftId, drafts, canWrite: client.can("write"), run, key: "feedback", errorPrefix: "Sent, but saving feedback failed: ", save: async () => {
