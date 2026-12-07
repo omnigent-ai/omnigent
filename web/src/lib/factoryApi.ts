@@ -104,6 +104,94 @@ export interface FactoryTelemetry {
   reasons: string[];
 }
 
+export type FactoryKpiValueStatus = "met" | "missed" | "no_data" | "unavailable" | "not_measured";
+
+export interface FactoryKpiValuePoint {
+  day: number;
+  value: number | null;
+}
+
+/** Values and target results are computed by the server for completed UTC days. */
+export interface FactoryKpiValue {
+  name: string;
+  why: string;
+  metric: string;
+  target: number | null;
+  direction: "at_least" | "at_most" | null;
+  not_measured_reason: string | null;
+  value: number | null;
+  sample_size: number | null;
+  status: FactoryKpiValueStatus;
+  unavailable_reason: string | null;
+  by_day: FactoryKpiValuePoint[];
+  trend: {
+    first_day: number;
+    last_day: number;
+    value: number | null;
+    sample_size: number | null;
+    status: FactoryKpiValueStatus;
+    by_day: FactoryKpiValuePoint[];
+  } | null;
+}
+
+export interface FactoryKpiValues {
+  revision: number | null;
+  readable?: boolean;
+  unreadable_reason?: string | null;
+  first_day: number;
+  last_day: number;
+  kpis: FactoryKpiValue[];
+  approximate: boolean;
+  approximation_reasons: string[];
+  partial: boolean;
+  skipped: number;
+  skipped_by_source: Record<string, number>;
+}
+
+export interface FactoryMergedPr {
+  v: 1;
+  url: string;
+  merged_at: number | null;
+  session_id: string | null;
+  ticket_ids: string[];
+  ticket_count: number;
+}
+
+export interface FactoryPrRefresh {
+  complete: boolean;
+  building?: boolean;
+  generation?: string | null;
+  refreshed_at?: number | null;
+  count?: number | null;
+  skipped_invalid_urls?: number | null;
+}
+
+export interface FactoryPrBuild extends FactoryPrRefresh {
+  building: boolean;
+  progress: { phase: string; sources_read: number } | null;
+}
+
+export interface FactoryMetricPage<T> {
+  items: T[];
+  next_cursor: string | null;
+  unreadable: number;
+}
+
+export interface FactoryMergedPrPage extends FactoryMetricPage<FactoryMergedPr> {
+  refresh: FactoryPrRefresh | null;
+}
+
+/** Caller-reported commit counts, independent of the merged-PR index. */
+export interface FactoryCommitLineStats {
+  v: 1;
+  sha: string;
+  added: number;
+  removed: number;
+  raw_added: number;
+  raw_removed: number;
+  files: number;
+}
+
 export interface TicketLabel {
   key: string;
   value: string;
@@ -130,6 +218,8 @@ export interface TicketAsk {
 
 export interface Ticket {
   id: string;
+  /** Optional display number; older servers omit it. */
+  number?: number | null;
   title: string;
   description: string;
   stage_id: string;
@@ -255,6 +345,13 @@ export const factoryKeys = {
   spend: (projectId: string, days: number) => ["factory", projectId, "spend", days] as const,
   telemetry: (projectId: string, days: number) =>
     ["factory", projectId, "telemetry", days] as const,
+  kpiValues: (projectId: string, days: number) =>
+    ["factory", projectId, "kpi-values", days] as const,
+  kpiValuesAll: (projectId: string) => ["factory", projectId, "kpi-values"] as const,
+  kpiValuesRefusal: (projectId: string) => ["factory", projectId, "kpi-values-refusal"] as const,
+  mergedPrs: (projectId: string) => ["factory", projectId, "merged-prs"] as const,
+  prMetricsRefusal: (projectId: string) => ["factory", projectId, "pr-metrics-refusal"] as const,
+  lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   ticket: (projectId: string, ticketId: string) =>
@@ -367,6 +464,44 @@ export function getFactorySpend(projectId: string, days: number): Promise<Factor
 
 export function getFactoryTelemetry(projectId: string, days: number): Promise<FactoryTelemetry> {
   return request(projectPath(projectId, `/telemetry${query({ days })}`));
+}
+
+export function getFactoryKpiValues(
+  projectId: string,
+  days: number,
+  signal?: AbortSignal,
+): Promise<FactoryKpiValues> {
+  return request(projectPath(projectId, `/kpis/values${query({ days })}`), { signal });
+}
+
+export function listFactoryMergedPrs(
+  projectId: string,
+  after: string | null = null,
+  signal?: AbortSignal,
+): Promise<FactoryMergedPrPage> {
+  return request(
+    projectPath(projectId, `/factory/beta/merged-prs${query({ after, limit: PAGE })}`),
+    {
+      signal,
+    },
+  );
+}
+
+export function rebuildFactoryMergedPrs(projectId: string): Promise<FactoryPrBuild> {
+  return request(projectPath(projectId, "/factory/beta/merged-prs/refresh"), { method: "POST" });
+}
+
+export function listFactoryLineStats(
+  projectId: string,
+  after: string | null = null,
+  signal?: AbortSignal,
+): Promise<FactoryMetricPage<FactoryCommitLineStats>> {
+  return request(
+    projectPath(projectId, `/factory/beta/line-stats${query({ after, limit: PAGE })}`),
+    {
+      signal,
+    },
+  );
 }
 
 /** The owner's opt-in state; an off or unavailable Factory project reads as absent. */

@@ -620,6 +620,24 @@ describe("a space with nothing published", () => {
     ).toBeInTheDocument();
   });
 
+  it("shows an owner's template draft above the space, with its preview and publish", async () => {
+    vi.mocked(getSpaceSessionStatus).mockResolvedValue({ sessionId: null, status: "none" });
+    const template = { ...draft, share_mode: "template" as const, pending_revision_id: "rev-2" };
+    vi.mocked(getSpace).mockResolvedValue(template);
+    renderView(template);
+
+    expect(await screen.findByRole("region", { name: "Template draft" })).toBeInTheDocument();
+  });
+
+  it("doesn't show a template draft where no revision is pending", async () => {
+    vi.mocked(getSpaceSessionStatus).mockResolvedValue({ sessionId: null, status: "none" });
+    vi.mocked(getSpace).mockResolvedValue(draft);
+    renderView(draft);
+
+    expect(await screen.findByText("Tell this session what it should build.")).toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Template draft" })).toBeNull();
+  });
+
   it("reloads the space once a version is published", async () => {
     vi.mocked(getSpaceSessionStatus).mockResolvedValue({
       sessionId: "conv_1",

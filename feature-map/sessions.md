@@ -186,7 +186,18 @@ the header menu), and each place is a separate entry point.
   `web/src/shell/NewProjectButton.test.tsx`).
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
-  place of session Kanban. Selecting a card opens ticket details, comments and
+  place of session Kanban. With beta availability, **Summary → KPIs** lets
+  Viewers read project values, server target results and daily values for the
+  last 7 or 30 completed UTC days. Unavailable or unmeasured values stay distinct
+  from zero; collection limits are shown and permission refusals hide cached
+  values. A lifetime-history limit has its own visible refusal and hides cached
+  metrics (`web/src/projectHome/FactoryProjectKpiValues.test.tsx`).
+  With beta availability, **Summary → Pull requests** lets
+  Viewers read recorded merged PRs and separate commit line counts; Editors can
+  rebuild the PR list. A changed or unproven snapshot requires an explicit reload,
+  and permission refusals hide cached content
+  (`web/src/projectHome/FactoryProjectPrMetrics.test.tsx`).
+  Selecting a card opens ticket details, comments and
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
   a "Waiting on" line for others), each role's session status and related
@@ -220,16 +231,22 @@ the header menu), and each place is a separate entry point.
   read it. Disabled beta and older servers without beta availability show no
   spend control.
   The board’s **Team** button opens the mandate, roles and role-session controls.
-  A beta-enabled project also offers **Insights · Beta**: a read-only view of
+  A beta-enabled project also offers **Summary → Insights**: a read-only view of
   recorded ticket, session, message, role and board activity over seven UTC days.
   It identifies incomplete collections and read limits. Opening it loads the
-  counts; closing it stops automatic refreshes. Shared Viewers can read it.
+  counts; switching sections or returning to Board stops automatic refreshes.
+  Files covering Summary on phones also pauses reads. Shared Viewers can read it.
+  See [Factory Summary](factory-summary.md) for section navigation and retained state.
   With the `factory` feature on, New project offers a **Factory** switch, on by
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
   When Factory and beta storage are available, the owner also gets **Slack
   channels · Beta** in Project settings to link or unlink a channel immediately.
+  Paste a Slack channel link or enter its ID; client links also fill the workspace
+  ID, while Copy-link URLs need no workspace ID.
+  A client link replaces the workspace ID, including a manually entered value;
+  archive links and raw channel IDs preserve a manually entered workspace ID.
   Linking also creates one private continuing Slack manager automation for the channel.
   Settings show Active, Paused, Needs repair or Lead not started. Repair is offered only
   for managers that need repair; paused managers show "Resume from Automations." Repair
@@ -238,7 +255,7 @@ the header menu), and each place is a separate entry point.
   the automation before removing the link.
   Automations keeps its Factory target on edits and hides its server-owned polling schedule.
   Remove sharing before resuming a manager paused for privacy, and start the Lead to receive requests.
-  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers the link lifecycle,
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers pasted links, the link lifecycle,
   manager status and repair, and keeps the section unmounted without Slack requests
   when project Factory or beta storage is off. The server's ownership, channel
   uniqueness and route gating contracts are covered by
@@ -255,7 +272,10 @@ the header menu), and each place is a separate entry point.
   preview raster images, PDFs, Markdown and text or download files; Editors
   upload, move, delete and review them. HTML and SVG offer download only.
   Markdown uses hardened Factory prose: remote images are blocked and raw HTML
-  stays text.
+  stays text. **Show source** exposes literal Markdown for text selection and
+  comments. Ticket → Attachments → **Upload file** accepts the server-supported
+  image, PDF, text and code extensions. Large files stay download-only instead
+  of allocating a browser preview.
   Older ticket servers without file routes keep usable tickets and show a
   Files-unavailable state; Factory-off links show no files or attachments
   and make no Factory requests (`web/src/projectHome/ProjectFilesView.test.tsx`).
@@ -595,15 +615,20 @@ the header menu), and each place is a separate entry point.
   A space's collections are shared, or per viewer (`collection_scopes`): in a
   per-viewer collection each viewer, even one who can only view, keeps their own
   records, which no one else sees and a copy never takes.
-  A space is shared **as a space** (Can view, Can edit, Can manage) or **as a template**,
-  chosen at the top of its share dialog; switching is refused while it is shared with anyone.
-  Under the read-only sharing modes (`read_only`, `restricted_read_only`) the dialog still
-  offers **Share as** → Template and template invitations, while Can edit and Can manage stay
-  unavailable.
-  A template's recipients get **Copy template link** (`/space/template/<id>`), whose page
-  offers **Use this template**, and find it under New space's **Shared with you**; either
-  makes their own space from its published code and the records its revision defines as
-  defaults, never the original's data. A space that asks to
+  A space is shared **as a space** (Can view, Can edit, Can manage) or **as a template**
+  (Can use); the mode is set when the space is made and cannot change. A template's share
+  dialog offers **Copy template link** (`/space/template/<id>`). Under the read-only sharing
+  modes (`read_only`, `restricted_read_only`) a template still offers Can use, while Can edit
+  and Can manage stay unavailable.
+  While a template's newest revision is unpublished, its owner sees a **Template draft** banner
+  above the space, with **Preview** (the page with its sample records, nothing saved) and
+  **Publish template**, which asks them to confirm the sample data is made up.
+  That link's page offers **Use this template**, with a name for the new space, **Start with
+  sample data** (shown when the server says it honors it and the template has records;
+  unchecked, the new space has none), **Start the space’s session now** (checked by default; unchecked, the viewer
+  lands on the Spaces list) and **Preview**. The
+  original's data never comes with it. The link's viewers find the template under New space's
+  **Shared with you**; the owner finds their own under **Your templates**. A space that asks to
   read the viewer's sessions waits for **Allow** / **Don’t allow** first; a space
   that navigated itself stops with **Reload space**, after which it asks again.
   With that allowed, a space can show which of the viewer's sessions wait for an answer
@@ -633,9 +658,18 @@ the header menu), and each place is a separate entry point.
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day
   UTC breakdown and collection notices; Escape or clicking outside closes it.
-  Choose **Insights · Beta** when available to view recorded activity and its UTC
-  date range. Escape or **Close** returns to the board. Service errors offer
-  **Retry insights**; revoked access hides the view and its entry point.
+  Choose **Summary → Insights** when available to view recorded activity and its UTC
+  date range. Choose **Board** to return to tickets. Service errors offer
+  **Retry insights**; denied reads hide cached data and explain how to reload.
+  Choose **Summary → KPIs** when available, then use **Window** to select the
+  last 7 or 30 completed UTC days. Expand **Daily values** for the daily series.
+  A history-too-large notice means the project's lifetime history exceeds the
+  calculation limit; selecting a shorter window cannot resolve it.
+  Choose **Summary → Pull requests** when available to read recorded merged PRs and
+  separate commit reports. Use **Load more PRs** or **Load more commit reports**
+  for later pages; retry the affected list after a service error. Editors can
+  choose **Rebuild PR list**. If the snapshot changes, choose **Reload PR list**
+  to restart; denied reads hide cached data and explain how to reload.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked

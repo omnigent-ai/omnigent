@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import threading
 import time
 from collections.abc import Callable
@@ -799,18 +800,8 @@ async def test_host_tunnel_cancel_during_connect_callback_cleans_up_workers(
             host_tunnel, "_DISCONNECT_CLEANUP_TIMEOUT_S", budget(0.5), raising=False
         )
     else:
-        # The blocked cases check deadlines. These cases let shielded cleanup finish,
-        # while the outer wait still catches a hang.
-        def untimed_cleanup(_delay: float, *, shield: bool = False) -> anyio.CancelScope:
-            return anyio.move_on_after(None, shield=shield)
-
-        # host_tunnel.py uses AnyIO only for its three disconnect cleanup scopes,
-        # so this replacement affects only those scopes.
-        monkeypatch.setattr(
-            host_tunnel,
-            "anyio",
-            SimpleNamespace(**(vars(anyio) | {"move_on_after": untimed_cleanup})),
-        )
+        # The blocked cases check deadlines; other cases let shielded cleanup finish.
+        monkeypatch.setattr(host_tunnel, "_DISCONNECT_CLEANUP_TIMEOUT_S", math.inf)
     if offline_result == "blocked":
         # Reconnects within one timestamp tick still need protection from a stale write.
         frozen_time = now_epoch()
@@ -1058,10 +1049,8 @@ async def test_registry_failure_marks_persisted_host_offline(
     comm = await _connect_route(app, _TUNNEL_PATH)
     await comm.send_input({"type": "websocket.receive", "text": _make_hello()})
 
-    # This only catches a hang. Registration and cleanup can take several seconds
-    # under heavy load, so the guard allows 20 seconds on CI.
+    # Wait for registration and cleanup, then check for a missing error frame.
     await comm.wait(timeout=budget(5.0))
-    # The route has finished, so this wait only catches a missing error frame.
     sent = await comm.receive_output(timeout=budget(1.0))
     error = decode_host_frame(sent["text"])
     assert error == HostConnectionErrorFrame(
