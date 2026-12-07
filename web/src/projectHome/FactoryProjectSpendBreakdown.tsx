@@ -7,11 +7,10 @@ import {
   useQueryClient,
 } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
-import { canEditBoard, formatMicroUsd, formatUtcDay } from "@/lib/factoryApi";
+import { canEditBoard, formatMicroUsd, formatUtcDay, listIdentities } from "@/lib/factoryApi";
 import {
   buildSpendAttribution,
   getSpendAttribution,
-  getSpendRoleNames,
   spendKeys,
   type SpendAttributionPage,
   type SpendBuild,
@@ -170,7 +169,7 @@ function SpendTable({
     ...readOptions,
     queryKey: spendKeys.names(projectId),
     enabled: active && dimension === "role" && !!head.data,
-    queryFn: ({ signal }) => read(signal, () => getSpendRoleNames(projectId, signal)),
+    queryFn: ({ signal }) => read(signal, () => listIdentities(projectId, signal)),
   });
   if (head.isPending) return <p role="status">Loading spend snapshot…</p>;
   if (head.isError)
@@ -204,7 +203,7 @@ function SpendTable({
     <div className="space-y-3">
       <p className="text-sm">
         {formatUtcDay(first.first_day)} to {formatUtcDay(first.last_day)} UTC · As of{" "}
-        {new Date(first.as_of * 1000).toISOString().replace("T", " ").replace(".000Z", " UTC")}
+        {new Date(first.as_of * 1000).toISOString().slice(0, 19).replace("T", " ") + " UTC"}
       </p>
       <p className="text-xs text-muted-foreground">
         Saved snapshot; later activity is not included.
@@ -321,10 +320,10 @@ export function FactoryProjectSpendBreakdown({
       void client.invalidateQueries({ queryKey: spendKeys.heads(projectId, windowDays) });
     },
     onError: (error) => {
-      if (isDenied(error)) refuse();
+      if (error instanceof ApiError && [401, 404].includes(error.status)) refuse();
     },
   });
-  if (refusal.data || isDenied(build.error))
+  if (refusal.data)
     return (
       <p role="status">Spend breakdown is unavailable. Reload the page to check access again.</p>
     );
@@ -365,7 +364,11 @@ export function FactoryProjectSpendBreakdown({
         </p>
       )}
       {build.isError && build.variables === days && (
-        <p role="status">The build could not finish. Try the manual action again.</p>
+        <p role="status">
+          {build.error instanceof ApiError && build.error.status === 403
+            ? "Build is not allowed. You can still read saved spend snapshots."
+            : "The build could not finish. Try the manual action again."}
+        </p>
       )}
       {(["role", "ticket"] as const).map((value) => (
         <section

@@ -1135,7 +1135,7 @@ describe("Factory project spend", () => {
       renderHome(true, "/projects/Payments?tab=summary&section=spend");
       await screen.findByTestId("factory-ticket-board");
       expect(recorded.some(({ path }) => path.includes("/factory/beta/"))).toBe(false);
-      expect(screen.queryByText(/Approximate spend|Spend breakdown/i)).toBeNull();
+      expect(screen.queryByText(/spend/i, { ignore: '[data-testid="location"]' })).toBeNull();
       expect(recorded.some(({ path }) => path.includes("/telemetry"))).toBe(false);
       expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull();
       expect(screen.queryByRole("button", { name: "KPI values · Beta" })).toBeNull();
