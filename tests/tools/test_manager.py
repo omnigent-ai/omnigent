@@ -123,6 +123,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_project_board_read",
         "sys_session_interrupt",
         "sys_slack_reply",
+        "sys_slack_status",
         # Policy tools are always auto-registered so agents can
         # browse the registry and add policies at runtime.
         "sys_add_policy",

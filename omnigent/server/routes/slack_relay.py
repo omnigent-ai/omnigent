@@ -45,6 +45,8 @@ from omnigent.server.system_turns import system_turn
 from omnigent.stores.project_slack_relay_store import (
     ANONYMOUS_AUTHOR,
     LEAD_POST_AUTHOR,
+    TOP_LEVEL_POST,
+    OutboxItem,
     SlackEvent,
 )
 from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
@@ -62,6 +64,21 @@ SLACK_MESSAGES_PER_PERSON_HOUR = 10
 SLACK_LEAD_POSTS_PER_LINK_HOUR = 10
 # Leave room for the footer under the managed service's 3,000-character bot reply cap.
 SLACK_REPLY_MAX_CHARS = 2400
+# How long queueing waits to hear whether the channel watcher was started.
+DELIVERY_START_WAIT_S = 8.0
+# A post or reply still unsent this long after it was queued is reported as stuck.
+SLACK_STUCK_AFTER_S = 10 * 60
+_CHECK_HINT = " Check whether it went out with sys_slack_status."
+_DELIVERY_NOTES = {
+    "scheduled": "Queued; the channel watcher posts it on its next run.",
+    "pending": "Queued; the channel watcher is being started to post it." + _CHECK_HINT,
+    "now": "Queued, and the channel watcher was started to post it now; that usually takes a "
+    "few minutes." + _CHECK_HINT,
+    "soon": "Queued; the channel watcher was started moments ago and runs again within a "
+    "minute to post it." + _CHECK_HINT,
+    "not_started": "Queued, but the channel watcher couldn't be started now ({reason}). It posts "
+    "on its next scheduled run, within 10 minutes.",
+}
 _TEXT_MAX_CHARS = 4000
 _MARKDOWN_LINK = re.compile(r"\[([^\]\n]+)\]\((https?://[^\s)]+)\)")
 _BOLD = re.compile(r"\*\*([^*\n]+)\*\*")
@@ -154,6 +171,48 @@ class SlackPost(BaseModel):
         min_length=1, max_length=82, description="The linked channel, as its ID or #name."
     )
     message: str = Field(min_length=1, max_length=SLACK_REPLY_MAX_CHARS)
+
+
+def outbox_json(item: OutboxItem, now: float, binding: SlackBinding) -> dict[str, Any]:
+    """One queued Slack post or reply as the Lead sees it, with a plain-language note."""
+    age = max(0, int(now - item.created_at))
+    minutes = max(1, round(age / 60))
+    waited = f"{minutes} minute{'' if minutes == 1 else 's'}"
+    stuck = item.state != "posted" and age >= SLACK_STUCK_AFTER_S
+    if item.state == "posted":
+        note = "Posted in Slack."
+    elif item.state == "failed":
+        note = (
+            f"Not posted: {item.last_error or 'the channel watcher reported a failure'}. It "
+            "won't be tried again; queue it again once that's fixed."
+        )
+    elif binding.state != "active":
+        note = "Not posted: the project's Slack link is off, so nothing goes out until it's on."
+    elif item.state == "uncertain":
+        note = (
+            "The channel watcher couldn't tell whether it posted; it checks the channel "
+            "before trying again."
+        )
+    else:
+        note = f"Not posted yet; queued {waited} ago."
+        if stuck:
+            note += (
+                " That's longer than usual: the Slack link in the project's Sources settings "
+                "shows whether its watcher is running."
+            )
+    return {
+        "id": item.id,
+        "kind": "post" if item.is_post else "reply",
+        "thread": None if item.is_post else item.thread_ts,
+        "state": item.state,
+        "posted": item.state == "posted",
+        "slack_ts": item.slack_ts,
+        "queued_at": item.created_at,
+        "waited_s": age,
+        "attempts": item.attempts,
+        "stuck": stuck,
+        "note": note,
+    }
 
 
 def rate_limit_key(event: SlackEvent) -> str:
@@ -431,6 +490,49 @@ def create_slack_relay_router(
             raise OmnigentError("Unknown Slack link", code=ErrorCode.NOT_FOUND)
         return binding, project
 
+    def refresh_watcher(request: Request, project: Project, binding: SlackBinding) -> None:
+        """Bring the calling watcher's instructions up to date, in the background."""
+        provisioner = getattr(request.app.state, "slack_provisioner", None)
+        if provisioner is not None:
+            provisioner.refresh_soon(project, binding)
+
+    async def start_delivery(
+        request: Request, project: Project, binding: SlackBinding, item_id: str, thread_ts: str
+    ) -> dict[str, Any]:
+        """Start the channel watcher for a just-queued item; say what happened in plain words."""
+        provisioner = getattr(request.app.state, "slack_provisioner", None)
+        outcome = None
+        if provisioner is not None:
+            task = provisioner.start_delivery(project, binding)
+            done, _ = await asyncio.wait({task}, timeout=DELIVERY_START_WAIT_S)
+            outcome = task.result() if task in done else None
+        if provisioner is None:
+            started, note = "", _DELIVERY_NOTES["scheduled"]
+        elif outcome is None:
+            started, note = "pending", _DELIVERY_NOTES["pending"]
+        elif outcome.started:
+            started, note = outcome.started, _DELIVERY_NOTES[outcome.started]
+        else:
+            started = ""
+            note = _DELIVERY_NOTES["not_started"].format(reason=outcome.reason)
+        waiting = await asyncio.to_thread(
+            relay_store.unsent,
+            binding.id,
+            thread_ts=None if thread_ts == TOP_LEVEL_POST else thread_ts,
+        )
+        now = time.time()
+        stuck = [
+            item
+            for item in waiting
+            if item.id != item_id and now - item.created_at >= SLACK_STUCK_AFTER_S
+        ]
+        if stuck:
+            note += (
+                f" {len(stuck)} earlier {'item has' if len(stuck) == 1 else 'items have'} "
+                "waited over 10 minutes without going out; check with sys_slack_status."
+            )
+        return {"watcher_started": started, "note": note}
+
     @router.get("/slack-relay/{binding_id}/state")
     async def slack_relay_state(
         request: Request,
@@ -444,6 +546,7 @@ def create_slack_relay_router(
         link's idle responders, in the background.
         """
         binding, project = await relay_link(request, binding_id)
+        refresh_watcher(request, project, binding)
         if idle_sweep_due(binding.id, now=time.time()):
             task = asyncio.create_task(sweep_idle_responders(request.app, project, binding.id))
             _background_sweeps.add(task)
@@ -646,7 +749,8 @@ def create_slack_relay_router(
 
         Each is acked like a reply, with the posted message's ts.
         """
-        binding, _ = await relay_link(request, binding_id)
+        binding, project = await relay_link(request, binding_id)
+        refresh_watcher(request, project, binding)
         posts = await asyncio.to_thread(relay_store.claim_posts, binding.id)
         return {
             "channel_id": binding.channel_id,
@@ -780,11 +884,12 @@ def create_slack_relay_router(
             ticket_id=ticket_id,
             needs_response=body.needs_response,
         )
+        delivery = await start_delivery(request, project, binding, reply_id, body.thread)
         return {
             "object": "project.slack_reply",
             "id": reply_id,
             "state": "pending",
-            "note": "Queued; the channel watcher posts it on its next run.",
+            **delivery,
         }
 
     @router.post("/projects/{project_id}/slack/posts", status_code=201)
@@ -866,12 +971,72 @@ def create_slack_relay_router(
             binding_id=binding.id,
             detail={"post_id": post_id},
         )
+        delivery = await start_delivery(request, project, binding, post_id, TOP_LEVEL_POST)
         return {
             "object": "project.slack_post",
             "id": post_id,
             "state": "pending",
             "channel": binding.channel_id,
-            "note": "Queued; the channel watcher posts it on its next run.",
+            **delivery,
+        }
+
+    @router.get("/projects/{project_id}/slack/outbox")
+    async def slack_outbox(
+        request: Request,
+        project_id: str,
+        item_id: str | None = Query(default=None, alias="id", max_length=64),
+    ) -> dict[str, Any]:
+        """Whether queued Slack posts and replies went out: one by ID, else those still unsent.
+
+        For the project's Lead, or a thread's responder for its own thread only. Each item
+        says whether it was posted and, when not, how long it has waited and why.
+        """
+        from omnigent.server.routes.project_lead_messages import calling_lead
+
+        refusal = "Only the project's Lead can check its Slack posts"
+        responder = await asyncio.to_thread(calling_responder_lineage, request, conversations)
+        if responder is not None:
+            project = await responder_project(request, responder.session_id)
+        else:
+            _, _, project = await calling_lead(
+                request,
+                "Checking Slack posts",
+                refusal=refusal,
+                people_hint="People see the project's Slack link in Sources settings",
+                auth_provider=auth_provider,
+                conversations=conversations,
+                projects=project_store,
+                permissions=permissions,
+            )
+        try:
+            path_project = uuid_to_bytes(project_id).hex()
+        except InvalidUuidError:
+            raise OmnigentError(refusal, code=ErrorCode.FORBIDDEN) from None
+        if path_project != project.id:
+            raise OmnigentError(refusal, code=ErrorCode.FORBIDDEN)
+        binding = await asyncio.to_thread(slack_store.get, project.id)
+        if binding is None or (responder is not None and responder.binding_id != binding.id):
+            raise OmnigentError("This project has no Slack link", code=ErrorCode.NOT_FOUND)
+        thread_ts = responder.thread_ts if responder is not None else None
+        now = time.time()
+        if item_id is not None:
+            try:
+                item_hex = uuid_to_bytes(item_id).hex()
+            except InvalidUuidError:
+                item_hex = None
+            item = (
+                await asyncio.to_thread(relay_store.outbox_item, binding.id, item_hex)
+                if item_hex
+                else None
+            )
+            if item is None or (thread_ts is not None and item.thread_ts != thread_ts):
+                raise OmnigentError("No such Slack post or reply", code=ErrorCode.NOT_FOUND)
+            return {"object": "project.slack_outbox_item", **outbox_json(item, now, binding)}
+        items = await asyncio.to_thread(relay_store.unsent, binding.id, thread_ts=thread_ts)
+        return {
+            "object": "list",
+            "link_state": binding.state,
+            "data": [outbox_json(item, now, binding) for item in items],
         }
 
     return router

@@ -471,6 +471,7 @@ async def test_source_errors_are_reported_without_writes(status, project_id, nam
         ("sys_project_telemetry_get", {"window": "7d"}),
         ("sys_project_deploy_status", {}),
         ("sys_project_artifact_list", {"kind": "demo", "ticket_id": TICKET}),
+        ("sys_slack_status", {}),
     ],
 )
 async def test_read_only_tools_only_send_gets(name, args):
@@ -485,6 +486,7 @@ async def test_read_only_tools_only_send_gets(name, args):
         "sys_project_file_view",
         "sys_project_kpis_get",
         "sys_project_telemetry_get",
+        "sys_slack_status",
     )
     methods = []
 
@@ -503,7 +505,7 @@ async def test_read_only_tools_only_send_gets(name, args):
 
 
 def test_tool_schemas_have_no_project_override_delete_or_notification_switch():
-    assert len(TICKET_TOOLS) == 37
+    assert len(TICKET_TOOLS) == 38
     for tool in TICKET_TOOLS.values():
         properties = tool().get_schema()["function"]["parameters"]["properties"]
         assert (

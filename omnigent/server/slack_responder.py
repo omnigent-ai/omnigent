@@ -44,6 +44,7 @@ _last_idle_sweep: dict[str, float] = {}
 # the board, reply in its thread and ask the Lead. Everything else is denied.
 RESPONDER_ALLOWED_TOOLS = (
     "sys_slack_reply",
+    "sys_slack_status",
     "sys_ticket_list",
     "sys_ticket_get",
     "sys_project_board_read",

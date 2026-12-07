@@ -1,5 +1,6 @@
 """Only people change a project's Slack link, and only its Lead replies in Slack."""
 
+import asyncio
 import json
 from types import SimpleNamespace
 
@@ -9,6 +10,8 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.tool_dispatch import execute_tool
 from omnigent.server.auth import LEVEL_OWNER
+from omnigent.server.routes import slack_relay as slack_relay_routes
+from omnigent.server.slack_provisioning import DeliveryStart
 from omnigent.stores.conversation_store import SLACK_RESPONDER_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -628,6 +631,110 @@ async def test_only_the_lead_posts_in_its_linked_channel_and_replies_reach_a_res
     later = {**reply, "ts": "1790000102.000100", "text": "Got it."}
     await client.post(f"{relay}/events", headers=watcher, json={"events": [later]})
     assert inbox.targets[-1] == responders.started[1] and "LEAD_POST" not in inbox.turns[-1][1]
+
+
+class _WatcherStarts:
+    """Stands in for the provisioner: records each start and refresh, answers "now"."""
+
+    def __init__(self) -> None:
+        self.started: list[str] = []
+        self.refreshed: list[str] = []
+        self.config = SimpleNamespace(relay_url="https://factory.example.com")
+
+    def start_delivery(self, project, binding):
+        self.started.append(binding.id)
+
+        async def started() -> DeliveryStart:
+            return DeliveryStart("now")
+
+        return asyncio.ensure_future(started())
+
+    def refresh_soon(self, project, binding) -> None:
+        self.refreshed.append(binding.id)
+
+
+async def test_a_queued_post_starts_the_watcher_and_the_lead_sees_whether_it_went_out(
+    multi_user_app, multi_user_client, db_uri, monkeypatch
+):
+    client = multi_user_client
+    project = await _project(client, ALICE, "zz-slack-delivery (throwaway)")
+    base = f"/v1/projects/{project['id']}/slack"
+    assert (await client.put(base, json=LINK, headers=_as_user(ALICE))).status_code == 200
+    slack = multi_user_app.state.project_slack_store
+    binding = slack.set_state(project["id"], "active", actor_user_id=ALICE)
+    slack.pin_bot_identity(
+        binding.id, channel_id="C0ZZTEST1", slack_team_id="T0ZZTEST1", bot_user_id="U0BOT"
+    )
+    monkeypatch.setattr(
+        multi_user_app.state, "project_ticket_notifications", _Inbox(), raising=False
+    )
+    responders = _responder_sessions(multi_user_app, db_uri, monkeypatch)
+    starts = _WatcherStarts()
+    monkeypatch.setattr(multi_user_app.state, "slack_provisioner", starts, raising=False)
+    relay = f"/v1/slack-relay/{binding.id}"
+    watcher = _as_user(ALICE)
+    lead = _lead_headers(db_uri, project, ALICE)
+
+    queued = await client.post(
+        f"{base}/posts", json={"channel": "C0ZZTEST1", "message": "Build 42 is out."}, headers=lead
+    )
+    assert queued.status_code == 201, queued.text
+    post_id = queued.json()["id"]
+    assert queued.json()["watcher_started"] == "now" and starts.started == [binding.id]
+    assert "started to post it now" in queued.json()["note"]
+    [waiting] = (await client.get(f"{base}/outbox", headers=lead)).json()["data"]
+    assert (waiting["id"], waiting["kind"], waiting["posted"], waiting["stuck"]) == (
+        post_id,
+        "post",
+        False,
+        False,
+    )
+    assert waiting["note"].startswith("Not posted yet; queued 1 minute ago.")
+
+    # A responder sees only its own thread's replies; people and other callers see nothing.
+    ask = {"ts": THREAD, "thread_ts": THREAD, "user": "UZZANN", "text": "<@U0BOT> hi"}
+    assert (await client.post(f"{relay}/events", headers=watcher, json={"events": [ask]})).json()[
+        "delivered"
+    ] == 1
+    responder = _session_headers(db_uri, responders.started[0], ALICE)
+    replied = await client.post(
+        f"{base}/replies", json={"thread": THREAD, "message": "On it."}, headers=responder
+    )
+    assert replied.status_code == 201 and replied.json()["watcher_started"] == "now"
+    reply_id = replied.json()["id"]
+    mine = (await client.get(f"{base}/outbox", headers=responder)).json()["data"]
+    assert [(item["id"], item["kind"], item["thread"]) for item in mine] == [
+        (reply_id, "reply", THREAD)
+    ]
+    hidden = await client.get(f"{base}/outbox", params={"id": post_id}, headers=responder)
+    assert hidden.status_code == 404
+    forged = {ORCHESTRATION_SOURCE_HEADER: project["main_session_id"]}
+    for headers in (_as_user(ALICE), {**_as_user(BOB), **forged}):
+        refused = await client.get(f"{base}/outbox", headers=headers)
+        assert refused.status_code == 403, refused.text
+
+    # The watcher's own calls bring a stale watcher up to date; once acked, it's posted.
+    [leased] = (await client.get(f"{relay}/posts", headers=watcher)).json()["posts"]
+    assert leased["id"] == post_id and binding.id in starts.refreshed
+    ack = await client.post(
+        f"{relay}/replies/{post_id}/ack", json={"slack_ts": "1790000200.000100"}, headers=watcher
+    )
+    assert ack.json()["state"] == "posted"
+    went_out = (await client.get(f"{base}/outbox", params={"id": post_id}, headers=lead)).json()
+    assert (went_out["posted"], went_out["slack_ts"], went_out["note"]) == (
+        True,
+        "1790000200.000100",
+        "Posted in Slack.",
+    )
+
+    # Something waiting too long is flagged, both in the list and on the next queued post.
+    monkeypatch.setattr(slack_relay_routes, "SLACK_STUCK_AFTER_S", 0)
+    [stuck] = (await client.get(f"{base}/outbox", headers=lead)).json()["data"]
+    assert stuck["id"] == reply_id and stuck["stuck"] and "longer than usual" in stuck["note"]
+    again = await client.post(
+        f"{base}/posts", json={"channel": "C0ZZTEST1", "message": "Build 43 too."}, headers=lead
+    )
+    assert "1 earlier item has waited over 10 minutes" in again.json()["note"]
 
 
 async def test_neither_a_reply_nor_a_lead_post_pings_the_channel(

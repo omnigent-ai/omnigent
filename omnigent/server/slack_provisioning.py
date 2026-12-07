@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import hashlib
 import json
 import logging
 import os
@@ -39,7 +40,7 @@ import httpx
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.models.model_fallbacks import SLACK_WATCHER_MODELS
 from omnigent.server.slack_watcher_prompt import DEFAULT_WORKER_MODEL, watcher_prompt
-from omnigent.stores.project_slack_store import WATCHER_CREATE_SENT
+from omnigent.stores.project_slack_store import WATCHER_CREATE_SENT, WATCHER_VERSION_KEY
 from omnigent.stores.project_store.access import same_user_id
 
 if TYPE_CHECKING:
@@ -61,6 +62,10 @@ EXECUTION_TARGET = "managed_sandbox"
 # Every run continues one session, which the managed API allows every ten minutes.
 SESSION_MODE = "continue"
 DEFAULT_RRULE = "FREQ=MINUTELY;INTERVAL=10"
+# A queued post or reply starts the watcher at most this often per link; later ones wait.
+DELIVERY_COOLDOWN_S = 60.0
+# How long a failed refresh of a stale watcher waits before the next attempt.
+REFRESH_RETRY_S = 300.0
 # No MCP selection by default: the automation worker's own Slack configuration is used.
 DEFAULT_MCP_SERVICES: tuple[str, ...] = ()
 # Reasons in a 401/403 that mean the owner must sign in again, not a setup problem.
@@ -431,6 +436,10 @@ class AutomationClient:
     async def set_state(self, token: str | ViaHost, task_id: str, state: str) -> dict[str, Any]:
         return await self.update(token, task_id, {"state": state})
 
+    async def run_now(self, token: str | ViaHost, task_id: str) -> dict[str, Any]:
+        """Start one run at once; not repeated, as a lost answer may hide a started run."""
+        return await self._call("POST", f"/{task_id}/run", token, {}, retry=False)
+
     async def delete(self, token: str | ViaHost, task_id: str) -> None:
         await self._call("DELETE", f"/{task_id}", token)
 
@@ -499,6 +508,25 @@ class _SharingOutcome:
 _PERSONAL_ACCOUNT = re.compile(r"[A-Za-z0-9._%+'-]+@[A-Za-z0-9.-]+")
 
 
+def watcher_fingerprint(task: dict[str, Any]) -> str:
+    """A short digest of the fields a watcher is saved with, to notice when they change."""
+    encoded = json.dumps(task, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode()).hexdigest()[:24]
+
+
+@dataclass(frozen=True)
+class DeliveryStart:
+    """Whether a queued post or reply started the watcher.
+
+    :param started: ``"now"``, ``"soon"`` (one started moments ago runs again shortly), or
+        ``""`` when it couldn't be started and waits for the next scheduled run.
+    :param reason: Why it couldn't be started, when it wasn't.
+    """
+
+    started: str
+    reason: str = ""
+
+
 def _task_id(automation_id: str) -> str:
     """The managed task's id; links set up by earlier versions stored ``owner/id``."""
     return automation_id.rpartition("/")[2]
@@ -553,6 +581,12 @@ class SlackProvisioner:
         # Per project: the last overlap check, as (binding id, automation id, checked at, names).
         self._overlaps: dict[str, tuple[str, str, float, list[str]]] = {}
         self._overlap_checks: dict[str, asyncio.Task[None]] = {}
+        # Per link: when a queued item last started the watcher, and a follow-up run due.
+        self._delivery_started: dict[str, float] = {}
+        self._delivery_followups: dict[str, asyncio.TimerHandle] = {}
+        # Per link: when a stale watcher was last refreshed, so a failing one isn't hammered.
+        self._refresh_attempted: dict[str, float] = {}
+        self._background: set[asyncio.Task[Any]] = set()
 
     def _client(self, binding: SlackBinding) -> AutomationClient:
         if self._fixed_client is not None:
@@ -772,6 +806,7 @@ class SlackProvisioner:
             step = _STEP_SIGN_IN
             token = await self._credential(project, binding)
             task = self._task(project, binding)
+            version = watcher_fingerprint(task)
             task_id = _task_id(binding.automation_id or "")
             result: dict[str, Any] | None = None
             if not task_id and await asyncio.to_thread(
@@ -852,8 +887,11 @@ class SlackProvisioner:
                 action="provision_error",
                 detail={"step": _STEP_SWITCH_ON},
             )
+        stamped = await asyncio.to_thread(
+            self._store.set_watcher_version, project.id, active.id, version
+        )
         self.sync_sharing(project)
-        return active
+        return stamped or active
 
     async def _save_watcher(
         self, project: Project, task_id: str, actor_user_id: str | None
@@ -1097,6 +1135,139 @@ class SlackProvisioner:
                 },
             )
         return outcome
+
+    async def refresh_if_stale(self, project: Project, binding: SlackBinding) -> bool:
+        """Save an active watcher again when its fields changed since it was set up.
+
+        A new server version can change the watcher's instructions; this brings an existing
+        watcher up to date without anyone re-saving the link. A failure is audited and
+        leaves the link's state alone, and the next attempt waits ``REFRESH_RETRY_S``.
+
+        :returns: Whether the watcher was saved again.
+        """
+        if binding.state != "active" or not binding.automation_id:
+            return False
+        task = self._task(project, binding)
+        version = watcher_fingerprint(task)
+        if binding.destination.get(WATCHER_VERSION_KEY) == version:
+            return False
+        failed_at = self._refresh_attempted.get(binding.id)
+        if failed_at is not None and time.monotonic() - failed_at < REFRESH_RETRY_S:
+            return False
+        lock = self._setup_locks.setdefault(project.id, asyncio.Lock())
+        async with lock:
+            latest = await asyncio.to_thread(self._store.get, project.id)
+            if (
+                latest is None
+                or latest.id != binding.id
+                or latest.state != "active"
+                or latest.automation_id != binding.automation_id
+                or latest.destination.get(WATCHER_VERSION_KEY) == version
+            ):
+                return False
+            try:
+                token = await self._credential(project, latest)
+                fields = {"mcp_services": [], **task, "state": _ACTIVE}
+                await self._client(latest).update(
+                    token, _task_id(latest.automation_id or ""), fields
+                )
+            except (AutomationAuthError, AutomationError) as exc:
+                self._refresh_attempted[binding.id] = time.monotonic()
+                await asyncio.to_thread(
+                    self._store.record,
+                    project.id,
+                    "watcher_refresh_failed",
+                    binding_id=latest.id,
+                    detail={"error": str(exc)[:400]},
+                )
+                return False
+            await asyncio.to_thread(
+                self._store.set_watcher_version,
+                project.id,
+                latest.id,
+                version,
+                action="watcher_refreshed",
+            )
+            self._refresh_attempted.pop(binding.id, None)
+            return True
+
+    def refresh_soon(self, project: Project, binding: SlackBinding) -> None:
+        """:meth:`refresh_if_stale` in the background, for a request that mustn't wait."""
+        if binding.destination.get(WATCHER_VERSION_KEY) == watcher_fingerprint(
+            self._task(project, binding)
+        ):
+            return
+        self._in_background(self.refresh_if_stale(project, binding), "refresh")
+
+    def _in_background(self, work: Any, what: str) -> asyncio.Task[Any]:
+        async def run() -> Any:
+            try:
+                return await work
+            except Exception:  # background work must not crash the server
+                _logger.warning("Slack watcher %s failed unexpectedly", what, exc_info=True)
+                return None
+
+        task = asyncio.create_task(run(), name=f"slack-watcher-{what}")
+        self._background.add(task)
+        task.add_done_callback(self._background.discard)
+        return task
+
+    def start_delivery(
+        self, project: Project, binding: SlackBinding
+    ) -> asyncio.Task[DeliveryStart | None]:
+        """:meth:`deliver_now` in the background, so a request can wait only briefly for it."""
+        return self._in_background(self.deliver_now(project, binding), "start")
+
+    async def deliver_now(self, project: Project, binding: SlackBinding) -> DeliveryStart:
+        """Start the watcher so a just-queued post or reply goes out without waiting.
+
+        At most one start per link per ``DELIVERY_COOLDOWN_S``: a later one schedules a
+        single follow-up run for when the cooldown ends, as the earlier run may already
+        be past its outbox. A stale watcher is refreshed first, so the run knows the step.
+        """
+        if binding.state != "active" or not binding.automation_id:
+            return DeliveryStart("", "the channel watcher isn't set up")
+        now = time.monotonic()
+        last = self._delivery_started.get(binding.id)
+        if last is not None and now - last < DELIVERY_COOLDOWN_S:
+            self._follow_up(project, binding, DELIVERY_COOLDOWN_S - (now - last))
+            return DeliveryStart("soon")
+        self._delivery_started[binding.id] = now
+        await self.refresh_if_stale(project, binding)
+        try:
+            token = await self._credential(project, binding)
+            await self._client(binding).run_now(token, _task_id(binding.automation_id))
+        except (AutomationAuthError, AutomationError) as exc:
+            # Let the next queued item try again at once.
+            self._delivery_started.pop(binding.id, None)
+            reason = str(exc).rstrip(".")
+            await asyncio.to_thread(
+                self._store.record,
+                project.id,
+                "watcher_start_failed",
+                binding_id=binding.id,
+                detail={"error": reason[:400]},
+            )
+            return DeliveryStart("", reason)
+        return DeliveryStart("now")
+
+    def _follow_up(self, project: Project, binding: SlackBinding, delay: float) -> None:
+        """One more watcher start once the cooldown ends, however many items queue meanwhile."""
+        if binding.id in self._delivery_followups:
+            return
+
+        def start() -> None:
+            self._delivery_followups.pop(binding.id, None)
+            self._in_background(self._deliver_latest(project, binding.id), "start")
+
+        self._delivery_followups[binding.id] = asyncio.get_running_loop().call_later(
+            max(delay, 0.0), start
+        )
+
+    async def _deliver_latest(self, project: Project, binding_id: str) -> None:
+        latest = await asyncio.to_thread(self._store.get, project.id)
+        if latest is not None and latest.id == binding_id:
+            await self.deliver_now(project, latest)
 
     async def pause(
         self, project: Project, binding: SlackBinding, *, actor_user_id: str | None

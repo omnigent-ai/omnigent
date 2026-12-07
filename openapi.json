@@ -29716,6 +29716,68 @@
         ]
       }
     },
+    "/v1/projects/{project_id}/slack/outbox": {
+      "get": {
+        "description": "Whether queued Slack posts and replies went out: one by ID, else those still unsent.\n\nFor the project's Lead, or a thread's responder for its own thread only. Each item\nsays whether it was posted and, when not, how long it has waited and why.",
+        "operationId": "slack_outbox_v1_projects__project_id__slack_outbox_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "project_id",
+            "required": true,
+            "schema": {
+              "title": "Project Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 64,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Id"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Slack Outbox V1 Projects  Project Id  Slack Outbox Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Slack Outbox",
+        "tags": [
+          "projects"
+        ]
+      }
+    },
     "/v1/projects/{project_id}/slack/posts": {
       "post": {
         "description": "As the project's Lead, post a new top-level message in its linked Slack channel.\n\nOnly the Lead may, never a thread's responder or a person, and only in the channel\nlinked now. The watcher posts it as `@omni` with the project footer; replies to it\nthen reach a responder like any other thread.",

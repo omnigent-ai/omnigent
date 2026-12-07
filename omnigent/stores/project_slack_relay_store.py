@@ -83,6 +83,37 @@ class RelayReply:
     created_at: int = 0
 
 
+@dataclass(frozen=True)
+class OutboxItem:
+    """Where one queued Slack post or reply stands."""
+
+    id: str
+    thread_ts: str
+    state: str
+    attempts: int
+    slack_ts: str | None
+    last_error: str | None
+    created_at: int
+    updated_at: int
+
+    @property
+    def is_post(self) -> bool:
+        return self.thread_ts == TOP_LEVEL_POST
+
+
+def _outbox_item(row: SqlProjectSlackOutbox) -> OutboxItem:
+    return OutboxItem(
+        row.id,
+        row.thread_ts,
+        row.state,
+        row.attempts,
+        row.slack_ts,
+        row.last_error,
+        row.created_at,
+        row.updated_at,
+    )
+
+
 class SlackRelayStore:
     def __init__(self, storage_location: str) -> None:
         engine = get_or_create_engine(storage_location)
@@ -410,6 +441,29 @@ class SlackRelayStore:
                 and row.binding_id == binding_id
                 and row.thread_ts == TOP_LEVEL_POST
             )
+
+    def outbox_item(self, binding_id: str, item_id: str) -> OutboxItem | None:
+        """One queued post or reply of this link, posted or not."""
+        with self._session("get_slack_outbox_item") as session:
+            row = session.get(SqlProjectSlackOutbox, (current_workspace_id(), item_id))
+            return _outbox_item(row) if row is not None and row.binding_id == binding_id else None
+
+    def unsent(
+        self, binding_id: str, *, thread_ts: str | None = None, limit: int = 20
+    ) -> list[OutboxItem]:
+        """This link's posts and replies not yet posted, oldest first; failed ones included."""
+        with self._session("list_unsent_slack_outbox") as session:
+            query = select(SqlProjectSlackOutbox).where(
+                SqlProjectSlackOutbox.workspace_id == current_workspace_id(),
+                SqlProjectSlackOutbox.binding_id == binding_id,
+                SqlProjectSlackOutbox.state != "posted",
+            )
+            if thread_ts is not None:
+                query = query.where(SqlProjectSlackOutbox.thread_ts == thread_ts)
+            rows = session.scalars(
+                query.order_by(SqlProjectSlackOutbox.created_at.desc()).limit(limit)
+            ).all()
+            return [_outbox_item(row) for row in reversed(rows)]
 
     def claim_replies(
         self, binding_id: str, *, limit: int = 10, thread_ts: str | None = None

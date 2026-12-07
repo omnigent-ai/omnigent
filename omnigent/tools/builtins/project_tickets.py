@@ -1283,9 +1283,33 @@ class SysSlackReplyTool(_TicketTool):
         "handed. Pass needs_response=true only when you need the thread's author to answer "
         "you. The project's Lead alone may instead pass channel, the linked channel, to post "
         "a new top-level message there; replies to it come back like any Slack request. It "
-        "can't post in any other channel."
+        "can't post in any other channel. Its result says whether the channel watcher was "
+        "started to post it now; sys_slack_status says whether it went out."
     )
     arguments = ReplyInSlack
+
+
+class CheckSlackOutbox(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=64,
+        description="A post's or reply's id from sys_slack_reply. Omit it to list the "
+        "ones not posted yet.",
+    )
+
+
+class SysSlackStatusTool(_TicketTool):
+    tool_name = "sys_slack_status"
+    read_only = True
+    help_text = (
+        "Check whether Slack posts and replies queued with sys_slack_reply went out: pass id "
+        "for one, or omit it to list those not posted yet, oldest first. Each says whether it "
+        "was posted, how long it has waited, and why one failed. For the project's Lead, or a "
+        "Slack thread's responder for its own thread."
+    )
+    arguments = CheckSlackOutbox
 
 
 TICKET_TOOL_CLASSES = (
@@ -1326,6 +1350,7 @@ TICKET_TOOL_CLASSES = (
     SysProjectBoardReadTool,
     SysSessionInterruptTool,
     SysSlackReplyTool,
+    SysSlackStatusTool,
 )
 TICKET_TOOLS = {tool.name(): tool for tool in TICKET_TOOL_CLASSES}
 READ_ONLY_TICKET_TOOLS: tuple[str, ...] = tuple(

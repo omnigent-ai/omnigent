@@ -306,6 +306,9 @@ async def execute_ticket_tool(
             else:
                 sent = await request("POST", f"/v1/projects/{project_id}/slack/replies", json=body)
             return json.dumps(sent, ensure_ascii=False)
+        if name == "sys_slack_status":
+            status = await request("GET", f"/v1/projects/{project_id}/slack/outbox", params=body)
+            return json.dumps(status, ensure_ascii=False)
         if name == "sys_project_board_read":
             return await _read_other_board(body, ticket_id, project_id, request)
         path = f"/v1/projects/{project_id}/tickets"

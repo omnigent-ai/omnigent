@@ -35,6 +35,8 @@ _AUDIT_PAGE_MAX = 100
 # Recorded just before a watcher create is sent, so a lost answer is looked for, not repeated.
 WATCHER_CREATE_SENT = "watcher_create_sent"
 _BOT_USER_ID_KEY = "_bot_user_id"
+# A fingerprint of the watcher's fields as last saved on the automation service.
+WATCHER_VERSION_KEY = "_watcher_version"
 # Slack workspace and user IDs, e.g. T0123ABC and U0456DEF.
 TEAM_ID = re.compile(r"^[TE][A-Z0-9]{2,30}$")
 USER_ID = re.compile(r"^[UW][A-Z0-9]{2,30}$")
@@ -206,7 +208,9 @@ class ProjectSlackStore:
         def write(session: Session) -> SlackBinding:
             row = self._row_for_project(session, project_id, lock=True)
             saved_destination = {
-                key: value for key, value in destination.items() if key != _BOT_USER_ID_KEY
+                key: value
+                for key, value in destination.items()
+                if key not in (_BOT_USER_ID_KEY, WATCHER_VERSION_KEY)
             }
             if row is None:
                 row = SqlProjectSlackBinding(
@@ -382,6 +386,26 @@ class ProjectSlackStore:
             return _binding(row)
 
         return run_write_transaction(self._session_immediate, "set_slack_binding_state", write)
+
+    def set_watcher_version(
+        self, project_id: str, binding_id: str, version: str, *, action: str | None = None
+    ) -> SlackBinding | None:
+        """Record the fields the watcher was last saved with; ``None`` if the link changed.
+
+        :param action: An audit entry to record with it, e.g. ``"watcher_refreshed"``.
+        """
+        now = now_epoch()
+
+        def write(session: Session) -> SlackBinding | None:
+            row = self._row_for_project(session, project_id, lock=True)
+            if row is None or row.id != binding_id:
+                return None
+            row.destination = {**(row.destination or {}), WATCHER_VERSION_KEY: version}
+            if action is not None:
+                self._record(session, project_id, row.id, None, action, {"version": version}, now)
+            return _binding(row)
+
+        return run_write_transaction(self._session_immediate, "set_slack_watcher_version", write)
 
     def release(self, project_id: str, *, actor_user_id: str) -> SlackBinding | None:
         """Unlink: delete the project's link so its channel is free. ``None`` if none."""

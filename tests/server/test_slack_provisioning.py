@@ -33,8 +33,9 @@ from omnigent.server.slack_provisioning import (
     SlackAutomationConfig,
     SlackProvisioner,
     schedule_rrule,
+    watcher_fingerprint,
 )
-from omnigent.stores.project_slack_store import ProjectSlackStore
+from omnigent.stores.project_slack_store import WATCHER_VERSION_KEY, ProjectSlackStore
 
 API = "https://automation.example.com/api/2.0/omnigent"
 TASKS = "/api/2.0/omnigent/v1/scheduled-tasks"
@@ -80,6 +81,8 @@ class _ManagedApi:
         # Methods that time out on every call.
         self.timing_out: set[str] = set()
         self.create_state = "active"
+        # Task ids started with Run now, in order.
+        self.runs: list[str] = []
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         queued = self.faults.get(request.method) or []
@@ -121,6 +124,12 @@ class _ManagedApi:
                 self.drop_create_answer = False
                 return httpx.Response(502, text="lost")
             return httpx.Response(200, json=task)
+        if request.method == "POST" and path.endswith("/run"):
+            task_id = path.removeprefix(TASKS + "/").removesuffix("/run")
+            if task_id not in self.tasks:
+                return httpx.Response(404, json={"detail": "Scheduled task not found"})
+            self.runs.append(task_id)
+            return httpx.Response(202, json={"triggered": True, "id": task_id})
         task_id, _, grant = path.removeprefix(TASKS + "/").partition("/permissions")
         if grant or path.endswith("/permissions"):
             if self.refuse_sharing and request.method != "GET":
@@ -701,6 +710,100 @@ def test_pause_resume_and_unlink(db_uri: str) -> None:
     assert resumed.state == "active" and service.tasks[task_id]["state"] == "active"
     _run(provisioner.remove(project, resumed, actor_user_id=None))
     assert service.calls[-1][:2] == ("DELETE", f"{TASKS}/{task_id}") and not service.tasks
+
+
+def test_a_queued_item_starts_the_watcher_at_once_and_a_burst_gets_one_more_run(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(slack_provisioning, "DELIVERY_COOLDOWN_S", 0.2)
+    _, service, provisioner, project, binding = _setup(db_uri)
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+
+    async def burst():
+        started = [await provisioner.deliver_now(project, active) for _ in range(3)]
+        at_once = list(service.runs)
+        await asyncio.sleep(0.5)
+        return started, at_once
+
+    started, at_once = _run(burst())
+    assert [start.started for start in started] == ["now", "soon", "soon"]
+    assert at_once == [active.automation_id]
+    # However many items queue during the cooldown, one more run picks them up after it.
+    assert service.runs == [active.automation_id] * 2
+    assert ("POST", f"{TASKS}/{active.automation_id}/run", {}) in service.calls
+
+
+def test_a_watcher_that_cant_be_started_says_why_and_leaves_the_link_alone(db_uri: str) -> None:
+    store, service, provisioner, project, binding = _setup(db_uri)
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+    service.status = 503
+    refused = _run(provisioner.deliver_now(project, active))
+    assert refused.started == "" and "temporarily unavailable (503)" in refused.reason
+    assert store.get(project.id).state == "active" and service.runs == []
+    assert "watcher_start_failed" in [entry.action for entry in store.audit(project.id)]
+    # The next queued item tries again at once.
+    service.status = 200
+    assert _run(provisioner.deliver_now(project, active)).started == "now"
+    assert service.runs == [active.automation_id]
+    paused = store.set_state(project.id, "disabled", actor_user_id=None)
+    assert _run(provisioner.deliver_now(project, paused)).started == ""
+
+
+def test_a_watcher_saved_by_an_older_version_is_refreshed_in_place(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, service, provisioner, project, binding = _setup(db_uri)
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+    task_id = active.automation_id
+    assert active.destination[WATCHER_VERSION_KEY] == watcher_fingerprint(
+        provisioner._task(project, active)
+    )
+    # A new server version changes the watcher's instructions; nobody re-saves the link.
+    monkeypatch.setattr(
+        slack_provisioning,
+        "watcher_prompt",
+        lambda **fields: f"new instructions for {fields['binding'].channel_id}",
+    )
+    # A queued item refreshes the stale watcher before starting it.
+    assert _run(provisioner.deliver_now(project, active)).started == "now"
+    patches = [call for call in service.calls if call[0] == "PATCH"]
+    _, path, body = patches[-1]
+    assert (path, body["prompt"], body["state"]) == (
+        f"{TASKS}/{task_id}",
+        "new instructions for C0001",
+        "active",
+    )
+    assert _methods(service)[-2:] == ["PATCH", "POST"] and service.runs == [task_id]
+    refreshed = store.get(project.id)
+    assert refreshed.state == "active" and refreshed.automation_id == task_id
+    assert refreshed.destination[WATCHER_VERSION_KEY] == watcher_fingerprint(
+        provisioner._task(project, refreshed)
+    )
+    assert "watcher_refreshed" in [entry.action for entry in store.audit(project.id)]
+    # Up to date now: nothing more is sent.
+    assert _run(provisioner.refresh_if_stale(project, refreshed)) is False
+    assert len([call for call in service.calls if call[0] == "PATCH"]) == len(patches)
+
+
+def test_a_failed_refresh_never_breaks_a_working_link_and_waits_before_trying_again(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store, service, provisioner, project, binding = _setup(db_uri)
+    active = _run(provisioner.provision(project, binding, actor_user_id=None))
+    monkeypatch.setattr(slack_provisioning, "watcher_prompt", lambda **fields: "newer")
+    # Right after a redeploy the owner's sign-in may not be reachable yet.
+    connection = provisioner._connections.connection
+    provisioner._connections.connection = None
+    assert _run(provisioner.refresh_if_stale(project, active)) is False
+    still = store.get(project.id)
+    assert (still.state, still.last_error) == ("active", None)
+    assert "watcher_refresh_failed" in [entry.action for entry in store.audit(project.id)]
+    provisioner._connections.connection = connection
+    patches = len([call for call in service.calls if call[0] == "PATCH"])
+    assert _run(provisioner.refresh_if_stale(project, still)) is False
+    assert len([call for call in service.calls if call[0] == "PATCH"]) == patches
+    monkeypatch.setattr(slack_provisioning, "REFRESH_RETRY_S", 0.0)
+    assert _run(provisioner.refresh_if_stale(project, still)) is True
 
 
 def test_the_watcher_is_shared_with_exactly_the_projects_members(db_uri: str) -> None:
