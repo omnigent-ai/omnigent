@@ -1117,6 +1117,8 @@ async def _run_fire_for_task(
     except _CannotLaunchScheduledFire as exc:
         _logger.warning("scheduled fire: task %s cannot launch: %s", task.id, exc)
         await recorder.finish("failed", error=str(exc), error_code=exc.error_code)
+        if exc.error_code == "workflow_missing":
+            await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
         return
     except Exception:
         _logger.exception("scheduled fire: failed to create session for task %s", task.id)
@@ -1282,6 +1284,11 @@ async def _task_workflow(deps: FireDeps, task: ScheduledTask) -> Workflow | None
     workflow_id = await asyncio.to_thread(task_workflow_id, task)
     if workflow_id is None:
         return None
+    return await _load_task_workflow(deps, task, workflow_id)
+
+
+async def _load_task_workflow(deps: FireDeps, task: ScheduledTask, workflow_id: str) -> Workflow:
+    """Authorize the saved workflow at the point its contents are needed."""
     if not workflows_enabled(deps.app_state):
         raise _CannotLaunchScheduledFire(
             "this automation runs a saved workflow, but workflows are disabled on this server",
@@ -1315,6 +1322,8 @@ async def _start_workflow_run(
     :raises _CannotLaunchScheduledFire: With ``workflow_plan_failed``, whose message
         leaves out the storage error, which can carry SQL; the server log keeps it.
     """
+    # Host reconnects and session preparation may outlive a workflow grant.
+    workflow = await _load_task_workflow(deps, task, workflow.id)
     try:
         await initialize_workflow_plan(
             deps.conversation_store, conv, workflow, user_id=task.user_id
@@ -1985,11 +1994,11 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
     return replace(task, host_id=host_id, workspace=workspace)
 
 
-def _online_owner_host(deps: FireDeps, task: ScheduledTask) -> str | None:
-    """Find the owner's most recently active eligible connection on this replica."""
+def _online_owner_hosts(deps: FireDeps, task: ScheduledTask) -> list[str]:
+    """Snapshot eligible live candidates in activity order on this replica."""
     registry = deps.host_registry
     if registry is None:
-        return None
+        return []
     owner = task.user_id or RESERVED_USER_LOCAL
     connections = ((host_id, registry.get(host_id)) for host_id in registry.online_host_ids())
     eligible = (
@@ -2000,8 +2009,12 @@ def _online_owner_host(deps: FireDeps, task: ScheduledTask) -> str | None:
         and (task.user_id is None or conn.account_generation == task.account_generation)
         and not conn.registered_with_managed_token
     )
-    chosen = max(eligible, key=lambda candidate: candidate[1].last_frame_at, default=None)
-    return chosen[0] if chosen is not None else None
+    return [
+        host_id
+        for host_id, _ in sorted(
+            eligible, key=lambda candidate: candidate[1].last_frame_at, reverse=True
+        )
+    ]
 
 
 async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> None:
@@ -2014,7 +2027,7 @@ async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> None:
     def online() -> bool:
         if task.host_id is not None:
             return registry.get(task.host_id) is not None
-        return _online_owner_host(deps, task) is not None
+        return bool(_online_owner_hosts(deps, task))
 
     # The normal resolution and preflight already authorize an online host.
     if online():
@@ -2059,8 +2072,8 @@ async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> None:
 async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
     """Pick the owner's most-recently-active online host for an unpinned task.
 
-    Discovery uses this replica's live connections. Only the selected host
-    is read from the store, by its unique key, before any host RPC.
+    Discovery uses this replica's live connections. Each candidate is checked
+    once by its unique key, so refusals cannot restart an unbounded search.
 
     Server-managed sandbox hosts (``sandbox_provider`` set) are skipped: they
     are launch targets the server creates on demand, not machines a
@@ -2074,10 +2087,14 @@ async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
             "connected host registry/store is not configured",
             error_code="host_registry_unavailable",
         )
-    host_id = _online_owner_host(deps, task)
-    if host_id is not None:
-        await _authorize_pinned_host(deps, task, host_id)
-        return host_id
+    for host_id in _online_owner_hosts(deps, task):
+        try:
+            await _authorize_pinned_host(deps, task, host_id)
+        except _CannotLaunchScheduledFire as exc:
+            _logger.debug("scheduled fire: task %s skips host %s: %s", task.id, host_id, exc)
+            continue
+        if deps.host_registry.get(host_id) is not None:
+            return host_id
     raise _CannotLaunchScheduledFire(
         "no online host is available for the scheduled task owner",
         error_code="no_online_host",
