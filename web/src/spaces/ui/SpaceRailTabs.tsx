@@ -17,6 +17,7 @@ import { isTempConvId } from "@/lib/tempConversationId";
 import {
   SPACE_FULL_SCREEN_PARAM,
   clearSpaceRailRequest,
+  endSpaceOpening,
   spaceCount,
   noteSpaceFullScreenUnavailable,
   requestSpaceRailTab,
@@ -557,6 +558,9 @@ export function useSpaceRailTabState(
       : showing && onTab && (!requested.maximize || attemptsRef.current.maximized);
     if (attemptsRef.current.count >= MAX_SHOW_ATTEMPTS) {
       clearSpaceRailRequest();
+      // The space never came up here, so the opening screen (if one is showing) gives way.
+      const requestedSpace = spaceIdFromRailKey(requested.key);
+      if (requestedSpace !== null) endSpaceOpening(requestedSpace);
       return undefined;
     }
     if (shown) {
@@ -662,6 +666,7 @@ export function useSpaceRailTabState(
         })
         .catch(() => {
           if (useSpaceRailRequest.getState().requested === request) clearSpaceRailRequest();
+          endSpaceOpening(urlSpace);
           if (navigationRef.current === marker)
             toast.error("This space can't be shown in this session");
         });
@@ -1011,10 +1016,17 @@ function SpaceNewSessionPane({
   onDeleted: () => void;
 }) {
   const space = useSpace(spaceId, { watch: true });
+  // A space that is gone or no longer readable shows its notice, not a frame, so an opening screen
+  // waiting on the frame gives way (see `beginSpaceOpening`).
+  const unavailable =
+    space.isError && (space.data === undefined || isSpaceUnavailable(space.error));
+  useEffect(() => {
+    if (unavailable) endSpaceOpening(spaceId);
+  }, [unavailable, spaceId]);
   if (space.isPending) return null;
   // A poll that fails for a while (the network, the server restarting) keeps the space running
   // on what was loaded; only a space that is gone or no longer readable gives way.
-  if (space.isError && (space.data === undefined || isSpaceUnavailable(space.error))) {
+  if (unavailable) {
     return (
       <SpaceUnavailable
         className="m-3"

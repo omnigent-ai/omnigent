@@ -147,7 +147,11 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
         label={searchLabel}
         factory={projectId !== null}
         onQueryChange={(query) => {
-          if (projectId !== null && query.trim() !== "" && searchParams.get("tab") === "summary") {
+          if (
+            projectId !== null &&
+            query.trim() !== "" &&
+            ["summary", "rules"].includes(searchParams.get("tab") ?? "")
+          ) {
             const next = new URLSearchParams(searchParams);
             next.delete("tab");
             replaceSearchParams(next);

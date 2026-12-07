@@ -2,7 +2,7 @@
 // project, and the owner's way into each role's session.
 // Controls follow the caller's level; anything the server refuses shows inline.
 
-import { useState, type FormEvent, type ReactNode } from "react";
+import { useState, type FormEvent, type ReactNode, type Ref } from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { PlusIcon, UsersIcon } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
@@ -76,15 +76,21 @@ export function FactoryTeamButton({
   projectId,
   projectName,
   access,
+  buttonRef,
+  initialSelection,
+  onClosed,
 }: {
   projectId: string;
   projectName: string;
   access: TeamAccess;
+  buttonRef?: Ref<HTMLButtonElement>;
+  initialSelection?: string;
+  onClosed?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   return (
     <>
-      <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+      <Button ref={buttonRef} size="sm" variant="outline" onClick={() => setOpen(true)}>
         <UsersIcon /> Team
       </Button>
       {open && (
@@ -92,7 +98,11 @@ export function FactoryTeamButton({
           projectId={projectId}
           projectName={projectName}
           access={access}
-          onClose={() => setOpen(false)}
+          initialSelection={initialSelection}
+          onClose={() => {
+            setOpen(false);
+            onClosed?.();
+          }}
         />
       )}
     </>
@@ -104,18 +114,20 @@ export function FactoryTeamDialog({
   projectName,
   access,
   onClose,
+  initialSelection,
 }: {
   projectId: string;
   projectName: string;
   access: TeamAccess;
   onClose: () => void;
+  initialSelection?: string;
 }) {
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
     queryFn: () => listIdentities(projectId),
   });
   // The new-role form, or an identity's id.
-  const [selected, setSelected] = useState<string>(LEAD_IDENTITY_ID);
+  const [selected, setSelected] = useState<string>(initialSelection ?? LEAD_IDENTITY_ID);
   const all = identities.data?.data ?? [];
   const lead = all.find((identity) => identity.is_lead);
   const agentSelectionSupported =
