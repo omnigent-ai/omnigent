@@ -2083,9 +2083,103 @@ Next up, shipped work, the other sessions, Done recently, the scan status, Resca
 and the guide are the kit's: do not draw them again.
 -->`;
 
-const PLAIN_VIEW = `${WHERE_WAS_I_VIEW_START}
-<style id="radar-view-style"></style>
-<script id="radar-view">Radar.view(Radar.plainView);</script>
+// The default look: every open change on one shared timeline, each at its current step. A change
+// whose step the timeline has no row for goes on the first step of its stage, so none drops off.
+// The kit falls back to its plain view if this throws.
+const DEFAULT_VIEW = `${WHERE_WAS_I_VIEW_START}
+<style id="radar-view-style">
+.tl{position:relative;padding:4px 0 4px 0;overflow-wrap:anywhere}
+.tl-stage{font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:12px 0 4px;padding-left:22px}
+.tl-row{display:grid;grid-template-columns:22px minmax(0,1fr);min-height:26px}
+.tl-rail{position:relative}
+.tl-rail:before{content:"";position:absolute;left:9px;top:0;bottom:0;width:2px;background:var(--line)}
+.tl-rail i{position:absolute;left:5px;top:8px;width:10px;height:10px;border-radius:50%;background:var(--surface);border:2px solid var(--line)}
+.tl-row.has .tl-rail i{border-color:var(--accent);background:var(--accent)}
+.tl-body{min-width:0}
+.tl-label{font-size:12px;color:var(--muted);padding:5px 0 3px}
+.tl-row.has .tl-label{color:var(--text);font-weight:600}
+.tl-chips{display:flex;flex-direction:column;gap:6px;padding:2px 0 6px;min-width:0}
+.tl-item{min-width:0}
+.tl-chip{display:block;width:100%;min-width:0;text-align:left;border:1px solid var(--line);border-left-width:4px;border-radius:6px;padding:5px 8px;background:var(--surface);color:var(--text);cursor:pointer}
+.tl-chip:hover:not(:disabled){border-color:var(--accent)}
+.tl-chip:disabled{cursor:default}
+.tl-chip b{display:block;font-size:12.5px;color:var(--text)}
+.tl-chip span{display:block;font-size:11.5px;color:var(--muted);margin-top:1px}
+.tl-chip em{font-style:normal;font-size:10.5px;font-weight:600}
+.tl-sessions{display:flex;flex-wrap:wrap;gap:2px 12px;padding:3px 0 0 10px;font-size:12.5px;min-width:0}
+.tl-session{display:inline-flex;flex-wrap:wrap;align-items:baseline;gap:0 6px;max-width:100%;min-width:0}
+.tl-empty{color:var(--muted);font-size:12px;padding:8px 0}
+</style>
+<script id="radar-view">
+Radar.view({
+  name: 'One timeline',
+  render: function (root, model, kit) {
+    var el = kit.el;
+    var STEPS = [
+      ['pre_pr','commit','Commit and push'],['pre_pr','open_pr','Open PR'],
+      ['post_pr','request_review','Request review'],['post_pr','address_review','Address review'],
+      ['post_pr','approval','Approval'],['post_pr','ci','Pass CI'],['post_pr','conflicts','Resolve conflicts'],
+      ['post_pr','merge_deps','Merge dependencies'],['post_pr','merge','Merge'],
+      ['post_merge','binary_rollout','Roll out binary'],['post_merge','flag_rollout','Ramp flag'],['post_merge','rollout_deps','Roll out dependencies'],
+      ['post_rollout','metrics','Check metrics'],['post_rollout','impact','Impact report']
+    ];
+    // Null-prototype tables: a step ID from a session's own track can be any text, "constructor" included.
+    var known = Object.create(null);
+    var firstOfStage = Object.create(null);
+    STEPS.forEach(function (s) {
+      known[s[1]] = true;
+      if (!firstOfStage[s[0]]) firstOfStage[s[0]] = s[1];
+    });
+    // The row a change sits on: its current step when the timeline has one, else the first step of its stage.
+    function rowOf(task) {
+      var step = kit.currentStep(task);
+      if (step && known[step.id]) return step.id;
+      var stage = step && firstOfStage[step.stage] ? step.stage : task.stage;
+      return firstOfStage[stage] || 'commit';
+    }
+    if (!model.open.length) { root.replaceChildren(el('div', { class: 'tl-empty', text: 'No changes in flight.' })); return; }
+    var at = Object.create(null);
+    kit.ordered(model.open).forEach(function (task) {
+      var id = rowOf(task);
+      (at[id] = at[id] || []).push(task);
+    });
+    var rows = [];
+    var lastStage = null;
+    STEPS.forEach(function (s) {
+      if (s[0] !== lastStage) { rows.push({ key: 'stage-' + s[0], stage: s[0] }); lastStage = s[0]; }
+      rows.push({ key: 'step-' + s[1], step: s, tasks: at[s[1]] || [] });
+    });
+    var box = root.firstChild && root.firstChild.classList && root.firstChild.classList.contains('tl') ? root.firstChild : el('div', { class: 'tl' });
+    if (box.parentNode !== root) root.replaceChildren(box);
+    kit.keyed(box, rows, function (r) { return r.key; }, function (r) {
+      if (r.stage) return el('div', { class: 'tl-stage', text: kit.stageLabel(r.stage) });
+      var chips = r.tasks.map(function (task) {
+        var sessions = kit.sessionsOf(task);
+        var first = sessions[0];
+        var color = kit.stateColor(task.state);
+        var summary = task.waiting_on ? 'Waiting on ' + task.waiting_on : (task.summary || '');
+        return el('div', { class: 'tl-item' }, [
+          el('button', { type: 'button', class: 'tl-chip', disabled: !first, style: 'border-left-color:' + color, 'data-omnigent-ref': kit.ref('tasks/' + task.id), 'data-omnigent-label': task.title, on: { click: function () { if (first) kit.openSession(first.id); } } }, [
+            el('b', { text: task.title }),
+            el('em', { text: kit.stateLabel(task.state), style: 'color:' + color }),
+            summary ? el('span', { text: kit.plain(summary) }) : null
+          ]),
+          sessions.length ? el('div', { class: 'tl-sessions' }, sessions.map(function (session) {
+            return el('span', { class: 'tl-session' }, [kit.sessionLink(session), kit.answerButton(session.id)]);
+          })) : null
+        ]);
+      });
+      return el('div', { class: 'tl-row' + (chips.length ? ' has' : '') }, [
+        el('div', { class: 'tl-rail' }, [el('i')]),
+        el('div', { class: 'tl-body' }, [
+          el('div', { class: 'tl-label', text: r.step[2] }),
+          chips.length ? el('div', { class: 'tl-chips' }, chips) : null
+        ])
+      ]);
+    });
+  }
+});
+</script>
 ${WHERE_WAS_I_VIEW_END}`;
 
 export const WHERE_WAS_I_HTML = `<!DOCTYPE html>
@@ -2100,7 +2194,7 @@ export const WHERE_WAS_I_HTML = `<!DOCTYPE html>
 ${KIT_BODY}
 <script id="radar-kit">${KIT_SCRIPT}</script>
 ${VIEW_API}
-${PLAIN_VIEW}
+${DEFAULT_VIEW}
 <script id="radar-start">Radar.start();</script>
 </body>
 </html>
