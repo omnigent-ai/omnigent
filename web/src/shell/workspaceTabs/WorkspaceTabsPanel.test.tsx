@@ -2971,7 +2971,8 @@ describe("a tab shown as a pane", () => {
       const opened = store.openRecent(newId, placeIdentity({ kind: "files" })!);
       shownId = opened.ok ? opened.tabId : "";
     });
-    if (files === "open") expect(shownId).toBe(filesId);
+    // Picked on the New tab, Files is a fresh tab; a Recent row stands for the open one.
+    if (files === "open") expect(shownId).toBe(how === "chosen on the New tab" ? newId : filesId);
     expect(shownId).not.toBe("");
     // The pane shows the tab its New tab became.
     await waitFor(() =>

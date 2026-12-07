@@ -896,6 +896,7 @@ describe("Factory project home gate", () => {
   it.each([
     "/projects/Payments",
     "/projects/Payments?view=files",
+    "/projects/Payments?tab=summary&section=spend",
     `/projects/Payments?view=files&ticket=${TICKET_ID}`,
   ])(
     "keeps the sessions board and makes no Factory request while the flag is off: %s",
@@ -1129,11 +1130,12 @@ describe("Factory project spend", () => {
   it.each([false, undefined])(
     "does not request or display spend when beta availability is %s",
     async (betaAvailable) => {
+      // A direct Summary link must not bypass beta gating for snapshot allocation reads.
       const recorded = serve({ owned: true, level: LEVEL_MANAGE, betaAvailable });
-      renderHome(true);
+      renderHome(true, "/projects/Payments?tab=summary&section=spend");
       await screen.findByTestId("factory-ticket-board");
       expect(recorded.some(({ path }) => path.includes("/factory/beta/"))).toBe(false);
-      expect(screen.queryByText(/spend/i)).toBeNull();
+      expect(screen.queryByText(/Approximate spend|Spend breakdown/i)).toBeNull();
       expect(recorded.some(({ path }) => path.includes("/telemetry"))).toBe(false);
       expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull();
       expect(screen.queryByRole("button", { name: "KPI values · Beta" })).toBeNull();
@@ -2273,7 +2275,13 @@ describe("Factory Summary navigation", () => {
     board.scrollLeft = 120;
     const reads = () =>
       recorded.filter(({ path }) =>
-        [valuesPath, prsPath, statsPath, telemetryPath].some((prefix) => path.startsWith(prefix)),
+        [
+          valuesPath,
+          prsPath,
+          statsPath,
+          telemetryPath,
+          `/v1/projects/${PROJECT_ID}/factory/beta/spend/attribution`,
+        ].some((prefix) => path.startsWith(prefix)),
       );
     expect(reads()).toEqual([]);
     fireEvent.click(summary);
