@@ -6354,7 +6354,11 @@ describe("Pinned final result", () => {
           expect(client.getQueryData(["factory", "session-readable", "author-session"])).toBe(true),
         );
         fireEvent.click(await within(pin).findByRole("button", { name: "Implementation" }));
-        expect(screen.getByTestId("location")).toHaveTextContent("/c/author-session?file=login.py");
+        await waitFor(() =>
+          expect(screen.getByTestId("location")).toHaveTextContent(
+            "/c/author-session?file=login.py",
+          ),
+        );
         fireEvent.click(screen.getByRole("button", { name: "Back once" }));
         const returned = await screen.findByRole("region", { name: "Final update" });
         authorStatus = 404;
@@ -6363,8 +6367,15 @@ describe("Pinned final result", () => {
             queryKey: ["factory", "session-readable", "author-session"],
           });
         });
+        await waitFor(() =>
+          expect(client.getQueryData(["factory", "session-readable", "author-session"])).toBe(
+            false,
+          ),
+        );
         fireEvent.click(await within(returned).findByRole("button", { name: "Implementation" }));
-        expect(screen.getByTestId("location")).toHaveTextContent("/c/lead-1?file=login.py");
+        await waitFor(() =>
+          expect(screen.getByTestId("location")).toHaveTextContent("/c/lead-1?file=login.py"),
+        );
         return;
       }
       fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
