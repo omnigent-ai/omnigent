@@ -105,6 +105,7 @@ def settings_view(
         # This server filters tickets; ticket_filter_groups names the fields it compares
         # exactly here, which leaves out owner on MySQL until that column is exact.
         "ticket_filters": True,
+        "ticket_action_filters": {"needs": ["you", "input"], "unknown_counts": True},
         "ticket_filter_groups": list(filter_groups()),
     }
     if error := rules.error:

@@ -1355,6 +1355,254 @@ async def test_public_gitlab_pipeline_summary_and_retry_grid(
         assert (await call("GET", ticket + "/pull-requests/status"))["data"] == data
 
 
+@pytest.mark.parametrize("encrypted", [False, True])
+async def test_board_action_filters_page_and_count_the_same_asks(
+    board: Any,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    encrypted: bool,
+) -> None:
+    """Guards caller-relative paging and clearing across real routes, lanes and ask events."""
+    from omnigent.db.db_models import SqlProjectTicket
+
+    if encrypted:
+        from omnigent.db import envelope
+        from tests.db.test_envelope import _BatchCipher
+
+        monkeypatch.setitem(envelope._ciphers, "factory", _BatchCipher())
+    call = board.request
+    endpoints = ("?", "/search?q=needle&", "/summary?", "/counts?group=owner&value=" + ALICE + "&")
+    for query in ("needs=input", "needs=you", "needs=input&owner=" + ALICE):
+        for endpoint in endpoints:
+            await call("GET", endpoint + query, user=AS_BOB, status=404)
+    _share(db_uri, board.project, LEVEL_EDIT)
+    asked = await call("POST", title="Old needle")
+    asked = await call(
+        "PATCH",
+        "/" + asked["id"],
+        add_labels=[{"key": "needs-human", "value": f"@{BOB} please answer"}],
+    )
+    second = await call(
+        "POST",
+        title="Second needle",
+        labels=[{"key": "needs-human", "value": f"@{BOB} another question"}],
+    )
+    other = await call("POST", title="New needle", user=AS_BOB)
+    with board.factory.tickets._engine.begin() as connection:
+        for index, row in enumerate((asked, second, other)):
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(
+                    SqlProjectTicket.project_id == board.project,
+                    SqlProjectTicket.id == row["id"],
+                )
+                .values(created_at=1000 + index)
+            )
+    for query, user, ids in (
+        ("needs=input", AS_ALICE, [second["id"], asked["id"]]),
+        ("needs=you", AS_ALICE, []),
+        ("needs=you", AS_BOB, [second["id"], asked["id"]]),
+        ("needs=input&owner=" + ALICE, AS_ALICE, [second["id"], asked["id"]]),
+        ("needs=you&owner=" + ALICE, AS_BOB, [second["id"], asked["id"]]),
+        ("needs=you&owner=" + BOB, AS_BOB, []),
+    ):
+        endpoints_for_query = ("?", "/search?q=needle&")
+        if "&owner=" not in query:
+            endpoints_for_query += ("?owner=" + ALICE + "&",)
+        for endpoint in endpoints_for_query:
+            expected = ids
+            page = await call("GET", endpoint + query + "&limit=1", user=user)
+            found = [row["id"] for row in page["data"]]
+            cursor = page["next_cursor"]
+            if len(expected) > 1:
+                assert cursor
+                for changed, viewer in (
+                    (endpoint + query + "&stage_id=review", user),
+                    (endpoint + "needs=input&owner=" + BOB, user),
+                    (endpoint + query, AS_BOB if user == AS_ALICE else AS_ALICE),
+                    (
+                        ("?" if endpoint.startswith("/search") else "/search?q=needle&") + query,
+                        user,
+                    ),
+                ):
+                    await call("GET", changed + "&after=" + cursor, user=viewer, status=400)
+                page = await call("GET", endpoint + query + "&limit=1&after=" + cursor, user=user)
+                found += [row["id"] for row in page["data"]]
+                assert page["next_cursor"] is None
+            assert found == expected
+        total = await call("GET", "/summary?" + query, user=user)
+        assert total["stages"][0]["count"] == len(ids)
+        assert total["stages"][0]["complete"] is True
+        grouped = await call("GET", "/counts?group=owner&value=" + ALICE + "&" + query, user=user)
+        expected_count = 0 if ids == [other["id"]] else len(ids)
+        assert grouped["lanes"][0]["stages"][0] == {
+            "id": "open",
+            "count": expected_count,
+            "more": False,
+            "complete": True,
+        }
+    await call("POST", "/" + asked["id"] + "/comments", user=AS_BOB, text="Answered")
+    assert [row["id"] for row in (await call("GET", "?needs=input"))["data"]] == [second["id"]]
+    # Exact owner matching excludes an unowned ticket even when its requester is the viewer.
+    with board.factory.tickets._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicket)
+            .where(
+                SqlProjectTicket.project_id == board.project,
+                SqlProjectTicket.id == second["id"],
+            )
+            .values(owner_id=BOB)
+        )
+        connection.execute(
+            sa.update(SqlProjectTicket)
+            .where(
+                SqlProjectTicket.project_id == board.project,
+                SqlProjectTicket.id == other["id"],
+            )
+            .values(owner_id=None)
+        )
+    assert [row["id"] for row in (await call("GET", "?owner=" + ALICE))["data"]] == [asked["id"]]
+    for endpoint in ("?", "/search?q=needle&"):
+        assert [
+            row["id"]
+            for row in (await call("GET", endpoint + "owner=" + BOB, user=AS_BOB))["data"]
+        ] == [second["id"]]
+    assert [row["id"] for row in (await call("GET", "?owner="))["data"]] == [other["id"]]
+    assert (await call("GET", "/summary?owner=" + BOB))["stages"][0]["count"] == 1
+    agent_ask = await call(
+        "POST",
+        title="Agent needle",
+        user=_from_agent(db_uri, ALICE),
+        labels=[{"key": "needs-human", "value": "Please answer"}],
+    )
+    assert [row["id"] for row in (await call("GET", "?needs=you"))["data"]] == [agent_ask["id"]]
+    assert board.factory._stores["usage_delivery"].flush()
+    board.factory.settings.update(board.project, actor_user_id=ALICE, changes={"enabled": False})
+    for query in ("needs=input", "needs=you", "needs=input&owner=" + ALICE):
+        for endpoint in endpoints:
+            with recorded_statements(db_uri) as statements:
+                await call("GET", endpoint + query, status=404)
+            assert not any("FROM project_tickets" in sql for sql in statements)
+
+
+@pytest.mark.parametrize(
+    "query,matches,candidates,racing",
+    [
+        (query, matches, candidates, False)
+        for query in ("needs=input", "needs=you", "needs=input&owner=" + ALICE)
+        for matches, candidates in ((99, 99), (100, 100), (101, 101), (100, 600), (100, 601))
+    ]
+    + [pytest.param("needs=input&owner=" + ALICE, 100, 600, True, id="owner-moves-between-reads")],
+)
+async def test_board_action_filter_totals_are_proved_within_one_budget(
+    board: Any,
+    query: str,
+    matches: int,
+    candidates: int,
+    racing: bool,
+) -> None:
+    """Guards sparse-page and shared-budget counts; a hundred observed matches is not 100+."""
+    from omnigent.db.db_models import SqlProjectTicket
+
+    call = board.request
+    seed = await call("POST", title="Seed")
+    table = SqlProjectTicket.__table__
+    store = board.factory.tickets
+    # Clone a valid row to exercise real public bounds without hundreds of unrelated writes.
+    with store._engine.begin() as connection:
+        template = dict(
+            connection.execute(sa.select(table).where(table.c.id == seed["id"])).mappings().one()
+        )
+        connection.execute(sa.delete(table).where(table.c.id == seed["id"]))
+        rows = [
+            {
+                **template,
+                "id": uuid.uuid4().hex,
+                "created_at": candidates - index if candidates == 601 else index + 1,
+                "title": "Needle" if index < matches else "Other",
+                "requested_by": ALICE if index < matches else BOB,
+                "owner_id": ALICE,
+                "tags": [{"key": "needs-human", "value": "Legacy question"}]
+                if index < matches
+                else [],
+            }
+            for index in range(candidates)
+        ]
+        rows.append(
+            {
+                **template,
+                "id": uuid.uuid4().hex,
+                "owner_id": BOB,
+                "requested_by": BOB,
+            }
+        )
+        connection.execute(sa.insert(table), rows)
+    expected = {"count": min(matches, 100), "more": matches > 100, "complete": matches <= 100}
+    if candidates >= 600:
+        expected = {"count": None, "more": False, "complete": False}
+    for suffix in ("", "&q=needle"):
+        summary = await call("GET", "/summary?" + query + suffix)
+        assert {key: summary["stages"][0][key] for key in expected} == expected
+        grouped = await call(
+            "GET", "/counts?group=owner&value=" + ALICE + "&value=" + BOB + "&" + query + suffix
+        )
+        assert grouped["lanes"][0]["stages"][0] == {"id": "open", **expected}
+        if "&owner=" in query:
+            assert grouped["lanes"][1]["stages"][0] == {
+                "id": "open",
+                "count": 0,
+                "more": False,
+                "complete": True,
+            }
+        elif candidates >= 600:
+            assert grouped["lanes"][1]["stages"][0] == {"id": "open", **expected}
+    if racing:
+        # Real owner changes between the key and row reads must still spend the scan budget.
+        def move_selected(connection: Any, statement: Any, *_args: Any) -> None:
+            if not isinstance(statement, sa.sql.Select) or "project_tickets.id IN" not in str(
+                statement
+            ):
+                return
+            chosen = statement.compile().params["id_1"]
+            connection.execute(sa.update(table).where(table.c.id.in_(chosen)).values(owner_id=BOB))
+
+        sa.event.listen(store._engine, "before_execute", move_selected)
+        try:
+            page = await call("GET", "?" + query + "&limit=100")
+        finally:
+            sa.event.remove(store._engine, "before_execute", move_selected)
+        assert page["data"] == [] and page["next_cursor"]
+        resumed = await call("GET", "?" + query + "&limit=100&after=" + page["next_cursor"])
+        assert {row["id"] for row in resumed["data"]} == {row["id"] for row in rows[:matches]}
+        return
+    if candidates >= 600:
+        for endpoint in ("?", "/search?q=needle&", "?owner=" + ALICE + "&"):
+            page = await call("GET", endpoint + query + "&limit=100")
+            assert page["next_cursor"]
+            found = [row["id"] for row in page["data"]]
+            if candidates == 600:
+                assert found == []
+            else:
+                assert len(found) == matches
+            for _ in range(2):
+                page = await call(
+                    "GET", endpoint + query + "&limit=100&after=" + page["next_cursor"]
+                )
+                found += [row["id"] for row in page["data"]]
+                if page["next_cursor"] is None:
+                    break
+            assert set(found) == {row["id"] for row in rows[:matches]}
+            assert len(found) == matches and page["next_cursor"] is None
+    assert (await call("GET", "/summary"))["stages"][0] == {
+        "id": "open",
+        "name": "Open",
+        "is_complete": False,
+        "outcome": None,
+        "count": min(candidates + 1, 500),
+        "more": candidates + 1 > 500,
+    }
+
+
 @pytest.mark.parametrize(
     ("case", "state"),
     [
