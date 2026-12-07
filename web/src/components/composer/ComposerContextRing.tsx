@@ -1,4 +1,5 @@
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { useFlyoutBoundary } from "@/hooks/useFlyoutBoundary";
 import { formatTokenCount } from "@/lib/formatCost";
 import { cn } from "@/lib/utils";
 
@@ -38,6 +39,7 @@ export function ComposerContextRing({
   tokensUsed: number | null;
   className?: string;
 }) {
+  const [setTrigger, tooltipBoundary] = useFlyoutBoundary<HTMLButtonElement>();
   const usedPct = contextUsedPercent(contextWindow, tokensUsed);
   if (contextWindow == null || tokensUsed == null || usedPct === null) return null;
 
@@ -49,6 +51,7 @@ export function ComposerContextRing({
     <Tooltip>
       <TooltipTrigger asChild>
         <button
+          ref={setTrigger}
           type="button"
           data-testid="composer-context-ring"
           className={cn(
@@ -77,7 +80,11 @@ export function ComposerContextRing({
           </svg>
         </button>
       </TooltipTrigger>
-      <TooltipContent side="top" className="flex-col items-start gap-0 px-3 py-2 text-left text-sm">
+      <TooltipContent
+        side="top"
+        collisionBoundary={tooltipBoundary}
+        className="flex-col items-start gap-0 px-3 py-2 text-left text-sm"
+      >
         <p className="tabular-nums text-ui leading-tight">{usedPct}% context used</p>
         <p className="tabular-nums text-neutral-400 leading-tight dark:text-muted-foreground">
           {formatTokenCount(tokensUsed)} / {formatTokenCount(contextWindow)} tokens
