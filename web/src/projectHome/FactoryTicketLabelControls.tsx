@@ -158,7 +158,7 @@ function CompactLabel({
 }) {
   const text =
     label.key === NEEDS_HUMAN_LABEL
-      ? needsChip(ask, viewerId).text
+      ? `${needsChip(ask, viewerId).text}${label.value ? `: ${label.value}` : ""}`
       : `${label.key}${label.value ? `: ${label.value}` : ""}${label.retired ? " (retired)" : ""}`;
   const Icon =
     label.key === NEEDS_HUMAN_LABEL

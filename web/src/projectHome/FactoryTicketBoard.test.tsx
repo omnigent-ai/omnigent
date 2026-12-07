@@ -4565,7 +4565,10 @@ describe("Factory board retained state", () => {
   });
 
   it("keeps compact card labels readable and tooltips separate from ticket actions", async () => {
-    const labels = [{ key: "priority", value: "Check the redirect before the next release" }];
+    const labels = [
+      { key: "priority", value: "Check the redirect before the next release" },
+      { key: "needs-human", value: "Choose a release window" },
+    ];
     serve({
       owned: true,
       level: LEVEL_EDIT,
@@ -4579,6 +4582,7 @@ describe("Factory board retained state", () => {
     renderHome(true);
     const card = await screen.findByRole("link", { name: /Fix the login redirect/ });
     expect(card).toHaveAccessibleName(/1 comment/);
+    expect(card).toHaveAccessibleName(/Needs a person: Choose a release window/);
     const label = within(card).getByRole("img", {
       name: "priority: Check the redirect before the next release",
     });
@@ -5266,21 +5270,24 @@ describe("Factory board controls", () => {
     });
   }
 
-  it("keeps end lanes open when Finished opens on a narrow board, with its fold control", async () => {
-    serveTwoEnds();
-    const width = narrowBoard();
-    renderHome(true);
-    fireEvent.click(await screen.findByRole("button", { name: /^Finished/ }));
-    const merged = await screen.findByRole("region", { name: "Merged" });
-    expect(merged).not.toHaveAttribute("data-collapsed");
-    expect(screen.getByRole("region", { name: "Dropped" })).not.toHaveAttribute("data-collapsed");
-    // An active lane makes the room instead.
-    expect(screen.getByRole("region", { name: "Working" })).toHaveAttribute("data-collapsed");
-    await waitFor(() =>
-      expect(within(merged).getByRole("button", { name: "Fold finished stages" })).toHaveFocus(),
-    );
-    width.mockRestore();
-  });
+  it.each([800, 902])(
+    "keeps end lanes open when Finished opens on a narrow board (%ipx), with its fold control",
+    async (boardPx) => {
+      serveTwoEnds();
+      const width = narrowBoard(boardPx);
+      renderHome(true);
+      fireEvent.click(await screen.findByRole("button", { name: /^Finished/ }));
+      const merged = await screen.findByRole("region", { name: "Merged" });
+      expect(merged).not.toHaveAttribute("data-collapsed");
+      expect(screen.getByRole("region", { name: "Dropped" })).not.toHaveAttribute("data-collapsed");
+      // An active lane makes the room instead.
+      expect(screen.getByRole("region", { name: "Working" })).toHaveAttribute("data-collapsed");
+      await waitFor(() =>
+        expect(within(merged).getByRole("button", { name: "Fold finished stages" })).toHaveFocus(),
+      );
+      width.mockRestore();
+    },
+  );
 
   it.each([800, 532])(
     "doesn't collapse an active lane when a drag shows the end lanes, which take the drop (%ipx)",
