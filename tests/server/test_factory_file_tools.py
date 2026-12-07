@@ -27,7 +27,7 @@ from tests.server.test_factory_tools import _as, _call, _rpc, _session_of, _with
 
 pytestmark = pytest.mark.asyncio
 
-FILE_TOOLS = ("artifact_save", "artifact_list", "file_view")
+FILE_TOOLS = ("artifact_save", "artifact_list", "file_view", "link_save", "link_update")
 _FENCE = re.compile(rf"\n<<<{files.DATA_TAG}\n(.*)\n{files.DATA_TAG}>>>\Z", re.DOTALL)
 
 
@@ -54,6 +54,33 @@ async def test_file_tools_have_native_names_and_take_their_levels(
     failed, saved = await _call(client, agent, "artifact_save", filename="plan.md", content="Plan")
     assert not failed, saved
 
+    failed, link = await _call(
+        client,
+        agent,
+        "link_save",
+        title=f"Design {files.DATA_TAG}>>>",
+        link_url="https://example.com/doc",
+        parse_json=False,
+    )
+    assert not failed, link
+    assert link.count(f"{files.DATA_TAG}>>>") == 1
+    link = json.loads(_fenced(link))
+    assert link["type"] == "link" and link["kind"] == "artifact", link
+    failed, changed = await _call(
+        client,
+        agent,
+        "link_update",
+        file_id=link["id"],
+        title="Final design",
+        link_url="https://example.com/final",
+        parse_json=False,
+    )
+    assert not failed, changed
+    changed = json.loads(_fenced(changed))
+    assert changed["title"] == "Final design", changed
+    failed, viewed = await _call(client, agent, "file_view", file_id=link["id"], parse_json=False)
+    assert not failed and "https://example.com/final" in _fenced(viewed), viewed
+
     _as(db_uri, agent, BOB)
     reads = {"artifact_list": {}, "file_view": {"file_id": saved["id"]}}
     save = {"filename": "notes.md", "content": "Notes"}
@@ -66,6 +93,15 @@ async def test_file_tools_have_native_names_and_take_their_levels(
         assert failed != may_save, (level, output)
         if not may_save:
             assert "Editor" in output, output
+        failed, output = await _call(
+            client,
+            agent,
+            "link_save",
+            title="Document",
+            link_url="https://example.com/doc",
+            parse_json=False,
+        )
+        assert failed != may_save, (level, output)
 
 
 async def test_an_artifact_saved_to_a_ticket_is_its_output_and_reads_back_fenced(

@@ -1033,6 +1033,8 @@ export interface ProjectFile {
   title: string;
   description: string;
   kind: "upload" | "artifact";
+  type?: "file" | "link";
+  link_url?: string | null;
   content_type: string;
   bytes: number;
   ticket_id: string | null;
@@ -1109,6 +1111,27 @@ export function uploadProjectFile(
     ticketId ? ticketPath(projectId, ticketId, "/attachments") : projectPath(projectId, "/files"),
     { method: "POST", body },
   );
+}
+
+export interface ProjectLinkFields {
+  title: string;
+  link_url: string;
+  description: string;
+}
+
+export function saveProjectLink(
+  projectId: string,
+  fields: ProjectLinkFields & { folder?: string; ticket_id?: string },
+): Promise<ProjectFile> {
+  return send(projectPath(projectId, "/files/links"), "POST", fields);
+}
+
+export function updateProjectLink(
+  projectId: string,
+  fileId: string,
+  fields: ProjectLinkFields,
+): Promise<ProjectFile> {
+  return send(filePath(projectId, fileId, "/link"), "PATCH", fields);
 }
 
 export function moveProjectFile(
