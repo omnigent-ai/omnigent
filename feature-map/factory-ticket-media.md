@@ -53,3 +53,29 @@ create a ticket. Failed local selections survive panel navigation in the same
 window/query client; after a full reload they must be selected again. Completed
 uploads remain recoverable as saved draft links. Shared chat upload policy and
 Factory activation are unchanged.
+
+## Completed-ticket final update
+
+Open a completed ticket to read its latest final update directly below the
+description. It includes the full Markdown, timestamp and authenticated project
+images or videos. File links use the author's readable session, falling back to
+the project's readable Lead session. The section does not answer an open question
+or clear an unsent draft.
+
+The pin belongs to the current completion: reopening hides it, and completing the
+ticket again requires a final update for that interval. Reclassifying a retained
+stage as active hides the pin; restoring identical completion settings restores
+the same result. The settings response and final-result read share the server's
+completion fingerprint, so old responses cannot restore a stale pin.
+
+A missing final is reported as absent. Truncated or unreadable history is reported
+as unavailable, since damaged activity may hide a reopening boundary. Temporary
+errors allow retry after the server's delay. Choose **Try again** in the Final
+update section to retry; a settings mismatch also refreshes project settings,
+while keeping the open question and drafts. Older settings responses without the
+fingerprint omit this optional section and keep the ordinary panel available.
+
+The pinned-result component journey in `FactoryTicketBoard.test.tsx` covers these
+states, author-session navigation, late responses, open questions and drafts.
+`test_pinned_result_read_grid` in `tests/factory/test_ticket_journeys.py` covers the
+bounded read, current completion interval, encrypted history and query budget.

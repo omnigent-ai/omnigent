@@ -526,6 +526,7 @@ function FactoryProjectHome({
                 projectId={projectId}
                 ticketId={ticketId}
                 stages={stages}
+                stageSettingsFingerprint={settings.data.stage_settings_fingerprint}
                 canEdit={canEditBoard(level)}
                 ownerHandoffsAvailable={settings.data.ticket_owner_handoffs === true}
                 permissionLevel={level}

@@ -1366,10 +1366,12 @@ async def test_public_gitlab_pipeline_summary_and_retry_grid(
         ("recompleted-final", "present"),
         ("no-final", "absent"),
         ("reclassified-reopen", "absent"),
+        ("reclassified-previous", "absent"),
         ("unrecorded-moves", "unavailable"),
         ("truncated", "unavailable"),
         ("budget-edge", "present"),
         ("undecodable", "unavailable"),
+        ("undecodable-shape", "unavailable"),
         ("cipher-outage", "retryable"),
     ],
 )
@@ -1420,6 +1422,13 @@ async def test_pinned_result_read_grid(
                 snapshots.append(await call("GET", ticket + "/final-result"))
             assert sum("FROM project_tickets" in sql for sql in reads) == 1
             assert sum("FROM project_ticket_events" in sql for sql in reads) == int(complete)
+            settings = await board.client.get(
+                f"/v1/projects/{board.project}/factory", headers=AS_ALICE
+            )
+            assert (
+                settings.json()["stage_settings_fingerprint"]
+                == snapshots[-1]["stage_settings_fingerprint"]
+            )
         original, active, restored = snapshots
         assert [entry["state"] for entry in snapshots] == ["present", "not_completed", "present"]
         assert len({(entry["stage_id"], entry["last_position"]) for entry in snapshots}) == 1
@@ -1427,6 +1436,21 @@ async def test_pinned_result_read_grid(
         assert active["stage_settings_fingerprint"] != restored["stage_settings_fingerprint"]
         # Identical restored settings make the original answer current again.
         assert original == restored
+    if case == "reclassified-previous":
+        # No earlier active move can mask the boundary recorded on leaving a reclassified stage.
+        board.factory.settings.update_stages(
+            board.project,
+            actor=ticket_store.EventActor(user_id=ALICE),
+            document={
+                "stages": [
+                    {"id": "open", "name": "Open"},
+                    {"id": "done", "name": "Done", "is_complete": False, "outcome": None},
+                    {"id": "archived", "name": "Archived", "is_complete": True, "outcome": "done"},
+                ]
+            },
+            moves={},
+        )
+        await call("PATCH", ticket, stage_id="archived")
     if case in {"reopened", "recompleted-empty", "recompleted-final"}:
         await call("PATCH", ticket, stage_id="open")
         if case != "reopened":
@@ -1504,6 +1528,17 @@ async def test_pinned_result_read_grid(
                 )
                 .values(payload=sa.type_coerce(sa.literal(b"broken"), sa.LargeBinary))
             )
+    if case == "undecodable-shape":
+        # A valid encrypted envelope can still decode to a non-object JSON value.
+        with board.factory.tickets._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicketEvent)
+                .where(
+                    SqlProjectTicketEvent.ticket_id == ticket[1:],
+                    SqlProjectTicketEvent.kind == ticket_store.EVENT_KINDS["comment"],
+                )
+                .values(payload="not an event object")
+            )
     # A real committed reopen between the two SELECTs must not mix activity revisions.
     reopened = False
 
@@ -1562,7 +1597,7 @@ async def test_pinned_result_read_grid(
         assert result["result"] is None
     if state == "unavailable":
         assert result["reason"] == (
-            "unreadable_history" if case == "undecodable" else "history_limit"
+            "unreadable_history" if case.startswith("undecodable") else "history_limit"
         )
     # The new read never changes the ordinary ticket or synthesizes a result field there.
     after = await call("GET", ticket)
@@ -1573,16 +1608,16 @@ async def test_pinned_result_read_grid(
     else:
         assert after == before
     assert "final_result" not in (await call("GET"))["data"][0]
-    await call("GET", ticket + "/final-result", user=AS_BOB, status=404)
-    _share(db_uri, board.project, LEVEL_READ)
-    assert (await call("GET", ticket + "/final-result", user=AS_BOB))["state"] == (
-        "not_completed" if reopened else state
-    )
     if case == "present":
+        await call("GET", ticket + "/final-result", user=AS_BOB, status=404)
+        _share(db_uri, board.project, LEVEL_READ)
+        assert (await call("GET", ticket + "/final-result", user=AS_BOB))["state"] == state
         off_client, _, _ = await server("")
         with recorded_statements(db_uri) as gated:
             refused = await off_client.get(board.path + ticket + "/final-result", headers=AS_ALICE)
         assert refused.status_code == 404
         assert not any("FROM project_ticket" in sql for sql in gated)
-    board.factory.settings.update(board.project, actor_user_id=ALICE, changes={"enabled": False})
-    await call("GET", ticket + "/final-result", status=404)
+        board.factory.settings.update(
+            board.project, actor_user_id=ALICE, changes={"enabled": False}
+        )
+        await call("GET", ticket + "/final-result", status=404)

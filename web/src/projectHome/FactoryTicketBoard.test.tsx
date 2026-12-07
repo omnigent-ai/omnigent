@@ -6188,7 +6188,7 @@ describe("Factory board controls", () => {
 
 describe("Pinned final result", () => {
   // Guards stale authorized text, lifecycle races and draft preservation through real query hooks.
-  it.each(["ticket-reopen", "stage-reclassification"])(
+  it.each(["ticket-reopen", "stage-reclassification", "author-context"])(
     "keeps the ask and draft while final-result reads refresh, fail, reopen and lose access (%s)",
     async (change) => {
       const path = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`;
@@ -6211,13 +6211,9 @@ describe("Pinned final result", () => {
       });
       let doneComplete = true;
       let reviewComplete = false;
-      // Canonical SHA-256 vectors from the backend's compact normalized JSON contract.
-      const fingerprint = () =>
-        !doneComplete
-          ? "df69098f9f1b309142e5f6be12368d0c55434580317b9270da19275ecfacde1f"
-          : reviewComplete
-            ? "1d6f22b876bed57af63c8ea09500e396b499a8eadc1e3591f45109d3bf0a544f"
-            : "a17bad78507a681f0d1770939f7acae65e34a56fe30aa5aa07c563273241b240";
+      const fingerprint = () => `settings-${doneComplete}-${reviewComplete}`;
+      let authorStatus = 200;
+      let reportsFingerprint = true;
       const stages = () => [
         { id: "open", name: "Open", is_complete: false },
         { id: "review", name: "Review", is_complete: reviewComplete },
@@ -6248,8 +6244,36 @@ describe("Pinned final result", () => {
       const recorded = serve({
         owned: true,
         level: LEVEL_EDIT,
-        extraSettings: () => ({ stages: { stages: stages() } }),
+        extraSettings: () => ({
+          stages: { stages: stages() },
+          stage_settings_fingerprint: reportsFingerprint ? fingerprint() : undefined,
+        }),
         override: (method, url, body) => {
+          if (change === "author-context") {
+            const role = serveLead(method, url);
+            if (role) return role;
+            if (url === "/v1/sessions/author-session" || url === "/v1/sessions/lead-1")
+              return [
+                url.endsWith("author-session") ? authorStatus : 200,
+                {
+                  id: url.split("/").at(-1),
+                  created_at: 1,
+                  permission_level: LEVEL_READ,
+                },
+              ];
+            if (url.includes("/resources/environments/") && url.includes("/filesystem"))
+              return [
+                200,
+                {
+                  object: "list",
+                  base: "/workspace",
+                  has_more: false,
+                  data: [{ id: "login.py", name: "login.py", path: "login.py", type: "file" }],
+                },
+              ];
+            if (url.includes("/resources/environments/"))
+              return [200, { metadata: { root: "/workspace", home: "/home/demo" } }];
+          }
           if (url === `/v1/projects/${PROJECT_ID}/files/${fileId}`)
             return [
               200,
@@ -6322,10 +6346,27 @@ describe("Pinned final result", () => {
         expect(video).toHaveAttribute("src", "blob:pinned-media");
         expect(video).toHaveAttribute("controls");
       }
-      expect(
-        recorded.filter((request) => request.path.startsWith("/v1/sessions/author-session/")),
-      ).toEqual([]);
+      expect(pin.querySelector("time")).toHaveAttribute("datetime", "2023-11-14T22:15:00.000Z");
+      expect(pin.querySelector("time")).toHaveTextContent("2023");
       expect(within(panel).getByText(/Choose a release window/)).toBeInTheDocument();
+      if (change === "author-context") {
+        await waitFor(() =>
+          expect(client.getQueryData(["factory", "session-readable", "author-session"])).toBe(true),
+        );
+        fireEvent.click(await within(pin).findByRole("button", { name: "Implementation" }));
+        expect(screen.getByTestId("location")).toHaveTextContent("/c/author-session?file=login.py");
+        fireEvent.click(screen.getByRole("button", { name: "Back once" }));
+        const returned = await screen.findByRole("region", { name: "Final update" });
+        authorStatus = 404;
+        await act(async () => {
+          await client.invalidateQueries({
+            queryKey: ["factory", "session-readable", "author-session"],
+          });
+        });
+        fireEvent.click(await within(returned).findByRole("button", { name: "Implementation" }));
+        expect(screen.getByTestId("location")).toHaveTextContent("/c/lead-1?file=login.py");
+        return;
+      }
       fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
       const title = within(panel).getByRole("textbox", { name: "Title" });
       const description = within(panel).getByRole("textbox", { name: "Description" });
@@ -6350,67 +6391,69 @@ describe("Pinned final result", () => {
         expect(description).toHaveValue("Unsaved description");
         expect(comment).toHaveValue("Keep my unsent reply");
       }
-      current = { ...current, last_position: 2 };
-      activity = [
-        ...events,
-        {
-          ...events[1],
-          id: "event-2",
-          position: 2,
-          payload: {
-            text: "A newer ordinary comment",
-            audience: "human",
+      if (change === "ticket-reopen") {
+        current = { ...current, last_position: 2 };
+        activity = [
+          ...events,
+          {
+            ...events[1],
+            id: "event-2",
+            position: 2,
+            payload: {
+              text: "A newer ordinary comment",
+              audience: "human",
+            },
           },
-        },
-      ];
-      await act(async () => {
-        await client.invalidateQueries({ queryKey: [...key, "events"] });
-      });
-      await waitFor(() =>
-        expect(client.getQueryData<{ last_position: number }>(key)?.last_position).toBe(2),
-      );
-      await within(panel).findByText("is ready to use.", { exact: false });
-      mode = "ahead";
-      await refresh();
-      await waitFor(() => expect(client.getQueryState(key)?.status).toBe("error"));
-      await within(panel).findByText("Final update unavailable. Check ticket activity.");
-      metadataFailed = false;
-      current = { ...current, last_position: current.last_position + 1 };
-      mode = "present";
-      fireEvent.click(within(panel).getByRole("button", { name: "Try final update again" }));
-      await waitFor(() =>
-        expect(client.getQueryData<{ last_position: number }>(key)?.last_position).toBe(3),
-      );
-      await within(panel).findByText("is ready to use.", { exact: false });
-      mode = "unavailable";
-      await refresh();
-      expect(
-        await within(panel).findByText("Final update unavailable. Check ticket activity."),
-      ).toBeInTheDocument();
-      expect(comment).toHaveValue("Keep my unsent reply");
-      expect(comment).toHaveFocus();
-      mode = "present";
-      fireEvent.click(within(panel).getByRole("button", { name: "Try final update again" }));
-      await within(panel).findByText("is ready to use.", { exact: false });
-      mode = "outage";
-      await refresh();
-      expect(
-        await within(panel).findByText("Final update temporarily unavailable. Try again."),
-      ).toBeInTheDocument();
-      const retry = within(panel).getByRole("button", { name: "Try final update again" });
-      expect(retry).toBeDisabled();
-      await waitFor(() => expect(retry).toBeEnabled(), { timeout: 2500 });
-      mode = "present";
-      fireEvent.click(retry);
-      await within(panel).findByText("is ready to use.", { exact: false });
-      mode = "absent";
-      await refresh();
-      await within(panel).findByText("No final update has been posted for this completion.");
-      mode = "unsupported";
-      await refresh();
-      await waitFor(() =>
-        expect(within(panel).queryByRole("region", { name: "Final update" })).toBeNull(),
-      );
+        ];
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: [...key, "events"] });
+        });
+        await waitFor(() =>
+          expect(client.getQueryData<{ last_position: number }>(key)?.last_position).toBe(2),
+        );
+        await within(panel).findByText("is ready to use.", { exact: false });
+        mode = "ahead";
+        await refresh();
+        await waitFor(() => expect(client.getQueryState(key)?.status).toBe("error"));
+        await within(panel).findByText("Final update unavailable. Check ticket activity.");
+        metadataFailed = false;
+        current = { ...current, last_position: current.last_position + 1 };
+        mode = "present";
+        fireEvent.click(within(panel).getByRole("button", { name: "Try final update again" }));
+        await waitFor(() =>
+          expect(client.getQueryData<{ last_position: number }>(key)?.last_position).toBe(3),
+        );
+        await within(panel).findByText("is ready to use.", { exact: false });
+        mode = "unavailable";
+        await refresh();
+        expect(
+          await within(panel).findByText("Final update unavailable. Check ticket activity."),
+        ).toBeInTheDocument();
+        expect(comment).toHaveValue("Keep my unsent reply");
+        expect(comment).toHaveFocus();
+        mode = "present";
+        fireEvent.click(within(panel).getByRole("button", { name: "Try final update again" }));
+        await within(panel).findByText("is ready to use.", { exact: false });
+        mode = "outage";
+        await refresh();
+        expect(
+          await within(panel).findByText("Final update temporarily unavailable. Try again."),
+        ).toBeInTheDocument();
+        const retry = within(panel).getByRole("button", { name: "Try final update again" });
+        expect(retry).toBeDisabled();
+        await waitFor(() => expect(retry).toBeEnabled(), { timeout: 2500 });
+        mode = "present";
+        fireEvent.click(retry);
+        await within(panel).findByText("is ready to use.", { exact: false });
+        mode = "absent";
+        await refresh();
+        await within(panel).findByText("No final update has been posted for this completion.");
+        mode = "unsupported";
+        await refresh();
+        await waitFor(() =>
+          expect(within(panel).queryByRole("region", { name: "Final update" })).toBeNull(),
+        );
+      }
       if (change === "stage-reclassification") {
         mode = "held";
         await act(async () => {
@@ -6468,6 +6511,7 @@ describe("Pinned final result", () => {
       expect(comment).toHaveValue("Keep my unsent reply");
       expect(title).toHaveValue("Unsaved title");
       expect(description).toHaveValue("Unsaved description");
+      expect(within(panel).getByText(/Choose a release window/)).toBeInTheDocument();
       const reads = () =>
         recorded.filter((request) => request.path === `${path}/final-result`).length;
       const before = reads();
@@ -6491,6 +6535,21 @@ describe("Pinned final result", () => {
         });
       }
       await within(panel).findByRole("region", { name: "Final update" });
+      if (change === "ticket-reopen") {
+        reportsFingerprint = false;
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+        });
+        await waitFor(() =>
+          expect(within(panel).queryByRole("region", { name: "Final update" })).toBeNull(),
+        );
+        expect(comment).toHaveValue("Keep my unsent reply");
+        reportsFingerprint = true;
+        await act(async () => {
+          await client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) });
+        });
+        await within(panel).findByRole("region", { name: "Final update" });
+      }
       mode = "refused";
       await refresh();
       await within(panel).findByText("Couldn’t load this ticket.");

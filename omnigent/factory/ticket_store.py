@@ -16,7 +16,7 @@ import logging
 import re
 import time
 import uuid
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Generic, TypeVar, cast
 
@@ -518,6 +518,8 @@ def _ticket(row: SqlProjectTicket) -> Ticket:
 
 
 def _event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> TicketEvent:
+    if not isinstance(row.payload, Mapping):
+        raise EnvelopeDecodeError("ticket event payload is not an object")
     return TicketEvent(
         workspace_id=row.workspace_id,
         project_id=row.project_id,
@@ -530,7 +532,7 @@ def _event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> TicketEve
             session_id=public_session_id(session_ids, row.session_id),
             agent_id=row.agent_id,
         ),
-        payload=dict(row.payload or {}),
+        payload=dict(row.payload),
         created_at=row.created_at,
         notification_state=row.notification_state,
     )
