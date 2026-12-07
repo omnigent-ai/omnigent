@@ -221,9 +221,12 @@ export function ProjectSharingSection({ projectId }: { projectId: string }) {
       )}
       <ul className="flex flex-col gap-1" data-testid="project-share-list">
         {owner && (
-          <li className="flex items-center justify-between text-sm">
+          <li className="flex h-7 items-center justify-between gap-2 text-sm">
             <span className="truncate">{owner}</span>
-            <span className="text-muted-foreground">Owner</span>
+            <span className="flex shrink-0 items-center gap-1">
+              <span className="text-muted-foreground">Owner</span>
+              {canInvite && <span aria-hidden className="size-7 shrink-0" />}
+            </span>
           </li>
         )}
         {members.map((share) => {
@@ -232,7 +235,7 @@ export function ProjectSharingSection({ projectId }: { projectId: string }) {
           return (
             <li
               key={share.user_id}
-              className="flex items-center justify-between gap-2 text-sm"
+              className="flex h-7 items-center justify-between gap-2 text-sm"
               data-testid="project-share-row"
             >
               <span className="truncate">{share.user_id}</span>
@@ -263,7 +266,7 @@ export function ProjectSharingSection({ projectId }: { projectId: string }) {
                     {ROLE_LABELS[role]}
                   </span>
                 )}
-                {canRemove && (
+                {canRemove ? (
                   <Button
                     type="button"
                     variant="ghost"
@@ -275,6 +278,9 @@ export function ProjectSharingSection({ projectId }: { projectId: string }) {
                   >
                     <XIcon className="size-3.5" />
                   </Button>
+                ) : (
+                  // Rows without the button keep its room, so every role lines up.
+                  canInvite && <span aria-hidden className="size-7 shrink-0" />
                 )}
               </span>
             </li>
