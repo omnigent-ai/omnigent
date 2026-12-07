@@ -2,10 +2,11 @@
 
 from __future__ import annotations
 
+import re
 from urllib.parse import parse_qs, urlparse
 
 import pytest
-from playwright.sync_api import Page, Request, expect
+from playwright.sync_api import Page, Request, Route, expect
 
 from tests.browser_ui.conftest import BrowserContract
 from tests.browser_ui.test_sessions_appearance import (
@@ -16,14 +17,15 @@ from tests.browser_ui.test_sessions_appearance import (
 )
 
 
-@pytest.mark.parametrize("cycle", [False, True], ids=["reaches-archive", "cursor-cycle"])
+@pytest.mark.parametrize("outcome", ["reaches-archive", "cursor-cycle", "cancel"])
 def test_archived_project_folder_skips_live_pages_and_bounds_cycles(
     page: Page,
     appearance_url: str,
     appearance_features: dict[str, bool],
     browser_contract: BrowserContract,
-    cycle: bool,
+    outcome: str,
 ) -> None:
+    cycle = outcome == "cursor-cycle"
     appearance_features["sidebar_grouping_ui"] = True
     requested: list[str | None] = []
     browser_contract.json(
@@ -63,11 +65,43 @@ def test_archived_project_folder_skips_live_pages_and_bounds_cycles(
         }
 
     browser_contract.json("/v1/sessions", session_list)
+    held_pages: list[Route] = []
+    if outcome == "cancel":
+
+        def hold_next_page(route: Route) -> None:
+            params = parse_qs(urlparse(route.request.url).query)
+            if params.get("project") == ["Example project"] and params.get("after") == [
+                "cursor-a"
+            ]:
+                requested.append("cursor-a")
+                held_pages.append(route)
+                return
+            route.fallback()
+
+        browser_contract.route(
+            re.compile(rf"^{re.escape(browser_contract.base_url)}/v1/sessions\?"),
+            hold_next_page,
+        )
     page.add_init_script("localStorage.setItem('omnigent:session-filter', 'archived');")
     page.goto(appearance_url)
     folder = page.get_by_role("button", name="Example project", exact=True)
     expect(folder).to_be_visible()
-    folder.locator("[data-section-toggle]").first.click()
+    toggle = folder.locator("[data-section-toggle]").first
+    if outcome == "cancel":
+        with page.expect_request(
+            lambda request: parse_qs(urlparse(request.url).query).get("after") == ["cursor-a"]
+        ) as pending:
+            toggle.click()
+        with page.expect_event(
+            "requestfailed", predicate=lambda request: request == pending.value
+        ):
+            page.get_by_role("link", name="Settings", exact=True).click()
+        assert pending.value.failure == "net::ERR_ABORTED"
+        held_pages[0].abort()
+        assert requested == [None, "cursor-a"]
+        return
+
+    toggle.click()
 
     if cycle:
         expect(page.get_by_text("Couldn't load sessions.")).to_be_visible()
