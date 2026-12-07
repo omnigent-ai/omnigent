@@ -152,6 +152,7 @@ async def test_plane_route_mounting(
 async def test_project_plane_keeps_existing_factory_gates(
     plane_app, db_uri: str, failure: str
 ) -> None:
+    """Project plane keeps existing factory gates."""
     project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Board", ALICE)
     if failure != "opt-in":
         SqlAlchemyFactorySettingsStore(db_uri).update(

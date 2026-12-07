@@ -10,7 +10,6 @@ import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, cast
-from unittest.mock import patch as mock_patch
 
 import httpx
 import pytest
@@ -377,33 +376,6 @@ async def test_factory_project_deletion_requires_explicit_ticket_cleanup(
     with get_or_create_engine(db_uri).connect() as connection:
         assert connection.execute(former_member_row).first() is None
     assert app.state.factory.seen.get("member@example.com", other_id).read_past(marker, 1)
-
-
-def test_a_factory_project_needs_the_flag_and_the_opt_in(db_uri: str) -> None:
-    allowed: set[str | None] = {"pilot@example.com"}
-    runtime = FactoryRuntime(
-        db_uri,
-        enabled_for=lambda owner: owner in allowed,
-        access_provider=DefaultProjectAccessProvider(),
-    )
-
-    def project(owner: str, config: dict[str, Any]) -> Project:
-        return Project(id=uuid.uuid4().hex, name="P", user_id=owner, created_at=0, config=config)
-
-    on = {"factory": {"enabled": True}}
-    assert not runtime.project_active(project("other@example.com", on))
-    assert runtime._stores == {}
-    with mock_patch.object(SqlAlchemyProjectIdentityStore, "get_identity") as lookup:
-        assert not runtime.project_active(project("pilot@example.com", {"factory": {}}))
-        assert not runtime.project_active(project("pilot@example.com", {}))
-        lookup.assert_not_called()
-        assert runtime._stores == {}
-        opted_in = project("pilot@example.com", on)
-        lookup.return_value = None
-        assert not runtime.project_active(opted_in)
-        lookup.return_value = object()
-        assert runtime.project_active(opted_in)
-        assert lookup.call_count == 2
 
 
 @pytest.mark.asyncio
