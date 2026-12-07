@@ -37,14 +37,23 @@ export function FactoryNewTicketTrigger({
       }}
       variant={appearance === "lane" ? "ghost" : "default"}
       size={compact ? "icon" : appearance === "lane" ? "sm" : "default"}
-      className={cn(appearance === "lane" && "justify-start text-muted-foreground", compact && "justify-center")}
+      className={cn(
+        appearance === "lane" && "justify-start text-muted-foreground",
+        compact && "justify-center",
+      )}
     >
       <PlusIcon /> <span className={compact ? "sr-only" : undefined}>New ticket</span>
     </Button>
   );
 }
 
-
-export function FactoryProjectActions({ onNewTicket, compact = false }: { projectId: string; onNewTicket?: () => void; compact?: boolean }) {
+export function FactoryProjectActions({
+  onNewTicket,
+  compact = false,
+}: {
+  projectId: string;
+  onNewTicket?: () => void;
+  compact?: boolean;
+}) {
   return <FactoryNewTicketTrigger onOpen={onNewTicket} compact={compact} />;
 }
