@@ -272,12 +272,32 @@ describe("AskUserQuestionForm — Enter", () => {
 
   it("moves through unseen questions and never sends their defaults", () => {
     const { onSubmit } = renderForm([framework, color]);
+    // The first question is chosen, and the second keeps its default.
+    pressInForm({ key: "2" });
     pressInForm({ key: "Enter" });
     expect(progress()).toBe("Question 2 of 2:");
-    // The last question's default is not a choice, so Enter goes back to the first question.
+    // The default on the last question is not a choice, so Enter stays put and sends nothing.
     pressInForm({ key: "Enter" });
-    expect(progress()).toBe("Question 1 of 2:");
+    expect(progress()).toBe("Question 2 of 2:");
     expect(onSubmit).not.toHaveBeenCalled();
+    pressInForm({ key: "1" });
+    pressInForm({ key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ framework: "Vue", color: "Red" });
+  });
+
+  it("submits an answer the user cleared from a prefilled default", () => {
+    const note: ClaudeQuestion = {
+      id: "note",
+      question: "Any note?",
+      multiSelect: false,
+      options: [{ label: "None" }],
+      textInput: { default: "Draft" },
+    };
+    const { onSubmit } = renderForm([note]);
+    const custom = screen.getByTestId("ask-user-question-custom-input");
+    fireEvent.change(custom, { target: { value: "" } });
+    fireEvent.keyDown(custom, { key: "Enter" });
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith({ note: "" });
   });
 
   it("inserts a newline on Shift+Enter in the custom input and advances on Enter", async () => {
@@ -618,7 +638,7 @@ describe("AskUserQuestionForm — digits", () => {
 
   it("ignores digits beyond the last row", () => {
     renderForm([framework]);
-    expect(pressOnPage({ key: "9" })).toBe(true);
+    expect(pressInForm({ key: "9" })).toBe(true);
     expect(screen.getByLabelText("React")).toBeChecked();
     expect(screen.getByLabelText("Vue")).not.toBeChecked();
   });

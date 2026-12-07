@@ -311,7 +311,7 @@ export function AskUserQuestionForm({
   };
 
   const handleCustomInput = (key: string, text: string) => {
-    if (text) markPicked(key);
+    markPicked(key);
     setCustomInputs((prev) => ({ ...prev, [key]: text }));
     // Typing implies intent to use the custom answer — auto-check
     // the custom radio/checkbox so the user doesn't have to click
