@@ -2588,10 +2588,10 @@ describe("Factory Summary navigation", () => {
         if (!factory) expect(factoryRequests(recorded)).toEqual([]);
         return;
       }
-      const views = await screen.findByRole("navigation", { name: "Project views" });
-      const projectViews = within(views);
-      const summary = projectViews.getByRole("link", { name: "Summary" });
-      const summaryContent = within(screen.getByTestId("factory-project-summary"));
+      await screen.findByRole("navigation", { name: "Project views" });
+      const projectViews = () => within(screen.getByRole("navigation", { name: "Project views" }));
+      const summary = projectViews().getByRole("link", { name: "Summary" });
+      const summaryContent = () => within(screen.getByTestId("factory-project-summary"));
       const board = screen.getByTestId("factory-ticket-board");
       board.scrollLeft = 120;
       const reads = () =>
@@ -2606,55 +2606,56 @@ describe("Factory Summary navigation", () => {
         );
       expect(reads()).toEqual([]);
       fireEvent.click(summary);
-      const summarySections = within(
-        summaryContent.getByRole("navigation", { name: "Summary sections" }),
-      );
+      const summarySections = () =>
+        within(summaryContent().getByRole("navigation", { name: "Summary sections" }));
       expect(board).not.toBeVisible();
-      await summaryContent.findByRole("region", { name: "Shipped" });
-      expect(summaryContent.getByRole("heading", { name: "KPIs · Beta" })).toBeVisible();
+      await summaryContent().findByRole("region", { name: "Shipped" });
+      expect(summaryContent().getByRole("heading", { name: "KPIs · Beta" })).toBeVisible();
       expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull();
       expect(reads().map(({ path }) => path)).toEqual([`${valuesPath}?days=7`]);
-      fireEvent.change(summaryContent.getByLabelText("Window"), { target: { value: "30" } });
+      fireEvent.change(summaryContent().getByLabelText("Window"), { target: { value: "30" } });
       await waitFor(() => expect(reads()).toHaveLength(2));
-      await summaryContent.findByRole("region", { name: "Shipped" });
-      const detail = summaryContent.getByText("Daily values").closest("details")!;
+      await summaryContent().findByRole("region", { name: "Shipped" });
+      const detail = summaryContent().getByText("Daily values").closest("details")!;
       detail.open = true;
-      fireEvent.click(summarySections.getByRole("link", { name: "Insights" }));
-      await summaryContent.findByRole("region", { name: "Work started" });
-      expect(summaryContent.getByRole("heading", { name: "Insights · Beta" })).toBeVisible();
+      fireEvent.click(summarySections().getByRole("link", { name: "Insights" }));
+      await summaryContent().findByRole("region", { name: "Work started" });
+      expect(summaryContent().getByRole("heading", { name: "Insights · Beta" })).toBeVisible();
       expect(reads().map(({ path }) => path)).toEqual([
         `${valuesPath}?days=7`,
         `${valuesPath}?days=30`,
         `${telemetryPath}?days=7`,
       ]);
-      expect(summaryContent.queryByRole("region", { name: "Shipped" })).toBeNull();
-      fireEvent.click(summarySections.getByRole("link", { name: "Pull requests" }));
-      await summaryContent.findByText("No commit reports loaded.");
-      expect(summaryContent.getByRole("heading", { name: "Pull requests · Beta" })).toBeVisible();
+      expect(summaryContent().queryByRole("region", { name: "Shipped" })).toBeNull();
+      fireEvent.click(summarySections().getByRole("link", { name: "Pull requests" }));
+      await summaryContent().findByText("No commit reports loaded.");
+      expect(summaryContent().getByRole("heading", { name: "Pull requests · Beta" })).toBeVisible();
       expect(
         recorded.some(({ method, path }) => method === "POST" && path.startsWith(prsPath)),
       ).toBe(false);
-      fireEvent.click(projectViews.getByRole("link", { name: "Board" }));
+      fireEvent.click(projectViews().getByRole("link", { name: "Board" }));
       expect(screen.getByTestId("factory-ticket-board")).toBe(board);
       expect(board).toBeVisible();
       expect(board.scrollLeft).toBe(120);
-      expect(summaryContent.queryByRole("navigation", { name: "Summary sections" })).toBeNull();
+      expect(summaryContent().queryByRole("navigation", { name: "Summary sections" })).toBeNull();
       const summaryUrl = new URL(
-        projectViews.getByRole("link", { name: "Summary" }).getAttribute("href")!,
+        projectViews().getByRole("link", { name: "Summary" }).getAttribute("href")!,
         "https://example.test",
       );
       expect(Object.fromEntries(summaryUrl.searchParams)).toEqual({
         tab: "summary",
         section: "prs",
       });
-      fireEvent.click(projectViews.getByRole("link", { name: "Summary" }));
-      expect(summarySections.getByRole("link", { name: "Pull requests" })).toHaveAttribute(
+      fireEvent.click(projectViews().getByRole("link", { name: "Summary" }));
+      expect(summarySections().getByRole("link", { name: "Pull requests" })).toHaveAttribute(
         "aria-current",
         "page",
       );
-      fireEvent.click(summarySections.getByRole("link", { name: "KPIs" }));
-      expect(summaryContent.getByLabelText("Window")).toHaveValue("30");
-      expect(summaryContent.getByText("Daily values").closest("details")).toHaveAttribute("open");
+      fireEvent.click(summarySections().getByRole("link", { name: "KPIs" }));
+      expect(
+        within(screen.getByTestId("factory-project-summary")).getByLabelText("Window"),
+      ).toHaveValue("30");
+      expect(summaryContent().getByText("Daily values").closest("details")).toHaveAttribute("open");
       expect(reads()).toHaveLength(5);
     },
   );
@@ -2663,15 +2664,15 @@ describe("Factory Summary navigation", () => {
     // The Summary window must survive the Rules and history round trip.
     const recorded = serveNavigation(true);
     renderHome(true, "/projects/Payments?tab=summary", { factoryAvailable: true });
-    const views = await screen.findByRole("navigation", { name: "Project views" });
-    const projectViews = within(views);
-    const summaryContent = within(screen.getByTestId("factory-project-summary"));
+    await screen.findByRole("navigation", { name: "Project views" });
+    const projectViews = () => within(screen.getByRole("navigation", { name: "Project views" }));
+    const summaryContent = () => within(screen.getByTestId("factory-project-summary"));
     const board = screen.getByTestId("factory-ticket-board");
     board.scrollLeft = 120;
-    await summaryContent.findByRole("region", { name: "Shipped" });
-    fireEvent.change(summaryContent.getByLabelText("Window"), { target: { value: "30" } });
-    await summaryContent.findByRole("region", { name: "Shipped" });
-    fireEvent.click(projectViews.getByRole("link", { name: "Board" }));
+    await summaryContent().findByRole("region", { name: "Shipped" });
+    fireEvent.change(summaryContent().getByLabelText("Window"), { target: { value: "30" } });
+    await summaryContent().findByRole("region", { name: "Shipped" });
+    fireEvent.click(projectViews().getByRole("link", { name: "Board" }));
     const lane = screen.getByTestId("factory-lane-open").lastElementChild!;
     lane.scrollTop = 160;
     fireEvent.pointerDown(lane);
@@ -2681,10 +2682,10 @@ describe("Factory Summary navigation", () => {
     const draft = await within(panel).findByRole("textbox", { name: "Comment" });
     fireEvent.change(draft, { target: { value: "Keep this Rules navigation draft" } });
     const beforeRules = recorded.length;
-    fireEvent.click(projectViews.getByRole("link", { name: "Rules" }));
-    const rules = within(screen.getByTestId("factory-rules-content").parentElement!);
-    const rulesSections = within(rules.getByRole("navigation", { name: "Rules sections" }));
-    expect(rules.getByRole("heading", { name: "Rules" })).toBeVisible();
+    fireEvent.click(projectViews().getByRole("link", { name: "Rules" }));
+    const rules = () => within(screen.getByTestId("factory-rules-content").parentElement!);
+    const rulesSections = () => within(rules().getByRole("navigation", { name: "Rules sections" }));
+    expect(rules().getByRole("heading", { name: "Rules" })).toBeVisible();
     expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
     expect(draft).toHaveValue("Keep this Rules navigation draft");
     expect(recorded.slice(beforeRules).filter(({ path }) => path.includes("/settings"))).toEqual(
@@ -2696,7 +2697,7 @@ describe("Factory Summary navigation", () => {
     rulesScroll.scrollTop = 80;
     fireEvent.pointerDown(rulesScroll);
     fireEvent.scroll(rulesScroll);
-    fireEvent.click(rulesSections.getByRole("link", { name: "Project tools" }));
+    fireEvent.click(rulesSections().getByRole("link", { name: "Project tools" }));
     expect(screen.getByTestId("location")).toHaveTextContent("rules_section=tools");
     const related = await within(panel).findByRole("link", { name: /Related synthetic ticket/ });
     expect(
@@ -2707,7 +2708,7 @@ describe("Factory Summary navigation", () => {
     fireEvent.click(await within(panel).findByRole("link", { name: /Lead.*Open chat/ }));
     expect(await screen.findByTestId("project-session-panel")).toBeVisible();
     expect(screen.getByTestId("location")).toHaveTextContent("rules_section=tools");
-    expect(projectViews.getByRole("link", { name: "Rules" })).toHaveAttribute(
+    expect(projectViews().getByRole("link", { name: "Rules" })).toHaveAttribute(
       "aria-current",
       "page",
     );
@@ -2718,29 +2719,31 @@ describe("Factory Summary navigation", () => {
     );
     expect(draft).toHaveValue("Keep this Rules navigation draft");
     // Close replaces the chat entry; Back first reaches the preceding tools entry.
-    const historyControls = within(screen.getByTestId("history-controls"));
-    fireEvent.click(historyControls.getByRole("button", { name: "Back once" }));
+    const historyControls = () => within(screen.getByTestId("history-controls"));
+    fireEvent.click(historyControls().getByRole("button", { name: "Back once" }));
     await waitFor(() =>
-      expect(rulesSections.getByRole("link", { name: "Project tools" })).toHaveAttribute(
+      expect(rulesSections().getByRole("link", { name: "Project tools" })).toHaveAttribute(
         "aria-current",
         "page",
       ),
     );
-    fireEvent.click(historyControls.getByRole("button", { name: "Back once" }));
+    fireEvent.click(historyControls().getByRole("button", { name: "Back once" }));
     await waitFor(() =>
-      expect(rulesSections.getByRole("link", { name: "Overview" })).toHaveAttribute(
+      expect(rulesSections().getByRole("link", { name: "Overview" })).toHaveAttribute(
         "aria-current",
         "page",
       ),
     );
-    fireEvent.click(projectViews.getByRole("link", { name: "Summary" }));
-    expect(summaryContent.getByLabelText("Window")).toHaveValue("30");
+    fireEvent.click(projectViews().getByRole("link", { name: "Summary" }));
+    expect(
+      within(screen.getByTestId("factory-project-summary")).getByLabelText("Window"),
+    ).toHaveValue("30");
     expect(screen.getByTestId("factory-ticket-panel")).toBe(panel);
-    fireEvent.click(projectViews.getByRole("link", { name: "Board" }));
+    fireEvent.click(projectViews().getByRole("link", { name: "Board" }));
     expect(board.scrollLeft).toBe(120);
     expect(lane.scrollTop).toBe(160);
     expect(within(panel).getByRole("textbox", { name: "Comment" })).toBe(draft);
-    fireEvent.click(projectViews.getByRole("link", { name: "Rules" }));
+    fireEvent.click(projectViews().getByRole("link", { name: "Rules" }));
     expect(rulesScroll.scrollTop).toBe(80);
   });
 
@@ -2749,29 +2752,38 @@ describe("Factory Summary navigation", () => {
     renderHome(true, `/projects/Payments?tab=rules&ticket=${TICKET_ID}`, {
       factoryAvailable: true,
     });
-    const views = await screen.findByRole("navigation", { name: "Project views" });
-    const projectViews = within(views);
+    await screen.findByRole("navigation", { name: "Project views" });
+    const projectViews = () => within(screen.getByRole("navigation", { name: "Project views" }));
     const panel = await screen.findByTestId("factory-ticket-panel");
     await within(panel).findByRole("textbox", { name: "Comment" });
     const rulesScroll = screen.getByTestId("factory-rules-content");
-    const rules = within(rulesScroll.parentElement!);
-    const rulesSections = within(rules.getByRole("navigation", { name: "Rules sections" }));
+    const rules = () => within(screen.getByTestId("factory-rules-content").parentElement!);
+    const rulesSections = () => within(rules().getByRole("navigation", { name: "Rules sections" }));
     rulesScroll.scrollTop = 80;
     fireEvent.pointerDown(rulesScroll);
     fireEvent.scroll(rulesScroll);
-    fireEvent.click(projectViews.getByRole("link", { name: "Rules" }));
+    fireEvent.click(projectViews().getByRole("link", { name: "Rules" }));
     fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
     expect(screen.queryByTestId("factory-ticket-panel")).toBeNull();
-    expect(projectViews.getByRole("link", { name: "Rules" })).toHaveFocus();
+    expect(projectViews().getByRole("link", { name: "Rules" })).toHaveFocus();
     expect(rulesScroll.scrollTop).toBe(80);
-    fireEvent.click(within(views.parentElement!).getByRole("button", { name: "Files" }));
+    fireEvent.click(
+      within(screen.getByRole("navigation", { name: "Project views" }).parentElement!).getByRole(
+        "button",
+        { name: "Files" },
+      ),
+    );
     const files = await screen.findByRole("region", { name: "Project files" });
     expect(files).toBeVisible();
     fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
-    expect(rules.getByRole("heading", { name: "Rules" })).toBeVisible();
+    expect(rules().getByRole("heading", { name: "Rules" })).toBeVisible();
     expect(rulesScroll.scrollTop).toBe(80);
-    fireEvent.click(rulesSections.getByRole("link", { name: "Project tools" }));
-    fireEvent.click(within(rulesScroll).getByRole("button", { name: "Open Team" }));
+    fireEvent.click(rulesSections().getByRole("link", { name: "Project tools" }));
+    fireEvent.click(
+      within(screen.getByTestId("factory-rules-content")).getByRole("button", {
+        name: "Open Team",
+      }),
+    );
     const team = await screen.findByRole("dialog", { name: "Team" });
     fireEvent.keyDown(team, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
