@@ -244,7 +244,9 @@ the header menu), and each place is a separate entry point.
   from a role template (**Blank**, **Reviewer**, **Designer**, **PM**,
   **Engineer**) that fills in its name and instructions, then **Add member**.
   A member's name is edited in its header, and its agent and session settings
-  fold under **Agent & model**, marked **Project defaults** or **Custom**.
+  fold under **Agent & model**, marked **Project defaults** or **Custom**. With
+  beta available, a selected role other than the Lead also shows its own KPI
+  values over the last seven completed days, or says it has none yet.
   Under **Routing**, **Receives routed events** picks the router, and under
   **Reviews changes**, the project owner can use **Add reviewer** and each
   role's **Remove** button to keep an ordered list of up to five reviewers.

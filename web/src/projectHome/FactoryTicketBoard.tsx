@@ -441,6 +441,7 @@ function FactoryProjectHome({
                 projectId={projectId}
                 projectName={projectName}
                 access={teamAccess(owner, level)}
+                betaAvailable={settings.data.beta_available === true}
               />
             }
             filesButton={

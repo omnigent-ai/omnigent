@@ -41,6 +41,7 @@ import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { Link, useNavigate } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
+import { FactoryRoleKpiValues } from "./FactoryProjectKpiValues";
 import {
   APPROVAL_SKIPPING_MODES,
   IdentitySessionSettings,
@@ -127,10 +128,13 @@ export function FactoryTeamButton({
   projectId,
   projectName,
   access,
+  betaAvailable = false,
 }: {
   projectId: string;
   projectName: string;
   access: TeamAccess;
+  /** Whether the project's beta features, such as role KPIs, are available. */
+  betaAvailable?: boolean;
 }) {
   const [open, setOpen] = useState(false);
   return (
@@ -143,6 +147,7 @@ export function FactoryTeamButton({
           projectId={projectId}
           projectName={projectName}
           access={access}
+          betaAvailable={betaAvailable}
           onClose={() => setOpen(false)}
         />
       )}
@@ -154,11 +159,14 @@ export function FactoryTeamDialog({
   projectId,
   projectName,
   access,
+  betaAvailable = false,
   onClose,
 }: {
   projectId: string;
   projectName: string;
   access: TeamAccess;
+  /** Role KPIs are a beta feature: without it the dialog never asks for them. */
+  betaAvailable?: boolean;
   onClose: () => void;
 }) {
   const identities = useQuery({
@@ -305,6 +313,7 @@ export function FactoryTeamDialog({
                   projectId={projectId}
                   identity={current}
                   access={access}
+                  betaAvailable={betaAvailable}
                   onDeleted={() => setSelected(LEAD_IDENTITY_ID)}
                 />
               )}
@@ -784,11 +793,13 @@ function IdentityPane({
   projectId,
   identity,
   access,
+  betaAvailable,
   onDeleted,
 }: {
   projectId: string;
   identity: ProjectIdentity;
   access: TeamAccess;
+  betaAvailable: boolean;
   onDeleted: () => void;
 }) {
   const { refresh, cacheIdentity } = useTeamCache(projectId);
@@ -970,6 +981,18 @@ function IdentityPane({
       </form>
       {access.canManage && !identity.is_lead && (
         <ManagerIdentityActions projectId={projectId} identity={identity} onDeleted={onDeleted} />
+      )}
+      {betaAvailable && !identity.is_lead && (
+        <section
+          aria-label={`${identity.name} KPIs`}
+          className="flex flex-col gap-2 border-t border-border/60 pt-3"
+        >
+          <h4 className="text-sm font-medium">{identity.name} KPIs · Beta</h4>
+          <p className="text-xs text-muted-foreground">
+            This role’s own measures, over the last seven completed days.
+          </p>
+          <FactoryRoleKpiValues projectId={projectId} identityId={identity.id} />
+        </section>
       )}
     </>
   );

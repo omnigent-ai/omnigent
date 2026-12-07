@@ -131,7 +131,13 @@ function ValueCard({ kpi, label }: { kpi: FactoryKpiValue; label: string }) {
   );
 }
 
-function ValuesBody({ data }: { data: FactoryKpiValues }) {
+function ValuesBody({
+  data,
+  emptyText = "No KPI values returned for this project.",
+}: {
+  data: FactoryKpiValues;
+  emptyText?: string;
+}) {
   const occurrences = new Map<string, number>();
   const cards = data.kpis.map((kpi) => {
     const identity = JSON.stringify([kpi.name, kpi.metric]);
@@ -158,7 +164,7 @@ function ValuesBody({ data }: { data: FactoryKpiValues }) {
         </p>
       )}
       {data.kpis.length === 0 ? (
-        <p className="text-sm">No KPI values returned for this project.</p>
+        <p className="text-sm text-muted-foreground">{emptyText}</p>
       ) : (
         <div className="@container/kpi-values">
           <div className="grid grid-cols-1 items-stretch gap-4 @min-[40rem]/kpi-values:grid-cols-2">
@@ -338,4 +344,49 @@ export function FactoryProjectKpiValues({
       </DialogContent>
     </Dialog>
   );
+}
+
+/** A role's own KPIs are read over a fixed week. */
+const ROLE_KPI_DAYS = 7;
+
+/**
+ * One role's KPI values, for its pane in the Team. Mounted only with beta available. A
+ * refusal stays with this role's read, so it never hides the project's own KPIs.
+ */
+export function FactoryRoleKpiValues({
+  projectId,
+  identityId,
+}: {
+  projectId: string;
+  identityId: string;
+}) {
+  const values = useQuery({
+    queryKey: factoryKeys.kpiValues(projectId, ROLE_KPI_DAYS, identityId),
+    queryFn: ({ signal }) => getFactoryKpiValues(projectId, ROLE_KPI_DAYS, signal, identityId),
+    retry: false,
+    staleTime: 60_000,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
+  if (values.isPending) return <p role="status">Loading KPI values…</p>;
+  if (values.isError) {
+    const error = values.error;
+    if (error instanceof ApiError && [401, 403, 404].includes(error.status))
+      return <p className="text-sm text-muted-foreground">This role's KPIs are unavailable.</p>;
+    if (error instanceof ApiError && error.status === 409 && error.code === "kpi_history_limit")
+      return (
+        <p role="alert" className="text-sm">
+          This project's history is too large to calculate KPI values yet.
+        </p>
+      );
+    return (
+      <div role="alert" className="flex items-center gap-2 text-sm">
+        Could not load this role's KPI values.
+        <Button variant="outline" size="sm" onClick={() => void values.refetch()}>
+          Try again
+        </Button>
+      </div>
+    );
+  }
+  return <ValuesBody data={values.data} emptyText="No KPIs for this role yet." />;
 }
