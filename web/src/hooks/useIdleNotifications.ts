@@ -175,13 +175,13 @@ export function useIdleNotifications(activeConversationId?: string): void {
   // input, each with its time and whether it was already read when held; scheduled like
   // a fresh turn-end once the hold ends.
   const heldTurnEnds = useRef<Map<string, { updatedAt: number; seenWhenHeld: boolean }>>(new Map());
-  // Launches that held a turn-end, and those of them seen running since, so a startup
-  // label a failed input leaves behind holds at most one turn-end. Reset once it clears.
+  // Launches that held a turn-end, and those whose hand-over has since ended, so a
+  // startup label a failed input leaves behind can't hold later turn-ends. Reset once it clears.
   const launchHeld = useRef<Set<string>>(new Set());
   const launchHoldsSpent = useRef<Set<string>>(new Set());
   // A launch going idle before its queued input starts isn't a finished turn.
   const isHeldForLaunch = (row: Conversation) =>
-    row.status !== "failed" && isHandingOverLaunch(row) && !launchHoldsSpent.current.has(row.id);
+    isHandingOverLaunch(row) && !launchHoldsSpent.current.has(row.id);
   const isTurnEndHeld = (row: Conversation) => isHeldForBackgroundWork(row) || isHeldForLaunch(row);
   const holdTurnEnd = (row: Conversation) => {
     heldTurnEnds.current.set(row.id, {
@@ -394,14 +394,14 @@ export function useIdleNotifications(activeConversationId?: string): void {
       if (isSessionMuted(conversation)) mutedSessions.current.add(conversation.id);
       else mutedSessions.current.delete(conversation.id);
     }
-    // Spend a launch hold once its session runs, even if its held turn-end was dropped.
-    const rowsById = new Map(conversations.map((conversation) => [conversation.id, conversation]));
-    for (const id of launchHeld.current) {
-      const row = rowsById.get(id);
-      if (row === undefined || !isHandingOverLaunch(row)) {
+    // A hand-over ends when the launch fails or runs after its hold, even if the held
+    // turn-end was dropped, so a lingering label can't hold a later turn-end.
+    for (const conversation of conversations) {
+      const { id, status } = conversation;
+      if (!isHandingOverLaunch(conversation)) {
         launchHeld.current.delete(id);
         launchHoldsSpent.current.delete(id);
-      } else if (row.status === "running") {
+      } else if (status === "failed" || (status === "running" && launchHeld.current.has(id))) {
         launchHoldsSpent.current.add(id);
       }
     }

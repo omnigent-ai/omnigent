@@ -828,15 +828,31 @@ describe("useIdleNotifications launch hand-over", () => {
   });
 
   it.each([
-    ["a launch without a queued input is ready", launching("idle")],
-    ["a launch fails handing over its input", launching("failed", "ready")],
-  ])("notifies when %s", async (_, ended) => {
+    ["a launch without a queued input is ready", "idle", undefined],
+    ["a launch fails handing over its input", "failed", "ready"],
+  ] as const)("notifies when %s, and when a later turn ends", async (_, status, startup) => {
     setConversations([launching("running", "pending")]);
-    const { rerender } = renderHook(() => useIdleNotifications());
-    setConversations([ended]);
+    const { rerender } = renderHook(() => useIdleNotifications("a"));
+    setConversations([launching(status, startup)]);
     rerender();
     await settle();
     expect(showMock).toHaveBeenCalledOnce();
+
+    // The user views it, steps away and sends an ordinary message; a failed input keeps its label.
+    act(() => {
+      window.dispatchEvent(new Event("focus"));
+    });
+    setConversations([launching(status, startup)]);
+    rerender();
+    act(() => {
+      window.dispatchEvent(new Event("blur"));
+    });
+    setConversations([launching("running", startup)]);
+    rerender();
+    setConversations([launching("idle", startup)]);
+    rerender();
+    await settle();
+    expect(showMock).toHaveBeenCalledTimes(2);
   });
 
   it.each([{ readWhileHeld: false }, { readWhileHeld: true }])(
