@@ -414,7 +414,9 @@ class _Checkout:
     capturing: asyncio.Task[None] | None = None
     again: bool = False  # the index changed while a capture ran
     started_index: tuple[int, ...] | None = None  # the index state the running capture saw
-    stale: bool = False  # an object the snapshot needs went missing
+    stale: bool = False  # captured again on the next request, e.g. the store changed
+    # Objects went missing: refs the store keeps may name them, so it's made again.
+    objects_missing: bool = False
     failures: int = 0
     retry_after: float = 0.0  # after a failed capture, none starts before this
     store: GitRepository | None = field(default=None, repr=False)
@@ -505,10 +507,20 @@ class WorkingCopySnapshots:
         await asyncio.gather(*running, return_exceptions=True)
 
     def mark_stale(self, checkout: GitRepository) -> None:
-        """An object the snapshot needs is gone, e.g. after a gc: capture again."""
+        """Capture ``checkout`` again on the next request."""
         state = self._checkouts.get(checkout.top_level)
         if state is not None:
             state.stale = True
+
+    def mark_objects_missing(self, checkout: GitRepository) -> None:
+        """An object the snapshot needs is gone, e.g. after a gc: capture again, in a new store.
+
+        The store's refs may name the lost objects, which would fail every later capture.
+        """
+        state = self._checkouts.get(checkout.top_level)
+        if state is not None:
+            state.stale = True
+            state.objects_missing = True
 
     def _due(self, state: _Checkout, checkout: GitRepository) -> bool:
         if self._clock() < state.retry_after:
@@ -526,6 +538,10 @@ class WorkingCopySnapshots:
         while True:
             deadline = Deadline(CAPTURE_BUDGET_S)
             try:
+                if state.objects_missing:
+                    state.objects_missing = False
+                    await self._stores.forget(checkout.top_level)
+                    state.drop_snapshot()
                 store = await self._stores.store_for(checkout, workspace, deadline)
                 if store is not state.store_record:
                     state.drop_snapshot()  # made again: the old snapshot's objects are gone
