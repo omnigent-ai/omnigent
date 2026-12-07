@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
+import time
 import uuid
 from collections.abc import AsyncIterator, Collection
 from contextvars import ContextVar
@@ -4234,6 +4235,12 @@ async def test_first_run_team_keeps_role_sessions_alive(
             assert any("FROM hosts" in sql and "LIMIT" in sql for sql in host_pick)
             assert store.list_conversations().data == []
             assert not remote_keeper._retry  # A remote tunnel does not start a failure pause.
+            remote_team = await client_for("factory", seed_agents=False).get(
+                roster, headers=HEADERS
+            )
+            assert all(
+                not item["session_start"].get("error") for item in remote_team.json()["data"]
+            )
         finally:
             remote_keeper.detach()
         from omnigent.host.frames import HostModelOptionsFrame, HostStatFrame, decode_host_frame
@@ -4309,19 +4316,50 @@ async def test_first_run_team_keeps_role_sessions_alive(
         "crash-backoff",
         "separate-plane",
         "sandbox-default",
+        "archive-undo",
+        "local-owner",
     ],
 )
 async def test_factory_role_keepalive_gates(
     client_for: Any, db_uri: str, gate: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     # Real-store gate grid catches background SQL and revoked-owner starts hidden by UI tests.
-    client = client_for("factory")
+    client = client_for("factory", authenticated=gate != "local-owner")
     app = client._transport.app
     factory = app.state.factory
-    pid, _role = await _project_with_identity(client, db_uri, factory_on=gate != "project-off")
+    if gate == "local-owner":
+        made = await client.post(
+            "/v1/projects",
+            json={
+                "name": "Local project",
+                "config": {"agent_id": PROJECT_AGENT_ID, "workspace": "/work/p"},
+            },
+        )
+        assert made.status_code == 200, made.text
+        pid, _role = made.json()["id"], LEAD_IDENTITY_UUID
+        assert (
+            await client.put(f"/v1/projects/{pid}/factory", json={"enabled": True})
+        ).status_code == 200
+    else:
+        pid, _role = await _project_with_identity(client, db_uri, factory_on=gate != "project-off")
     keeper = factory.role_keepalive
     keeper.attach(lambda: None)
     try:
+        if gate == "local-owner":
+            from omnigent.server.auth import RESERVED_USER_LOCAL
+            from tests.server.integration.test_session_orchestration import (
+                _answer_workspace_and_launch,
+            )
+            from tests.server.integration.test_sessions_permissions import _register_online_host
+
+            host_id = uuid.uuid4().hex
+            _register_online_host(app, host_id, RESERVED_USER_LOCAL)
+            monkeypatch.setattr(app.state.host_registry, "send_text", _answer_workspace_and_launch)
+            factory.role_owner_available(RESERVED_USER_LOCAL)
+            await keeper.run_pass()
+            bound = factory.identities.get_identity(pid, _role).active_session_id
+            assert bound and factory.conversation_store.get_conversation(bound).host_id == host_id
+            return
         if gate != "remote-host":
             _online_host(app, monkeypatch)
         if gate == "factory-off":
@@ -4407,6 +4445,69 @@ async def test_factory_role_keepalive_gates(
             session = factory.conversation_store.get_conversation(response.json()["session_id"])
             assert session.host_id == host_id and session.workspace == "/home/alice"
             return
+        if gate == "archive-undo":
+            from omnigent.db.db_models import SqlConversation
+            from omnigent.db.utils import get_or_create_engine
+
+            clock = [0.0]
+            monkeypatch.setattr(factory, "_monotonic", lambda: clock[0])
+            factory.wake_role_sessions(pid)
+            await keeper.run_pass()
+            original = factory.identities.get_identity(pid, _role).active_session_id
+            wall_start = time.time()
+            monkeypatch.setattr(keeper, "_wall_clock", lambda: wall_start + clock[0])
+            with get_or_create_engine(db_uri).begin() as connection:
+                connection.execute(
+                    sa.update(SqlConversation)
+                    .where(SqlConversation.id == original)
+                    .values(created_at=int(time.time()) - 601)
+                )
+            url = f"/v1/sessions/{original}"
+            assert (
+                await client.patch(url, json={"archived": True}, headers=HEADERS)
+            ).status_code == 200
+            await keeper.run_pass()
+            assert factory.identities.get_identity(pid, _role).active_session_id == original
+            archived = factory.conversation_store.get_conversation(original)
+            assert (
+                await client.patch(url, json={"archived": False}, headers=HEADERS)
+            ).status_code == 200
+            # An exit reported from the archived snapshot must not turn Undo into a crash.
+            factory.role_session_ended(archived, crashed=True)
+            clock[0] += 9
+            factory.wake_role_sessions(pid)
+            await keeper.run_pass()
+            assert not factory.conversation_store.get_conversation(original).archived
+            assert factory.identities.get_identity(pid, _role).active_session_id == original
+            assert (
+                await client.patch(url, json={"archived": True}, headers=HEADERS)
+            ).status_code == 200
+            assert (
+                await client.patch(url, json={"archived": False}, headers=HEADERS)
+            ).status_code == 200
+            # Undo then re-archive before another pass must use the new persisted archive time.
+            clock[0] += 7
+            from omnigent.stores.conversation_store import ARCHIVED_AT_LABEL_KEY
+
+            assert (
+                await client.patch(url, json={"archived": True}, headers=HEADERS)
+            ).status_code == 200
+            factory.conversation_store.set_labels(
+                original, {ARCHIVED_AT_LABEL_KEY: str(int(wall_start + clock[0]))}
+            )
+            factory.role_owner_available(
+                ALICE
+            )  # Availability resets retry backoff, never Undo grace.
+            clock[0] += 2
+            factory.wake_role_sessions(pid)
+            await keeper.run_pass()
+            assert factory.identities.get_identity(pid, _role).active_session_id == original
+            clock[0] += 8
+            factory.wake_role_sessions(pid)
+            await keeper.run_pass()
+            assert factory.identities.get_identity(pid, _role).active_session_id != original
+            assert factory.conversation_store.get_conversation(original).archived
+            return
         if gate == "crash-backoff":
             clock = [0.0]
             monkeypatch.setattr(factory, "_monotonic", lambda: clock[0])
@@ -4439,6 +4540,8 @@ async def test_factory_role_keepalive_gates(
             for delay in (60, 120):
                 conversation = factory.conversation_store.get_conversation(original)
                 factory.role_session_ended(conversation, crashed=True)
+                # Another owner's host activity must not erase this owner's retry pause.
+                factory.role_owner_available(BOB)
                 await keeper.run_pass()
                 assert not factory.conversation_store.get_conversation(original).archived
                 clock[0] += delay - 1

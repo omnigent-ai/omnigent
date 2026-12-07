@@ -25,7 +25,7 @@ from omnigent.factory.identity_store import (
     SESSION_OVERRIDE_KEYS,
 )
 from omnigent.factory.module import gate
-from omnigent.server.auth import LEVEL_MANAGE
+from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
     FACTORY_STARTED_BY_LABEL_KEY,
     FACTORY_STOPPED_BY_LABEL_KEY,
@@ -203,17 +203,37 @@ def create_identity_router(access: FactoryAccess) -> APIRouter:
                         if actor:
                             item["session_stopped_by" if stopped else "session_started_by"] = actor
         keeper = factory_for(request, caller.project.user_id).role_keepalive
+        unbound = [item for item in result["data"] if not item["active_session_id"]]
+        host_store = request.app.state.host_store
+        has_host = (
+            bool(
+                await asyncio.to_thread(
+                    host_store.first_online_owned_host,
+                    caller.project.user_id or RESERVED_USER_LOCAL,
+                )
+            )
+            if unbound and caller.is_owner and host_store
+            else False
+        )
         for item in result["data"]:
             if not item["active_session_id"]:
                 from omnigent.factory.identity_store import identity_key
 
-                item["session_start"] = (
-                    keeper.status(
-                        caller.project.id, identity_key(item["id"]) or item["id"], item["name"]
-                    )
+                start_state: dict[str, Any] = (
+                    keeper.status(caller.project.id, identity_key(item["id"]) or item["id"])
                     if keeper and caller.is_owner
                     else {"state": "waiting"}
                 )
+                item["session_start"] = start_state
+                sandbox = (
+                    item.get("session_overrides", {}).get("host_id")
+                    or caller.project.config.get("host_id")
+                ) == "__sandbox__" or caller.project.config.get("host_type") == "managed"
+                if caller.is_owner and not has_host and not sandbox:
+                    start_state["error"] = {
+                        "code": "factory_role_agent_required",
+                        "message": f"Connect a host to start the {item['name']}",
+                    }
         return result
 
     @router.post(identities_path)

@@ -4,6 +4,9 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+# Wider than the client Undo window; shared by archive teardown and role replacement.
+ARCHIVE_UNDO_GRACE_SECONDS = 8.0
+
 CLOSED_LABEL_KEY = "omnigent.closed"
 CLOSED_LABEL_VALUE = "true"
 CLOSED_TITLE_INFIX = ":closed:"

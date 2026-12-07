@@ -6414,8 +6414,8 @@ def create_app(
 
         async def _on_hosts_changed(_host_id: str, owner: str | None) -> None:
             announce_hosts_changed(owner)
-            if app.state.factory is not None:
-                app.state.factory.wake_role_sessions(reset=host_registry.get(_host_id) is not None)
+            if app.state.factory is not None and host_registry.get(_host_id) is not None:
+                app.state.factory.role_owner_available(owner)
             if factory_inputs is not None:
                 factory_inputs.host_changed(app, _host_id)
 

@@ -26,8 +26,8 @@ from omnigent.factory.identity_store import retired_identities
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
-from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
-from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.stores.conversation_store import ARCHIVED_AT_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY
+from omnigent.util.session_lifecycle import ARCHIVE_UNDO_GRACE_SECONDS, is_session_closed
 
 _logger = logging.getLogger(__name__)
 ALL_ROLES = True
@@ -56,9 +56,12 @@ class FactoryRoleKeepalive:
         owner_scope: Callable[[str | None], AbstractContextManager[Any]],
     ) -> None:
         self.app, self.runtime, self.owner_scope = app, runtime, owner_scope
+        self._wall_clock = time.time
         self._cursor: tuple[int, str] | None = None
         self._discover_next = False
         self._role_cursors: OrderedDict[tuple[int, str], str | None] = OrderedDict()
+        self._owner_wakes: OrderedDict[tuple[int, str | None], str | None] = OrderedDict()
+        self._owners: OrderedDict[tuple[int, str], str | None] = OrderedDict()
         self._pending: OrderedDict[tuple[int, str], None] = OrderedDict()
         self._retry: OrderedDict[tuple[int, str, str], _Retry] = OrderedDict()
         self._crashed: OrderedDict[tuple[int, str, str], tuple[str, str | None]] = OrderedDict()
@@ -99,6 +102,21 @@ class FactoryRoleKeepalive:
                 self._trim(self._pending)
         self._wake()
 
+    def owner_available(self, owner_id: str | None) -> None:
+        """Queue a bounded owner-project walk, without borrowing a request's authority."""
+        if not self.open():
+            return
+        workspace = current_workspace_id()
+        if not self.runtime.authenticated and owner_id == RESERVED_USER_LOCAL:
+            owner_id = None
+        with self._lock:
+            self._owner_wakes[(workspace, owner_id)] = None
+            self._trim(self._owner_wakes)
+            for key, state in self._retry.items():
+                if key[0] == workspace and self._owners.get(key[:2], object()) == owner_id:
+                    state.failures, state.not_before, state.error = 0, 0, None
+        self._wake()
+
     @staticmethod
     def _trim(values: OrderedDict) -> None:
         while len(values) > _STATE_LIMIT:
@@ -122,6 +140,9 @@ class FactoryRoleKeepalive:
     def ended(self, session: Any, *, crashed: bool = False) -> None:
         if not self.open():
             return
+        # Archive teardown reports a process exit too; Undo must not inherit a crash marker.
+        if getattr(session, "archived", False):
+            crashed = False
         identity_id = session.labels.get(PROJECT_IDENTITY_LABEL_KEY)
         if not session.project_id or not identity_id:
             return
@@ -145,17 +166,11 @@ class FactoryRoleKeepalive:
                 self._trim(self._crashed)
         self.wake(session.project_id)
 
-    def status(self, project_id: str, identity_id: str, name: str = "Lead") -> dict[str, Any]:
+    def status(self, project_id: str, identity_id: str) -> dict[str, Any]:
         with self._lock:
             state = self._retry.get((current_workspace_id(), project_id, identity_id))
-            if state is None:
-                return {
-                    "state": "waiting",
-                    "error": {
-                        "code": "factory_role_agent_required",
-                        "message": f"Connect a host to start the {name}",
-                    },
-                }
+            if state is None or not self.open():
+                return {"state": "waiting"}
             return {
                 "state": "starting" if state.starting else "waiting",
                 **({"error": state.error} if state.error else {}),
@@ -168,12 +183,38 @@ class FactoryRoleKeepalive:
             if not await asyncio.to_thread(self.runtime.tables_ready):
                 return
             with self._lock:
+                prefer_discovery = self._discover_next
                 pending = (
                     self._pending.popitem(last=False)[0]
                     if self._pending and not self._discover_next
                     else None
                 )
                 self._discover_next = not self._discover_next
+            with self._lock:
+                owner_page = (
+                    self._owner_wakes.popitem(last=False)
+                    if pending is None and self._owner_wakes and not prefer_discovery
+                    else None
+                )
+            if owner_page is not None and self.runtime._project_store is not None:
+                (workspace, owner_id), after_id = owner_page
+                with background_scope(workspace):
+                    projects, more = await asyncio.to_thread(
+                        self.runtime._project_store.list_page,
+                        user_id=owner_id,
+                        limit=1,
+                        after_id=after_id,
+                    )
+                if projects:
+                    pending = (workspace, projects[0].id)
+                    with self._lock:
+                        if more:
+                            self._owner_wakes.setdefault((workspace, owner_id), projects[0].id)
+                        self._owners[pending] = owner_id
+                        self._trim(self._owners)
+                        for retry_key, state in self._retry.items():
+                            if retry_key[:2] == pending:
+                                state.failures, state.not_before, state.error = 0, 0, None
             if pending is None:
                 pending = await asyncio.to_thread(
                     self.runtime.identities.next_project, self._cursor
@@ -198,6 +239,8 @@ class FactoryRoleKeepalive:
         if store is None:
             return
         key = (current_workspace_id(), project_id)
+        self._owners[key] = project.user_id
+        self._trim(self._owners)
         page = await asyncio.to_thread(
             self.runtime.identities.list_identities,
             project_id,
@@ -253,11 +296,20 @@ class FactoryRoleKeepalive:
             )
             if live and session is not None and session.id != crashed:
                 state.error = None
+                state.ended = None
                 if time.time() - session.created_at >= 600:
                     state.failures = 0
                 continue
             if session is not None and not live:
                 self.ended(session)
+            if session is not None and session.archived:
+                try:
+                    archived_at = float(session.labels.get(ARCHIVED_AT_LABEL_KEY, ""))
+                except ValueError:
+                    archived_at = session.updated_at or session.created_at
+                # Stored archive seconds survive resets, fast Undo/re-archive and replica moves.
+                if self._wall_clock() < archived_at + ARCHIVE_UNDO_GRACE_SECONDS + 1:
+                    continue
             if self.runtime._monotonic() < state.not_before:
                 continue
             attempts += 1

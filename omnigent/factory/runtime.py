@@ -433,6 +433,11 @@ class FactoryRuntime:
         if self.role_keepalive is not None:
             self.role_keepalive.wake(project_id, reset=reset, identity_id=identity_id)
 
+    def role_owner_available(self, owner_id: str | None) -> None:
+        """Wake only this owner's role sessions after host or agent availability changes."""
+        if self.role_keepalive is not None:
+            self.role_keepalive.owner_available(owner_id)
+
     def role_session_ended(self, session: Any, *, crashed: bool = False) -> None:
         """Report a committed deletion/archive or an authoritative process exit."""
         if self.role_keepalive is not None:
