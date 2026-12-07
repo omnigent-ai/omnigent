@@ -46,6 +46,7 @@ _ALL_NAMES = {
 }
 _TASK_ID = "0123456789abcdef0123456789abcdef"
 _REVIEW_FIELDS = {"prompt": "Review every issue.", "permission_mode": None}
+_DEFAULT_PROJECT = {"id": "proj_automation", "name": "Omnigent Automation"}
 
 
 class _Resp:
@@ -65,7 +66,7 @@ class _RecordingClient:
     """Records the verb/url/json of each call and returns a scripted response.
 
     ``info`` answers ``/v1/info``; by default a server that accepts task
-    projects and session modes.
+    projects and session modes. ``/v1/projects`` lists the default automation project.
     """
 
     def __init__(self, response: _Resp | None = None, *, info: _Resp | None = None) -> None:
@@ -80,6 +81,8 @@ class _RecordingClient:
         self, url: str, *, params: dict[str, str] | None = None, timeout: object = None
     ) -> _Resp:
         self.calls.append(("GET", url, params))
+        if url == "/v1/projects":
+            return _Resp(body={"data": [_DEFAULT_PROJECT]})
         return self._info if url == "/v1/info" else self._response
 
     async def post(
@@ -210,7 +213,11 @@ async def test_create_without_session_args_sends_no_session_fields() -> None:
     )
     _, _, body = client.calls[-1]
     assert not {"session_mode", "session_id"} & set(body)
-    assert [url for _, url, _ in client.calls] == ["/v1/info", "/v1/scheduled-tasks"]
+    assert [url for _, url, _ in client.calls] == [
+        "/v1/info",
+        "/v1/projects",
+        "/v1/scheduled-tasks",
+    ]
 
 
 @pytest.mark.asyncio
@@ -256,11 +263,11 @@ async def test_current_runner_timezone_contract_across_server_versions(
         )
 
     assert json.loads(result) == {"id": _TASK_ID}
-    assert [(request.method, request.url.path) for request in requests] == (
-        [("GET", "/v1/info"), ("POST", "/v1/scheduled-tasks")]
-        if fields.get("timezone") is None
-        else [("POST", "/v1/scheduled-tasks")]
-    )
+    # The default-project check reads /v1/info even when the zone is explicit.
+    assert [(request.method, request.url.path) for request in requests] == [
+        ("GET", "/v1/info"),
+        ("POST", "/v1/scheduled-tasks"),
+    ]
     payload = json.loads(requests[-1].content)
     assert {key: value for key, value in payload.items() if key == "timezone"} == expected_zone
 
@@ -685,16 +692,24 @@ class _ProjectsClient(_RecordingClient):
         *,
         create_status: int = 200,
         info: _Resp | None = None,
+        list_failure: _Resp | httpx.HTTPError | None = None,
     ) -> None:
         super().__init__(info=info)
         self.projects = projects
         self.create_status = create_status
+        self.list_failure = list_failure
 
-    async def get(self, url: str, *, timeout: object = None) -> _Resp:
+    async def get(
+        self, url: str, *, params: dict[str, str] | None = None, timeout: object = None
+    ) -> _Resp:
         if url != "/v1/projects":
-            return await super().get(url, timeout=timeout)
-        self.calls.append(("GET", url, None))
-        return _Resp(body={"data": list(self.projects)})
+            return await super().get(url, params=params, timeout=timeout)
+        self.calls.append(("GET", url, params))
+        if isinstance(self.list_failure, httpx.HTTPError):
+            raise self.list_failure
+        if self.list_failure is not None:
+            return self.list_failure
+        return _Resp(body={"data": list(self.projects), "has_more": False})
 
     async def post(
         self,
@@ -707,6 +722,7 @@ class _ProjectsClient(_RecordingClient):
         if url != "/v1/projects":
             return await super().post(url, json=json, headers=headers, timeout=timeout)
         self.calls.append(("POST", url, json))
+        self.headers.append(headers)
         if self.create_status == 409:
             # Another request created the same name first.
             self.projects.append({"id": "proj_racer", "name": json["name"]})
@@ -741,11 +757,20 @@ async def test_project_name_is_sent_as_the_resolved_project_id(
     args: dict[str, object] = {**_REVIEW_FIELDS, "project_name": "  triage "}
     if tool_name == "sys_scheduled_task_update":
         args["scheduled_task_id"] = _TASK_ID
-    await _execute_scheduled_task_tool(tool_name, json.dumps(args), server_client=client)
+    await _execute_scheduled_task_tool(
+        tool_name, json.dumps(args), server_client=client, conversation_id="conv_source"
+    )
 
     assert [url for verb, url, _ in client.calls if verb == "GET"].count("/v1/info") == 1
     creates = [body for verb, url, body in client.calls if (verb, url) == ("POST", "/v1/projects")]
     assert creates == ([{"name": "triage"}] if created else [])
+    writes = [call for call in client.calls if call[0] in ("POST", "PATCH")]
+    project_headers = [
+        headers
+        for call, headers in zip(writes, client.headers, strict=True)
+        if call[1] == "/v1/projects"
+    ]
+    assert project_headers == [{ORCHESTRATION_SOURCE_HEADER: "conv_source"}] * len(creates)
     _, url, body = client.calls[-1]
     assert url.startswith("/v1/scheduled-tasks")
     assert body is not None and body["project_id"] == filed_into
@@ -801,14 +826,133 @@ async def test_project_args_are_refused_on_a_server_without_task_projects(
     assert [url for _, url, _ in client.calls] == ["/v1/info"]
 
 
+_PLAIN_CREATE = {**_REVIEW_FIELDS, "name": "n", "rrule": "FREQ=DAILY", "agent_id": "ag_1"}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("projects", "args", "filed_into", "creates"),
+    [
+        ([{"id": "proj_other", "name": "Triage"}, _DEFAULT_PROJECT], {}, "proj_automation", []),
+        (
+            [{"id": "proj_other", "name": "Triage"}],
+            {},
+            "proj_new",
+            [{"name": "Omnigent Automation"}],
+        ),
+        ([_DEFAULT_PROJECT], {"session_id": None}, "proj_automation", []),
+    ],
+    ids=["reuses-existing", "creates-missing", "null-session-id"],
+)
+async def test_create_without_a_project_files_runs_into_the_default_project(
+    projects: list[dict[str, str]],
+    args: dict[str, object],
+    filed_into: str,
+    creates: list[dict[str, str]],
+) -> None:
+    client = _ProjectsClient(list(projects))
+    await _execute_scheduled_task_tool(
+        "sys_scheduled_task_create",
+        json.dumps({**_PLAIN_CREATE, **args}),
+        server_client=client,
+        conversation_id="conv_source",
+    )
+
+    posted = [body for verb, url, body in client.calls if (verb, url) == ("POST", "/v1/projects")]
+    assert posted == creates
+    # The server checks the creating session's organize permission only with this header.
+    posts = [call for call in client.calls if call[0] in ("POST", "PATCH")]
+    project_headers = [
+        headers
+        for call, headers in zip(posts, client.headers, strict=True)
+        if call[1] == "/v1/projects"
+    ]
+    assert project_headers == [{ORCHESTRATION_SOURCE_HEADER: "conv_source"}] * len(creates)
+    verb, url, body = client.calls[-1]
+    assert (verb, url) == ("POST", "/v1/scheduled-tasks")
+    assert body is not None and body["project_id"] == filed_into
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("args", "info"),
+    [
+        ({"project_id": None}, None),
+        ({"project_id": None}, _Resp(body={})),
+        ({"session_mode": "continue", "session_id": "conv_1"}, None),
+        ({}, _Resp(body={})),
+        ({}, _Resp(body={"scheduled_task_projects": False})),
+        ({}, _Resp(status_code=500)),
+    ],
+    ids=[
+        "opted-out",
+        "opted-out-on-older-server",
+        "continues-a-session",
+        "capability-missing",
+        "capability-false",
+        "info-fails",
+    ],
+)
+async def test_create_skips_the_default_project(
+    args: dict[str, object], info: _Resp | None
+) -> None:
+    """Null opts out, a continued session keeps its place, and older servers file nothing."""
+    client = _ProjectsClient([_DEFAULT_PROJECT], info=info)
+    out = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_create", json.dumps({**_PLAIN_CREATE, **args}), server_client=client
+    )
+
+    assert "error" not in json.loads(out)
+    assert not [call for call in client.calls if call[1] == "/v1/projects"]
+    verb, url, body = client.calls[-1]
+    assert (verb, url) == ("POST", "/v1/scheduled-tasks")
+    assert body is not None and "project_id" not in body
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("create_status", "list_failure"),
+    [
+        (500, None),
+        (403, None),
+        (200, _Resp(status_code=500, body={"detail": "boom"})),
+        (200, httpx.ConnectError("connection refused")),
+    ],
+    ids=["server-error", "not-permitted", "list-fails", "transport-error"],
+)
+async def test_create_fails_before_scheduling_when_the_default_project_cannot_be_made(
+    create_status: int, list_failure: _Resp | httpx.HTTPError | None
+) -> None:
+    client = _ProjectsClient([], create_status=create_status, list_failure=list_failure)
+    out = await _execute_scheduled_task_tool(
+        "sys_scheduled_task_create",
+        json.dumps(_PLAIN_CREATE),
+        server_client=client,
+        conversation_id="conv_source",
+    )
+
+    error = json.loads(out)["error"]
+    assert "'Omnigent Automation' project" in error
+    assert "project_id: null" in error
+    assert not [url for _, url, _ in client.calls if url.startswith("/v1/scheduled-tasks")]
+
+
+def test_create_schema_accepts_a_null_project_id() -> None:
+    """A schema-validating client can opt a new automation out of the default project."""
+    parameters = SysScheduledTaskCreateTool().get_schema()["function"]["parameters"]
+    jsonschema.validate({**_PLAIN_CREATE, "project_id": None}, parameters)
+
+
 @pytest.mark.asyncio
 async def test_update_by_name_on_an_unknown_task_creates_no_project() -> None:
     class _MissingTaskClient(_ProjectsClient):
-        async def get(self, url: str, *, timeout: object = None) -> _Resp:
+        async def get(
+            self, url: str, *, params: dict[str, str] | None = None, timeout: object = None
+        ) -> _Resp:
             if url.startswith("/v1/scheduled-tasks/"):
                 self.calls.append(("GET", url, None))
                 return _Resp(status_code=404, body={"detail": "Scheduled task not found"})
-            return await super().get(url, timeout=timeout)
+            return await super().get(url, params=params, timeout=timeout)
 
     client = _MissingTaskClient([])
     out = await _execute_scheduled_task_tool(
