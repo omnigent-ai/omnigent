@@ -849,7 +849,8 @@ function IdentityPane({
   const customSettings =
     agentId !== null ||
     Object.keys(submittedOverrides).length > 0 ||
-    (identity.owner_set?.length ?? 0) > 0;
+    // Settings only the owner sees count for others; the owner's own draft speaks for itself.
+    (!access.owner && (identity.owner_set?.length ?? 0) > 0);
   const save = useMutation({
     mutationKey,
     mutationFn: (change: IdentityEdit) => updateIdentity(projectId, identity.id, change),

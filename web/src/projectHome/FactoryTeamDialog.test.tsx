@@ -2191,6 +2191,20 @@ describe("the Team's layout", () => {
     ]);
   });
 
+  it("calls a role's settings Project defaults once its owner clears the agent", async () => {
+    serve({
+      owned: true,
+      identities: [LEAD, { ...DESIGNER, agent_id: "ag_codex", owner_set: ["agent_id"] }],
+    });
+    renderHome();
+    const dialog = await openTeam();
+    pick(dialog, "Designer");
+    const fold = within(dialog).getByRole("button", { name: /^Agent & model/ });
+    expect(fold).toHaveTextContent("Custom");
+    await pickOption(dialog, "Agent", "Project default");
+    expect(fold).toHaveTextContent("Project defaults");
+  });
+
   it("calls a role Custom for a Manager when its owner set the agent", async () => {
     serve({
       owned: false,
