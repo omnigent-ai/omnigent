@@ -6052,7 +6052,16 @@ def _count_running_sessions(base_url: str) -> int:
     """
     with contextlib.suppress(click.ClickException):
         pages = _fetch_session_pages(base_url=base_url, connected_only=True)
-        return sum(1 for session in pages.sessions if session.get("status") == "running")
+        running = sum(1 for session in pages.sessions if session.get("status") == "running")
+        if pages.error is not None and running == 0:
+            # Keep the best-effort no-wait policy when an incomplete query
+            # hasn't observed any running work.
+            logging.getLogger(__name__).warning(
+                "Session list was incomplete; proceeding without a drain wait "
+                "because no running sessions were observed: %s",
+                pages.error,
+            )
+        return running
     return 0
 
 
@@ -10822,8 +10831,9 @@ def _fetch_session_pages(
             # A server that already served a page is provably alive, so a
             # mid-pagination failure is never ``unreachable``: only the very
             # first request (``after is None``) may carry the flag through.
+            # Keep earlier rows; ``error`` marks the accumulated result incomplete.
             return _SessionPagesResult(
-                sessions=[],
+                sessions=sessions,
                 error=page.error,
                 unreachable=page.unreachable and after is None,
             )
@@ -10834,7 +10844,7 @@ def _fetch_session_pages(
             # A degraded or malformed page must not be accepted as a complete
             # list, nor spin on the same cursor while the store is unavailable.
             return _SessionPagesResult(
-                sessions=[], error="session list pagination did not advance"
+                sessions=sessions, error="session list pagination did not advance"
             )
         seen_cursors.add(page.last_id)
         after = page.last_id

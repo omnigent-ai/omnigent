@@ -2999,7 +2999,8 @@ def test_fetch_session_pages_refuses_stalled_cursor(
 
     assert calls == ([None] if first_cursor is None else [None, first_cursor])
     assert result.error == "session list pagination did not advance"
-    assert result.sessions == []
+    assert result.sessions
+    assert all(session["id"] == "conv_abc123" for session in result.sessions)
     assert result.unreachable is False
 
 
