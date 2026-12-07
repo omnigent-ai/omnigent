@@ -2886,3 +2886,82 @@ describe("question custom selection and editing", () => {
     },
   );
 });
+
+describe("ApprovalCard — shell command and working directory", () => {
+  const props = {
+    elicitationId: "elic_bash",
+    message: "Claude wants to call **Bash**",
+    phase: "pre_tool_use",
+    policyName: "claude_native_permission",
+    requestedSchema: {},
+    status: "pending" as const,
+    response: null,
+  };
+  const multiLineCommand = "git add web\ngit commit -m 'wip'";
+
+  it("shows the whole command with real line breaks, not the JSON preview", () => {
+    const contentPreview = `Bash(${JSON.stringify({ command: multiLineCommand })})`;
+    render(<ApprovalCard {...props} contentPreview={contentPreview} />);
+
+    const command = screen.getByTestId("approval-card-command");
+    expect(command.textContent).toBe(multiLineCommand);
+    expect(screen.queryByTestId("approval-card-command-truncated")).toBeNull();
+    expect(screen.queryByText(/"command"/)).toBeNull();
+  });
+
+  it("says the command was cut short when its preview ends early", () => {
+    const contentPreview = 'Bash({"command": "echo one\\ntwo and more';
+    render(<ApprovalCard {...props} contentPreview={contentPreview} />);
+
+    expect(screen.getByTestId("approval-card-command").textContent).toBe("echo one\ntwo and more");
+    expect(screen.getByTestId("approval-card-command-truncated")).toHaveTextContent(
+      "The rest of this command isn't in the request",
+    );
+  });
+
+  it("shows the working directory on a Claude prompt", () => {
+    render(
+      <ApprovalCard
+        {...props}
+        contentPreview={`Bash(${JSON.stringify({ command: "ls" })})`}
+        cwd="/work/project"
+      />,
+    );
+
+    expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("cwd: /work/project");
+  });
+
+  it("carries the working directory from a streamed prompt to the chat card", () => {
+    const contentPreview = `Bash(${JSON.stringify({ command: "ls" })})`;
+    const events = parseEventLines([
+      JSON.stringify({
+        event: "response.elicitation_request",
+        data: {
+          type: "response.elicitation_request",
+          elicitation_id: props.elicitationId,
+          params: {
+            mode: "form",
+            message: props.message,
+            phase: props.phase,
+            policy_name: props.policyName,
+            content_preview: contentPreview,
+            requestedSchema: {},
+            cwd: "/work/project",
+          },
+        },
+      }),
+    ]);
+    const bubble = buildBubbles(new BlockStream().reduceSync([...events]), null)[0];
+    if (bubble.kind !== "assistant") throw new Error("Expected an assistant bubble");
+    const item = bubble.items[0];
+    if (item.kind !== "elicitation") throw new Error("Expected an elicitation card");
+
+    render(
+      <TooltipProvider>
+        <ElicitationCard item={item} />
+      </TooltipProvider>,
+    );
+
+    expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("cwd: /work/project");
+  });
+});

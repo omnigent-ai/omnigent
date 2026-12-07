@@ -720,6 +720,8 @@ export interface ElicitationBlock {
    * codex-native command approvals so the card can show command,
    * working directory, and reason without exposing transport ids.
    */
+  /** Working directory the gated tool runs in, when the producer sent one (Claude prompts). */
+  cwd?: string | null;
   codexCommand?: {
     command: string;
     cwd: string | null;
