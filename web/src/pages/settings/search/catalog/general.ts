@@ -103,6 +103,17 @@ export const OPEN_IN_DESKTOP_APP_ENTRY = settingsEntry({
   keywords: ["desktop", "app", "links", "browser", "open", "conversation", "hand off"],
 });
 
+export const PULL_REQUEST_OPEN_DESTINATION_ENTRY = settingsEntry({
+  id: "pull-request-open-destination",
+  available: (availability) => availability.pullRequestsV2,
+  section: "general",
+  label: "Open pull requests in",
+  description: `Where a click on a pull request link opens it: in its own tab of the chat's workspace sidebar, or on its code host. ${MOD_KEY}+click or Shift+click opens the link as usual.`,
+  keywords: ["links", "pull requests", "sidebar", "workspace", "click", "github", "destination"],
+  // The select's base labels; it shows Automatic with what it gives now, e.g. "Automatic (Omnigent)".
+  choices: ["Automatic", "Omnigent", "GitHub"],
+});
+
 export const ADMIN_VIEW_ENTRY = settingsEntry({
   id: "admin-view",
   available: (availability) => availability.adminView,
@@ -249,6 +260,7 @@ export const GENERAL_SETTINGS = [
   TERMINAL_CLIPBOARD_ENTRY,
   OPEN_LINKS_IN_APP_ENTRY,
   OPEN_IN_DESKTOP_APP_ENTRY,
+  PULL_REQUEST_OPEN_DESTINATION_ENTRY,
   ADMIN_VIEW_ENTRY,
   PROJECT_KANBAN_BOARD_ENTRY,
   BROWSER_AGENT_TOOLS_ENTRY,
