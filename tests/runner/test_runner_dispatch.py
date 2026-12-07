@@ -8724,6 +8724,7 @@ async def test_session_peek_rest_warns_when_snapshot_is_unreadable(
     assert out["agent"] is None
     assert out["title"] is None
     assert expected_reason in out["warning"]
+    assert "agent, title and pending prompts are unknown, not empty" in out["warning"]
     assert "retry" in out["warning"]
 
 
