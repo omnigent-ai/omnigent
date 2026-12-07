@@ -8,7 +8,7 @@ import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { factoryKeys } from "@/lib/factoryApi";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import type * as ConversationsModule from "@/hooks/useConversations";
-import { MANDATE_MAX_BYTES } from "./FactoryMandateDialog";
+import { MANDATE_MAX_BYTES, MANDATE_MAX_STORED } from "./FactoryMandateDialog";
 import { ProjectHomeTitle } from "./ProjectHomeHeader";
 
 // The project's header menu is rendered alone, with the real Factory gate and a fake server.
@@ -173,6 +173,11 @@ describe("Factory mandate dialog", () => {
     chooseTab(dialog, "Write");
     const field = await within(dialog).findByRole("textbox", { name: "Mandate" });
     fireEvent.change(field, { target: { value: "Keep payments safe and fast." } });
+    chooseTab(dialog, "Preview");
+    expect(
+      await within(dialog).findByRole("region", { name: "Mandate preview" }),
+    ).toHaveTextContent("Keep payments safe and fast.");
+    expect(dialog).toHaveTextContent("Running sessions pick up changes when they restart.");
     fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
 
     await waitFor(() => expect(screen.queryByRole("dialog", { name: "Mandate" })).toBeNull());
@@ -284,6 +289,13 @@ describe("Factory mandate dialog", () => {
     renderHeader();
     const { dialog, field } = await openMandateEditor();
 
+    // The size shows only past half the limit.
+    fireEvent.change(field, { target: { value: "x".repeat(16_000) } });
+    expect(within(dialog).queryByTestId("factory-mandate-size")).toBeNull();
+    fireEvent.change(field, { target: { value: "x".repeat(16_001) } });
+    expect(within(dialog).getByTestId("factory-mandate-size")).toHaveTextContent(
+      "Consider trimming it.",
+    );
     // Exactly the limit saves; one byte more doesn't.
     fireEvent.change(field, { target: { value: "x".repeat(MANDATE_MAX_BYTES) } });
     expect(within(dialog).getByTestId("factory-mandate-size")).toHaveTextContent(
@@ -296,6 +308,28 @@ describe("Factory mandate dialog", () => {
     fireEvent.change(field, { target: { value: "é".repeat(MANDATE_MAX_BYTES / 2 + 1) } });
     expect(within(dialog).getByTestId("factory-mandate-size")).toHaveTextContent(
       `${(MANDATE_MAX_BYTES + 2).toLocaleString()} / ${MANDATE_MAX_BYTES.toLocaleString()} bytes`,
+    );
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    fireEvent.submit(field.closest("form")!);
+    expect(writes(server.recorded)).toEqual([]);
+    // Over the limit, Preview still says why Save is off.
+    chooseTab(dialog, "Preview");
+    await within(dialog).findByRole("region", { name: "Mandate preview" });
+    expect(within(dialog).getByTestId("factory-mandate-size")).toBeVisible();
+  });
+
+  it("won't save non-ASCII text that fits in bytes but is too long to store", async () => {
+    const server = serve({ mandate: "", level: LEVEL_MANAGE });
+    renderHeader();
+    const { dialog, field } = await openMandateEditor();
+
+    // The server stores the mandate as JSON, where each "中" escapes to six characters.
+    const fits = Math.floor((MANDATE_MAX_STORED - 2) / 6);
+    fireEvent.change(field, { target: { value: "中".repeat(fits) } });
+    expect(within(dialog).getByRole("button", { name: "Save" })).toBeEnabled();
+    fireEvent.change(field, { target: { value: "中".repeat(fits + 1) } });
+    expect(within(dialog).getByTestId("factory-mandate-size")).toHaveTextContent(
+      "Too long to store: non-ASCII text takes more room.",
     );
     expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
     fireEvent.submit(field.closest("form")!);

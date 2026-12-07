@@ -22,10 +22,25 @@ import { readFactorySettings } from "./useFactoryProject";
 
 /** Most UTF-8 bytes a mandate may hold; mirrors `PROJECT_MANDATE_MAX_BYTES` on the server. */
 export const MANDATE_MAX_BYTES = 32_000;
+/** Most characters a mandate may take once stored as JSON; mirrors `PROJECT_MANDATE_MAX_STORED`. */
+export const MANDATE_MAX_STORED = 40_000;
 /** Past this size every session's instructions grow noticeably, so the dialog says so. */
 const MANDATE_LARGE_BYTES = 16_000;
 
 const encoder = new TextEncoder();
+const SHORT_ESCAPES = new Set(['"', "\\", "\n", "\r", "\t", "\b", "\f"]);
+
+/** The mandate's length as the server stores it: JSON with everything but printable ASCII escaped. */
+function storedLength(text: string): number {
+  let length = 2;
+  for (const character of text) {
+    const code = character.codePointAt(0) ?? 0;
+    if (SHORT_ESCAPES.has(character)) length += 2;
+    else if (code >= 0x20 && code <= 0x7e) length += 1;
+    else length += code > 0xffff ? 12 : 6;
+  }
+  return length;
+}
 
 // Document-scale headings for a long mandate: distinct from body text, but sized for a dialog.
 const MANDATE_PREVIEW_CLASS =
@@ -142,7 +157,9 @@ function MandateForm({
   // Editors open on Write, as the app's other Markdown editors do; others read it rendered.
   const [mode, setMode] = useState<"write" | "preview">(canEdit ? "write" : "preview");
   const bytes = encoder.encode(draft).length;
-  const tooLarge = bytes > MANDATE_MAX_BYTES;
+  // Non-ASCII text can fit the byte limit yet escape past the stored one.
+  const tooLongToStore = storedLength(draft) > MANDATE_MAX_STORED;
+  const tooLarge = bytes > MANDATE_MAX_BYTES || tooLongToStore;
   const large = !tooLarge && bytes > MANDATE_LARGE_BYTES;
   function submit(event: FormEvent) {
     event.preventDefault();
@@ -197,6 +214,9 @@ function MandateForm({
           data-testid="factory-mandate-size"
         >
           {bytes.toLocaleString()} / {MANDATE_MAX_BYTES.toLocaleString()} bytes
+          {tooLongToStore &&
+            bytes <= MANDATE_MAX_BYTES &&
+            " · Too long to store: non-ASCII text takes more room. Shorten it to save."}
           {large &&
             ` · Every session in this project loads the mandate, about ${Math.round(bytes / 4).toLocaleString()} tokens each. Consider trimming it.`}
         </p>
