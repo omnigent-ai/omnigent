@@ -74,7 +74,7 @@ import {
   readPinnedConversationIds,
   setLegacyPinnedConversationId,
 } from "@/shell/sidebarNav";
-import { apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
+import { ApiError, apiErrorFromResponse, stopSession } from "@/lib/sessionsApi";
 import { isStaleCursorError, useRestartOnStaleCursor } from "@/lib/staleCursor";
 import { isRetryableRequestError } from "@/lib/queryRetry";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
@@ -114,6 +114,65 @@ export const PROJECTS_REFETCH_INTERVAL_MS = 60_000;
  * untouched.
  */
 export const SEARCH_FETCH_TIMEOUT_MS = 10_000;
+
+/**
+ * Client-side deadline for an ordinary session-list page fetch — plain
+ * `?after=` pagination, the pinned scopes, per page. These requests are
+ * indexed server-side and normally answer in well under a second, but a slow
+ * or stalled backend could otherwise hold the sidebar's spinner open for
+ * minutes (the fetch has no timeout of its own). Matches the search deadline:
+ * 10 s is generous headroom over the happy path while still ending a hung
+ * request, and combined with `retryListFetch`'s ≤3 retries the whole failure
+ * window stays bounded — at most four requests times the deadline plus the
+ * retry backoff, then the query settles into its normal error/retry UI.
+ * Unlike a search timeout, which is terminal (see
+ * {@link SEARCH_FETCH_TIMEOUT_MS}), a list timeout surfaces as a retryable
+ * gateway-timeout `ApiError` so a transient stall recovers through the
+ * existing retry policy.
+ */
+export const LIST_FETCH_TIMEOUT_MS = 10_000;
+
+/**
+ * Deadline signal for one list page fetch, layered on the query's cancellation
+ * signal: the deadline ends a hung request while the query signal still
+ * aborts a superseded or unmounted page walk. (Search pages replace the query
+ * signal with their own timeout instead, see `fetchConversationsPage`.)
+ */
+function listDeadlineSignal(requestSignal: AbortSignal | undefined): AbortSignal {
+  const deadline = AbortSignal.timeout(LIST_FETCH_TIMEOUT_MS);
+  return requestSignal ? AbortSignal.any([requestSignal, deadline]) : deadline;
+}
+
+/**
+ * Re-raise a list page's deadline abort as a gateway-timeout `ApiError`.
+ * `retryListFetch` treats the search timeout's `TimeoutError` as terminal, but
+ * a list page that blows its deadline is an ordinary transient failure and
+ * must go through the same retry policy as a 5xx.
+ */
+function listTimeoutError(): ApiError {
+  return new ApiError(
+    `Session list request timed out after ${LIST_FETCH_TIMEOUT_MS / 1000}s`,
+    504,
+    null,
+  );
+}
+
+/**
+ * One `GET /v1/sessions` page fetch bounded by the list deadline (see
+ * {@link LIST_FETCH_TIMEOUT_MS}). A deadline abort is re-raised as a retryable
+ * `ApiError`; the caller's own cancellation signal still propagates untouched.
+ */
+async function fetchSessionsPageWithDeadline(
+  url: string,
+  requestSignal?: AbortSignal,
+): Promise<Response> {
+  try {
+    return await authenticatedFetch(url, { signal: listDeadlineSignal(requestSignal) });
+  } catch (error) {
+    if (isAbortTimeout(error)) throw listTimeoutError();
+    throw error;
+  }
+}
 
 /**
  * True for the DOMException a fetch raises when its `AbortSignal.timeout`
@@ -671,16 +730,21 @@ export async function fetchConversationsPage({
   // query key (which drops `project`) and the cache-membership check. This
   // list never requests the server's "unfiled" (`project=`) slice.
   if (project) params.set("project", project);
-  // Bound search fetches with a client-side deadline (see
-  // SEARCH_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
-  // hang, and the palette shows "Searching…" for the whole in-flight window.
-  // Plain list pagination is indexed/fast, so it keeps no timeout.
-  const signal = searchQuery ? AbortSignal.timeout(SEARCH_FETCH_TIMEOUT_MS) : requestSignal;
+  // Bound fetches with a client-side deadline (see SEARCH_FETCH_TIMEOUT_MS and
+  // LIST_FETCH_TIMEOUT_MS): a search whose server-side index is missing can
+  // hang, and a stalled backend would otherwise hold the sidebar's spinner
+  // open for minutes. Search keeps its own, shorter-than-server timeout
+  // (terminal on expiry, so the abort re-raises untouched); plain list
+  // pagination layers the list deadline on the query's cancellation signal and
+  // retries a timeout like any other transient failure.
+  const url = `/v1/sessions?${params.toString()}`;
   const readMarker = muteReadMarker();
   // Taken before the request, so a stream report that arrives while it is in flight can
   // be told apart from the state this response describes.
   const sinceOrder = currentPendingOrder();
-  const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`, { signal });
+  const res = searchQuery
+    ? await authenticatedFetch(url, { signal: AbortSignal.timeout(SEARCH_FETCH_TIMEOUT_MS) })
+    : await fetchSessionsPageWithDeadline(url, requestSignal);
   // Carries the server's `code`, so a dead cursor stays recognizable as
   // `stale_cursor` instead of an opaque "400 Bad Request".
   if (!res.ok) throw await apiErrorFromResponse(res);
@@ -1874,6 +1938,16 @@ export interface PinnedConversationsResult {
    */
   filterHonored: boolean;
   filterHonoredByScope?: { mine: boolean; shared?: boolean };
+  /**
+   * True when at least one requested scope failed (its fetch errored or blew
+   * its deadline). The rows from the scope that succeeded are still returned —
+   * a failed scope is never reported as an empty pin list — and the failed
+   * scope reports `filterHonored: false`, keeping the destructive localStorage
+   * migration and pin reorder inert until a complete result arrives. Absent on
+   * a fully successful result; when every requested scope fails, the promise
+   * rejects instead so the query's retry policy and error UI apply.
+   */
+  partial?: boolean;
 }
 
 /**
@@ -1907,10 +1981,13 @@ async function fetchPinnedScope(
   let after: string | undefined;
   for (;;) {
     if (after) params.set("after", after);
-    // Each page advances the raw session cursor, including members of large families.
+    // Each page advances the raw session cursor, including members of large
+    // families. Bounded by the list deadline like the sidebar's pages (see
+    // LIST_FETCH_TIMEOUT_MS) — an unbounded pin page would stall the whole
+    // pinned query.
     const readMarker = muteReadMarker();
     // eslint-disable-next-line no-await-in-loop
-    const res = await authenticatedFetch(`/v1/sessions?${params.toString()}`);
+    const res = await fetchSessionsPageWithDeadline(`/v1/sessions?${params.toString()}`);
     // eslint-disable-next-line no-await-in-loop
     if (!res.ok) throw await apiErrorFromResponse(res);
     const page = applySessionTombstones(
@@ -1958,12 +2035,30 @@ export async function fetchPinnedConversations(
   sharedEnabled = true,
   limit = sidebarConfig.pinCap,
 ): Promise<PinnedConversationsResult> {
-  const [mine, shared] = await Promise.all([
+  // The scopes settle independently: one slow or failed scope must not hide or
+  // delay the other scope's pins. A rejected scope's rows are unknown — never
+  // an empty pin list — so the surviving scope's rows are returned with
+  // `partial: true` and the failed scope's honored-ness reported false (the
+  // destructive localStorage migration and pin reorder stay inert until a
+  // complete result arrives). Only when every requested scope fails does this
+  // reject, leaving the query's retry policy and error state in charge.
+  const [mineSettled, sharedSettled] = await Promise.allSettled([
     fetchPinnedScope("mine", limit),
     sharedEnabled ? fetchPinnedScope("shared", limit) : Promise.resolve(undefined),
   ]);
+  // Nothing succeeded — reject with the mine scope's failure (the shared scope's,
+  // if any, is equally terminal).
+  if (
+    mineSettled.status === "rejected" &&
+    (sharedSettled.status === "rejected" || !sharedEnabled)
+  ) {
+    throw mineSettled.reason;
+  }
+  const mine = mineSettled.status === "fulfilled" ? mineSettled.value : undefined;
+  const shared = sharedSettled.status === "fulfilled" ? sharedSettled.value : undefined;
+  const partial = mine === undefined || (sharedEnabled && shared === undefined);
   const byId = new Map(
-    [...mine.conversations, ...(shared?.conversations ?? [])].map((row) => [row.id, row]),
+    [...(mine?.conversations ?? []), ...(shared?.conversations ?? [])].map((row) => [row.id, row]),
   );
   return {
     conversations: [...byId.values()].sort(
@@ -1972,11 +2067,15 @@ export async function fetchPinnedConversations(
           Number(a.family?.pinned_at ?? a.labels[PINNED_LABEL_KEY] ?? 0) ||
         b.id.localeCompare(a.id),
     ),
-    filterHonored: mine.filterHonored && (shared?.filterHonored ?? true),
+    // A failed scope's honored-ness is unknown; report it not-honored so the
+    // localStorage→server migration and pin reorder wait for a complete result.
+    filterHonored:
+      (mine?.filterHonored ?? false) && (sharedEnabled ? (shared?.filterHonored ?? false) : true),
     filterHonoredByScope: {
-      mine: mine.filterHonored,
-      ...(shared ? { shared: shared.filterHonored } : {}),
+      mine: mine?.filterHonored ?? false,
+      ...(sharedEnabled ? { shared: shared?.filterHonored ?? false } : {}),
     },
+    ...(partial ? { partial: true } : {}),
   };
 }
 
