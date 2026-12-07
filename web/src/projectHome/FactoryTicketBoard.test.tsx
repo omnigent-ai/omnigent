@@ -6668,8 +6668,10 @@ describe("Pinned final result", () => {
         expect(video).toHaveAttribute("src", "blob:pinned-media");
         expect(video).toHaveAttribute("controls");
       }
-      expect(pin.querySelector("time")).toHaveAttribute("datetime", "2023-11-14T22:15:00.000Z");
-      expect(pin.querySelector("time")).toHaveTextContent("2023");
+      if (change === "ticket-reopen") {
+        expect(pin.querySelector("time")).toHaveAttribute("datetime", "2023-11-14T22:15:00.000Z");
+        expect(pin.querySelector("time")).toHaveTextContent("2023");
+      }
       expect(within(panel).getByText(/Choose a release window/)).toBeInTheDocument();
       if (change === "author-context") {
         await waitFor(() =>

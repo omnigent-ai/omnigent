@@ -21,6 +21,8 @@ descriptions and comments, with recoverable drafts and authenticated previews.
   media or create an extra ticket. Removing a reference does not delete a file
   that another draft or comment may still use. Refused ticket/project reads drop
   the matching draft scope, including outstanding media selections.
+- `completed-result`: Completed tickets show their current final update below the
+  description, with loading, absent, unavailable and retry states; reopening hides it.
 
 ## How to get to it (user POV)
 
@@ -32,8 +34,13 @@ Videos also open from the project's Files view using its existing file viewer.
 
 ### Completed-ticket final update
 
-Open a completed ticket to read its latest final update directly below the
-description. It includes the full Markdown, timestamp and authenticated project
+From the project's Board, select a completed ticket's card to open its panel.
+When the board groups end stages in a folded **Finished** strip, open that strip
+first. Alternatively, open the direct link,
+`/projects/<project-name>?ticket=<ticket-id>`. Board search results, related-ticket
+links and ticket links in Files also open the same panel. For a completed ticket,
+each entry point shows the latest final update directly below the description.
+It includes the full Markdown, timestamp and authenticated project
 images or videos. File links use the author's readable session, falling back to
 the project's readable Lead session. The section does not answer an open question
 or clear an unsent draft.
@@ -51,11 +58,6 @@ update section to retry; a settings mismatch also refreshes project settings,
 while keeping the open question and drafts. Older settings responses without the
 fingerprint omit this optional section and keep the ordinary panel available.
 
-The pinned-result component journey in `FactoryTicketBoard.test.tsx` covers these
-states, author-session navigation, late responses, open questions and drafts.
-`test_pinned_result_read_grid` in `tests/factory/test_ticket_journeys.py` covers the
-bounded read, current completion interval, encrypted history and query budget.
-
 ## Driving it with the repro environment
 
 Preconditions: a Factory project with Editor access, and supported images or short
@@ -69,6 +71,38 @@ videos under 50 MB. Reuse the existing project's ticket when verifying edits.
   and attachment scenarios cover bounded video, permission checks and safe download headers.
 - Real server: attach an image and a short video in the inline panel, save it,
   edit the description and comment with media; reload and verify both previews.
+
+For `completed-result`, use a disposable ticket in a project with an active stage
+and at least two end stages so one can be reclassified without removing the last:
+
+1. Move the ticket into Done with its Stage selector. Post "Release verified" with
+   the ticket-comment tool using `final: true`. Open the **Finished** strip,
+   select its board card and confirm that Final update shows that text and a
+   timestamp below the description. Open its direct link in another tab and
+   confirm the same result.
+2. Choose Reopen on the ticket. Confirm that Final update disappears, while
+   any open question and unsent draft remain. Move it to Done again: it now says
+   no final has been posted for this completion. Post a new final update and
+   confirm that the new text replaces the old completion's result.
+3. Keep the completed ticket open. In another tab, open **Edit stages**, make
+   its Done stage active and save. Reload the ticket tab: the pin
+   disappears. Restore Done as an end stage and reload the ticket tab again:
+   the same final returns. Reloading gets fresh settings; it does not exercise
+   recovery from stale cached settings.
+4. For deterministic stale-settings recovery, run this existing component journey
+   from `web/`: `pnpm exec vitest run src/projectHome/FactoryTicketBoard.test.tsx -t ticket-reopen`.
+   It retains old cached settings, serves a newer result fingerprint, then chooses
+   **Try again** in Final update and verifies the result returns with drafts intact.
+   This journey is the evidence for that timing-sensitive recovery branch.
+
+The pinned-result journey in `web/src/projectHome/FactoryTicketBoard.test.tsx`
+covers direct-link opening, these lifecycle/settings states, author-session
+navigation, late responses, questions and drafts. Its scenario
+"names ticket %s and preserves navigation through expansion" covers ordinary card
+navigation. The completed-card route to Final update is covered by manual step 1;
+search results, related tickets and Files links lead to the same panel.
+`test_pinned_result_read_grid` in `tests/factory/test_ticket_journeys.py` covers the bounded read, current completion
+interval, encrypted history and query budget.
 
 ## Gotchas
 
