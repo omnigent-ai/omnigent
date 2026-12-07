@@ -96,6 +96,7 @@ import {
 import { FactoryTicketMediaEditor, useFactoryTicketMedia } from "./FactoryTicketMediaEditor";
 
 import { ticketMediaEditorText, replaceTicketMediaText } from "./factoryTicketMediaFormat";
+import { FactoryTicketSpend } from "./FactoryTicketSpend";
 
 const NO_RELATED: string[] = [];
 const NO_ROLES: ProjectIdentity[] = [];
@@ -355,6 +356,7 @@ export function FactoryTicketPanel({
             <dd className="min-w-0 break-words">{ticket.requested_by}</dd>
           </>
         )}
+        <FactoryTicketSpend projectId={projectId} ticketId={ticketId} />
         <dt className="text-muted-foreground">Updated</dt>
         <dd>
           <SessionUpdatedLabel updatedAt={ticket.updated_at} />

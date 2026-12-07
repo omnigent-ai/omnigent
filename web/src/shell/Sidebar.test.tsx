@@ -3615,6 +3615,19 @@ describe("Sidebar project Show more", () => {
       }),
     );
   const filedIds = (count: number) => filedSessions(count).map((c) => c.id);
+  // A head and its fourteen nested sessions, all newer than the filed sessions.
+  const familySessions = () => {
+    const family = { id: "family", representative_id: "conv_parent", pinned: false };
+    return ["conv_parent", ...Array.from({ length: 14 }, (_, i) => `conv_nested_${i}`)].map(
+      (id, index) =>
+        conv(id, "Claude Code", {
+          labels: { omni_project: "Customer X" },
+          family,
+          created_at: index + 1,
+          updated_at: 150,
+        }),
+    );
+  };
   const folderRowIds = () =>
     Array.from(
       screen
@@ -3813,12 +3826,24 @@ describe("Sidebar project Show more", () => {
         { height: "280px", overflow: "hidden" },
       ],
     },
+    {
+      reduceMotion: false,
+      collapsedFamily: true,
+      animated: ["UL", "LI", "LI", "LI", "LI", "LI"],
+      listKeyframes: [
+        { height: "140px", overflow: "hidden" },
+        { height: "280px", overflow: "hidden" },
+      ],
+    },
     { reduceMotion: true, animated: [], listKeyframes: undefined },
   ])(
-    "slides the list open over the rows Show more adds (reduced motion: $reduceMotion)",
-    ({ reduceMotion, animated, listKeyframes }) => {
+    "slides the list open over the rows Show more adds (reduced motion: $reduceMotion, collapsed family: $collapsedFamily)",
+    ({ reduceMotion, collapsedFamily = false, animated, listKeyframes }) => {
       projectsMock.push("Customer X");
-      mockConversations(filedSessions(12));
+      if (collapsedFamily) {
+        localStorage.setItem(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY, JSON.stringify(["family"]));
+      }
+      mockConversations([...(collapsedFamily ? familySessions() : []), ...filedSessions(12)]);
       // jsdom has no layout or Web Animations: lists measure 28px per row, and
       // animations are recorded instead of played.
       const animate = vi.fn();
@@ -3850,6 +3875,27 @@ describe("Sidebar project Show more", () => {
       }
     },
   );
+
+  it("lists a full page of visible sessions per Show more past a collapsed family", () => {
+    projectsMock.push("Customer X");
+    mockConversations([
+      conv("conv_top", "Claude Code", { labels: { omni_project: "Customer X" }, updated_at: 200 }),
+      ...familySessions(),
+      ...filedSessions(10),
+    ]);
+    renderSidebar();
+    toggleFolder();
+    fireEvent.click(screen.getByRole("button", { name: "Collapse session family" }));
+
+    expect(folderRowIds()).toEqual(["conv_top", "conv_parent", ...filedIds(3)]);
+    // The head keeps its chevron for the members it hides.
+    expect(screen.getByRole("button", { name: "Expand session family" })).toBeInTheDocument();
+    fireEvent.click(screen.getByTestId("project-show-more"));
+    expect(folderRowIds()).toEqual(["conv_top", "conv_parent", ...filedIds(8)]);
+    fireEvent.click(screen.getByTestId("project-show-more"));
+    expect(folderRowIds()).toEqual(["conv_top", "conv_parent", ...filedIds(10)]);
+    expect(screen.queryByTestId("project-show-more")).toBeNull();
+  });
 
   it("offers no Show more for a folder of five sessions", () => {
     projectsMock.push("Customer X");

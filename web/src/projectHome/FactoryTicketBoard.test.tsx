@@ -652,7 +652,8 @@ describe("Expanded Factory ticket", () => {
 
   it("preserves description and comment drafts and keeps property errors in the main column", async () => {
     vi.stubGlobal("omnigentDesktop", { kind: "electron" });
-    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockReturnValue(900);
+    let panelWidth = 899;
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => panelWidth);
     const pullRequestsPath = `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/pull-requests`;
     serve({
       owned: true,
@@ -666,7 +667,7 @@ describe("Expanded Factory ticket", () => {
           : undefined;
       },
     });
-    renderHome(true);
+    const client = renderHome(true);
     const panel = await openTicketCard();
     fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
     const title = within(panel).getByRole("textbox", { name: "Title" });
@@ -705,14 +706,31 @@ describe("Expanded Factory ticket", () => {
       pullRequestUrl.setSelectionRange(8, 26);
     });
     fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
-    expect(within(panel).getByRole("textbox", { name: "Pull request URL" })).toBe(pullRequestUrl);
-    expect(pullRequestUrl).toHaveValue("https://github.com/example/repo/pull/7");
-    expect(pullRequestUrl).toHaveFocus();
-    expect(pullRequestUrl).toHaveProperty("selectionStart", 8);
-    expect(pullRequestUrl).toHaveProperty("selectionEnd", 26);
+    const expectPullRequestDraft = () => {
+      expect(within(panel).getByRole("textbox", { name: "Pull request URL" })).toBe(pullRequestUrl);
+      expect(pullRequestUrl).toHaveValue("https://github.com/example/repo/pull/7");
+      expect(pullRequestUrl).toHaveFocus();
+      expect(pullRequestUrl).toHaveProperty("selectionStart", 8);
+      expect(pullRequestUrl).toHaveProperty("selectionEnd", 26);
+    };
+    const resizePanel = async (width: number) => {
+      panelWidth = width;
+      await act(async () => {
+        client.setQueryData<FactorySettings>(
+          factoryKeys.settings(PROJECT_ID),
+          (settings) => settings && { ...settings, mandate: `panel width ${width}` },
+        );
+      });
+    };
     expect(screen.queryByRole("separator", { name: "Resize ticket panel" })).toBeNull();
     expect(aside.style.width).toBe("");
-    const properties = within(panel).getByRole("complementary", { name: "Ticket properties" });
+    expect(within(panel).queryByRole("complementary", { name: "Ticket properties" })).toBeNull();
+    expectPullRequestDraft();
+    await resizePanel(900);
+    const properties = await within(panel).findByRole("complementary", {
+      name: "Ticket properties",
+    });
+    expectPullRequestDraft();
     expect(within(properties).getByText("Requested by")).toBeInTheDocument();
     expect(within(properties).queryByText("Owner")).toBeNull();
     expect(within(properties).queryByText("Cost")).toBeNull();
@@ -728,13 +746,14 @@ describe("Expanded Factory ticket", () => {
       pullRequestUrl.focus();
       pullRequestUrl.setSelectionRange(8, 26);
     });
+    await resizePanel(899);
+    await waitFor(() =>
+      expect(within(panel).queryByRole("complementary", { name: "Ticket properties" })).toBeNull(),
+    );
+    expectPullRequestDraft();
     fireEvent.click(within(panel).getByRole("button", { name: "Restore ticket panel" }));
     expect(screen.getByTestId("factory-ticket-board")).toBe(board);
-    expect(within(panel).getByRole("textbox", { name: "Pull request URL" })).toBe(pullRequestUrl);
-    expect(pullRequestUrl).toHaveValue("https://github.com/example/repo/pull/7");
-    expect(pullRequestUrl).toHaveFocus();
-    expect(pullRequestUrl).toHaveProperty("selectionStart", 8);
-    expect(pullRequestUrl).toHaveProperty("selectionEnd", 26);
+    expectPullRequestDraft();
     expect(board.scrollLeft).toBe(123);
     expect(aside).toHaveStyle({ width: `${initialWidth + 20}px` });
     expect(within(panel).getByRole("textbox", { name: "Description" })).toBe(description);
@@ -1012,6 +1031,82 @@ describe("Factory project home gate", () => {
       "The lane can fill while this stays open.",
     );
   });
+});
+
+describe("Factory ticket cost", () => {
+  it.each([
+    { micros: 1234567, partial: false, error: false },
+    { micros: 1234567, partial: true, error: false },
+    { micros: null, partial: true, error: false },
+    { micros: null, partial: false, error: true },
+  ])(
+    "reads the exact allocation, retains drafts and hides denied cache (%s)",
+    async ({ micros, partial, error }) => {
+      let refuse = false;
+      const path = `/v1/projects/${PROJECT_ID}/factory/beta/spend/attribution/tickets/${TICKET_ID}`;
+      const recorded = serve({
+        owned: false,
+        level: LEVEL_READ,
+        betaAvailable: true,
+        override: (_method, target) =>
+          target === path
+            ? refuse
+              ? [403, { error: { code: "forbidden", message: "Denied" } }]
+              : error
+                ? [409, { error: { code: "conflict", message: "An Editor can refresh it." } }]
+                : [
+                    200,
+                    {
+                      generation: "a".repeat(32),
+                      ticket_id: TICKET_ID,
+                      micros,
+                      first_day: 19977,
+                      last_day: 20006,
+                      as_of: 1728600000,
+                      partial,
+                      skipped: partial ? 1 : 0,
+                      page_skipped: 0,
+                      approximate: true,
+                      approximation_reasons: ["lossy_spend_collection"],
+                      limitations: "Historical role changes are not reconstructed.",
+                    },
+                  ]
+            : undefined,
+      });
+      const client = renderHome(true);
+      const panel = await openTicketCard();
+      fireEvent.click(
+        await within(panel).findByRole("button", {
+          name: micros === null ? "Cost unavailable" : `≈ $1.23${partial ? " (partial)" : ""}`,
+        }),
+      );
+      const details = await screen.findByRole("dialog", { name: "Ticket cost details" });
+      if (error) {
+        expect(details).toHaveTextContent("An Editor can refresh it.");
+        expect(details).not.toHaveTextContent("Not saved");
+      } else {
+        expect(details).toHaveTextContent("2024-09-11 – 2024-10-10 UTC");
+        expect(details).toHaveTextContent("Root session-day costs allocated by ticket activity");
+        if (partial) expect(details).toHaveTextContent("Missing allocation is unknown");
+      }
+      expect(recorded.filter((r) => r.path.startsWith(path)).map((r) => r.path)).toEqual([
+        path + "?days=30",
+      ]);
+      expect(recorded.some((r) => r.method === "POST" && r.path.includes("attribution"))).toBe(
+        false,
+      );
+      refuse = true;
+      await act(async () => {
+        await client.invalidateQueries({
+          queryKey: factoryKeys.ticketSpend(PROJECT_ID, TICKET_ID, 30),
+        });
+      });
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Ticket cost details" })).toBeNull(),
+      );
+      expect(within(panel).queryByText("Ticket cost · Beta")).toBeNull();
+    },
+  );
 });
 
 describe("Factory project spend", () => {

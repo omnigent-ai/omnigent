@@ -115,6 +115,8 @@ user-visible behavior. It then uses exactly these four H2 sections in order:
 
 - [Factory ticket creation and media](./factory-ticket-media.md) covers inline
   filing and image/video context in descriptions and comments.
+- [Factory ticket cost](./factory-ticket-cost.md) covers the ticket property and its access/recovery states.
+
 - [Factory project Summary](./factory-summary.md) covers KPI values, activity
   insights and recorded PR metrics under one project view.
 
