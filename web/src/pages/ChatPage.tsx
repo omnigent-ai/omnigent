@@ -446,6 +446,14 @@ function truncateTitle(raw: string, max = 60): string {
   return slice.slice(0, cut).join("").trimEnd() + "…";
 }
 
+/** Whether a side chat has the focus or is opening to take it, as one opened with this page. */
+function sideChatTakesFocus(): boolean {
+  if (document.activeElement?.closest("[data-side-chat-pane]")) return true;
+  return Object.values(useChatStore.getState().sideChatComposers).some(
+    (composer) => composer.autoFocus,
+  );
+}
+
 /**
  * Single component that drives the chat surface. Streaming + history
  * state lives in `useChatStore` (a Zustand store at module scope), so
@@ -2913,7 +2921,8 @@ function ComposerImpl(
     setSettledConversationId(conversationId ?? null);
     draftConversationIdRef.current = conversationId ?? null;
     // The store binds a clicked session a moment later; keep focus in a rename started meanwhile.
-    if (!isMobileRef.current && !isInlineRenameFocused()) textareaRef.current?.focus();
+    if (!isMobileRef.current && !isInlineRenameFocused() && !sideChatTakesFocus())
+      textareaRef.current?.focus();
 
     return () => {
       if (!conversationId || !dirtyRef.current) return;

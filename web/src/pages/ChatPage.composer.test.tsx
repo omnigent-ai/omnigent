@@ -524,6 +524,28 @@ describe("Composer session drafts", () => {
     }
   });
 
+  it("leaves the focus to a side chat opened with the page", () => {
+    // Asked for before the page opens: its pane takes the focus once it's ready.
+    act(() => useChatStore.getState().requestSideChatFocus("pending:ask"));
+    render(<Composer {...composerProps()} />);
+    expect(textarea()).not.toHaveFocus();
+    act(() => useChatStore.getState().clearSideChatComposer("pending:ask"));
+
+    // Its pane already has the focus.
+    const pane = document.createElement("div");
+    pane.setAttribute("data-side-chat-pane", "");
+    const sideInput = document.createElement("textarea");
+    pane.append(sideInput);
+    document.body.append(pane);
+    try {
+      sideInput.focus();
+      act(() => useChatStore.setState({ conversationId: "conv_other" }));
+      expect(sideInput).toHaveFocus();
+    } finally {
+      pane.remove();
+    }
+  });
+
   it("restores attached files when switching back to a conversation", async () => {
     render(<Composer {...composerProps()} />);
     fireEvent.change(document.querySelector('input[type="file"]') as HTMLInputElement, {
