@@ -551,6 +551,8 @@ def _valid_attention_resume_after(after: Any) -> bool:
         and len(after[3]) <= 2 * BETA_FACTORY_DOC_KEY_MAX_BYTES
     ):
         return False
+    if after[3] == "":
+        return 0 <= after[2] < 2**15
     try:
         raw = bytes.fromhex(after[3])
         if raw.hex() != after[3]:
@@ -563,6 +565,19 @@ def _valid_attention_resume_after(after: Any) -> bool:
         return spec is not None and spec.key.matches(raw.decode())
     except ValueError:
         return False
+
+
+def _next_attention_kind(row: Any) -> list[Any] | None:
+    """Skip an unsaveable kind without passing any resumable kind-121 row."""
+    kind = max(0, row.kind + 1)
+    if kind < 2**15:
+        return [row.workspace_id, row.project_id, kind, ""]
+    project = int(row.project_id, 16) + 1
+    if project < 2**128:
+        return [row.workspace_id, f"{project:032x}", 0, ""]
+    if row.workspace_id < 2**63 - 1:
+        return [row.workspace_id + 1, WORKSPACE_SCOPE, 0, ""]
+    return None
 
 
 def _require_doc_payload(spec: DocKind, payload: dict[str, Any]) -> None:
@@ -2962,8 +2977,10 @@ class SqlAlchemyBetaFactoryStore:
                         position := [row.workspace_id, row.project_id, row.kind, row.doc_key.hex()]
                     )
                 ),
-                after,
+                None,
             )
+            if cursor is None:
+                cursor = _next_attention_kind(page[-1])
         return PurgeBatch(deleted, len(page), cursor, resumed)
 
     def next_claim_workspace(

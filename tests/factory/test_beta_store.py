@@ -109,6 +109,9 @@ def test_documents_replace_by_key_and_list_in_key_order(
         {"after": [0, "not-an-id", 121, attention_key]},
         {"after": [0, project, 121, b"free text".hex()]},
         {"after": [0, project, 999, attention_key]},
+        {"after": [0, project, -1, ""]},
+        {"after": [0, project, 2**15, ""]},
+        {"after": [0, project, True, ""]},
         {"extra": "text"},
         {"holder": 1},
         {"lease_until": True},
@@ -124,6 +127,7 @@ def test_documents_replace_by_key_and_list_in_key_order(
         (122, b"resume".hex()),
         (0, (121).to_bytes(2, "big").hex()),
         (0, b"total".hex()),
+        (2, ""),
     ):
         valid["after"] = [0, project, code, encoded]
         assert store.update_doc(scope, kind, key, lambda _old: valid)

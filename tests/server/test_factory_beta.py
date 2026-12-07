@@ -356,6 +356,7 @@ def test_usage_callback_does_not_register_for_a_per_user_flag(
         "loop",
         "long",
         "long-owner-off",
+        "long-retired",
         "long-fair",
         "long-gated",
         "long-principal",
@@ -535,6 +536,43 @@ async def test_attention_turns_and_viewed_messages(
                 app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
                 assert (await client.get("/v1/factory/attention")).json()["data"] == []
                 return
+        if mode == "long-retired":
+            # Full pages of retired kinds must not permanently hide a later live cursor.
+            from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+            from omnigent.factory.beta import store as beta_store
+            from omnigent.factory.beta.store import WORKSPACE_SCOPE
+
+            beta = app.state.factory.beta
+            after_total = [0, WORKSPACE_SCOPE, 0, b"total".hex()]
+            assert beta.put_doc(
+                WORKSPACE_SCOPE,
+                "attention_resume",
+                "resume",
+                {"v": 1, "holder": "retired-probe", "lease_until": 0, "after": after_total},
+            )
+            with beta._engine.begin() as connection:
+                connection.execute(
+                    sa.insert(SqlBetaFactoryDoc),
+                    [
+                        {
+                            "workspace_id": 0,
+                            "project_id": WORKSPACE_SCOPE,
+                            "kind": kind,
+                            "doc_key": bytes([key]),
+                            "payload": {"v": 1},
+                            "updated_at": int(beta.now()),
+                            "expires_day": None,
+                        }
+                        for kind in (1, 2**15 - 1)
+                        for key in range(3)
+                    ],
+                )
+            monkeypatch.setattr(beta_store, "DELETE_BATCH", 1)
+            page = beta.sweep_attention_cursors(after_total, resume_limit=10)
+            assert page.cursor == [0, WORKSPACE_SCOPE, 2, ""]
+            assert beta.attention_resume_lease("retired-probe", 120) is not None
+            saved = beta.attention_resume_lease("retired-probe", 0, after=page.cursor)
+            assert saved is not None and saved["after"] == page.cursor
         if mode == "long-principal":
             # The Factory cipher requires a background principal for lease and cursor writes.
             from contextlib import contextmanager
@@ -663,7 +701,8 @@ async def test_attention_turns_and_viewed_messages(
             with monkeypatch.context() as page_patch:
                 page_patch.setattr(beta_store, "DELETE_BATCH", 1)
                 unknown_page = beta.sweep_attention_cursors(expected, resume_limit=10)
-            assert unknown_page.cursor == expected and unknown_page.resumed == 0
+            assert unknown_page.cursor == [0, WORKSPACE_SCOPE, 1000, ""]
+            assert unknown_page.resumed == 0
             assert beta.attention_resume_lease("checkpoint-probe", 120) is not None
             saved = beta.attention_resume_lease("checkpoint-probe", 0, after=page.cursor)
             assert saved is not None and saved["after"] == expected
