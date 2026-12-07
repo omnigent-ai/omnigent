@@ -529,3 +529,23 @@ async def test_working_state_guidance_limits_and_gates(make: Any, case: str) -> 
         stored = await tools.call(session, "memory_read", {"path": "working-state"}, None)
         assert not stored.get("isError")
         assert "漢🙂" * 1700 in stored["result"]["output"]
+
+
+@pytest.mark.asyncio
+async def test_ticket_cost_viewer_scope_and_missing_snapshot(make: Any, db_uri: str) -> None:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    ticket = (
+        await client.post(f"/v1/projects/{project}/tickets", json={"title": "Allocated work"})
+    ).json()
+    path = f"/v1/projects/{project}/factory/beta/spend/attribution/tickets/{ticket['id']}"
+    shares = SqlProjectShareProvider(db_uri)
+    entity = SqlAlchemyProjectStore(db_uri).get(project, user_id=ALICE)
+    assert entity is not None
+    assert (await client.get(path, headers={"X-Forwarded-Email": BOB})).status_code == 404
+    shares.grant(entity, BOB, LEVEL_READ, actor=ALICE)
+    response = await client.get(path, headers={"X-Forwarded-Email": BOB})
+    assert response.status_code == 409
+    assert "Editor can refresh" in response.text
+    assert (await client.get(path.replace(ticket["id"], "a" * 32))).status_code == 404
+    app.state.factory.settings.update(project, actor_user_id=ALICE, changes={"enabled": False})
+    assert (await client.get(path)).status_code == 404
