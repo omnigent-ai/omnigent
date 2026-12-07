@@ -3016,16 +3016,31 @@ def build_hook_settings(
     # blocking statusLine path — the forwarder normalizes it into
     # ``context.json``) and chains to whatever the user had globally so
     # claude-hud / their bar still renders.
+    settings["statusLine"] = {
+        "type": "command",
+        "command": _status_line_command(bridge_dir, read_user_status_line_command()),
+    }
+    return settings
+
+
+def _status_line_command(bridge_dir: Path, chain_command: str | None) -> str:
+    """
+    Build the statusLine shell command that captures Claude's payload.
+
+    :param bridge_dir: Bridge directory receiving ``CONTEXT_RAW_FILE``.
+    :param chain_command: Status-line command to pipe the same payload to
+        afterwards so its bar still renders, e.g. ``"claude-hud"``; ``None``
+        captures only.
+    :returns: The ``/bin/sh`` command for ``statusLine.command``.
+    """
     raw_quoted = shlex.quote(str(bridge_dir / CONTEXT_RAW_FILE))
-    status_command = (
+    command = (
         f"p=$(cat); printf '%s' \"$p\" > {raw_quoted}.$$.tmp"
         f" && mv -f {raw_quoted}.$$.tmp {raw_quoted}"
     )
-    chain_command = read_user_status_line_command()
     if chain_command is not None:
-        status_command += f"; printf '%s' \"$p\" | ( {chain_command} )"
-    settings["statusLine"] = {"type": "command", "command": status_command}
-    return settings
+        command += f"; printf '%s' \"$p\" | (\n{chain_command}\n)"
+    return command
 
 
 def _claude_read_rule(directory: PurePath) -> str | None:

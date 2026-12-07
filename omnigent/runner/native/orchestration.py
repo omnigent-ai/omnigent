@@ -10642,6 +10642,26 @@ async def _auto_create_claude_terminal(
         env_spec.scrollback,
         extra={"session_id": session_id},
     )
+    from omnigent.harnesses.claude_native.caller_settings import (
+        claude_settings_args_start,
+        prepare_claude_caller_settings,
+    )
+
+    settings_start = claude_settings_args_start(
+        env_spec.command or "",
+        list(env_spec.args),
+        len(launch_args) - len(claude_args),
+        _claude_terminal_pre_wrapper_env(env_spec),
+    )
+
+    async def prepare_settings(instance: TerminalInstance) -> None:
+        await prepare_claude_caller_settings(
+            instance,
+            bridge_dir=bridge_dir,
+            args_start=settings_start,
+            active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
+        )
+
     timings.mark("prepare_terminal")
     try:
         terminal_view = await resource_registry.launch_required_terminal(
@@ -10653,6 +10673,7 @@ async def _auto_create_claude_terminal(
             # Mark this as the claude-native agent terminal so its pane
             # activity drives the session's PTY-derived working status.
             resource_role=CLAUDE_NATIVE_TERMINAL_ROLE,
+            prepare_terminal=prepare_settings,
         )
     except (Exception, asyncio.CancelledError) as launch_error:
         release_offer()
