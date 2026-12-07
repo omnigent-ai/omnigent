@@ -12,23 +12,29 @@ The supported reader rollback floor is `df8a614f`, the merge of
 [#15986](https://github.com/omnigent-ai/omnigent/pull/15986), and the release that
 contains that merge. The reader slice was reviewed at `dcbc6c49`. Both activity and attachment readers must use the canonical
 `public_event_payload` helper, which removes `notification_batch` and
-`notification_handoff`.
+`notification_handoff`. The compatible reader has been on `main` since 2026-12-05.
+
+Digest writes follow `factory` by default. A deployment with compatible readers
+needs only `OMNIGENT_FEATURES=factory`; the normal deployment, owner and project
+gates still apply. Deployments sharing a database with any reader below the floor
+must explicitly set `-factory_digest_writes` on every writer until all readers
+meet the floor.
 
 1. Deploy that reader release to **every consumer** sharing the database,
    including API and tool-service readers and inactive instances that can receive
    traffic after failover. Merging the reader PR alone is not deployment. Remove
    older images from automatic rollback and scale-out configurations. Record the
    release that establishes the reader floor.
-2. Deploy the digest writer with `factory_digest_writes` off. This separate
-   backend release feature defaults off; enabling `factory` does not enable it.
-   Existing immediate comment and review handoffs continue normally. New digest
-   candidates remain pending, and no new batch or singleton is reserved. Existing
+2. If deploying writers before every reader meets the floor, use
+   `OMNIGENT_FEATURES=factory,-factory_digest_writes`. The explicit opt-out stops
+   new batch and singleton reservations while immediate comment and review
+   handoffs continue normally. New digest candidates remain pending. Existing
    frozen reservations may still drain, using their original recipient and ID.
 3. Only after the deployment owner verifies the entire consumer fleet meets the
-   floor, explicitly enable `factory_digest_writes`. For an environment-based
-   deployment, include it in `OMNIGENT_FEATURES`; the normal Factory deployment,
-   owner and project gates must also be open. Feature values are captured per
-   process, so changing the environment requires replacing the affected processes.
+   floor, remove any `-factory_digest_writes` opt-out. The writer then follows
+   `factory` automatically; a separate positive flag is unnecessary. Feature
+   values are captured per process, so changing the environment requires replacing
+   the affected processes.
 
 Do not enable the writer during a rolling upgrade that still has readers below
 this floor. The writing process's own serializer version is not sufficient.
@@ -72,8 +78,8 @@ background activity. This is the existing tradeoff for keeping settlement atomic
 ## Rollback while manifests exist
 
 The normal supported rollback target is a release at or above the reader floor.
-Keep compatible readers serving for the entire rollback. Disable
-`factory_digest_writes` on every writer, replace the processes and wait for old
+Keep compatible readers serving for the entire rollback. Set
+`-factory_digest_writes` on every writer, replace the processes and wait for old
 instances and their in-flight transactions to finish. That stops new reservations
 but permits the replacement workers to finish existing frozen reservations.
 Turning the gate off does **not** remove manifests already stored, including

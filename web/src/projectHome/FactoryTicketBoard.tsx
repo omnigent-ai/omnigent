@@ -13,17 +13,21 @@ import {
 } from "@dnd-kit/core";
 import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import {
+  AlignLeftIcon,
   FolderIcon,
   ChevronsLeftIcon,
   ChevronsLeftRightIcon,
   ChevronsRightIcon,
   ChevronsRightLeftIcon,
+  PanelsTopLeftIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
+import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
@@ -48,11 +52,12 @@ import { useScrollRestore } from "@/shell/useScrollRestore";
 import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryProjectSummary } from "./FactoryProjectSummary";
-import { FactoryNewTicketDialog, FactoryNewTicketTrigger } from "./FactoryProjectActions";
+import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
+import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
@@ -66,7 +71,11 @@ import {
   usePhoneLane,
 } from "./factoryBoardLanes";
 import { LANE_DIVIDER_CLASS } from "./factoryBoardStyles";
-import { PROJECT_PANEL_CHAT_PARAM, PROJECT_PANEL_TICKET_PARAM } from "./projectHomeNavigation";
+import {
+  FACTORY_NEW_TICKET,
+  PROJECT_PANEL_CHAT_PARAM,
+  PROJECT_PANEL_TICKET_PARAM,
+} from "./projectHomeNavigation";
 import {
   AmbiguousFactoryProjectError,
   readFactorySettings,
@@ -180,11 +189,28 @@ function FactoryProjectHome({
   const previousTicket = useRef(ticketId);
   // Phone role links open the session; a chat already open stays mounted on resize.
   const phone = useIsMobileViewport();
-  const chatSessionId = ticketId !== null ? searchParams.get(PROJECT_PANEL_CHAT_PARAM) : null;
+  const chatSessionId =
+    ticketId !== null && ticketId !== FACTORY_NEW_TICKET
+      ? searchParams.get(PROJECT_PANEL_CHAT_PARAM)
+      : null;
   const [expansion, setExpansion] = useState({ ticketId, expanded: false });
   // Each newly selected ticket starts restored, including browser-history navigation.
   if (expansion.ticketId !== ticketId) setExpansion({ ticketId, expanded: false });
   const expanded = expansion.ticketId === ticketId && expansion.expanded;
+  const splitRef = useRef<HTMLDivElement>(null);
+  const resize = useResizablePanel(
+    ticketId !== null && !expanded && !phone,
+    40,
+    360,
+    "factoryTicketPanelWidthPx",
+    {
+      containerRef: splitRef,
+      minSiblingWidthPx: 320,
+      maxWidthPx: 960,
+      defaultWidthPx: 448,
+      label: "Resize ticket panel",
+    },
+  );
   const composerOpen = Boolean(composer);
   const filesOpen = searchParams.get("view") === "files" && ticketId === null && !composerOpen;
   const summaryOpen =
@@ -251,12 +277,20 @@ function FactoryProjectHome({
   boardParams.delete(PROJECT_PANEL_TICKET_PARAM);
   boardParams.delete(PROJECT_PANEL_CHAT_PARAM);
   const boardHref = `?${boardParams}`;
+  const returnToNewTicket = useRef(false);
+  useEffect(() => {
+    if (ticketId === null && returnToNewTicket.current) {
+      returnToNewTicket.current = false;
+      focusNewTicketTrigger();
+    }
+  }, [ticketId]);
   const closePanel = useCallback(() => {
+    if (ticketId === FACTORY_NEW_TICKET) returnToNewTicket.current = true;
     const next = new URLSearchParams(searchParams);
     next.delete(PROJECT_PANEL_TICKET_PARAM);
     next.delete(PROJECT_PANEL_CHAT_PARAM);
     replaceSearchParams(next);
-  }, [searchParams, replaceSearchParams]);
+  }, [searchParams, replaceSearchParams, ticketId]);
   // Closing a chat returns focus to the role card that opened it.
   const [chatReturn, setChatReturn] = useState<{ ticketId: string; sessionId: string } | null>(
     null,
@@ -340,109 +374,109 @@ function FactoryProjectHome({
   const level = settings.data.permission_level;
   // Ticket and composer navigation temporarily covers Files, preserving its folder URL.
   return (
-    <div className="flex min-h-0 min-w-0 flex-1">
+    <div ref={splitRef} className="flex min-h-0 min-w-0 flex-1">
       <div
         ref={boardRef}
         hidden={!mainAreaVisible}
         className={cn("relative min-h-0 min-w-0 flex-1", mainAreaVisible ? "flex" : "hidden")}
       >
         <TicketCardRelationsProvider>
-          <FactoryNewTicketDialog projectId={projectId}>
-            <FactoryTicketBoard
-              projectId={projectId}
-              projectName={projectName}
-              stages={stages}
-              initialStageId={initialStageId}
-              canEdit={canEditBoard(level)}
-              groupings={ticketGroupings(settings.data)}
-              groupingsReported={settings.data.ticket_filter_groups !== undefined}
-              searchQuery={searchQuery}
-              selectedTicketId={ticketId}
-              scrollPaused={boardHidden}
-              betaViews={
-                settings.data.beta_available === true ? (
-                  <FactoryProjectSpend projectId={projectId} />
-                ) : null
-              }
-              viewNavigation={
-                settings.data.beta_available === true ? (
-                  <nav
-                    aria-label="Project views"
-                    className="flex items-center gap-1 rounded-lg bg-muted p-1"
-                  >
-                    {[false, true].map((summary) => (
-                      <Button
-                        key={String(summary)}
-                        asChild
-                        size="sm"
-                        variant={summaryOpen === summary ? "secondary" : "ghost"}
-                      >
-                        <Link
-                          to={viewHref(summary)}
-                          aria-current={summaryOpen === summary ? "page" : undefined}
-                          onClick={() => useProjectComposerStore.getState().setOpen(false)}
-                        >
-                          {summary ? "Summary" : "Board"}
-                        </Link>
-                      </Button>
-                    ))}
-                  </nav>
-                ) : null
-              }
-              summaryOpen={summaryOpen}
-              summaryView={
-                settings.data.beta_available === true ? (
-                  <FactoryProjectSummary
-                    key={projectId}
-                    projectId={projectId}
-                    permissionLevel={level}
-                    owner={owner}
-                    active={summaryOpen && mainAreaVisible}
-                  />
-                ) : null
-              }
-              teamButton={
-                <FactoryTeamButton
-                  projectId={projectId}
-                  projectName={projectName}
-                  settings={settings.data}
-                  access={teamAccess(owner, level)}
-                />
-              }
-              filesButton={
-                <Button
-                  ref={filesButton}
-                  size="sm"
-                  variant={filesOpen ? "secondary" : "outline"}
-                  aria-expanded={filesOpen}
-                  aria-controls={filesOpen ? `factory-project-files-${projectId}` : undefined}
-                  onClick={() => {
-                    if (filesOpen) closeFiles();
-                    else {
-                      const next = new URLSearchParams(searchParams);
-                      next.set("view", "files");
-                      next.delete(PROJECT_PANEL_TICKET_PARAM);
-                      next.delete(PROJECT_PANEL_CHAT_PARAM);
-                      useProjectComposerStore.getState().setOpen(false);
-                      replaceSearchParams(next);
-                    }
-                  }}
+          <FactoryTicketBoard
+            projectId={projectId}
+            projectName={projectName}
+            stages={stages}
+            initialStageId={initialStageId}
+            canEdit={canEditBoard(level)}
+            groupings={ticketGroupings(settings.data)}
+            groupingsReported={settings.data.ticket_filter_groups !== undefined}
+            searchQuery={searchQuery}
+            selectedTicketId={ticketId}
+            scrollPaused={boardHidden}
+            betaViews={
+              settings.data.beta_available === true ? (
+                <FactoryProjectSpend projectId={projectId} />
+              ) : null
+            }
+            viewNavigation={
+              settings.data.beta_available === true ? (
+                <nav
+                  aria-label="Project views"
+                  data-variant="default"
+                  className={cn(tabsListVariants(), "h-8 shrink-0")}
                 >
-                  <FolderIcon className="size-4" />
-                  Files
-                </Button>
-              }
-              shareButton={
-                <FactoryShareButton
+                  {[false, true].map((summary) => (
+                    <Link
+                      key={String(summary)}
+                      to={viewHref(summary)}
+                      aria-current={summaryOpen === summary ? "page" : undefined}
+                      data-active={summaryOpen === summary ? "" : undefined}
+                      className={tabsTriggerClassName("gap-1.5 px-3")}
+                      onClick={() => useProjectComposerStore.getState().setOpen(false)}
+                    >
+                      {summary ? (
+                        <AlignLeftIcon className="size-3.5" aria-hidden="true" />
+                      ) : (
+                        <PanelsTopLeftIcon className="size-3.5" aria-hidden="true" />
+                      )}
+                      {summary ? "Summary" : "Board"}
+                    </Link>
+                  ))}
+                </nav>
+              ) : null
+            }
+            summaryOpen={summaryOpen}
+            summaryView={
+              settings.data.beta_available === true ? (
+                <FactoryProjectSummary
+                  key={projectId}
                   projectId={projectId}
-                  projectName={projectName}
+                  permissionLevel={level}
                   owner={owner}
-                  level={level}
+                  active={summaryOpen && mainAreaVisible}
                 />
-              }
-              overlayClearance={overlayClearance}
-            />
-          </FactoryNewTicketDialog>
+              ) : null
+            }
+            teamButton={
+              <FactoryTeamButton
+                projectId={projectId}
+                projectName={projectName}
+                settings={settings.data}
+                access={teamAccess(owner, level)}
+              />
+            }
+            filesButton={
+              <Button
+                ref={filesButton}
+                size="sm"
+                variant={filesOpen ? "secondary" : "outline"}
+                aria-expanded={filesOpen}
+                aria-controls={filesOpen ? `factory-project-files-${projectId}` : undefined}
+                onClick={() => {
+                  if (filesOpen) closeFiles();
+                  else {
+                    const next = new URLSearchParams(searchParams);
+                    next.set("view", "files");
+                    next.delete(PROJECT_PANEL_TICKET_PARAM);
+                    next.delete(PROJECT_PANEL_CHAT_PARAM);
+                    useProjectComposerStore.getState().setOpen(false);
+                    replaceSearchParams(next);
+                  }
+                }}
+              >
+                <FolderIcon className="size-4" />
+                Files
+              </Button>
+            }
+            shareButton={
+              <FactoryShareButton
+                projectId={projectId}
+                projectName={projectName}
+                owner={owner}
+                level={level}
+              />
+            }
+            overlayClearance={overlayClearance}
+          />
         </TicketCardRelationsProvider>
         {composer}
       </div>
@@ -453,11 +487,18 @@ function FactoryProjectHome({
           aria-label="Ticket"
           data-escape-owner=""
           className={cn(
-            "flex min-h-0 min-w-0 flex-col",
+            "relative flex min-h-0 min-w-0 flex-col",
             phone ? "w-full flex-1" : "pt-1 pr-4 pb-4 pl-4",
-            !phone && (expanded ? "flex-1" : "w-[28rem] max-w-[45vw] shrink-0 pl-0"),
+            !phone && (expanded ? "flex-1" : "shrink-0 pl-0"),
           )}
+          style={!phone && !expanded ? { width: resize.panelWidth } : undefined}
         >
+          {!phone && !expanded && (
+            <div
+              {...resize.handleProps}
+              className="absolute inset-y-0 -left-1 z-20 w-2 touch-none cursor-col-resize rounded hover:bg-primary/15 focus-visible:bg-primary/15 focus-visible:outline-2 focus-visible:outline-ring"
+            />
+          )}
           {chatSessionId !== null && (
             <ProjectSessionPanel
               key={chatSessionId}
@@ -470,24 +511,37 @@ function FactoryProjectHome({
             hidden={chatSessionId !== null}
             className={chatSessionId !== null ? undefined : "contents"}
           >
-            <FactoryTicketPanel
-              key={ticketId}
-              projectId={projectId}
-              ticketId={ticketId}
-              stages={stages}
-              canEdit={canEditBoard(level)}
-              permissionLevel={level}
-              activityPaused={chatSessionId !== null}
-              onClose={closePanel}
-              returnFocusSessionId={chatReturn?.ticketId === ticketId ? chatReturn.sessionId : null}
-              onFocusReturned={clearChatReturn}
-              boardHref={boardHref}
-              expanded={expanded}
-              onExpandedChange={(next) => {
-                if (next) useProjectComposerStore.getState().setOpen(false);
-                setExpansion({ ticketId, expanded: next });
-              }}
-            />
+            {ticketId === FACTORY_NEW_TICKET ? (
+              <FactoryNewTicketPanel
+                projectId={projectId}
+                canEdit={canEditBoard(level)}
+                boardHref={boardHref}
+                onClose={closePanel}
+                expanded={expanded}
+                onExpandedChange={(next) => setExpansion({ ticketId, expanded: next })}
+              />
+            ) : (
+              <FactoryTicketPanel
+                key={ticketId}
+                projectId={projectId}
+                ticketId={ticketId}
+                stages={stages}
+                canEdit={canEditBoard(level)}
+                permissionLevel={level}
+                activityPaused={chatSessionId !== null}
+                onClose={closePanel}
+                returnFocusSessionId={
+                  chatReturn?.ticketId === ticketId ? chatReturn.sessionId : null
+                }
+                onFocusReturned={clearChatReturn}
+                boardHref={boardHref}
+                expanded={expanded}
+                onExpandedChange={(next) => {
+                  if (next) useProjectComposerStore.getState().setOpen(false);
+                  setExpansion({ ticketId, expanded: next });
+                }}
+              />
+            )}
           </div>
         </aside>
       )}
@@ -646,7 +700,12 @@ function FactoryTicketBoard({
     projectId,
     stages.map((stage) => stage.id),
   );
-  const firstLaneAction = canEdit ? <FactoryNewTicketTrigger appearance="lane" /> : undefined;
+  const firstLaneAction = canEdit ? (
+    <FactoryNewTicketTrigger
+      appearance="lane"
+      onOpen={() => useProjectComposerStore.getState().setOpen(false)}
+    />
+  ) : undefined;
   const toolbar = (
     <div className="flex shrink-0 flex-wrap items-center gap-3 px-4 pb-3">
       {viewNavigation}

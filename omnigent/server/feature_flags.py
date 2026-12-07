@@ -478,13 +478,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
         feature=Feature.FACTORY_DIGEST_WRITES,
         description=(
-            "Reserve Factory ticket digests only after every reader sharing the database "
-            "hides notification_batch metadata. Keep compatible readers during rollback "
-            "until writers are fenced and all manifests are removed"
+            "Reserve ticket digests by default when Factory is enabled. Opt out while any "
+            "reader sharing the database predates the compatible reader floor"
         ),
         owner="server",
         review_by_release="0.30.0",
         frontend_visible=False,
+        follows=Feature.FACTORY,
     ),
     FeatureDefinition(
         feature=Feature.FACTORY,

@@ -239,6 +239,7 @@ export function FactoryTicketActivity({
         {grouped.map((group) => {
           const renderEntry = (entry: TicketEvent) => (
             <ActivityEntry
+              projectId={projectId}
               key={entry.id}
               event={entry}
               labelsBefore={labelsBefore.get(entry.id)}
@@ -284,6 +285,7 @@ export function FactoryTicketActivity({
 }
 
 function ActivityEntry({
+  projectId,
   event,
   labelsBefore,
   roles,
@@ -291,6 +293,7 @@ function ActivityEntry({
   fileSessionId,
   current,
 }: {
+  projectId: string;
   event: TicketEvent;
   labelsBefore: readonly TicketLabel[] | undefined;
   roles: ReadonlyMap<string, ProjectIdentity>;
@@ -329,7 +332,9 @@ function ActivityEntry({
       {event.kind === "output" && <FactoryTicketOutputLink payload={event.payload} />}
       {body !== null && (
         <div className="rounded-md bg-muted/40 p-2">
-          <FoldedTicketMarkdown sessionId={fileSessionId}>{body}</FoldedTicketMarkdown>
+          <FoldedTicketMarkdown sessionId={fileSessionId} projectId={projectId}>
+            {body}
+          </FoldedTicketMarkdown>
         </div>
       )}
     </li>

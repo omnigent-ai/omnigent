@@ -2126,6 +2126,11 @@ function ProjectFolder({
   // Each expansion, archive switch or re-sort restarts the page count and auto-load
   // budget; when paginated, the open session is never left hidden.
   const listScope = JSON.stringify([expanded, archived, sortBy]);
+  // A collapsed family's nested sessions stay with its head without counting toward a page.
+  const isListed = useMemo(() => {
+    const listed = new Set(orderSessionFamilies(conversations, collapsedFamilies));
+    return (row: Conversation) => listed.has(row);
+  }, [conversations, collapsedFamilies]);
   const display = useSidebarDisplayPagination(
     conversations,
     listScope,
@@ -2133,6 +2138,7 @@ function ProjectFolder({
     query.hasNextPage,
     query.fetchNextPage,
     expanded ? conversations.findIndex((c) => c.id === activeConversationId) : -1,
+    isListed,
   );
   const visibleCount = display.rows.length;
   // The project-scoped composer lists a ghost row at the top of the folder, as a
@@ -2162,12 +2168,15 @@ function ProjectFolder({
   useLayoutEffect(() => {
     const from = growFrom.current;
     growFrom.current = null;
-    if (from && listRef.current && visibleCount > from.count) {
+    if (from && listRef.current && listRef.current.childElementCount > from.count) {
       slideOpenAppendedRows(listRef.current, from.height, from.count);
     }
   }, [visibleCount]);
   const showMore = () => {
-    growFrom.current = { height: listRef.current?.offsetHeight ?? 0, count: visibleCount };
+    growFrom.current = {
+      height: listRef.current?.offsetHeight ?? 0,
+      count: listRef.current?.childElementCount ?? 0,
+    };
     return display.loadMore();
   };
   const states = useSessionBadgeStates(conversations);
