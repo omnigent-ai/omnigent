@@ -1,7 +1,13 @@
 // A Factory project's end stages: the stages that finish a ticket, each done or cancelled.
 // Servers that predate end stages report no outcome and end tickets in the last stage.
 
-import { formatTicketCount, type FactoryStage, type StageOutcome } from "./factoryApi";
+import {
+  formatTicketCount,
+  sumTicketCounts,
+  type TicketCount,
+  type FactoryStage,
+  type StageOutcome,
+} from "./factoryApi";
 
 /** Whether the server reports outcomes, so the project can have several end stages. */
 export function supportsOutcomes(stages: readonly FactoryStage[]): boolean {
@@ -43,14 +49,11 @@ export function stageOutcome(
  */
 export function finishedSummary(
   stages: readonly FactoryStage[],
-  counts: ReadonlyMap<string, { count: number; more: boolean }>,
+  counts: ReadonlyMap<string, TicketCount>,
 ): { total: string | undefined; label: string } {
   const known = stages.map((stage) => counts.get(stage.id));
   const total = known.every((count) => count !== undefined)
-    ? formatTicketCount({
-        count: known.reduce((sum, count) => sum + (count?.count ?? 0), 0),
-        more: known.some((count) => count?.more),
-      })
+    ? formatTicketCount(sumTicketCounts(known.filter((count) => count !== undefined)))
     : undefined;
   const label = stages
     .map((stage, index) => {
