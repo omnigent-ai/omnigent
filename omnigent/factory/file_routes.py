@@ -4,8 +4,9 @@ attachments.
 The rules live in :mod:`omnigent.factory.files`, :mod:`~omnigent.factory.file_folders`
 and :mod:`~omnigent.factory.file_comments`. Each route passes the Factory gate first, so
 an upload's body is read only after it: reading needs Viewer, and saving, moving,
-commenting or deleting needs Editor. Uploads take the session attachments' types and
-size limits. Content is always served as a download that the browser can't sniff or run.
+commenting or deleting needs Editor. Uploads take the Factory file types and
+size limits, including bounded video. Content is always served as a download that the
+browser can't sniff or run.
 """
 
 # No ``from __future__ import annotations``: FastAPI must see the routes' dependency

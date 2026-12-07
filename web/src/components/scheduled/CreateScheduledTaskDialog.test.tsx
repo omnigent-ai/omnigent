@@ -7501,6 +7501,18 @@ describe("creating an automation from a session", () => {
     await waitFor(() => expect(onCreated).toHaveBeenCalledWith({ id: "st_new" }));
   });
 
+  it("files the session's automation in the default project unless another is picked", async () => {
+    resolveOrCreateProjectId.mockResolvedValueOnce("proj_automation");
+    renderFromSession({ info: { scheduled_task_projects: true } });
+
+    expect(screen.getByTestId("task-project-trigger")).toHaveTextContent("Omnigent Automation");
+    expect(await submit()).toMatchObject({
+      sourceSessionId: "conv_src",
+      projectId: "proj_automation",
+    });
+    expect(resolveOrCreateProjectId).toHaveBeenCalledWith("Omnigent Automation");
+  });
+
   it.each<[string, Record<string, string>]>([
     ["no repository", {}],
     ["its joined repository label", { "omnigent.sandbox.repo": RUNTIME_REPO }],

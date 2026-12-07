@@ -59,6 +59,7 @@ from omnigent.factory.ticket_store import (
 )
 from omnigent.factory.tools import FactoryTools
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, Feature, resolve_feature_flags
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
@@ -113,6 +114,7 @@ class _Board:
         self.owners: dict[str, str] = {}
         self.flag_off: set[str] = set()
         self.flag_reads: list[tuple[str | None, int, str | None]] = []
+        self.flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory,factory_digest_writes"})
         self.factory = FactoryRuntime(
             db_uri,
             enabled_for=self._enabled,
@@ -123,7 +125,9 @@ class _Board:
         )
         self.sent = _Sessions()
         self.worker = FactoryNotifications(
-            self.factory, self.sent, batch_writes_enabled=lambda: True
+            self.factory,
+            self.sent,
+            batch_writes_enabled=lambda: self.flags.enabled(Feature.FACTORY_DIGEST_WRITES),
         )
 
     def _enabled(self, owner: str | None) -> bool:
@@ -1155,12 +1159,12 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("digest_writes, interval", [(False, 30.0), (True, 5.0)])
+@pytest.mark.parametrize("features, interval", [("", 30.0), ("factory_digest_writes", 5.0)])
 async def test_background_recovery_reads_nothing_while_disabled(
     board: _Board,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    digest_writes: bool,
+    features: str,
     interval: float,
 ) -> None:
     """A disabled background worker performs no SQL regardless of digest polling cadence."""
@@ -1176,9 +1180,9 @@ async def test_background_recovery_reads_nothing_while_disabled(
         return await wait_for(awaitable, timeout)
 
     monkeypatch.setattr(notifications.asyncio, "wait_for", record_wait)
-    monkeypatch.setattr(board.worker, "_batch_writes_enabled", lambda: digest_writes)
+    board.flags = resolve_feature_flags({FEATURES_ENV_VAR: features})
     with recorded_statements(db_uri) as statements:
-        board.worker.start(turn_end_enabled=lambda: False)
+        board.worker.start(turn_end_enabled=lambda: board.flags.enabled(Feature.FACTORY))
         try:
             await wait_for(checked.wait(), 2)
         finally:
@@ -1401,24 +1405,27 @@ async def test_notification_page_batches_and_retains_outages_but_skips_damage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("configured", [False, True], ids=["lead", "configured-router"])
 async def test_new_tickets_reach_the_configured_router_without_a_comment(
-    board: _Board, monkeypatch: pytest.MonkeyPatch
+    board: _Board, monkeypatch: pytest.MonkeyPatch, configured: bool
 ) -> None:
-    """Creation events reach the configured router without exposing batch metadata as activity."""
+    """Real flag resolution wakes a router without a comment and keeps disabled writes private."""
     from omnigent.factory.identity_store import ROUTER_SETTING
 
     project = board.project()
-    board.lead(project)
-    router = board.role(project, "Coordinator")
-    board.factory.settings.update(
-        project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
-    )
+    recipient = board.lead(project)
+    if configured:
+        router = board.role(project, "Coordinator")
+        board.factory.settings.update(
+            project.id, actor_user_id=OWNER, changes={ROUTER_SETTING: router.id}
+        )
+        recipient = router.active_session_id
     clock = [1_800_000_001]
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
     monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
     first = tickets.create_ticket(board.factory, board.person(project), title="New <<< ticket")
     second = tickets.create_ticket(board.factory, board.person(project), title="Another ticket")
-    monkeypatch.setattr(board.worker, "_batch_writes_enabled", lambda: False)
+    board.flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory,-factory_digest_writes"})
     await board.worker.run_pass()
     assert board.sent.turns == []
     assert board.states(project, first["id"], "created") == [NOTIFICATION_DIGEST_PENDING]
@@ -1430,9 +1437,9 @@ async def test_new_tickets_reach_the_configured_router_without_a_comment(
         old_attachment_payload = dict(event.payload)
         assert "notification_batch" not in old_activity_payload
         assert "notification_batch" not in old_attachment_payload
-    monkeypatch.setattr(board.worker, "_batch_writes_enabled", lambda: True)
+    board.flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})
     await board.worker.run_pass()
-    assert board.sent.to() == [router.active_session_id]
+    assert board.sent.to() == [recipient]
     turn = board.sent.turns[0]
     assert first["id"] in turn.text and second["id"] in turn.text
     assert "New < < < ticket" in turn.text

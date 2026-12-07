@@ -4232,6 +4232,8 @@ async def test_run_prewarms_zygote_during_capability_discovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Runner prewarming and connection setup overlap the pending startup probe."""
+    from tests.budgets import budget
+
     host = _make_host_process()
     host._zygote = _FakeZygote(fail_at="none", running=True)  # type: ignore[assignment]
     host._zygote_disabled = False
@@ -4256,11 +4258,13 @@ async def test_run_prewarms_zygote_during_capability_discovery(
     monkeypatch.setattr(host, "_reap_orphans_once", lambda _child_pids=None: 0)
     run_task = asyncio.create_task(host.run())
     try:
+        # Discovery and connection stay pending, so the events prove overlap.
+        # This hang guard allows for executor scheduling on a busy runner.
         await asyncio.wait_for(
             asyncio.gather(
                 discovery_started.wait(), connection_started.wait(), prewarm_started.wait()
             ),
-            timeout=1.0,
+            timeout=budget(10.0),
         )
         assert host._capability_init_task is not None
         assert not host._capability_init_task.done()

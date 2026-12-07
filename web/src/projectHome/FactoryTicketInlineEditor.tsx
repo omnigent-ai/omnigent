@@ -1,4 +1,4 @@
-import { useId, type FormEvent, type KeyboardEvent, type Ref } from "react";
+import { useId, type FormEvent, type KeyboardEvent, type Ref, type ReactNode } from "react";
 import { PencilIcon, PlusIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -120,6 +120,8 @@ export function FactoryTicketDescription({
   formId,
   inputRef,
   sessionId,
+  projectId,
+  renderMediaEditor,
   saving,
   canSave = true,
   error,
@@ -138,6 +140,8 @@ export function FactoryTicketDescription({
   formId: string;
   inputRef?: Ref<HTMLTextAreaElement>;
   sessionId?: string | null;
+  projectId?: string;
+  renderMediaEditor?: (editor: ReactNode) => ReactNode;
   saving: boolean;
   canSave?: boolean;
   error?: string;
@@ -147,6 +151,19 @@ export function FactoryTicketDescription({
   const hintId = useId();
   const errorId = useId();
   const empty = !description.trim();
+  const descriptionInput = (
+    <Textarea
+      ref={inputRef}
+      aria-label="Description"
+      aria-describedby={error ? `${hintId} ${errorId}` : hintId}
+      value={value}
+      maxLength={3000}
+      rows={6}
+      placeholder="Describe the work…"
+      disabled={busy}
+      onChange={(event) => onChange(event.target.value)}
+    />
+  );
   return (
     <section aria-label="Description" className="flex min-w-0 flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
@@ -173,17 +190,7 @@ export function FactoryTicketDescription({
           className="flex min-w-0 flex-col gap-3"
           aria-busy={saving}
         >
-          <Textarea
-            ref={inputRef}
-            aria-label="Description"
-            aria-describedby={error ? `${hintId} ${errorId}` : hintId}
-            value={value}
-            maxLength={3000}
-            rows={6}
-            placeholder="Describe the work…"
-            disabled={busy}
-            onChange={(event) => onChange(event.target.value)}
-          />
+          {renderMediaEditor ? renderMediaEditor(descriptionInput) : descriptionInput}
           <div className="flex flex-wrap items-center justify-end gap-2">
             <p id={hintId} className="mr-auto text-xs text-muted-foreground">
               Markdown supported
@@ -199,7 +206,9 @@ export function FactoryTicketDescription({
       ) : (
         <div data-testid="factory-ticket-description" className="min-w-0">
           {!empty ? (
-            <TicketMarkdown sessionId={sessionId}>{description}</TicketMarkdown>
+            <TicketMarkdown sessionId={sessionId} projectId={projectId}>
+              {description}
+            </TicketMarkdown>
           ) : canEdit ? (
             <Button
               ref={triggerRef}

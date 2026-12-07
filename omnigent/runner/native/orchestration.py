@@ -6717,6 +6717,18 @@ async def _apply_codex_launch_plan_mode(
         raise RuntimeError(message) from exc
 
 
+def _codex_forwarder_auth_headers(auth_token: str | None) -> dict[str, str]:
+    """Keep the runner's binding on its own transcript and child-registration requests."""
+    from omnigent.runner._entry import _runner_tunnel_binding_token_from_env
+    from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER
+
+    headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+    binding_token = _runner_tunnel_binding_token_from_env()
+    if binding_token is not None:
+        headers[RUNNER_TUNNEL_TOKEN_HEADER] = binding_token
+    return headers
+
+
 async def _codex_discover_thread_and_forward(
     *,
     session_id: str,
@@ -7053,7 +7065,7 @@ async def _codex_discover_thread_and_forward(
         server_url = _required_runner_env("RUNNER_SERVER_URL")
         auth_factory = await asyncio.to_thread(_make_auth_token_factory)
         auth_token = await asyncio.to_thread(auth_factory) if auth_factory is not None else None
-        headers: dict[str, str] = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+        headers = _codex_forwarder_auth_headers(auth_token)
 
         # Mirror the discovered Codex thread id onto the Omnigent session as its
         # external_session_id, the same way claude-native records its
@@ -7192,7 +7204,7 @@ async def _codex_forward_known_thread(
         server_url = _required_runner_env("RUNNER_SERVER_URL")
         auth_factory = await asyncio.to_thread(_make_auth_token_factory)
         auth_token = await asyncio.to_thread(auth_factory) if auth_factory is not None else None
-        headers = {"Authorization": f"Bearer {auth_token}"} if auth_token else {}
+        headers = _codex_forwarder_auth_headers(auth_token)
         await supervise_forwarder(
             base_url=server_url,
             headers=headers,

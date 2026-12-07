@@ -325,36 +325,42 @@ describe("Factory files", () => {
     expect(screen.queryByRole("button", { name: "New folder" })).toBeNull();
   });
 
-  it("hides an already loaded preview, comments and writes after permission is revoked", async () => {
-    let refused = false;
-    serve((path) => {
-      if (path.endsWith("/comments")) return json(page([comment]));
-      if (path.endsWith("/content") && refused)
-        return json({ error: { code: "forbidden", message: "Access removed" } }, 403);
-      return undefined;
-    });
-    const client = show(
-      <ProjectFileViewer
-        projectId="project"
-        fileId="file"
-        level={LEVEL_EDIT}
-        onClose={() => {}}
-        onDeleted={() => {}}
-      />,
-    );
-    await screen.findByText("<script>unsafe()</script>");
-    expect(await screen.findByText("Review this")).toBeInTheDocument();
-    refused = true;
-    await client.invalidateQueries({
-      queryKey: [...factoryKeys.file("project", "file"), "content"],
-    });
-    expect(await screen.findByRole("alert")).toHaveTextContent("Access removed");
-    expect(screen.queryByText("<script>unsafe()</script>")).toBeNull();
-    expect(screen.queryByText("Review this")).toBeNull();
-    expect(screen.queryByRole("button", { name: "Move" })).toBeNull();
-    expect(screen.queryByLabelText("File comment")).toBeNull();
-    expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
-  });
+  it.each(["text/plain", "video/mp4"])(
+    "hides a loaded %s preview, comments and writes after permission is revoked",
+    async (content_type) => {
+      let refused = false;
+      serve((path) => {
+        if (path === `${base}/files/file`) return json({ ...file, content_type });
+        if (path.endsWith("/comments")) return json(page([comment]));
+        if (path.endsWith("/content") && refused)
+          return json({ error: { code: "forbidden", message: "Access removed" } }, 403);
+        return undefined;
+      });
+      const client = show(
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={LEVEL_EDIT}
+          onClose={() => {}}
+          onDeleted={() => {}}
+        />,
+      );
+      if (content_type === "text/plain") await screen.findByText("<script>unsafe()</script>");
+      else await waitFor(() => expect(document.querySelector("video")).not.toBeNull());
+      expect(await screen.findByText("Review this")).toBeInTheDocument();
+      refused = true;
+      await client.invalidateQueries({
+        queryKey: [...factoryKeys.file("project", "file"), "content"],
+      });
+      expect(await screen.findByRole("alert")).toHaveTextContent("Access removed");
+      expect(screen.queryByText("<script>unsafe()</script>")).toBeNull();
+      expect(screen.queryByText("Review this")).toBeNull();
+      expect(document.querySelector("video")).toBeNull();
+      expect(screen.queryByRole("button", { name: "Move" })).toBeNull();
+      expect(screen.queryByLabelText("File comment")).toBeNull();
+      expect(screen.getByRole("button", { name: "Download" })).toBeDisabled();
+    },
+  );
 
   it("keeps controls when preview bytes are missing but metadata remains readable", async () => {
     let contentMissing = false;
@@ -975,6 +981,8 @@ describe("Factory files", () => {
     ["PDF", "application/pdf", 8 * 1024 * 1024 + 1, false],
     ["image", "image/png", 10 * 1024 * 1024, true],
     ["image", "image/png", 10 * 1024 * 1024 + 1, false],
+    ["video", "video/mp4", 50 * 1024 * 1024, true],
+    ["video", "video/mp4", 50 * 1024 * 1024 + 1, false],
   ])(
     "%s (%s) preview at %i bytes fetches content: %s",
     async (_kind, content_type, bytes, fetchesContent) => {

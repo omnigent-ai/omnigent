@@ -1331,8 +1331,9 @@ class SqlAlchemyProjectTicketStore:
         since_position: int | None = None,
         limit: int = 50,
         newest_first: bool = False,
+        before_position: int | None = None,
     ) -> Page[TicketEvent]:
-        """Page events by position, reading the same index backwards for *newest_first*."""
+        """Page events by position, optionally below a ticket snapshot's watermark."""
         key = self._ticket_key(project_id, ticket_id)
         if key is None:
             return Page([])
@@ -1367,6 +1368,8 @@ class SqlAlchemyProjectTicketStore:
             )
         if since_position is not None and (newest_first or not use_cursor):
             stmt = stmt.where(SqlProjectTicketEvent.position > since_position)
+        if before_position is not None:
+            stmt = stmt.where(SqlProjectTicketEvent.position < before_position)
         order = (SqlProjectTicketEvent.position, SqlProjectTicketEvent.id)
         stmt = stmt.order_by(
             *(column.desc() if newest_first else column for column in order)
@@ -1421,10 +1424,8 @@ class SqlAlchemyProjectTicketStore:
         next_cursor = f"{page[-1].position}:{page[-1].id}" if len(rows) > limit and page else None
         return Page([_event(row, self._session_ids) for row in page], next_cursor)
 
-    def board_context(
-        self, project_id: str, tickets: Sequence[Ticket], *, owners: bool, asks: bool
-    ) -> tuple[dict[str, str | None], dict[str, TicketEvent]]:
-        """Read a bounded candidate page's effective owners and latest asks.
+    def board_asks(self, project_id: str, tickets: Sequence[Ticket]) -> dict[str, TicketEvent]:
+        """Read a bounded candidate page's latest asks.
 
         Every event is one full-key index seek; envelopes open together so encrypted
         responders do not require one external decryption request per ticket.
@@ -1434,43 +1435,23 @@ class SqlAlchemyProjectTicketStore:
             raise TicketStoreError("board context exceeds the ticket page limit")
         if any(ticket.project_id != project_id for ticket in tickets):
             raise TicketStoreError("board context is outside the project")
-        effective: dict[str, str | None] = {}
         latest: dict[str, TicketEvent] = {}
-        if not tickets or not (owners or asks):
-            return effective, latest
+        if not tickets:
+            return latest
         with self._session("select_board_filter_context") as session:
-            if owners:
-                effective = dict(
+            raw = []
+            for ticket in tickets:
+                if not any(label["key"] == "needs-human" for label in ticket.labels):
+                    continue
+                key = (current_workspace_id(), project_id, ticket.id)
+                raw.extend(
                     session.execute(
-                        select(
-                            SqlProjectTicket.id,
-                            func.coalesce(
-                                SqlProjectTicket.owner_id, SqlProjectTicket.requested_by
-                            ),
-                        ).where(
-                            *_project_scope(project_id),
-                            SqlProjectTicket.id.in_([ticket.id for ticket in tickets]),
-                        )
+                        envelope_row_query(_latest_event_query(key, "ask"), SqlProjectTicketEvent)
                     )
-                    .tuples()
-                    .all()
                 )
-            if asks:
-                raw = []
-                for ticket in tickets:
-                    if not any(label["key"] == "needs-human" for label in ticket.labels):
-                        continue
-                    key = (current_workspace_id(), project_id, ticket.id)
-                    raw.extend(
-                        session.execute(
-                            envelope_row_query(
-                                _latest_event_query(key, "ask"), SqlProjectTicketEvent
-                            )
-                        )
-                    )
-                for row in open_envelope_rows(raw, SqlProjectTicketEvent):
-                    latest[row.ticket_id] = _event(row, self._session_ids)
-        return effective, latest
+            for row in open_envelope_rows(raw, SqlProjectTicketEvent):
+                latest[row.ticket_id] = _event(row, self._session_ids)
+        return latest
 
     def latest_event(self, project_id: str, ticket_id: str, kind: str) -> TicketEvent | None:
         """The ticket's latest event of *kind*, served by ``ix_project_ticket_events_kind``."""
