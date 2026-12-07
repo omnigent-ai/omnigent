@@ -957,7 +957,7 @@ describe("Factory project home gate", () => {
       ).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Upload" })).toBeNull();
       expect(screen.queryByLabelText("Upload project file")).toBeNull();
-      expect(screen.queryByRole("button", { name: "New folder" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "New" })).toBeNull();
       expect(screen.queryByRole("button", { name: "Retry files" })).toBeNull();
     },
   );
@@ -3516,7 +3516,13 @@ describe("Factory board cursor and draft handling", () => {
           : undefined,
     });
     const client = renderHome(true, "/projects/Payments?view=files");
-    fireEvent.click(await screen.findByRole("button", { name: "New folder" }));
+    fireEvent.pointerDown(
+      within(await screen.findByRole("region", { name: "Project files" })).getByRole("button", {
+        name: "New",
+      }),
+      { button: 0 },
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
     fireEvent.change(screen.getByRole("textbox", { name: "New folder name" }), {
       target: { value: "Previous project draft" },
     });
@@ -3530,7 +3536,13 @@ describe("Factory board cursor and draft handling", () => {
     await waitFor(() =>
       expect(screen.queryByRole("textbox", { name: "New folder name" })).toBeNull(),
     );
-    fireEvent.click(screen.getByRole("button", { name: "New folder" }));
+    fireEvent.pointerDown(
+      within(screen.getByRole("region", { name: "Project files" })).getByRole("button", {
+        name: "New",
+      }),
+      { button: 0 },
+    );
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
     expect(screen.getByRole("textbox", { name: "New folder name" })).toHaveValue("");
   });
 
@@ -3611,11 +3623,12 @@ describe("Factory board cursor and draft handling", () => {
         }
         expect(tool).toHaveAttribute("aria-expanded", "true");
         expect(within(panel).getByRole("button", { name: "Upload" })).toBeInTheDocument();
-        expect(within(panel).getByRole("button", { name: "New folder" })).toBeInTheDocument();
+        expect(within(panel).getByRole("button", { name: "New" })).toBeInTheDocument();
         await waitFor(() =>
           expect(within(panel).getByRole("heading", { name: /Files/ })).toHaveFocus(),
         );
-        fireEvent.click(within(panel).getByRole("button", { name: "New folder" }));
+        fireEvent.pointerDown(within(panel).getByRole("button", { name: "New" }), { button: 0 });
+        fireEvent.click(await screen.findByRole("menuitem", { name: "Folder…" }));
         const draft = within(panel).getByRole("textbox", { name: "New folder name" });
         fireEvent.change(draft, { target: { value: "Keep during transient failure" } });
         refuseSettings = true;
