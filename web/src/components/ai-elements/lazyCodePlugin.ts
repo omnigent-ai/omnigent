@@ -4,16 +4,8 @@ import type { CodeHighlighterPlugin, HighlightOptions, ThemeInput } from "stream
 // recover it from the highlight method's signature.
 type HighlightResult = NonNullable<ReturnType<CodeHighlighterPlugin["highlight"]>>;
 
-// The Shiki code plugin (shikiCodePlugin) statically imports Shiki's engine,
-// including its WASM regex engine. Importing it eagerly pulls that engine into
-// the main entry chunk even when no code block ever renders.
-//
-// This wrapper defers the shikiCodePlugin import until the first highlight
-// call, mirroring the lazy Monaco/Shiki pattern elsewhere in the app, so the
-// engine splits into its own chunk loaded on demand. It satisfies the same
-// CodeHighlighterPlugin contract Streamdown consumes: getThemes() returns the
-// default themes synchronously, and highlight() returns null while the engine
-// loads, resolving tokens through the callback once it's ready.
+// Loads shikiCodePlugin on the first highlight so Shiki's engine stays out of the entry chunk.
+// Until it loads, highlight() returns null and delivers tokens through its callback.
 
 const DEFAULT_THEMES: [ThemeInput, ThemeInput] = ["github-light", "github-dark"];
 

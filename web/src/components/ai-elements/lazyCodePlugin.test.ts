@@ -81,6 +81,8 @@ describe("lazyCodePlugin — deferred Shiki engine", () => {
     expect(result.tokens.map(lineText)).toEqual([struct, "func main() {}"]);
     const keyword = result.tokens[1].find((token) => token.content === "func");
     const plain = result.tokens[1].find((token) => token.content.startsWith("("));
+    expect(keyword).toBeDefined();
+    expect(plain).toBeDefined();
     expect(keyword?.htmlStyle).not.toEqual(plain?.htmlStyle);
   }, 30_000);
 

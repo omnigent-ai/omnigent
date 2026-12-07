@@ -40,6 +40,9 @@ const getHighlighter = (language: BundledLanguage | "text", themes: [ThemeInput,
   if (!highlighter) {
     highlighter = createHighlighter({ themes, langs: [language] });
     highlighters.set(key, highlighter);
+    // A failed grammar or theme load is retried on the next highlight.
+    // oxlint-disable-next-line eslint-plugin-promise(prefer-await-to-then)
+    void highlighter.catch(() => highlighters.delete(key));
   }
   return highlighter;
 };
@@ -59,14 +62,12 @@ export const shikiCodePlugin: CodeHighlighterPlugin = {
     const cached = tokensCache.get(cacheKey);
     if (cached) return cached;
 
-    if (callback) {
-      let pending = subscribers.get(cacheKey);
-      if (!pending) {
-        pending = new Set();
-        subscribers.set(cacheKey, pending);
-      }
-      pending.add(callback);
+    const pending = subscribers.get(cacheKey);
+    if (pending) {
+      if (callback) pending.add(callback);
+      return null;
     }
+    subscribers.set(cacheKey, new Set(callback ? [callback] : []));
 
     getHighlighter(lang, themes)
       // oxlint-disable-next-line eslint-plugin-promise(prefer-await-to-then)
