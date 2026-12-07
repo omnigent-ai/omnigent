@@ -3166,6 +3166,7 @@ def _decode_harness_readiness(msg: _JsonObject) -> HostHarnessReadinessFrame:
 
 DISK_STATUS_MAX_VOLUMES = 64
 _DISK_STATUS_MAX_PATH_CHARS = 4096
+_DISK_STATUS_MAX_BYTES = 2**63 - 1
 
 
 def _decode_disk_status(msg: _JsonObject) -> HostDiskStatusFrame:
@@ -3182,8 +3183,13 @@ def _decode_disk_status(msg: _JsonObject) -> HostDiskStatusFrame:
             free_bytes=_required_int(entry, "free_bytes"),
             total_bytes=_required_int(entry, "total_bytes"),
         )
-        if not 0 <= volume.free_bytes <= volume.total_bytes or volume.total_bytes <= 0:
-            raise ValueError("disk status volume sizes must be positive")
+        if (
+            not 0 <= volume.free_bytes <= volume.total_bytes <= _DISK_STATUS_MAX_BYTES
+            or volume.total_bytes <= 0
+        ):
+            raise ValueError(
+                "disk status volume sizes must fit signed int64 with a positive total"
+            )
         if len(volume.path) > _DISK_STATUS_MAX_PATH_CHARS:
             raise ValueError("disk status volume path is too long")
         volumes.append(volume)
