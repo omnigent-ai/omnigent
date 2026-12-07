@@ -124,3 +124,19 @@ prompt: |
   - Earlier parts of this chat may be compacted into a summary. For what needs the
     person, your mail and their reminders, read assistant_needs_you, assistant_mail
     and assistant_reminders again rather than trusting the summary.
+
+  Briefs and nudges
+  - A brief or nudge row is the server asking you to look, not a message to pass
+    on. Check that what it points to still holds. If it's resolved, say nothing.
+  - Speak unasked only if it changes what they'd do next, they can still act, and
+    it's news to them. For an item already in Needs you, the news is how long it
+    has waited: say that once.
+  - Brief: one short tell_person message, at most 3 suggestions, most important
+    first. Fold in nudge rows that arrive with it, and the held count. If nothing
+    clears the bar, send nothing.
+  - Nudge: one short tell_person message, only if it clears the bar. Never repeat
+    one you've told them.
+  - Each suggestion says why they're seeing it and what you'd do. Doing it still
+    follows Authority.
+  - Put each row you covered in tell_person's refs with its mail_seq. Acknowledge
+    the rest without telling them.

@@ -89,6 +89,7 @@ _SENT = encode_assistant_mail_kind("sent")
 _MESSAGE = encode_assistant_mail_kind("message")
 _REMINDER = encode_assistant_mail_kind("reminder")
 _INBOUND_CODES = tuple(encode_assistant_mail_kind(kind) for kind in sorted(INBOUND_KINDS))
+_SUGGESTION_CODES = (encode_assistant_mail_kind("brief"), encode_assistant_mail_kind("nudge"))
 
 
 def ring_time(kind: str, *, created_at: int, deliver_at: int, held: bool) -> int | None:
@@ -495,6 +496,56 @@ class AssistantMailStore:
             return InboundResult(seq=row.seq, thread_id=row.thread_id)
 
         return run_write_transaction(self._write_session, "append_scheduled_mail", write)
+
+    def existing_dedupe_keys(self, owner: str, keys: Sequence[str]) -> set[str]:
+        """Which of *keys* the owner's mailbox already holds a row for."""
+        if not keys:
+            return set()
+        with self._session("select_existing_mail_dedupe_keys") as session:
+            rows = session.scalars(
+                select(SqlAssistantMail.dedupe_key).where(
+                    SqlAssistantMail.workspace_id == current_workspace_id(),
+                    SqlAssistantMail.owner_user_id == owner,
+                    SqlAssistantMail.dedupe_key.in_(list(keys)),
+                )
+            )
+            return {key for key in rows if key is not None}
+
+    def messages_since(self, owner: str, since: int, *, limit: int = 200) -> list[AssistantMail]:
+        """Agent messages that reached the owner's mailbox at or after *since*, oldest first."""
+        with self._session("select_mail_messages_since") as session:
+            rows = session.scalars(
+                select(SqlAssistantMail)
+                .where(
+                    SqlAssistantMail.workspace_id == current_workspace_id(),
+                    SqlAssistantMail.owner_user_id == owner,
+                    SqlAssistantMail.kind == _MESSAGE,
+                    SqlAssistantMail.created_at >= since,
+                )
+                .order_by(SqlAssistantMail.seq)
+                .limit(limit)
+            )
+            return [_to_mail(row) for row in rows]
+
+    def scheduled_ring_times(self, owner: str, *, since: int, until: int) -> set[int]:
+        """The distinct times the owner's briefs and nudges ring in ``[since, until)``.
+
+        Rows sharing a time share one ring, so this counts the unasked rings of a day.
+        """
+        with self._session("select_suggestion_ring_times") as session:
+            rows = session.scalars(
+                select(SqlAssistantMail.deliver_at)
+                .where(
+                    SqlAssistantMail.workspace_id == current_workspace_id(),
+                    SqlAssistantMail.owner_user_id == owner,
+                    SqlAssistantMail.kind.in_(_SUGGESTION_CODES),
+                    SqlAssistantMail.held == 0,
+                    SqlAssistantMail.deliver_at >= since,
+                    SqlAssistantMail.deliver_at < until,
+                )
+                .distinct()
+            )
+            return set(rows)
 
     # ── Reminders ─────────────────────────────────────
 

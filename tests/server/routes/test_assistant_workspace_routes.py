@@ -180,6 +180,7 @@ async def test_a_new_person_sees_the_documented_defaults(workspace: Workspace) -
         "sound": False,
         "desktop": "needs_you",
         "quiet_hours": {"enabled": True, "start_hour": 9, "end_hour": 18, "timezone": None},
+        "suggestions": "normal",
     }
 
 

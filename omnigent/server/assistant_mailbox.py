@@ -40,6 +40,7 @@ from omnigent.entities.assistant_mail import (
     OverdueReply,
 )
 from omnigent.server.assistant_sessions import AssistantSessions, NoAssistantSessions
+from omnigent.server.assistant_suggestions import AssistantSuggestions
 from omnigent.server.schemas import SessionEventInput
 from omnigent.stores.assistant_mail_store import AssistantMailStore
 
@@ -209,6 +210,8 @@ class AssistantMailbox:
         self._session_host = session_host
         self._clock = clock
         self._task: asyncio.Task[None] | None = None
+        # Writes each person's morning brief and nudges; set once its sources are wired.
+        self.suggestions: AssistantSuggestions | None = None
 
     @property
     def sessions(self) -> AssistantSessions:
@@ -371,7 +374,12 @@ class AssistantMailbox:
             await asyncio.sleep(SWEEP_INTERVAL_SECONDS)
 
     async def tick(self) -> None:
-        """One sweep: due doorbells, then overdue replies."""
+        """One sweep: briefs and nudges when due, due doorbells, then overdue replies."""
+        if self.suggestions is not None:
+            try:
+                await self.suggestions.maybe_sweep()
+            except Exception:
+                _logger.exception("The brief and nudge sweep failed; it will run again")
         now = self._clock()
         for due in await asyncio.to_thread(self.store.due_mailboxes, now, limit=_SWEEP_PAGE):
             try:

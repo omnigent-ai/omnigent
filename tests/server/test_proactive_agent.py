@@ -705,3 +705,30 @@ async def test_a_client_cannot_start_a_session_with_the_proactive_agent(
     assert resp.status_code == 400, resp.text
     assert "built-in schedule" in resp.text
     assert conversations.list_conversations(limit=10).data == []
+
+
+@pytest.mark.parametrize(
+    ("has_otto", "reason"),
+    [(True, "Otto gives this user's suggestions instead"), (False, None)],
+    ids=["with otto", "without otto"],
+)
+def test_a_person_with_otto_skips_the_proactive_pass(has_otto: bool, reason: str | None) -> None:
+    state = Mock(
+        proactive_agent_enabled_for=lambda user_id: True,
+        assistant_on_for=lambda user_id: has_otto and user_id == "alice@example.com",
+    )
+    task = Mock(user_id="alice@example.com", agent_id=PROACTIVE_AGENT_ID)
+
+    assert proactive_agent.fire_skip_reason(state, Mock(), task) == reason
+    # Provisioning reads the same gate, so no new task is made for her either.
+    assert proactive_agent.proactive_agent_enabled_for(state, "alice@example.com") is not has_otto
+    assert proactive_agent.proactive_agent_enabled_for(state, "bob@example.com") is True
+
+
+def test_a_failing_otto_check_leaves_the_proactive_agent_on() -> None:
+    def broken(user_id: str) -> bool:
+        raise RuntimeError("profiles unavailable")
+
+    state = Mock(proactive_agent_enabled_for=lambda user_id: True, assistant_on_for=broken)
+
+    assert proactive_agent.proactive_agent_enabled_for(state, "alice@example.com") is True

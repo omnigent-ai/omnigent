@@ -111,6 +111,8 @@ from omnigent.server.assistant_sessions import (
     ASSISTANT_AGENT_NAME,
     NoAssistantSessions,
     ProfileAssistantSessions,
+    assistant_owner_id,
+    assistant_sessions,
 )
 from omnigent.server.auth import (
     LEVEL_READ,
@@ -159,7 +161,11 @@ from omnigent.server.performance_metrics import (
 )
 from omnigent.server.permissions import ProjectSessionAccessMiddleware, session_owner_id
 from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, PreferencePolicy
-from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
+from omnigent.server.proactive_agent import (
+    PROACTIVE_AGENT_NAME,
+    ProactiveProvisioner,
+    assistant_replaces_advisor_for,
+)
 from omnigent.server.request_ids import new_request_id
 from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes.assistant import create_assistant_router
@@ -3299,6 +3305,18 @@ def create_app(
     app.state.proactive_agent_available = proactive_agent_available
     app.state.proactive_agent_enabled_for = proactive_agent_enabled_for
 
+    def assistant_on_for(user_id: str) -> bool:
+        """Whether *user_id* has Otto: the assistant feature is on and their Otto is bound."""
+        if not app.state.feature_flags.enabled(Feature.ASSISTANT):
+            return False
+        owner = assistant_owner_id(
+            auth_provider, None if user_id == RESERVED_USER_LOCAL else user_id
+        )
+        return assistant_sessions(app).session_for(owner) is not None
+
+    # Otto's brief and nudges take over from the proactive agent for anyone who has Otto.
+    app.state.assistant_on_for = assistant_on_for
+
     app.state.spaces_available = lambda: (
         space_store is not None and app.state.feature_flags.enabled(Feature.SPACES)
     )
@@ -5272,7 +5290,7 @@ def create_app(
             make_session_busy_check,
             make_session_host,
         )
-        from omnigent.server.assistant_sessions import assistant_sessions
+        from omnigent.server.assistant_suggestions import build_assistant_suggestions
         from omnigent.server.routes.assistant_mail import create_assistant_mail_router
 
         def assistant_offered() -> bool:
@@ -5297,6 +5315,18 @@ def create_app(
         # Only a deployment that offers Otto runs its mailbox. Everything else reads it
         # from here, so while Otto is off nothing rings, sweeps or takes mail.
         app.state.assistant_mailbox = assistant_mailbox if assistant_offered() else None
+        if assistant_profile_store is not None:
+            assistant_mailbox.suggestions = build_assistant_suggestions(
+                assistant_mail_store,
+                assistant_profile_store,
+                conversation_store=conversation_store,
+                project_store=project_store,
+                ticket_store=ticket_store,
+                scheduled_task_store=scheduled_task_store,
+                factory=lambda: app.state.factory,
+                owner_scope=factory_owner_scope,
+                sessions=lambda: assistant_sessions(app),
+            )
         app.include_router(
             create_assistant_mail_router(
                 assistant_mailbox,
@@ -5329,6 +5359,9 @@ def create_app(
                     offered=proactive_agent_available,
                     auth_provider=auth_provider,
                     permission_store=permission_store,
+                    replaced_for=lambda user_id: assistant_replaces_advisor_for(
+                        app.state, user_id
+                    ),
                 ),
                 prefix="/v1",
                 tags=["proactive_agent"],

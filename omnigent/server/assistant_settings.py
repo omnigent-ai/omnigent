@@ -26,6 +26,8 @@ FLAGS_KEY = "flags"
 SNOOZES_KEY = "snoozes"
 
 DESKTOP_MODES = ("needs_you", "all", "off")
+#: How many unasked messages Otto may send a day: Quiet, Normal or Keep me posted.
+SUGGESTION_DIALS = ("quiet", "normal", "more")
 SNOOZE_CHOICES = ("hour", "tomorrow", "next_week")
 FLAG_KINDS = ("ticket", "session", "project")
 FLAG_OUTCOMES = ("resolved", "dismissed")
@@ -45,6 +47,7 @@ DEFAULT_NOTIFICATIONS: dict[str, Any] = {
     "sound": False,
     "desktop": "needs_you",
     "quiet_hours": {"enabled": True, "start_hour": 9, "end_hour": 18, "timezone": None},
+    "suggestions": "normal",
 }
 
 _NOTIFICATION_FIELDS = frozenset(DEFAULT_NOTIFICATIONS)
@@ -134,6 +137,10 @@ def validate_notifications(body: object) -> dict[str, Any]:
         changes["desktop"] = fields["desktop"]
     if "quiet_hours" in fields:
         changes["quiet_hours"] = _quiet_hours(fields["quiet_hours"])
+    if "suggestions" in fields:
+        if fields["suggestions"] not in SUGGESTION_DIALS:
+            raise _invalid("suggestions must be quiet, normal or more")
+        changes["suggestions"] = fields["suggestions"]
     return changes
 
 
@@ -152,6 +159,12 @@ def notifications_settings(settings: Mapping[str, Any]) -> dict[str, Any]:
             else:
                 merged[name] = value
     return merged
+
+
+def suggestion_dial(notifications: Mapping[str, Any]) -> str:
+    """The person's dial from complete notification settings; a stored stray value is Normal."""
+    dial = notifications.get("suggestions")
+    return dial if dial in SUGGESTION_DIALS else "normal"
 
 
 def merge_notifications(settings: Mapping[str, Any], changes: Mapping[str, Any]) -> dict[str, Any]:

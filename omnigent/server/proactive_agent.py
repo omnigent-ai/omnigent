@@ -104,8 +104,24 @@ def proactive_agent_available(app_state: Any) -> bool:
         return False
 
 
+def assistant_replaces_advisor_for(app_state: Any, user_id: str | None) -> bool:
+    """Whether *user_id* has Otto, whose brief and nudges take over from this agent.
+
+    The person's own switch for this agent is left as it is, so turning Otto off brings it
+    back. A failing check counts as no Otto.
+    """
+    on_for = getattr(app_state, "assistant_on_for", None)
+    if on_for is None:
+        return False
+    try:
+        return bool(on_for(user_id or RESERVED_USER_LOCAL))
+    except Exception:
+        _logger.warning("assistant check for the proactive agent failed", exc_info=True)
+        return False
+
+
 def proactive_agent_enabled_for(app_state: Any, user_id: str | None) -> bool:
-    """Whether the agent is on for *user_id*: the deployment gate and both settings.
+    """Whether the agent is on for *user_id*: the deployment gate and both settings, and no Otto.
 
     Reads the settings store, so call it off the event loop, in the user's
     request or identity scope. A failing check is off.
@@ -114,10 +130,11 @@ def proactive_agent_enabled_for(app_state: Any, user_id: str | None) -> bool:
     if enabled_for is None:
         return False
     try:
-        return bool(enabled_for(user_id or RESERVED_USER_LOCAL))
+        enabled = bool(enabled_for(user_id or RESERVED_USER_LOCAL))
     except Exception:
         _logger.warning("proactive_agent settings check failed; treating as off", exc_info=True)
         return False
+    return enabled and not assistant_replaces_advisor_for(app_state, user_id)
 
 
 def request_timezone(value: str | None) -> str:
@@ -317,6 +334,8 @@ async def finish_provisioning(task: _ProvisionTask | None) -> None:
 
 def fire_skip_reason(app_state: Any, agent_store: Any, task: ScheduledTask) -> str | None:
     """Why a proactive task should not run now, or ``None`` to run it."""
+    if assistant_replaces_advisor_for(app_state, task.user_id):
+        return "Otto gives this user's suggestions instead"
     if not proactive_agent_enabled_for(app_state, task.user_id):
         return "proactive agent is turned off for this user"
     if agent_store.get(task.agent_id) is None:

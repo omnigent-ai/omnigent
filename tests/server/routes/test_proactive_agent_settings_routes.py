@@ -16,6 +16,7 @@ from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_ID
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
+from omnigent.stores.assistant_profile_store import AssistantProfileStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.inbox_item_store.sqlalchemy_store import SqlAlchemyInboxItemStore
@@ -44,6 +45,7 @@ async def _client(
     offered: bool = True,
     settings_store: bool = True,
     local_single_user: bool = False,
+    otto: bool = False,
     **extra: Any,
 ) -> AsyncIterator[httpx.AsyncClient]:
     conversations = SqlAlchemyConversationStore(db_uri)
@@ -63,7 +65,11 @@ async def _client(
         auth_provider=UnifiedAuthProvider(source="header", local_single_user=local_single_user),
         permission_store=permissions,
         feature_flags=resolve_feature_flags(
-            {"OMNIGENT_FEATURES": "proactive_agent" if offered else ""}
+            {
+                "OMNIGENT_FEATURES": ",".join(
+                    name for name, on in (("proactive_agent", offered), ("assistant", otto)) if on
+                )
+            }
         ),
         **extra,
     )
@@ -126,6 +132,24 @@ async def test_a_user_can_turn_it_off_for_themselves_only(db_uri: str, tmp_path:
 
         await client.put("/v1/proactive-agent/settings/me", json={"enabled": True}, headers=_ALICE)
         assert (await _settings(client, _ALICE))["enabled"] is True
+
+
+@pytest.mark.parametrize("otto_offered", [True, False], ids=["otto on", "otto off"])
+async def test_a_person_with_otto_gets_its_brief_instead_of_the_advisor(
+    db_uri: str, tmp_path: Path, otto_offered: bool
+) -> None:
+    profiles = AssistantProfileStore(db_uri)
+    profiles.claim("alice@example.com")
+    profiles.bind("alice@example.com", "a" * 32)
+    async with _client(
+        db_uri, tmp_path, otto=otto_offered, assistant_profile_store=profiles
+    ) as client:
+        alice = await _settings(client, _ALICE)
+        bob = await _settings(client, _BOB)
+
+    # Her own switch stays on, so turning Otto off brings the advisor back.
+    assert (alice["user_enabled"], alice["enabled"]) == (True, not otto_offered)
+    assert bob["enabled"] is True
 
 
 async def test_the_workspace_setting_overrides_every_user(db_uri: str, tmp_path: Path) -> None:

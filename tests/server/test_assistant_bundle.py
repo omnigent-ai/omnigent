@@ -166,6 +166,16 @@ def test_prompt_rereads_server_state_after_a_compaction() -> None:
         assert tool in prompt
 
 
+def test_prompt_treats_briefs_and_nudges_as_asks_to_look_within_the_bar() -> None:
+    prompt = load(_BUNDLE).instructions
+
+    assert prompt is not None
+    assert "Briefs and nudges" in prompt
+    assert "at most 3 suggestions" in prompt
+    assert "If nothing\n  clears the bar, send nothing." in prompt
+    assert "mail_seq" in prompt
+
+
 @pytest.mark.parametrize("value", ["false", 0, [], "no"])
 def test_mcp_inherit_takes_only_a_boolean(value: object) -> None:
     from omnigent.errors import OmnigentError

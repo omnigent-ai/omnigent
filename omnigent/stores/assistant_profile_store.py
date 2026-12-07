@@ -13,7 +13,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any, cast
 
-from sqlalchemy import CursorResult, select, update
+from sqlalchemy import CursorResult, and_, or_, select, update
 from sqlalchemy.dialects.mysql import insert as mysql_insert
 from sqlalchemy.dialects.postgresql import insert as pg_insert
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
@@ -135,6 +135,34 @@ class AssistantProfileStore:
         with self._session("read_assistant_profile") as session:
             row = session.scalar(stmt)
             return None if row is None else _to_profile(row)
+
+    def bound_owners(
+        self, *, after: tuple[int, str] | None = None, limit: int = 100
+    ) -> list[tuple[int, str]]:
+        """People in every workspace whose Otto is on and bound, as ``(workspace_id, owner)``.
+
+        :param after: The last pair of the previous page; pages are ordered by that pair.
+        """
+        stmt = select(SqlAssistantProfile.workspace_id, SqlAssistantProfile.owner_user_id).where(
+            SqlAssistantProfile.session_id.is_not(None),
+            SqlAssistantProfile.enabled.is_(True),
+        )
+        if after is not None:
+            workspace_id, owner = after
+            stmt = stmt.where(
+                or_(
+                    SqlAssistantProfile.workspace_id > workspace_id,
+                    and_(
+                        SqlAssistantProfile.workspace_id == workspace_id,
+                        SqlAssistantProfile.owner_user_id > owner,
+                    ),
+                )
+            )
+        stmt = stmt.order_by(
+            SqlAssistantProfile.workspace_id, SqlAssistantProfile.owner_user_id
+        ).limit(limit)
+        with self._session("discover_bound_assistant_owners") as session:
+            return [(workspace, owner) for workspace, owner in session.execute(stmt).all()]
 
     def claim(self, owner_user_id: str) -> AssistantClaim:
         """Take the right to create *owner_user_id*'s Otto session, or report it bound or busy.

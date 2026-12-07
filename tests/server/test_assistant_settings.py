@@ -16,6 +16,7 @@ from omnigent.server.assistant_settings import (
     in_app_href,
     merge_notifications,
     notifications_settings,
+    suggestion_dial,
     valid_timezone,
     validate_flag_body,
     validate_flag_reason,
@@ -42,6 +43,7 @@ def test_defaults_are_the_documented_notification_settings() -> None:
         "sound": False,
         "desktop": "needs_you",
         "quiet_hours": {"enabled": True, "start_hour": 9, "end_hour": 18, "timezone": None},
+        "suggestions": "normal",
     }
 
 
@@ -71,6 +73,16 @@ def test_a_partial_body_changes_only_the_fields_it_names() -> None:
         "quiet_hours": {"end_hour": 17}
     }
     assert validate_notifications({}) == {}
+    assert validate_notifications({"suggestions": "quiet"}) == {"suggestions": "quiet"}
+
+
+def test_the_suggestion_dial_reads_a_stray_stored_value_as_normal() -> None:
+    assert suggestion_dial(notifications_settings({"notifications": {"suggestions": "more"}})) == (
+        "more"
+    )
+    assert suggestion_dial(notifications_settings({"notifications": {"suggestions": "loud"}})) == (
+        "normal"
+    )
 
 
 def test_merging_a_nested_change_keeps_the_other_quiet_hours() -> None:
@@ -97,6 +109,8 @@ def test_merging_a_nested_change_keeps_the_other_quiet_hours() -> None:
         {"quiet_hours": {"timezone": ""}},
         {"quiet_hours": {"timezone": 5}},
         {"quiet_hours": {"midnight": True}},
+        {"suggestions": "loud"},
+        {"suggestions": 3},
         {"unknown_field": True},
         ["toasts"],
         None,

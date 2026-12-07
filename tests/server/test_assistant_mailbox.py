@@ -632,3 +632,24 @@ async def test_the_needs_you_list_reads_due_reminders_from_the_mailbox(
     assert item.refs == {"mail_seq": str(reminder.seq)}
     store.resolve_reminder(_OWNER, reminder.seq, "done")
     assert read_reminders(inputs).items == []
+
+
+async def test_the_sweep_runs_the_brief_and_nudges_and_rings_even_when_they_fail(
+    store: AssistantMailStore, bell: _Bell, clock: _Clock, mailbox: AssistantMailbox
+) -> None:
+    @dataclass
+    class _Suggestions:
+        sweeps: int = 0
+
+        async def maybe_sweep(self) -> None:
+            self.sweeps += 1
+            raise RuntimeError("profiles unavailable")
+
+    suggestions = _Suggestions()
+    mailbox.suggestions = suggestions  # type: ignore[assignment]
+    store.append_notice(_OWNER, reason="refused", text="Send refused", dedupe_key="refused:1")
+
+    await mailbox.tick()
+
+    assert suggestions.sweeps == 1
+    assert bell.rings == [(_OTTO, _OWNER)]

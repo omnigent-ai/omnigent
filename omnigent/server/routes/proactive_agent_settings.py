@@ -52,11 +52,14 @@ def create_proactive_agent_settings_router(
     offered: Callable[[], bool],
     auth_provider: AuthProvider | None = None,
     permission_store: PermissionStore | None = None,
+    replaced_for: Callable[[str], bool] | None = None,
 ) -> APIRouter:
     """Build the proactive agent settings router (mounted under ``/v1``).
 
     :param store: Where the settings are stored.
     :param offered: Whether the deployment offers the agent to this request's caller.
+    :param replaced_for: Whether a user's Otto gives their suggestions instead, so the
+        agent doesn't run for them whatever its settings say.
     :param auth_provider: Auth provider; ``None`` when auth is off.
     :param permission_store: Permission store, or ``None``. Without one, or
         on a local single-user server, the one user manages the workspace
@@ -82,10 +85,11 @@ def create_proactive_agent_settings_router(
 
     async def _settings(user_id: str) -> ProactiveAgentSettings:
         workspace_enabled, user_enabled = await asyncio.to_thread(store.read, user_id)
+        replaced = replaced_for is not None and await asyncio.to_thread(replaced_for, user_id)
         return ProactiveAgentSettings(
             workspace_enabled=workspace_enabled,
             user_enabled=user_enabled,
-            enabled=workspace_enabled and user_enabled,
+            enabled=workspace_enabled and user_enabled and not replaced,
             can_manage_workspace=await _can_manage(user_id),
             agent_id=PROACTIVE_AGENT_ID,
         )
