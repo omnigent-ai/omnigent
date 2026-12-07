@@ -2724,6 +2724,7 @@ def create_app(
         scheduled_task_scheduler: ScheduledTaskScheduler | PersistentTaskScheduler | None = None
         if automations_enabled and scheduled_task_store is not None:
             from omnigent.server.scheduled.fire import (
+                HOST_RECONNECT_GRACE_S,
                 ClaimedRunExecutor,
                 FireDeps,
                 build_busy_until,
@@ -2754,6 +2755,7 @@ def create_app(
                 app_state=app_inst.state,
                 project_store=project_store,
                 single_user_owner=RESERVED_USER_LOCAL if auth_provider is not None else None,
+                host_reconnect_grace_s=HOST_RECONNECT_GRACE_S,
             )
             if not automations_v2_enabled:
                 # Legacy Run now uses this fire path, including for paused tasks.

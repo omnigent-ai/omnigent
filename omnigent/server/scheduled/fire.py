@@ -196,6 +196,12 @@ _PROMPT_SEND_PROGRESS: ContextVar[_PromptSendProgress | None] = ContextVar(
     "scheduled_prompt_send_progress", default=None
 )
 
+# How long a connected-host run waits for an offline host to reconnect before it
+# fails, so a run that fires while the host's tunnel is briefly down (a server
+# restart) still starts. The server sets it; FireDeps defaults to no wait.
+HOST_RECONNECT_GRACE_S = 180.0
+_HOST_RECONNECT_POLL_S = 1.0
+
 # How long to wait for a freshly launched runner to connect before giving up on
 # dispatching the prompt this fire. The session + grant are already persisted, so
 # a timeout leaves an owner-visible session the runner can still pick up later.
@@ -309,6 +315,8 @@ class FireDeps:
     # Who owns a single-user task's projects and open tabs: "local" behind an
     # auth provider, ``None`` on a server without one.
     single_user_owner: str | None = RESERVED_USER_LOCAL
+    # How long a connected-host fire waits for its offline host to reconnect.
+    host_reconnect_grace_s: float = 0.0
 
 
 @dataclass
@@ -883,6 +891,8 @@ async def _run_fire_for_task(
     # A managed launch starts hostless and binds a fresh sandbox afterward.
     try:
         start_fire_stage("host_validation")
+        if not managed:
+            await _await_host_reconnect(deps, task)
         effective = await _resolve_effective_task(deps, task)
     except _CannotLaunchScheduledFire as exc:
         _logger.warning("scheduled fire: task %s cannot launch: %s", task.id, exc)
@@ -1730,18 +1740,69 @@ async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
     owner = task.user_id or RESERVED_USER_LOCAL
     hosts = await asyncio.to_thread(deps.host_store.list_hosts, owner)
     for host in hosts:
-        # Skip stale-generation hosts (owner account rotated) and server-managed
-        # sandbox hosts (never silently reuse a warm interactive sandbox).
-        if task.user_id is not None and host.account_generation != task.account_generation:
-            continue
-        if getattr(host, "sandbox_provider", None) is not None:
-            continue
-        if deps.host_registry.get(host.host_id) is not None:
+        if _owner_host_usable(task, host) and deps.host_registry.get(host.host_id) is not None:
             return str(host.host_id)
     raise _CannotLaunchScheduledFire(
         "no online host is available for the scheduled task owner",
         error_code="no_online_host",
     )
+
+
+def _owner_host_usable(task: ScheduledTask, host: Any) -> bool:
+    """Whether an unpinned fire may run on *host*, one of its owner's hosts.
+
+    Skips stale-generation hosts (owner account rotated) and server-managed
+    sandbox hosts (never silently reuse a warm interactive sandbox).
+    """
+    if task.user_id is not None and host.account_generation != task.account_generation:
+        return False
+    return getattr(host, "sandbox_provider", None) is None
+
+
+async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> None:
+    """Give an offline host up to ``deps.host_reconnect_grace_s`` to reconnect.
+
+    A host's tunnel drops for a few seconds whenever the server restarts, so a
+    run firing then would otherwise fail as offline. Waits for the pinned host,
+    or for any usable host of the owner when none is pinned; the checks that
+    follow still fail the run if no host came back.
+    """
+    registry, store = deps.host_registry, deps.host_store
+    grace_s = deps.host_reconnect_grace_s
+    if registry is None or store is None or grace_s <= 0:
+        return
+    if task.host_id is not None:
+        known = await asyncio.to_thread(store.get_host, task.host_id)
+        candidates = [task.host_id] if known is not None else []
+    else:
+        hosts = await asyncio.to_thread(store.list_hosts, task.user_id or RESERVED_USER_LOCAL)
+        candidates = [str(host.host_id) for host in hosts if _owner_host_usable(task, host)]
+
+    connection_of = registry.get
+
+    def online() -> str | None:
+        return next((host_id for host_id in candidates if connection_of(host_id)), None)
+
+    # A host that was never registered cannot reconnect.
+    if not candidates or online() is not None:
+        return
+    _logger.info(
+        "scheduled fire: task %s's host is offline; waiting up to %.0fs for it to reconnect",
+        task.id,
+        grace_s,
+    )
+    deadline = time.monotonic() + grace_s
+    while (remaining := deadline - time.monotonic()) > 0:
+        await asyncio.sleep(min(_HOST_RECONNECT_POLL_S, remaining))
+        if (host_id := online()) is not None:
+            _logger.info(
+                "scheduled fire: task %s's host %s reconnected after %.0fs",
+                task.id,
+                host_id,
+                grace_s - (deadline - time.monotonic()),
+            )
+            return
+    _logger.warning("scheduled fire: task %s's host stayed offline for %.0fs", task.id, grace_s)
 
 
 async def _resolve_default_workspace(deps: FireDeps, host_id: str) -> str:
@@ -2101,7 +2162,12 @@ async def _create_session_resources(
                 base_branch=task.base_branch,
             )
         except WorktreeHostUnavailableError as exc:
-            raise _CannotLaunchScheduledFire(str(exc), error_code="host_offline") from exc
+            # Offline only if the host stays away; one that is back just failed this worktree.
+            await _await_host_reconnect(deps, task)
+            offline = deps.host_registry.get(task.host_id) is None
+            raise _CannotLaunchScheduledFire(
+                str(exc), error_code="host_offline" if offline else "worktree_create_failed"
+            ) from exc
         except WorktreeProxyError as exc:
             raise _CannotLaunchScheduledFire(
                 str(exc), error_code="worktree_create_failed"

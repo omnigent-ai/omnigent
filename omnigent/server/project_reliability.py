@@ -599,9 +599,12 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
 
 # What a failed automation run's error code means for the person fixing it.
 _AUTOMATION_FAILURE_REASONS = {
-    "host_offline": "its host was offline. Start the host; to keep it running across "
-    "reboots, run `omni host enable` on that machine (and `loginctl enable-linger` on Linux)",
-    "no_online_host": "no host of the owner was online to run it. Start one",
+    # A run waits a few minutes for its host to reconnect before failing with these.
+    "host_offline": "its host stayed offline through the few minutes the run waited for it "
+    "to reconnect. Start the host; to keep it running across reboots, run `omni host enable` "
+    "on that machine (and `loginctl enable-linger` on Linux)",
+    "no_online_host": "none of the owner's hosts came online within the few minutes the run "
+    "waited for one. Start one",
     "host_not_found": "its pinned host no longer exists. Pick another host for it",
 }
 

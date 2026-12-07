@@ -2331,6 +2331,68 @@ async def test_offline_connected_host_records_failed_without_session() -> None:
     assert store.runs[0]["conversation_id"] is None
 
 
+async def _fire_with_host_checks(deps: FireDeps, monkeypatch: pytest.MonkeyPatch) -> list[Any]:
+    """Fire task_1 through the real host checks, with a fake launch and workspace check."""
+    monkeypatch.setattr(fire_mod, "_validate_fire_session_inputs", AsyncMock(return_value=None))
+    launched: list[Any] = []
+
+    async def _launch(conv: Any, task: Any) -> None:
+        launched.append(conv)
+
+    dispatch = fire_mod._FireDispatch(
+        connected=_launch,
+        connected_preflight=fire_mod._make_connected_host_preflight(deps),
+        managed=_launch,
+    )
+    await fire_mod._run_fire(deps, 0, "task_1", dispatch)
+    return launched
+
+
+@pytest.mark.parametrize("pinned", [True, False])
+async def test_a_run_waits_for_its_host_to_reconnect(
+    monkeypatch: pytest.MonkeyPatch, pinned: bool
+) -> None:
+    """A run firing while its host's tunnel is briefly down starts once the host is back."""
+    monkeypatch.setattr(fire_mod, "_HOST_RECONNECT_POLL_S", 0.01)
+    store = FakeScheduledTaskStore(rows={"task_1": _task(host_id="host_1" if pinned else None)})
+    registry = FakeHostRegistry(online=set())
+    deps = _deps(
+        store,
+        host_store=FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)}),
+        host_registry=registry,
+    )
+    deps.host_reconnect_grace_s = 30.0
+    asyncio.get_running_loop().call_later(0.2, registry.online.add, "host_1")
+
+    launched = await _fire_with_host_checks(deps, monkeypatch)
+
+    assert [run["status"] for run in store.runs] == ["running"]
+    assert len(launched) == 1 and launched[0].host_id == "host_1"
+
+
+@pytest.mark.parametrize(
+    ("pinned", "error_code"), [(True, "host_offline"), (False, "no_online_host")]
+)
+async def test_a_run_fails_when_its_host_stays_offline_through_the_wait(
+    monkeypatch: pytest.MonkeyPatch, pinned: bool, error_code: str
+) -> None:
+    monkeypatch.setattr(fire_mod, "_HOST_RECONNECT_POLL_S", 0.01)
+    store = FakeScheduledTaskStore(rows={"task_1": _task(host_id="host_1" if pinned else None)})
+    deps = _deps(
+        store,
+        host_store=FakeHostStore({"host_1": _FakeHost("host_1", RESERVED_USER_LOCAL)}),
+        host_registry=FakeHostRegistry(online=set()),
+    )
+    deps.host_reconnect_grace_s = 0.3
+    started = time.monotonic()
+
+    launched = await _fire_with_host_checks(deps, monkeypatch)
+
+    assert time.monotonic() - started >= 0.3
+    assert launched == [] and deps.conversation_store.created == []
+    assert [(run["status"], run["error_code"]) for run in store.runs] == [("failed", error_code)]
+
+
 @pytest.mark.asyncio
 async def test_managed_sandbox_without_config_records_failed() -> None:
     """A managed-sandbox task on a server with no sandbox config fails cleanly."""
@@ -4526,9 +4588,17 @@ async def test_unused_session_discards_its_random_worktree(
     assert deps.conversation_store.deleted == [conv.id]
 
 
-@pytest.mark.parametrize("unavailable", [False, True])
+@pytest.mark.parametrize(
+    ("unavailable", "host_drops", "error_code"),
+    [
+        (False, False, "worktree_create_failed"),
+        # The host didn't answer, but is still connected: not an offline host.
+        (True, False, "worktree_create_failed"),
+        (True, True, "host_offline"),
+    ],
+)
 async def test_random_worktree_failure_preserves_host_error(
-    monkeypatch: pytest.MonkeyPatch, unavailable: bool
+    monkeypatch: pytest.MonkeyPatch, unavailable: bool, host_drops: bool, error_code: str
 ) -> None:
     from omnigent.server.routes import _host_worktree
 
@@ -4537,19 +4607,20 @@ async def test_random_worktree_failure_preserves_host_error(
         if unavailable
         else _host_worktree.WorktreeProxyError
     )
-    monkeypatch.setattr(
-        _host_worktree,
-        "create_worktree_on_host",
-        AsyncMock(side_effect=error_type("repository unavailable")),
-    )
+    registry = FakeHostRegistry({"host_1"})
+
+    async def fail_worktree(**_: Any) -> None:
+        if host_drops:
+            registry.online.discard("host_1")
+        raise error_type("repository unavailable")
+
+    monkeypatch.setattr(_host_worktree, "create_worktree_on_host", fail_worktree)
     store = FakeScheduledTaskStore(rows={"task_1": _task(base_branch="HEAD")})
-    deps = _deps(store, host_registry=FakeHostRegistry({"host_1"}))
+    deps = _deps(store, host_registry=registry)
     assert await _fire_once(deps) == []
     assert deps.conversation_store.created == []
     assert store.runs[0]["error"] == "repository unavailable"
-    assert store.runs[0]["error_code"] == (
-        "host_offline" if unavailable else "worktree_create_failed"
-    )
+    assert store.runs[0]["error_code"] == error_code
 
 
 @pytest.mark.parametrize("stage", ["worktree", "project", "insert", "presentation"])

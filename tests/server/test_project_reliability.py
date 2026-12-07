@@ -1123,7 +1123,7 @@ async def test_the_lead_hears_once_when_a_project_automation_starts_failing(worl
 
     await world.loop.check_project(project.id, None, now=MINUTE)
     assert len(notices()) == 1 and world.inputs.sent[-1][0] == "lead"
-    assert '"Weekly refresh"' in notices()[0] and "its host was offline" in notices()[0]
+    assert '"Weekly refresh"' in notices()[0] and "its host stayed offline through" in notices()[0]
     assert "omni host enable" in notices()[0] and "Elsewhere" not in notices()[0]
     # Still failing, even after a restart: no second notice for the same streak.
     await world.new_loop().check_project(project.id, None, now=2 * MINUTE)
