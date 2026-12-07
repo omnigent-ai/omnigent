@@ -209,8 +209,8 @@ function hostIsThisMachine(
 }
 
 /** The drop cue's label: what a drop on this terminal does. */
-function terminalDropLabel(readOnly: boolean, typesLocalPaths: boolean): string {
-  if (readOnly) return TERMINAL_FILE_DROP_LABEL;
+function terminalDropLabel(takesNoDrop: boolean, typesLocalPaths: boolean): string {
+  if (takesNoDrop) return TERMINAL_FILE_DROP_LABEL;
   if (typesLocalPaths) return TERMINAL_LOCAL_PATH_DROP_LABEL;
   return TERMINAL_FILE_SEND_DROP_LABEL;
 }
@@ -833,7 +833,8 @@ export function TerminalView({
     dropTarget: fileDropTarget,
   });
   const dropLabel = terminalDropLabel(
-    readOnly,
+    // Until the shell says whether it types paths, a drop is refused.
+    readOnly || localPathsAvailable === null,
     localPathsAvailable === true &&
       desktopHostId !== null &&
       getSessionHost(sessionId) === desktopHostId,

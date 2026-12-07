@@ -2280,6 +2280,10 @@ describe("items dropped on a terminal on this machine", () => {
     const folder = new File([""], "folder");
     const items = [{ kind: "file", webkitGetAsEntry: () => ({ isDirectory: true }) }];
 
+    fireEvent.dragEnter(mount(), { dataTransfer: { types: ["Files"], files: [] } });
+    expect(screen.getByTestId("file-drop-overlay")).toHaveTextContent(
+      "Files can't be added to a terminal yet",
+    );
     fireEvent.drop(mount(), { dataTransfer: { types: ["Files"], files: [folder], items } });
 
     expect(
