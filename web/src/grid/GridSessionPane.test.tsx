@@ -39,6 +39,7 @@ import { selectPullRequestInPanel } from "@/shell/PullRequestPanel";
 import { conversationRegistry } from "@/store/conversationRegistry";
 import { gridCellComposerKey, useChatStore } from "@/store/chatStore";
 import { clearSessionDrafts, setSessionDraft } from "@/lib/sessionDrafts";
+import { LEVEL_READ } from "@/lib/permissionsApi";
 import { registerClaudeDraftTerminal } from "@/lib/claudeTerminalDraft";
 
 const queryClient = new QueryClient();
@@ -72,6 +73,7 @@ const fixture = vi.hoisted(() => ({
   readOnlySessions: [] as string[],
   launches: {} as Record<string, { stage: string; error: null }>,
   inferenceConfigured: undefined as boolean | undefined,
+  workspaceAvailable: true,
 }));
 vi.mock("@/lib/sessionsApi", async (original) => ({
   ...(await original<typeof SessionsApi>()),
@@ -187,7 +189,11 @@ vi.mock("@/hooks/useSessionLiveness", () => ({
 }));
 vi.mock("@/hooks/useChildSessions", () => ({ useChildSessions: () => ({ children: [] }) }));
 vi.mock("@/hooks/useWorkspaceChangedFiles", () => ({
-  useWorkspaceEnvironment: () => ({ data: { available: true, root: "/workspace" } }),
+  useWorkspaceEnvironment: () => ({
+    data: fixture.workspaceAvailable
+      ? { available: true, root: "/workspace" }
+      : { available: false, root: null },
+  }),
   useWorkspaceChangedFiles: () => ({ data: { data: [] } }),
 }));
 vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
@@ -251,7 +257,11 @@ vi.mock("@/components/chat/SideChatPane", () => ({
         <button type="button" onClick={() => context.openFolder?.("/workspace/experimental")}>
           Open folder
         </button>
-        <button type="button" onClick={() => context.openGithubTab(LINKED_PR)}>
+        <button
+          type="button"
+          disabled={!context.openGithubTab}
+          onClick={() => context.openGithubTab?.(LINKED_PR)}
+        >
           Open PR
         </button>
         {gridComposer?.leading}
@@ -372,6 +382,7 @@ afterEach(() => {
   fixture.readOnlySessions = [];
   fixture.launches = {};
   fixture.inferenceConfigured = undefined;
+  fixture.workspaceAvailable = true;
   shellRead.status = 200;
   shellRead.body = { state: "unknown" };
   shellRead.asked = [];
@@ -660,6 +671,25 @@ it("opens chat-linked folders and PRs in that pane's workspace", () => {
   );
   expect(selectPullRequestInPanel).toHaveBeenCalledWith(queryClient, "second", LINKED_PR);
   expect(workspace).toHaveAttribute("data-tab", "github");
+});
+
+it("opens a pane's PRs while its workspace environment is unavailable, but not for a viewer", () => {
+  fixture.workspaceAvailable = false;
+  const view = render(twoCellGrid());
+  fireEvent.click(
+    within(screen.getByRole("region", { name: "first (active)" })).getByText("Open PR"),
+  );
+  expect(screen.getByRole("complementary", { name: "Workspace" })).toHaveAttribute(
+    "data-tab",
+    "github",
+  );
+  view.unmount();
+
+  fixture.permissionLevel = LEVEL_READ;
+  render(twoCellGrid());
+  expect(
+    within(screen.getByRole("region", { name: "first (active)" })).getByText("Open PR"),
+  ).toBeDisabled();
 });
 
 /** Renders the two-cell grid with both cells on claude-native sessions in "Manual" mode. */

@@ -62,8 +62,8 @@ interface FileViewerContextType {
   registerNavigationGuard?: (guard: FileNavigationGuard) => () => void;
   /** Runs the registered guards, then `commit` once the viewer allows leaving its file. */
   guardFileNavigation?: FileNavigationGuard;
-  /** Open Pull Requests in the workspace rail or mobile drawer. */
-  openGithubTab: (prUrl?: string) => void;
+  /** Open Pull Requests in the workspace rail or mobile drawer; absent where that tab can't show. */
+  openGithubTab?: (prUrl?: string) => void;
   /**
    * Show all pull requests or one of them: in the tabs sidebar, its own tab
    * (revealing the sidebar); elsewhere as `options` says. Absent where only
@@ -138,6 +138,7 @@ export function useShowPullRequests():
     if (!context) return null;
     if (context.showPullRequests) return context.showPullRequests;
     const { openGithubTab } = context;
+    if (!openGithubTab) return null;
     return (target: PullRequestsTarget, options: ShowPullRequestsOptions) => {
       if (options.classic === "open")
         openGithubTab(target.kind === "pull" ? target.url : undefined);

@@ -44,7 +44,11 @@ export interface AppShellWorkspacePanelsProps {
   tasksPanelOpen: boolean;
   setTasksPanelOpen: (open: boolean) => void;
   mobileViewport: boolean;
-  railTabsAvailable: { readonly "content-search": boolean; readonly tasks: boolean };
+  railTabsAvailable: {
+    readonly "content-search": boolean;
+    readonly github: boolean;
+    readonly tasks: boolean;
+  };
   contentSearchPanelOpen: boolean;
   setContentSearchPanelOpen: (open: boolean) => void;
   openContentSearchResult: (path: string, options?: OpenFileOptions) => void;
@@ -161,7 +165,7 @@ export const AppShellWorkspacePanels = memo(function AppShellWorkspacePanels({
           />
         </MobilePanelDrawer>
       )}
-      {conversationId && showFilesPanel && (
+      {conversationId && railTabsAvailable.github && (
         <MobilePanelDrawer
           open={githubPanelOpen}
           title="Pull Requests"

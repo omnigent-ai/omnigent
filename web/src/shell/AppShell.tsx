@@ -1122,6 +1122,7 @@ function AppShellImpl() {
     terminals,
     agentTerminal,
     openTerminals,
+    canBrowseWorkspace,
     environmentQuery,
     showFilesPanel,
     changedCount,
@@ -1357,6 +1358,7 @@ function AppShellImpl() {
   const agentCount = childSessions.length + 1;
 
   const hasNativeTasks = useChatStore((s) => s.todos.length > 0);
+  const pullRequestsOpen = rightRailTab === "github" || githubPanelOpen;
   // Per-tab availability for the right workspace rail — the single source
   // of truth shared by the tab-fallback effect below, the rail's mount
   // gate, and the header's collapse toggle, so they can never disagree.
@@ -1369,9 +1371,10 @@ function AppShellImpl() {
         // Changes tab shares the Files gate — same on-disk workspace, just the
         // changed-files scope.
         changes: showFilesPanel,
-        // Pull Requests tab: shares the Files/workspace gate. Non-git workspaces and
+        // Pull Requests tab: shares the Files/workspace gate, and stays while open without
+        // an environment because the PRs come from the server. Non-git workspaces and
         // other unavailable reasons are shown as empty states in the panel.
-        github: showFilesPanel,
+        github: showFilesPanel || (canBrowseWorkspace && pullRequestsOpen),
         // Existing native tasks remain available without workflow capabilities.
         tasks:
           hasNativeTasks ||
@@ -1389,7 +1392,7 @@ function AppShellImpl() {
         // rail's tab strip (see WorkspacePanel's TerminalTabsStrip / "+"
         // menu). Mobile keeps a shells drawer (see ``showShellsTab`` below).
       }) as const,
-    [showFilesPanel, serverInfo, hasNativeTasks],
+    [showFilesPanel, canBrowseWorkspace, pullRequestsOpen, serverInfo, hasNativeTasks],
   );
   // Whether the rail has anything at all to show. When false the workspace
   // card doesn't mount and the header hides its collapse toggle — a
@@ -3269,8 +3272,8 @@ function AppShellImpl() {
       openFile: openFileViewer,
       registerNavigationGuard,
       guardFileNavigation,
-      openGithubTab,
-      showPullRequests,
+      openGithubTab: canBrowseWorkspace ? openGithubTab : undefined,
+      showPullRequests: canBrowseWorkspace ? showPullRequests : undefined,
       showsPullRequestTabs,
       openFolder: showFilesPanel ? openFolderInFiles : undefined,
       isChangedPath,
@@ -3283,6 +3286,7 @@ function AppShellImpl() {
       openFileViewer,
       registerNavigationGuard,
       guardFileNavigation,
+      canBrowseWorkspace,
       openGithubTab,
       showPullRequests,
       showsPullRequestTabs,
