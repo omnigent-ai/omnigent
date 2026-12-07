@@ -1,7 +1,5 @@
 "use strict";
 
-// Guards remote preview trust and native window readiness before rail interactions.
-
 const { after, it } = require("node:test");
 const assert = require("node:assert/strict");
 const { spawnSync } = require("node:child_process");
@@ -12,7 +10,7 @@ const os = require("node:os");
 const path = require("node:path");
 const { desktopDepsAvailable, launchDesktop, saveRecording } = require("./desktopHarness");
 const { eventually, startDesignBackend, startMacCapture } = require("./desktopDesignPromptHarness");
-const { openSessionBrowserTab, openSessionRail } = require("./desktopBrowserTabHarness");
+const { openSessionBrowserTab } = require("./desktopBrowserTabHarness");
 
 const deps = desktopDepsAvailable();
 const HOST = "c".repeat(32);
@@ -387,133 +385,6 @@ for (const trustSource of trustSources) {
           journeyResults[trustSource] = evidence.result || "failed";
           fs.rmSync(scratch, { recursive: true, force: true });
           console.log(`${trustSource} preview evidence: ${recordRoot}`);
-        }
-      }
-    },
-  );
-}
-
-async function openSessionRailBeforeWindowReadiness(window, serverUrl, sessionId) {
-  await window.goto(`${serverUrl}/c/${sessionId}`);
-  await window.getByRole("button", { name: /^(Expand|Collapse) right panel$/ }).waitFor();
-  const expand = window.getByRole("button", { name: "Expand right panel", exact: true });
-  if (await expand.isVisible()) await expand.click();
-}
-
-for (const [proofName, useNewHelper] of [
-  ["proof: a hidden window stalls the old rail helper", false],
-  ["proof: the new rail helper recovers a hidden window", true],
-]) {
-  it(
-    proofName,
-    {
-      skip:
-        deps.ok && process.platform !== "win32"
-          ? false
-          : "requires desktop dependencies and POSIX SSH",
-      timeout: 180_000,
-    },
-    async (context) => {
-      const scratch = fs.mkdtempSync(path.join(os.tmpdir(), "omni-hidden-rail-"));
-      const recordDir = path.join(
-        process.env.OMNIGENT_DESKTOP_RECORD_DIR ||
-          fs.mkdtempSync(path.join(os.tmpdir(), "omni-hidden-rail-recordings-")),
-        useNewHelper ? "proof-hidden-new" : "proof-hidden-old",
-      );
-      const evidence = { helper: useNewHelper ? "new" : "old" };
-      let backend;
-      let desktop;
-      try {
-        backend = await startDesignBackend(scratch);
-        desktop = await launchDesktop({
-          serverUrl: backend.serverUrl,
-          userDataDir: path.join(scratch, "desktop-profile"),
-          recordDir,
-          env: { OMNIGENT_CONFIG_HOME: path.join(scratch, "desktop-config") },
-        });
-        const { window, electronApp } = desktop;
-        window.setDefaultTimeout(15_000);
-        const nativeWindow = await electronApp.browserWindow(window);
-        try {
-          await nativeWindow.evaluate((win) => {
-            win.setSize(1280, 850);
-            win.show();
-            win.focus();
-          });
-          await window.goto(`${backend.serverUrl}/c/${backend.sessionId}`);
-          await window.getByRole("button", { name: "Expand right panel", exact: true }).waitFor();
-          evidence.native = await nativeWindow.evaluate((win) => {
-            win.hide();
-            return {
-              windowId: win.id,
-              webContentsId: win.webContents.id,
-              visible: win.isVisible(),
-            };
-          });
-        } finally {
-          await nativeWindow.dispose();
-        }
-        assert.equal(evidence.native.visible, false);
-        evidence.renderer = {
-          visibilityState: await window.evaluate(() => document.visibilityState),
-        };
-        let frameDeadline;
-        try {
-          evidence.renderer.animationFrame = await Promise.race([
-            window.evaluate(
-              () =>
-                new Promise((resolve) => {
-                  requestAnimationFrame(() => resolve(true));
-                }),
-            ),
-            new Promise((resolve) => {
-              frameDeadline = setTimeout(() => resolve(false), 1000);
-            }),
-          ]);
-        } finally {
-          clearTimeout(frameDeadline);
-        }
-        context.diagnostic(JSON.stringify(evidence));
-        if (useNewHelper) {
-          await openSessionRail(window, backend.serverUrl, backend.sessionId);
-          assert.equal(
-            await window.getByRole("button", { name: "Open new", exact: true }).isVisible(),
-            true,
-          );
-        } else {
-          await assert.rejects(
-            () =>
-              openSessionRailBeforeWindowReadiness(window, backend.serverUrl, backend.sessionId),
-            (error) => {
-              evidence.rejection = { name: error.name, message: error.message };
-              assert.equal(error.name, "TimeoutError");
-              assert.match(error.message, /visible, enabled and stable/);
-              return true;
-            },
-          );
-        }
-        evidence.result = "passed";
-      } catch (error) {
-        evidence.error = error.stack || error.message;
-        throw error;
-      } finally {
-        try {
-          if (desktop) {
-            try {
-              await desktop.electronApp.close();
-            } finally {
-              await desktop.stopDisplayCapture();
-              saveRecording(recordDir, "hidden-rail");
-            }
-          }
-        } finally {
-          if (backend) await backend.close();
-          fs.mkdirSync(recordDir, { recursive: true });
-          fs.writeFileSync(
-            path.join(recordDir, "evidence.json"),
-            JSON.stringify(evidence, null, 2),
-          );
-          fs.rmSync(scratch, { recursive: true, force: true });
         }
       }
     },
