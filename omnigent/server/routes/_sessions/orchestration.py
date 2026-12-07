@@ -453,6 +453,8 @@ from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     StartupInputContext,
+    input_content,
+    late_native_receipt,
     restore_pending_inputs,
     session_inputs,
     wake_startup_worker,
@@ -3743,7 +3745,17 @@ async def _persist_external_conversation_item_unlocked(
             # message would brand everything queued in between undelivered.
             # Leave the older entries queued for a later mirror instead.
             held_older = [*matched.skipped, *matched.uncertain]
-        if drained is None and not agent_message_candidate and not _is_kiro_native_session(conv):
+        late_receipt = (
+            await late_native_receipt(conversation_store, session_id, text)
+            if drained is None and not agent_message_candidate and STARTUP_LABEL in conv.labels
+            else None
+        )
+        if (
+            drained is None
+            and late_receipt is None
+            and not agent_message_candidate
+            and not _is_kiro_native_session(conv)
+        ):
             drained = pending_inputs.resolve_oldest(session_id, hold=True)
             if drained is not None:
                 match_method = "fifo_fallback"
@@ -3776,6 +3788,26 @@ async def _persist_external_conversation_item_unlocked(
             # source_id from the forwarder takes precedence when both are set.
             if drained.stable_id is not None and item.stable_id is None:
                 item = item.model_copy(update={"stable_id": drained.stable_id})
+        elif late_receipt is not None:
+            # Settle the failed saved row before a positional drain can take a newer input.
+            cleared_pending_id = pending_inputs.make_pending_id(session_id, late_receipt.id)
+            item = _merge_pending_file_blocks(item, input_content(late_receipt)).model_copy(
+                update={
+                    "replaces_pending_id": late_receipt.id,
+                    "stable_id": item.stable_id or late_receipt.id,
+                    "created_by": item.created_by or late_receipt.created_by,
+                }
+            )
+            if (
+                isinstance(late_receipt.data, MessageData)
+                and isinstance(item.data, MessageData)
+                and item.data.origin is None
+            ):
+                item = item.model_copy(
+                    update={
+                        "data": item.data.model_copy(update={"origin": late_receipt.data.origin})
+                    }
+                )
         elif item.created_by is None and created_by is not None:
             # No pending entry — direct terminal input. Fall back to the
             # identity authenticated on the forwarder's own request.
@@ -3866,6 +3898,7 @@ async def _persist_external_conversation_item_unlocked(
         on_direct_input is not None
         and drains_pending_inputs
         and drained is None
+        and item.replaces_pending_id is None
         and body.data.get("agent_message_candidate") is not True
     ):
         try:

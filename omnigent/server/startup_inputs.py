@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import math
 import re
 import time
 import weakref
@@ -72,6 +73,7 @@ _FAILED_INPUT_NOTE = (
 # echo, which never comes if the CLI takes it unrecorded (e.g. a TUI-only slash command).
 # Matches the in-memory pending-input TTL and restarts while the runner reports it held.
 _RECEIPT_TIMEOUT_S = 600.0
+SENT_AT_LABEL = "omnigent.startup.sent"
 _UNCONFIRMED_INPUT_NOTE = (
     "The agent never confirmed it received this message. Check the terminal; "
     "if the agent didn't act on it, send it again."
@@ -128,6 +130,18 @@ def input_content(item: ConversationItem) -> list[dict[str, Any]]:
             {"type": "input_text", "text": f"/{data['name']} {data.get('arguments', '')}".strip()}
         ]
     return data.get("content", [])
+
+
+async def late_native_receipt(
+    store: ConversationStore, session_id: str, text: str
+) -> ConversationItem | None:
+    """Find the oldest failed saved input whose late transcript echo matches."""
+    for item in await asyncio.to_thread(store.list_pending_inputs, session_id):
+        if item.status == "failed" and pending_inputs.mirror_matches_content(
+            text, input_content(item)
+        ):
+            return item
+    return None
 
 
 async def restore_pending_inputs(store: ConversationStore, session_id: str) -> None:
@@ -223,6 +237,11 @@ class StartupInputContext:
                 )
                 await self._unclaim(store, session_id)
                 won = False
+        if won:
+            # Persist before handing off, including a send whose reply never comes.
+            await to_thread_joined(
+                store.set_labels, session_id, {SENT_AT_LABEL: f"{self.input_id}:{time.time()}"}
+            )
         self.submitted = won
         if self.submitted:
             start_fire_stage("prompt_send", session_id=session_id)
@@ -1327,7 +1346,27 @@ class ManagedStartupInputs:
 
     async def _expire_unconfirmed(self, session_id: str, item_id: str, pending_id: str) -> None:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
-        await asyncio.sleep(_RECEIPT_TIMEOUT_S)
+        conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+        if conv is None:
+            return
+        now = time.time()
+        sent_at = now
+        recorded_id, _, raw_time = conv.labels.get(SENT_AT_LABEL, "").partition(":")
+        if recorded_id == item_id:
+            with contextlib.suppress(ValueError):
+                recorded_time = float(raw_time)
+                if math.isfinite(recorded_time):
+                    sent_at = min(now, recorded_time)
+        elif not recorded_id:
+            # Do not overwrite a newer send that raced this recovered watcher.
+            await asyncio.to_thread(
+                self.conversations.replace_label_if,
+                session_id,
+                SENT_AT_LABEL,
+                expected=None,
+                value=f"{item_id}:{now}",
+            )
+        await asyncio.sleep(max(0.0, sent_at + _RECEIPT_TIMEOUT_S - now))
         while (
             held_ago := pending_inputs.seconds_since_delivery_held(session_id, pending_id)
         ) is not None and held_ago < _RECEIPT_TIMEOUT_S:

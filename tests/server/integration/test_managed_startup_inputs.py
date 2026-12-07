@@ -995,6 +995,166 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
     assert await startup.snapshot(session_id) == ([], [])
 
 
+@pytest.mark.parametrize(
+    "restart_at", ["before_handoff", "awaiting_receipt", "overdue", "late_receipt"]
+)
+async def test_saved_input_receipt_deadline_survives_restarts(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, restart_at: str
+) -> None:
+    # A real-store restart grid guards deadline drift and late echoes consuming newer inputs.
+    from types import SimpleNamespace
+
+    from omnigent.server import startup_inputs
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.routes._sessions.orchestration import _persist_external_conversation_item
+
+    now = 1000.0
+    sleeps: list[tuple[float, asyncio.Event]] = []
+
+    class ReceiptClock:
+        def __getattr__(self, name: str) -> Any:
+            return getattr(asyncio, name)
+
+        async def sleep(self, delay: float) -> None:
+            ready = asyncio.Event()
+            sleeps.append((delay, ready))
+            if delay > 0:
+                await ready.wait()
+
+    monkeypatch.setattr(startup_inputs, "asyncio", ReceiptClock())
+    monkeypatch.setattr(startup_inputs, "time", SimpleNamespace(time=lambda: now), raising=False)
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(labels={"omnigent.wrapper": "codex-native"})
+    app = FastAPI()
+    service = ManagedStartupInputs(store, HostRegistry())
+    services = [service]
+    content = [
+        {"type": "input_text", "text": "first saved message"},
+        {"type": "input_file", "filename": "note.txt", "file_data": "data:text/plain;base64,YQ=="},
+    ]
+    first = await service.enqueue(
+        conv.id,
+        SessionEventInput(
+            type="message", data={"role": "user", "content": content, "origin": "loop"}
+        ),
+        user_id="sender@example.test",
+        headers=Headers(),
+    )
+    second = await service.enqueue(
+        conv.id,
+        SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "content": [{"type": "input_text", "text": "second saved message"}],
+            },
+        ),
+        user_id="sender@example.test",
+        headers=Headers(),
+        first=False,
+    )
+
+    async def restart() -> ManagedStartupInputs:
+        await services[-1].shutdown()
+        pending_inputs.reset_for_tests()
+        recovered = ManagedStartupInputs(SqlAlchemyConversationStore(db_uri), HostRegistry())
+        services.append(recovered)
+        await restore_pending_inputs(recovered.conversations, conv.id)
+        return recovered
+
+    async def receipt(text: str, source: str) -> None:
+        current = store.get_conversation(conv.id)
+        assert current is not None
+        await _persist_external_conversation_item(
+            conv.id,
+            current,
+            SessionEventInput(
+                type="external_conversation_item",
+                data={
+                    "item_type": "message",
+                    "item_data": {
+                        "role": "user",
+                        "content": [{"type": "input_text", "text": text}],
+                    },
+                    "source_id": source,
+                    "response_id": "native_turn",
+                },
+            ),
+            store,
+        )
+
+    try:
+        if restart_at == "before_handoff":
+            service = await restart()
+            assert [row.id for row in store.list_pending_inputs(conv.id)] == [first.id, second.id]
+        context = StartupInputContext(app, Headers(), first.created_by, first.id)
+        assert await context.claim(store, conv.id)
+        service._watch_receipt(conv.id, first.id)
+        await poll_until_async(lambda: len(sleeps) == 1, timeout_s=2)
+        if restart_at == "late_receipt":
+            now += 600
+            sleeps[-1][1].set()
+            await asyncio.gather(*service._receipt_watches.values())
+            assert store.get_item(conv.id, first.id).status == "failed"
+            service = await restart()
+            # A later in-flight message must not acquire the late echo or its files.
+            assert await StartupInputContext(app, Headers(), second.created_by, second.id).claim(
+                store, conv.id
+            )
+            await restore_pending_inputs(store, conv.id)
+            for _ in range(2):
+                await receipt("[Attached: /tmp/note.txt]\nfirst   saved message", "native:first")
+            assert store.get_item(conv.id, first.id) is None
+            assert store.get_item(conv.id, second.id).status == "incomplete"
+            [delivered] = [row for row in store.list_items(conv.id).data if row.type == "message"]
+            assert delivered.created_by == "sender@example.test"
+            assert delivered.data.origin == "loop"
+            assert delivered.data.content[0] == content[-1]
+            assert (await service.snapshot(conv.id))[1] == []
+            return
+
+        now += 700 if restart_at == "overdue" else 240
+        service = await restart()
+        assert not await StartupInputContext(app, Headers(), first.created_by, first.id).claim(
+            store, conv.id
+        )
+        service._watch_receipt(conv.id, first.id)
+        await poll_until_async(lambda: len(sleeps) == 2, timeout_s=2)
+        assert sleeps[-1][0] == pytest.approx(0 if restart_at == "overdue" else 360)
+        if restart_at == "overdue":
+            await asyncio.gather(*service._receipt_watches.values())
+            queued, failed = await service.snapshot(conv.id)
+            assert [row["pending_id"] for row in failed] == [
+                pending_inputs.make_pending_id(conv.id, first.id)
+            ]
+            assert [row["pending_id"] for row in queued] == [
+                pending_inputs.make_pending_id(conv.id, second.id)
+            ]
+        else:
+            now += 120
+            service = await restart()
+            service._watch_receipt(conv.id, first.id)
+            await poll_until_async(lambda: len(sleeps) == 3, timeout_s=2)
+            assert sleeps[-1][0] == pytest.approx(240)
+            await receipt("first saved message", "native:first")
+            assert await StartupInputContext(app, Headers(), second.created_by, second.id).claim(
+                store, conv.id
+            )
+            await restore_pending_inputs(store, conv.id)
+            await receipt("second saved message", "native:second")
+            messages = [
+                row for row in store.list_items(conv.id, order="asc").data if row.type == "message"
+            ]
+            assert [
+                next(block["text"] for block in row.data.content if block["type"] == "input_text")
+                for row in messages
+            ] == ["first saved message", "second saved message"]
+            assert await service.snapshot(conv.id) == ([], [])
+    finally:
+        for current_service in services:
+            await current_service.shutdown()
+
+
 @pytest.mark.parametrize("origin", [None, "loop"])
 async def test_uncertain_native_submission_is_not_retried_on_restart(
     startup_env: _Env, scheduled_run_context, caplog, origin: str | None
