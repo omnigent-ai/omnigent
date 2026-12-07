@@ -586,7 +586,7 @@ function TranscriptImpl({
                 <McpStartupIndicator />
               </>
             )}
-            {/* Frames the initially loaded turn at the top of the viewport. */}
+            {/* Frames a still-running initially loaded turn at the top of the viewport. */}
             <LatestTurnSpacer
               key={display.conversationId ?? "landing"}
               scrollElement={scroller?.el ?? null}
@@ -595,6 +595,7 @@ function TranscriptImpl({
               committedUserIds={display.committedUserIds}
               anchorBubbles={display.streamBubbles}
               hasCommittedAnchor={display.hasCommittedAnchor}
+              replyInProgress={sessionStatus === "running"}
               topGapPx={display.hasTasks ? 16 : undefined}
               measureRef={spacerMeasureRef}
               remeasureNonce={spacerMeasureNonce}

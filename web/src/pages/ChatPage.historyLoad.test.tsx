@@ -1327,11 +1327,12 @@ describe("HistoryAutoLoader", () => {
 describe("LatestTurnSpacer", () => {
   beforeEach(() => {
     stickContext.scrollRef.current = null;
-    useChatStore.setState({ blocks: [], historyGeneration: 0 });
+    useChatStore.setState({ blocks: [], historyGeneration: 0, sessionStatus: "running" });
   });
 
   afterEach(() => {
     cleanup();
+    useChatStore.setState({ sessionStatus: "idle" });
     vi.restoreAllMocks();
     vi.unstubAllGlobals();
   });
@@ -1500,6 +1501,16 @@ describe("LatestTurnSpacer", () => {
     expect(measureSpacer({ clientHeight: 600, anchorTop: 0, spacerTop: 100, anchor: "user" })).toBe(
       200,
     );
+  });
+
+  it("reserves nothing below a turn that settled before the chat opened", () => {
+    // A settled reply will not grow, so the capped 200px reservation would
+    // stay blank between the last reply and the composer.
+    useChatStore.setState({ sessionStatus: "idle" });
+    expect(measureSpacer({ clientHeight: 600, anchorTop: 0, spacerTop: 100, anchor: "user" })).toBe(
+      0,
+    );
+    expect(document.querySelector<HTMLElement>("div[aria-hidden]")!.style.display).toBe("none");
   });
 
   it("collapses to zero once the reply alone exceeds the viewport", () => {

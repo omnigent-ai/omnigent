@@ -1174,6 +1174,8 @@ def test_composer_growth_reflows_without_covering_output(
 
     assert baseline["railTicks"], baseline
     assert_clearance(baseline, "baseline")
+    # Only the settled reply's footer and the column padding sit above the composer.
+    assert baseline["composerTop"] - baseline["lastMessageBottom"] <= 64, baseline
 
     page.locator('[role="log"] > div').first.hover()
     page.mouse.wheel(0, -50)
