@@ -1,4 +1,5 @@
-import { BarChart3Icon, GitPullRequestIcon, TargetIcon } from "lucide-react";
+import { useState } from "react";
+import { BarChart3Icon, GitPullRequestIcon, SparklesIcon, TargetIcon } from "lucide-react";
 import { Link, useLocation } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { FactoryProjectInsights, INSIGHTS_DESCRIPTION } from "./FactoryProjectInsights";
@@ -6,8 +7,15 @@ import { FactoryProjectKpiValues } from "./FactoryProjectKpiValues";
 import { FactoryProjectKpis } from "./FactoryProjectKpis";
 import { FactoryProjectPrMetrics } from "./FactoryProjectPrMetrics";
 import { teamAccess } from "./FactoryTeamDialog";
+import { FactoryProjectHighlights } from "./FactoryProjectHighlights";
 
 const SECTIONS = [
+  {
+    key: "highlights",
+    label: "Highlights",
+    icon: SparklesIcon,
+    about: "Recorded project spend and activity, with daily values and coverage limits.",
+  },
   {
     key: "kpis",
     label: "KPIs",
@@ -41,6 +49,7 @@ export function FactoryProjectSummary({
   active: boolean;
 }) {
   const { pathname, search } = useLocation();
+  const [days, setDays] = useState(7);
   const requested = new URLSearchParams(search).get("section");
   const selected = SECTIONS.find(({ key }) => key === requested)?.key ?? "kpis";
   return (
@@ -79,6 +88,22 @@ export function FactoryProjectSummary({
           </ul>
         </nav>
         <div className="min-h-0 min-w-0 flex-1 overflow-y-auto pr-1 pb-4 [scrollbar-gutter:stable]">
+          {(selected === "kpis" || selected === "highlights") && (
+            <div className="flex flex-wrap items-center gap-2">
+              <label htmlFor={`summary-days-${projectId}`} className="text-sm">
+                Window
+              </label>
+              <select
+                id={`summary-days-${projectId}`}
+                value={days}
+                onChange={(event) => setDays(Number(event.target.value))}
+                className="h-8 rounded-md border border-border/60 bg-background px-2 text-sm shadow-xs"
+              >
+                <option value={7}>Last 7 days</option>
+                <option value={30}>Last 30 days</option>
+              </select>
+            </div>
+          )}
           {SECTIONS.map(({ key, label, about }) => (
             <section
               key={key}
@@ -101,10 +126,18 @@ export function FactoryProjectSummary({
                   />
                 )}
               </header>
+              {key === "highlights" && (
+                <FactoryProjectHighlights
+                  projectId={projectId}
+                  days={days}
+                  active={active && selected === key}
+                />
+              )}
               {key === "kpis" && (
                 <FactoryProjectKpiValues
                   projectId={projectId}
                   embedded
+                  window={{ days, onChange: setDays }}
                   active={active && selected === key}
                 />
               )}
