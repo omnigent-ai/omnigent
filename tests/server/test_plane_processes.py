@@ -216,6 +216,198 @@ if "--plane" in sys.argv and sys.argv[sys.argv.index("--plane") + 1] == "project
         assert writes == [], writes
 
 
+_PAIR_LAUNCHER = """
+import socket, sys
+from pathlib import Path
+from omnigent.host.local_server import server_config_signature
+from omnigent.planes.supervisor import PairLease, run_pair
+
+root = Path(sys.argv[1])
+with socket.socket() as listener:
+    listener.bind(("127.0.0.1", 0))
+    listener.listen()
+    port = listener.getsockname()[1]
+    with PairLease(root, server_config_signature(two_process=True)) as lease:
+        run_pair(lease, arguments=["--port", str(port)], host="127.0.0.1",
+                 port=port, listener=listener, canonical=False)
+"""
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize(
+    "case",
+    [
+        "session-crash",
+        "project-crash",
+        "session-kill",
+        "project-kill",
+        "session-startup",
+        "project-startup",
+        "supervisor-stop",
+        "same-settings",
+        "unrelated-settings",
+        "auth-settings",
+    ],
+)
+def test_pair_process_outcomes(tmp_path: Path, case: str) -> None:
+    # Real exits guard status propagation, sibling reaping and reuse across process boundaries.
+    import signal
+    import subprocess
+    import sys
+    from tempfile import TemporaryDirectory
+
+    from tests._helpers.live_server import terminate_process
+    from tests._helpers.polling import poll_until
+
+    # The executable boundary serves only health; the real supervisor owns every child and FD.
+    with TemporaryDirectory(prefix="pair-grid-") as directory:
+        root = Path(directory)
+        observer = root / "observer"
+        observer.mkdir()
+        (observer / "sitecustomize.py").write_text("""
+import os, signal, socket, sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
+if "--plane" in sys.argv:
+    plane = sys.argv[sys.argv.index("--plane") + 1]
+    root = Path(os.environ["OMNIGENT_DATA_DIR"])
+    def stop(*_):
+        (root / (plane + ".stopped")).touch()
+        os._exit(0)
+    signal.signal(signal.SIGTERM, stop)
+    signal.signal(signal.SIGUSR1, lambda *_: os._exit(7))
+    if os.environ["PAIR_GRID_CASE"] == plane + "-startup":
+        os._exit(7)
+    class Health(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+        def log_message(self, *_):
+            pass
+    if plane == "project":
+        class UnixHTTPServer(HTTPServer):
+            address_family = socket.AF_UNIX
+        server = UnixHTTPServer(os.environ["OMNIGENT_PLANE_PROJECT_SOCKET"], Health)
+    else:
+        server = HTTPServer(("127.0.0.1", 0), Health, bind_and_activate=False)
+        server.socket.close()
+        server.socket = socket.socket(fileno=int(os.environ["OMNIGENT_PLANE_PUBLIC_FD"]))
+    server.serve_forever(poll_interval=0.05)
+""")
+        env = {
+            "PATH": os.environ["PATH"],
+            "PYTHONPATH": f"{observer}{os.pathsep}{_REPO}",
+            "OMNIGENT_DATA_DIR": directory,
+            "OMNIGENT_CONFIG_HOME": str(root / "config"),
+            "OMNIGENT_AUTH_ENABLED": "0",
+            "OMNIGENT_PLANE_LOCAL_PAIR": "1",
+            "OMNIGENT_RUNNER_HOST_OWNS_GLOBAL_CLEANUP": "1",
+            "PAIR_GRID_CASE": case,
+        }
+        children = []
+        with (tmp_path / "supervisor.log").open("w+") as log:
+            parent = subprocess.Popen(
+                [sys.executable, "-c", _PAIR_LAUNCHER, directory],
+                cwd=_REPO,
+                env=env,
+                stdout=log,
+                stderr=log,
+            )
+            try:
+                record_path = root / "plane-pair.json"
+
+                def ready():
+                    if record_path.exists():
+                        record = json.loads(record_path.read_text())
+                        children[:] = record["children"]
+                        return record if record.get("ready") else None
+                    return None
+
+                if case.endswith("startup"):
+                    parent.wait(timeout=20)
+                else:
+                    poll_until(
+                        lambda: ready() or parent.poll() is not None, timeout_s=20, interval_s=0.05
+                    )
+                    record = ready()
+                    log.flush()
+                    log.seek(0)
+                    assert record, log.read()
+                    if case.endswith("settings"):
+                        probe = """
+import json, sys
+from pathlib import Path
+from omnigent.host.local_server import server_config_signature
+from omnigent.planes.supervisor import adoptable
+print(json.dumps([server_config_signature(), adoptable(Path(sys.argv[1]))]))
+"""
+
+                        def reuse(environment):
+                            result = subprocess.run(
+                                [sys.executable, "-c", probe, directory],
+                                cwd=_REPO,
+                                env=environment,
+                                capture_output=True,
+                                text=True,
+                                timeout=20,
+                                check=True,
+                            )
+                            return json.loads(result.stdout)
+
+                        original, url = reuse(env)
+                        assert url == record["url"]
+                        changed = dict(env)
+                        if case == "unrelated-settings":
+                            changed["OMNIGENT_ARTIFACT_LOCATION"] = str(root / "artifacts")
+                        elif case == "auth-settings":
+                            changed["OMNIGENT_AUTH_ENABLED"] = "1"
+                        signature, reused_url = reuse(changed)
+                        same = case != "auth-settings"
+                        assert (signature == original) is same
+                        assert reused_url == (url if same else None)
+                        assert parent.poll() is None
+                        assert json.loads(record_path.read_text())["parent"] == record["parent"]
+                    if case.endswith(("crash", "kill")):
+                        index = 0 if case.startswith("project") else 1
+                        outcome_signal = (
+                            signal.SIGKILL if case.endswith("kill") else signal.SIGUSR1
+                        )
+                        os.kill(children[index]["pid"], outcome_signal)
+                    else:
+                        parent.terminate()
+                    parent.wait(timeout=20)
+                log.seek(0)
+                expected = (
+                    -signal.SIGKILL
+                    if case.endswith("kill")
+                    else 7
+                    if case.endswith(("crash", "startup"))
+                    else 0
+                )
+                assert parent.returncode == expected, log.read()
+                from omnigent.planes.supervisor import _process
+
+                assert all(_process(child) is None for child in children)
+                assert not record_path.exists()
+                if case.endswith(("crash", "kill")):
+                    sibling = "session" if case.startswith("project") else "project"
+                    assert (root / (sibling + ".stopped")).exists()
+                elif case == "session-startup":
+                    assert (root / "project.stopped").exists()
+                elif not case.endswith("startup"):
+                    assert all(
+                        (root / (plane + ".stopped")).exists() for plane in ("project", "session")
+                    )
+            finally:
+                terminate_process(parent)
+                from omnigent.planes.supervisor import _process
+
+                for child in children:
+                    process = _process(child)
+                    if process is not None:
+                        process.kill()
+
+
 @pytest.mark.posix_only
 def test_supervised_pair_lifecycle(tmp_path: Path) -> None:
     # Only a real process journey exposes daemon reuse, stale sockets and parent death together.
@@ -551,10 +743,7 @@ if "--plane" in sys.argv:
                     reused = subprocess.run(
                         command, env=env, cwd=_REPO, capture_output=True, text=True, timeout=30
                     )
-                    # Background ignores --no-open; foreground must refuse that changed option.
-                    assert reused.returncode != 0 and "already running" in reused.stderr, (
-                        reused.stderr
-                    )
+                    assert reused.returncode == 0 and "reusing" in reused.stdout, reused.stderr
                     adopted = subprocess.run(
                         [*plain_command, "--background"],
                         env=env,

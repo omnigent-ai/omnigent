@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
-import hmac
 import json
 import logging
 import math
@@ -12,12 +10,10 @@ import os
 import secrets
 import signal
 import socket
-import stat
 import subprocess
 import sys
 import threading
 import time
-from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -135,406 +131,10 @@ def _read(path: Path) -> dict[str, Any]:
         return {}
 
 
-def _signature_key(root: Path, *, create: bool) -> bytes:
-    """Read an existing private key, or initialize it before the first pair starts."""
-    path = root / "plane-signature.key"
-    try:
-        if create:
-            try:
-                descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-            except FileExistsError:
-                pass
-            else:
-                with os.fdopen(descriptor, "wb") as output:
-                    output.write(secrets.token_bytes(32))
-        if stat.S_IMODE(path.stat().st_mode) & ~0o600:
-            raise click.ClickException(
-                "The private signature key has unsafe permissions; refusing reuse."
-            )
-        key = path.read_bytes()
-    except OSError:
-        raise click.ClickException(
-            "Cannot read the private pair signature key; refusing reuse."
-        ) from None
-    if len(key) != 32:
-        raise click.ClickException("The private pair signature key is malformed; refusing reuse.")
-    return key
-
-
-def _canonical_json(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {str(key): _canonical_json(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_canonical_json(item) for item in value]
-    return value
-
-
-# Everything in the server's namespace is policy unless it is explicitly represented or plumbing.
-_POLICY_EXCLUSIONS = {
-    "OMNIGENT_LOG_LEVEL": "Log verbosity does not change application policy.",
-    "OMNIGENT_LOG_TO_STDERR": "Log output destination is presentation.",
-    "OMNIGENT_LOG_FORCE_COLOR": "Log color is presentation.",
-    "OMNIGENT_PROCESS_LOG_FILE": "The launcher chooses a new output file per process.",
-    "OMNIGENT_LOG_TTY_FD": "The launcher passes a transient logging descriptor.",
-    "OMNIGENT_ACCOUNTS_AUTO_OPEN": "Foreground auto-open is already in its CLI signature.",
-    "OMNIGENT_AUTH_PROVIDER": "The effective auth source is compared below.",
-    "OMNIGENT_AUTH_ENABLED": "The effective auth switch is compared below.",
-    "OMNIGENT_FEATURES": "The resolved feature set is compared below.",
-    "OMNIGENT_WEB_BASE_PATH": "The normalized base path is compared below.",
-    "OMNIGENT_CONFIG": "The selected file and its contents are compared below.",
-    "OMNIGENT_SERVER_TWO_PROCESS": "Ignored legacy mode selector; only the flag enables it.",
-    "OMNIGENT_PLANE": "This obsolete bare plane selector is ignored by server startup.",
-    "OMNIGENT_USER_ID": "The host stamps its resolved user for log attribution.",
-    "OMNIGENT_SESSION_ID": "A harness launch stamps the current session identity.",
-    "OMNIGENT_CLIENT_SURFACE": "The caller surface identifies a launch, not server policy.",
-    "OMNIGENT_POLICY_URL": "A harness receives its runner's policy endpoint.",
-    "OMNIGENT_POLICY_HEADERS": "A harness receives request-scoped policy client credentials.",
-    "OMNIGENT_RELAY_FILE": "A harness receives its per-launch relay path.",
-    "OMNIGENT_INFERENCE_CONFIG": "The runner receives a session-specific inference overlay.",
-    "OMNIGENT_STARTUP_CONTEXT": "The launcher stamps per-invocation startup context.",
-    "OMNIGENT_HOST_NO_OPEN": "The host controls whether its client opens a browser.",
-    "OMNIGENT_HOST_OPEN_IN_DESKTOP": "The host chooses the client window for opening a session.",
-    "OMNIGENT_HOST_NAME": "The connecting host supplies its own display name.",
-    "OMNIGENT_HOST_ID": "The connecting host supplies its own identity.",
-    "OMNIGENT_HOST_LIFECYCLE_POLL_S": "The host chooses its client reconnect polling interval.",
-    "OMNIGENT_BANG_CONTEXT_MAX": "The REPL limits locally captured shell context.",
-    "OMNIGENT_BANG_DISPLAY_MAX": "The REPL limits displayed shell output.",
-    "OMNIGENT_BANG_TIMEOUT_S": "The REPL limits its local shell commands.",
-    "OMNIGENT_SESSIONS_ADAPTER_DEBUG": "The REPL chooses its client diagnostics.",
-    "OMNIGENT_HEADLESS_TIMEOUT_S": "The headless client chooses how long to wait.",
-    "OMNIGENT_MODEL": "The chat client selects the model for its request.",
-    "OMNIGENT_NO_BANNER": "The client controls its startup banner.",
-    "OMNIGENT_NO_SPINNER": "The client controls progress presentation.",
-    "OMNIGENT_THEME": "The client selects its terminal theme.",
-    "OMNIGENT_NO_UPDATE_CHECK": "The CLI controls its update reminder.",
-    "OMNIGENT_SKIP_WEB_UI": "The installer chooses whether to build the UI.",
-    "OMNIGENT_INDEX_URL": "The updater selects its package index.",
-    "OMNIGENT_SKIP_ONBOARD": "The CLI controls its onboarding prompt.",
-    "OMNIGENT_RESUME_COMMAND_PREFIX": "The client chooses the command in its resume hint.",
-    "OMNIGENT_API_KEY": "The configuration client submits its own authentication credential.",
-    "OMNIGENT_SERVER": "The configuration client selects its remote endpoint.",
-    "OMNIGENT_REMOTE_AUTH_TOKEN": "The chat client supplies its outbound authentication token.",
-    "OMNIGENT_CLAUDE_STARTUP_PROFILE": "The CLI controls diagnostic timing output.",
-    "OMNIGENT_FULL_TRACEBACK": "Crash presentation controls library-frame collapsing.",
-    "OMNIGENT_MCP_AUTH_STATUS_FILE": "Read only by the host and its executors.",
-    "OMNIGENT_SESSION_ENV_PASSTHROUGH": "The host selects per-session environment.",
-    "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S": "The host and runner choose when to reap native panes.",
-    "OMNIGENT_BACKGROUND_TITLE_CLAUDE_MODEL": "The runner selects its host-managed title model.",
-    "OMNIGENT_CLAUDE_LAUNCHER": "The host selects the launcher for its Claude process.",
-    "OMNIGENT_WRAPPER_COMMAND": "The CLI names its wrapper in client hints.",
-    "OMNIGENT_CLAUDE_PATH": "The host or executor selects its own harness executable.",
-    "OMNIGENT_CODEX_PATH": "The host or executor selects its own harness executable.",
-    "OMNIGENT_CURSOR_PATH": "The host or executor selects its own harness executable.",
-    "OMNIGENT_DEVIN_PATH": "The host or executor selects its own harness executable.",
-    "OMNIGENT_KIRO_PATH": "The host or executor selects its own harness executable.",
-    "OMNIGENT_PI_PATH": "The host or executor selects its own harness executable.",
-    "OMNIGENT_GOOSE_PATH": "The host or executor selects its own harness executable.",
-    "OMNIGENT_HERMES_PATH": "The host or executor selects its own harness executable.",
-    "OMNIGENT_QWEN_PATH": "The host or executor selects its own harness executable.",
-    "OMNIGENT_KIMI_PATH": "The host or executor selects its own harness executable.",
-    "OMNIGENT_OPENCODE_PATH": "The host or executor selects its own harness executable.",
-}
-_POLICY_EXCLUDED_PREFIXES = {
-    "OMNIGENT_PLANE_": "Private transport and local-pair metadata are per-launch plumbing.",
-    "OMNIGENT_RUNNER_": "Runner identity, transport and launch context belong to its process.",
-    "OMNIGENT_TERMINAL_": "Terminal context belongs to the launching session.",
-    "OMNIGENT_HARNESS_": "Harness descriptors, paths and diagnostics belong to its launch.",
-    "OMNIGENT_LAUNCHER_": "Launcher bookkeeping is per invocation.",
-    "OMNIGENT_HOST_DAEMON_": "Daemon bookkeeping describes its process, not the server.",
-}
-# This server-side runner allow-list is policy, despite its runner-prefixed name.
-_POLICY_INCLUDED_CONTEXT_NAMES = {"OMNIGENT_RUNNER_TUNNEL_TOKEN"}
-
-
-def absolute_startup_path(value: str) -> str:
-    """Anchor a local startup path to the caller without dereferencing symlinks."""
-    return str(Path(value).expanduser().absolute())
-
-
-def _startup_database_uri(value: str) -> str:
-    from sqlalchemy.engine import make_url
-
-    url = make_url(value)
-    if url.get_backend_name() == "sqlite" and url.database not in (None, "", ":memory:"):
-        # SQLite URI filenames keep their URI syntax and query parameters.
-        database = url.database
-        if database.startswith("file:"):
-            if url.query.get("mode") == "memory" or database == "file::memory:":
-                return value
-            database = "file:" + absolute_startup_path(database.removeprefix("file:"))
-        else:
-            database = absolute_startup_path(database)
-        return url.set(database=database).render_as_string(hide_password=False)
-    return value
-
-
-def startup_environment() -> dict[str, str]:
-    """Use the same filesystem locations in policy snapshots and child environments."""
-    environment = dict(os.environ)
-    for name in (
-        "OMNIGENT_DATA_DIR",
-        "OMNIGENT_CONFIG_HOME",
-        "OMNIGENT_CONFIG",
-        "OMNIGENT_ADMIN_LIST_PATH",
-        "OMNIGENT_ADMIN_CREDENTIALS_PATH",
-        "OMNIGENT_OIDC_ALLOWED_DOMAINS_PATH",
-        "OMNIGENT_GITHUB_APP_PRIVATE_KEY_PATH",
-        "OMNIGENT_MCP_REGISTRY",
-        "OMNIGENT_DICTATION_MODEL_DIR",
-        "OMNIGENT_DICTATION_PUNCT_DIR",
-        "OMNIGENT_WEB_UI_DIST",
-        "OMNIGENT_KUBERNETES_KUBECONFIG",
-    ):
-        if value := environment.get(name):
-            environment[name] = absolute_startup_path(value)
-    if value := environment.get("OMNIGENT_DATABASE_URI"):
-        environment["OMNIGENT_DATABASE_URI"] = _startup_database_uri(value)
-    if value := environment.get("OMNIGENT_BUILTIN_AGENT_DIRS"):
-        environment["OMNIGENT_BUILTIN_AGENT_DIRS"] = os.pathsep.join(
-            absolute_startup_path(entry.strip())
-            for entry in value.split(os.pathsep)
-            if entry.strip()
-        )
-    return environment
-
-
-def resolve_startup_paths(
-    options: dict[str, Any], configuration: dict[str, Any]
-) -> tuple[dict[str, Any], dict[str, Any]]:
-    """Resolve filesystem inputs once for both the pair signature and child startup."""
-    from omnigent.cli import _space_location
-
-    options = dict(options)
-    options["agent_dirs"] = tuple(
-        absolute_startup_path(path) for path in options.get("agent_dirs", ())
-    )
-    resolved = dict(configuration)
-    for name in ("cfg", "server_config"):
-        if isinstance(resolved.get(name), dict):
-            config = resolved[name] = deepcopy(resolved[name])
-            for keys in (
-                ("sandbox", "boxlite", "local", "home_dir"),
-                ("sandbox", "kubernetes", "kubeconfig"),
-            ):
-                section = config
-                for key in keys[:-1]:
-                    section = section.get(key, {})
-                    if not isinstance(section, dict):
-                        break
-                if isinstance(section, dict) and isinstance(value := section.get(keys[-1]), str):
-                    if value.strip():
-                        section[keys[-1]] = absolute_startup_path(value.strip())
-    if path := resolved.get("config_path"):
-        resolved["config_path"] = absolute_startup_path(path)
-    for name in ("database_uri", "conversation_database_uri"):
-        if value := resolved.get(name):
-            resolved[name] = _startup_database_uri(value)
-    if value := resolved.get("artifact_location"):
-        if not value.startswith("dbfs:/Volumes/"):
-            resolved["artifact_location"] = absolute_startup_path(value)
-    resolved["space_location"] = absolute_startup_path(
-        _space_location(resolved.get("cfg", {}), resolved.get("config_path"))
-    )
-    return options, resolved
-
-
-def http_stack_options() -> dict[str, Any]:
-    """Resolve inbound HTTP trust for both signing and serving."""
-    import uvicorn
-
-    config = uvicorn.Config("omnigent.server.app:create_app", workers=1, log_config=None)
-    return {
-        name: getattr(config, name)
-        for name in (
-            "forwarded_allow_ips",
-            "proxy_headers",
-            "root_path",
-            "ssl_cert_reqs",
-            "ssl_ca_certs",
-            "ssl_certfile",
-            "ssl_keyfile",
-        )
-    }
-
-
-def _startup_policy(
-    root: Path, *, local_server: bool, url: str | None, adopting: bool = False
-) -> dict[str, Any]:
-    """Snapshot server-owned policy in memory; callers persist only a keyed digest."""
-    from omnigent.host.local_server import _local_server_endpoint, _resolve_effective_base_path
-    from omnigent.server.auth import _auth_enabled, resolve_auth_source
-    from omnigent.server.feature_flags import resolve_feature_flags
-    from omnigent.server.server_config import resolve_config_path
-
-    environment = {
-        name: value
-        for name, value in sorted(startup_environment().items())
-        if name.startswith("OMNIGENT_")
-        and name not in _POLICY_EXCLUSIONS
-        and (
-            name in _POLICY_INCLUDED_CONTEXT_NAMES
-            or not name.startswith(tuple(_POLICY_EXCLUDED_PREFIXES))
-        )
-    }
-    # These opaque values use startup's `value or None`; an empty token is no allow-list.
-    for name in ("OMNIGENT_RUNNER_TUNNEL_TOKEN", "OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD"):
-        if environment.get(name) == "":
-            environment.pop(name)
-    single_user = os.environ.get("OMNIGENT_LOCAL_SINGLE_USER")
-    if local_server and adopting and single_user is None:
-        single_user = "1"  # The canonical background launcher supplies this default.
-    environment["OMNIGENT_LOCAL_SINGLE_USER"] = (
-        "1" if (single_user or "").strip().lower() in {"1", "true", "yes"} else "0"
-    )
-    if resolve_auth_source() == "accounts":
-        cookie = environment.get("OMNIGENT_ACCOUNTS_COOKIE_SECRET")
-        if cookie is None and local_server:
-            try:
-                cookie = (root / "accounts-cookie-secret").read_text().strip()
-            except OSError:
-                raise click.ClickException(
-                    "Cannot read the pair's cookie key; refusing reuse."
-                ) from None
-        if cookie is not None:
-            environment["OMNIGENT_ACCOUNTS_COOKIE_SECRET"] = cookie
-        base_url = environment.get("OMNIGENT_ACCOUNTS_BASE_URL")
-        if base_url is None or (
-            url and _local_server_endpoint(base_url) == _local_server_endpoint(url)
-        ):
-            environment["OMNIGENT_ACCOUNTS_BASE_URL"] = "<listener>"
-    path = resolve_config_path()
-    files: dict[str, str] = {}
-    github_key_path = None
-    if (
-        environment.get("OMNIGENT_GITHUB_APP_CLIENT_ID", "").strip()
-        and environment.get("OMNIGENT_GITHUB_APP_CLIENT_SECRET", "").strip()
-        and not environment.get("OMNIGENT_GITHUB_APP_PRIVATE_KEY", "").strip()
-    ):
-        github_key_path = environment.get("OMNIGENT_GITHUB_APP_PRIVATE_KEY_PATH", "").strip()
-    # These files are loaded at boot. Live admin/sharing files remain live, not snapshotted.
-    for name, file_path in (
-        ("configuration", path),
-        ("github_private_key", github_key_path),
-        ("mcp_registry", environment.get("OMNIGENT_MCP_REGISTRY")),
-    ):
-        if file_path:
-            try:
-                files[name] = Path(absolute_startup_path(str(file_path))).read_text()
-            except OSError:
-                raise click.ClickException(
-                    "Cannot read a server policy file; refusing reuse."
-                ) from None
-    return {
-        "environment": environment,
-        "http_stack": http_stack_options(),
-        "files": files,
-        "configuration_path": absolute_startup_path(str(path)) if path is not None else None,
-        "auth_source": resolve_auth_source(),
-        "auth_enabled": _auth_enabled(),
-        "base_path": _resolve_effective_base_path(),
-        "features": resolve_feature_flags().enabled_names(),
-    }
-
-
-def policy_signature(
-    root: Path, *, local_server: bool, url: str | None = None, adopting: bool = False
-) -> str:
-    """Compare the same private policy for foreground reuse and background adoption."""
-    payload = json.dumps(
-        _startup_policy(root, local_server=local_server, url=url, adopting=adopting),
-        sort_keys=True,
-    )
-    return (
-        "hmac-sha256:"
-        + hmac.new(
-            _signature_key(root, create=False), payload.encode(), hashlib.sha256
-        ).hexdigest()
-    )
-
-
-def signature(
-    options: dict[str, Any],
-    *,
-    configuration: dict[str, Any] | None = None,
-    local_server: bool = False,
-) -> str:
-    """Digest effective settings without publishing a verifier for low-entropy secrets."""
-    from omnigent.host.local_server import _local_data_dir
-
-    root = _local_data_dir()
-    root.mkdir(parents=True, exist_ok=True)
-    previous = _read(root / "plane-pair.json").get("signature", "")
-    # Legacy records predate the key; a missing key for an HMAC record must fail closed.
-    keyed = isinstance(previous, str) and previous.startswith("hmac-sha256:")
-    key = _signature_key(root, create=not keyed)
-    from omnigent.host.local_server import _resolve_effective_base_path
-
-    options, resolved = resolve_startup_paths(options, configuration or {})
-    resolved.pop("config_path", None)
-    cfg = resolved.get("cfg", {})
-    memory = cfg.get("memory") if isinstance(cfg.get("memory"), dict) else {}
-    # Hash behavior, not whether a value arrived as a default or a rendered child argument.
-    config = {
-        name: value
-        for name, value in options.items()
-        if name
-        not in {
-            "background",
-            "admin_password",
-            "config_path",
-            "database_uri",
-            "conversation_database_uri",
-            "artifact_location",
-            "base_path",
-            "listen_fd",
-        }
-    }
-    if local_server:
-        config.update(host="127.0.0.1", port=None)
-    config["base_path"] = _resolve_effective_base_path()
-    config["execution_timeout"] = (
-        options.get("execution_timeout") or cfg.get("execution_timeout") or 7200
-    )
-    config["memory_backend"] = (
-        options.get("memory_backend") or memory.get("backend") or "sqlalchemy"
-    )
-    listener = format_host_port(options.get("host", "127.0.0.1"), options.get("port", 6767))
-    payload = json.dumps(
-        _canonical_json(
-            {
-                "options": config,
-                "configuration": resolved,
-                "policy": _startup_policy(
-                    root,
-                    local_server=local_server,
-                    url=f"http://{listener}",
-                ),
-            }
-        ),
-        sort_keys=True,
-        default=str,
-    )
-    return "hmac-sha256:" + hmac.new(key, payload.encode(), hashlib.sha256).hexdigest()
-
-
-def reusable(root: Path, expected: str) -> str | None:
+def reusable(root: Path) -> str | None:
+    """A bare foreground start reuses a healthy local server, as the combined CLI does."""
     record = _read(root / "plane-pair.json")
-    from omnigent.host.local_server import server_config_signature
-
-    runtime_signature = server_config_signature(two_process=True)
-    if record.get("stopping") and _process(record.get("parent", {})):
-        raise click.ClickException(
-            "The two-process server is stopping; wait for shutdown to finish."
-        )
-    matches = (
-        record.get("runtime_signature") == runtime_signature
-        and record.get("signature") == expected
-        and record.get("policy_signature")
-        == policy_signature(
-            root, local_server=bool(record.get("local_signature")), url=record.get("url")
-        )
-    )
-    if not matches:
+    if not record.get("local_signature"):
         return None
     return _healthy_pair_url(record)
 
@@ -570,7 +170,7 @@ def recorded_local_pair(root: Path, *, signature: str | None, pid: int) -> bool:
 
 
 def adoptable(root: Path) -> str | None:
-    """Adopt only a healthy local pair with matching policy; never create a key."""
+    """Use the combined server's runtime signature, plus both child identities."""
     from omnigent.host.local_server import server_config_signature
 
     try:
@@ -578,10 +178,6 @@ def adoptable(root: Path) -> str | None:
         runtime = server_config_signature(two_process=True)
         if record.get("local_signature") != runtime or record.get("runtime_signature") != runtime:
             _logger.warning("Pair record is not adoptable: missing or incompatible local settings")
-            return None
-        expected = policy_signature(root, local_server=True, url=record.get("url"), adopting=True)
-        if not hmac.compare_digest(str(record.get("policy_signature", "")), expected):
-            _logger.warning("Pair record is not adoptable: server policy differs")
             return None
         result = _healthy_pair_url(record)
         if result is None:
@@ -596,7 +192,7 @@ def adoptable(root: Path) -> str | None:
         psutil.Error,
         httpx.HTTPError,
     ):
-        _logger.warning("Pair record is not adoptable: invalid record or unreadable policy/key")
+        _logger.warning("Pair record is not adoptable: invalid record")
         return None
 
 
@@ -606,7 +202,6 @@ class PairLease:
     def __init__(self, root: Path, config_signature: str) -> None:
         self.root = root
         self.signature = config_signature
-        self.policy_signature: str | None = None
         self.record = root / "plane-pair.json"
         self.local = False
         self.shutdown_grace_s: float | None = None
@@ -627,6 +222,10 @@ class PairLease:
         except BlockingIOError:
             self._lock.close()
             record = _read(self.record)
+            if record.get("stopping") and _process(record.get("parent", {})):
+                raise click.ClickException(
+                    "The two-process server is stopping; wait for shutdown to finish."
+                ) from None
             if record.get("signature") not in (None, self.signature):
                 raise click.ClickException(
                     "A two-process server is already running with different settings. "
@@ -658,8 +257,6 @@ class PairLease:
             "ready": ready,
             "runtime_signature": server_config_signature(two_process=True),
         }
-        if self.policy_signature is not None:
-            value["policy_signature"] = self.policy_signature
         if self.local:
             value["local_signature"] = server_config_signature(two_process=True)
         if self.shutdown_grace_s is not None:
@@ -704,18 +301,23 @@ def watch_parent(descriptor: int) -> None:
     threading.Thread(target=watch, name="plane-parent-watch", daemon=True).start()
 
 
+class _ChildExit(SystemExit):
+    """Carry a child's outcome through the pair's shared cleanup."""
+
+
 def _wait_ready(
     children: list[subprocess.Popen[bytes]], client: httpx.Client, shutdown: threading.Event
 ) -> None:
     deadline = time.monotonic() + 90
     while time.monotonic() < deadline:
         if shutdown.is_set():
-            raise click.ClickException("Server pair stopped during startup.")
+            raise _ChildExit(0)
         for child in children:
             if child.poll() is not None:
-                raise click.ClickException(
-                    f"Server plane exited during startup (status {child.returncode})."
+                click.echo(
+                    f"Server plane exited during startup (status {child.returncode}).", err=True
                 )
+                raise _ChildExit(child.returncode)
         try:
             if client.get("/health").status_code == 200:
                 return
@@ -901,6 +503,7 @@ def run_pair(
 ) -> None:
     """Start project first, then session, and stop the pair on any child exit."""
     children: list[subprocess.Popen[bytes]] = []
+    outcome: int | None = None
     validate_socket_paths(lease.root)
     lease.shutdown_grace_s = shutdown_grace(shutdown_drain_s)
     lease.local = canonical or os.environ.get("OMNIGENT_PLANE_LOCAL_PAIR") == "1"
@@ -910,7 +513,7 @@ def run_pair(
     for signum in (signal.SIGINT, signal.SIGTERM):
         previous[signum] = signal.signal(signum, lambda *_: shutdown.set())
     env = {
-        **startup_environment(),
+        **os.environ,
         TOKEN: secrets.token_hex(32),
         INTERNAL_SOCKET: str(lease.root / "plane-session.sock"),
         PROJECT_SOCKET: str(lease.root / "plane-project.sock"),
@@ -955,10 +558,15 @@ def run_pair(
         while not shutdown.wait(0.1):
             for plane, child in zip(("project", "session"), children, strict=True):
                 if child.poll() is not None:
-                    raise click.ClickException(
+                    click.echo(
                         f"The {plane} plane exited (status {child.returncode}); "
-                        "stopping the server pair."
+                        "stopping the server pair.",
+                        err=True,
                     )
+                    raise _ChildExit(child.returncode)
+    except _ChildExit as exc:
+        assert isinstance(exc.code, int)
+        outcome = exc.code
     finally:
         with contextlib.suppress(OSError):
             lease.mark_stopping()
@@ -970,12 +578,14 @@ def run_pair(
         reap_deadline = terminate_deadline + PAIR_REAP_S
         for child in children:
             if child.poll() is None:
-                child.terminate()
+                with contextlib.suppress(ProcessLookupError):
+                    child.terminate()
         for child in children:
             try:
                 child.wait(timeout=max(0, terminate_deadline - time.monotonic()))
             except subprocess.TimeoutExpired:
-                child.kill()
+                with contextlib.suppress(ProcessLookupError):
+                    child.kill()
         for child in children:
             try:
                 child.wait(timeout=max(0, reap_deadline - time.monotonic()))
@@ -987,3 +597,13 @@ def run_pair(
             clear_local_server_record()
         for signum, handler in previous.items():
             signal.signal(signum, handler)
+    if outcome is not None:
+        if outcome < 0:
+            # Remove our record before mirroring the child's terminating signal.
+            lease.__exit__()
+            signum = -outcome
+            if signum != signal.SIGKILL:
+                signal.signal(signum, signal.SIG_DFL)
+            os.kill(os.getpid(), signum)
+            raise SystemExit(128 + signum)
+        raise SystemExit(outcome)

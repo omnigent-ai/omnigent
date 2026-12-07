@@ -161,59 +161,13 @@ def test_local_server_url_if_healthy_none_when_no_pidfile(
         "single-local-optout",
         "pair-local-optout",
         "pair-runtime-drift",
-        *[
-            "pair-client-" + name
-            for name in (
-                "OMNIGENT_HOST_NO_OPEN",
-                "OMNIGENT_HOST_OPEN_IN_DESKTOP",
-                "OMNIGENT_HOST_NAME",
-                "OMNIGENT_HOST_ID",
-                "OMNIGENT_HOST_LIFECYCLE_POLL_S",
-                "OMNIGENT_BANG_CONTEXT_MAX",
-                "OMNIGENT_BANG_DISPLAY_MAX",
-                "OMNIGENT_BANG_TIMEOUT_S",
-                "OMNIGENT_SESSIONS_ADAPTER_DEBUG",
-                "OMNIGENT_HEADLESS_TIMEOUT_S",
-                "OMNIGENT_MODEL",
-                "OMNIGENT_NO_BANNER",
-                "OMNIGENT_NO_SPINNER",
-                "OMNIGENT_THEME",
-                "OMNIGENT_NO_UPDATE_CHECK",
-                "OMNIGENT_SKIP_WEB_UI",
-                "OMNIGENT_INDEX_URL",
-                "OMNIGENT_SKIP_ONBOARD",
-                "OMNIGENT_RESUME_COMMAND_PREFIX",
-                "OMNIGENT_API_KEY",
-                "OMNIGENT_SERVER",
-                "OMNIGENT_REMOTE_AUTH_TOKEN",
-                "OMNIGENT_CLAUDE_STARTUP_PROFILE",
-                "OMNIGENT_FULL_TRACEBACK",
-                "OMNIGENT_SESSION_ENV_PASSTHROUGH",
-                "OMNIGENT_NATIVE_PANE_IDLE_TIMEOUT_S",
-                "OMNIGENT_BACKGROUND_TITLE_CLAUDE_MODEL",
-                "OMNIGENT_CLAUDE_LAUNCHER",
-                "OMNIGENT_WRAPPER_COMMAND",
-                "OMNIGENT_MCP_AUTH_STATUS_FILE",
-                "OMNIGENT_CLAUDE_PATH",
-                "OMNIGENT_CODEX_PATH",
-                "OMNIGENT_CURSOR_PATH",
-                "OMNIGENT_DEVIN_PATH",
-                "OMNIGENT_KIRO_PATH",
-                "OMNIGENT_PI_PATH",
-                "OMNIGENT_GOOSE_PATH",
-                "OMNIGENT_HERMES_PATH",
-                "OMNIGENT_QWEN_PATH",
-                "OMNIGENT_KIMI_PATH",
-                "OMNIGENT_OPENCODE_PATH",
-            )
-        ],
     ],
 )
 def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_path, context):
     # Real launch context must preserve adoption without stopping or replacing the pair.
     from omnigent.cli import _build_host_daemon_env
     from omnigent.host.daemon_lifecycle import DAEMON_CONFIG_SIG_ENV_VAR
-    from omnigent.planes.supervisor import _identity, policy_signature, signature
+    from omnigent.planes.supervisor import _identity
 
     pair = not context.startswith("single")
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
@@ -240,7 +194,6 @@ def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_p
     )
     (tmp_path / "local_server.sig").write_text(runtime + "\n")
     if pair and context != "pair-missing-record":
-        full_signature = signature({})
         identity = _identity(os.getpid())
         (tmp_path / "plane-pair.json").write_text(
             json.dumps(
@@ -249,17 +202,11 @@ def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_p
                     "children": [identity, identity],
                     "ready": True,
                     "url": "http://127.0.0.1:8123",
-                    "signature": full_signature,
                     "runtime_signature": runtime,
                     "local_signature": runtime,
-                    "policy_signature": policy_signature(
-                        tmp_path, local_server=True, url="http://127.0.0.1:8123"
-                    ),
                 }
             )
         )
-    if context.startswith("pair-client-"):
-        monkeypatch.setenv(context.removeprefix("pair-client-"), "changed-client-context")
     exists = Path.exists
 
     def checked_exists(path):
@@ -315,7 +262,7 @@ def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_p
                 monkeypatch.setenv("OMNIGENT_FEATURES", "-usage_page" if current else "usage_page")
             else:
                 monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "0")
-            if pair:
+            if context == "pair-runtime-drift":
                 with pytest.raises(click.ClickException, match=r"two-process.*different settings"):
                     local_server.ensure_local_omnigent_server()
                 assert (tmp_path / "local_server.pid").exists()
@@ -962,7 +909,7 @@ def test_managed_stop_respects_recorded_pair_identities(
                 (tmp_path / "plane-pair.json").write_text(json.dumps(record))
                 lease.mark_stopping()
                 with pytest.raises(click.ClickException, match="stopping"):
-                    reusable(tmp_path, "retention-contract")
+                    reusable(tmp_path)
             assert (tmp_path / "plane-pair.json").exists()
             assert child.poll() is None
             return

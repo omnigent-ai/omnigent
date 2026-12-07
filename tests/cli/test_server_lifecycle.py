@@ -177,49 +177,13 @@ def test_plane_commands_keep_config_credentials_private(tmp_path: Path, plane: s
     [
         "loopback",
         "non-loopback",
-        "agent",
-        "memory",
-        "timeout",
-        "auto-open",
-        "config-path",
-        "database",
-        "conversations",
-        "artifacts",
-        "drain",
+        "dedicated-record",
         "stopping",
-        "bad-key",
-        "unreadable-key",
-        "missing-key",
-        "admin-password",
         "clock-shift",
-        "background-equivalent",
-        "background-config-differs",
-        "yaml-keys",
-        "adopt-missing-key",
         "adopt-bad-record",
-        "adopt-runner-token",
-        "public-key",
         "runner-token-replaced",
-        "runner-token-added",
-        "runner-token-removed",
-        "auth-header",
-        "runner-token-empty",
-        "ambient-provider",
         "environment-config",
         "foreground-config-parity",
-        "proxy-trust",
-        "proxy-default",
-        "adopt-proxy-trust",
-        "sharing-mode",
-        "future-setting",
-        "runner-shell",
-        "cwd-agent",
-        "cwd-database",
-        "cwd-conversations",
-        "cwd-artifacts",
-        "cwd-equivalent",
-        "ipv6-signature-bare",
-        "ipv6-signature-bracketed",
         "ipv6-cli-bare",
         "ipv6-cli-bracketed",
     ],
@@ -227,7 +191,7 @@ def test_plane_commands_keep_config_credentials_private(tmp_path: Path, plane: s
 def test_identical_base_path_invocation_reuses_recorded_pair(
     tmp_path, monkeypatch, caplog, case, db_uri
 ):
-    # A held lease guards the whole effective-config boundary without booting another server.
+    # Health permits canonical foreground reuse; adoption also verifies the runtime signature.
     import contextlib
     import fcntl
     import os
@@ -235,43 +199,21 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
     import httpx
     import yaml
 
-    from omnigent.cli import _apply_bind_auth_defaults, _resolve_server_configuration
-    from omnigent.host.local_server import server_config_signature
-    from omnigent.planes.supervisor import _identity, policy_signature, signature
+    from omnigent.cli import _resolve_server_configuration
+    from omnigent.host import local_server
+    from omnigent.planes.supervisor import _identity
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "/proxy")
     monkeypatch.delenv("OMNIGENT_ACCOUNTS_INIT_ADMIN_PASSWORD", raising=False)
-    auth_vars = ("OMNIGENT_AUTH_PROVIDER", "OMNIGENT_AUTH_ENABLED", "OMNIGENT_LOCAL_SINGLE_USER")
-    for variable in auth_vars:
+    for variable in (
+        "OMNIGENT_AUTH_PROVIDER",
+        "OMNIGENT_AUTH_ENABLED",
+        "OMNIGENT_LOCAL_SINGLE_USER",
+    ):
         monkeypatch.delenv(variable, raising=False)
-    monkeypatch.delenv("OMNIGENT_SHARING_MODE", raising=False)
-    monkeypatch.delenv("OMNIGENT_EXAMPLE_SETTING", raising=False)
-    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "*")
-    if case == "proxy-default":
-        monkeypatch.delenv("FORWARDED_ALLOW_IPS")
-    launch_context = {
-        "OMNIGENT_PLANE": "session",
-        "OMNIGENT_PLANE_TEST_CONTEXT": "plane",
-        "OMNIGENT_RUNNER_ID": "original-runner",
-        "OMNIGENT_TERMINAL_ID": "terminal",
-        "OMNIGENT_HARNESS_ZYGOTE_FORKED": "1",
-        "OMNIGENT_LAUNCHER_PARENT_PID": "123",
-        "OMNIGENT_HOST_DAEMON_CONFIG_SIG": "daemon-signature",
-        "OMNIGENT_USER_ID": "caller",
-        "OMNIGENT_SESSION_ID": "session",
-        "OMNIGENT_CLIENT_SURFACE": "runner-shell",
-        "OMNIGENT_POLICY_URL": "http://runner",
-        "OMNIGENT_POLICY_HEADERS": "{}",
-        "OMNIGENT_RELAY_FILE": "/tmp/relay",
-        "OMNIGENT_INFERENCE_CONFIG": "/tmp/inference",
-        "OMNIGENT_STARTUP_CONTEXT": "launch",
-    }
-    if case == "runner-shell":
-        for name, value in launch_context.items():
-            monkeypatch.setenv(name, value)
     monkeypatch.delenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", raising=False)
-    if case in {"runner-token-replaced", "runner-token-removed"}:
+    if case == "runner-token-replaced":
         monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "runner-policy-before")
     host = "0.0.0.0" if case == "non-loopback" else "127.0.0.1"
     if case.startswith("ipv6-"):
@@ -282,26 +224,10 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
         monkeypatch.setenv("OMNIGENT_ACCOUNTS_BASE_URL", "http://[::1]:6767")
     if host == "0.0.0.0":
         monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "1")
-    if case in {"background-equivalent", "background-config-differs"}:
-        monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
-        from omnigent.host import local_server
-
-        monkeypatch.setattr(
-            local_server, "_LOCAL_SERVER_BASE_PATH_PATH", tmp_path / "local_server.base_path"
-        )
-        (tmp_path / "local_server.base_path").write_text("/proxy")
-    config = tmp_path / (
-        "config.yaml"
-        if case in {"background-equivalent", "background-config-differs"}
-        else "server.yaml"
-    )
+    config = tmp_path / "server.yaml"
     settings = {
         "sandbox": {"provider": "e2b", "server_url": "https://example.test", "shutdown_drain_s": 5}
     }
-    if case == "background-equivalent":
-        settings = {}  # Only invocations with the same effective config can reuse.
-    if case == "yaml-keys":
-        settings[True] = "valid YAML boolean key"
     config.write_text(yaml.safe_dump(settings))
     arguments = [
         "--two-process",
@@ -313,32 +239,6 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
         "/proxy",
         "--no-open",
     ]
-    if case.startswith("ipv6-signature-"):
-        # Accounts policy parses the listener authority while comparing the configured base URL.
-        effective = _resolve_server_configuration(str(config), None, None, None)
-        with cli.commands["server"].make_context("server", list(arguments)) as ctx:
-            assert signature(ctx.params, configuration=effective).startswith("hmac-sha256:")
-        return
-    if case.startswith("cwd-"):
-        monkeypatch.setenv("OMNIGENT_PLANE_LOCAL_PAIR", "1")
-        for directory in ("a", "b"):
-            bundle = tmp_path / directory / "x"
-            bundle.mkdir(parents=True)
-            (bundle / "config.yaml").write_text(
-                f"spec_version: 1\nname: {directory}\n"
-                "executor:\n  type: omnigent\n  config:\n    harness: claude-sdk\n"
-            )
-            from omnigent.spec import load
-
-            assert load(bundle).name == directory
-        monkeypatch.chdir(tmp_path / "a")
-        arguments += {
-            "cwd-agent": ["--agent", "./x"],
-            "cwd-database": ["--database-uri", "sqlite:///relative.db"],
-            "cwd-conversations": ["--conversation-database-uri", "sqlite:///relative.db"],
-            "cwd-artifacts": ["--artifact-location", "./artifacts"],
-            "cwd-equivalent": ["--agent", str(tmp_path / "a" / "x")],
-        }[case]
     if case in {"environment-config", "foreground-config-parity"} or case.startswith("ipv6-cli-"):
         monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "user"))
         user = tmp_path / "user" / "config.yaml"
@@ -441,111 +341,10 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
         assert resolved["cfg"] == {} and resolved["config_path"] is None
         assert os.environ["OMNIGENT_CONFIG"] == str(config)
         return
-    with cli.commands["server"].make_context("server", list(arguments)) as ctx:
-        effective = _resolve_server_configuration(
-            ctx.params["config_path"],
-            ctx.params["database_uri"],
-            ctx.params["conversation_database_uri"],
-            ctx.params["artifact_location"],
-        )
-    if case in {"background-equivalent", "background-config-differs"}:
-        arguments.remove("--no-open")
-        arguments += [
-            "--port",
-            "9100",
-            "--database-uri",
-            effective["database_uri"],
-            "--artifact-location",
-            effective["artifact_location"],
-        ]
-    _apply_bind_auth_defaults(host)
-    if case == "non-loopback":
-        from omnigent.server.accounts_secret import load_or_generate_cookie_secret
-
-        monkeypatch.setenv(
-            "OMNIGENT_ACCOUNTS_COOKIE_SECRET",
-            load_or_generate_cookie_secret(effective["artifact_location"]),
-        )
-    with cli.commands["server"].make_context("server", list(arguments)) as ctx:
-        recorded_signature = signature(
-            ctx.params, configuration=effective, local_server=host != "0.0.0.0"
-        )
-    recorded_policy = policy_signature(
-        tmp_path, local_server=host != "0.0.0.0", url="http://127.0.0.1:9100"
-    )
-    runtime_signature = server_config_signature(two_process=True)
+    runtime_signature = local_server.server_config_signature(two_process=True)
     monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH")
-    for variable in auth_vars:
-        monkeypatch.delenv(variable, raising=False)
-    changed = case not in {
-        "loopback",
-        "non-loopback",
-        "clock-shift",
-        "background-equivalent",
-        "yaml-keys",
-        "runner-token-empty",
-        "ambient-provider",
-        "proxy-default",
-        "runner-shell",
-        "cwd-equivalent",
-    }
-    if case in {"background-equivalent", "background-config-differs"}:
-        arguments = ["--two-process"]
-    if case in {"agent", "memory", "timeout"}:
-        arguments += {
-            "agent": ["--agent", str(tmp_path)],
-            "memory": ["--memory-backend", "hindsight"],
-            "timeout": ["--execution-timeout", "50"],
-        }[case]
-    elif case == "auto-open":
-        arguments.remove("--no-open")
-    elif case == "config-path":
-        other = tmp_path / "other.yaml"
-        other.write_text(config.read_text() + "\nexecution_timeout: 50\n")
-        arguments[arguments.index(str(config))] = str(other)
-    elif case in {"database", "conversations", "artifacts", "drain"}:
-        if case == "drain":
-            settings["sandbox"]["shutdown_drain_s"] = 20
-        else:
-            field = {
-                "database": "database_uri",
-                "conversations": "conversation_database_uri",
-                "artifacts": "artifact_location",
-            }[case]
-            settings[field] = (
-                str(tmp_path / "different") if case == "artifacts" else "sqlite:///different.db"
-            )
-        config.write_text(yaml.safe_dump(settings))
-    elif case == "bad-key":
-        (tmp_path / "plane-signature.key").write_bytes(b"malformed")
-    elif case == "unreadable-key":
-        (tmp_path / "plane-signature.key").chmod(0)
-    elif case == "missing-key":
-        (tmp_path / "plane-signature.key").unlink()
-    elif case in {"runner-token-replaced", "runner-token-added"}:
+    if case == "runner-token-replaced":
         monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "runner-policy-after")
-    elif case == "runner-token-removed":
-        monkeypatch.delenv("OMNIGENT_RUNNER_TUNNEL_TOKEN")
-    elif case == "runner-token-empty":
-        monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "")
-    elif case == "runner-shell":
-        for name in launch_context:
-            monkeypatch.delenv(name)
-    elif case == "sharing-mode":
-        monkeypatch.setenv("OMNIGENT_SHARING_MODE", "private")
-    elif case == "future-setting":
-        monkeypatch.setenv("OMNIGENT_EXAMPLE_SETTING", "new-server-policy")
-    elif case in {"proxy-trust", "proxy-default"}:
-        monkeypatch.setenv("FORWARDED_ALLOW_IPS", "127.0.0.1")
-    elif case == "auth-header":
-        monkeypatch.setenv("OMNIGENT_AUTH_HEADER", "X-Other-Principal")
-    elif case == "ambient-provider":
-        monkeypatch.setenv("OPENAI_API_KEY", "unrelated-provider-value")
-        monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "unrelated-profile")
-    elif case == "public-key":
-        (tmp_path / "plane-signature.key").chmod(0o644)
-    elif case == "admin-password":
-        arguments += ["--admin-password", "test-bootstrap-value"]
     health = httpx.MockTransport(lambda request: httpx.Response(200, json={"status": "ok"}))
     with contextlib.ExitStack() as stack:
         identity = _identity(os.getpid())
@@ -554,10 +353,12 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
                 {
                     "ready": True,
                     "stopping": case == "stopping",
-                    "signature": recorded_signature,
-                    "policy_signature": recorded_policy,
                     "runtime_signature": runtime_signature,
-                    "local_signature": runtime_signature,
+                    **(
+                        {"local_signature": runtime_signature}
+                        if case != "dedicated-record"
+                        else {}
+                    ),
                     "url": "http://127.0.0.1:9100",
                     "parent": identity,
                     "children": [identity, identity],
@@ -582,61 +383,27 @@ def test_identical_base_path_invocation_reuses_recorded_pair(
             return client.get(url, **kwargs)
 
         monkeypatch.setattr(httpx, "get", health_request)
-        if case.startswith("adopt-"):
+        if case == "adopt-bad-record":
             from omnigent.planes.supervisor import adoptable
 
             monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "/proxy")
-            if case == "adopt-missing-key":
-                (tmp_path / "plane-signature.key").unlink()
-                assert adoptable(tmp_path) is None
-                assert not (tmp_path / "plane-signature.key").exists()
-                assert "not adoptable" in caplog.text
-            elif case in {"adopt-runner-token", "adopt-proxy-trust"}:
-                assert adoptable(tmp_path) == "http://127.0.0.1:9100"
-                if case == "adopt-proxy-trust":
-                    monkeypatch.setenv("FORWARDED_ALLOW_IPS", "127.0.0.1")
-                else:
-                    monkeypatch.setenv("OMNIGENT_RUNNER_TUNNEL_TOKEN", "changed-adoption-policy")
-                assert adoptable(tmp_path) is None
-                assert "policy differs" in caplog.text
-            else:
-                (tmp_path / "plane-pair.json").write_text("invalid JSON")
-                assert adoptable(tmp_path) is None
-                assert "not adoptable" in caplog.text
+            (tmp_path / "plane-pair.json").write_text("invalid JSON")
+            assert adoptable(tmp_path) is None
+            assert "not adoptable" in caplog.text
             return
-        if case.startswith("cwd-"):
-            monkeypatch.chdir(tmp_path / "b")
         result = CliRunner().invoke(cli, ["server", *arguments])
-        if changed:
+        if case in {"stopping", "non-loopback", "dedicated-record"}:
             assert result.exit_code != 0, result.output
             assert "reusing" not in result.output
-            assert (
-                "stopping"
-                if case == "stopping"
-                else "key"
-                if case in {"bad-key", "unreadable-key", "missing-key", "public-key"}
-                else "already running"
-            ) in result.output
-            if case not in {"stopping", "bad-key", "unreadable-key", "missing-key", "public-key"}:
-                assert (
-                    "different settings" in result.output
-                    and "omnigent server stop" in result.output
-                )
+            assert ("stopping" if case == "stopping" else "already running") in result.output
         else:
             assert result.exit_code == 0, result.output
             assert "reusing" in result.output
     stored = (tmp_path / "plane-pair.json").read_text()
     assert "runner-policy-before" not in stored and "runner-policy-after" not in stored
-    assert "test-bootstrap-value" not in stored
     assert (
         "runner-policy-before" not in result.output and "runner-policy-after" not in result.output
     )
-    if case == "missing-key":
-        assert not (tmp_path / "plane-signature.key").exists()
-    if case not in {"bad-key", "unreadable-key", "missing-key", "public-key"}:
-        key = tmp_path / "plane-signature.key"
-        assert len(key.read_bytes()) == 32
-        assert key.stat().st_mode & 0o777 == 0o600
 
 
 def _record(

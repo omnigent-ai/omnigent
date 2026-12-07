@@ -167,7 +167,7 @@ def _resolve_server_configuration(
     conversation_database_uri: str | None,
     artifact_location: str | None,
 ) -> dict[str, Any]:
-    """Resolve file settings and storage locations once for startup and pair reuse."""
+    """Resolve file settings and storage locations once for startup."""
     from omnigent.server.server_config import (
         SESSION_TITLE_INSTRUCTIONS_KEY,
         load_server_config,
@@ -4987,11 +4987,6 @@ def server(
 
     from omnigent.planes import supervisor
 
-    if two_process or plane_child:
-        os.environ.update(supervisor.startup_environment())
-        if config_path is not None:
-            config_path = supervisor.absolute_startup_path(config_path)
-
     child_transport = supervisor.consume_child_transport(supervised=plane_child)
     if child_transport is not None:
         supervisor.watch_parent(child_transport.parent_fd)
@@ -5109,17 +5104,18 @@ def server(
     # See _apply_bind_auth_defaults for the full decision matrix.
     _apply_bind_auth_defaults(host)
 
-    # Compare reuse only after the normal startup path has resolved its environment.
+    # A local foreground start follows the normal health-only reuse rule.
     if two_process and not background:
         from omnigent.host.local_server import _local_data_dir
 
+        if _is_canonical_local_server:
+            pair_url = supervisor.reusable(_local_data_dir())
+            if pair_url is not None:
+                click.echo(f"A two-process server is already running at {pair_url} — reusing it.")
+                return
         resolved_configuration = _resolve_server_configuration(
             config_path, database_uri, conversation_database_uri, artifact_location
         )
-        pair_options, resolved_configuration = supervisor.resolve_startup_paths(
-            ctx.params, resolved_configuration
-        )
-        agent_dirs = tuple(pair_options["agent_dirs"])
         from omnigent.server.managed_hosts import parse_sandbox_config
 
         try:
@@ -5142,21 +5138,8 @@ def server(
             os.environ.setdefault(
                 "OMNIGENT_ACCOUNTS_COOKIE_SECRET", load_or_generate_cookie_secret(cookie_root)
             )
-        pair_signature = supervisor.signature(
-            pair_options,
-            configuration=resolved_configuration,
-            local_server=pair_local,
-        )
-        pair_url = supervisor.reusable(_local_data_dir(), pair_signature)
-        if pair_url is not None:
-            click.echo(f"A two-process server is already running at {pair_url} — reusing it.")
-            return
+        pair_signature = server_config_signature(two_process=True)
         pair_lease = ctx.with_resource(supervisor.PairLease(_local_data_dir(), pair_signature))
-        pair_lease.policy_signature = supervisor.policy_signature(
-            _local_data_dir(),
-            local_server=pair_local,
-            url=f"http://{format_host_port(host, port)}",
-        )
 
     if _is_canonical_local_server:
         from omnigent.host.local_server import (
@@ -5211,10 +5194,6 @@ def server(
         resolved_configuration = _resolve_server_configuration(
             config_path, database_uri, conversation_database_uri, artifact_location
         )
-    if plane_child:
-        _, resolved_configuration = supervisor.resolve_startup_paths(
-            ctx.params, resolved_configuration
-        )
     cfg = resolved_configuration["cfg"]
     authority_id = resolved_configuration["authority_id"]
     server_config = resolved_configuration["server_config"]
@@ -5254,9 +5233,7 @@ def server(
     artifact_store = _create_artifact_store(art_loc)
     from omnigent.stores.space_store.local import LocalSpaceStore
 
-    space_location = resolved_configuration.get("space_location") or _space_location(
-        cfg, config_path
-    )
+    space_location = _space_location(cfg, config_path)
     # With spaces off the store does no cleanup and touches nothing until a deleted account
     # notes its spaces' cleanup, which waits until spaces are on again.
     from omnigent.server.feature_flags import Feature, resolve_feature_flags
@@ -5568,7 +5545,6 @@ def server(
 
     _config = uvicorn.Config(
         app,
-        **supervisor.http_stack_options(),
         host=host,
         port=port,
         log_config=_server_uvicorn_log_config(server_log_path),

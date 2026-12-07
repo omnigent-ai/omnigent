@@ -13,10 +13,11 @@ from typing import Any
 
 import httpx
 import uvicorn
+from uvicorn.main import STARTUP_FAILURE
 
 from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
 from omnigent.planes.http_client import HttpTurnDelivery
-from omnigent.planes.supervisor import ChildTransport, http_stack_options
+from omnigent.planes.supervisor import ChildTransport
 from omnigent.server.graceful_shutdown import ShutdownSignalingServer
 
 
@@ -81,9 +82,7 @@ async def serve(
         else:
             internal = create_session_plane_app(app, auth=SharedTokenAuth(transport.token))
             internal_socket = stack.enter_context(unix_listener(transport.internal_socket))
-            private_config = uvicorn.Config(
-                internal, lifespan="off", log_config=None, **http_stack_options()
-            )
+            private_config = uvicorn.Config(internal, lifespan="off", log_config=None)
             servers.extend(
                 [
                     (_Server(config), [listener] if listener is not None else None),
@@ -92,7 +91,11 @@ async def serve(
             )
         loop = asyncio.get_running_loop()
 
+        stopping = False
+
         def stop(signum: int) -> None:
+            nonlocal stopping
+            stopping = True
             for server, _ in servers:
                 server.handle_exit(signum, None)
 
@@ -109,3 +112,5 @@ async def serve(
                 loop.remove_signal_handler(signum)
             if delivery is not None:
                 await delivery.aclose()
+        if not stopping and not all(server.started for server, _ in servers):
+            raise SystemExit(STARTUP_FAILURE)
