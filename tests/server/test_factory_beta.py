@@ -334,8 +334,10 @@ async def test_turn_end_usage_follows_the_background_gate_after_startup(
         "" if features == "pilot" else features, opted_in=True
     )
     if features == "pilot":
+        # Keep the default background gate to cover per-user flag behavior.
         app.state.feature_flags = _PilotOnlyFlags()
-    app.state.factory_background_gate = False
+    else:
+        app.state.factory_background_gate = False
     runtime = app.state.factory
     runtime.start_beta_hooks()
     conversations = SqlAlchemyConversationStore(db_uri)
