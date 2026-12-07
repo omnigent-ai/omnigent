@@ -39,6 +39,12 @@
 # canonical list is _HARNESS_INSTALL in omnigent/onboarding/harness_install.py):
 #   opencode  → npm @opencode/cli (default pin 2.0.32, as harness_install.py)
 #   qwen      → npm @qwen-code/qwen-code
+#   copilot   → npm @github/copilot — GitHub Copilot's terminal CLI (the npm
+#               bin is a loader that resolves a per-platform optional
+#               package). The builtin `harness: copilot` instead drives the
+#               github-copilot-sdk pip extra, which bundles its own CLI —
+#               this row serves interactive `copilot` sessions and custom
+#               `acp:` agents driving `copilot --acp`
 #   goose     → vendor installer (aaif-goose/goose download_cli.sh), default
 #               pin 1.38.0 (mirroring _GOOSE_MIN_VERSION)
 #   jcode     → vendor installer (1jehuang/jcode install.sh) — jcode is a
@@ -278,6 +284,9 @@ for spec in "$@"; do
             install_npm "@opencode/cli@${version:-2.0.32}" opencode
             ;;
         qwen)     install_npm "@qwen-code/qwen-code${version:+@$version}" qwen ;;
+        copilot | github-copilot)
+            install_npm "@github/copilot${version:+@$version}" copilot
+            ;;
         goose)    install_goose "$version" ;;
         agy | antigravity)
             [ -z "$version" ] \
@@ -304,6 +313,6 @@ for spec in "$@"; do
         kiro | kiro-cli)
             die "$name ships in the host image by default, version-pinned via the KIRO_CLI_VERSION build ARG — override with --build-arg instead" ;;
         *)
-            die "unknown harness CLI '$name' — supported names: opencode, qwen, goose, agy, jcode, cursor, kimi, qoder (or npm:<pkg-spec> for a package with no row)" ;;
+            die "unknown harness CLI '$name' — supported names: opencode, qwen, copilot, goose, agy, jcode, cursor, kimi, qoder (or npm:<pkg-spec> for a package with no row)" ;;
     esac
 done
