@@ -291,7 +291,9 @@ async def _write_cold_resume_rollout(
 
     def handler(request: httpx.Request) -> httpx.Response:
         assert request.url.path == f"/v1/sessions/{_SESSION_ID}/items", request.url
-        return httpx.Response(200, json={"data": items, "has_more": False})
+        # Cold resume pages newest-first; mirror the real endpoint's order.
+        page = list(reversed(items)) if request.url.params.get("order") == "desc" else list(items)
+        return httpx.Response(200, json={"data": page, "has_more": False})
 
     async with httpx.AsyncClient(
         base_url="http://omnigent-server.invalid",

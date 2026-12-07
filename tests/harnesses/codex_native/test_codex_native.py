@@ -36,6 +36,7 @@ from omnigent.harnesses.codex_native.elicitation import codex_elicitation_id
 from omnigent.inner.native_attachments import attachment_cache_dir
 from omnigent.runtime.prompt import WORKSPACE_IMAGE_INSTRUCTION
 from omnigent.spec import load
+from tests.harnesses.codex_native.session._support import _resume_items_page
 
 # The default-stance auto-review override normalize_codex_permission_launch_args
 # adds when no explicit approval/sandbox/reviewer/profile choice is present.
@@ -12501,14 +12502,15 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
         """
         requested_urls.append(str(request.url))
         assert request.url.path == "/v1/sessions/conv_codex/items"
-        after = request.url.params.get("after")
-        if after is None:
-            return httpx.Response(
-                200,
-                json={"data": first_page, "has_more": True, "last_id": "fc_shell_1"},
-            )
-        assert after == "fc_shell_1"
-        return httpx.Response(200, json={"data": second_page, "has_more": False})
+        # Cold resume pages newest-first, so honor the real endpoint's
+        # order/cursor contract instead of serving fixed chronological pages.
+        # Cap pages at three items to keep this scenario multi-page.
+        return httpx.Response(
+            200,
+            json=_resume_items_page(
+                [*first_page, *second_page], {**dict(request.url.params), "limit": "3"}
+            ),
+        )
 
     transport = httpx.MockTransport(handler)
     async with httpx.AsyncClient(transport=transport, base_url="http://test") as client:
@@ -12598,7 +12600,7 @@ async def test_ensure_local_codex_resume_rollout_synthesizes_omnigent_history(
     restored_text = json.dumps(restored_payloads)
     assert "apply risky change" not in restored_text
     assert "partially applied" not in restored_text
-    assert any("after=fc_shell_1" in url for url in requested_urls), (
+    assert any("after=msg_assistant_1" in url for url in requested_urls), (
         f"history pagination was not followed; requests were {requested_urls!r}"
     )
 

@@ -1528,7 +1528,8 @@ async def test_auto_create_codex_terminal_fork_builds_rollout_from_items_and_res
                     request=httpx.Request("GET", url),
                 )
             assert url == f"/v1/sessions/{session_id}/items"
-            assert params is not None and params.get("order") == "asc"
+            # The clone rebuild pages newest-first like every cold resume.
+            assert params is not None and params.get("order") == "desc"
             return httpx.Response(
                 200,
                 json={

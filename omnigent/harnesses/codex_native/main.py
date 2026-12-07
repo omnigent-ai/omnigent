@@ -1975,7 +1975,10 @@ async def _ensure_local_codex_resume_rollout(
     keeps the server transcript authoritative when a previous local rollout
     has diverged. Before fetching that transcript, we best-effort replay any
     proven-undelivered dead letters so successful recovery is reflected in the
-    same snapshot. If server history is temporarily unavailable, a valid local
+    same snapshot. The fetch pages newest-first and stops at the newest
+    compaction that resets the rollout baseline, so a long compacted session
+    does not page history the rebuilt rollout discards. If server history is
+    temporarily unavailable, a valid local
     rollout remains a best-effort fallback. A successful server fetch wins even
     when its committed history is empty or shorter than the local file;
     local-only records are intentionally discarded.
@@ -2014,7 +2017,9 @@ async def _ensure_local_codex_resume_rollout(
         )
     await _replay_dead_letters_before_resume(client, codex_home.parent)
     try:
-        items = await _fetch_all_session_items_for_codex_resume(client, session_id)
+        items = await _fetch_all_session_items_for_codex_resume(
+            client, session_id, stop_after_latest_compaction=True
+        )
     except _CodexResumeHistoryUnavailableError:
         existing = _find_codex_rollout(codex_home, external_session_id)
         if existing is not None and _is_resumable_codex_rollout(
@@ -2155,15 +2160,42 @@ async def _codex_history_retry_sleep(delay: float) -> None:
     await asyncio.sleep(delay)
 
 
+def _is_rollout_resetting_compaction_item(item: _JsonObject) -> bool:
+    """
+    Whether a compaction item resets the rebuilt rollout's prior records.
+
+    Rollout synthesis replaces every record before a compaction that carries
+    a non-empty ``compacted_messages`` snapshot. A compaction without one is
+    informational and must not bound a history read, matching the builder.
+
+    :param item: Flat API item dict, e.g.
+        ``{"type": "compaction", "compacted_messages": [...]}``.
+    :returns: ``True`` when the item resets the rollout baseline.
+    """
+    compacted = item.get("compacted_messages")
+    return item.get("type") == "compaction" and isinstance(compacted, list) and bool(compacted)
+
+
 async def _fetch_all_session_items_for_codex_resume(
     client: httpx.AsyncClient,
     session_id: str,
+    *,
+    stop_after_latest_compaction: bool = False,
 ) -> list[_JsonObject]:
     """
     Fetch committed Omnigent session items in chronological order.
 
     :param client: HTTP client pointed at the Omnigent server.
     :param session_id: Omnigent conversation id, e.g. ``"conv_abc123"``.
+    :param stop_after_latest_compaction: Page newest-first and stop at the
+        newest compaction that resets the rollout baseline. Rollout synthesis
+        drops every record before that compaction — its ``compacted_messages``
+        becomes the context baseline — so on a long compacted session a
+        chronological fetch pages history the rebuilt rollout never uses while
+        cold resume waits. The page containing the compaction is fetched in
+        full: its pre-compaction items keep the open-call bookkeeping that
+        pairs a tool output stored after a snapshot with its call. Without a
+        resetting compaction the whole history is read, newest page first.
     :returns: Flat API item dicts from
         ``GET /v1/sessions/{id}/items``.
     :raises _CodexResumeHistoryUnavailableError: If transport or server errors,
@@ -2174,7 +2206,10 @@ async def _fetch_all_session_items_for_codex_resume(
     items: list[_JsonObject] = []
     after: str | None = None
     while True:
-        params: dict[str, str | int] = {"limit": 1000, "order": "asc"}
+        params: dict[str, str | int] = {
+            "limit": 1000,
+            "order": "desc" if stop_after_latest_compaction else "asc",
+        }
         if after is not None:
             params["after"] = after
         resp: httpx.Response | None = None
@@ -2240,7 +2275,16 @@ async def _fetch_all_session_items_for_codex_resume(
                     f"item at index {index}."
                 )
             items.append(item)
+        if stop_after_latest_compaction and any(
+            _is_rollout_resetting_compaction_item(item) for item in data
+        ):
+            # The newest resetting compaction is in this page, so older pages
+            # only feed the open-call bookkeeping this page already covers.
+            items.reverse()
+            return items
         if not payload.get("has_more"):
+            if stop_after_latest_compaction:
+                items.reverse()
             return items
         last_id = payload.get("last_id")
         if not isinstance(last_id, str) or not last_id:

@@ -31,6 +31,7 @@ from omnigent.harnesses.codex_native.bridge import (
     write_bridge_state,
     write_unmirrored_codex_settings,
 )
+from tests.harnesses.codex_native.session._support import _resume_items_page
 
 _JsonObject = dict[str, Any]
 
@@ -970,13 +971,15 @@ async def test_resume_side_chat_keeps_its_thread_and_saved_context(
             "cumulative_output_tokens": 20,
             "cumulative_cache_read_input_tokens": 30,
         }
-        if request.url.params.get("after") == "page-one":
-            return httpx.Response(
-                200, json={"data": [message("side-second", 22)], "has_more": False}
-            )
+        # Cold resume of the child pages newest-first, so honor the real
+        # endpoint's order/cursor contract; cap pages at one item to stay
+        # multi-page.
         return httpx.Response(
             200,
-            json={"data": [message("side-first", 21)], "has_more": True, "last_id": "page-one"},
+            json=_resume_items_page(
+                [message("side-first", 21), message("side-second", 22)],
+                {**dict(request.url.params), "limit": "1"},
+            ),
         )
 
     record_child_usage_baseline(tmp_path, thread_id, (400, 200, 100))
