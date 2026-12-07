@@ -94,7 +94,8 @@ export type FeatureKey =
   | "pull_requests_v2"
   | "shared_session_updates_socket"
   | "factory"
-  | "terminal_theme_colors";
+  | "terminal_theme_colors"
+  | "terminal_file_upload";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -429,6 +430,8 @@ export interface ServerInfo {
   space_templates?: boolean;
   /** Share modes and template links (`/v1/spaces/templates/<id>`); absent on older servers. */
   space_template_links?: boolean;
+  /** `sample_data` on template use; absent on older servers, which always copy the sample records. */
+  space_template_sample_data?: boolean;
   /**
    * The server lists the spaces shared with the caller; when false, Shared with you holds the
    * ones they opened. Absent on older servers, which list them.
@@ -898,6 +901,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           space_copy: data.space_copy === true,
           space_templates: data.space_templates === true,
           space_template_links: data.space_template_links === true,
+          space_template_sample_data: data.space_template_sample_data === true,
           space_shared_listing: data.space_shared_listing !== false,
           space_drafts: data.space_drafts === true,
           space_shared_list: data.space_shared_list === true,

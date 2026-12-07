@@ -1,3 +1,4 @@
+// Ticket board journeys guard permissions, live updates, editing and responsive panel navigation.
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
@@ -14,7 +15,7 @@ import {
   type TicketGroupLane,
 } from "@/lib/factoryApi";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
-import { sessionUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
+import { factoryUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpdatesSocket";
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
@@ -63,7 +64,7 @@ const PROJECT_ID = "0123456789abcdef0123456789abcdef";
 const TICKET_ID = "fedcba9876543210fedcba9876543210";
 const NEW_TICKET_ID = "aaaaaaaaaaaaaaaabbbbbbbbbbbbbbbb";
 // Every Factory route a project home could call; none may be called while it's off.
-const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/telemetry\b|\/files\b/;
+const FACTORY_ROUTE = /\/factory\b|\/tickets\b|\/read-state\b|\/telemetry\b|\/files\b|\/kpis\b/;
 
 interface Recorded {
   method: string;
@@ -350,7 +351,7 @@ async function openTicketCard() {
 
 function captureSessionFrames() {
   const listeners = new Set<(frame: SessionUpdatesFrame) => void>();
-  vi.spyOn(sessionUpdatesSocket, "subscribe").mockImplementation((listener) => {
+  vi.spyOn(factoryUpdatesSocket, "subscribe").mockImplementation((listener) => {
     listeners.add(listener);
     return () => {
       listeners.delete(listener);
@@ -362,6 +363,7 @@ function captureSessionFrames() {
 }
 
 beforeEach(() => {
+  viewport.phone = false;
   vi.mocked(watchTicketActivity)
     .mockReset()
     .mockReturnValue(() => {});
@@ -423,20 +425,21 @@ describe("Expanded Factory ticket", () => {
     fireEvent.change(comment, { target: { value: "Keep ticket draft" } });
     fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
     const board = screen.getByTestId("factory-ticket-board");
-    expect(board.parentElement?.parentElement).toHaveAttribute("hidden");
+    const boardAndComposer = board.closest("[hidden]");
+    expect(boardAndComposer).toHaveAttribute("hidden");
 
     act(() => useProjectComposerStore.getState().setOpen(true));
     const composer = screen.getByTestId("project-floating-composer");
-    expect(board.parentElement?.parentElement).not.toHaveAttribute("hidden");
+    expect(boardAndComposer).not.toHaveAttribute("hidden");
     expect(within(panel).getByRole("button", { name: "Expand ticket" })).toBeInTheDocument();
-    expect(board.parentElement?.parentElement).toContainElement(composer);
+    expect(boardAndComposer).toContainElement(composer);
 
     fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
-    expect(board.parentElement?.parentElement).toHaveAttribute("hidden");
+    expect(boardAndComposer).toHaveAttribute("hidden");
     expect(screen.queryByTestId("project-floating-composer")).toBeNull();
     expect(useProjectComposerStore.getState().open).toBe(false);
     act(() => useProjectComposerStore.getState().setOpen(true));
-    expect(board.parentElement?.parentElement).not.toHaveAttribute("hidden");
+    expect(boardAndComposer).not.toHaveAttribute("hidden");
     expect(within(panel).getByRole("textbox", { name: "Comment" })).toBe(comment);
     expect(comment).toHaveValue("Keep ticket draft");
   });
@@ -488,29 +491,50 @@ describe("Expanded Factory ticket", () => {
     expect(within(panel).getByRole("alert")).toHaveTextContent("Stage update refused");
   });
 
-  it("restores before closing on Escape, and the Board link preserves other query parameters", async () => {
-    serve({ owned: true, level: LEVEL_EDIT });
-    renderHome(true, `/projects/Payments?filter=open&ticket=${TICKET_ID}`);
-    const panel = await screen.findByTestId("factory-ticket-panel");
-    fireEvent.click(await within(panel).findByRole("button", { name: "Expand ticket" }));
-    expect(within(panel).getByRole("link", { name: "Board" })).toHaveAttribute(
-      "href",
-      "/projects/Payments?filter=open",
-    );
-    fireEvent.keyDown(window, { key: "Escape" });
-    expect(within(panel).getByRole("button", { name: "Expand ticket" })).toBeInTheDocument();
-    fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
-    fireEvent.click(within(panel).getByRole("link", { name: "Board" }));
-    await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
-    expect(screen.getByTestId("location")).toHaveTextContent("/projects/Payments?filter=open");
-    fireEvent.click(screen.getByRole("link", { name: /Fix the login redirect/ }));
-    const reopened = await screen.findByTestId("factory-ticket-panel");
-    expect(
-      await within(reopened).findByRole("button", { name: "Expand ticket" }),
-    ).toBeInTheDocument();
-    fireEvent.keyDown(window, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
-  });
+  // Numbered and legacy tickets share navigation; their full bar label must survive truncation.
+  it.each([309, undefined])(
+    "names ticket %s and preserves navigation through expansion",
+    async (number) => {
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (method, path) =>
+          method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`
+            ? [200, ticket({ number })]
+            : undefined,
+      });
+      renderHome(true, `/projects/Payments?filter=open&ticket=${TICKET_ID}`);
+      const panel = await screen.findByTestId("factory-ticket-panel");
+      const fullLabel = `${number == null ? "" : `T-${number} · `}Open · Fix the login redirect`;
+      const bar = await within(panel).findByTitle(fullLabel);
+      expect(bar).toHaveTextContent(fullLabel);
+      expect(
+        within(panel).getByRole("heading", { name: "Fix the login redirect" }),
+      ).toBeInTheDocument();
+      expect(
+        within(bar).getByRole("button", { name: "Edit title: Fix the login redirect" }),
+      ).toBeInTheDocument();
+      fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+      expect(within(panel).getByTitle(fullLabel)).toBe(bar);
+      expect(within(panel).getByRole("link", { name: "Board" })).toHaveAttribute(
+        "href",
+        "/projects/Payments?filter=open",
+      );
+      fireEvent.keyDown(window, { key: "Escape" });
+      expect(within(panel).getByRole("button", { name: "Expand ticket" })).toBeInTheDocument();
+      fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
+      fireEvent.click(within(panel).getByRole("link", { name: "Board" }));
+      await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
+      expect(screen.getByTestId("location")).toHaveTextContent("/projects/Payments?filter=open");
+      fireEvent.click(screen.getByRole("link", { name: /Fix the login redirect/ }));
+      const reopened = await screen.findByTestId("factory-ticket-panel");
+      expect(
+        await within(reopened).findByRole("button", { name: "Expand ticket" }),
+      ).toBeInTheDocument();
+      fireEvent.keyDown(window, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
+    },
+  );
 
   it.each([
     { level: LEVEL_EDIT, canEdit: true },
@@ -759,6 +783,12 @@ describe("Factory project spend", () => {
       expect(screen.queryByText(/spend/i)).toBeNull();
       expect(recorded.some(({ path }) => path.includes("/telemetry"))).toBe(false);
       expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "KPI values · Beta" })).toBeNull();
+      expect(recorded.some(({ path }) => path.includes("/kpis/values"))).toBe(false);
+      expect(screen.queryByRole("button", { name: "PR metrics · Beta" })).toBeNull();
+      expect(screen.queryByRole("link", { name: "Summary" })).toBeNull();
+      expect(recorded.some(({ path }) => path.includes("/kpis"))).toBe(false);
+      expect(screen.queryByRole("button", { name: "KPI definitions" })).toBeNull();
     },
   );
 
@@ -920,6 +950,668 @@ describe("Factory project spend", () => {
   });
 });
 
+describe("Factory project KPI definitions", () => {
+  const kpisPath = `/v1/projects/${PROJECT_ID}/kpis`;
+  const measured = {
+    name: "Weekly deliveries",
+    metric: "merged_prs",
+    why: "Ship useful changes",
+    target: 5,
+    direction: "at_least",
+    not_measured_reason: null,
+  };
+  const unmeasured = {
+    name: "Customer impact",
+    metric: "none",
+    why: "Help customers",
+    target: null,
+    direction: null,
+    not_measured_reason: "Feedback is not collected yet",
+  };
+
+  it.each([LEVEL_READ, LEVEL_MANAGE])(
+    "lets shared users read targets but never edit at level %s",
+    async (level) => {
+      const recorded = serve({
+        owned: false,
+        level,
+        betaAvailable: true,
+        override: (_method, path) =>
+          path === kpisPath
+            ? [
+                200,
+                {
+                  revision: 3,
+                  kpis: [
+                    measured,
+                    unmeasured,
+                    { ...measured, name: "New target", metric: "future_metric" },
+                  ],
+                },
+              ]
+            : undefined,
+      });
+      const client = renderHome(false, undefined, { factoryAvailable: true });
+      expect(screen.queryByRole("button", { name: "KPI definitions" })).toBeNull();
+      fireEvent.click(await screen.findByRole("link", { name: "Summary" }));
+      const button = await screen.findByRole("button", { name: "KPI definitions" });
+      expect(recorded.some(({ path }) => path === kpisPath)).toBe(false);
+      fireEvent.click(button);
+      await screen.findByRole("heading", { name: measured.name });
+      const dialog = screen.getByRole("dialog", { name: "Project KPI definitions · Beta" });
+      expect(dialog).toHaveTextContent("Target: At least 5 count");
+      expect(dialog).toHaveTextContent(unmeasured.not_measured_reason);
+      expect(dialog).toHaveTextContent("future_metric");
+      expect(within(dialog).queryByRole("button", { name: "Edit KPIs" })).toBeNull();
+      expect(recorded.filter(({ path }) => path === kpisPath).map(({ method }) => method)).toEqual([
+        "GET",
+      ]);
+      act(() =>
+        client.setQueryData<FactorySettings>(
+          factoryKeys.settings(PROJECT_ID),
+          (settings) => settings && { ...settings, beta_available: false },
+        ),
+      );
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(screen.queryByRole("button", { name: "KPI definitions" })).toBeNull();
+    },
+  );
+
+  it("preserves a conflicting draft, requires explicit reload and saves against that new revision", async () => {
+    let revision = 1;
+    let holdNextValues = false;
+    const heldValues: (() => void)[] = [];
+    const initial = { ...measured, metric: "future_metric" };
+    let kpis = [initial];
+    let refuseReload = false;
+    let deferReload = false;
+    let finishReload!: (reply: Reply) => void;
+    let deferRead = false;
+    let finishRead!: (reply: Reply) => void;
+    let finishSave!: (reply: Reply) => void;
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path, body, url) => {
+        if (path === `${kpisPath}/values`) {
+          const snapshot: Reply = [
+            200,
+            {
+              revision,
+              first_day: 20000,
+              last_day: 20000 + Number(url.searchParams.get("days")) - 1,
+              approximate: false,
+              approximation_reasons: [],
+              partial: false,
+              skipped: 0,
+              skipped_by_source: {},
+              kpis: kpis.map((kpi) => ({
+                ...kpi,
+                value: null,
+                status: "unavailable",
+                sample_size: null,
+                unavailable_reason: null,
+                trend: null,
+                by_day: [],
+              })),
+            },
+          ];
+          if (holdNextValues) {
+            holdNextValues = false;
+            return new Promise<Reply>((resolve) => {
+              heldValues.push(() => resolve(snapshot));
+            });
+          }
+          return snapshot;
+        }
+        if (path !== kpisPath) return undefined;
+        if (method === "PUT") {
+          const edit = body as { base_revision: number; kpis: typeof kpis };
+          if (edit.base_revision === 1) {
+            revision = 2;
+            kpis = [{ ...measured, name: "A newer definition" }];
+          }
+          if (edit.base_revision !== revision) {
+            return [409, { error: { message: "KPI revision changed", code: "conflict" } }];
+          }
+          kpis = edit.kpis;
+          revision += 1;
+          return new Promise<Reply>((resolve) => {
+            finishSave = resolve;
+          });
+        }
+        if (method === "GET" && refuseReload)
+          return [
+            503,
+            { error: { code: "unavailable", message: "Reload temporarily unavailable" } },
+          ];
+        if (method === "GET" && deferReload)
+          return new Promise<Reply>((resolve) => {
+            finishReload = resolve;
+          });
+        if (method === "GET" && deferRead)
+          return new Promise<Reply>((resolve) => {
+            finishRead = resolve;
+          });
+        return [200, { revision, kpis }];
+      },
+    });
+    const client = renderHome(true, "/projects/Payments?tab=summary");
+    fireEvent.change(await screen.findByLabelText("Window"), { target: { value: "30" } });
+    await screen.findByRole("region", { name: initial.name });
+    const boardLink = screen.getByRole("link", { name: "Board" });
+    const valuesReads = () =>
+      recorded.filter(
+        ({ method, path }) => method === "GET" && path.startsWith(`${kpisPath}/values`),
+      );
+    fireEvent.click(await screen.findByRole("button", { name: "KPI definitions" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Edit KPIs" }));
+    expect(screen.getByRole("combobox", { name: "KPI 1 metric" })).toHaveTextContent(
+      "future_metric",
+    );
+    fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
+      target: { value: "My unsaved target" },
+    });
+    act(() =>
+      client.setQueryData(factoryKeys.kpis(PROJECT_ID), {
+        revision: 2,
+        kpis: [{ ...measured, name: "A newer definition" }],
+      }),
+    );
+    fireEvent.click(boardLink);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.queryByRole("button", { name: "KPI definitions" })).toBeNull();
+    fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(screen.getByLabelText("Window")).toHaveValue("30");
+    fireEvent.click(screen.getByRole("button", { name: "KPI definitions" }));
+    expect(await screen.findByRole("textbox", { name: "KPI 1 name" })).toHaveValue(
+      "My unsaved target",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "KPI definitions could not be saved",
+    );
+    expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("My unsaved target");
+    refuseReload = true;
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));
+    await screen.findByText("Reload temporarily unavailable");
+    expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("My unsaved target");
+    expect(screen.getByRole("button", { name: "Save KPIs" })).toBeEnabled();
+    expect(
+      screen
+        .getAllByRole("alert")
+        .some((alert) => alert.textContent?.includes("KPI definitions could not be saved")),
+    ).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    await waitFor(() => expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(2));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "KPI definitions could not be saved",
+    );
+    expect(screen.queryByText("Reload temporarily unavailable")).toBeNull();
+    expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("My unsaved target");
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "KPI definitions" }));
+    expect(await screen.findByRole("textbox", { name: "KPI 1 name" })).toHaveValue(
+      "My unsaved target",
+    );
+    expect(screen.getByRole("button", { name: "Discard draft and reload" })).toBeEnabled();
+    expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(2);
+    refuseReload = false;
+    deferReload = true;
+    // Reset produces an uncached first fetch; invalidation alone would reuse it.
+    holdNextValues = true;
+    await act(async () => {
+      void client.resetQueries({ queryKey: factoryKeys.kpiValues(PROJECT_ID, 30), exact: true });
+    });
+    await waitFor(() => expect(heldValues).toHaveLength(1));
+    const beforeReload = valuesReads().length;
+    fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));
+    await waitFor(() => expect(finishReload).toBeTypeOf("function"));
+    expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("My unsaved target");
+    await act(async () => {
+      finishReload([200, { revision, kpis }]);
+    });
+    await screen.findByRole("heading", { name: "A newer definition" });
+    await waitFor(() => expect(valuesReads()).toHaveLength(beforeReload + 1));
+    expect(valuesReads().at(-1)?.path).toBe(`${kpisPath}/values?days=30`);
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.getByLabelText("Window")).toHaveValue("30");
+    expect(await screen.findByRole("region", { name: "A newer definition" })).toBeInTheDocument();
+    await act(async () => heldValues[0]());
+    expect(
+      client.getQueryData<{ revision: number }>(factoryKeys.kpiValues(PROJECT_ID, 30))?.revision,
+    ).toBe(revision);
+    expect(screen.getByRole("region", { name: "A newer definition" })).toBeInTheDocument();
+    deferReload = false;
+    deferRead = true;
+    await client.invalidateQueries({ queryKey: factoryKeys.kpis(PROJECT_ID), refetchType: "none" });
+    fireEvent.click(await screen.findByRole("button", { name: "KPI definitions" }));
+    await waitFor(() => expect(finishRead).toBeTypeOf("function"));
+    fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
+      target: { value: "My next draft" },
+    });
+    fireEvent.change(screen.getByRole("spinbutton", { name: "KPI 1 target" }), {
+      target: { value: "0" },
+    });
+    // Reset produces an uncached first fetch; invalidation alone would reuse it.
+    holdNextValues = true;
+    await act(async () => {
+      void client.resetQueries({ queryKey: factoryKeys.kpiValues(PROJECT_ID, 30), exact: true });
+    });
+    await waitFor(() => expect(heldValues).toHaveLength(2));
+    const beforeSave = valuesReads().length;
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    await waitFor(() => expect(finishSave).toBeTypeOf("function"));
+    expect(screen.queryByRole("button", { name: "Close" })).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Add a KPI" })).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("My next draft");
+    fireEvent.click(boardLink);
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+    fireEvent.click(await screen.findByRole("button", { name: "KPI definitions" }));
+    const pendingName = await screen.findByRole("textbox", { name: "KPI 1 name" });
+    expect(pendingName).toBeDisabled();
+    expect(pendingName).toHaveValue("My next draft");
+    expect(screen.getByRole("button", { name: "Save KPIs" })).toBeDisabled();
+    expect(screen.getByRole("button", { name: "Discard draft and reload" })).toBeDisabled();
+    fireEvent.submit(screen.getByRole("button", { name: "Save KPIs" }).closest("form")!);
+    expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(3);
+    await act(async () => {
+      finishSave([200, { revision, kpis }]);
+    });
+    await screen.findByText("Target: At least 0 count");
+    await waitFor(() => expect(valuesReads()).toHaveLength(beforeSave + 1));
+    expect(valuesReads().at(-1)?.path).toBe(`${kpisPath}/values?days=30`);
+    await act(async () => heldValues[1]());
+    expect(
+      client.getQueryData<{ revision: number }>(factoryKeys.kpiValues(PROJECT_ID, 30))?.revision,
+    ).toBe(revision);
+    expect(screen.getByLabelText("Window")).toHaveValue("30");
+    await act(async () => {
+      finishRead([200, { revision: 2, kpis: [{ ...measured, name: "A newer definition" }] }]);
+    });
+    await waitFor(() => {
+      expect(client.getQueryState(factoryKeys.kpis(PROJECT_ID))?.fetchStatus).toBe("idle");
+    });
+    expect(client.getQueryData(factoryKeys.kpis(PROJECT_ID))).toEqual({ revision, kpis });
+    expect(screen.getByRole("heading", { name: "My next draft" })).toBeInTheDocument();
+    expect(screen.getByText("Target: At least 0 count")).toBeInTheDocument();
+    expect(screen.queryByRole("heading", { name: "A newer definition" })).toBeNull();
+    expect(recorded.filter(({ method }) => method === "PUT").map(({ body }) => body)).toEqual([
+      { base_revision: 1, kpis: [{ ...initial, name: "My unsaved target" }] },
+      { base_revision: 1, kpis: [{ ...initial, name: "My unsaved target" }] },
+      { base_revision: 2, kpis: [{ ...measured, name: "My next draft", target: 0 }] },
+    ]);
+    fireEvent.click(screen.getByRole("button", { name: "Close" }));
+    expect(screen.getByLabelText("Window")).toHaveValue("30");
+    expect(await screen.findByRole("region", { name: "My next draft" })).toHaveTextContent(
+      "Target: At least 0",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "KPI definitions" }));
+    deferRead = false;
+    revision += 1;
+    kpis = [{ ...measured, name: "Changed by another Editor" }];
+    fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "KPI definitions could not be saved",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await screen.findByRole("heading", { name: "Changed by another Editor" });
+    fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
+    expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue(
+      "Changed by another Editor",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    await waitFor(() => expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(5));
+    expect(recorded.filter(({ method }) => method === "PUT").at(-1)?.body).toEqual({
+      base_revision: 4,
+      kpis: [{ ...measured, name: "Changed by another Editor" }],
+    });
+    await act(async () => finishSave([200, { revision, kpis }]));
+    await screen.findByRole("heading", { name: "Changed by another Editor" });
+  });
+
+  it("creates an unmeasured definition and can explicitly clear the complete set", async () => {
+    let current = { revision: 0, kpis: [] as (typeof unmeasured)[] };
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_MANAGE,
+      betaAvailable: true,
+      override: (method, path, body) => {
+        if (path !== kpisPath) return undefined;
+        if (method === "PUT")
+          current = { revision: current.revision + 1, kpis: (body as typeof current).kpis };
+        return [200, current];
+      },
+    });
+    renderHome(true, "/projects/Payments?tab=summary");
+    fireEvent.click(await screen.findByRole("button", { name: "KPI definitions" }));
+    fireEvent.click(await screen.findByRole("button", { name: "Add KPIs" }));
+    fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
+      target: { value: unmeasured.name },
+    });
+    fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 why it matters" }), {
+      target: { value: unmeasured.why },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    expect(screen.getByRole("spinbutton", { name: "KPI 1 target" })).toBeInvalid();
+    expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(0);
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "KPI 1 metric" }), { key: "ArrowDown" });
+    fireEvent.click(await screen.findByRole("option", { name: "Not measured yet" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    expect(screen.getByRole("textbox", { name: "KPI 1 reason it is not measured" })).toBeInvalid();
+    expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(0);
+    fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 reason it is not measured" }), {
+      target: { value: unmeasured.not_measured_reason },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    await screen.findByRole("heading", { name: unmeasured.name });
+    fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
+    fireEvent.change(screen.getByRole("spinbutton", { name: "KPI 1 target" }), {
+      target: { value: "2" },
+    });
+    fireEvent.keyDown(screen.getByRole("combobox", { name: "KPI 1 direction" }), {
+      key: "ArrowDown",
+    });
+    fireEvent.click(await screen.findByRole("option", { name: "At most" }));
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    await screen.findByText("Target: At most 2");
+    fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
+    expect(screen.getByRole("spinbutton", { name: "KPI 1 target" })).toHaveValue(2);
+    fireEvent.change(screen.getByRole("spinbutton", { name: "KPI 1 target" }), {
+      target: { value: "" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    await screen.findByRole("heading", { name: unmeasured.name });
+    expect(screen.queryByText("Target: At most 2")).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
+    expect(screen.getByRole("spinbutton", { name: "KPI 1 target" })).toHaveValue(null);
+    for (let count = 1; count < 6; count++)
+      fireEvent.click(screen.getByRole("button", { name: "Add a KPI" }));
+    expect(screen.getAllByRole("button", { name: /^Remove KPI \d+$/ })).toHaveLength(6);
+    expect(screen.getByRole("button", { name: "Add a KPI" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Remove KPI 6" }));
+    expect(screen.getByRole("button", { name: "Add a KPI" })).toBeEnabled();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    fireEvent.click(screen.getByRole("button", { name: "KPI definitions" }));
+    expect(await screen.findAllByRole("button", { name: /^Remove KPI \d+$/ })).toHaveLength(5);
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    fireEvent.click(screen.getByRole("button", { name: "Edit KPIs" }));
+    fireEvent.click(screen.getByRole("button", { name: "Remove KPI 1" }));
+    expect(screen.getByText("Saving will clear the current KPI definitions.")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+    await screen.findByText("No KPI definitions yet.");
+    expect(recorded.filter(({ method }) => method === "PUT").map(({ body }) => body)).toEqual([
+      { base_revision: 0, kpis: [unmeasured] },
+      { base_revision: 1, kpis: [{ ...unmeasured, target: 2, direction: "at_most" }] },
+      { base_revision: 2, kpis: [unmeasured] },
+      { base_revision: 3, kpis: [] },
+    ]);
+  });
+
+  it.each([
+    [400, "invalid_input", "retry"],
+    [403, "refused", "keep"],
+    [409, "refused", "retry"],
+    [409, "kpi_definitions_unreadable", "reload"],
+    [409, "kpi_definitions_unreadable", "cancel"],
+    [409, "conflict", "reload"],
+    [409, "conflict", "cancel"],
+    [422, "refused", "retry"],
+    [503, "kpi_definitions_unreadable", "keep"],
+  ] as const)(
+    "keeps the draft and shows a refused save (%s/%s; %s)",
+    async (status, code, recovery) => {
+      const message =
+        code === "kpi_definitions_unreadable"
+          ? "Saved KPI definitions cannot be read; restore via PUT /kpis with base_revision"
+          : code === "conflict"
+            ? "The current KPI definitions cannot be read; set replace_unreadable=true with base_revision equal to the current revision to replace them"
+            : status === 400
+              ? "KPI stored payload is at most 16,383 bytes; shorten the definitions before saving"
+              : status === 409
+                ? "KPI document cap reached"
+                : status === 422
+                  ? "Value error, KPI names must be unique"
+                  : "Cannot save these definitions";
+      let refused = true;
+      let headUnreadable = false;
+      const definitions =
+        status === 422 ? [measured, { ...measured, name: "Second KPI" }] : [measured];
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        override: (method, path, body) => {
+          if (path !== kpisPath) return undefined;
+          if (method !== "PUT")
+            return [
+              200,
+              headUnreadable
+                ? code === "conflict"
+                  ? { revision: 1, kpis: [], readable: false }
+                  : {
+                      revision: null,
+                      kpis: [],
+                      readable: false,
+                      unreadable_reason: "unsupported_head",
+                    }
+                : { revision: 1, kpis: definitions },
+            ];
+          if (refused) {
+            headUnreadable =
+              status === 409 && ["kpi_definitions_unreadable", "conflict"].includes(code);
+            return [
+              status,
+              status === 422
+                ? { detail: [{ loc: ["body"], msg: message, type: "value_error" }] }
+                : { error: { code, message } },
+            ];
+          }
+          return [200, { revision: 2, kpis: (body as { kpis: typeof definitions }).kpis }];
+        },
+      });
+      renderHome(true, "/projects/Payments?tab=summary");
+      fireEvent.click(await screen.findByRole("button", { name: "KPI definitions" }));
+      fireEvent.click(await screen.findByRole("button", { name: "Edit KPIs" }));
+      fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
+        target: { value: "Keep this draft" },
+      });
+      if (status === 422)
+        fireEvent.change(screen.getByRole("textbox", { name: "KPI 2 name" }), {
+          target: { value: " KEEP this DRAFT " },
+        });
+      fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent(
+        status === 409 && code === "kpi_definitions_unreadable"
+          ? "Saved KPI definitions cannot be read."
+          : code === "conflict"
+            ? "KPI definitions could not be saved."
+            : status === 403
+              ? `You can't do this: ${message}`
+              : message,
+      );
+      expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue("Keep this draft");
+      expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(1);
+      if (status === 409 && ["kpi_definitions_unreadable", "conflict"].includes(code)) {
+        expect(screen.getByRole("alert")).toHaveTextContent(/your draft is kept/i);
+        expect(screen.getByRole("alert")).toHaveTextContent("Copy any changes you want to keep");
+        expect(screen.getByRole("alert")).not.toHaveTextContent("PUT /kpis");
+        expect(screen.getByRole("alert")).not.toHaveTextContent("replace_unreadable");
+        if (recovery === "cancel") {
+          fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+          await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+          fireEvent.click(screen.getByRole("button", { name: "KPI definitions" }));
+          expect(await screen.findByRole("textbox", { name: "KPI 1 name" })).toHaveValue(
+            "Keep this draft",
+          );
+          expect(
+            recorded.filter(({ method, path }) => method === "GET" && path === kpisPath),
+          ).toHaveLength(1);
+        }
+        fireEvent.click(
+          screen.getByRole("button", {
+            name: recovery === "cancel" ? "Cancel" : "Discard draft and reload",
+          }),
+        );
+        await screen.findByText(
+          "These saved KPI definitions cannot be read. They have been preserved.",
+        );
+        expect(screen.queryByRole("button", { name: "Add KPIs" })).toBeNull();
+        expect(screen.queryByRole("button", { name: "Edit KPIs" })).toBeNull();
+        expect(screen.queryByRole("textbox", { name: "KPI 1 name" })).toBeNull();
+        expect(recorded.filter(({ method }) => method === "PUT")).toHaveLength(1);
+        expect(
+          recorded.filter(({ method, path }) => method === "GET" && path === kpisPath),
+        ).toHaveLength(2);
+        return;
+      }
+      expect(screen.getByRole("alert")).not.toHaveTextContent("Saved definitions are preserved.");
+      if (status === 400 || status === 409 || status === 422) {
+        refused = false;
+        if (status !== 409)
+          fireEvent.change(screen.getByRole("textbox", { name: "KPI 1 name" }), {
+            target: { value: "Corrected definition" },
+          });
+        fireEvent.click(screen.getByRole("button", { name: "Save KPIs" }));
+        await screen.findByRole("heading", {
+          name: status === 409 ? "Keep this draft" : "Corrected definition",
+        });
+        const writes = recorded.filter(({ method }) => method === "PUT");
+        expect(writes).toHaveLength(2);
+        if (status === 409)
+          expect(writes.map(({ body }) => body)).toEqual([
+            { base_revision: 1, kpis: [{ ...measured, name: "Keep this draft" }] },
+            { base_revision: 1, kpis: [{ ...measured, name: "Keep this draft" }] },
+          ]);
+      }
+    },
+  );
+
+  it.each([
+    { revision: 4, kpis: [], readable: false, retryFirstRead: true },
+    {
+      revision: null,
+      kpis: [],
+      readable: false,
+      unreadable_reason: "unsupported_head",
+      retryFirstRead: false,
+    },
+    { revision: null, kpis: [], retryFirstRead: false },
+  ])(
+    "preserves unreadable definitions without offering replacement ($revision)",
+    async ({ retryFirstRead, ...definitions }) => {
+      let failed = retryFirstRead;
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        override: (_method, path) =>
+          path === kpisPath ? (failed ? [503, {}] : [200, definitions]) : undefined,
+      });
+      renderHome(true, "/projects/Payments?tab=summary");
+      fireEvent.click(await screen.findByRole("button", { name: "KPI definitions" }));
+      if (retryFirstRead) {
+        expect(await screen.findByRole("alert")).toHaveTextContent("KPI definitions unavailable");
+        failed = false;
+        fireEvent.click(screen.getByRole("button", { name: "Retry KPIs" }));
+      }
+      await screen.findByText(
+        definitions.readable === false
+          ? "These saved KPI definitions cannot be read. They have been preserved."
+          : "No KPI definitions yet.",
+      );
+      expect(screen.queryByRole("button", { name: "Add KPIs" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Edit KPIs" })).toBeNull();
+      expect(recorded.some(({ method }) => method === "PUT")).toBe(false);
+    },
+  );
+
+  it.each([
+    { status: 401, cached: true, reload: false },
+    { status: 401, cached: true, reload: true },
+    { status: 403, cached: true, reload: false },
+    { status: 403, cached: true, reload: true },
+    { status: 404, cached: true, reload: false },
+    { status: 404, cached: true, reload: true },
+    { status: 404, cached: false, reload: false },
+    { status: 401, cached: true, reload: true, overlap: true },
+    { status: 403, cached: true, reload: true, overlap: true },
+    { status: 404, cached: true, reload: true, overlap: true },
+  ])(
+    "hides the dialog and trigger when the server refuses the read ($status, cached: $cached, reload: $reload, overlap: $overlap)",
+    async ({ status, cached, reload, overlap }) => {
+      let denied = !cached;
+      let finishBackground: ((reply: Reply) => void) | undefined;
+      let finishReload: ((reply: Reply) => void) | undefined;
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        override: (_method, path) => {
+          if (path !== kpisPath) return undefined;
+          if (denied && overlap)
+            return new Promise<Reply>((resolve) => {
+              if (!finishBackground) finishBackground = resolve;
+              else finishReload = resolve;
+            });
+          return denied ? [status, {}] : [200, { revision: 1, kpis: [measured] }];
+        },
+      });
+      const client = renderHome(true, "/projects/Payments?tab=summary");
+      fireEvent.click(await screen.findByRole("button", { name: "KPI definitions" }));
+      if (cached) {
+        fireEvent.click(await screen.findByRole("button", { name: "Edit KPIs" }));
+        expect(screen.getByRole("textbox", { name: "KPI 1 name" })).toHaveValue(measured.name);
+        denied = true;
+        if (overlap) {
+          act(() => {
+            void client.invalidateQueries({ queryKey: factoryKeys.kpis(PROJECT_ID) });
+          });
+          await waitFor(() => expect(finishBackground).toBeDefined());
+        }
+        if (reload)
+          fireEvent.click(screen.getByRole("button", { name: "Discard draft and reload" }));
+        else
+          await act(async () => {
+            await client.invalidateQueries({ queryKey: factoryKeys.kpis(PROJECT_ID) });
+          });
+        if (overlap) {
+          await waitFor(() => expect(finishReload).toBeDefined());
+          await act(async () => finishBackground!([status, {}]));
+        }
+      }
+      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+      expect(screen.queryByRole("button", { name: "KPI definitions" })).toBeNull();
+      expect(screen.queryByText(measured.name)).toBeNull();
+      expect(screen.queryByRole("textbox", { name: "KPI 1 name" })).toBeNull();
+      if (overlap) {
+        await act(async () => finishReload!([200, { revision: 2, kpis: [measured] }]));
+        await waitFor(() => expect(client.isMutating()).toBe(0));
+      }
+      const reads = recorded.filter(({ path }) => path === kpisPath).length;
+      fireEvent.click(screen.getByRole("link", { name: "Board" }));
+      fireEvent.click(await screen.findByRole("link", { name: "Summary" }));
+      await screen.findByRole("region", { name: "KPIs" });
+      expect(screen.queryByRole("button", { name: "KPI definitions" })).toBeNull();
+      expect(screen.queryByText(measured.name)).toBeNull();
+      expect(recorded.filter(({ path }) => path === kpisPath)).toHaveLength(reads);
+    },
+  );
+});
+
 describe("Factory project insights", () => {
   const telemetryPath = `/v1/projects/${PROJECT_ID}/telemetry`;
   const telemetry = {
@@ -949,13 +1641,13 @@ describe("Factory project insights", () => {
       betaAvailable: true,
       override: (_method, path) => (path === telemetryPath ? [200, telemetry] : undefined),
     });
-    renderHome(false, undefined, { factoryAvailable: true });
-    const button = await screen.findByRole("button", { name: "Insights · Beta" });
+    renderHome(false, "/projects/Payments?section=insights", { factoryAvailable: true });
+    const button = await screen.findByRole("link", { name: "Summary" });
+    expect(screen.queryByRole("button", { name: "KPI values · Beta" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "PR metrics · Beta" })).toBeNull();
     expect(recorded.some(({ path }) => path.startsWith(telemetryPath))).toBe(false);
     fireEvent.click(button);
-    const dialog = await screen.findByRole("dialog", {
-      name: "Project insights · last 7 days · Beta",
-    });
+    const dialog = await screen.findByRole("region", { name: "Insights" });
     const work = await within(dialog).findByRole("region", { name: "Work started" });
     expect(work).toHaveTextContent("Tickets filed12");
     expect(work).toHaveTextContent("Sessions started5");
@@ -977,6 +1669,7 @@ describe("Factory project insights", () => {
       recorded.filter(({ path }) => path.startsWith(telemetryPath)).map(({ path }) => path),
     ).toEqual([`${telemetryPath}?days=7`]);
     expect(within(dialog).queryByRole("textbox")).toBeNull();
+    expect(recorded.some(({ path }) => path.includes("/kpis/values"))).toBe(false);
   });
 
   it.each([undefined, "unreadable_events", "scan_limit"])(
@@ -998,13 +1691,13 @@ describe("Factory project insights", () => {
               ]
             : undefined,
       });
-      renderHome(true);
-      fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
+      renderHome(true, "/projects/Payments?section=insights");
+      fireEvent.click(await screen.findByRole("link", { name: "Summary" }));
       await screen.findByRole("region", { name: "Work started" });
       expect(screen.queryByText("No activity recorded for these metrics.") !== null).toBe(
         partial === undefined,
       );
-      const dialog = screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" });
+      const dialog = screen.getByRole("region", { name: "Insights" });
       expect(
         within(dialog)
           .getAllByRole("definition")
@@ -1023,7 +1716,7 @@ describe("Factory project insights", () => {
     { status: 404, initial: false },
     { status: 404, initial: true },
   ])(
-    "hides refused insights (status $status, initial $initial) and stays closed",
+    "explains refused insights (status $status, initial $initial) and stops reads",
     async ({ status, initial }) => {
       vi.useFakeTimers({ shouldAdvanceTime: true });
       let failed = initial;
@@ -1038,8 +1731,8 @@ describe("Factory project insights", () => {
               : [200, telemetry]
             : undefined,
       });
-      const client = renderHome(true);
-      fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
+      const client = renderHome(true, "/projects/Payments?section=insights");
+      fireEvent.click(await screen.findByRole("link", { name: "Summary" }));
       if (!initial) {
         await screen.findByRole("region", { name: "Work started" });
         failed = true;
@@ -1047,13 +1740,10 @@ describe("Factory project insights", () => {
           await client.invalidateQueries({ queryKey: factoryKeys.telemetry(PROJECT_ID, 7) });
         });
       }
-      await waitFor(() =>
-        expect(screen.queryByRole("button", { name: "Insights · Beta" })).toBeNull(),
-      );
+      await screen.findByText("Insights are unavailable. Reload the page to check access again.");
+      expect(recorded.some(({ path }) => path.startsWith(telemetryPath))).toBe(true);
       expect(screen.queryByRole("region", { name: "Work started" })).toBeNull();
-      expect(
-        screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
-      ).toBeNull();
+
       const reads = recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
       failed = false;
       await act(async () => {
@@ -1064,12 +1754,13 @@ describe("Factory project insights", () => {
       await act(async () => {
         client.setQueryData(factoryKeys.telemetry(PROJECT_ID, 7), telemetry);
       });
-      const button = await screen.findByRole("button", { name: "Insights · Beta" });
-      expect(
-        screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
-      ).toBeNull();
-      fireEvent.click(button);
-      await screen.findByRole("region", { name: "Work started" });
+      fireEvent.click(screen.getByRole("link", { name: "Board" }));
+      fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+      expect(screen.getByRole("region", { name: "Insights" })).toHaveTextContent(
+        "Insights are unavailable. Reload the page to check access again.",
+      );
+      expect(screen.queryByRole("region", { name: "Work started" })).toBeNull();
+      expect(recorded.filter(({ path }) => path.startsWith(telemetryPath))).toHaveLength(reads);
     },
   );
 
@@ -1087,17 +1778,13 @@ describe("Factory project insights", () => {
             : [200, telemetry]
           : undefined,
     });
-    renderHome(true);
-    fireEvent.click(await screen.findByRole("button", { name: "Insights · Beta" }));
+    renderHome(true, "/projects/Payments?section=insights");
+    fireEvent.click(await screen.findByRole("link", { name: "Summary" }));
     await screen.findByRole("region", { name: "Work started" });
     const reads = () => recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
-    fireEvent.click(
-      within(
-        screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
-      ).getByRole("button", { name: "Close" }),
-    );
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
     await waitFor(() => expect(screen.queryByRole("region", { name: "Work started" })).toBeNull());
-    fireEvent.click(screen.getByRole("button", { name: "Insights · Beta" }));
+    fireEvent.click(screen.getByRole("link", { name: "Summary" }));
     await screen.findByRole("region", { name: "Work started" });
     expect(reads()).toBe(1);
     await act(async () => {
@@ -1127,18 +1814,339 @@ describe("Factory project insights", () => {
       await vi.advanceTimersByTimeAsync(60_000);
     });
     expect(reads()).toBe(5);
-    const dialog = screen.getByRole("dialog", { name: "Project insights · last 7 days · Beta" });
-    fireEvent.click(within(dialog).getByRole("button", { name: "Close" }));
-    await waitFor(() =>
-      expect(
-        screen.queryByRole("dialog", { name: "Project insights · last 7 days · Beta" }),
-      ).toBeNull(),
-    );
+    fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
     await act(async () => {
       await vi.advanceTimersByTimeAsync(120_000);
     });
     expect(reads()).toBe(5);
+    fireEvent.click(screen.getByRole("link", { name: "Insights" }));
+    await screen.findByRole("region", { name: "Work started" });
+    await waitFor(() => expect(reads()).toBe(6));
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(60_000);
+    });
+    expect(reads()).toBe(7);
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
+    await waitFor(() => expect(screen.queryByRole("region", { name: "Insights" })).toBeNull());
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(120_000);
+    });
+    expect(reads()).toBe(7);
   });
+});
+
+describe("Factory Summary navigation", () => {
+  const valuesPath = `/v1/projects/${PROJECT_ID}/kpis/values`;
+  const prsPath = `/v1/projects/${PROJECT_ID}/factory/beta/merged-prs`;
+  const statsPath = `/v1/projects/${PROJECT_ID}/factory/beta/line-stats`;
+  const telemetryPath = `/v1/projects/${PROJECT_ID}/telemetry`;
+  const kpis = {
+    revision: 1,
+    first_day: 20000,
+    last_day: 20006,
+    approximate: false,
+    approximation_reasons: [],
+    partial: false,
+    skipped: 0,
+    skipped_by_source: {},
+    kpis: [
+      {
+        name: "Shipped",
+        why: "Deliver useful work",
+        metric: "tickets_shipped",
+        target: 10,
+        direction: "at_least",
+        value: 8,
+        status: "missed",
+        sample_size: null,
+        not_measured_reason: null,
+        unavailable_reason: null,
+        trend: null,
+        by_day: [{ day: 20000, value: 8 }],
+      },
+    ],
+  };
+  const reply = (_method: string, path: string): Reply | undefined => {
+    if (path === `/v1/projects/${PROJECT_ID}/tickets/search`)
+      return [
+        200,
+        { data: [{ ...ticket(), match: { field: "title", snippet: "" } }], next_cursor: null },
+      ];
+    if (path === valuesPath) return [200, kpis];
+    if (path === prsPath)
+      return [
+        200,
+        {
+          items: [],
+          next_cursor: null,
+          unreadable: 0,
+          refresh: {
+            generation: "snapshot",
+            complete: true,
+            building: false,
+            refreshed_at: 1_700_000_000,
+          },
+        },
+      ];
+    if (path === statsPath) return [200, { items: [], next_cursor: null, unreadable: 0 }];
+    if (path === telemetryPath)
+      return [
+        200,
+        {
+          first_day: 20000,
+          last_day: 20006,
+          counts: { "ticket.filed": 12 },
+          by_day: [],
+          approximate: false,
+          reasons: [],
+        },
+      ];
+    return undefined;
+  };
+
+  it("keeps section state and reads lazily", async () => {
+    const recorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      betaAvailable: true,
+      override: (method, path) =>
+        path === `/v1/projects/${PROJECT_ID}/factory/beta/spend`
+          ? [404, { detail: "Not found" }]
+          : reply(method, path),
+    });
+    renderHome(false, undefined, { factoryAvailable: true });
+    const summary = await screen.findByRole("link", { name: "Summary" });
+    const board = screen.getByTestId("factory-ticket-board");
+    board.scrollLeft = 120;
+    const reads = () =>
+      recorded.filter(({ path }) =>
+        [valuesPath, prsPath, statsPath, telemetryPath].some((prefix) => path.startsWith(prefix)),
+      );
+    expect(reads()).toEqual([]);
+    fireEvent.click(summary);
+    expect(board).not.toBeVisible();
+    await screen.findByRole("region", { name: "Shipped" });
+    expect(screen.getByRole("heading", { name: "KPIs · Beta" })).toBeVisible();
+    expect(screen.queryByRole("button", { name: /Approximate spend/ })).toBeNull();
+    expect(reads().map(({ path }) => path)).toEqual([`${valuesPath}?days=7`]);
+    fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
+    await waitFor(() => expect(reads()).toHaveLength(2));
+    await screen.findByRole("region", { name: "Shipped" });
+    const detail = screen.getByText("Daily values").closest("details")!;
+    detail.open = true;
+    fireEvent.click(screen.getByRole("link", { name: "Insights" }));
+    await screen.findByRole("region", { name: "Work started" });
+    expect(screen.getByRole("heading", { name: "Insights · Beta" })).toBeVisible();
+    expect(reads().map(({ path }) => path)).toEqual([
+      `${valuesPath}?days=7`,
+      `${valuesPath}?days=30`,
+      `${telemetryPath}?days=7`,
+    ]);
+    expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
+    fireEvent.click(screen.getByRole("link", { name: "Pull requests" }));
+    await screen.findByText("No commit reports loaded.");
+    expect(screen.getByRole("heading", { name: "Pull requests · Beta" })).toBeVisible();
+    expect(recorded.some(({ method, path }) => method === "POST" && path.startsWith(prsPath))).toBe(
+      false,
+    );
+    fireEvent.click(screen.getByRole("link", { name: "Board" }));
+    expect(screen.getByTestId("factory-ticket-board")).toBe(board);
+    expect(board).toBeVisible();
+    expect(board.scrollLeft).toBe(120);
+    expect(screen.queryByRole("navigation", { name: "Summary sections" })).toBeNull();
+    const summaryUrl = new URL(
+      screen.getByRole("link", { name: "Summary" }).getAttribute("href")!,
+      "https://example.test",
+    );
+    expect(Object.fromEntries(summaryUrl.searchParams)).toEqual({
+      tab: "summary",
+      section: "prs",
+    });
+    fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+    expect(screen.getByRole("link", { name: "Pull requests" })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
+    expect(screen.getByLabelText("Window")).toHaveValue("30");
+    expect(screen.getByText("Daily values").closest("details")).toHaveAttribute("open");
+    expect(reads()).toHaveLength(5);
+  });
+
+  it.each([LEVEL_READ, LEVEL_EDIT])("respects PR rebuild permission at level %s", async (level) => {
+    const recorded = serve({ owned: false, level, betaAvailable: true, override: reply });
+    renderHome(false, "/projects/Payments?tab=summary&section=prs", { factoryAvailable: true });
+    await screen.findByText("No commit reports loaded.");
+    expect(screen.queryByRole("button", { name: "Rebuild PR list" }) !== null).toBe(
+      level === LEVEL_EDIT,
+    );
+    expect(recorded.some(({ method, path }) => method === "POST" && path.startsWith(prsPath))).toBe(
+      false,
+    );
+  });
+
+  it.each(["prs", "unknown"])(
+    "opens section %s directly, reveals ticket searches and preserves unrelated URL state",
+    async (section) => {
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        override: reply,
+      });
+      renderHome(true, `/projects/Payments?tab=summary&section=${section}&folder=notes`);
+      if (section === "prs") await screen.findByText("No commit reports loaded.");
+      else await screen.findByRole("region", { name: "Shipped" });
+      const chosen = section === "prs" ? "Pull requests" : "KPIs";
+      expect(screen.getByRole("link", { name: chosen })).toHaveAttribute("aria-current", "page");
+      expect(screen.getByRole("link", { name: "Insights" }).getAttribute("href")).toContain(
+        "folder=notes",
+      );
+      expect(recorded.some(({ path }) => path.startsWith(telemetryPath))).toBe(false);
+      expect(recorded.some(({ path }) => path.startsWith(valuesPath))).toBe(section !== "prs");
+      expect(recorded.some(({ path }) => path.startsWith(prsPath))).toBe(section === "prs");
+      fireEvent.change(screen.getByRole("searchbox", { name: "Search tickets" }), {
+        target: { value: "login redirect" },
+      });
+      const results = await screen.findByRole("region", { name: "Ticket search results" });
+      expect(
+        await within(results).findByRole("link", { name: /Fix the login redirect/ }),
+      ).toBeVisible();
+      expect(screen.getByRole("link", { name: "Board" })).toHaveAttribute("aria-current", "page");
+      expect(screen.queryByRole("navigation", { name: "Summary sections" })).toBeNull();
+      expect(screen.getByRole("searchbox", { name: "Search tickets" })).toHaveValue(
+        "login redirect",
+      );
+      const location = new URL(screen.getByTestId("location").textContent!, "https://example.test");
+      expect(Object.fromEntries(location.searchParams)).toEqual({ section, folder: "notes" });
+      fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+      expect(screen.getByRole("link", { name: chosen })).toHaveAttribute("aria-current", "page");
+    },
+  );
+
+  it.each(
+    [false, true].flatMap((phone) =>
+      [undefined, "insights"].map((section) => ({ phone, section })),
+    ),
+  )(
+    "keeps Files independent of Board and Summary and retains section controls (phone $phone, section $section)",
+    async ({ phone, section }) => {
+      viewport.phone = phone;
+      vi.mocked(useProjectFolderMenu).mockReturnValue({
+        actions: {},
+        dialogs: null,
+      } as unknown as ReturnType<typeof useProjectFolderMenu>);
+      vi.useFakeTimers({ shouldAdvanceTime: true });
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        override: reply,
+      });
+      renderHome(
+        true,
+        `/projects/Payments?tab=summary&view=files&folder=notes${section ? `&section=${section}` : ""}`,
+      );
+      let files = await screen.findByRole("complementary", { name: "Files" });
+      const reads = () =>
+        recorded.filter(({ path }) =>
+          [valuesPath, telemetryPath, prsPath, statsPath].some((prefix) => path.startsWith(prefix)),
+        ).length;
+      const insightsReads = () =>
+        recorded.filter(({ path }) => path.startsWith(telemetryPath)).length;
+      if (phone) {
+        expect(reads()).toBe(0);
+        await act(async () => {
+          await vi.advanceTimersByTimeAsync(60_000);
+        });
+        expect(reads()).toBe(0);
+      } else {
+        await screen.findByRole("region", { name: section ? "Work started" : "Shipped" });
+      }
+      fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
+      await screen.findByRole("region", { name: section ? "Work started" : "Shipped" });
+      fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
+      await screen.findByRole("region", { name: "Shipped" });
+      fireEvent.change(screen.getByLabelText("Window"), { target: { value: "30" } });
+      await waitFor(() =>
+        expect(recorded.some(({ path }) => path === `${valuesPath}?days=30`)).toBe(true),
+      );
+      await screen.findByRole("region", { name: "Shipped" });
+      screen.getByText("Daily values").closest("details")!.open = true;
+      fireEvent.click(screen.getByRole("link", { name: "Insights" }));
+      await screen.findByRole("region", { name: "Work started" });
+      const before = insightsReads();
+      fireEvent.click(screen.getByRole("button", { name: "Files" }));
+      files = await screen.findByRole("complementary", { name: "Files" });
+      const coveredReads = reads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(120_000);
+      });
+      expect(insightsReads()).toBe(phone ? before : before + 2);
+      if (phone) expect(reads()).toBe(coveredReads);
+      else {
+        expect(screen.getByRole("link", { name: "Summary" })).toHaveAttribute(
+          "aria-current",
+          "page",
+        );
+        fireEvent.click(screen.getByRole("link", { name: "Board" }));
+        expect(screen.getByRole("complementary", { name: "Files" })).toBe(files);
+        fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+      }
+      fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
+      await screen.findByRole("region", { name: "Work started" });
+      if (phone) await waitFor(() => expect(insightsReads()).toBeGreaterThan(before));
+      const resumed = insightsReads();
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(60_000);
+      });
+      expect(insightsReads()).toBe(resumed + 1);
+      fireEvent.click(screen.getByRole("link", { name: "KPIs" }));
+      expect(screen.getByLabelText("Window")).toHaveValue("30");
+      expect(screen.getByText("Daily values").closest("details")).toHaveAttribute("open");
+      expect(screen.queryByRole("complementary", { name: "Files" })).toBeNull();
+      const location = new URL(screen.getByTestId("location").textContent!, "https://example.test");
+      expect(Object.fromEntries(location.searchParams)).toEqual({
+        tab: "summary",
+        folder: "notes",
+      });
+    },
+  );
+
+  it.each(
+    [
+      { section: "kpis", path: valuesPath, label: "KPIs" },
+      { section: "prs", path: prsPath, label: "Pull requests" },
+    ].map((section) => ({ ...section, status: 404 })),
+  )(
+    "explains a $status refusal in embedded $section without rereading after navigation",
+    async ({ section, path, label, status }) => {
+      const recorded = serve({
+        owned: true,
+        level: LEVEL_MANAGE,
+        betaAvailable: true,
+        override: (method, requested) =>
+          requested === path ? [status, { detail: "Not found" }] : reply(method, requested),
+      });
+      const client = renderHome(true, `/projects/Payments?tab=summary&section=${section}`);
+      await screen.findByText(`${label} are unavailable. Reload the page to check access again.`);
+      const reads = recorded.filter(({ path: requested }) => requested.startsWith(path)).length;
+      expect(reads).toBe(1);
+      expect(screen.queryByRole("button", { name: "Refresh values" })).toBeNull();
+      expect(screen.queryByRole("button", { name: "Rebuild PR list" })).toBeNull();
+      fireEvent.click(screen.getByRole("link", { name: "Board" }));
+      fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+      await act(async () => {
+        await client.invalidateQueries({ queryKey: ["factory", PROJECT_ID] });
+      });
+      expect(screen.getByRole("region", { name: label })).toHaveTextContent(
+        `${label} are unavailable. Reload the page to check access again.`,
+      );
+      expect(recorded.filter(({ path: requested }) => requested.startsWith(path))).toHaveLength(
+        reads,
+      );
+    },
+  );
 });
 
 describe("Factory ticket board levels", () => {
@@ -1391,6 +2399,7 @@ describe("Factory ticket board levels", () => {
     };
     let linked = false;
     let listingReads = 0;
+    let attachmentReads = 0;
     const page = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
     serve({
       owned: true,
@@ -1402,14 +2411,24 @@ describe("Factory ticket board levels", () => {
           listingReads += 1;
           return [200, page(linked ? [{ url: pullRequest }] : [])];
         }
+        if (path === `${ticketPath}/attachments`) {
+          attachmentReads += 1;
+          return [404, { error: { code: "not_found", message: "Not found" } }];
+        }
         return undefined;
       },
     });
-    renderHome(true, "/projects/Payments", { push: true });
+    const client = renderHome(true, "/projects/Payments", { push: true });
     const panel = await openTicketCard();
     await within(panel).findByText("Seen on staging too.");
     // Editors can attach a PR even before any links arrive.
     await waitFor(() => expect(listingReads).toBe(1));
+    await waitFor(() =>
+      expect(
+        client.getQueryState(factoryKeys.ticketAttachments(PROJECT_ID, TICKET_ID))?.status,
+      ).toBe("error"),
+    );
+    expect(attachmentReads).toBe(1);
     const emptySection = await within(panel).findByRole("region", { name: "Pull requests" });
     expect(within(emptySection).getByRole("button", { name: "Attach PR" })).toBeEnabled();
     expect(within(emptySection).queryByRole("link")).toBeNull();
@@ -1427,6 +2446,8 @@ describe("Factory ticket board levels", () => {
     expect(
       await within(pullRequests).findByRole("link", { name: /example\/repo #7/ }),
     ).toHaveAttribute("href", pullRequest);
+    await waitFor(() => expect(listingReads).toBe(2));
+    expect(attachmentReads).toBe(1);
   });
 
   it.each([
@@ -1858,7 +2879,7 @@ describe("Factory board cursor and draft handling", () => {
   });
 
   it.each(["/projects/Payments", "/projects/Payments?view=files"])(
-    "offers New session in the New ticket split menu from %s",
+    "offers a plain New ticket button from %s",
     async (entry) => {
       serve({ owned: true, level: LEVEL_EDIT });
       renderHome(true, entry);
@@ -1868,13 +2889,9 @@ describe("Factory board cursor and draft handling", () => {
       fireEvent.click(create);
       fireEvent.click(await screen.findByRole("button", { name: "Cancel" }));
       await waitFor(() => expect(create).toHaveFocus());
-      fireEvent.keyDown(screen.getByRole("button", { name: "More create options" }), {
-        key: "ArrowDown",
-      });
-      fireEvent.click(await screen.findByRole("menuitem", { name: "New session" }));
-      expect(await screen.findByTestId("project-floating-composer")).toBeInTheDocument();
-      fireEvent.click(screen.getByRole("button", { name: "Close new session composer" }));
-      expect(screen.queryByTestId("project-floating-composer")).toBeNull();
+      // Keep the Factory-only create action plain without changing its dialog or focus return.
+      expect(screen.queryByRole("button", { name: "More create options" })).toBeNull();
+      expect(screen.queryByRole("menuitem", { name: "New session" })).toBeNull();
       if (entry.includes("view=files"))
         expect(await screen.findByRole("region", { name: "Project files" })).toBeInTheDocument();
     },
@@ -1915,6 +2932,12 @@ describe("Factory board cursor and draft handling", () => {
     expect(await screen.findByRole("button", { name: /Linked notes/ })).toBeInTheDocument();
     expect(screen.getByTestId("location")).toHaveTextContent("view=files&folder=design%2Fresearch");
     expect(screen.getByTestId("location")).not.toHaveTextContent("ticket=");
+    fireEvent.click(screen.getByRole("button", { name: /Linked notes/ }));
+    expect(await screen.findByRole("dialog")).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(screen.getByRole("region", { name: "Project files" })).toBeInTheDocument();
+    expect(screen.getByTestId("location")).toHaveTextContent("view=files&folder=design%2Fresearch");
   });
 
   it("opens a newly created ticket from Files", async () => {
@@ -4341,7 +5364,7 @@ describe("Factory board controls", () => {
     expect(screen.getByRole("region", { name: "Open" })).toHaveAttribute("data-collapsed");
   });
 
-  it("cancels a pending drag when search replaces the board", async () => {
+  it("cancels a pending drag and leaves search results non-draggable", async () => {
     const recorded = serve({
       owned: true,
       level: LEVEL_EDIT,
@@ -4374,12 +5397,31 @@ describe("Factory board controls", () => {
       fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
     });
     await dragSettled();
-    fireEvent.click(screen.getByRole("link", { name: /Fix the login redirect/ }));
+    const result = screen.getByRole("link", { name: /Fix the login redirect/ });
+    fireEvent.click(result);
     expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
     expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
     await act(async () => {
       fireEvent.mouseUp(document, { clientX: 30, clientY: 70 });
     });
+
+    // The same gesture that drags a board card must not turn a result into a drag source.
+    await act(async () => {
+      fireEvent.mouseDown(result, { button: 0, clientX: 20, clientY: 70 });
+    });
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 30, clientY: 70 });
+    });
+    expect(result).not.toHaveClass("opacity-40");
+    expect(screen.getAllByRole("link", { name: /Fix the login redirect/ })).toEqual([result]);
+    await act(async () => {
+      fireEvent.mouseMove(document, { clientX: 340, clientY: 80 });
+    });
+    await act(async () => {
+      fireEvent.mouseUp(document, { clientX: 340, clientY: 80 });
+    });
+    await dragSettled();
+    expect(recorded.some((request) => request.method === "PATCH")).toBe(false);
   });
 
   it("shows one stage at a time on phones, from tabs that remember the last one", async () => {

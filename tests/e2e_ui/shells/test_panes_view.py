@@ -34,6 +34,7 @@ from playwright.sync_api import Locator, Page, Route, expect
 from tests._helpers.polling import poll_until
 from tests._helpers.session import bind_session_runner, bundle_files, post_session_bundle
 from tests.e2e_ui._shell_states import wait_until_shells_read
+from tests.e2e_ui.chat.test_tasks_preview import _PLAN, _publish_until
 from tests.e2e_ui.conftest import _ensure_runner_online, _server_state, open_right_rail
 
 _AGENT_NAME = "panes_demo"
@@ -589,6 +590,132 @@ def test_a_lone_floating_pane_keeps_one_toolbar_row_once_its_split_closes(
     expect(lone_row.get_by_role("button", name=re.compile("^Split right"))).to_be_visible()
     expect(lone_row.get_by_role("group", name="Switch between chat and terminal")).to_be_visible()
     expect(page.get_by_role("group", name="Chat pane")).to_be_hidden()
+
+
+def _expect_tasks_before_the_switch(row: Locator) -> None:
+    """The row's task preview sits before its Chat/Terminal switch, level with it."""
+    preview = row.get_by_test_id("tasks-preview")
+    switch = row.get_by_role("group", name="Switch between chat and terminal")
+    preview_box, switch_box = preview.bounding_box(), switch.bounding_box()
+    assert preview_box is not None and switch_box is not None
+    assert preview_box["x"] + preview_box["width"] <= switch_box["x"], (preview_box, switch_box)
+    preview_middle = preview_box["y"] + preview_box["height"] / 2
+    switch_middle = switch_box["y"] + switch_box["height"] / 2
+    assert abs(preview_middle - switch_middle) <= 2, (preview_box, switch_box)
+
+
+def test_a_lone_chat_card_shows_its_tasks_in_its_own_toolbar_row(
+    page: Page, panes_session: tuple[str, str]
+) -> None:
+    """With tasks, the lone chat card's row stops floating over the chat and shows the task
+    preview at its start, level with the Chat/Terminal switch at its end; without them it
+    floats again."""
+    base_url, session_id = panes_session
+    _open(page, base_url, session_id, floating=True)
+    # The agent's terminal is up, so the Chat/Terminal switch is live.
+    _select_view(page, "terminal")
+    _connected(_main_panes(page).locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    _select_view(page, "chat")
+    chat_row = page.get_by_role("group", name="Chat pane")
+    expect(chat_row).to_be_visible(timeout=30_000)
+    expect(chat_row).to_have_css("position", "absolute")
+
+    preview = page.get_by_test_id("tasks-preview")
+    _publish_until(base_url, session_id, _PLAN, lambda: expect(preview).to_be_visible())
+    # One preview, in the row, not a second bar above the thread.
+    expect(preview).to_have_count(1)
+    expect(chat_row.get_by_test_id("tasks-preview")).to_have_text(re.compile(r"^Tasks1/3·"))
+    expect(chat_row).to_have_css("position", "relative")
+    _expect_tasks_before_the_switch(chat_row)
+    _capture_both_schemes(page, "tasks-in-chat-row")
+
+    preview.click()
+    expect(page.get_by_test_id("tasks-panel")).to_be_visible(timeout=30_000)
+
+    _publish_until(base_url, session_id, [], lambda: expect(preview).to_have_count(0))
+    expect(chat_row).to_have_css("position", "absolute")
+
+
+@pytest.mark.parametrize("floating", [True, False], ids=["floating", "flush"])
+def test_a_chat_pane_in_a_split_shows_its_tasks_in_its_row(
+    page: Page, panes_session: tuple[str, str], floating: bool
+) -> None:
+    """With the chat in a split, its pane's row holds the task preview after its name and
+    before the Chat/Terminal switch, rather than a bar above the thread; in Terminal, where
+    the pane shows the agent's terminal, the row holds no preview."""
+    base_url, session_id = panes_session
+    _open(page, base_url, session_id, floating=floating)
+    _select_view(page, "terminal")
+    panes = _main_panes(page)
+    agent = _connected(panes.locator(_AGENT_PANE).get_by_test_id("terminal-view"))
+    _split_from(page, panes, agent)
+    _select_view(page, "chat")
+    expect(panes.locator("[data-chat-pane-body]")).to_be_visible(timeout=30_000)
+    chat_row = panes.get_by_role("toolbar", name="Chat pane", exact=True)
+    expect(chat_row).to_be_visible()
+
+    preview = page.get_by_test_id("tasks-preview")
+    _publish_until(base_url, session_id, _PLAN, lambda: expect(preview).to_be_visible())
+    expect(preview).to_have_count(1)
+    expect(chat_row.get_by_test_id("tasks-preview")).to_have_text(re.compile(r"^Tasks1/3·"))
+    _expect_tasks_before_the_switch(chat_row)
+    name_box = chat_row.get_by_test_id("pane-strip-name").bounding_box()
+    preview_box = preview.bounding_box()
+    assert name_box is not None and preview_box is not None
+    assert name_box["x"] + name_box["width"] <= preview_box["x"], (name_box, preview_box)
+    layout = "floating" if floating else "flush"
+    # A narrow pane keeps the icon and count; a wider one has room for the task in progress.
+    status = chat_row.get_by_text(re.compile("Write the tracker"))
+    expect(status).to_be_hidden()
+    _capture_both_schemes(page, f"tasks-in-split-chat-pane-{layout}")
+    page.set_viewport_size({"width": 2200, "height": _DESKTOP["height"]})
+    expect(status).to_be_visible()
+    _expect_tasks_before_the_switch(chat_row)
+    _capture_both_schemes(page, f"tasks-in-wide-split-chat-pane-{layout}")
+    page.set_viewport_size(_DESKTOP)
+
+    # At the least width the divider leaves the chat pane, the count still shows whole.
+    divider = panes.get_by_test_id("terminal-split-divider")
+    chat_pane = panes.locator(_AGENT_PANE)
+
+    def drag_divider_to_the_left_edge() -> float:
+        box = divider.bounding_box()
+        assert box is not None
+        middle_y = box["y"] + box["height"] / 2
+        page.mouse.move(box["x"] + box["width"] / 2, middle_y)
+        page.mouse.down()
+        page.mouse.move(box["x"] - 40, middle_y, steps=4)
+        page.mouse.move(0, middle_y, steps=16)
+        page.mouse.up()
+        page.evaluate(_TWO_FRAMES)
+        pane_box = chat_pane.bounding_box()
+        assert pane_box is not None
+        return pane_box["width"]
+
+    # Drag until the pane stops narrowing: it's at its stop.
+    widths = [drag_divider_to_the_left_edge()]
+    while len(widths) < 8:
+        widths.append(drag_divider_to_the_left_edge())
+        if abs(widths[-1] - widths[-2]) <= 1:
+            break
+    assert abs(widths[-1] - widths[-2]) <= 1, widths
+    count = preview.get_by_text("1/3")
+    expect(count).to_be_visible()
+    count_box, preview_box = count.bounding_box(), preview.bounding_box()
+    assert count_box is not None and preview_box is not None
+    assert count_box["x"] + count_box["width"] <= preview_box["x"] + preview_box["width"], (
+        count_box,
+        preview_box,
+    )
+    _expect_tasks_before_the_switch(chat_row)
+    _capture_both_schemes(page, f"tasks-in-narrowest-split-chat-pane-{layout}")
+
+    _select_view(page, "terminal")
+    expect(panes.locator("[data-pane-strip-tasks-host]")).to_have_count(0)
+    _select_view(page, "chat")
+    expect(chat_row.get_by_test_id("tasks-preview")).to_be_visible()
+    preview.click()
+    expect(page.get_by_test_id("tasks-panel")).to_be_visible(timeout=30_000)
 
 
 # Records the page's pointer releases and each pointer capture it loses, in order.

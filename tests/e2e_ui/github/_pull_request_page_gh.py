@@ -29,6 +29,8 @@ from tests.e2e_ui.github._gh_shim import GH_STAND_IN_PRELUDE, install_gh_stand_i
 FAKE_GH = (
     GH_STAND_IN_PRELUDE
     + r"""
+import subprocess
+
 repo = config["repo"]
 owner = repo.split("/")[0]
 number = str(config["pr"]["number"])
@@ -113,6 +115,10 @@ if args[:2] == ["auth", "token"]:
     finish(0, text="gho_example_token\n")
 # The host reads the branch's PR as ``gh pr view --json <fields>``; gh fails it without one.
 branch_view = args[:3] == ["pr", "view", "--json"] and len(args) == 4
+# Like gh, a checkout with no remote names no repository for the branch's PR to be in.
+repo_lookup = branch_view or args == ["repo", "view", "--json", "nameWithOwner,url"]
+if repo_lookup and not subprocess.run(["git", "remote"], capture_output=True, text=True).stdout:
+    finish(1, err="no git remotes found")
 if branch_view and not on_branch():
     finish(1, err="no pull requests found for branch")
 if args[:2] == ["pr", "view"]:

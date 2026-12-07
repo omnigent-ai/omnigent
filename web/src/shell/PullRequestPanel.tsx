@@ -107,6 +107,7 @@ import {
 } from "@/hooks/useSessionPullRequests";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { gitProviderCopy, type GitProviderCopy } from "@/lib/gitProviders";
+import { NO_REMOTE_COPY } from "@/lib/codeHostRecovery";
 import { parseHttpUrl } from "@/lib/openLinkInApp";
 import { absoluteTime, relativeTime } from "@/lib/relativeTime";
 import {
@@ -270,6 +271,7 @@ export type PullRequestPanelState =
   | { kind: "host-outdated" }
   | { kind: "unavailable" }
   | { kind: "not-a-git-repo" }
+  | { kind: "no-remote" }
   | { kind: "unsupported-remote"; remoteHost: string | undefined }
   | { kind: "no-cli"; cli: string }
   | { kind: "repo-unresolved" }
@@ -308,6 +310,8 @@ export function derivePullRequestPanelState(info: {
   }
   // Git repo present; the provider CLI layers PR/repo metadata on top of it.
   const { auth, repo, pr, branch } = normalizePullRequestInfo(data);
+  // No remote means no repository to resolve, whatever the CLI or sign-in.
+  if (data.reason === "no_remote") return { kind: "no-remote" };
   // A provider can authenticate with a token without installing its CLI.
   if (auth.cli?.available === false && !auth.authenticated) {
     return { kind: "no-cli", cli: auth.cli.name };
@@ -1896,6 +1900,16 @@ export function PullRequestPanelDetails({
           icon={GitBranchIcon}
           title="Not a git repository"
           hint="This workspace isn’t a git checkout, so there’s no branch or PR to show."
+        >
+          {emptyStateAction}
+        </PullRequestEmptyState>
+      );
+    case "no-remote":
+      return (
+        <PullRequestEmptyState
+          icon={GitBranchIcon}
+          title={NO_REMOTE_COPY.title}
+          hint={codeSpans(NO_REMOTE_COPY.hint)}
         >
           {emptyStateAction}
         </PullRequestEmptyState>

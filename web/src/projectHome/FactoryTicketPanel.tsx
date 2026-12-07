@@ -35,6 +35,7 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
 import { canReturnFocusTo } from "@/lib/focusReturn";
@@ -51,7 +52,7 @@ import {
 } from "@/lib/factoryApi";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
 import { ApiError } from "@/lib/sessionsApi";
-import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTickets";
 import { RoleMentionTextarea } from "./FactoryRoleMentions";
@@ -141,6 +142,7 @@ export function FactoryTicketPanel({
   }, [activityPaused, client, projectId, ticketId]);
   const editor = useTicketEditor(projectId, ticketId, canEdit && !activityPaused);
   const viewerId = useViewerId();
+  const phone = useIsMobileViewport();
   const identities = useFactoryIdentities(projectId);
   const assigneeLabelId = useId();
   const labelWrite = useTicketWrite(projectId, ticketId, (changes: TicketEdit) =>
@@ -188,7 +190,7 @@ export function FactoryTicketPanel({
   const [removedKey, setRemovedKey] = useState<string | null>(null);
   const unavailable = removedKey === ticketKey;
   useEffect(() => {
-    return sessionUpdatesSocket.subscribe((frame) => {
+    return factoryUpdatesSocket.subscribe((frame) => {
       if (
         frame.type === "ticket_removed" &&
         frame.project_id === projectId &&
@@ -404,6 +406,16 @@ export function FactoryTicketPanel({
       titleContent={
         <FactoryTicketTitle
           title={ticket.title}
+          barPrefix={
+            phone
+              ? undefined
+              : [
+                  ticket.number != null ? `T-${ticket.number}` : null,
+                  stage?.name ?? ticket.stage_id,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")
+          }
           value={title}
           formId={formId}
           inputRef={editor.titleInputRef}
@@ -617,6 +629,8 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
             clearSentFactoryDrafts(projectId, ticketId, { [field]: value }, sender);
         }
         const cache = queryClient.getMutationCache();
+        // This save is still pending here, so it becomes the one bounded success kept until
+        // this owner lands another edit. Other pending attempts remain in flight.
         for (const mutation of cache.findAll({ mutationKey, exact: true })) {
           const earlier = mutation.state.variables as TicketEditSubmission | undefined;
           if (mutation.state.status !== "pending" && earlier?.sender.owner === sender.owner)

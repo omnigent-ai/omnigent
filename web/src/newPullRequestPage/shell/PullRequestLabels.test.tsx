@@ -443,7 +443,7 @@ it("does nothing on a press when the labels can't be edited", async () => {
   expect(screen.queryByPlaceholderText("Filter labels…")).toBeNull();
 });
 
-describe("opening from a row's Edit Labels…", () => {
+describe("opening from a row's Edit labels…", () => {
   /** The section in each of `views`, as two pull request views showing the same PR do. */
   function renderIn(views: { id: string; active: boolean }[]) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
