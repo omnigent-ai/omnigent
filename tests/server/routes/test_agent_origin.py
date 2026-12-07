@@ -386,6 +386,12 @@ async def test_forwarding_preserves_agent_origin(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=private, client=None), base_url="http://private"
     ) as client:
+        if caller == "owner" and loopback and not prefix:
+            # Real project wiring must reject the transport token before caller authorization.
+            forged = dict(headers, Authorization="Bearer invalid-caller-credential")
+            forged["X-Omnigent-Plane-Token"] = "wrong"
+            response = await client.get(path, headers=forged)
+            assert response.status_code == 401 and response.content == b""
         # A valid token without an original peer must not invent loopback privileges.
         unknown = {key: value for key, value in headers.items() if key != "X-Omnigent-Plane-Peer"}
         unknown["X-Omnigent-Plane-Token"] = "plane-test-token"

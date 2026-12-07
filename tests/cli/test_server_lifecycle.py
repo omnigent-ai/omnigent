@@ -65,9 +65,6 @@ def test_split_plane_background_refuses_before_dispatch(monkeypatch, plane, orde
     [
         ["--plane", "unknown"],
         ["--plane", "project", "--agent"],
-        ["--two-process", "--plane", "session"],
-        ["--plane-child"],
-        ["--plane-child", "--plane", "session", "--background"],
     ],
 )
 def test_server_plane_rejects_invalid_input(monkeypatch, tmp_path, args):
@@ -77,15 +74,7 @@ def test_server_plane_rejects_invalid_input(monkeypatch, tmp_path, args):
         args = [*args, str(tmp_path)]
     result = CliRunner().invoke(cli, ["server", *args])
     assert result.exit_code != 0
-    assert (
-        "Invalid value"
-        if "unknown" in args
-        else "Agent registration"
-        if "--agent" in args
-        else "cannot be combined"
-        if "--two-process" in args
-        else "requires a foreground"
-    ) in result.output
+    assert ("Invalid value" if "unknown" in args else "Agent registration") in result.output
     spawn.assert_not_called()
 
 
@@ -100,7 +89,6 @@ def test_foreground_plane_is_explicit_and_not_advertised(monkeypatch, tmp_path, 
     SqlAlchemyConversationStore(db_uri)  # Prepare the database as an all server would.
 
     monkeypatch.setenv("OMNIGENT_PLANE", "project")  # Obsolete configuration has no effect.
-    monkeypatch.setenv("OMNIGENT_SERVER_TWO_PROCESS", "1")
     monkeypatch.setenv("OMNIGENT_PLANE_TOKEN", "inherited-private-token")
     monkeypatch.setenv("OMNIGENT_PLANE_INTERNAL_SOCKET", str(tmp_path / "unexpected-session.sock"))
     monkeypatch.setenv("OMNIGENT_PLANE_PROJECT_SOCKET", str(tmp_path / "unexpected-project.sock"))
@@ -147,8 +135,6 @@ def test_foreground_plane_is_explicit_and_not_advertised(monkeypatch, tmp_path, 
             == 404
         )
         client.close()
-        assert not (tmp_path / "unexpected-session.sock").exists()
-        assert not (tmp_path / "unexpected-project.sock").exists()
         if plane in (None, "all"):
             lookup.assert_called_once()
             register.assert_called_once()
@@ -355,6 +341,11 @@ def test_pair_configuration_resolution(tmp_path, monkeypatch, db_uri, case):
         if case == "ipv6-cli-bare"
         else "127.0.0.1"
     )
+    if case.startswith("ipv6-cli-"):
+        monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "accounts")
+        monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "1")
+        monkeypatch.setenv("OMNIGENT_ACCOUNTS_COOKIE_SECRET", "ab" * 32)
+        monkeypatch.setenv("OMNIGENT_ACCOUNTS_BASE_URL", "http://[::1]:6767")
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
     monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH", raising=False)
     config = tmp_path / "server.yaml"

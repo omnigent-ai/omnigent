@@ -625,16 +625,17 @@ def test_pair_publication_refuses_a_ready_record_from_another_launch(
 ):
     # Ready and healthy are insufficient without the launch identity; never publish a foreign pair.
     import logging
+    import time
 
     from omnigent.planes.supervisor import _identity
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", tmp_path / "local_server.pid")
     signature = local_server.server_config_signature(two_process=True)
     identity = _identity(os.getpid())
-    parent = _identity(os.getppid()) if mismatch == "parent" else identity
     record = {
         "ready": True,
-        "parent": parent,
+        "parent": identity,
         "children": [identity, identity],
         "local_signature": signature,
         "runtime_signature": "another-launch" if mismatch == "signature" else signature,
@@ -650,7 +651,8 @@ def test_pair_publication_refuses_a_ready_record_from_another_launch(
     caplog.set_level(logging.DEBUG, logger="omnigent.planes.supervisor")
 
     class Child:
-        pid = os.getpid()
+        # The recorded identity is live but foreign to the simulated spawned child.
+        pid = os.getpid() + 1 if mismatch == "parent" else os.getpid()
         stopped = False
 
         def poll(self):
@@ -662,14 +664,22 @@ def test_pair_publication_refuses_a_ready_record_from_another_launch(
         def wait(self, timeout):
             return 0
 
+    # A controlled outside clock guarantees at least one readiness poll, even on a slow host.
+    elapsed = [0.0]
+
+    def advance(seconds):
+        elapsed[0] += seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(time, "sleep", advance)
     child = Child()
     with pytest.raises(click.ClickException, match="failed to start"):
         local_server._wait_for_local_omnigent_server(
             "http://127.0.0.1:8123",
             child,
             tmp_path / "server.log",
-            timeout=0.01,
-            boot_ceiling=0.01,
+            timeout=0.5,
+            boot_ceiling=0.5,
             pair_signature=signature,
         )
     assert child.stopped
