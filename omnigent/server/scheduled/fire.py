@@ -340,6 +340,8 @@ class FireDeps:
     # Who owns a single-user task's projects and open tabs: "local" behind an
     # auth provider, ``None`` on a server without one.
     single_user_owner: str | None = RESERVED_USER_LOCAL
+    # Embedders may retain immediate failure; the app supplies the configured grace.
+    host_reconnect_grace_s: float = 0.0
 
 
 @dataclass
@@ -588,6 +590,56 @@ def _task_event(task: ScheduledTask) -> SessionEventInput:
             "content": [{"type": "input_text", "text": task.prompt}],
         },
     )
+
+
+def build_on_missed(deps: FireDeps) -> Callable[[int, str, int], Awaitable[None]]:
+    """Report a gap in legacy timers once, without replaying agent work."""
+    from omnigent.server.scheduled.rrule import get_next_fire_time
+
+    async def on_missed(workspace_id: int, task_id: str, observed_at: int) -> None:
+        with workspace_scope(workspace_id):
+            store = deps.scheduled_task_store
+            task = await asyncio.to_thread(store.get, task_id)
+            if task is None or task.state != "active" or task.kind == "timer":
+                return
+            runs, _ = await asyncio.to_thread(store.list_runs, task.id, limit=1)
+            after = max(task.created_at, task.updated_at or 0, task.last_run_at or 0)
+            if runs:
+                latest = runs[0]
+                after = max(after, latest.scheduled_at, latest.fired_at or 0)
+                if latest.error_code == "schedule_missed":
+                    after = max(after, latest.finished_at or 0)
+            missed = get_next_fire_time(
+                task.rrule, datetime.fromtimestamp(after, UTC), task_timezone(task)
+            )
+            if missed is None or missed.timestamp() > observed_at:
+                return
+            scheduled_at = int(missed.timestamp())
+            run_id = uuid.uuid5(
+                uuid.NAMESPACE_URL, f"scheduled-missed:{workspace_id}:{task.id}:{scheduled_at}"
+            ).hex
+            if await asyncio.to_thread(store.get_run, run_id) is not None:
+                return
+            try:
+                await asyncio.to_thread(
+                    store.create_run,
+                    run_id,
+                    task.id,
+                    "failed",
+                    scheduled_at,
+                    finished_at=observed_at,
+                    error=(
+                        f"Scheduled occurrences from {missed.isoformat()} through "
+                        f"{datetime.fromtimestamp(observed_at, UTC).isoformat()} were missed "
+                        "while the scheduler was unavailable. No catch-up run was launched."
+                    ),
+                    error_code="schedule_missed",
+                )
+            except IntegrityError:
+                if await asyncio.to_thread(store.get_run, run_id) is None:
+                    raise
+
+    return on_missed
 
 
 def build_on_fire(
@@ -948,6 +1000,12 @@ async def _run_fire_for_task(
             )
             return
     if task.continues_session:
+        if not managed:
+            try:
+                await _await_host_reconnect(deps, task)
+            except _CannotLaunchScheduledFire as exc:
+                await recorder.finish("failed", error=str(exc), error_code=exc.error_code)
+                return
         await _continue_session(
             deps, task, fire_dispatch.reuse or _make_reuse_dispatch(deps), recorder
         )
@@ -1896,6 +1954,7 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
             )
         return replace(task, host_id=None, workspace=None)
 
+    await _await_host_reconnect(deps, task)
     host_id = task.host_id
     if host_id is None:
         host_id = await _resolve_owner_host(deps, task)
@@ -1919,6 +1978,34 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
     if host_id is task.host_id and workspace is task.workspace:
         return task
     return replace(task, host_id=host_id, workspace=workspace)
+
+
+async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> None:
+    """Give a registered host a bounded chance to reconnect before resolving it."""
+    registry, store = deps.host_registry, deps.host_store
+    grace_s = deps.host_reconnect_grace_s
+    if registry is None or store is None or grace_s <= 0:
+        return
+    if task.host_id is not None:
+        # Keep ownership and account checks ahead of the wait and any host RPC.
+        await _authorize_pinned_host(deps, task, task.host_id)
+        candidates = [task.host_id]
+    else:
+        hosts = await asyncio.to_thread(store.list_hosts, task.user_id or RESERVED_USER_LOCAL)
+        candidates = [
+            host.host_id
+            for host in hosts
+            if (task.user_id is None or host.account_generation == task.account_generation)
+            and host.sandbox_provider is None
+        ]
+    if not candidates or any(registry.get(host_id) is not None for host_id in candidates):
+        return
+    _logger.info("scheduled fire: task %s waiting up to %.0fs for its host", task.id, grace_s)
+    deadline = time.monotonic() + grace_s
+    while (remaining := deadline - time.monotonic()) > 0:
+        await asyncio.sleep(min(1.0, remaining))
+        if any(registry.get(host_id) is not None for host_id in candidates):
+            return
 
 
 async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:

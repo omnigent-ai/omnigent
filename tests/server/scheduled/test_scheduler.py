@@ -479,3 +479,168 @@ async def test_ten_minute_timer_by_execution(execution_target, session_mode):
         assert seam.live()[-1].delay == 600
     finally:
         scheduler.stop()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["reconnect", "offline", "missed"])
+async def test_host_reconnect_and_missed_run_history(
+    db_uri, tmp_path, monkeypatch, runtime_init, scenario
+):
+    # This lifecycle grid catches timing and duplicate-history bugs that isolated checks miss.
+    import contextlib
+    import json
+    import uuid
+    from types import SimpleNamespace
+
+    from omnigent.db.utils import builtin_agent_id
+    from omnigent.native.native_coding_agents import CODEX_NATIVE_AGENT_NAME
+    from omnigent.runtime.agent_cache import AgentCache
+    from omnigent.server.app import _ensure_default_native_agents
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.scheduled import fire as fire_module
+    from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+    from omnigent.stores.artifact_store.local import LocalArtifactStore
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+    from omnigent.stores.host_store import HostStore
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
+    from tests._helpers.polling import poll_until_async
+    from tests.server.test_host_registry import FakeWebSocket, _make_hello
+
+    store = SqlAlchemyScheduledTaskStore(db_uri)
+    hosts = HostStore(db_uri)
+    registry = HostRegistry()
+    agents = SqlAlchemyAgentStore(db_uri)
+    artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+    cache = AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache")
+    _ensure_default_native_agents(agents, artifacts, cache)
+    host_id = uuid.uuid4().hex
+    hosts.upsert_on_connect(host_id, "scheduled-host", "local")
+    conn = registry.register(host_id, FakeWebSocket(), _make_hello(), owner="local")
+    registry.deregister(host_id, conn=conn)
+    hosts.set_offline(host_id)
+    task = store.create(
+        uuid.uuid4().hex,
+        "hourly check",
+        "Check the queue",
+        "FREQ=HOURLY",
+        None,
+        builtin_agent_id(CODEX_NATIVE_AGENT_NAME),
+        "UTC",
+        host_id=host_id,
+        workspace="/repo",
+    )
+    clock = FakeClock(task.created_at)
+    checked_clock = asyncio.Event()
+
+    def monotonic():
+        checked_clock.set()
+        return clock.now()
+
+    monkeypatch.setattr(fire_module, "time", SimpleNamespace(time=clock.now, monotonic=monotonic))
+    deps = fire_module.FireDeps(
+        scheduled_task_store=store,
+        agent_store=agents,
+        conversation_store=SqlAlchemyConversationStore(db_uri),
+        permission_store=None,
+        host_store=hosts,
+        host_registry=registry,
+        artifact_store=artifacts,
+        agent_cache=cache,
+    )
+    deps.host_reconnect_grace_s = 180
+    timers = FakeScheduleSeam()
+    missed_callback = fire_module.build_on_missed(deps) if scenario == "missed" else None
+    scheduler_options = {"on_missed": missed_callback} if missed_callback else {}
+
+    def scheduler():
+        return ScheduledTaskScheduler(
+            store,
+            fire_module.build_on_fire(deps),
+            now=clock.now,
+            schedule_call=timers,
+            cancel_call=timers.cancel,
+            **scheduler_options,
+        )
+
+    engine = scheduler()
+    if scenario == "missed":
+        clock.advance(7200)
+        # Repeat startup, including a fresh scheduler, against the same durable history.
+        await engine.start()
+        await engine.start()
+        engine.stop()
+        engine = scheduler()
+        await engine.start()
+        rows, _ = store.list_runs(task.id)
+        assert len(rows) == 1
+        assert rows[0].error_code == "schedule_missed"
+        assert rows[0].conversation_id is None and rows[0].fired_at is None
+        assert "No catch-up run was launched" in rows[0].error
+        assert not fire_module._PENDING_FIRES
+        engine.stop()
+        return
+
+    await engine.start()
+    due = engine._jobs[(task.workspace_id, task.id)].next_run_epoch
+    clock.advance(due - clock.now())
+    launch_frames = []
+
+    async def host_peer():
+        while True:
+            outbound = await conn.outbound_queue.get()
+            if outbound is None:
+                return
+            frame = json.loads(outbound.data)
+            if frame["kind"] == "host.stat":
+                conn.pending_stats[frame["request_id"]].set_result(
+                    {
+                        "status": "ok",
+                        "exists": True,
+                        "type": "directory",
+                        "canonical_path": "/repo",
+                    }
+                )
+            elif frame["kind"] == "host.launch_runner":
+                launch_frames.append(frame)
+                return
+
+    peer = None
+    try:
+        await timers.fire_latest()
+        await poll_until_async(
+            lambda: checked_clock.is_set() or bool(store.list_runs(task.id)[0]),
+            timeout_s=5,
+            interval_s=0.01,
+        )
+        assert store.list_runs(task.id)[0] == [], "The fire failed before its reconnect grace"
+        clock.advance(179)
+        assert store.list_runs(task.id)[0] == []
+        if scenario == "reconnect":
+            hosts.upsert_on_connect(host_id, "scheduled-host", "local")
+            conn = registry.register(host_id, FakeWebSocket(), _make_hello(), owner="local")
+            peer = asyncio.create_task(host_peer())
+            await poll_until_async(lambda: bool(launch_frames), timeout_s=10, interval_s=0.01)
+            session = deps.conversation_store.get_conversation(launch_frames[0]["session_id"])
+            assert session is not None and session.host_id == host_id
+            assert session.workspace == "/repo"
+        else:
+            clock.advance(1)
+            await poll_until_async(
+                lambda: bool(store.list_runs(task.id)[0]), timeout_s=5, interval_s=0.01
+            )
+            rows, _ = store.list_runs(task.id)
+            assert len(rows) == 1
+            assert rows[0].status == "failed" and rows[0].error_code == "host_offline"
+            assert rows[0].scheduled_at == due and rows[0].fired_at >= due + 180
+            assert not launch_frames
+    finally:
+        engine.stop()
+        registry.deregister(host_id)
+        for pending in list(fire_module._PENDING_FIRES):
+            pending.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await pending
+        if peer is not None:
+            peer.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await peer

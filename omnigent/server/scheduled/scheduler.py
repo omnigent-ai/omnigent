@@ -10,8 +10,9 @@ Design notes:
 
 * **Source of truth is the DB.** :meth:`ScheduledTaskScheduler.start` loads every
   active task via ``store.list_active_all_workspaces()`` and arms a timer for
-  each, preserving route updates made during the load. Missed fires (server
-  was down) are **not** replayed — only the next future occurrence is armed.
+  each, preserving route updates made during the load. Missed fires are reported
+  through ``on_missed`` when supplied, without replaying them. Only the next
+  future occurrence is armed.
 * **Timer overlap policy is SKIP.** If an ``on_fire`` callback for the same job
   is still running when the next tick arrives, the tick is dropped. The fire
   path also tracks its own longer-running session creation work.
@@ -106,6 +107,8 @@ class ScheduledTaskScheduler:
         scheduled_task_id)`` when a task is due. Exceptions are caught and
         logged so a failing fire never stops the timer from re-arming.
         Returning False unregisters the job; True or None keeps it armed.
+    :param on_missed: Optional callback reporting missed occurrences through an
+        observed epoch, at startup or after a late timer. Never launches work.
     :param now: Returns the current epoch seconds. Injectable for tests;
         defaults to :func:`time.time`.
     :param schedule_call: Arms a timer: ``(delay_s, factory) -> handle`` where
@@ -120,12 +123,14 @@ class ScheduledTaskScheduler:
         store: _ActiveTaskSource,
         on_fire: OnFire,
         *,
+        on_missed: Callable[[int, str, int], Awaitable[None]] | None = None,
         now: Callable[[], float] = time.time,
         schedule_call: Callable[[float, Callable[[], Any]], Any] | None = None,
         cancel_call: Callable[[Any], None] | None = None,
     ) -> None:
         self._store = store
         self._on_fire = on_fire
+        self._on_missed = on_missed
         self._now = now
         self._schedule_call = schedule_call or _default_schedule_call
         self._cancel_call = cancel_call or _default_cancel_call
@@ -157,6 +162,12 @@ class ScheduledTaskScheduler:
                 if task.id in changed:
                     continue
                 try:
+                    if self._on_missed is not None and task.kind != "timer":
+                        await self._on_missed(task.workspace_id, task.id, int(self._now()))
+                        if self._startup_changes is not changed:
+                            return
+                        if task.id in changed:
+                            continue
                     self._register(task)
                 except RRuleValidationError as exc:
                     _logger.warning(
@@ -327,6 +338,8 @@ class ScheduledTaskScheduler:
                 job.task_id,
                 now_epoch - scheduled_epoch,
             )
+            if self._on_missed is not None:
+                await self._on_missed(job.workspace_id, job.task_id, int(now_epoch))
             return False
         job.running = True
         try:
