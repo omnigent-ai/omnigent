@@ -4864,12 +4864,17 @@ def test_augment_claude_args_preaccepts_only_resolvable_settings_bypass(
         "{",
         '{"permissions":{"disableBypassPermissionsMode":"disable"}}',
         '{"env":{"CLAUDE_CODE_SAFE_MODE":"1"}}',
+        '{"env":{"CLAUDE_CODE_SAFE_MODE":" 1 "}}',
         '{"policyHelper":"/example/policy-helper"}',
         '{"policyHelpers":{"default":{"permissions":{"defaultMode":"plan"}}}}',
     ],
 )
+@pytest.mark.parametrize("process_safe_mode", [None, " 1 "], ids=["unset", "padded-process-env"])
 def test_bypass_settings_do_not_guess_with_broken_or_disabling_policy(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, managed_payload: str
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    managed_payload: str,
+    process_safe_mode: str | None,
 ) -> None:
     from tests._helpers.mcp_disabled_servers import isolate_claude_settings
 
@@ -4881,6 +4886,8 @@ def test_bypass_settings_do_not_guess_with_broken_or_disabling_policy(
     managed.parent.mkdir(parents=True)
     user.write_text(json.dumps({"permissions": {"defaultMode": "bypassPermissions"}}))
     managed.write_text(managed_payload)
+    if process_safe_mode is not None:
+        monkeypatch.setenv("CLAUDE_CODE_SAFE_MODE", process_safe_mode)
     bridge = tmp_path / "bridge"
     bridge.mkdir()
     args = augment_claude_args((), bridge_dir=bridge, workspace=workspace)

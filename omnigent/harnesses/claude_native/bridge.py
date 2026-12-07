@@ -3311,6 +3311,11 @@ def apply_claude_launch_mcp_policy(
         _write_json_file(settings_path, updated)
 
 
+def _claude_safe_mode_enabled(value: object) -> bool:
+    """Return whether a ``CLAUDE_CODE_SAFE_MODE`` value enables safe mode, as Claude reads it."""
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
 def _preaccept_settings_bypass(
     settings: dict[str, object],
     *,
@@ -3328,12 +3333,9 @@ def _preaccept_settings_bypass(
     """
     if settings.get("skipDangerousModePermissionPrompt") is True:
         return False
-    if "--safe-mode" in claude_args or env.get("CLAUDE_CODE_SAFE_MODE", "").lower() in {
-        "1",
-        "true",
-        "yes",
-        "on",
-    }:
+    if "--safe-mode" in claude_args or _claude_safe_mode_enabled(
+        env.get("CLAUDE_CODE_SAFE_MODE", "")
+    ):
         return False
     if _arg_value(tuple(claude_args), "--permission-mode"):
         return False
@@ -3375,9 +3377,9 @@ def _preaccept_settings_bypass(
         if not isinstance(payload, dict):
             return False
         settings_env = payload.get("env", {})
-        if isinstance(settings_env, dict) and str(
+        if isinstance(settings_env, dict) and _claude_safe_mode_enabled(
             settings_env.get("CLAUDE_CODE_SAFE_MODE", "")
-        ).lower() in {"1", "true", "yes", "on"}:
+        ):
             return False
         if payload.get("policyHelper") or payload.get("policyHelpers"):
             return False
