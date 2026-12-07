@@ -584,7 +584,9 @@ class WorkingCopySnapshots:
                 return
             if reruns == MAX_RERUNS:
                 # Still changing: leave it to a later request, not a slot held for as long.
+                # It ran to the end without timing out, so the timeouts in a row end too.
                 state.again = False
+                state.timeouts = 0
                 state.retry_after = self._clock() + REFRESH_AFTER_S
                 return
             reruns += 1

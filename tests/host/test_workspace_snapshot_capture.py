@@ -970,11 +970,27 @@ async def test_captures_that_time_out_back_off_until_one_finishes(
     snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
     real_capture = snapshot_capture.capture
     times_out = [True]
+    # The next captures' outcomes, before falling back to ``times_out``.
+    outcomes: list[type[BaseException] | GitError] = []
 
     async def slow(*args: object, **kwargs: object) -> object:
+        if outcomes:
+            raise outcomes.pop(0)
         if times_out[0]:
             raise GitError(GitProblem.TIMEOUT)
         return await real_capture(*args, **kwargs)  # type: ignore[arg-type]
+
+    async def wait_after(*failures: type[BaseException] | GitError) -> float:
+        """The wait set after a timeout that follows ``failures``, each its own capture."""
+        outcomes.extend(failures)
+        while True:
+            last = not outcomes
+            await _settled(snapshots, checkout, root)
+            state = snapshots._checkouts[checkout.top_level]
+            wait = state.retry_after - clock[0]
+            clock[0] = state.retry_after
+            if last:
+                return wait
 
     monkeypatch.setattr(snapshot_capture, "capture", slow)
     waits = []
@@ -994,10 +1010,16 @@ async def test_captures_that_time_out_back_off_until_one_finishes(
     state = snapshots._checkouts[checkout.top_level]
     assert state.retry_after - clock[0] == 30  # a capture that finished started the steps over
 
+    # Neither another failure nor a checkout still changing at the rerun cap is a timeout.
+    clock[0] = state.retry_after
+    assert await wait_after() == 60
+    assert await wait_after(GitError(GitProblem.FAILED)) == 30
+    assert await wait_after() == 60
+    assert await wait_after(*[HeadMoved] * (1 + snapshot_capture.MAX_RERUNS)) == 30
 
-@pytest.mark.parametrize("timeouts", [12, 1025, 10**6])
-def test_the_wait_after_any_number_of_timeouts_in_a_row_stays_at_its_cap(timeouts: int) -> None:
-    assert snapshot_capture._retry_wait(timeouts) == snapshot_capture.MAX_TIMEOUT_BACKOFF_S
+
+def test_the_wait_after_more_timeouts_than_a_float_can_double_stays_at_its_cap() -> None:
+    assert snapshot_capture._retry_wait(1025) == snapshot_capture.MAX_TIMEOUT_BACKOFF_S
 
 
 async def test_a_checkout_that_has_timed_out_for_weeks_still_waits_its_capped_backoff(
@@ -1031,7 +1053,8 @@ async def test_a_store_mid_capture_is_never_evicted_and_a_new_checkout_waits(
     for root in (first, second):
         (root / "a.txt").write_text("edited\n")
     first_checkout, second_checkout = await _discovered(first), await _discovered(second)
-    snapshots = WorkingCopySnapshots(stores, clock=lambda: 1000.0)
+    clock = [1000.0]
+    snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
     real_capture = snapshot_capture.capture
     release, first_holds_its_store = asyncio.Event(), asyncio.Event()
 
@@ -1053,3 +1076,9 @@ async def test_a_store_mid_capture_is_never_evicted_and_a_new_checkout_waits(
     await poll_until_async(lambda: not snapshots.capturing(first_checkout), timeout_s=30)
     published = snapshots.published(first_checkout)
     assert published is not None and published.commit is not None
+    # Once the first is idle, the second gets a store after its wait, the first's evicted.
+    clock[0] = snapshots._checkouts[second_checkout.top_level].retry_after
+    await _settled(snapshots, second_checkout, second)
+    admitted = snapshots.published(second_checkout)
+    assert admitted is not None and admitted.commit is not None
+    assert not stores.path_for(first_checkout.top_level).exists()
