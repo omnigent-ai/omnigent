@@ -11,7 +11,13 @@ import {
   useSensor,
   useSensors,
 } from "@dnd-kit/core";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import {
+  skipToken,
+  useInfiniteQuery,
+  useMutation,
+  useQuery,
+  useQueryClient,
+} from "@tanstack/react-query";
 import {
   AlignLeftIcon,
   FolderIcon,
@@ -26,6 +32,7 @@ import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { tabsListVariants, tabsTriggerClassName } from "@/components/ui/tabs";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
+import { useViewerId } from "@/hooks/useViewerId";
 import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
@@ -36,20 +43,24 @@ import {
   canEditBoard,
   factoryKeys,
   formatTicketCount,
+  sumTicketCounts,
   getReadState,
   getTicketSummary,
   listTickets,
   ticketGroupings,
   updateTicket,
   writeErrorMessage,
+  type TicketActions,
   type FactoryStage,
   type StageCount,
   type Ticket,
   type TicketGroup,
   type TicketReadState,
+  type TicketReadPages,
 } from "@/lib/factoryApi";
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
+import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
@@ -180,6 +191,7 @@ function FactoryProjectHome({
   composer?: ReactNode;
   overlayClearance?: string;
 }) {
+  const viewerId = useViewerId();
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId),
     queryFn: () => readFactorySettings(projectId),
@@ -227,7 +239,6 @@ function FactoryProjectHome({
   const selectedView = summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
   const teamButton = useRef<HTMLButtonElement>(null);
   const shareButton = useRef<HTMLButtonElement>(null);
-  const [teamSelection, setTeamSelection] = useState("orchestrator");
   const [rulesDialog, setRulesDialog] = useState<"stages" | "settings" | "mandate" | null>(null);
   if (
     rulesDialog !== null &&
@@ -404,129 +415,137 @@ function FactoryProjectHome({
         hidden={!mainAreaVisible}
         className={cn("relative min-h-0 min-w-0 flex-1", mainAreaVisible ? "flex" : "hidden")}
       >
-        <TicketCardRelationsProvider>
-          <FactoryTicketBoard
-            projectId={projectId}
-            projectName={projectName}
-            stages={stages}
-            initialStageId={initialStageId}
-            canEdit={canEditBoard(level)}
-            groupings={ticketGroupings(settings.data)}
-            groupingsReported={settings.data.ticket_filter_groups !== undefined}
-            searchQuery={searchQuery}
-            selectedTicketId={ticketId}
-            scrollPaused={boardHidden}
-            betaViews={
-              settings.data.beta_available === true ? (
-                <FactoryProjectSpend projectId={projectId} />
-              ) : null
-            }
-            viewNavigation={
-              settings.data.beta_available === true ? (
-                <nav
-                  aria-label="Project views"
-                  data-variant="default"
-                  className={cn(tabsListVariants(), "h-8 shrink-0")}
-                >
-                  {(
-                    [
-                      ["board", "Board", PanelsTopLeftIcon],
-                      ["summary", "Summary", AlignLeftIcon],
-                      ["rules", "Rules", ScrollTextIcon],
-                    ] as const
-                  ).map(([view, label, Icon]) => (
-                    <Link
-                      key={view}
-                      to={viewHref(view)}
-                      aria-current={selectedView === view ? "page" : undefined}
-                      data-active={selectedView === view ? "" : undefined}
-                      className={tabsTriggerClassName("gap-1.5 px-3")}
-                      onClick={() => useProjectComposerStore.getState().setOpen(false)}
-                    >
-                      <Icon className="size-3.5" aria-hidden="true" />
-                      {label}
-                    </Link>
-                  ))}
-                </nav>
-              ) : null
-            }
-            summaryOpen={summaryOpen}
-            rulesOpen={rulesOpen}
-            rulesView={
-              settings.data.beta_available === true ? (
-                <FactoryProjectRules
+        <CardStatusProvider
+          projectId={projectId}
+          enabled={settings.data.beta_available === true}
+          visible={!boardHidden}
+        >
+          <TicketCardRelationsProvider>
+            <FactoryTicketBoard
+              projectId={projectId}
+              projectName={projectName}
+              viewerId={viewerId}
+              actionFiltersSupported={
+                settings.data.ticket_action_filters?.unknown_counts === true &&
+                ["you", "input"].every((needs) =>
+                  settings.data!.ticket_action_filters!.needs.includes(needs),
+                )
+              }
+              stages={stages}
+              initialStageId={initialStageId}
+              canEdit={canEditBoard(level)}
+              groupings={ticketGroupings(settings.data)}
+              groupingsReported={settings.data.ticket_filter_groups !== undefined}
+              searchQuery={searchQuery}
+              selectedTicketId={ticketId}
+              scrollPaused={boardHidden}
+              betaViews={
+                settings.data.beta_available === true ? (
+                  <FactoryProjectSpend projectId={projectId} />
+                ) : null
+              }
+              viewNavigation={
+                settings.data.beta_available === true ? (
+                  <nav
+                    aria-label="Project views"
+                    data-variant="default"
+                    className={cn(tabsListVariants(), "h-8 shrink-0")}
+                  >
+                    {(
+                      [
+                        ["board", "Board", PanelsTopLeftIcon],
+                        ["summary", "Summary", AlignLeftIcon],
+                        ["rules", "Rules", ScrollTextIcon],
+                      ] as const
+                    ).map(([view, label, Icon]) => (
+                      <Link
+                        key={view}
+                        to={viewHref(view)}
+                        aria-current={selectedView === view ? "page" : undefined}
+                        data-active={selectedView === view ? "" : undefined}
+                        className={tabsTriggerClassName("gap-1.5 px-3")}
+                        onClick={() => useProjectComposerStore.getState().setOpen(false)}
+                      >
+                        <Icon className="size-3.5" aria-hidden="true" />
+                        {label}
+                      </Link>
+                    ))}
+                  </nav>
+                ) : null
+              }
+              summaryOpen={summaryOpen}
+              rulesOpen={rulesOpen}
+              rulesView={
+                settings.data.beta_available === true ? (
+                  <FactoryProjectRules
+                    projectId={projectId}
+                    active={rulesOpen && mainAreaVisible}
+                    settings={settings.data}
+                    owner={owner}
+                    onTeam={() => teamButton.current?.click()}
+                    onMandate={() => setRulesDialog("mandate")}
+                    onShare={() => shareButton.current?.click()}
+                    onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
+                    onSettings={owner ? () => setRulesDialog("settings") : undefined}
+                  />
+                ) : null
+              }
+              summaryView={
+                settings.data.beta_available === true ? (
+                  <FactoryProjectSummary
+                    key={projectId}
+                    projectId={projectId}
+                    permissionLevel={level}
+                    owner={owner}
+                    active={summaryOpen && mainAreaVisible}
+                  />
+                ) : null
+              }
+              teamButton={
+                <FactoryTeamButton
+                  buttonRef={teamButton}
                   projectId={projectId}
-                  active={rulesOpen && mainAreaVisible}
-                  settings={settings.data}
-                  owner={owner}
-                  onTeam={() => {
-                    setTeamSelection("orchestrator");
-                    teamButton.current?.click();
+                  projectName={projectName}
+                  access={teamAccess(owner, level)}
+                  betaAvailable={settings.data.beta_available === true}
+                />
+              }
+              filesButton={
+                <Button
+                  ref={filesButton}
+                  size="sm"
+                  variant={filesOpen ? "secondary" : "outline"}
+                  aria-expanded={filesOpen}
+                  aria-controls={filesOpen ? `factory-project-files-${projectId}` : undefined}
+                  onClick={() => {
+                    if (filesOpen) closeFiles();
+                    else {
+                      const next = new URLSearchParams(searchParams);
+                      next.set("view", "files");
+                      next.delete(PROJECT_PANEL_TICKET_PARAM);
+                      next.delete(PROJECT_PANEL_CHAT_PARAM);
+                      useProjectComposerStore.getState().setOpen(false);
+                      replaceSearchParams(next);
+                    }
                   }}
-                  onMandate={() => setRulesDialog("mandate")}
-                  onShare={() => shareButton.current?.click()}
-                  onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
-                  onSettings={owner ? () => setRulesDialog("settings") : undefined}
-                />
-              ) : null
-            }
-            summaryView={
-              settings.data.beta_available === true ? (
-                <FactoryProjectSummary
-                  key={projectId}
+                >
+                  <FolderIcon className="size-4" />
+                  Files
+                </Button>
+              }
+              shareButton={
+                <FactoryShareButton
+                  buttonRef={shareButton}
                   projectId={projectId}
-                  permissionLevel={level}
+                  projectName={projectName}
                   owner={owner}
-                  active={summaryOpen && mainAreaVisible}
+                  level={level}
                 />
-              ) : null
-            }
-            teamButton={
-              <FactoryTeamButton
-                buttonRef={teamButton}
-                initialSelection={teamSelection}
-                onClosed={() => setTeamSelection("orchestrator")}
-                projectId={projectId}
-                projectName={projectName}
-                access={teamAccess(owner, level)}
-                betaAvailable={settings.data.beta_available === true}
-              />
-            }
-            filesButton={
-              <Button
-                ref={filesButton}
-                size="sm"
-                variant={filesOpen ? "secondary" : "outline"}
-                aria-expanded={filesOpen}
-                aria-controls={filesOpen ? `factory-project-files-${projectId}` : undefined}
-                onClick={() => {
-                  if (filesOpen) closeFiles();
-                  else {
-                    const next = new URLSearchParams(searchParams);
-                    next.set("view", "files");
-                    next.delete(PROJECT_PANEL_TICKET_PARAM);
-                    next.delete(PROJECT_PANEL_CHAT_PARAM);
-                    useProjectComposerStore.getState().setOpen(false);
-                    replaceSearchParams(next);
-                  }
-                }}
-              >
-                <FolderIcon className="size-4" />
-                Files
-              </Button>
-            }
-            shareButton={
-              <FactoryShareButton
-                buttonRef={shareButton}
-                projectId={projectId}
-                projectName={projectName}
-                owner={owner}
-                level={level}
-              />
-            }
-            overlayClearance={overlayClearance}
-          />
-        </TicketCardRelationsProvider>
+              }
+              overlayClearance={overlayClearance}
+            />
+          </TicketCardRelationsProvider>
+        </CardStatusProvider>
         {composer}
       </div>
       {ticketId !== null && (
@@ -647,7 +666,7 @@ function FactoryProjectHome({
 /** How long after a drop a card's click is ignored, so the drop doesn't also open it. */
 const DRAG_CLICK_SUPPRESS_MS = 250;
 
-function FactoryTicketBoard({
+export function FactoryTicketBoard({
   teamButton,
   filesButton,
   shareButton,
@@ -664,6 +683,8 @@ function FactoryTicketBoard({
   canEdit,
   groupings,
   groupingsReported,
+  actionFiltersSupported = false,
+  viewerId = null,
   searchQuery,
   selectedTicketId,
   scrollPaused,
@@ -682,6 +703,8 @@ function FactoryTicketBoard({
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
   groupingsReported: boolean;
+  actionFiltersSupported?: boolean;
+  viewerId?: string | null;
   betaViews: ReactNode;
   viewNavigation: ReactNode;
   summaryOpen: boolean;
@@ -694,6 +717,16 @@ function FactoryTicketBoard({
   overlayClearance?: string;
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
+  const [chosenActions, setChosenActions] = useState<TicketActions>({});
+  const [yours, setYours] = useState(false);
+  const ownerSupported = groupings.includes("owner");
+  const yoursActive = yours && ownerSupported;
+  const actionsAvailable = actionFiltersSupported && viewerId !== null;
+  const actions: TicketActions = actionsAvailable
+    ? { ...chosenActions, owner: yoursActive ? (viewerId ?? undefined) : undefined }
+    : {};
+  const viewKey = factoryKeys.boardView(projectId, viewerId, actions);
+  const viewId = JSON.stringify(viewKey);
   const [chosenGroup, setChosenGroup] = useState<TicketGroup | null>(null);
   // A grouping the server says it no longer offers is dropped, so it doesn't come back by
   // itself; settings without the list (an older replica, say) only hide it meanwhile.
@@ -701,8 +734,15 @@ function FactoryTicketBoard({
   if (chosenGroup !== null && !offered && groupingsReported) setChosenGroup(null);
   const group = offered ? chosenGroup : null;
   const summary = useQuery({
-    queryKey: [...factoryKeys.board(projectId), "summary"],
-    queryFn: () => getTicketSummary(projectId),
+    queryKey: [...viewKey, "summary", actionFiltersSupported ? searchTerm : ""],
+    queryFn: ({ signal }) =>
+      getTicketSummary(
+        projectId,
+        actions,
+        actionFiltersSupported && searchTerm ? searchTerm : undefined,
+        signal,
+      ),
+    gcTime: 0,
   });
   const counts = new Map((summary.data?.stages ?? []).map((stage) => [stage.id, stage]));
   // Several end stages fold into one Finished strip; one end stage is an ordinary lane.
@@ -752,8 +792,10 @@ function FactoryTicketBoard({
   // A drag keeps the lanes as they were when it started; the end lanes it unfolds show
   // as strips, which take drops, so no open lane collapses mid-drag.
   const [dragLayout, setDragLayout] = useState<ReadonlySet<string> | null>(null);
+  const dragScope = useRef(viewId);
   useLayoutEffect(() => {
-    if (searchTerm === "") return;
+    if (searchTerm === "" && dragScope.current === viewId) return;
+    dragScope.current = viewId;
     if (pendingDrag.current || activeTicket.current !== null) {
       // dnd-kit checks code and detaches the orphaned sensor before the next pointer event.
       document.dispatchEvent(new KeyboardEvent("keydown", { code: "Escape" }));
@@ -762,7 +804,7 @@ function FactoryTicketBoard({
     activeTicket.current = null;
     setDragged(null);
     setDragLayout(null);
-  }, [searchTerm]);
+  }, [searchTerm, viewId]);
   const collapsed = dragLayout ?? fitted;
   // Collapsing or opening a lane swaps its control, so focus follows to the new one.
   const refocusLane = useRef<string | null>(null);
@@ -792,6 +834,38 @@ function FactoryTicketBoard({
     <div className="flex shrink-0 flex-wrap items-center gap-3 px-4 pb-3">
       {viewNavigation}
       {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
+      {!summaryOpen && !rulesOpen && actionsAvailable && (
+        <div role="group" aria-label="Filter tickets" className="flex flex-wrap gap-1">
+          {(["you", "input"] as const).map((needs) => (
+            <Button
+              key={needs}
+              size="sm"
+              variant={actions.needs === needs ? "secondary" : "ghost"}
+              aria-pressed={actions.needs === needs}
+              disabled={needs === "you" && viewerId === null}
+              onClick={() =>
+                setChosenActions((current) => ({
+                  ...current,
+                  needs: current.needs === needs ? undefined : needs,
+                }))
+              }
+            >
+              {needs === "you" ? "Needs you" : "Needs input"}
+            </Button>
+          ))}
+          {ownerSupported && (
+            <Button
+              size="sm"
+              variant={yours ? "secondary" : "ghost"}
+              aria-pressed={yours}
+              disabled={viewerId === null}
+              onClick={() => setYours((current) => !current)}
+            >
+              Yours
+            </Button>
+          )}
+        </div>
+      )}
       {!summaryOpen && !rulesOpen && searchTerm === "" && groupings.length > 0 && (
         <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
       )}
@@ -810,6 +884,7 @@ function FactoryTicketBoard({
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
       {toolbar}
       <div
+        key={viewId}
         hidden={summaryOpen || rulesOpen}
         className={summaryOpen || rulesOpen ? "hidden" : "flex min-h-0 flex-1 flex-col"}
       >
@@ -832,6 +907,8 @@ function FactoryTicketBoard({
         <div ref={fold.scope} className="flex min-h-0 min-w-0 flex-1 flex-col">
           <FactoryTicketGroups
             key={group}
+            actions={actions}
+            viewerId={viewerId}
             projectId={projectId}
             projectName={projectName}
             // Folded end stages get no column, so their cells aren't mounted and read nothing.
@@ -860,6 +937,14 @@ function FactoryTicketBoard({
       return (
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
           <FactoryTicketSearchResults
+            actions={actions}
+            viewerId={viewerId}
+            count={
+              actionFiltersSupported && summary.data
+                ? sumTicketCounts(summary.data.stages)
+                : undefined
+            }
+            serverTotals={actionFiltersSupported}
             projectId={projectId}
             query={searchTerm}
             stages={stages}
@@ -938,6 +1023,8 @@ function FactoryTicketBoard({
                   const stage = stages.find((candidate) => candidate.id === laneId)!;
                   return (
                     <TicketLane
+                      actions={actions}
+                      viewerId={viewerId}
                       inTab
                       scrollPaused={scrollPaused}
                       projectId={projectId}
@@ -958,6 +1045,8 @@ function FactoryTicketBoard({
                 const cancelled = stageOutcome(stages, stage) === "cancelled";
                 return (
                   <TicketLane
+                    actions={actions}
+                    viewerId={viewerId}
                     key={stage.id}
                     scrollPaused={scrollPaused}
                     projectId={projectId}
@@ -1035,6 +1124,8 @@ function FinishedStrip({
 }
 
 function TicketLane({
+  actions,
+  viewerId,
   projectId,
   stage,
   countLabel,
@@ -1052,6 +1143,8 @@ function TicketLane({
   selectedTicketId,
   overlayClearance,
 }: {
+  actions: TicketActions;
+  viewerId: string | null;
   projectId: string;
   stage: FactoryStage;
   countLabel: string | undefined;
@@ -1074,14 +1167,32 @@ function TicketLane({
   selectedTicketId: string | null;
   overlayClearance?: string;
 }) {
+  const queryClient = useQueryClient();
+  const readKey = [...factoryKeys.boardReadState(projectId, viewerId), stage.id];
+  // Keep the small marker snapshots through view switches, with normal inactive retention.
+  // Ticket pages still expire immediately so their cursors and cards always restart.
+  useQuery<TicketReadPages>({ queryKey: readKey, queryFn: skipToken });
   const lane = useInfiniteQuery({
-    queryKey: [...factoryKeys.board(projectId), "lane", stage.id],
-    queryFn: async ({ pageParam }): Promise<LanePage> => {
+    queryKey: [...factoryKeys.boardView(projectId, viewerId, actions), "lane", stage.id],
+    gcTime: 0,
+    queryFn: async ({ pageParam, signal }): Promise<LanePage> => {
       // Both read the same page of the stage, so each card gets its read marker.
       const [tickets, reads] = await Promise.all([
-        listTickets(projectId, stage.id, pageParam),
-        getReadState(projectId, stage.id, pageParam).catch(() => ({ data: [], next_cursor: null })),
+        listTickets(projectId, stage.id, pageParam, actions, signal),
+        actions.needs || actions.owner !== undefined
+          ? Promise.resolve({ data: [], next_cursor: null })
+          : getReadState(projectId, stage.id, pageParam).catch(() => ({
+              data: [],
+              next_cursor: null,
+            })),
       ]);
+      signal.throwIfAborted();
+      if (reads.data.length > 0) {
+        queryClient.setQueryData<TicketReadPages>(readKey, (previous) => ({
+          ...previous,
+          [JSON.stringify(pageParam)]: reads.data,
+        }));
+      }
       return {
         tickets: tickets.data,
         readState: reads.data,

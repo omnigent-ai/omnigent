@@ -143,6 +143,7 @@ from omnigent.host.frames import (
     HostStoreSecretFrame,
     HostStoreSecretResultFrame,
     HostWorkspaceCallFrame,
+    HostWorkspaceCancelFrame,
     ImportSessionChunkingUnsupportedError,
     decode_host_frame,
     encode_host_frame,
@@ -973,6 +974,12 @@ async def _close_working_copy_snapshots() -> None:
         _logger.warning("Couldn't remove the working-copy snapshot stores", exc_info=True)
 
 
+def _log_capability_discovery_failure(task: asyncio.Task[None]) -> None:
+    """Log an unexpected startup discovery error; the next connection retries it."""
+    if not task.cancelled() and (error := task.exception()) is not None:
+        _logger.error("Host startup capability discovery failed", exc_info=error)
+
+
 class HostConnectError(Exception):
     """A non-retryable failure while opening the host tunnel.
 
@@ -1398,6 +1405,8 @@ class HostProcess:
         # to OMNIGENT_USER_ID so host/runner debug-log rows carry it. None until
         # resolved, or on a single-user server / managed host where it is absent.
         self._owner_user_id: str | None = None
+        # Background owner lookup; a launch waits for it so its runner is attributed.
+        self._owner_lookup_task: asyncio.Task[None] | None = None
         # The fronting Databricks workspace id for this server, published to
         # DATABRICKS_WORKSPACE_ID for the host's own debug-log rows and injected
         # into every runner this host spawns; None on a non-Databricks server.
@@ -1523,6 +1532,9 @@ class HostProcess:
         # Strong refs to in-flight frame tasks (create_task results are
         # otherwise GC-able); each discards itself on completion.
         self._frame_tasks: set[asyncio.Task[None]] = set()
+        # Workspace calls in progress, by tunnel connection and request id, so the server can
+        # stop a streaming read whose caller left.
+        self._workspace_calls: dict[tuple[int, str], tuple[str, asyncio.Task[object]]] = {}
         # Background watcher that force-drops a stale tunnel on wake from system
         # suspend (laptop sleep) so the reconnect loop reattaches at once
         # instead of waiting out the ~90s keepalive timeout. See run() /
@@ -2271,6 +2283,8 @@ class HostProcess:
         # The runner is 1:1 with this host's owner (cross-owner co-location is
         # rejected server-side), so hand it our resolved owner for user_id
         # attribution of runner-level log records.
+        if (owner_lookup := self._owner_lookup_task) is not None and not owner_lookup.done():
+            await asyncio.wait({owner_lookup})
         if self._owner_user_id:
             env[USER_ID_ENV_VAR] = self._owner_user_id
         # The workspace id is resolved from the same server URL the runner dials,
@@ -5161,6 +5175,7 @@ class HostProcess:
                 self._initialize_capabilities(),
                 name="host-capability-discovery",
             )
+            self._capability_init_task.add_done_callback(_log_capability_discovery_failure)
 
     async def _lifecycle_monitor_loop(self) -> None:
         """Self-terminate once this daemon no longer owns its registry record.
@@ -5502,6 +5517,11 @@ class HostProcess:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await self._capability_init_task
                 self._capability_init_task = None
+            if self._owner_lookup_task is not None:
+                self._owner_lookup_task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await self._owner_lookup_task
+                self._owner_lookup_task = None
             if self._zygote_prestart_task is not None:
                 self._zygote_prestart_task.cancel()
                 with contextlib.suppress(asyncio.CancelledError, Exception):
@@ -5692,7 +5712,7 @@ class HostProcess:
         disconnect_error: BaseException | None = None
         try:
             async with diagnostics.monitoring(report_diagnostics, connection_id=connection_id):
-                await self._ensure_owner_user_id(headers=headers)
+                self._start_owner_lookup(headers)
                 _logger.info(
                     "Host tunnel connected",
                     extra=debug_event(
@@ -5766,6 +5786,15 @@ class HostProcess:
             # ``async with`` this replaced; the manual enter is only so the
             # upgrade-time exception can be classified above.
             await ws_cm.__aexit__(*sys.exc_info())
+
+    def _start_owner_lookup(self, headers: dict[str, str]) -> None:
+        """Resolve the owner off the registration path; one lookup is shared across reconnects."""
+        if self._owner_user_id is not None:
+            return
+        if self._owner_lookup_task is None or self._owner_lookup_task.done():
+            self._owner_lookup_task = asyncio.create_task(
+                self._ensure_owner_user_id(headers=headers), name="host-owner-lookup"
+            )
 
     async def _ensure_owner_user_id(self, *, headers: dict[str, str] | None = None) -> None:
         """Resolve this host's owning user once and publish it for attribution.
@@ -5914,10 +5943,12 @@ class HostProcess:
     async def _serve_frames(
         self, ws: websockets.asyncio.client.ClientConnection, *, connection_id: str | None = None
     ) -> None:
-        """Wait for bounded startup discovery, register, then service the connection."""
+        """Register at once, then service the connection.
+
+        Startup capability discovery keeps running in the background; the
+        readiness loop publishes its result as soon as it finishes.
+        """
         self._start_capability_discovery()
-        if self._capability_init_task is not None:
-            await asyncio.shield(self._capability_init_task)
         _tel_opt_out = False
         try:
             from omnigent.telemetry.client import is_disabled as _tel_disabled
@@ -5961,7 +5992,11 @@ class HostProcess:
         # the server is offline. Successful or in-flight work is retained.
         self._ensure_model_options_prewarm()
         self._ws = ws
-        readiness_task = asyncio.create_task(self._harness_readiness_loop(ws))
+        readiness_task = asyncio.create_task(
+            self._harness_readiness_loop(
+                ws, published=(hello.configured_harnesses, hello.gateway_inference)
+            )
+        )
         recovery_task = asyncio.create_task(self._session_recovery_loop(ws))
         credential_probe_task = asyncio.create_task(self._credential_probe_loop())
         try:
@@ -6037,21 +6072,40 @@ class HostProcess:
     async def _harness_readiness_loop(
         self,
         ws: websockets.asyncio.client.ClientConnection,
+        *,
+        published: tuple[dict[str, HarnessAvailability] | None, dict[str, bool] | None]
+        | None = None,
     ) -> None:
-        """Refresh advisory capabilities without endangering the tunnel."""
-        published_configured = self._configured_harnesses
-        published_gateway = self._gateway_inference
+        """Refresh advisory capabilities without endangering the tunnel.
+
+        :param published: Readiness and gateway backing the hello already
+            reported; defaults to the current snapshot.
+        """
+        published_configured, published_gateway = (
+            published
+            if published is not None
+            else (self._configured_harnesses, self._gateway_inference)
+        )
         loop = asyncio.get_running_loop()
         next_quick = loop.time() + HARNESS_READINESS_REFRESH_INTERVAL_S
         next_full = loop.time() + HARNESS_READINESS_FULL_REFRESH_INTERVAL_S
+        # Publish startup discovery as soon as it lands rather than on the next tick.
+        startup_task = self._capability_init_task
         while True:
-            await asyncio.sleep(max(0.0, min(next_quick, next_full) - loop.time()))
+            publish_startup = False
+            if startup_task is not None:
+                # Also covers discovery that finished while the hello was sent.
+                publish_startup = True
+                await asyncio.wait({startup_task})
+            else:
+                await asyncio.sleep(max(0.0, min(next_quick, next_full) - loop.time()))
+            startup_task = None
             now = loop.time()
             generation = self._capability_generation
             configured = self._configured_harnesses
             gateway = self._gateway_inference
-            refresh_full = configured is None or now >= next_full
-            if now >= next_quick:
+            refresh_full = not publish_startup and (configured is None or now >= next_full)
+            if not publish_startup and now >= next_quick:
                 next_quick = now + HARNESS_READINESS_REFRESH_INTERVAL_S
                 if not refresh_full and configured is not None:
                     try:
@@ -6072,6 +6126,8 @@ class HostProcess:
                     self._replace_capabilities(new_configured, new_gateway)
             configured = self._configured_harnesses
             gateway = self._gateway_inference
+            # Gateway backing without readiness waits: the readiness frame needs
+            # readiness, which the next refresh or the next hello supplies.
             if configured is not None and (
                 configured != published_configured or gateway != published_gateway
             ):
@@ -6103,6 +6159,44 @@ class HostProcess:
             return
         if isinstance(frame, HostConnectionErrorFrame):
             self._raise_connection_error(frame)
+
+    async def _serve_workspace_call(
+        self, ws: websockets.asyncio.client.ClientConnection, frame: HostWorkspaceCallFrame
+    ) -> None:
+        """Answer a workspace call, kept findable by its request id until it ends."""
+        from omnigent.host.workspace_service import serve_tunnel_call
+
+        key = (id(ws), frame.request_id)
+        task = asyncio.current_task()
+        if task is not None:
+            self._workspace_calls[key] = (frame.method, task)
+        try:
+            # Closed on cancel too, so a stopped read releases what it holds.
+            async with contextlib.aclosing(
+                serve_tunnel_call(self._workspace_reader, frame)
+            ) as replies:
+                # Reply per message so a long ReadFile stays within the per-reply timeout.
+                async for reply in replies:
+                    await self._send_text(ws, self._encode_frame(reply))
+        finally:
+            if self._workspace_calls.get(key, (None, None))[1] is task:
+                del self._workspace_calls[key]
+
+    def _cancel_workspace_call(
+        self, ws: websockets.asyncio.client.ClientConnection, frame: HostWorkspaceCancelFrame
+    ) -> None:
+        """Stop a streaming read whose caller left; anything else runs on to its end."""
+        from omnigent.host.workspace_methods import CANCELLABLE_STREAMS
+
+        call = self._workspace_calls.get((id(ws), frame.request_id))
+        if call is None:
+            _logger.debug("No workspace call %s to cancel", frame.request_id)
+            return
+        method, task = call
+        if method not in CANCELLABLE_STREAMS:
+            _logger.debug("Workspace call %s (%s) can't be cancelled", frame.request_id, method)
+            return
+        task.cancel()
 
     def _start_frame_task(self, ws: websockets.asyncio.client.ClientConnection, raw: str) -> None:
         """Handle one inbound frame on its own task, off the receive loop.
@@ -6374,11 +6468,9 @@ class HostProcess:
         elif isinstance(frame, HostListWorktreesFrame):
             await self._send_text(ws, self._encode_frame(await self._handle_list_worktrees(frame)))
         elif isinstance(frame, HostWorkspaceCallFrame):
-            from omnigent.host.workspace_service import serve_tunnel_call
-
-            # Reply per message so a long ReadFile stays within the server's per-reply timeout.
-            async for reply in serve_tunnel_call(self._workspace_reader, frame):
-                await self._send_text(ws, self._encode_frame(reply))
+            await self._serve_workspace_call(ws, frame)
+        elif isinstance(frame, HostWorkspaceCancelFrame):
+            self._cancel_workspace_call(ws, frame)
         elif isinstance(frame, HostFsRequestFrame):
             # Git status and directory walks can block, so run the read
             # off the event loop and reply when it completes.

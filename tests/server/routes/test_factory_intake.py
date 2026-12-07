@@ -186,9 +186,23 @@ async def test_cross_board_intake_contract(
         elif gate in {"target-off", "source-off"}:
             counted = [sql for sql in statements if not sql.startswith("PRAGMA")]
             assert counted
-            assert all(
-                re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql) == ["projects"] for sql in counted
-            ), counted
+            if transport == "mcp" and gate == "target-off":
+                # Authorize the runner before revealing target existence or Factory opt-in.
+                allowed = {
+                    "projects",
+                    "conversations",
+                    "omnigent_conversation_metadata",
+                    "conversation_labels",
+                    "session_permissions",
+                    "users",
+                }
+                assert all(
+                    set(re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql)) <= allowed for sql in counted
+                ), counted
+            else:
+                assert all(
+                    re.findall(r"\b(?:FROM|JOIN)\s+(\w+)", sql) == ["projects"] for sql in counted
+                ), counted
             assert "beta" not in board.factory._stores
         assert _state(board) == before
         return

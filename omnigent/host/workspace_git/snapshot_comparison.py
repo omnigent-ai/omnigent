@@ -67,7 +67,7 @@ async def snapshot_changes(
             raise
         # The user's gc pruned an object the snapshot shares: committed changes for now,
         # which read as pending, never as finished, while a capture starts again.
-        manager.mark_stale(repository)
+        manager.mark_objects_missing(repository)
         manager.latest(repository, workspace)
         message = SnapshotMessage(capturing=manager.capturing(repository))
         changes = await list_revision_changes(

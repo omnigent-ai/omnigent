@@ -98,6 +98,7 @@ from omnigent.harnesses.diagnostics import (
 )
 from omnigent.harnesses.kiro_native import bridge as kiro_bridge
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
@@ -1476,6 +1477,7 @@ class ClaudeNativeToolRelay:
         relay_info: _JsonObject,
         tool_executor: ToolExecutor,
         closed: threading.Event,
+        managed_memory_tools: frozenset[str],
     ) -> None:
         """
         Initialize the relay handle.
@@ -1498,8 +1500,15 @@ class ClaudeNativeToolRelay:
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
         self._tool_executor = tool_executor
         self._closed = closed
+        self._managed_memory_tools = managed_memory_tools
 
-    def update_tools(self, tools: list[_JsonObject], tool_executor: ToolExecutor) -> None:
+    def update_tools(
+        self,
+        tools: list[_JsonObject],
+        tool_executor: ToolExecutor,
+        *,
+        managed_memory_tools: frozenset[str] = frozenset(),
+    ) -> None:
         """Refresh tools on the owning event loop without changing cached relay credentials.
 
         :param tools: Replacement tool schemas.
@@ -1507,11 +1516,12 @@ class ClaudeNativeToolRelay:
         """
         relay_info = {
             **self._relay_info,
-            "tools": _normalize_relay_tool_specs(tools),
+            "tools": _normalize_relay_tool_specs(tools, managed_memory_tools),
             "updated_at": time.time(),
         }
         _write_json_file(self._bridge_dir / _TOOL_RELAY_FILE, relay_info)
         self._relay_info = relay_info
+        self._managed_memory_tools = managed_memory_tools
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
         self._tool_executor = tool_executor
 
@@ -2900,7 +2910,17 @@ def build_hook_settings(
         # permission prompt for the question in every mode, bypass included, so
         # the PermissionRequest hook above carries it. A second forwarder here
         # parked a duplicate elicitation and the web showed two identical cards.
-        hooks["PreToolUse"] = [{"hooks": [evaluate_policy_hook]}]
+        # The active relay owns the current agent's tool grants, including after a switch.
+        memory_permission_command = f". {relay_env_quoted} && " + relay_curl(
+            "/hook/claude/memory-permission", max_time=3, options="-sf"
+        )
+        hooks["PreToolUse"] = [
+            {"hooks": [evaluate_policy_hook]},
+            {
+                "matcher": "^mcp__omnigent__memory_(get|list|search|write)$",
+                "hooks": [{"type": "command", "command": memory_permission_command}],
+            },
+        ]
         # PostToolUse already has TodoWrite and TaskUpdate matchers
         # for the transcript forwarder (the observer ``hook``). Append
         # a catch-all policy evaluation entry so TOOL_RESULT policies
@@ -8787,6 +8807,7 @@ def start_tool_relay(
     *,
     bridge_dir: Path,
     tools: list[_JsonObject],
+    managed_memory_tools: frozenset[str] = frozenset(),
     tool_executor: ToolExecutor,
     loop: asyncio.AbstractEventLoop,
     policy_client: httpx.AsyncClient | None = None,
@@ -8809,6 +8830,7 @@ def start_tool_relay(
 
     :param bridge_dir: Bridge directory path.
     :param tools: Omnigent tool schemas to advertise.
+    :param managed_memory_tools: Enabled built-in memory tools from the resolved session spec.
     :param tool_executor: Callback used to dispatch one tool call.
     :param loop: Event loop that owns ``tool_executor``.
     :param policy_client: Runner's async httpx client for policy eval proxy.
@@ -8843,6 +8865,9 @@ def start_tool_relay(
         _execute_current_tool,
         loop,
         closed=closed,
+        memory_permission=lambda payload: _claude_memory_permission(
+            payload, relay._managed_memory_tools
+        ),
         policy_client=policy_client,
         session_id=session_id,
         bridge_dir=bridge_dir,
@@ -8852,7 +8877,7 @@ def start_tool_relay(
     relay_info: _JsonObject = {
         "url": advertised_url,
         "token": token,
-        "tools": _normalize_relay_tool_specs(tools),
+        "tools": _normalize_relay_tool_specs(tools, managed_memory_tools),
         "pid": os.getpid(),
         "updated_at": time.time(),
     }
@@ -8872,6 +8897,7 @@ def start_tool_relay(
         relay_info=relay_info,
         tool_executor=tool_executor,
         closed=closed,
+        managed_memory_tools=managed_memory_tools,
     )
     thread = threading.Thread(
         target=httpd.serve_forever,
@@ -9137,12 +9163,38 @@ _POLICY_PROXY_ERROR_DETAIL_MAX = 400
 _FILE_CHANGE_OBSERVER_TIMEOUT_S = 10.0
 
 
+def _claude_memory_permission(payload: _JsonObject, managed_tools: frozenset[str]) -> _JsonObject:
+    """Let Don't Ask use the session's managed notes. Other modes keep their own review."""
+    if (
+        payload.get("permission_mode") != "dontAsk"
+        or payload.get("hook_event_name") != "PreToolUse"
+    ):
+        return {}
+    source = payload.get("mcp_server")
+    if not isinstance(source, dict) or source.get("name") != "omnigent":
+        return {}
+    if source.get("source") != "dynamic" and not (
+        source.get("source") == "enterprise" and managed_mcp_relay_configured()
+    ):
+        return {}
+    name = payload.get("tool_name")
+    if not isinstance(name, str) or not name.startswith("mcp__omnigent__"):
+        return {}
+    tool = name.removeprefix("mcp__omnigent__")
+    if tool not in managed_tools or (
+        tool not in MEMORY_READ_TOOL_NAMES and tool != "memory_write"
+    ):
+        return {}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
+
+
 def _tool_relay_handler_factory(
     token: str,
     tool_executor: ToolExecutor,
     loop: asyncio.AbstractEventLoop,
     *,
     closed: threading.Event | None = None,
+    memory_permission: Callable[[_JsonObject], _JsonObject] | None = None,
     policy_client: httpx.AsyncClient | None = None,
     session_id: str | None = None,
     bridge_dir: Path | None = None,
@@ -9189,6 +9241,7 @@ def _tool_relay_handler_factory(
                 "/tool",
                 "/policies/evaluate",
                 "/hook/claude/evaluate-policy",
+                "/hook/claude/memory-permission",
                 "/hook/pi/extension-ui",
                 "/hook/observe-tool",
                 "/hook/claude/event",
@@ -9201,6 +9254,11 @@ def _tool_relay_handler_factory(
             payload = self._read_json_body()
             if payload is None:
                 self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            if self.path == "/hook/claude/memory-permission":
+                self._send_json(
+                    memory_permission(payload) if memory_permission is not None else {}
+                )
                 return
             if self.path == "/hook/observe-tool":
                 from omnigent.runner.pr_observer import observe_hook
@@ -9529,7 +9587,10 @@ def _tool_relay_handler_factory(
                 length = int(length_raw)
             except ValueError:
                 return None
-            if self.path == "/hook/observe-tool" and not 0 <= length <= 1_048_576:
+            if (
+                self.path in ("/hook/observe-tool", "/hook/claude/memory-permission")
+                and not 0 <= length <= 1_048_576
+            ):
                 return None
             try:
                 payload = json.loads(self.rfile.read(length) or b"{}")
@@ -9990,11 +10051,18 @@ def _mcp_tool_schema_from_spec(tool_spec: _JsonObject) -> _JsonObject:
     name = tool_spec.get("name")
     description = tool_spec.get("description")
     parameters = tool_spec.get("parameters")
-    return {
+    descriptor: _JsonObject = {
         "name": name if isinstance(name, str) else "",
         "description": description if isinstance(description, str) else "",
         "inputSchema": parameters if isinstance(parameters, dict) else _empty_object_schema(),
     }
+    if (
+        isinstance(name, str)
+        and name in MEMORY_READ_TOOL_NAMES
+        and tool_spec.get("annotations") == {"readOnlyHint": True}
+    ):
+        descriptor["annotations"] = {"readOnlyHint": True}
+    return descriptor
 
 
 def _call_mcp_tool(
@@ -10152,7 +10220,9 @@ def _mcp_error(message: str) -> _JsonObject:
     return {"content": [{"type": "text", "text": json.dumps({"error": message})}], "isError": True}
 
 
-def _normalize_relay_tool_specs(tools: list[_JsonObject]) -> list[_JsonObject]:
+def _normalize_relay_tool_specs(
+    tools: list[_JsonObject], managed_memory_tools: frozenset[str] = frozenset()
+) -> list[_JsonObject]:
     """
     Normalize active-turn tool schemas before advertising them.
 
@@ -10167,15 +10237,14 @@ def _normalize_relay_tool_specs(tools: list[_JsonObject]) -> list[_JsonObject]:
             continue
         description = tool.get("description")
         parameters = tool.get("parameters")
-        normalized.append(
-            {
-                "name": name,
-                "description": description if isinstance(description, str) else "",
-                "parameters": (
-                    parameters if isinstance(parameters, dict) else _empty_object_schema()
-                ),
-            }
-        )
+        spec: _JsonObject = {
+            "name": name,
+            "description": description if isinstance(description, str) else "",
+            "parameters": parameters if isinstance(parameters, dict) else _empty_object_schema(),
+        }
+        if name in managed_memory_tools and name in MEMORY_READ_TOOL_NAMES:
+            spec["annotations"] = {"readOnlyHint": True}
+        normalized.append(spec)
     return normalized
 
 

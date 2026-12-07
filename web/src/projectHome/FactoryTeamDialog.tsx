@@ -136,8 +136,6 @@ export function FactoryTeamButton({
   access,
   betaAvailable = false,
   buttonRef,
-  initialSelection,
-  onClosed,
 }: {
   projectId: string;
   projectName: string;
@@ -145,8 +143,6 @@ export function FactoryTeamButton({
   /** Whether the project's beta features, such as role KPIs, are available. */
   betaAvailable?: boolean;
   buttonRef?: Ref<HTMLButtonElement>;
-  initialSelection?: string;
-  onClosed?: () => void;
 }) {
   const [open, setOpen] = useState(false);
   return (
@@ -160,11 +156,7 @@ export function FactoryTeamButton({
           projectName={projectName}
           access={access}
           betaAvailable={betaAvailable}
-          initialSelection={initialSelection}
-          onClose={() => {
-            setOpen(false);
-            onClosed?.();
-          }}
+          onClose={() => setOpen(false)}
         />
       )}
     </>
@@ -177,7 +169,6 @@ export function FactoryTeamDialog({
   access,
   betaAvailable = false,
   onClose,
-  initialSelection,
 }: {
   projectId: string;
   projectName: string;
@@ -185,14 +176,13 @@ export function FactoryTeamDialog({
   /** Role KPIs are a beta feature: without it the dialog never asks for them. */
   betaAvailable?: boolean;
   onClose: () => void;
-  initialSelection?: string;
 }) {
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
     queryFn: () => listIdentities(projectId),
   });
   // The new-member form or an identity's id; Routing opens over it without closing it.
-  const [selected, setSelected] = useState<string>(initialSelection ?? LEAD_IDENTITY_ID);
+  const [selected, setSelected] = useState<string>(LEAD_IDENTITY_ID);
   const [routingOpen, setRoutingOpen] = useState(false);
   const select = (id: string) => {
     setSelected(id);

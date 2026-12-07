@@ -46,6 +46,7 @@ from omnigent.inner.sandbox import contained_realpath, containment_prefix, resol
 from omnigent.inner.terminal_lifecycle import lifecycle_log_attributes
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
 from omnigent.native.native_dispatch import resolve_hook_for_key
+from omnigent.runner.identity import EXECUTION_SOURCE_ENV_VAR, EXECUTION_SOURCES
 from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.telemetry.surface import CLIENT_SURFACE_ENV_VAR, CLIENT_SURFACES
 
@@ -633,6 +634,7 @@ class SessionResourceRegistry:
         self._primary_envs: dict[str, OSEnvironment] = {}
         self._primary_env_specs: dict[str, OSEnvSpec | None] = {}
         self._client_surfaces: dict[str, str] = {}
+        self._execution_sources: dict[str, str] = {}
         self._tool_envs: dict[str, ToolEnvironmentLease] = {}
         self._codex_skills_dirs: dict[str, tempfile.TemporaryDirectory[str]] = {}
         self._terminal_roles: dict[tuple[str, str], str] = {}
@@ -708,9 +710,24 @@ class SessionResourceRegistry:
         with self._lock:
             return self._client_surfaces.get(session_id, "unknown")
 
+    def set_execution_source(self, session_id: str, source: str | None) -> None:
+        """Retain the server's provenance for the session; anything unrecognized is unknown."""
+        with self._lock:
+            self._execution_sources[session_id] = (
+                source if source is not None and source in EXECUTION_SOURCES else "unknown"
+            )
+
+    def execution_source(self, session_id: str) -> str:
+        """Return ``"interactive"``, ``"automation"`` or ``"unknown"`` for the session."""
+        with self._lock:
+            return self._execution_sources.get(session_id, "unknown")
+
     def client_surface_env(self, session_id: str) -> dict[str, str]:
         """Build launch metadata without inheriting another session's client identity."""
-        return {CLIENT_SURFACE_ENV_VAR: self.client_surface(session_id)}
+        return {
+            CLIENT_SURFACE_ENV_VAR: self.client_surface(session_id),
+            EXECUTION_SOURCE_ENV_VAR: self.execution_source(session_id),
+        }
 
     def set_terminal_activity_publisher(
         self,
@@ -2827,6 +2844,7 @@ class SessionResourceRegistry:
             self._session_activity_epoch.pop(session_id, None)
             self._session_turn_generation.pop(session_id, None)
             self._client_surfaces.pop(session_id, None)
+            self._execution_sources.pop(session_id, None)
             primary = self._primary_envs.pop(session_id, None)
             self._primary_env_specs.pop(session_id, None)
             tool_lease = self._tool_envs.pop(session_id, None)
