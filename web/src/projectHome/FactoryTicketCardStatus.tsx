@@ -66,9 +66,13 @@ export function CardStatusProvider({
   return <CardStatusContext.Provider value={value}>{children}</CardStatusContext.Provider>;
 }
 
+function elapsedSinceReceipt(status: TicketCardStatus, now: number): number {
+  return Math.max(0, now - (status.receivedAt ?? now));
+}
+
 function waitText(
   wait: NonNullable<TicketCardStatus["wait"]>,
-  now: number,
+  serverNow: number,
   viewerId: string | null,
   ask: TicketAsk | null | undefined,
 ): string {
@@ -85,7 +89,7 @@ function waitText(
     if (wait.reason === "owner-ok") return "Waiting on owner sign-off";
   }
   if (wait.kind === "until" && wait.until !== null && Number.isFinite(wait.until)) {
-    return wait.until * 1000 <= now
+    return wait.until * 1000 <= serverNow
       ? "Wait time reached"
       : `Waiting until ${new Date(wait.until * 1000).toLocaleString()}`;
   }
@@ -107,14 +111,12 @@ export function TicketCardStatusLine({
   const updates = known.flatMap((agent) => (agent.last_update !== null ? [agent.last_update] : []));
   const lastUpdate = updates.length ? Math.max(...updates) : null;
   const stale = now - (status.receivedAt ?? status.observed_at * 1000) >= EXPIRE_MS;
+  const elapsed = elapsedSinceReceipt(status, now);
   const updateAge =
-    lastUpdate === null
-      ? null
-      : Math.max(0, (status.observed_at - lastUpdate) * 1000) +
-        Math.max(0, now - (status.receivedAt ?? now));
+    lastUpdate === null ? null : Math.max(0, (status.observed_at - lastUpdate) * 1000) + elapsed;
   const running = known.some((agent) => agent.state === "running");
   let text: string | null = null;
-  if (status.wait) text = waitText(status.wait, now, viewerId, ask);
+  if (status.wait) text = waitText(status.wait, status.observed_at * 1000 + elapsed, viewerId, ask);
   else if (running) {
     if (stale) text = "Session activity unknown";
     else if (updateAge !== null && updateAge >= STALL_MS) {

@@ -6908,8 +6908,22 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
           kind === "product" ? "Waiting on product approval" : `Waiting on ${kind} sign-off`,
         ] as const,
     ),
-    ["Timed", { ...status, wait: wait("until", null, [], epoch + 3600) }, "Waiting until"],
-    ["Reached", { ...status, wait: wait("until", null, [], epoch - 1) }, "Wait time reached"],
+    ...(["ahead", "behind"] as const).flatMap((direction) => {
+      const observedAt = direction === "ahead" ? serverEpoch : epoch + 3600;
+      const clockStatus = { ...status, observed_at: observedAt };
+      return [
+        [
+          `Timed (${direction})`,
+          { ...clockStatus, wait: wait("until", null, [], observedAt + 30) },
+          "Waiting until",
+        ],
+        [
+          `Reached (${direction})`,
+          { ...clockStatus, wait: wait("until", null, [], observedAt - 1) },
+          "Wait time reached",
+        ],
+      ] as const;
+    }),
     ["Malformed", { ...status, wait: wait("unknown") }, "Waiting"],
     [
       "Old update",
@@ -6988,7 +7002,9 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   const card = (title: string) => within(screen.getByText(title, { exact: true }).closest("a")!);
   for (const [title, _status, expected] of cases) {
     if (expected)
-      expect(card(title).getByTestId("factory-card-status")).toHaveTextContent(expected);
+      expect
+        .soft(card(title).getByTestId("factory-card-status"), title)
+        .toHaveTextContent(expected);
     else expect(card(title).queryByTestId("factory-card-status-text")).toBeNull();
   }
   expect(card("Question").getByRole("img", { name: "Needs you" })).toBeInTheDocument();
@@ -7042,6 +7058,11 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   expect(card("Question").getByTestId("factory-card-status-text")).toHaveTextContent(
     "Waiting on you",
   );
+  for (const direction of ["ahead", "behind"]) {
+    expect
+      .soft(card(`Timed (${direction})`).getByTestId("factory-card-status-text"), direction)
+      .toHaveTextContent("Wait time reached");
+  }
   expect(recorded.some(({ path }) => path.includes("/sessions/linked"))).toBe(false);
   cleanup();
   client.clear();
