@@ -3163,6 +3163,10 @@ const DROPPED_CREATE_LOOKUP_INTERVAL_MS = 2_000;
 
 function pauseUnlessAborted(ms: number, signal: AbortSignal): Promise<void> {
   return new Promise((resolve) => {
+    if (signal.aborted) {
+      resolve();
+      return;
+    }
     const done = () => {
       clearTimeout(timer);
       signal.removeEventListener("abort", done);

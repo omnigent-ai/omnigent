@@ -3415,14 +3415,30 @@ describe("findDroppedCreateSession", () => {
     expect(fetchMock).toHaveBeenCalledTimes(1);
   });
 
-  it("stops waiting as soon as the caller aborts", async () => {
-    fetchMock.mockImplementation(async () => page("theirs"));
+  it.each([
+    { phase: "the pause between requests", respond: async () => page("theirs") },
+    {
+      phase: "a request",
+      respond: (_url: string, init?: RequestInit) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason), {
+            once: true,
+          });
+        }),
+    },
+  ])("stops as soon as the caller aborts during $phase", async ({ respond }) => {
+    fetchMock.mockImplementation(respond);
     const caller = new AbortController();
+    let settled = false;
 
-    const found = findDroppedCreateSession(isOurs, caller.signal);
+    const found = findDroppedCreateSession(isOurs, caller.signal).finally(() => {
+      settled = true;
+    });
     await vi.advanceTimersByTimeAsync(0);
     caller.abort();
+    await vi.advanceTimersByTimeAsync(0);
 
+    expect(settled).toBe(true);
     await expect(found).resolves.toBe(null);
     expect(fetchMock).toHaveBeenCalledTimes(1);
     expect(vi.getTimerCount()).toBe(0);
