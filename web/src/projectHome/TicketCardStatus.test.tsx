@@ -196,7 +196,16 @@ describe("stalled cards", () => {
     fireEvent.click(bubble);
     expect(wake).toHaveFocus();
     expect(screen.getByTestId("ticket-status-popover")).toBeInTheDocument();
-    fireEvent.click(wake);
+    // One Escape closes it, back on the mark. (jsdom doesn't reproduce the reopen itself.)
+    fireEvent.keyDown(wake, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("ticket-status-popover")).toBeNull());
+    expect(bubble).toHaveFocus();
+    // Tabbing away and back still opens it.
+    fireEvent.blur(bubble);
+    fireEvent.focus(bubble);
+    expect(await screen.findByTestId("ticket-status-popover")).toBeInTheDocument();
+    fireEvent.click(bubble);
+    fireEvent.click(await screen.findByRole("button", { name: "Wake the Lead" }));
     await waitFor(() =>
       expect(api.commentOnTicket).toHaveBeenCalledWith("project", "stuck", {
         text: "@Lead this ticket has been waiting on Ann Lee for 3d. Please find out why and get it moving.",

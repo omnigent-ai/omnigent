@@ -238,6 +238,9 @@ function MarkPopover({ ticket, mark }: { ticket: ProjectTicket; mark: CardMark }
   const content = useRef<HTMLDivElement>(null);
   // Hover and focus show the panel; a press opens it with focus inside, for Wake the Lead.
   const pressed = useRef(false);
+  const trigger = useRef<HTMLButtonElement>(null);
+  // Closing returns focus to the mark; that focus mustn't open the panel again.
+  const skipFocusOpen = useRef(false);
   useEffect(() => () => clearTimeout(closeTimer.current ?? undefined), []);
   const show = () => {
     clearTimeout(closeTimer.current ?? undefined);
@@ -267,7 +270,11 @@ function MarkPopover({ ticket, mark }: { ticket: ProjectTicket; mark: CardMark }
           type="button"
           onMouseEnter={show}
           onMouseLeave={hideSoon}
-          onFocus={show}
+          ref={trigger}
+          onFocus={() => {
+            if (skipFocusOpen.current) skipFocusOpen.current = false;
+            else show();
+          }}
           onBlur={(event) => {
             if (!content.current?.contains(event.relatedTarget as Node | null)) setOpen(false);
           }}
@@ -307,6 +314,10 @@ function MarkPopover({ ticket, mark }: { ticket: ProjectTicket; mark: CardMark }
         data-testid="ticket-status-popover"
         onOpenAutoFocus={(event) => {
           if (!pressed.current) event.preventDefault();
+        }}
+        onCloseAutoFocus={() => {
+          // Focus on the mark already fires no focus event, so there's nothing to skip.
+          if (document.activeElement !== trigger.current) skipFocusOpen.current = true;
         }}
       >
         {/* The shared popover doesn't pass a ref through, so the panel's body holds it. */}
