@@ -294,7 +294,11 @@ apply on the next terminal launch; explicit native CLI arguments remain availabl
 `harness: copilot` runs the agent through the
 [GitHub Copilot SDK](https://pypi.org/project/github-copilot-sdk/)
 (`pip install "omnigent[copilot]"`). The SDK bundles the Copilot CLI it drives
-as a backing server, so no separate CLI install is needed. Like cursor and
+as a backing server, so no separate CLI install is needed. On a managed Docker
+host image, bake the extra in at build time with
+`--build-arg HOST_OMNIGENT_EXTRAS=copilot` (see `deploy/docker/README.md`);
+`EXTRA_HARNESS_CLIS=copilot` instead installs the standalone `copilot`
+terminal CLI for interactive sessions and `acp:` agents. Like cursor and
 antigravity it talks only to GitHub's Copilot backend — there is no Databricks
 gateway / `auth.type: databricks` path. Authenticate with a **GitHub token** that
 carries Copilot access: a fine-grained PAT with the "Copilot Requests"
