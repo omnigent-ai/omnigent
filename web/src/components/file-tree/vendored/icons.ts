@@ -593,6 +593,7 @@ const BUILT_IN_FILE_EXTENSION_TOKENS: Partial<Record<string, BuiltInFileIconToke
   proto: "protobuf",
   "proto.templ": "protobuf",
   "proto.template": "protobuf",
+  "proto.tmpl": "protobuf",
   py: "python",
   pyi: "python",
   pyw: "python",

@@ -46,13 +46,10 @@ describe("FileTypeIcon", () => {
   });
 
   it.each([
-    ["api/service.proto", "protobuf"],
-    ["config/deploy.jsonnet", "jsonnet"],
-  ])("gives %s the trees' colored %s glyph, as on a workspace tab", (path, token) => {
-    expect(treeFileIcon(path)).toEqual({
-      name: `file-tree-builtin-${token}`,
-      color: expect.stringContaining("light-dark("),
-    });
+    ["api/service.proto", "protobuf", "light-dark(#17a5af, #64d1db)"],
+    ["config/deploy.jsonnet", "jsonnet", "light-dark(#199f43, #5ecc71)"],
+  ])("gives %s the trees' colored %s glyph, as on a workspace tab", (path, token, color) => {
+    expect(treeFileIcon(path)).toEqual({ name: `file-tree-builtin-${token}`, color });
   });
 
   it("falls back to the themed group glyph where the tree has only its gray default", () => {
