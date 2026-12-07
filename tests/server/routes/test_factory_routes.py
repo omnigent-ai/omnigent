@@ -16,7 +16,7 @@ from fastapi.routing import APIRoute
 
 from omnigent.factory import project_settings
 from omnigent.factory import runtime as runtime_module
-from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
@@ -446,6 +446,45 @@ async def test_manager_shares_but_cannot_grant_to_or_revoke_the_owner(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("level", [LEVEL_READ, LEVEL_EDIT])
+async def test_viewers_and_editors_cannot_manage_shares(
+    server: Any, db_uri: str, level: int
+) -> None:
+    client, provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    _share(db_uri, project_id, level)
+    url = f"/v1/projects/{project_id}/factory/shares"
+    provider.calls.clear()
+    for method, path in (("GET", url), ("PUT", f"{url}/carol"), ("DELETE", f"{url}/{BOB}")):
+        response = await client.request(method, path, json={"level": "viewer"}, headers=AS_BOB)
+        assert response.status_code == 403, response.text
+    assert all(name == "level" for name, _ in provider.calls)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("actor", [ALICE, BOB])
+async def test_agents_cannot_manage_shares_even_for_the_owner(
+    server: Any, db_uri: str, actor: str
+) -> None:
+    client, provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    url = f"/v1/projects/{project_id}/factory/shares"
+    for headers in (
+        _from_agent(db_uri, actor),
+        _token_only(actor),
+        {"X-Forwarded-Email": actor, ORCHESTRATION_SOURCE_HEADER: uuid.uuid4().hex},
+    ):
+        provider.calls.clear()
+        for method, path in (("GET", url), ("PUT", f"{url}/carol"), ("DELETE", f"{url}/{BOB}")):
+            response = await client.request(
+                method, path, json={"level": "viewer"}, headers=headers
+            )
+            assert response.status_code == 403, response.text
+        assert all(name == "level" for name, _ in provider.calls)
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("name", ["commenter", "owner", "unknown", "Viewer", ""])
 async def test_unknown_share_names_are_bad_input(server: Any, db_uri: str, name: str) -> None:
     client, provider, _ = await server("factory")
@@ -456,6 +495,37 @@ async def test_unknown_share_names_are_bad_input(server: Any, db_uri: str, name:
     )
     assert response.status_code == 400, response.text
     assert provider.calls == []
+
+
+@pytest.mark.asyncio
+async def test_only_the_owner_turns_factory_on_in_person(server: Any, db_uri: str) -> None:
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri, opted_in=False)
+    url = f"/v1/projects/{project_id}/factory"
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    assert (await client.put(url, json={"enabled": True}, headers=AS_BOB)).status_code == 404
+    for from_agent in (_from_agent(db_uri, ALICE), _token_only(ALICE)):
+        refused = await client.put(url, json={"enabled": True}, headers=from_agent)
+        assert refused.status_code == 403, refused.text
+    assert (await client.get(url, headers=AS_ALICE)).status_code == 404
+
+    turned_on = await client.put(url, json={"enabled": True}, headers=AS_ALICE)
+    assert turned_on.status_code == 200, turned_on.text
+    # The owner holds MANAGE, like a Manager, and is told apart by projects.user_id.
+    assert turned_on.json()["enabled"] is True
+    assert turned_on.json()["permission_level"] == LEVEL_MANAGE
+    assert "board_readers" in turned_on.json()
+    lead = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, LEAD_IDENTITY_UUID)
+    assert lead is not None
+    managed = (await client.get(url, headers=AS_BOB)).json()
+    assert managed["permission_level"] == LEVEL_MANAGE and "board_readers" not in managed
+    # A Manager still can't turn it off; the owner can.
+    assert (await client.put(url, json={"enabled": False}, headers=AS_BOB)).status_code == 404
+
+    turned_off = await client.put(url, json={"enabled": False}, headers=AS_ALICE)
+    assert turned_off.status_code == 200 and turned_off.json()["enabled"] is False
+    assert (await client.get(url, headers=AS_ALICE)).status_code == 404
+    assert (await client.put(url, json={"enabled": "yes"}, headers=AS_ALICE)).status_code == 422
 
 
 @pytest.mark.asyncio
