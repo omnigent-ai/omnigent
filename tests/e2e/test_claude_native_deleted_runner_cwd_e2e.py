@@ -181,7 +181,8 @@ def test_claude_web_turn_survives_deleted_runner_cwd(
                     "type": "command",
                     "command": (
                         "cat >/dev/null; "
-                        "printf '%s' \"$CALLER_SETTINGS_PROBE\" > caller-status.txt"
+                        "printf '%s' \"$CALLER_SETTINGS_PROBE\" > caller-status.txt; "
+                        "printf caller-settings-ok"
                     ),
                 },
             }
@@ -341,6 +342,15 @@ os_env:
             _wait(lambda: (workspace / "caller-status.txt").exists(), "caller status line")
             assert (workspace / "caller-hook.txt").read_text() == sentinel
             assert (workspace / "caller-status.txt").read_text() == sentinel
+            _wait(
+                lambda: (
+                    "caller-settings-ok"
+                    in subprocess.check_output(
+                        [*tmux, "capture-pane", "-p", "-t", target], text=True, timeout=5
+                    )
+                ),
+                "visible caller status line",
+            )
             print("Baseline native reply received", flush=True)
             pane_pid = int(
                 subprocess.check_output(
