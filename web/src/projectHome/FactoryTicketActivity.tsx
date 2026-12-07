@@ -104,6 +104,8 @@ export function FactoryTicketActivity({
   lastPosition,
   firstUnreadPosition,
   readStateReady = true,
+  readIncarnation,
+  isImported = false,
   viewerId = null,
   fileSessionId = null,
 }: {
@@ -112,6 +114,8 @@ export function FactoryTicketActivity({
   lastPosition?: number;
   firstUnreadPosition: number | null;
   readStateReady?: boolean;
+  readIncarnation?: string;
+  isImported?: boolean;
   viewerId?: string | null;
   /** A session the viewer can read, whose file viewer opens paths in comments. */
   fileSessionId?: string | null;
@@ -170,7 +174,8 @@ export function FactoryTicketActivity({
     projectId,
     ticketId,
     readStateReady ? entries.at(-1)?.position : undefined,
-    query.incarnation,
+    readIncarnation ?? query.incarnation,
+    isImported,
   );
   const keepPlace = useKeepPlaceWhenEarlierLoads(
     listRef,
@@ -469,6 +474,7 @@ function useMarkSeen(
   ticketId: string,
   lastPosition: number | undefined,
   incarnation: string | undefined,
+  isImported: boolean,
 ) {
   const queryClient = useQueryClient();
   const currentIncarnation = useRef(incarnation);
@@ -479,8 +485,8 @@ function useMarkSeen(
     markTicketSeen(projectId, ticketId, lastPosition, incarnation)
       .then(async ({ seen_position }) => {
         if (seen_position === null || currentIncarnation.current !== incarnation) return;
-        if (incarnation !== undefined) {
-          // Lane rows lack incarnation evidence, so read back authoritative state.
+        if (isImported || incarnation !== undefined) {
+          // A reply belongs to this imported lifetime; read back authoritative lane state.
           await queryClient.invalidateQueries({ queryKey: laneKey });
           return;
         }
@@ -538,5 +544,5 @@ function useMarkSeen(
       })
       // A read marker that doesn't stick leaves the dot; the ticket still reads fine.
       .catch(() => undefined);
-  }, [projectId, ticketId, lastPosition, incarnation, queryClient]);
+  }, [projectId, ticketId, lastPosition, incarnation, isImported, queryClient]);
 }

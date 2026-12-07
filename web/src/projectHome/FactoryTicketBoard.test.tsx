@@ -3114,6 +3114,9 @@ describe("Factory ticket board levels", () => {
     vi.mocked(watchTicketActivity).mockImplementation(actual.watchTicketActivity);
     const emitFrame = captureSessionFrames();
     let replacement = false;
+    let initialSeen = 0;
+    let holdPreWatchAck = false;
+
     let replacementPosition = 0;
     let serverSeen: number | null = null;
     let serverIncarnation = "shown-import";
@@ -3133,15 +3136,19 @@ describe("Factory ticket board levels", () => {
               data: [
                 {
                   ticket_id: TICKET_ID,
-                  seen_position: 0,
+                  seen_position: initialSeen,
                   last_position: 1,
-                  unread: true,
+                  unread: initialSeen < 1,
                   incarnation: "shown-import",
                 },
               ],
               next_cursor: null,
             },
           ];
+        if (!replacement && path === `${ticketPath}/seen`) {
+          initialSeen = (body as { position: number }).position;
+          return [200, { ticket_id: TICKET_ID, seen_position: initialSeen }];
+        }
         if (replacement) {
           const fresh = ticket({ last_position: replacementPosition });
           const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
@@ -3170,13 +3177,33 @@ describe("Factory ticket board levels", () => {
                   : [],
               ),
             ];
-          if (path === ticketPath) return [200, fresh];
+          if (path === ticketPath)
+            return [
+              200,
+              {
+                ...fresh,
+                external_ref: {
+                  provider: "tracker",
+                  host: "tracker.example.com",
+                  project: "example",
+                  item: "7",
+                },
+              },
+            ];
           if (path === `${ticketPath}/events`)
             return [200, list(events.slice(0, replacementPosition + 1))];
           if (path === `${ticketPath}/seen`) {
             const incarnation = url.searchParams.get("incarnation");
             if (incarnation !== null && incarnation !== serverIncarnation)
               return [200, { ticket_id: TICKET_ID, seen_position: null }];
+            if (holdPreWatchAck) {
+              holdPreWatchAck = false;
+              serverSeen = Math.min((body as { position: number }).position, replacementPosition);
+              return new Promise<Reply>((resolve) => {
+                finishAck = resolve;
+                ackPosition = (body as { position: number }).position;
+              });
+            }
             if (incarnation === null) {
               serverSeen = Math.min((body as { position: number }).position, replacementPosition);
               return [200, { ticket_id: TICKET_ID, seen_position: serverSeen }];
@@ -3216,12 +3243,12 @@ describe("Factory ticket board levels", () => {
     await waitFor(() =>
       expect(recorded).toContainEqual({
         method: "POST",
-        path: `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/seen`,
+        path: `${ticketPath}/seen?incarnation=shown-import`,
         body: { position: 1 },
       }),
     );
     expect(recorded.filter((request) => request.method !== "GET").map((r) => r.path)).toEqual([
-      `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/seen`,
+      `${ticketPath}/seen?incarnation=shown-import`,
     ]);
     // Reading it clears its card's unread dot.
     const lane = screen.getByRole("region", { name: "Open" });
@@ -3376,16 +3403,40 @@ describe("Factory ticket board levels", () => {
     await act(async () => {
       await client.invalidateQueries({ queryKey: [...factoryKeys.board(PROJECT_ID), "lane"] });
     });
+    // The server accepts A's read before any watch frame, but its reply outlives the panel.
+    holdPreWatchAck = true;
+    ackPosition = undefined;
     const firstFramePanel = await openTicketCard();
     await within(firstFramePanel).findByText("Seen on staging too.");
-    await waitFor(() =>
-      expect(
-        within(lane).getByRole("link", { name: /Fix the login redirect/ }),
-      ).not.toHaveTextContent("Unread"),
-    );
+    await waitFor(() => expect(ackPosition).toBe(1));
     expect(serverSeen).toBe(1);
     expect(within(firstFramePanel).getByLabelText("Unread activity begins")).toBeInTheDocument();
+    fireEvent.click(within(firstFramePanel).getByRole("button", { name: "Close ticket" }));
+    const finishPreWatchAck = finishAck;
+    serverIncarnation = "pre-watch-replacement";
+    serverSeen = null;
+    replacementPosition = 0;
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: [...factoryKeys.board(PROJECT_ID), "lane"] });
+    });
+    expect(within(lane).getByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
+      "Unread",
+    );
+    await act(async () => finishPreWatchAck([200, { ticket_id: TICKET_ID, seen_position: 1 }]));
+    expect(within(lane).getByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
+      "Unread",
+    );
+    expect(serverSeen).toBeNull();
+    // The delayed reply must carry A's known identity even though no frame supplied it.
+    expect(recorded).toContainEqual({
+      method: "POST",
+      path: `${ticketPath}/seen?incarnation=before-first-frame`,
+      body: { position: 1 },
+    });
+    const replacementPanel = await openTicketCard();
+    await within(replacementPanel).findByText("It loops after sign-in.");
     serverIncarnation = "after-first-frame";
+    replacementPosition = 1;
     serverSeen = null;
     ackPosition = undefined;
     act(() =>
@@ -3398,7 +3449,92 @@ describe("Factory ticket board levels", () => {
       }),
     );
     await waitFor(() => expect(ackPosition).toBe(1));
-    expect(within(firstFramePanel).queryByLabelText("Unread activity begins")).toBeNull();
+    expect(within(replacementPanel).queryByLabelText("Unread activity begins")).toBeNull();
+    await act(async () => finishAck([200, { ticket_id: TICKET_ID, seen_position: null }]));
+    cleanup();
+
+    // A direct link can load an import before its lane row or any watch token exists.
+    let showDeepReplacement = false;
+    let finishDeepAck!: (reply: Reply) => void;
+    let deepAccepted = false;
+    const deepRecorded = serve({
+      owned: false,
+      level: LEVEL_READ,
+      override: (_method, path, _body, url) => {
+        const list = (data: unknown[]) => ({ object: "list", data, next_cursor: null });
+        if (path === ticketPath)
+          return [
+            200,
+            {
+              ...ticket(),
+              external_ref: {
+                provider: "tracker",
+                host: "tracker.example.com",
+                project: "example",
+                item: "7",
+              },
+            },
+          ];
+        if (path === `/v1/projects/${PROJECT_ID}/tickets`)
+          return [
+            200,
+            list(
+              showDeepReplacement && url.searchParams.get("stage_id") === "open"
+                ? [ticket({ last_position: 0 })]
+                : [],
+            ),
+          ];
+        if (path === `/v1/projects/${PROJECT_ID}/read-state`)
+          return [
+            200,
+            list(
+              showDeepReplacement && url.searchParams.get("stage_id") === "open"
+                ? [
+                    {
+                      ticket_id: TICKET_ID,
+                      last_position: 0,
+                      seen_position: null,
+                      unread: true,
+                      incarnation: "deep-link-replacement",
+                    },
+                  ]
+                : [],
+            ),
+          ];
+        if (path === `${ticketPath}/seen`) {
+          deepAccepted = true;
+          return new Promise<Reply>((resolve) => {
+            finishDeepAck = resolve;
+          });
+        }
+        return undefined;
+      },
+    });
+    const deepClient = renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`, { push: true });
+    const deepPanel = await screen.findByTestId("factory-ticket-panel");
+    await within(deepPanel).findByText("Seen on staging too.");
+    await waitFor(() => expect(deepAccepted).toBe(true));
+    fireEvent.click(within(deepPanel).getByRole("button", { name: "Close ticket" }));
+    showDeepReplacement = true;
+    await act(async () => {
+      await deepClient.invalidateQueries({ queryKey: [...factoryKeys.board(PROJECT_ID), "lane"] });
+    });
+    const deepLane = screen.getByRole("region", { name: "Open" });
+    expect(
+      await within(deepLane).findByRole("link", { name: /Fix the login redirect/ }),
+    ).toHaveTextContent("Unread");
+    const beforeDeepReply = deepRecorded.length;
+    await act(async () => finishDeepAck([200, { ticket_id: TICKET_ID, seen_position: 1 }]));
+    await waitFor(() =>
+      expect(
+        deepRecorded
+          .slice(beforeDeepReply)
+          .some((request) => request.path.startsWith(`/v1/projects/${PROJECT_ID}/read-state`)),
+      ).toBe(true),
+    );
+    expect(
+      within(deepLane).getByRole("link", { name: /Fix the login redirect/ }),
+    ).toHaveTextContent("Unread");
   });
 
   it("shows a pull request an agent links while the ticket is open", async () => {
@@ -6042,7 +6178,8 @@ describe("Factory board retained state", () => {
     const attachmentReadsUnderChat = attachmentReads();
     const activity = () =>
       recorded.filter(
-        (request) => request.path.includes("/events") || request.path.endsWith("/seen"),
+        (request) =>
+          request.path.includes("/events") || request.path.split("?")[0].endsWith("/seen"),
       );
     expect(activity()).toEqual([]);
     const ticketReads = () =>
@@ -6063,7 +6200,9 @@ describe("Factory board retained state", () => {
     attachmentsChanged = true;
     fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
     await waitFor(() =>
-      expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
+      expect(
+        recorded.some((request) => request.path === `${ticketPath}/seen?incarnation=paused-import`),
+      ).toBe(true),
     );
     // Closing the chat reads the ticket again, as a removal during it wasn't watched, the
     // pull requests the chat's work may have linked, and what GitHub now shows of them.

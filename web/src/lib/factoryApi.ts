@@ -270,6 +270,8 @@ export interface TicketAsk {
 }
 
 export interface Ticket {
+  /** External identity is exposed on single-ticket reads, not board listings. */
+  external_ref?: { provider: string; host: string; project: string; item: string } | null;
   id: string;
   /** Optional display number; older servers omit it. */
   number?: number | null;

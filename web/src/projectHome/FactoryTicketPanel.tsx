@@ -578,6 +578,7 @@ export function FactoryTicketPanel({
             projectId={projectId}
             ticketId={ticketId}
             lastPosition={ticket.last_position}
+            isImported={ticket.external_ref != null}
             canEdit={canEdit}
             paused={activityPaused}
             viewerId={viewerId}
@@ -837,6 +838,7 @@ function TicketActivity({
   projectId,
   ticketId,
   lastPosition,
+  isImported,
   canEdit,
   paused,
   viewerId,
@@ -847,6 +849,7 @@ function TicketActivity({
   projectId: string;
   ticketId: string;
   lastPosition: number;
+  isImported: boolean;
   canEdit: boolean;
   paused: boolean;
   viewerId: string | null;
@@ -862,7 +865,12 @@ function TicketActivity({
   // made twice.
   const mutationKey = [...factoryKeys.ticket(projectId, ticketId), "comment"];
   const posting = useIsMutating({ mutationKey }) > 0;
-  const firstUnreadPosition = useInitialUnreadPosition(projectId, ticketId, viewerId, paused);
+  const { position: firstUnreadPosition, incarnation: readIncarnation } = useInitialUnreadPosition(
+    projectId,
+    ticketId,
+    viewerId,
+    paused,
+  );
   const comment = useTicketWrite(
     projectId,
     ticketId,
@@ -908,6 +916,8 @@ function TicketActivity({
           lastPosition={lastPosition}
           firstUnreadPosition={firstUnreadPosition ?? null}
           readStateReady={firstUnreadPosition !== undefined}
+          readIncarnation={readIncarnation}
+          isImported={isImported}
           viewerId={viewerId}
           fileSessionId={fileSessionId}
         />

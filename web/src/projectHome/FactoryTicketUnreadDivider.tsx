@@ -170,7 +170,10 @@ export function useInitialUnreadPosition(
       clearTimeout(retry);
     };
   }, [client, projectId, ticketId, viewerId, current.incarnation, refreshing, paused]);
-  return current.refreshing || paused ? undefined : (current.position ?? null);
+  return {
+    position: current.refreshing || paused ? undefined : (current.position ?? null),
+    incarnation: current.incarnation,
+  };
 }
 
 /** Marks the exact first unread event once that event is present in the loaded activity. */
