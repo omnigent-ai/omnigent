@@ -49,6 +49,27 @@ const TEXT_PREVIEW_MAX_BYTES = 2 * 1024 * 1024;
 const PDF_PREVIEW_MAX_BYTES = 8 * 1024 * 1024;
 const IMAGE_PREVIEW_MAX_BYTES = 10 * 1024 * 1024;
 
+/** Match the server's canonical folder names; validation stays with the server. */
+function normalizeFolderPath(path: string): string {
+  // Python's str.strip includes information separators and does not strip a BOM.
+  const whitespace = (character: string) =>
+    /\p{White_Space}/u.test(character) ||
+    (character.charCodeAt(0) >= 0x1c && character.charCodeAt(0) <= 0x1f);
+  return path
+    .replaceAll("\\", "/")
+    .split("/")
+    .map((part) => {
+      const normalized = part.normalize("NFC");
+      let start = 0;
+      let end = normalized.length;
+      while (start < end && whitespace(normalized[start])) start++;
+      while (end > start && whitespace(normalized[end - 1])) end--;
+      return normalized.slice(start, end);
+    })
+    .filter(Boolean)
+    .join("/");
+}
+
 type FileSelection = Omit<ActiveSelection, "anchor_content"> & { anchor_content: string | null };
 
 const PdfViewer = lazy(() =>
@@ -147,6 +168,7 @@ function FileBody({
 }) {
   const canEdit = canEditBoard(level);
   const [folder, setFolder] = useState(file.folder);
+  const destination = normalizeFolderPath(folder);
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [moveResult, setMoveResult] = useState<string | null>(null);
   const [selection, setSelection] = useState<FileSelection | null>(null);
@@ -232,7 +254,7 @@ function FileBody({
   }, [comments.data]);
   const change = useMutation({
     mutationFn: async (edit: { kind: "move" } | { kind: "delete" }) => {
-      if (edit.kind === "move") return moveProjectFile(projectId, file.id, folder.trim());
+      if (edit.kind === "move") return moveProjectFile(projectId, file.id, destination);
       await deleteProjectFile(projectId, file.id);
       return null;
     },
@@ -243,6 +265,7 @@ function FileBody({
         client.removeQueries({ queryKey: factoryKeys.file(projectId, file.id) });
       } else if (result) {
         client.setQueryData(factoryKeys.file(projectId, file.id), result);
+        setFolder(result.folder);
         setMoveResult(result.folder ? `Moved to ${result.folder}` : "Moved to root");
       }
       void refreshProjectFileLists(client, projectId);
@@ -438,9 +461,9 @@ function FileBody({
             <Button
               size="sm"
               variant="outline"
-              disabled={change.isPending || folder.trim() === file.folder}
+              disabled={change.isPending || destination === file.folder}
               onClick={() => {
-                if (folder.trim() !== file.folder) change.mutate({ kind: "move" });
+                if (destination !== file.folder) change.mutate({ kind: "move" });
               }}
             >
               Move
@@ -458,7 +481,9 @@ function FileBody({
                     {file.filename} will be permanently deleted. This cannot be undone.
                   </DialogDescription>
                 </DialogHeader>
-                {change.isError && <FileError error={change.error} />}
+                {change.isError && change.variables?.kind === "delete" && (
+                  <FileError error={change.error} />
+                )}
                 <DialogFooter>
                   <DialogClose asChild>
                     <Button variant="outline">Cancel</Button>
@@ -481,7 +506,7 @@ function FileBody({
           {moveResult}
         </p>
       )}
-      {change.isError && !confirmDelete && <FileError error={change.error} />}
+      {change.isError && change.variables?.kind === "move" && <FileError error={change.error} />}
       {download.isError && <FileError error={download.error} />}
       {imageError !== null && <FileError error={imageError} />}
       <div className="flex min-h-0 flex-1 flex-col gap-4 overflow-auto md:flex-row">

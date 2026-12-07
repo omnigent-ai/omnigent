@@ -467,7 +467,7 @@ describe("Factory files", () => {
       if (init?.method === "PATCH") {
         await pending;
         if (fail) return json({ error: { code: "conflict", message: "Try the move again" } }, 409);
-        stored = { ...stored, folder: JSON.parse(String(init.body)).folder.trim() };
+        stored = { ...stored, folder: JSON.parse(String(init.body)).folder };
       }
       return json(stored);
     });
@@ -483,15 +483,32 @@ describe("Factory files", () => {
     const move = await screen.findByRole("button", { name: "Move" });
     expect(move).toBeDisabled();
     const destination = screen.getByRole("textbox", { name: "Move to folder" });
+    for (const alias of ["/", " // \\\\ / ", "\u001c \u0085/\u001f"]) {
+      fireEvent.change(destination, { target: { value: alias } });
+      expect(move).toBeDisabled();
+    }
     fireEvent.change(destination, { target: { value: " archive " } });
     fireEvent.click(move);
     await waitFor(() => expect(move).toBeDisabled());
     release();
     expect(await screen.findByRole("alert")).toHaveTextContent("Try the move again");
     expect(destination).toHaveValue(" archive ");
+    fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
+    const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
+    expect(within(confirmation).queryByRole("alert")).toBeNull();
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
     fail = false;
     fireEvent.click(move);
     expect(await screen.findByRole("status")).toHaveTextContent("Moved to archive");
+    expect(destination).toHaveValue("archive");
+    for (const alias of ["archive/", "/ archive //", "\\archive\\"]) {
+      fireEvent.change(destination, { target: { value: alias } });
+      expect(move).toBeDisabled();
+    }
+    fireEvent.change(destination, { target: { value: " archive // cafe\u0301 / " } });
+    fireEvent.click(move);
+    expect(await screen.findByRole("status")).toHaveTextContent("Moved to archive/café");
+    expect(destination).toHaveValue("archive/café");
     expect(move).toBeDisabled();
     fireEvent.change(destination, { target: { value: "" } });
     fireEvent.click(move);
@@ -501,6 +518,7 @@ describe("Factory files", () => {
 
   it("cancels and confirms file deletion, then refreshes retained attachment history", async () => {
     let removed = false;
+    let rejectDelete = true;
     let finishDelete!: () => void;
     const pendingDelete = new Promise<void>((resolve) => {
       finishDelete = resolve;
@@ -526,6 +544,10 @@ describe("Factory files", () => {
         );
       if (path === `${base}/files/file`) {
         if (init?.method === "DELETE") {
+          if (rejectDelete) {
+            rejectDelete = false;
+            return json({ error: { code: "conflict", message: "Delete could not finish" } }, 409);
+          }
           return pendingDelete.then(() => {
             removed = true;
             return json({ deleted: true });
@@ -549,10 +571,18 @@ describe("Factory files", () => {
     ).toBe(false);
     fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
+    const retryDialog = screen.getByRole("dialog", { name: "Permanently delete this file?" });
+    expect(await within(retryDialog).findByRole("alert")).toHaveTextContent(
+      "Delete could not finish",
+    );
+    expect(removed).toBe(false);
+    expect(screen.getAllByRole("alert")).toHaveLength(1);
+    expect(screen.getByRole("heading", { name: "Design notes", hidden: true })).toBeInTheDocument();
+    fireEvent.click(within(retryDialog).getByRole("button", { name: "Delete permanently" }));
     await waitFor(() =>
       expect(
         vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
-      ).toHaveLength(1),
+      ).toHaveLength(2),
     );
     fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
     fireEvent.click(screen.getByRole("button", { name: "Close" }));
@@ -565,7 +595,7 @@ describe("Factory files", () => {
     expect(newerDraft).toHaveValue("Keep the second file draft");
     expect(
       vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
-    ).toHaveLength(1);
+    ).toHaveLength(2);
     fireEvent.click(screen.getByRole("button", { name: "Delete file…" }));
     fireEvent.click(screen.getByRole("button", { name: "Delete permanently" }));
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());

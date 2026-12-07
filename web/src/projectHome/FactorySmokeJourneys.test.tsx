@@ -542,8 +542,19 @@ it.each([false, true])(
     // The host boundary supplies new people; standalone suggestions use existing shares.
     if (!hostSearch) await within(dialog).findByText(PERSON);
     const person = within(dialog).getByRole("combobox", { name: "User ID" });
-    fireEvent.change(person, { target: { value: "stranger" } });
+    fireEvent.change(person, { target: { value: "stranger@example.test" } });
     expect(within(dialog).queryByRole("option")).toBeNull();
+    if (!hostSearch) {
+      fireEvent.click(within(dialog).getByRole("button", { name: "Share" }));
+      await within(dialog).findByRole("button", {
+        name: "Stop sharing with stranger@example.test",
+      });
+      expect(server.shares.some((share) => share.user_id === "stranger@example.test")).toBe(true);
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "Stop sharing with stranger@example.test" }),
+      );
+      await waitFor(() => expect(within(dialog).queryByText("stranger@example.test")).toBeNull());
+    }
     fireEvent.change(person, { target: { value: "REAd" } });
     expect(await within(dialog).findByRole("option", { name: PERSON })).toBeVisible();
     fireEvent.keyDown(person, { key: "ArrowDown" });
