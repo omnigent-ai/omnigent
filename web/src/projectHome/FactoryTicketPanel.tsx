@@ -500,11 +500,7 @@ export function FactoryTicketPanel({
                   : undefined
             }
             onChange={(value) =>
-              editor.change(
-                ticket,
-                "description",
-                replaceTicketMediaText(description, value, projectId),
-              )
+              updateDescriptionMedia((current) => replaceTicketMediaText(current, value, projectId))
             }
             onStart={(field) => editor.start(ticket, field)}
             onSave={save}

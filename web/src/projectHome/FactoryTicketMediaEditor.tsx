@@ -14,6 +14,7 @@ import {
   ticketMediaError,
   ticketMediaMarkdown,
   ticketMediaReferences,
+  removeTicketMedia,
 } from "./factoryTicketMediaFormat";
 import { FactoryTicketMedia } from "./FactoryTicketMedia";
 import { refreshProjectFileLists } from "./ProjectFiles";
@@ -206,33 +207,39 @@ export function FactoryTicketMediaEditor({
           aria-label="Attached media"
           className="grid grid-cols-2 gap-3 rounded-xl border bg-muted/20 p-3 [&_img]:max-h-28 [&_video]:max-h-28"
         >
-          {references.map((reference) => (
-            <div
-              key={`${reference.fileId}-${reference.start}`}
-              className="flex min-w-0 items-start gap-2"
-            >
-              <div className="min-w-0 flex-1">
-                <FactoryTicketMedia
-                  projectId={projectId}
-                  fileId={reference.fileId}
-                  alt={reference.alt}
-                />
-              </div>
-              <Button
-                type="button"
-                variant="ghost"
-                size="icon-sm"
-                disabled={disabled}
-                aria-label={`Remove ${reference.alt}`}
-                onClick={() => {
-                  const markdown = text.slice(reference.start, reference.end);
-                  updateText((current) => current.replace(markdown, ""));
-                }}
+          {references.map((reference, index) => {
+            const occurrence = references
+              .slice(0, index)
+              .filter((item) => item.fileId === reference.fileId).length;
+            return (
+              <div
+                key={`${reference.fileId}-${occurrence}`}
+                className="flex min-w-0 items-start gap-2"
               >
-                <XIcon aria-hidden />
-              </Button>
-            </div>
-          ))}
+                <div className="min-w-0 flex-1">
+                  <FactoryTicketMedia
+                    projectId={projectId}
+                    fileId={reference.fileId}
+                    alt={reference.alt}
+                  />
+                </div>
+                <Button
+                  type="button"
+                  variant="ghost"
+                  size="icon-sm"
+                  disabled={disabled}
+                  aria-label={`Remove ${reference.alt}`}
+                  onClick={() => {
+                    updateText((current) =>
+                      removeTicketMedia(current, projectId, reference.fileId, occurrence),
+                    );
+                  }}
+                >
+                  <XIcon aria-hidden />
+                </Button>
+              </div>
+            );
+          })}
         </div>
       )}
       {dragging && target && (

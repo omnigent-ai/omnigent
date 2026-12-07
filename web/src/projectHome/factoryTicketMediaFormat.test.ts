@@ -7,6 +7,7 @@ import {
   ticketMediaReferences,
   ticketMediaEditorText,
   replaceTicketMediaText,
+  removeTicketMedia,
 } from "./factoryTicketMediaFormat";
 
 const project = "a".repeat(32),
@@ -51,5 +52,26 @@ describe("Factory ticket media", () => {
     expect(ticketMediaReferences(markdown, "c".repeat(32))).toEqual([]);
     expect(ticketMediaReferences(`![other](https://example.test${url})`, project)).toEqual([]);
     expect(ticketMediaReferences(`![other](${url}?url=https://example.test)`, project)).toEqual([]);
+    for (const prose of ["hello ", "hello world\n", "\n", "hello\n\n\n\n", "   "]) {
+      const attached = appendTicketMedia(prose, markdown);
+      expect(ticketMediaEditorText(attached, project)).toBe(prose);
+      const changed = replaceTicketMediaText(attached, prose + "more ", project);
+      expect(ticketMediaEditorText(changed, project)).toBe(prose + "more ");
+    }
+    const inline = `See ${markdown} here.\n\nAfterward.`;
+    expect(ticketMediaEditorText(inline, project)).toBe(inline);
+    expect(replaceTicketMediaText(inline, inline + " ", project)).toBe(inline + " ");
+    const mixed = appendTicketMedia(inline, markdown);
+    expect(ticketMediaEditorText(mixed, project)).toBe(inline);
+    expect(replaceTicketMediaText(mixed, inline + "!", project)).toBe(
+      appendTicketMedia(inline + "!", markdown),
+    );
+    const code = `\`${markdown}\`\n\n\`\`\`md\n${markdown}\n\`\`\``;
+    expect(removeTicketMedia(appendTicketMedia(code, markdown), project, fileId, 0)).toBe(code);
+    const repeated = appendTicketMedia(appendTicketMedia("Keep", markdown), markdown);
+    expect(removeTicketMedia(repeated, project, fileId, 1)).toBe(
+      appendTicketMedia("Keep", markdown),
+    );
+    expect(removeTicketMedia(inline, project, fileId, 0)).toBe("See  here.\n\nAfterward.");
   });
 });

@@ -1,5 +1,8 @@
 # Factory inline ticket creation and media
 
+Create tickets beside the board and include image or video context in their
+descriptions and comments, with recoverable drafts and authenticated previews.
+
 ## Sub-features
 
 - `inline-creation`: Header and empty-lane New ticket actions open one panel beside
@@ -25,6 +28,9 @@ and media, then Create ticket. On an existing ticket choose Edit description or
 use the comment composer. Viewers can read existing media but cannot upload.
 
 ## Driving it with the repro environment
+
+Preconditions: a Factory project with Editor access, and supported images or short
+videos under 50 MB. Reuse the existing project's ticket when verifying edits.
 
 - `web/src/projectHome/FactoryTicketBoard.test.tsx`: Existing inline creation,
   draft, permissions and navigation scenarios, plus the three-editor media matrix.

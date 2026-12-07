@@ -28,12 +28,12 @@ export function FactoryTicketMedia({
     gcTime: 0,
   });
   if (file.isError)
-    return <p className="text-sm text-muted-foreground">Attachment unavailable: {alt}</p>;
+    return <span className="text-sm text-muted-foreground">Attachment unavailable: {alt}</span>;
   if (!file.data)
     return (
-      <p role="status" className="text-sm text-muted-foreground">
+      <span role="status" className="text-sm text-muted-foreground">
         Loading {alt}…
-      </p>
+      </span>
     );
   return <MediaBytes key={file.data.id} file={file.data} alt={alt} />;
 }
@@ -69,18 +69,18 @@ function MediaBytes({ file, alt }: { file: ProjectFile; alt: string }) {
   }, [file.url, file.content_type, file.bytes, videoType, attempt]);
   if (failed)
     return (
-      <div className="text-sm text-muted-foreground">
+      <span className="text-sm text-muted-foreground">
         Couldn’t preview {alt}.{" "}
         <Button type="button" variant="link" size="sm" onClick={() => setAttempt((n) => n + 1)}>
           Retry preview
         </Button>
-      </div>
+      </span>
     );
   if (!source)
     return (
-      <p role="status" className="text-sm text-muted-foreground">
+      <span role="status" className="text-sm text-muted-foreground">
         Loading {alt}…
-      </p>
+      </span>
     );
   return videoType ? (
     <video

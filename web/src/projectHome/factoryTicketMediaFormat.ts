@@ -24,7 +24,7 @@ export function ticketMediaMarkdown(filename: string, url: string): string {
   return `![${alt}](${url})`;
 }
 export function appendTicketMedia(text: string, markdown: string): string {
-  return text.trim() ? `${text.trimEnd()}\n\n${markdown}` : markdown;
+  return text ? `${text}\n\n${markdown}` : markdown;
 }
 
 interface MarkdownNode {
@@ -61,25 +61,42 @@ export function ticketMediaReferences(text: string, projectId: string): TicketMe
   return found;
 }
 
-/** Keep uploaded references in the draft, while the text box shows the person's prose. */
-export function ticketMediaEditorText(text: string, projectId: string): string {
-  let end = 0;
-  const prose: string[] = [];
+/** Hide only a trailing attachment group; existing inline Markdown stays in place. */
+function trailingMediaStart(text: string, projectId: string): number | null {
   const references = ticketMediaReferences(text, projectId);
-  if (!references.length) return text;
-  for (const reference of references) {
-    prose.push(text.slice(end, reference.start));
-    end = reference.end;
+  let index = references.length - 1;
+  if (index < 0 || references[index].end !== text.length) return null;
+  while (index > 0) {
+    const gap = text.slice(references[index - 1].end, references[index].start);
+    if (gap !== "\n" && gap !== "\n\n") break;
+    index -= 1;
   }
-  prose.push(text.slice(end));
-  return prose
-    .join("")
-    .replace(/\n{3,}/g, "\n\n")
-    .trimEnd();
+  const start = references[index].start;
+  return start === 0 || text.slice(start - 2, start) === "\n\n" ? start : null;
+}
+
+/** Remove exactly the attachment separator, preserving every character of typed prose. */
+export function ticketMediaEditorText(text: string, projectId: string): string {
+  const start = trailingMediaStart(text, projectId);
+  return start === null ? text : text.slice(0, Math.max(0, start - 2));
 }
 export function replaceTicketMediaText(current: string, prose: string, projectId: string): string {
-  const links = ticketMediaReferences(current, projectId).map((reference) =>
-    current.slice(reference.start, reference.end),
-  );
-  return links.length ? appendTicketMedia(prose, links.join("\n")) : prose;
+  const start = trailingMediaStart(current, projectId);
+  return start === null ? prose : appendTicketMedia(prose, current.slice(start));
+}
+
+export function removeTicketMedia(
+  text: string,
+  projectId: string,
+  fileId: string,
+  occurrence: number,
+): string {
+  const reference = ticketMediaReferences(text, projectId).filter((item) => item.fileId === fileId)[
+    occurrence
+  ];
+  if (!reference) return text;
+  let { start, end } = reference;
+  if (start >= 2 && text.slice(start - 2, start) === "\n\n") start -= 2;
+  else if (start === 0 && text.slice(end, end + 2) === "\n\n") end += 2;
+  return text.slice(0, start) + text.slice(end);
 }
