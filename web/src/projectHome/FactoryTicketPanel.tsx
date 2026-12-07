@@ -236,7 +236,7 @@ export function FactoryTicketPanel({
     enabled: !unavailable,
   });
   const updateDescriptionMedia = (update: (current: string) => string) =>
-    editor.setDescription((current) => update(current ?? ticketQuery.data?.description ?? ""));
+    ticketQuery.data && editor.change(ticketQuery.data, "description", update);
   const descriptionMedia = useFactoryTicketMedia(
     projectId,
     ticketId,
@@ -751,17 +751,25 @@ function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
       focusRequest.current = field;
     },
     isDirty,
-    change: (ticket: Ticket, field: TicketEditField, value: string) => {
+    change: (
+      ticket: Ticket,
+      field: TicketEditField,
+      update: string | ((current: string) => string),
+    ) => {
       const baseline = local?.baseline ?? { title: ticket.title, description: ticket.description };
-      const next = { ...fields(ticket), [field]: value };
-      const changed = differs(field, value, baseline);
-      const draftBacked = {
-        title: (local?.draftBacked.title ?? false) || draftTitle !== null,
-        description: (local?.draftBacked.description ?? false) || draftDescription !== null,
-      };
-      draftBacked[field] = changed;
-      setLocalEdit({ scope, ...next, baseline, draftBacked });
-      (field === "title" ? setTitle : setDescription)(changed ? value : null);
+      (field === "title" ? setTitle : setDescription)((current) => {
+        const value =
+          typeof update === "function" ? update(current ?? fields(ticket)[field]) : update;
+        const next = { ...fields(ticket), [field]: value };
+        const changed = differs(field, value, baseline);
+        const draftBacked = {
+          title: (local?.draftBacked.title ?? false) || draftTitle !== null,
+          description: (local?.draftBacked.description ?? false) || draftDescription !== null,
+        };
+        draftBacked[field] = changed;
+        setLocalEdit({ scope, ...next, baseline, draftBacked });
+        return changed ? value : null;
+      });
     },
     cancel: () => {
       if (writePending) return;

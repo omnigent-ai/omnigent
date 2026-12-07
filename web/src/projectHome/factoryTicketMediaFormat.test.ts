@@ -68,7 +68,8 @@ describe("Factory ticket media", () => {
     );
     const code = `\`${markdown}\`\n\n\`\`\`md\n${markdown}\n\`\`\``;
     expect(removeTicketMedia(appendTicketMedia(code, markdown), project, fileId, 0)).toBe(code);
-    const repeated = appendTicketMedia(appendTicketMedia("Keep", markdown), markdown);
+    const second = ticketMediaMarkdown("second.png", url);
+    const repeated = appendTicketMedia(appendTicketMedia("Keep", markdown), second);
     expect(removeTicketMedia(repeated, project, fileId, 1)).toBe(
       appendTicketMedia("Keep", markdown),
     );

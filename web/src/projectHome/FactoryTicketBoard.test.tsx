@@ -29,6 +29,11 @@ import {
 } from "./ProjectHomeHeader";
 
 const viewport = vi.hoisted(() => ({ phone: false }));
+const identity = vi.hoisted(() => ({
+  known: true,
+  owner: null as string | null,
+  listeners: new Set<() => void>(),
+}));
 vi.mock("@/hooks/useIsMobileViewport", async (importOriginal) => ({
   ...(await importOriginal<typeof MobileViewportModule>()),
   useIsMobileViewport: () => viewport.phone,
@@ -60,7 +65,15 @@ vi.mock("@/lib/ticketActivityUpdates", () => ({ watchTicketActivity: vi.fn() }))
 // Drafts are kept once the server has said who's signed in.
 vi.mock("@/lib/identity", async (importOriginal) => ({
   ...(await importOriginal<typeof IdentityModule>()),
-  getIdentityStatus: () => ({ kind: "signedIn", userId: null }),
+  getIdentityStatus: () =>
+    identity.known ? { kind: "signedIn", userId: identity.owner } : { kind: "unknown" },
+  getCurrentUserId: () => identity.owner,
+  subscribeIdentity: (listener: () => void) => {
+    identity.listeners.add(listener);
+    return () => {
+      identity.listeners.delete(listener);
+    };
+  },
 }));
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
@@ -376,6 +389,9 @@ function captureSessionFrames() {
 }
 
 beforeEach(() => {
+  identity.known = true;
+  identity.owner = null;
+  for (const listener of identity.listeners) listener();
   viewport.phone = false;
   vi.mocked(watchTicketActivity)
     .mockReset()
@@ -5883,6 +5899,7 @@ describe("Factory ticket inline media", () => {
   it.each(["create", "description", "comment"] as const)(
     "retains %s media through upload/save failures and panel navigation",
     async (surface) => {
+      identity.known = false;
       vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ticket-media");
       vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
       const fileId = "11111111222222223333333344444444";
@@ -5957,20 +5974,61 @@ describe("Factory ticket inline media", () => {
       expect(within(editor).getByRole("button", { name: submit })).toBeDisabled();
       fireEvent.click(within(editor).getByRole("button", { name: "Retry upload" }));
       await waitFor(() => expect(finishUpload).toBeDefined());
+      act(() => {
+        identity.known = true;
+        identity.owner = "writer@example.test";
+        for (const listener of identity.listeners) listener();
+      });
+      expect(await within(editor).findByText(/clip.mp4 · Uploading/)).toBeInTheDocument();
+      expect(within(editor).getByRole("button", { name: submit })).toBeDisabled();
+      if (surface === "create") {
+        act(() => {
+          identity.owner = "other@example.test";
+          for (const listener of identity.listeners) listener();
+        });
+        expect(within(editor).getByRole("textbox", { name: "Description" })).toHaveValue("");
+        expect(within(editor).queryByText(/clip.mp4 · Uploading/)).toBeNull();
+        act(() => {
+          identity.owner = "writer@example.test";
+          for (const listener of identity.listeners) listener();
+        });
+        expect(within(editor).getByRole("textbox", { name: "Description" })).toHaveValue(
+          "Keep this context",
+        );
+        expect(await within(editor).findByText(/clip.mp4 · Uploading/)).toBeInTheDocument();
+      }
       fireEvent.keyDown(textbox, { key: "Enter", ctrlKey: true });
+      fireEvent.submit(editor);
       expect(
         recorded.filter(
           (r) =>
-            r.method === "POST" && (r.path.endsWith("/tickets") || r.path.endsWith("/comments")),
+            r.method === "PATCH" ||
+            (r.method === "POST" && (r.path.endsWith("/tickets") || r.path.endsWith("/comments"))),
         ),
       ).toEqual([]);
       fireEvent.click(screen.getByRole("button", { name: "Close ticket" }));
+      if (surface === "create")
+        act(() => {
+          identity.owner = "other@example.test";
+          for (const listener of identity.listeners) listener();
+        });
       await act(async () =>
         finishUpload([
           201,
           { id: fileId, filename: "clip.mp4", url: contentUrl, content_type: "video/mp4" },
         ]),
       );
+      if (surface === "create") {
+        fireEvent.click(screen.getByRole("button", { name: "New ticket" }));
+        const other = screen.getByRole("region", { name: "New ticket" });
+        expect(within(other).getByRole("textbox", { name: label })).toHaveValue("");
+        expect(within(other).queryByRole("button", { name: "Remove clip.mp4" })).toBeNull();
+        fireEvent.click(within(other).getByRole("button", { name: "Close ticket" }));
+        act(() => {
+          identity.owner = "writer@example.test";
+          for (const listener of identity.listeners) listener();
+        });
+      }
       if (surface === "create") fireEvent.click(screen.getByRole("button", { name: "New ticket" }));
       else await openTicketCard();
       panel = screen.getByTestId("factory-ticket-panel");
@@ -5985,6 +6043,8 @@ describe("Factory ticket inline media", () => {
             r.method === "POST" && (r.path.endsWith("/files") || r.path.endsWith("/attachments")),
         ),
       ).toHaveLength(2);
+      for (const [, init] of vi.mocked(fetch).mock.calls)
+        if (init?.body instanceof FormData) expect(init.body.has("ticket_id")).toBe(false);
       const video = await within(panel).findByLabelText("clip.mp4", { selector: "video" });
       expect(video).toHaveAttribute("src", "blob:ticket-media");
       expect(video).toHaveAttribute("controls");
@@ -6085,12 +6145,47 @@ describe("Factory ticket inline media", () => {
     },
   );
 
+  it("drops an exact description undo before reopening newer text and saving only the title", async () => {
+    let description = "It loops after sign-in.";
+    const recorded = serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`
+          ? [200, ticket({ description })]
+          : undefined,
+    });
+    const client = renderHome(true);
+    const panel = await openTicketCard();
+    fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
+    const input = within(panel).getByRole("textbox", { name: "Description" });
+    fireEvent.change(input, { target: { value: "Temporary change" } });
+    fireEvent.change(input, { target: { value: description } });
+    fireEvent.click(within(panel).getByRole("button", { name: "Close ticket" }));
+    description = "A newer remote description";
+    await act(async () => {
+      await client.invalidateQueries({ queryKey: factoryKeys.ticket(PROJECT_ID, TICKET_ID) });
+    });
+    const reopened = await openTicketCard();
+    fireEvent.click(await within(reopened).findByRole("button", { name: "Edit description" }));
+    expect(within(reopened).getByRole("textbox", { name: "Description" })).toHaveValue(description);
+    fireEvent.change(within(reopened).getByRole("textbox", { name: "Title" }), {
+      target: { value: "Only the title changed" },
+    });
+    fireEvent.click(within(reopened).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(recorded.filter((r) => r.method === "PATCH")).toHaveLength(1));
+    expect(recorded.find((r) => r.method === "PATCH")?.body).toEqual({
+      title: "Only the title changed",
+    });
+  });
+
   it("keeps inline media in its Markdown list, quote and reference-link document", async () => {
     vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:ticket-image");
     vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
     const fileId = "11111111222222223333333344444444";
     const media = `![inline](/v1/projects/${PROJECT_ID}/files/${fileId}/content)`;
-    const description = `- Before ${media} after [guide][reference]\n\n> Quoted ${media} ending\n\n[reference]: https://example.test/guide`;
+    const quoted = media.replace("![inline]", "![quoted]");
+    const description = `- Before ${media} after [guide][reference]\n\n> Quoted ${quoted} ending\n\n\`${media}\`\n\n[reference]: https://example.test/guide`;
     serve({
       owned: true,
       level: LEVEL_EDIT,
@@ -6119,9 +6214,18 @@ describe("Factory ticket inline media", () => {
     expect(guide).toHaveAttribute("href", "https://example.test/guide");
     expect(guide.closest("li")).toHaveTextContent("Before");
     expect(guide.closest("li")).toHaveTextContent("after");
-    const previews = await within(panel).findAllByRole("img", { name: "inline" });
+    const previews = [
+      await within(panel).findByRole("img", { name: "inline" }),
+      await within(panel).findByRole("img", { name: "quoted" }),
+    ];
     for (const preview of previews) expect(preview).toHaveAttribute("src", "blob:ticket-image");
     expect(previews[0].closest("li")).toBe(guide.closest("li"));
     expect(previews[1].closest("blockquote")).toHaveTextContent("Quoted ending");
+    fireEvent.click(within(panel).getByRole("button", { name: "Edit description" }));
+    fireEvent.click(within(panel).getByRole("button", { name: "Remove inline" }));
+    expect(within(panel).getByRole("textbox", { name: "Description" })).toHaveValue(
+      description.replace(`Before ${media}`, "Before "),
+    );
+    expect(within(panel).getByRole("button", { name: "Remove quoted" })).toBeInTheDocument();
   });
 });

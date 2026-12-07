@@ -1,4 +1,4 @@
-import { useRef, useState, type ReactNode } from "react";
+import { useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { useMutation, useMutationState, useQueryClient } from "@tanstack/react-query";
 import { PaperclipIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -7,7 +7,8 @@ import { useFileDropTarget } from "@/hooks/useFileDropTarget";
 import { clipboardFiles } from "@/lib/attachments";
 import { factoryKeys, uploadProjectFile, writeErrorMessage } from "@/lib/factoryApi";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
-import { useFactoryDraftRevision } from "./factoryTicketDrafts";
+import { subscribeIdentity } from "@/lib/identity";
+import { factoryDraftSender, useFactoryDraftRevision } from "./factoryTicketDrafts";
 import {
   appendTicketMedia,
   FACTORY_MEDIA_ACCEPT,
@@ -23,6 +24,12 @@ type UpdateText = (update: (current: string) => string) => void;
 interface MediaSelection {
   file: File;
   controller: AbortController;
+  sender: ReturnType<typeof factoryDraftSender>;
+  revision: number;
+  updateText: UpdateText;
+  stopSettling?: () => void;
+  completed?: string;
+  appended?: boolean;
 }
 
 /** Pending/failed selections survive panel navigation in the same query client and identity. */
@@ -35,10 +42,23 @@ export function useFactoryTicketMedia(
   const client = useQueryClient();
   const owner = useWorkspaceDraftOwner();
   const revision = useFactoryDraftRevision(projectId, ticketId);
-  const mutationKey = [...factoryKeys.board(projectId), "media", ticketId, field, owner, revision];
+  const mutationKey = [...factoryKeys.board(projectId), "media", ticketId, field];
+  const filters = {
+    mutationKey,
+    exact: true,
+    predicate: (mutation: { state: { variables?: unknown } }) => {
+      const selection = mutation.state.variables as MediaSelection | undefined;
+      return selection?.sender.owner === owner && selection.revision === revision;
+    },
+  };
+  const cache = client.getMutationCache();
   const upload = useMutation({
     mutationKey,
-    scope: { id: JSON.stringify(mutationKey) },
+    scope: {
+      id:
+        cache.findAll(filters)[0]?.options.scope?.id ??
+        JSON.stringify([...mutationKey, owner, revision]),
+    },
     gcTime: Infinity,
     retry: false,
     mutationFn: (selection: MediaSelection) => {
@@ -47,29 +67,32 @@ export function useFactoryTicketMedia(
         projectId,
         selection.file,
         "",
-        ticketId ?? undefined,
+        undefined,
         selection.controller.signal,
       );
     },
     onSuccess: (file, selection) => {
-      if (!selection.controller.signal.aborted)
-        updateText((current) =>
-          appendTicketMedia(current, ticketMediaMarkdown(file.filename, file.url)),
-        );
+      selection.completed = ticketMediaMarkdown(file.filename, file.url);
+      if (
+        !selection.controller.signal.aborted &&
+        selection.sender.owner === factoryDraftSender().owner
+      ) {
+        selection.updateText((current) => appendTicketMedia(current, selection.completed!));
+        selection.appended = true;
+      }
       void refreshProjectFileLists(client, projectId);
       if (ticketId)
         void client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
     },
-    onSettled: () =>
+    onSettled: (_data, _error, selection) =>
       queueMicrotask(() => {
-        for (const entry of client
-          .getMutationCache()
-          .findAll({ mutationKey, exact: true, status: "success" }))
-          client.getMutationCache().remove(entry);
+        if (selection.appended)
+          for (const entry of cache.findAll({ mutationKey, exact: true, status: "success" }))
+            if (entry.state.variables === selection) cache.remove(entry);
       }),
   });
-  const entries = useMutationState({
-    filters: { mutationKey, exact: true, predicate: (mutation) => !!mutation.state.variables },
+  const observedEntries = useMutationState({
+    filters,
     select: (mutation) => ({
       mutation,
       selection: mutation.state.variables as MediaSelection,
@@ -78,16 +101,47 @@ export function useFactoryTicketMedia(
       error: mutation.state.error,
     }),
   });
+  const entries = observedEntries.filter(
+    (entry) => entry.selection.sender.owner === owner && entry.selection.revision === revision,
+  );
+  useLayoutEffect(() => {
+    for (const entry of entries) {
+      const selection = entry.selection;
+      if (entry.status !== "success" || !selection.completed || selection.appended) continue;
+      if (!selection.controller.signal.aborted)
+        updateText((current) => appendTicketMedia(current, selection.completed!));
+      selection.appended = true;
+      cache.remove(entry.mutation);
+    }
+  }, [entries, updateText, cache]);
   const outstanding = entries.filter(
     (entry) => entry.status === "pending" || entry.status === "error",
   );
   const [error, setError] = useState<string | null>(null);
   const remove = (entry: (typeof entries)[number]) => {
     entry.selection.controller.abort();
+    entry.selection.stopSettling?.();
     client.getMutationCache().remove(entry.mutation);
     void client.getMutationCache().runNext(entry.mutation);
   };
-  const attach = (file: File) => upload.mutate({ file, controller: new AbortController() });
+  const attach = (file: File) => {
+    const selection: MediaSelection = {
+      file,
+      controller: new AbortController(),
+      sender: factoryDraftSender(),
+      revision,
+      updateText,
+    };
+    if (!selection.sender.known)
+      // Bind once at initial settlement, even if the panel has closed in the meantime.
+      selection.stopSettling = subscribeIdentity(() => {
+        const settled = factoryDraftSender();
+        if (!settled.known) return;
+        selection.sender = settled;
+        selection.stopSettling?.();
+      });
+    upload.mutate(selection);
+  };
   return {
     entries: outstanding,
     error,
@@ -101,7 +155,7 @@ export function useFactoryTicketMedia(
     isBlocked: () =>
       client
         .getMutationCache()
-        .findAll({ mutationKey, exact: true })
+        .findAll(filters)
         .some((entry) => ["pending", "error"].includes(entry.state.status)),
     retry: (entry: (typeof entries)[number]) => {
       remove(entry);
