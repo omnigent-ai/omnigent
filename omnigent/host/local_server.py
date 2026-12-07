@@ -530,9 +530,14 @@ def stop_local_omnigent_server() -> None:
     existing = _read_local_server_pid_file()
     if existing is not None:
         pid, _port = existing
-        from omnigent.planes.supervisor import stop_recorded_pair
+        from omnigent.planes.supervisor import PairSurvivors, stop_recorded_pair
 
-        if not stop_recorded_pair(_local_data_dir(), pid):
+        try:
+            pair_handled = stop_recorded_pair(_local_data_dir(), pid)
+        except PairSurvivors as exc:
+            _logger.warning("%s", exc.format_message())
+            pair_handled = True
+        if not pair_handled:
             _terminate_pid(pid)
     with contextlib.suppress(OSError):
         _LOCAL_SERVER_PID_PATH.unlink()
@@ -656,8 +661,9 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
         current_sig = _read_local_server_sig()
         reuse_pair = False
         pair_record = (
-            _local_data_dir() / "plane-pair.json"
-        ).exists() and current_sig == server_config_signature(two_process=True)
+            current_sig == server_config_signature(two_process=True)
+            and (_local_data_dir() / "plane-pair.json").exists()
+        )
         if pair_record:
             from omnigent.planes.supervisor import adoptable
 

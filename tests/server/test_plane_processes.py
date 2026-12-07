@@ -493,6 +493,17 @@ if "--plane" in sys.argv:
                     before = record["parent"]
                     record = background()
                     assert record["parent"] == before
+                    equivalent = subprocess.run(
+                        [arg for arg in command if arg != "--no-open"],
+                        env=env,
+                        cwd=_REPO,
+                        capture_output=True,
+                        text=True,
+                        timeout=30,
+                    )
+                    assert equivalent.returncode == 0 and "reusing" in equivalent.stdout, (
+                        equivalent.stderr
+                    )
                     reused = subprocess.run(
                         command, env=env, cwd=_REPO, capture_output=True, text=True, timeout=30
                     )

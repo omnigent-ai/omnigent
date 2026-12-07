@@ -166,6 +166,8 @@ def _resolve_server_configuration(
     database_uri: str | None,
     conversation_database_uri: str | None,
     artifact_location: str | None,
+    *,
+    for_pair: bool = False,
 ) -> dict[str, Any]:
     """Resolve file settings and storage locations once for startup and pair reuse."""
     from omnigent.server.server_config import (
@@ -173,6 +175,8 @@ def _resolve_server_configuration(
         load_server_config,
     )
 
+    if for_pair and config_path is None and global_config_path().exists():
+        config_path = str(global_config_path())
     cfg = _load_config(config_path)
     authority_id = cfg.get("shared_preferences_authority_id")
     if authority_id is not None:
@@ -215,6 +219,7 @@ def _resolve_server_configuration(
         art_loc = str(Path(config_path).parent / art_loc)
 
     return {
+        "config_path": config_path,
         "cfg": cfg,
         "server_config": server_config,
         "database_uri": db_uri,
@@ -5108,7 +5113,7 @@ def server(
         from omnigent.host.local_server import _local_data_dir
 
         resolved_configuration = _resolve_server_configuration(
-            config_path, database_uri, conversation_database_uri, artifact_location
+            config_path, database_uri, conversation_database_uri, artifact_location, for_pair=True
         )
         from omnigent.server.managed_hosts import parse_sandbox_config
 
@@ -5118,7 +5123,12 @@ def server(
             )
         except ValueError as exc:
             raise click.ClickException(str(exc)) from exc
-        pair_signature = supervisor.signature(ctx.params, configuration=resolved_configuration)
+        pair_signature = supervisor.signature(
+            ctx.params,
+            configuration=resolved_configuration,
+            local_server=_is_canonical_local_server
+            or os.environ.get("OMNIGENT_PLANE_LOCAL_PAIR") == "1",
+        )
         pair_url = supervisor.reusable(_local_data_dir(), pair_signature)
         if pair_url is not None:
             click.echo(f"A two-process server is already running at {pair_url} — reusing it.")
@@ -5239,7 +5249,7 @@ def server(
         ]
         for flag, value in (
             ("--conversation-database-uri", conv_db_uri),
-            ("--config", config_path),
+            ("--config", resolved_configuration["config_path"]),
             ("--memory-backend", memory_backend),
             ("--execution-timeout", execution_timeout),
         ):
@@ -5583,9 +5593,13 @@ def server(
 def _stop_untracked_server_or_pair() -> int | None:
     """Use the pair's grace before falling back to the ordinary orphan sweep."""
     from omnigent.host.local_server import _local_data_dir
-    from omnigent.planes.supervisor import stop_untracked_pair
+    from omnigent.planes.supervisor import PairSurvivors, stop_untracked_pair
 
-    pid = stop_untracked_pair(_local_data_dir())
+    try:
+        pid = stop_untracked_pair(_local_data_dir())
+    except PairSurvivors as exc:
+        click.echo(f"Warning: {exc.format_message()}", err=True)
+        return None
     return pid if pid is not None else stop_untracked_local_server()
 
 

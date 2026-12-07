@@ -191,21 +191,26 @@ def test_plane_commands_keep_config_credentials_private(tmp_path: Path, plane: s
         "unreadable-key",
         "missing-key",
         "admin-password",
+        "clock-shift",
+        "background-equivalent",
+        "yaml-keys",
+        "adopt-missing-key",
+        "adopt-bad-record",
+        "public-key",
     ],
 )
-def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypatch, case):
+def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypatch, caplog, case):
     # A held lease guards the whole effective-config boundary without booting another server.
     import contextlib
     import fcntl
     import os
 
     import httpx
-    import psutil
     import yaml
 
     from omnigent.cli import _resolve_server_configuration
     from omnigent.host.local_server import server_config_signature
-    from omnigent.planes.supervisor import signature
+    from omnigent.planes.supervisor import _identity, signature
 
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "/proxy")
@@ -216,10 +221,20 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
     host = "0.0.0.0" if case == "non-loopback" else "127.0.0.1"
     if host == "0.0.0.0":
         monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "1")
-    config = tmp_path / "server.yaml"
+    if case == "background-equivalent":
+        monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path))
+        from omnigent.host import local_server
+
+        monkeypatch.setattr(
+            local_server, "_LOCAL_SERVER_BASE_PATH_PATH", tmp_path / "local_server.base_path"
+        )
+        (tmp_path / "local_server.base_path").write_text("/proxy")
+    config = tmp_path / ("config.yaml" if case == "background-equivalent" else "server.yaml")
     settings = {
         "sandbox": {"provider": "e2b", "server_url": "https://example.test", "shutdown_drain_s": 5}
     }
+    if case == "yaml-keys":
+        settings[True] = "valid YAML boolean key"
     config.write_text(yaml.safe_dump(settings))
     arguments = [
         "--two-process",
@@ -231,14 +246,35 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
         "/proxy",
         "--no-open",
     ]
+    effective = _resolve_server_configuration(str(config), None, None, None, for_pair=True)
+    if case == "background-equivalent":
+        arguments.remove("--no-open")
+        arguments += [
+            "--port",
+            "9100",
+            "--database-uri",
+            effective["database_uri"],
+            "--artifact-location",
+            effective["artifact_location"],
+        ]
     with cli.commands["server"].make_context("server", list(arguments)) as ctx:
-        effective = _resolve_server_configuration(str(config), None, None, None)
-        recorded_signature = signature(ctx.params, configuration=effective)
+        recorded_signature = signature(
+            ctx.params, configuration=effective, local_server=host != "0.0.0.0"
+        )
     runtime_signature = server_config_signature(two_process=True)
     monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH")
     for variable in auth_vars:
         monkeypatch.delenv(variable, raising=False)
-    changed = case not in {"loopback", "non-loopback", "admin-password"}
+    changed = case not in {
+        "loopback",
+        "non-loopback",
+        "admin-password",
+        "clock-shift",
+        "background-equivalent",
+        "yaml-keys",
+    }
+    if case == "background-equivalent":
+        arguments = ["--two-process"]
     if case in {"agent", "memory", "timeout"}:
         arguments += {
             "agent": ["--agent", str(tmp_path)],
@@ -249,7 +285,7 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
         arguments.remove("--no-open")
     elif case == "config-path":
         other = tmp_path / "other.yaml"
-        other.write_text(config.read_text())
+        other.write_text(config.read_text() + "\nexecution_timeout: 50\n")
         arguments[arguments.index(str(config))] = str(other)
     elif case in {"database", "conversations", "artifacts", "drain"}:
         if case == "drain":
@@ -270,11 +306,13 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
         (tmp_path / "plane-signature.key").chmod(0)
     elif case == "missing-key":
         (tmp_path / "plane-signature.key").unlink()
+    elif case == "public-key":
+        (tmp_path / "plane-signature.key").chmod(0o644)
     elif case == "admin-password":
         arguments += ["--admin-password", "test-bootstrap-value"]
     health = httpx.MockTransport(lambda request: httpx.Response(200, json={"status": "ok"}))
     with contextlib.ExitStack() as stack:
-        identity = {"pid": os.getpid(), "created": psutil.Process().create_time()}
+        identity = _identity(os.getpid())
         (tmp_path / "plane-pair.json").write_text(
             json.dumps(
                 {
@@ -289,6 +327,15 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
                 }
             )
         )
+        if case == "clock-shift":
+            import sys
+
+            if not sys.platform.startswith("linux"):
+                pytest.skip("Boot-time reader adjustment is Linux-only")
+            import psutil._pslinux as pslinux
+
+            original_boot_time = pslinux.boot_time
+            monkeypatch.setattr(pslinux, "boot_time", lambda: original_boot_time() - 3600)
         lock = stack.enter_context((tmp_path / "plane-pair.lock").open("w"))
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         client = stack.enter_context(httpx.Client(transport=health))
@@ -298,6 +345,19 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
             return client.get(url, **kwargs)
 
         monkeypatch.setattr(httpx, "get", health_request)
+        if case.startswith("adopt-"):
+            from omnigent.planes.supervisor import adoptable
+
+            monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "/proxy")
+            if case == "adopt-missing-key":
+                (tmp_path / "plane-signature.key").unlink()
+                assert adoptable(tmp_path) == "http://127.0.0.1:9100"
+                assert not (tmp_path / "plane-signature.key").exists()
+            else:
+                (tmp_path / "plane-pair.json").write_text("invalid JSON")
+                assert adoptable(tmp_path) is None
+                assert "not adoptable" in caplog.text
+            return
         result = CliRunner().invoke(cli, ["server", *arguments])
         if changed:
             assert result.exit_code != 0, result.output
@@ -306,15 +366,20 @@ def test_identical_base_path_invocation_reuses_recorded_pair(tmp_path, monkeypat
                 "stopping"
                 if case == "stopping"
                 else "key"
-                if case in {"bad-key", "unreadable-key", "missing-key"}
+                if case in {"bad-key", "unreadable-key", "missing-key", "public-key"}
                 else "already running"
             ) in result.output
+            if case not in {"stopping", "bad-key", "unreadable-key", "missing-key", "public-key"}:
+                assert (
+                    "different settings" in result.output
+                    and "omnigent server stop" in result.output
+                )
         else:
             assert result.exit_code == 0, result.output
             assert "reusing" in result.output
     if case == "missing-key":
         assert not (tmp_path / "plane-signature.key").exists()
-    if case not in {"bad-key", "unreadable-key", "missing-key"}:
+    if case not in {"bad-key", "unreadable-key", "missing-key", "public-key"}:
         key = tmp_path / "plane-signature.key"
         assert len(key.read_bytes()) == 32
         assert key.stat().st_mode & 0o777 == 0o600
@@ -480,15 +545,18 @@ def test_server_background_spawns(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.parametrize("listen_fd", [None, -1])
-def test_server_background_rejects_a_memory_backend_it_would_ignore(listen_fd):
+def test_server_background_rejects_a_memory_backend_it_would_ignore(monkeypatch, listen_fd):
     # Background mode ignores listener descriptors, but still refuses unsupported memory flags.
     arguments = ["server", "--background", "--memory-backend", "hindsight"]
+    spawned = []
+    monkeypatch.setattr("omnigent.cli.ensure_local_omnigent_server", lambda: spawned.append(True))
     if listen_fd is not None:
         arguments += ["--listen-fd", str(listen_fd)]
     result = CliRunner().invoke(cli, arguments)
     assert result.exit_code == 2, result.output
     assert "--memory-backend can't be combined with --background" in result.output
     assert "memory.backend" in result.output
+    assert spawned == []
 
 
 def test_server_background_with_base_path_sets_env_before_spawning(
