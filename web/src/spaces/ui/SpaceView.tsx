@@ -8,31 +8,18 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 
 import { Button } from "@/components/ui/button";
 import { CommentsPanel } from "@/shell/CommentsPanel";
-import { type Space, type SpaceContent, getSpaceContent } from "@/spaces/api/spaceApi";
+import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
+import { endSpaceOpening } from "@/lib/spaceRailTabs";
 import { SpaceFrame } from "@/spaces/host/SpaceFrame";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceBuildingState } from "./SpaceBuildingState";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { SpaceCommentsButton } from "./SpaceToolbar";
+import { TemplateDraftBanner } from "./TemplateDraftBanner";
 import { spaceErrorMessage, useSpaceNavigate } from "./spaceNavigation";
-import { SPACES_KEY } from "./spaceQueries";
+import { SPACES_KEY, permissionsKey, spaceContentKey, spaceContentQuery } from "./spaceQueries";
 import { useSpaceComments } from "./useSpaceComments";
-
-// A space's frame is recreated when the viewer leaves and returns, so its published content
-// stays cached well past the default 5 minutes. It is keyed by revision, and a publish loads again.
-const SPACE_CONTENT_GC_TIME_MS = 30 * 60 * 1000;
-
-function permissionsKey({ permissions }: Space): string {
-  return [permissions.read, permissions.write_data, permissions.publish, permissions.manage]
-    .map(Number)
-    .join("");
-}
-
-// The content's capabilities are the viewer's, so access that changes loads it again.
-function spaceContentKey(space: Space, revision: string) {
-  return [...SPACES_KEY, "content", space.id, revision, permissionsKey(space)] as const;
-}
 
 /**
  * While a newly published revision loads, the page keeps running the one before it, so a
@@ -75,10 +62,7 @@ function PublishedSpace({
   const [usedContent, setUsedContent] = useState<SpaceContent>();
   const pageUsed = usedContent !== undefined;
   const content = useQuery<SpaceContent, Error, SpaceContent, readonly unknown[]>({
-    queryKey: spaceContentKey(space, usedContent?.revision_id ?? revision),
-    queryFn: ({ signal }) => getSpaceContent(space.id, signal),
-    staleTime: Infinity,
-    gcTime: SPACE_CONTENT_GC_TIME_MS,
+    ...spaceContentQuery(space, usedContent?.revision_id ?? revision),
     placeholderData: previousRevisionOfSameSpace(space),
   });
   const [revisionChanged, setRevisionChanged] = useState(false);
@@ -115,6 +99,14 @@ function PublishedSpace({
   useEffect(() => {
     if (content.data && !content.isPlaceholderData) onContentLoaded?.(content.data);
   }, [content.data, content.isPlaceholderData, onContentLoaded]);
+  // A page that can't be shown mounts no frame, so nothing else would end a space's opening screen
+  // (see `beginSpaceOpening`): the notice it shows instead must be seen.
+  const unshown =
+    (content.isError && usedContent === undefined) ||
+    (shownContent !== undefined && shownContent.sdk_version !== SPACE_SDK_VERSION);
+  useEffect(() => {
+    if (unshown) endSpaceOpening(space.id);
+  }, [unshown, space.id]);
 
   // A used page keeps its frame when a refresh fails: the error would replace it and lose the draft.
   if (content.isError && usedContent === undefined) {
@@ -129,9 +121,12 @@ function PublishedSpace({
   }
   if (shownContent === undefined) {
     return (
-      <div className="flex min-h-60 flex-1 items-center justify-center gap-2 text-ui text-muted-foreground">
-        <Loader2Icon className="size-4 animate-spin" />
-        Loading space…
+      <div className="flex min-h-60 flex-1 flex-col items-center justify-center gap-2 px-6 text-center">
+        <p className="text-ui font-medium">{space.name}</p>
+        <p role="status" className="flex items-center gap-2 text-ui text-muted-foreground">
+          <Loader2Icon className="size-4 animate-spin" />
+          Loading space…
+        </p>
       </div>
     );
   }
@@ -265,6 +260,12 @@ export function SpaceView({
       {renderToolbar(<SpaceCommentsButton comments={comments} buttonRef={commentsButtonRef} />)}
     </div>
   );
+  // An unpublished space shows its building state, which mounts no frame, so a space opened from a
+  // link in this tab stops waiting for one (see `beginSpaceOpening`).
+  const unpublished = !space.published_revision;
+  useEffect(() => {
+    if (unpublished) endSpaceOpening(space.id);
+  }, [unpublished, space.id]);
   const reload = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: [...SPACES_KEY, "content", space.id] });
     onReloadSpace();
@@ -283,7 +284,10 @@ export function SpaceView({
         </div>
       )}
       {comments.error !== undefined && (
-        <div className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5 text-sm text-destructive">
+        <div
+          role="alert"
+          className="flex shrink-0 items-center gap-2 border-b border-border px-3 py-1.5 text-sm text-destructive"
+        >
           <TriangleAlertIcon className="size-3.5 shrink-0" />
           <span className="min-w-0 truncate">
             Couldn’t update the comments: {spaceErrorMessage(comments.error)}
@@ -293,6 +297,9 @@ export function SpaceView({
       {/* Below md the panel stacks under the space; from md it sits beside it. */}
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {space.pending_revision_id && (
+            <TemplateDraftBanner space={space} onPublished={onReloadSpace} />
+          )}
           {space.published_revision ? (
             <PublishedSpace
               // A new revision of this space keeps its state; another space, or the viewer's

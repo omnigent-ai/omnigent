@@ -525,7 +525,7 @@ export function PullRequestActivity({
         <strong>Activity Unavailable</strong>
         <span>{reviews.error}</span>
         <button type="button" onClick={reviews.retry}>
-          Try Again
+          Try again
         </button>
       </div>
     );
@@ -1026,7 +1026,7 @@ function Notices({
         <p className="comments-notice warning" role="alert">
           {FAILURE_TITLES[(hasPage && reviews.failure) || "read"]}: {reviews.error}{" "}
           <button type="button" onClick={reviews.retry}>
-            Try Again
+            Try again
           </button>
         </p>
       )}
@@ -1084,7 +1084,7 @@ function ActivityEmptyState({
       {narrowed && <span>Try other filters or search words.</span>}
       <div className="comments-empty-actions">
         <button type="button" onClick={clearAll}>
-          Clear Filters
+          Clear filters
         </button>
       </div>
     </div>

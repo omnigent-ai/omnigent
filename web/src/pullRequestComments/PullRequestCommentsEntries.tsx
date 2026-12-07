@@ -303,8 +303,8 @@ function ThreadLocation({
     <button
       type="button"
       className="comments-location comments-location-button"
-      title={`Show ${thread.path} in Changes`}
-      aria-label={`Show ${thread.path}, ${lineLabel}, in Changes`}
+      title={`Show ${thread.path} in changes`}
+      aria-label={`Show ${thread.path}, ${lineLabel}, in changes`}
       onClick={() => showInChanges(thread)}
     >
       {content}

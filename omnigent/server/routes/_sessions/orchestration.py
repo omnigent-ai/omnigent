@@ -97,6 +97,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_wrapper_label,
 )
 from omnigent.onboarding.provider_config import harness_owns_its_credential
+from omnigent.planes.api import RoleSessionRequest
 from omnigent.policies.types import (
     ElicitationRequest,
     EvaluationContext,
@@ -244,6 +245,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _model_options_stale,
     _native_mirror_locks,
     _native_popup_forward_tasks,
+    _next_status_intake,
     _pending_policy_ask_writes,
     _PendingPolicyAskWrites,
     _policy_evaluation_locks,
@@ -260,10 +262,12 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_background_task_count_cache,
     _session_background_tasks_cache,
     _session_blocked_on_cache,
+    _session_last_applied_intake,
     _session_mcp_startup_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
     _session_terminal_pending_cache,
+    _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
     get_caps,
     get_server_runner_router,
@@ -4947,6 +4951,7 @@ async def _publish_runner_recovered_status_impl(
         cleared in both cases.
     :returns: None.
     """
+    status_intake = _next_status_intake()
     if _session_status_cache.get(session_id) != "failed":
         return
     # A passive reconnect must distinguish a benign runner disconnect
@@ -4960,7 +4965,21 @@ async def _publish_runner_recovered_status_impl(
         last_error = _last_task_error_from_labels(conv.labels) if conv is not None else None
         if last_error is None or last_error.get("code") != "runner_disconnected":
             return
+    if _session_last_applied_intake.get(session_id, 0) > status_intake:
+        _logger.debug(
+            "Dropping stale recovered idle for session=%s: current=%s intake=%s last_applied=%s",
+            session_id,
+            _session_status_cache.get(session_id),
+            status_intake,
+            _session_last_applied_intake.get(session_id, 0),
+        )
+        return
+    previous_status = _session_status_cache.get(session_id)
     _session_status_cache[session_id] = "idle"
+    if previous_status != "idle":
+        _session_last_applied_intake[session_id] = max(
+            _session_last_applied_intake.get(session_id, 0), status_intake
+        )
     session_live_state.persist_live_status(session_id, "idle")
     event = SessionStatusEvent(
         type="session.status",
@@ -10168,6 +10187,8 @@ class _RelayTransportLost(Exception):
 def _relinquish_session_live_state(session_id: str) -> None:
     """Drop local live state for a session now owned by another replica."""
     _session_status_cache.pop(session_id, None)
+    _session_last_applied_intake.pop(session_id, None)
+    _session_turn_end_notifications.pop(session_id, None)
     _session_active_response_cache.pop(session_id, None)
     _session_blocked_on_cache.pop(session_id, None)
     session_live_state.forget_live_status(session_id)
@@ -10879,6 +10900,8 @@ async def _relay_runner_stream_once(
                     except json.JSONDecodeError:
                         continue
                     evt_type = event.get("type", "")
+                    status_intake = _next_status_intake() if evt_type == "session.status" else None
+                    status_at_intake = _session_status_cache.get(session_id)
                     # The runner emits session.status events
                     # directly.
                     # Re-publish via _publish_status so the event
@@ -10930,6 +10953,7 @@ async def _relay_runner_stream_once(
                             _publish_status(
                                 session_id,
                                 "running",
+                                status_intake=status_intake,
                                 blocked_on=(
                                     inferred_blocked_on
                                     if isinstance(inferred_blocked_on, str) and inferred_blocked_on
@@ -11103,6 +11127,9 @@ async def _relay_runner_stream_once(
                                     if isinstance(raw_response_id, str) and raw_response_id
                                     else None
                                 ),
+                                status_intake=status_intake,
+                                status_at_intake=status_at_intake,
+                                turn_completed=event.get("turn_completed") is True,
                                 failure_origin="relayed_runner_status",
                                 failure_intake=(
                                     failed_status_intake_attributes(
@@ -13312,6 +13339,7 @@ async def _create_session_from_existing_agent(
         Callable[[str, Conversation | None, Callable[[], Awaitable[None]] | None], None] | None
     ) = None,
     identity_source_session_id: str | None = None,
+    role_session: RoleSessionRequest | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
     Create a session bound to an already-registered agent.
@@ -13414,16 +13442,25 @@ async def _create_session_from_existing_agent(
         # Continuations retain live filing, without applying new-project launch defaults.
         body.model_fields_set.discard("project_id")
     factory = getattr(request.app.state, "factory", None)
-    project_resolution = await resolve_project_session_create(
-        body=body,
-        user_id=user_id,
-        project_store=project_store,
-        launchable_sandbox_providers=server_sandbox_providers(request),
-        factory=factory,
-        # Only the start route's caller: an agent creating sessions itself is refused.
-        source_session_id=identity_source_session_id,
-        from_agent=request_from_agent(request),
-    )
+    if role_session is None:
+        project_resolution = await resolve_project_session_create(
+            body=body,
+            user_id=user_id,
+            project_store=project_store,
+            launchable_sandbox_providers=server_sandbox_providers(request),
+            factory=factory,
+            # Only the start route's caller: an agent creating sessions itself is refused.
+            source_session_id=identity_source_session_id,
+            from_agent=request_from_agent(request),
+        )
+    else:
+        from omnigent.server.routes._session_create_validation import ProjectCreateResolution
+
+        project_resolution = ProjectCreateResolution(
+            body=body,
+            project_id=role_session.project_id,
+            project_identity_id=role_session.identity_id,
+        )
     body = project_resolution.body
     project_id = project_resolution.project_id
     project_identity_id = project_resolution.project_identity_id
@@ -14185,29 +14222,34 @@ async def _create_session_from_existing_agent(
     # existing_worktree must never be force-removed on failure — it is
     # the user's, not an Omnigent orphan.
     created_worktree_path: str | None = None
-    if body.git is not None:
-        if body.git.existing_worktree:
-            # Starting in a pre-existing worktree: no worktree is created, but
-            # record its branch so the sidebar shows it and the opt-in delete
-            # flow can offer to remove it. Validate the name (the host never
-            # runs git for this path, so the server is the only gate).
-            from omnigent.host.git_worktree import WorktreeError, validate_branch_name
 
-            try:
-                validate_branch_name(body.git.branch_name)
-            except WorktreeError as exc:
-                raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
-            git_branch = body.git.branch_name
-        else:
-            created_worktree = await _create_session_worktree(
-                host_id=body.host_id,
-                source_repo=canonical_workspace,
-                git=body.git,
-                request=request,
-            )
-            canonical_workspace = created_worktree.workspace or created_worktree.worktree_path
-            git_branch = created_worktree.branch
-            created_worktree_path = created_worktree.worktree_path
+    async def prepare_git_worktree() -> None:
+        nonlocal canonical_workspace, git_branch, created_worktree_path
+        if body.git is not None:
+            if body.git.existing_worktree:
+                # Starting in a pre-existing worktree: no worktree is created, but
+                # record its branch so the sidebar shows it and the opt-in delete
+                # flow can offer to remove it. Validate the name (the host never
+                # runs git for this path, so the server is the only gate).
+                from omnigent.host.git_worktree import WorktreeError, validate_branch_name
+
+                try:
+                    validate_branch_name(body.git.branch_name)
+                except WorktreeError as exc:
+                    raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
+                git_branch = body.git.branch_name
+            else:
+                created_worktree = await _create_session_worktree(
+                    host_id=body.host_id,
+                    source_repo=canonical_workspace,
+                    git=body.git,
+                    request=request,
+                )
+                canonical_workspace = created_worktree.workspace or created_worktree.worktree_path
+                git_branch = created_worktree.branch
+                created_worktree_path = created_worktree.worktree_path
+
+    await prepare_git_worktree()
 
     native_agent = native_coding_agent_for_agent_name(agent.name)
     initial_labels = dict(body.labels) if body.labels else {}
@@ -14366,8 +14408,19 @@ async def _create_session_from_existing_agent(
                 conv = (
                     await asyncio.to_thread(conversation_store.get_conversation, conv.id)
                 ) or conv
-            await record_profile(request, conv.id, sandbox_profile, conversation_store)
-            if project_identity_id is not None and project_id is not None and factory is not None:
+            await record_profile(
+                request,
+                conv.id,
+                sandbox_profile,
+                conversation_store,
+                **({"cleanup_on_failure": False} if role_session is not None else {}),
+            )
+            if (
+                role_session is None
+                and project_identity_id is not None
+                and project_id is not None
+                and factory is not None
+            ):
                 # The newest session started as an identity is the one working as it,
                 # unless another start bound one after this one read the identity.
                 bound = await asyncio.to_thread(
@@ -14402,7 +14455,12 @@ async def _create_session_from_existing_agent(
         # duplicate.
         if persisted is not None:
             try:
-                await conversation_store.delete_conversation(persisted.id)
+                if role_session is not None:
+                    await conversation_store.delete_conversation(
+                        persisted.id, run_delete_hooks=False
+                    )
+                else:
+                    await conversation_store.delete_conversation(persisted.id)
             except Exception:  # noqa: BLE001 — best effort; the create's own error propagates
                 _logger.warning(
                     "Failed to delete conversation during failed create: session=%s",

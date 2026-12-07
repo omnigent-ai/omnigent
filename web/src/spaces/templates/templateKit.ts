@@ -533,7 +533,8 @@ export const SPACE_INTERACTION_HELPERS = `
         });
         if (!match) continue;
         unresolved.delete(key); unresolvedTargets.delete(key); unresolvedRequests.delete(key);
-        errs.set(key, { message: recoveredMessage });
+        // The earlier request finished: a status note, not an error.
+        errs.set(key, { message: recoveredMessage, neutral: true });
         changed = true;
       }
       return changed;
@@ -754,7 +755,7 @@ export const SPACE_TASK_HELPERS = `
       const hasAsk = typeof v.ask === "string" && !!v.ask.trim();
       return h("div", Object.assign({ class: "needs-item" + (flashing ? " flash" : ""), id: "needs-" + t.id }, refAttrs(t, v.title)),
         h("div", { class: "row" }, badge(TASK[v.status][0], "warn"), h("span", { class: "t" }, v.title)),
-        hasAsk ? md(v.ask) : v.status === "blocked" && v.detail ? md(v.detail) : null,
+        hasAsk ? md(v.ask) : v.status === "blocked" && v.detail ? md(v.detail) : h("p", { class: "sub small-text" }, typeof v.session_id === "string" && v.session_id ? "Open its session to see what it needs." : "No question was recorded for this task."),
         v.detail && (hasAsk || v.status !== "blocked") ? h("details", {}, h("summary", {}, "Details"), md(v.detail, "small-text")) : null,
         h("div", { class: "row", style: "margin-top:6px" }, answerControls(t)),
         errLine("answer:" + t.id));

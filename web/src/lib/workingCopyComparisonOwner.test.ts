@@ -19,6 +19,7 @@ import {
   POLL_MS,
   SLOW_LIST_MS,
   SLOW_POLL_MS,
+  SNAPSHOT_PENDING_POLL_MS,
   WorkingCopyComparisonOwner,
 } from "./workingCopyComparisonOwner";
 import type { WorkspaceGitRoute } from "./workingCopyComparison";
@@ -860,24 +861,64 @@ describe("a review of a repository folder", () => {
     expect(workspace.lists).toHaveLength(0);
   });
 
-  it("drops what the branch point listed on Show uncommitted changes, and back", async () => {
-    const test = harness({ repository: FOLDER });
-    test.owner.register(SESSION, atFolder());
+  it("lists the workspace's last commit from the host too, where it serves snapshots", async () => {
+    const test = harness({ route: { state: "served", snapshots: true } });
+    test.setIntent("head");
+    test.owner.register(SESSION, consumer("surface"));
     await settle();
-    expect(test.lists.map((list) => list.spec)).toEqual([null]);
-    await answer(test.lists[0], listed("cmp_branch"));
+    expect(test.open(test.lists).map((list) => list.spec)).toEqual([LAST_COMMIT_SPEC]);
+    expect(test.snapshot().hostListsHead).toBe(true);
 
-    test.owner.showLastCommit(SESSION);
+    const older = harness({ route: { state: "served" } });
+    older.setIntent("head");
+    older.owner.register(SESSION, consumer("surface"));
     await settle();
-    expect(test.snapshot().established).toBeNull();
-    expect(test.lists.map((list) => list.spec)).toEqual([null, LAST_COMMIT_SPEC]);
-    await answer(test.lists.at(-1), lastCommit("cmp_head"));
-    expect(test.snapshot()).toMatchObject({ headOverride: true, established: { id: "cmp_head" } });
+    expect(older.lists).toHaveLength(0);
+    expect(older.snapshot().hostListsHead).toBe(false);
+  });
 
-    test.owner.chose(SESSION);
+  it.each([
+    ["in a repository folder", { repository: FOLDER }],
+    ["where the host keeps snapshots", { route: { state: "served", snapshots: true } as const }],
+  ])(
+    "drops what the branch point listed on Show uncommitted changes, and back, %s",
+    async (_where, setup) => {
+      const test = harness(setup);
+      test.owner.register(SESSION, "repository" in setup ? atFolder() : consumer("surface"));
+      await settle();
+      expect(test.lists.map((list) => list.spec)).toEqual([null]);
+      await answer(test.lists[0], listed("cmp_branch"));
+
+      test.owner.showLastCommit(SESSION);
+      await settle();
+      expect(test.snapshot().established).toBeNull();
+      expect(test.lists.map((list) => list.spec)).toEqual([null, LAST_COMMIT_SPEC]);
+      await answer(test.lists.at(-1), lastCommit("cmp_head"));
+      expect(test.snapshot()).toMatchObject({
+        headOverride: true,
+        established: { id: "cmp_head" },
+      });
+
+      test.owner.chose(SESSION);
+      await settle();
+      expect(test.snapshot().established).toBeNull();
+      expect(test.lists.at(-1)!.spec).toBeNull();
+    },
+  );
+
+  it("asks again soon while the host's first capture of HEAD is pending", async () => {
+    const test = harness({ route: { state: "served", snapshots: true } });
+    test.owner.register(SESSION, consumer("surface"));
     await settle();
-    expect(test.snapshot().established).toBeNull();
-    expect(test.lists.at(-1)!.spec).toBeNull();
+    const pending = listed("cmp_pending");
+    if (pending.kind === "comparison") pending.comparison.snapshotPending = true;
+    await answer(test.lists[0], pending);
+
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_PENDING_POLL_MS);
+    expect(test.lists).toHaveLength(2);
+    await answer(test.lists[1], listed("cmp_captured"));
+    await vi.advanceTimersByTimeAsync(SNAPSHOT_PENDING_POLL_MS * 3);
+    expect(test.lists).toHaveLength(2);
   });
 
   it("gives each file a fresh recovery under the last commit, after its chain ran out", async () => {

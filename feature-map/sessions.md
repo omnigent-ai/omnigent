@@ -64,11 +64,8 @@ the header menu), and each place is a separate entry point.
   marked, so a just-archived session leads the list; Find a session by name
   (⌘⌥S / Ctrl+Alt+S) lists active sessions only. Results show project and parent
   session breadcrumbs when available, including when the parent did not match
-  the search. Desktop and mobile search use the same context. With the tabs
-  sidebar on a desktop window, ⌘K's **Search in Sessions…** opens Go to File on
-  its **Sessions** tab, with or without an open session: the same search, with a
-  preview of the matching message beside the list; a failed search or page
-  shows with Retry. Ctrl-N and Ctrl-P step the palette's rows as the arrows do,
+  the search. Desktop and mobile search use the same context. Ctrl-N and Ctrl-P
+  step the palette's rows as the arrows do,
   in the Windows and Linux desktop app too: its menu's New Session accelerator
   yields Ctrl+N while the palette has focus (see `composer.md`'s new-session
   hotkey).
@@ -85,6 +82,13 @@ the header menu), and each place is a separate entry point.
   corners** still turns the floating off on a device). On touch devices, and for
   **Pull Requests v2** without sidebar v2, with Spaces on, or with the server's
   workspace API off, the picker says why the page won't show.
+  **Terminal theme colors** (`terminal_theme_colors`) gives terminal panes, split
+  panes and terminal-styled shell output the active theme's colors, custom themes
+  included, following theme changes without reconnecting; Off keeps the fixed
+  terminal palette.
+  **Files in terminals** (`terminal_file_upload`) has terminals take files pasted
+  or dropped on them instead of losing them or typing a bare name; see
+  `terminals.md`'s `file-input`. Off leaves every paste and drop as before.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
@@ -153,6 +157,17 @@ the header menu), and each place is a separate entry point.
   The classic layout, a phone and a grid route don't offer them
   (`web/src/shell/AppShell.workspaceSidebarV2.test.tsx`,
   `tests/e2e_ui/sessions/test_workspace_sidebar_v2.py`).
+- `workspace-tab-switch-app`: with the tabs sidebar (`workspace_sidebar_v2`), a
+  tab's right-click menu offers **Switch app**, and ⌘K offers **Switch app in
+  workspace tab** for the selected tab. It closes the tab as Close does and shows
+  a New tab in its spot; **Reopen closed tab** brings the tab back at its old
+  index, as after any close, with the New tab beside it. Pinned tabs, tabs bound
+  to a shell, web page, side chat or agent, New tabs, and every tab of a sidebar
+  that holds as many tabs as it can have no menu row; ⌘K shows them disabled with
+  why (`web/src/shell/workspaceCommands/model.test.ts`,
+  `web/src/shell/workspaceTabs/workspaceTabsStore.test.ts`,
+  `web/src/shell/workspaceSidebar/WorkspaceSidebarFrame.test.tsx`,
+  `tests/e2e_ui/sessions/test_workspace_sidebar_v2.py`).
 - `palette-project-commands`: with `quick_pick_palette` on, ⌘K lists the project
   in view's folder actions under **Project**, each naming it: New session in it,
   Project settings, Rename project and Delete project. The project in view is the
@@ -171,20 +186,39 @@ the header menu), and each place is a separate entry point.
   `web/src/shell/NewProjectButton.test.tsx`).
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
-  place of session Kanban. Selecting a card opens ticket details, comments and
+  place of session Kanban. With beta availability, **Summary → KPIs** lets
+  Viewers read project values, server target results and daily values for the
+  last 7 or 30 completed UTC days. Unavailable or unmeasured values stay distinct
+  from zero; collection limits are shown and permission refusals hide cached
+  values. A lifetime-history limit has its own visible refusal and hides cached
+  metrics (`web/src/projectHome/FactoryProjectKpiValues.test.tsx`).
+  With beta availability, **Summary → Pull requests** lets
+  Viewers read recorded merged PRs and separate commit line counts; Editors can
+  rebuild the PR list. A changed or unproven snapshot requires an explicit reload,
+  and permission refusals hide cached content
+  (`web/src/projectHome/FactoryProjectPrMetrics.test.tsx`).
+  Selecting a card opens ticket details, comments and
   linked sessions. Details render the description as Markdown and show labels,
   the assignee, the open question (one-click answers for the person it waits on,
   a "Waiting on" line for others), each role's session status and related
   tickets. **Edit title**, **Edit description** and **Add description** enter the
-  chosen field; **Save** keeps refused input for retry, and **Cancel** leaves the
-  comment draft alone. Inline edits resume after closing/reopening the ticket,
+  chosen field; **Save** keeps refused input for retry. Press **Escape** or choose
+  **Cancel** to discard inline edits and keep the comment draft. Inline edits
+  resume after closing/reopening the ticket,
   and a pending save stays disabled through a remount. Expansion preserves input
-  and focus. Activity names each entry's role or person, says what changed, tags
+  and focus. On desktop, drag **Resize ticket panel** or use its Left/Right keys
+  (20px steps), Home (minimum), or End (maximum) to adjust the board/ticket split.
+  The width is remembered independently of session panels, clamped to leave
+  board space, and restored after Expand/Restore or a temporary viewport squeeze.
+  Resizing retains mounted drafts and scroll; phones keep the full-width ticket.
+  Activity names each entry's role or person, says what changed, tags
   final and work updates, renders comments as Markdown with **Show more** for
   long ones, and folds runs of agent notes until opened or linked to. The comment
   box suggests the project's roles after "@" (a mention sends the comment to that
-  role), Ctrl+Enter or Cmd+Enter posts it (and, in the New ticket description,
-  files the ticket), and the question's **Reply in your own words** goes to it. Unsent
+  role) and follows the normal composer send-key setting: Enter posts by default,
+  Shift+Enter adds a line, and the alternate setting uses Ctrl/Cmd+Enter to post.
+  Mobile Enter adds a line. Ctrl/Cmd+Enter in the New ticket description still
+  files the ticket, and the question's **Reply in your own words** goes to the comment box. Unsent
   comments and new tickets stay as drafts in this browser window for the
   signed-in person, and a ticket's or project's go once
   the viewer is refused it. Viewers can read; Editors and Managers can create,
@@ -196,43 +230,89 @@ the header menu), and each place is a separate entry point.
   expanded; folded end stages show as one Finished column there too, reading none
   of their cells. Older servers without ticket-service availability retain the
   sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
-  `web/src/projectHome/FactoryTicketDetails.test.tsx`,
-  `web/src/projectHome/FactoryTicketActivity.test.tsx`,
-  `web/src/projectHome/FactoryRoleMentions.test.tsx`).
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` for the main board,
+  detail, activity and mention flows).
   When beta is available, the board's spend control is marked **Beta** and shows
   the last seven UTC days of approximate spend. Its daily breakdown identifies
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.
-  The board’s **Team** button opens the mandate, roles and role-session controls.
-  A beta-enabled project also offers **Insights · Beta**: a read-only view of
+  The board’s **Team** button opens the roles and role-session controls, starting
+  on the Lead.
+  Under **Reviews changes**, the project owner can use **Add reviewer** and each
+  role's **Remove** button to keep an ordered list of up to five reviewers.
+  Any selected reviewer can approve changes; tickets entering review go to the
+  first listed role. Additional reviewers must be roles created by a person.
+  Removing one preserves the remaining order; removing all leaves review to the
+  project owner. Shared callers can read the selection but cannot change it.
+  Older servers offer a single-reviewer selector instead.
+  A beta-enabled project also offers **Summary → Insights**: a read-only view of
   recorded ticket, session, message, role and board activity over seven UTC days.
   It identifies incomplete collections and read limits. Opening it loads the
-  counts; closing it stops automatic refreshes. Shared Viewers can read it.
+  counts; switching sections or returning to Board stops automatic refreshes.
+  Files covering Summary on phones also pauses reads. Shared Viewers can read it.
+  See [Factory Summary](factory-summary.md) for section navigation and retained state.
   With the `factory` feature on, New project offers a **Factory** switch, on by
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
   When Factory and beta storage are available, the owner also gets **Slack
-  channels · Beta** in Project settings to page through current links and link
-  or unlink a channel immediately. The server remains authoritative for owner
-  access and channel uniqueness; conflicts and failures preserve the form and
-  current list. Disabled Factory or beta storage, non-owners and older servers
-  make no Slack-link requests
-  (`web/src/projectHome/FactorySlackLinksSettings.test.tsx`).
+  channels · Beta** in Project settings to link or unlink a channel immediately.
+  Paste a Slack channel link or enter its ID; client links also fill the workspace
+  ID, while Copy-link URLs need no workspace ID.
+  A client link replaces the workspace ID, including a manually entered value;
+  archive links and raw channel IDs preserve a manually entered workspace ID.
+  `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers that main flow and
+  keeps the section unmounted without Slack requests when project Factory or
+  beta storage is off. The server's ownership, channel uniqueness and route
+  gating contracts are covered by `tests/server/test_factory_beta_slack_link.py`.
   Managers, the owner included, also get **Share** to list, grant and revoke
-  Viewer, Editor and Manager access; the server refuses levels its sharing mode
-  disallows (`web/src/projectHome/FactoryShareDialog.test.tsx`).
+  Viewer, Editor and Manager access. The smoke journey covers an owner granting
+  and revoking Editor access. The server refuses levels its sharing mode
+  disallows (`tests/server/routes/test_factory_routes.py`).
+  **Files**, immediately after **Team** (`?view=files`), opens a closable panel
+  beside the board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and folder
+  navigation. Narrow screens cover the board while keeping it mounted; closing
+  Files restores the same board context. Ticket detail
+  lists its attachment history, including unavailable deleted files. Viewers
+  preview raster images, PDFs, Markdown and text or download files; Editors
+  upload, move, delete and review them. HTML and SVG offer download only.
+  Markdown uses hardened Factory prose: remote images are blocked and raw HTML
+  stays text. **Show source** exposes literal Markdown for text selection and
+  comments. Ticket → Attachments → **Upload file** accepts the server-supported
+  image, PDF, text and code extensions. Large files stay download-only instead
+  of allocating a browser preview.
+  Older ticket servers without file routes keep usable tickets and show a
+  Files-unavailable state; Factory-off links show no files or attachments
+  and make no Factory requests (`web/src/projectHome/ProjectFilesView.test.tsx`).
+  Editors choose **New → Link…** in Files or **Add link** in Ticket →
+  Attachments. The compact **Add a link** dialog focuses URL first, followed by
+  Name (optional); Add link stays disabled until the HTTP(S) destination is valid.
+  Omitting the name uses the host locally, without fetching the destination.
+  Files uses the current folder; Attachments associates the link with that ticket.
+  Link rows show a chain icon, name, type/time and an external-open indicator.
+  The name opens compact details (URL-first editing for Editors); existing
+  descriptions remain visible. The adjacent external-open icon opens the site
+  explicitly in another tab. Editors use the row’s
+  ellipsis menu for **Rename…**, **Move to…** and **Delete…**.
+  Links have no downloaded content or in-app discussion preview; the generic
+  file-comment API remains compatible. A refused edit refetches the record and
+  hides stale details if read access is also refused. Other failed saves retain
+  the draft, and an earlier save cannot close a newer reopened dialog. On an
+  older server, link-create 405/501 disables only Link… and Add link across the
+  two surfaces; Folder… and uploads remain available. The same component suite
+  covers these states; destination safety is covered by
+  `web/src/lib/projectLinkUrl.test.ts`.
 - `factory-ticket-pull-requests`: a ticket lists the pull requests its comments
   and edits added as outputs. Editors can choose **Attach PR** in this section's
   header, even when it is empty, enter a URL, then **Attach** or **Cancel**.
   Enter attaches the PR; comment drafts and posting stay independent. A failed
   attachment keeps its URL, including after reopening. PR activity entries open
-  readable repository/number links. Each PR stays a link and, once GitHub answers as the
-  viewer's connected account or publicly, shows Draft, Open, Closed or Merged,
-  plus merge conflicts and CI while open. Without a status the link stays
-  plain; older servers show no section
-  (`web/src/projectHome/FactoryTicketPullRequests.test.tsx`).
+  readable repository/number links. `web/src/projectHome/FactorySmokeJourneys.test.tsx`
+  covers attaching a PR, reopening the ticket and rendering its links.
+  Viewer credential access is covered by `tests/factory/test_ticket_journeys.py`.
+  Server status payloads for draft, open, closed and merged PRs, merge conflicts
+  and CI reads are covered by `tests/server/test_github_pr_status.py`.
 - `archive`: archived sessions leave the main list and appear in the archived
   view (Settings › Archived), which can be searched by title or message text,
   filtered by project, and paged. A search with no match names the query;
@@ -339,6 +419,9 @@ the header menu), and each place is a separate entry point.
   Closing the dialog mid-clone keeps the clone running: a toast reports it
   (with **Open** on success), and reopening the dialog shows it again.
   Dismissing that toast stops tracking the clone, so a new one can start.
+  A fork bound to another host or directory than its source tells its native
+  agent at launch that the source's uncommitted and local-only files stayed
+  behind, so it doesn't debug their absence.
 - `fork-custom-agent`: switch to one of your custom agents (installed, imported,
   or discovered from an existing session), as well as to a built-in agent; the
   fork uses the chosen agent.
@@ -532,8 +615,8 @@ the header menu), and each place is a separate entry point.
   burndown** approves the plan and starts the loop. **See an example** opens
   read-only sample data and **Leave example** returns to
   the picker. The person answers blocked bugs, approves behavior changes and
-  issue comments, and decides whether to merge. **Pick a different queue**
-  discards a pre-start queue after confirmation. **Pause**, **Resume**, and
+  issue comments, and decides whether to merge. **Delete this queue**
+  deletes a pre-start queue after confirmation. **Pause**, **Resume**, and
   **Stop** control the queue and its schedules; **Check for issues now** requests
   a check without waiting for the next scheduled pass. A copied running queue
   offers **Resume** to adopt it locally without controlling the original; a
@@ -556,15 +639,20 @@ the header menu), and each place is a separate entry point.
   A space's collections are shared, or per viewer (`collection_scopes`): in a
   per-viewer collection each viewer, even one who can only view, keeps their own
   records, which no one else sees and a copy never takes.
-  A space is shared **as a space** (Can view, Can edit, Can manage) or **as a template**,
-  chosen at the top of its share dialog; switching is refused while it is shared with anyone.
-  Under the read-only sharing modes (`read_only`, `restricted_read_only`) the dialog still
-  offers **Share as** → Template and template invitations, while Can edit and Can manage stay
-  unavailable.
-  A template's recipients get **Copy template link** (`/space/template/<id>`), whose page
-  offers **Use this template**, and find it under New space's **Shared with you**; either
-  makes their own space from its published code and the records its revision defines as
-  defaults, never the original's data. A space that asks to
+  A space is shared **as a space** (Can view, Can edit, Can manage) or **as a template**
+  (Can use); the mode is set when the space is made and cannot change. A template's share
+  dialog offers **Copy template link** (`/space/template/<id>`). Under the read-only sharing
+  modes (`read_only`, `restricted_read_only`) a template still offers Can use, while Can edit
+  and Can manage stay unavailable.
+  While a template's newest revision is unpublished, its owner sees a **Template draft** banner
+  above the space, with **Preview** (the page with its sample records, nothing saved) and
+  **Publish template**, which asks them to confirm the sample data is made up.
+  That link's page offers **Use this template**, with a name for the new space, **Start with
+  sample data** (shown when the server says it honors it and the template has records;
+  unchecked, the new space has none), **Start the space’s session now** (checked by default; unchecked, the viewer
+  lands on the Spaces list) and **Preview**. The
+  original's data never comes with it. The link's viewers find the template under New space's
+  **Shared with you**; the owner finds their own under **Your templates**. A space that asks to
   read the viewer's sessions waits for **Allow** / **Don’t allow** first; a space
   that navigated itself stops with **Reload space**, after which it asks again.
   With that allowed, a space can show which of the viewer's sessions wait for an answer
@@ -594,9 +682,31 @@ the header menu), and each place is a separate entry point.
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day
   UTC breakdown and collection notices; Escape or clicking outside closes it.
-  Choose **Insights · Beta** when available to view recorded activity and its UTC
-  date range. Escape or **Close** returns to the board. Service errors offer
-  **Retry insights**; revoked access hides the view and its entry point.
+  Choose **Summary → Insights** when available to view recorded activity and its UTC
+  date range. Choose **Board** to return to tickets. Service errors offer
+  **Retry insights**; denied reads hide cached data and explain how to reload.
+  Choose **Summary → KPIs** when available, then use **Window** to select the
+  last 7 or 30 completed UTC days. Expand **Daily values** for the daily series.
+  A history-too-large notice means the project's lifetime history exceeds the
+  calculation limit; selecting a shorter window cannot resolve it.
+  Choose **Summary → Pull requests** when available to read recorded merged PRs and
+  separate commit reports. Use **Load more PRs** or **Load more commit reports**
+  for later pages; retry the affected list after a service error. Editors can
+  choose **Rebuild PR list**. If the snapshot changes, choose **Reload PR list**
+  to restart; denied reads hide cached data and explain how to reload.
+  In **Summary → KPIs**, choose **KPI definitions** to read the project's targets. The owner
+  uses **Add KPIs** or **Edit KPIs** to define up to six targets, then **Save KPIs**;
+  a KPI that is not measured yet needs a reason and may omit its target. Shared
+  Viewers and Managers can read definitions without edit controls. Refused saves
+  show the server's explanation and keep the draft. After a competing edit,
+  **Discard draft and reload** starts from the current definitions; a failed
+  reload keeps the draft. Service errors offer **Retry KPIs**. Unreadable saved
+  definitions are preserved. An unreadable-save refusal keeps the draft and asks
+  you to copy changes before discarding and reloading the saved definitions.
+  Closing and reopening the dialog in the same project
+  keeps the draft; **Cancel** discards it. To clear all definitions, use
+  **Remove KPI** for every row, then **Save KPIs**; the editor warns that saving
+  will clear the current KPI definitions.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked
@@ -623,7 +733,13 @@ the header menu), and each place is a separate entry point.
   into one **Finished** strip that opens them together, cards in a cancelled
   stage are muted, and Editors change stages, end stages and their Done or
   Cancelled outcomes from the project menu's **Edit stages**, which also sets
-  each stage's color and icon and, for the owner, the **Review stage**. Lane
+  each stage's color and icon and, for the owner, the **Review stage**. The same
+  menu's **Edit mandate** (owner and Managers) opens the project's mandate on
+  **Write**, beside a rendered **Preview**, and **Save** stores it; a long
+  mandate shows its size against the 32,000-byte limit. Everyone else who can
+  read the project gets **View mandate**, a read-only rendered view, so a shared
+  Viewer's ⋯ menu holds only that item
+  (`web/src/projectHome/FactoryMandateDialog.test.tsx`). Lane
   headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
@@ -632,6 +748,21 @@ the header menu), and each place is a separate entry point.
   to the ungrouped stage columns; the Owner-grouped view keeps its stage grid.
   Managers, the owner included, choose **Share** beside **Team** in the board
   header to see who has access and grant, change or remove it.
+  Choose **Files** to create folders, upload and open a document, download it,
+  move it by folder path, or confirm permanent deletion. Select text or PDF
+  text to comment; resolve, reopen or reply beside the preview. Removing a
+  folder placeholder keeps its files and returns to its parent. Tickets and
+  the new-session composer opened from Files return to that folder on close;
+  choosing **Files** dismisses the composer. Ticket attachments use the same
+  preview and retain an unavailable history row after their file is deleted.
+  In Files choose **New → Link…**, or choose **Add link** in Ticket →
+  Attachments. Enter an absolute HTTP(S) URL and optionally a name, then
+  **Add link**. Choose the name for compact details or editing, and the adjacent
+  external-open icon to open the site. The ellipsis menu offers
+  Editors Rename, Move and Delete. Viewers see opening only. Links do not preview
+  destination contents or discussions in the app. If an older server refuses
+  link creation, the draft stays and link creation is disabled in both places;
+  New → Folder…, Upload and Upload file remain available.
   On desktop personal project boards, dismiss the
   floating new-session composer with its toolbar **Close** control or Escape;
   dismissal returns to the board without starting a session. Phones use the
@@ -1238,7 +1369,7 @@ plain `uv run pytest`, which starts a private server for the test.
 
 For the Factory board's gates, draft retention, ticket creation/search/detail and
 linked-session navigation, the focused non-browser contract is
-`pnpm --dir web exec vitest run src/projectHome/FactoryTicketBoard.test.tsx src/projectHome/FactoryTicketDetails.test.tsx`.
+`pnpm --dir web exec vitest run src/projectHome/FactoryTicketBoard.test.tsx src/projectHome/FactorySmokeJourneys.test.tsx`.
 This command needs no running server. The board requires runtime
 `factory_available` and an opted-in project. UI-only
 feature overrides cannot enable unavailable ticket routes.
@@ -1345,6 +1476,10 @@ feature overrides cannot enable unavailable ticket routes.
   `web/src/shell/FeatureFlagsPicker.test.tsx`, `web/src/shell/CommandPalette.test.tsx`,
   and `web/src/shell/ChatHeader.test.tsx`; storage and server gating are covered
   in `web/src/lib/uiFeatureOverrides.test.ts` and `tests/server/test_ui_feature_overrides.py`.
+  **Terminal theme colors**, on and off:
+  `tests/e2e_ui/sessions/test_terminal_theme.py` (`test_terminal_follows_a_custom_theme_and_changes_with_it`,
+  `test_terminal_keeps_its_fixed_colors_with_terminal_theme_colors_off`), with unit coverage in
+  `web/src/components/theme/useTerminalIsDark.test.ts` and `web/src/lib/terminalPalette.test.ts`.
   Manually: enable the preview from the old palette, choose an override in
   QuickPick, then use the amber header flag to restore Automatic. Each changed
   choice reloads; selecting the current choice returns without reloading.

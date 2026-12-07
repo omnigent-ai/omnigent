@@ -22,6 +22,12 @@ from pydantic import ValidationError
 from omnigent.db.account_authority import current_account_user
 from omnigent.errors import OmnigentError
 from omnigent.factory.beta.kpi_models import SetProjectKpis
+from omnigent.factory.beta.kpi_values import (
+    AttributionOptions,
+    ValueOptions,
+    attribution_tool,
+    read_tool,
+)
 from omnigent.factory.beta.kpis import get_tool, set_tool
 from omnigent.factory.beta.mandates import propose_tool
 from omnigent.factory.beta.memory import (
@@ -34,6 +40,7 @@ from omnigent.factory.beta.memory import (
     in_prefix,
     validate_path,
 )
+from omnigent.factory.beta.pr_metrics import RecordLineStats, record_tool
 from omnigent.factory.beta.store import BetaCapError, BetaRateLimitError, BetaStoreError
 from omnigent.factory.beta.usage import TelemetryOptions, telemetry
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
@@ -84,6 +91,14 @@ class BetaTool:
 
 #: Beta tools by the name sessions call them by.
 TOOLS: dict[str, BetaTool] = {
+    "line_stats_record": BetaTool(
+        "Record line counts computed on your checkout for up to 50 full commit SHAs. "
+        "Existing counts are kept. A rate limit may leave a committed prefix: honor "
+        "Retry-After and resend the same batch. Needs Editor access.",
+        RecordLineStats.model_json_schema(),
+        record_tool,
+        min_level=LEVEL_EDIT,
+    ),
     "kpis_get": BetaTool(
         "Read this project's KPI definitions, or a role's with identity_id.",
         {
@@ -92,6 +107,21 @@ TOOLS: dict[str, BetaTool] = {
             "additionalProperties": False,
         },
         get_tool,
+    ),
+    "kpi_values_get": BetaTool(
+        "Read KPI values, daily series and target trends over completed UTC days. "
+        "Optionally read a role with identity_id. Needs Viewer access.",
+        ValueOptions.model_json_schema(),
+        read_tool,
+    ),
+    "spend_attribution_get": BetaTool(
+        "Read one page of approximate spend; dimension=role|ticket is required. "
+        "Use limit (default 50, maximum 100) and pass next_cursor as after. "
+        "Every page includes the finished generation's complete totals and unattributed amounts. "
+        "An Editor refresh builds the snapshot; no finished snapshot is an error. "
+        "Uses daily activity and links; no per-turn costs are recorded. Needs Viewer access.",
+        AttributionOptions.model_json_schema(),
+        attribution_tool,
     ),
     "kpis_set": BetaTool(
         "Replace KPI definitions with a new revision. Only the current Lead acting for "
@@ -275,6 +305,7 @@ def _memory_run(operation: str, call: BetaToolCall) -> str:
 _PATH_HELP = (
     "Shared notes are under /project/, and each role's notes are under /identities/<role>/. "
     "A path under neither is taken to be in your role's own area."
+    " Save a checkpoint at working-state to restore it in your role's next session."
 )
 _PAGING_HELP = (
     "path_prefix must be an absolute path, such as /project for shared notes or "

@@ -1,4 +1,7 @@
-"""The beta features' reactions to Factory sessions' turn ends and cost deltas.
+"""Register beta's session callbacks and role working-state guidance.
+
+Working-state guidance is read only after the instructions provider checks the
+Factory and project gates. Its reader is removed with the event callbacks below.
 
 A feature adds its callback to :data:`TURN_END` or :data:`COST_DELTA`. The runtime
 joins them to the server's session hooks at startup whenever the beta module is
@@ -21,9 +24,11 @@ import logging
 import threading
 from collections import Counter
 from collections.abc import Callable
+from functools import partial
 from typing import TYPE_CHECKING, TypeVar
 
 from omnigent.factory.beta.cost import record
+from omnigent.factory.beta.memory import working_state_guidance
 from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.beta.usage import record_turn_end
 
@@ -60,7 +65,7 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
     Registers nothing for an event no feature listed a callback for. Usage also
     needs the deployment-wide background gate; each event passes its scoped gate.
     """
-    stops: list[Callable[[], None]] = []
+    stops = [runtime.register_working_state_guidance(partial(working_state_guidance, runtime))]
     turn_callbacks = [
         callback
         for callback in TURN_END

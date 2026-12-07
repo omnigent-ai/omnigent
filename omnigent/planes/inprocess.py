@@ -1,0 +1,400 @@
+"""In-process implementations of requests between the planes."""
+
+import asyncio
+import logging
+import threading
+import time
+from dataclasses import dataclass, field
+from typing import TYPE_CHECKING, Any
+
+from fastapi import Request
+from pydantic import ValidationError
+
+from omnigent.db.account_authority import account_authority_scope, current_account_user
+from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.project_settings import factory_settings
+from omnigent.planes.api import (
+    RoleSessionReply,
+    RoleSessionRequest,
+    SessionEventsRequest,
+    TurnDeliveryRequest,
+)
+from omnigent.planes.http_client import _record_kept_role_session
+from omnigent.server.schemas import ProjectSessionCreateRequest
+from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
+from omnigent.stores import ConversationStore
+from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
+)
+from omnigent.util.session_lifecycle import is_session_closed
+
+_logger = logging.getLogger(__name__)
+
+_ROLE_CREATE_FIELDS = frozenset(
+    {
+        "agent_id",
+        "workspace",
+        "git",
+        "host_id",
+        "model_override",
+        "reasoning_effort",
+        "harness_override",
+        "permission_mode",
+        "terminal_launch_args",
+        "cost_control_mode_override",
+        "subagent_routing_override",
+        "mcp_registry_services",
+    }
+)
+
+if TYPE_CHECKING:
+    from omnigent.factory.runtime import FactoryRuntime
+
+
+class InProcessTurnDelivery:
+    """Resolve and deliver a turn on the session side of the interface."""
+
+    def __init__(self, app: Any, inputs: ManagedStartupInputs | None) -> None:
+        self._app = app
+        self._inputs = inputs
+
+    async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
+        if self._inputs is None or request.workspace_id != current_workspace_id():
+            return False
+        conv = await asyncio.to_thread(self._inputs.conversations.get_conversation, session_id)
+        if conv is None or conv.project_id != request.project_id:
+            return False
+        return await deliver_turn(
+            self._app,
+            self._inputs,
+            conv,
+            request.text,
+            user_id=request.user_id,
+            stable_id=request.stable_id,
+            automatic=request.automatic,
+        )
+
+
+class InProcessSessionEvents:
+    """Apply a batch through the same callbacks as the local session hooks.
+
+    All mode continues to call those hooks directly, without a queue or conversion.
+    This receiver is also shared by the later internal HTTP handler.
+    """
+
+    def __init__(self, runtime: "FactoryRuntime") -> None:
+        self._runtime = runtime
+
+    def ready(self) -> bool:
+        return True
+
+    async def probe(self, project_id: str) -> None:
+        pass
+
+    async def send(self, project_id: str, request: "SessionEventsRequest") -> None:
+        with workspace_scope(request.workspace_id):
+            if await asyncio.to_thread(self._runtime.session_events_open, project_id):
+                await asyncio.to_thread(self._send, project_id, request)
+
+    def _send(self, project_id: str, request: "SessionEventsRequest") -> None:
+        from datetime import date
+
+        from omnigent.db.account_authority import account_authority_scope
+        from omnigent.entities import Conversation
+        from omnigent.factory.runtime import SessionCostDelta, SessionTurnEnd
+
+        with workspace_scope(request.workspace_id):
+            for event in request.events:
+                with account_authority_scope(
+                    event.owner_id,
+                    event.owner_generation,
+                ):
+                    conversation = Conversation(
+                        id=event.session_id,
+                        root_conversation_id=(
+                            event.root_session_id if event.kind == "cost" else event.session_id
+                        ),
+                        project_id=project_id,
+                        created_at=(
+                            event.session_created_at
+                            if event.session_created_at is not None
+                            else event.at
+                        )
+                        if event.kind == "turn_ended"
+                        else 0,
+                        updated_at=event.at if event.kind == "turn_ended" else 0,
+                        next_position=event.boundary if event.kind == "turn_ended" else None,
+                    )
+                    if event.kind == "turn_ended":
+                        self._runtime._run_hooks(
+                            self._runtime._turn_callbacks,
+                            SessionTurnEnd(conversation, event.owner_id, event.status),
+                        )
+                    else:
+                        self._runtime._run_hooks(
+                            self._runtime._cost_callbacks,
+                            SessionCostDelta(
+                                conversation,
+                                event.owner_id,
+                                event.micro_usd / 1_000_000,
+                                day=(event.day - date(1970, 1, 1)).days,
+                                micro_usd=event.micro_usd,
+                            ),
+                        )
+
+
+_ROLE_START_TTL = 600.0
+_ROLE_START_LIMIT = 1024
+
+
+@dataclass
+class _RoleStart:
+    request: RoleSessionRequest
+    task: asyncio.Task[RoleSessionReply] = field(init=False)
+    completed_at: float | None = None
+    shared: bool = False
+
+
+class InProcessRoleSessions:
+    """Join starts within this process while the session store allocates its own id."""
+
+    def __init__(self, app: Any, conversations: ConversationStore) -> None:
+        self._app = app
+        self._conversations = conversations
+        self._starts: dict[tuple[Any, ...], _RoleStart] = {}
+        self._starts_lock = threading.Lock()
+        self._closed = False
+
+    async def aclose(self) -> None:
+        """Cancel and join creates owned by this receiver before the app shuts down."""
+        with self._starts_lock:
+            self._closed = True
+            tasks = [entry.task for entry in self._starts.values() if not entry.task.done()]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        with self._starts_lock:
+            self._starts.clear()
+
+    async def create(self, request: RoleSessionRequest) -> RoleSessionReply:
+        if request.authority is not None:
+            with account_authority_scope(request.authority.user_id, request.authority.generation):
+                return await self._join(request)
+        return await self._join(request)
+
+    async def discard(self, session_id: str) -> None:
+        """Archive a private candidate, retaining and counting it if archival fails."""
+        try:
+            await self._discard(session_id)
+        except Exception:
+            _record_kept_role_session()
+            _logger.warning("Failed to archive losing role session %s", session_id, exc_info=True)
+
+    async def _discard(self, session_id: str) -> None:
+        with self._starts_lock:
+            found = next(
+                (
+                    (key, entry)
+                    for key, entry in self._starts.items()
+                    if entry.request.workspace_id == current_workspace_id()
+                    and entry.task.done()
+                    and not entry.task.cancelled()
+                    and entry.task.exception() is None
+                    and entry.task.result().session_id == session_id
+                ),
+                None,
+            )
+            if found is not None:
+                key, entry = found
+                if not entry.shared:
+                    # Stop borrowers before releasing the lock to read or archive the session.
+                    del self._starts[key]
+        if found is None:
+            _record_kept_role_session()
+            _logger.info("Keeping role session %s because its start entry is gone", session_id)
+            return
+        if found[1].shared:
+            _record_kept_role_session()
+            _logger.debug("Keeping shared role session %s", session_id)
+            return
+        request = found[1].request
+        session = await asyncio.to_thread(self._conversations.get_conversation, session_id)
+        if (
+            session is None
+            or session.project_id != request.project_id
+            or session.labels.get(PROJECT_IDENTITY_LABEL_KEY) != request.identity_id
+        ):
+            return
+        if self._app.state.permission_store is not None:
+            owner = await asyncio.to_thread(
+                self._conversations.get_session_owner, session_id, owner_only=True
+            )
+            if owner != request.user_id:
+                return
+        context = Request({"type": "http", "app": self._app, "headers": []})
+        await self._app.state.session_archive(context, request.user_id, session_id)
+
+    async def _join(self, request: RoleSessionRequest) -> RoleSessionReply:
+        if request.workspace_id != current_workspace_id():
+            raise OmnigentError("Role session not found", code=ErrorCode.NOT_FOUND)
+        if not self._app.state.factory_enabled_for(request.user_id):
+            raise OmnigentError(
+                "Role session creation is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+            )
+        factory = self._app.state.factory
+        projects = factory._project_store if factory is not None else None
+        project = (
+            await asyncio.to_thread(projects.get, request.project_id, user_id=request.user_id)
+            if projects is not None
+            else None
+        )
+        if project is None or factory_settings(project.config).get("enabled") is not True:
+            raise OmnigentError(
+                "Role session creation is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+            )
+        authority = request.authority
+        key = (
+            request.workspace_id,
+            request.project_id,
+            request.identity_id,
+            request.user_id,
+            authority.user_id if authority else None,
+            authority.generation if authority else None,
+            request.start_key,
+        )
+        while True:
+            with self._starts_lock:
+                if self._closed:
+                    raise OmnigentError(
+                        "Role starts are shutting down", code=ErrorCode.RUNNER_UNAVAILABLE
+                    )
+                now = time.monotonic()
+                for expired in [
+                    k
+                    for k, entry in self._starts.items()
+                    if entry.completed_at is not None
+                    and now - entry.completed_at >= _ROLE_START_TTL
+                ]:
+                    del self._starts[expired]
+                entry = self._starts.get(key)
+                joined = entry is not None
+                if entry is None:
+                    if len(self._starts) >= _ROLE_START_LIMIT:
+                        finished = [
+                            (value.completed_at, k)
+                            for k, value in self._starts.items()
+                            if value.completed_at is not None
+                        ]
+                        completed = (
+                            min(finished, key=lambda item: item[0])[1] if finished else None
+                        )
+                        if completed is not None:
+                            del self._starts[completed]
+                        else:
+                            raise OmnigentError(
+                                "Role starts are busy; retry the request",
+                                code=ErrorCode.RUNNER_UNAVAILABLE,
+                            )
+                    entry = _RoleStart(request)
+                    entry.task = asyncio.create_task(self._create(request))
+                    self._starts[key] = entry
+                    entry.task.add_done_callback(
+                        lambda done, slot=entry: self._finished(key, slot, done)
+                    )
+                else:
+                    entry.shared = True
+            if (
+                joined
+                and entry.task.done()
+                and not entry.task.cancelled()
+                and entry.task.exception() is None
+            ):
+                previous = entry.task.result()
+                existing = await asyncio.to_thread(
+                    self._conversations.get_conversation, previous.session_id
+                )
+                reusable = (
+                    existing is not None
+                    and not existing.archived
+                    and not is_session_closed(existing.labels, existing.title)
+                    and existing.project_id == request.project_id
+                    and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == request.identity_id
+                )
+                if reusable and self._app.state.permission_store is not None:
+                    owner = await asyncio.to_thread(
+                        self._conversations.get_session_owner, previous.session_id, owner_only=True
+                    )
+                    reusable = owner == request.user_id
+                if not reusable:
+                    with self._starts_lock:
+                        if self._starts.get(key) is entry:
+                            del self._starts[key]
+                    continue
+            result = await asyncio.shield(entry.task)
+            if current_account_user() is not None:
+                permissions = self._app.state.permission_store
+                if permissions is None:
+                    raise OmnigentError(
+                        "Account authority is unavailable", code=ErrorCode.UNAUTHORIZED
+                    )
+                try:
+                    await asyncio.to_thread(
+                        permissions.validate_account_authority, request.user_id
+                    )
+                except Exception:
+                    # Revoked creates must not leave live candidates without a role binding.
+                    if not entry.shared:
+                        await self.discard(result.session_id)
+                    raise
+            return result.model_copy(update={"joined": joined})
+
+    def _finished(
+        self, key: tuple[Any, ...], entry: _RoleStart, task: asyncio.Task[RoleSessionReply]
+    ) -> None:
+        failed = task.cancelled() or task.exception() is not None
+        with self._starts_lock:
+            if self._starts.get(key) is entry:
+                if failed:
+                    del self._starts[key]
+                else:
+                    entry.completed_at = time.monotonic()
+
+    async def _create(self, request: RoleSessionRequest) -> RoleSessionReply:
+        if not request.fields.get("agent_id"):
+            raise OmnigentError(
+                "agent_id is required to start this role", code=ErrorCode.INVALID_INPUT
+            )
+        try:
+            body = ProjectSessionCreateRequest.model_validate(
+                {
+                    **{
+                        key: value
+                        for key, value in request.fields.items()
+                        if key in _ROLE_CREATE_FIELDS
+                    },
+                    "project_id": request.project_id,
+                    "title": request.title,
+                }
+            )
+        except ValidationError as exc:
+            raise OmnigentError(
+                "Invalid role session settings", code=ErrorCode.INVALID_INPUT
+            ) from exc
+
+        headers = []
+        if request.client_surface is not None:
+            headers.append((b"x-omnigent-client", request.client_surface.encode("ascii")))
+        if request.browser_agent_tools is not None:
+            headers.append(
+                (b"x-omnigent-browser-agent-tools", request.browser_agent_tools.encode("ascii"))
+            )
+        context = Request({"type": "http", "app": self._app, "headers": headers})
+        session = await self._app.state.session_create(
+            context,
+            request.user_id,
+            body,
+            identity_source=request.identity_source,
+            role_session=request,
+        )
+        return RoleSessionReply(session_id=session.id, joined=False)

@@ -86,6 +86,7 @@ from omnigent.factory.ticket_store import (
     PendingNotification,
     Ticket,
     TicketEvent,
+    TicketStoreError,
     TicketValueTooLargeError,
     notification_batch,
     notification_singleton_recipient,
@@ -473,7 +474,9 @@ class FactoryNotifications:
             elif self._clock() - event.created_at >= NO_ROUTER_MAX_AGE_SECONDS:
                 await self._settle_all([event], NOTIFICATION_SKIPPED)
                 _logger.warning("Expired undelivered digest activity (%d events)", 1)
-            elif not self._digest_due(event):
+            elif not self._digest_due(event) or self._clock() < self._retry_at.get(
+                self._singleton_input_id(event), 0
+            ):
                 again = True
             else:
                 window, _ = self._digest_window(event)
@@ -529,17 +532,32 @@ class FactoryNotifications:
                     event,
                     session_id=session_id,
                 )
+            except EnvelopeWorkspaceError:
+                raise
             except (
-                TicketValueTooLargeError,
+                TicketStoreError,
                 SQLAlchemyError,
                 EnvelopeDecodeError,
                 EnvelopeCipherUnavailableError,
             ):
+                _logger.warning("Could not reserve singleton notification %s", event.id)
                 self._defer_batch(self._singleton_input_id(event))
                 return True
             if reserved is None:
                 return True
             return await self._deliver_singleton(project, reserved)
+        except EnvelopeWorkspaceError:
+            raise
+        except (
+            TicketStoreError,
+            SQLAlchemyError,
+            EnvelopeDecodeError,
+            EnvelopeCipherUnavailableError,
+        ):
+            _logger.warning("Could not reserve digest notifications (%d events)", len(events))
+            for event in events:
+                self._defer_batch(self._singleton_input_id(event))
+            return True
         if batch is None:
             return True
         return await self._deliver_batch(project, batch)

@@ -39,6 +39,7 @@ const { createConnectionLoading } = require("./connection_loading");
 const { createAboutWindow, resolveAppIconDataUrl } = require("./about_window");
 const { registerFileReveal } = require("./fileReveal");
 const { registerFolderChooser } = require("./folderChooser");
+const { registerTerminalLocalPaths } = require("./terminalLocalPaths");
 const { readFindSeed } = require("./findSeed");
 const fs = require("node:fs");
 const path = require("node:path");
@@ -103,6 +104,7 @@ const { normalizedServerTarget } = require("./hostStatusIdentity");
 const { arcaTarget, createArcaIdentityStore, isArcaAgentContext } = require("./arcaIdentity");
 const {
   createHostThisMachineChecker,
+  isHostThisMachine: isHostThisMachineNow,
   SESSION_HOST_PROTOCOL,
   SSH_PREVIEW_PROTOCOL,
   TRUSTED_REMOTE_PREVIEW_PROTOCOL,
@@ -6099,6 +6101,14 @@ function registerIpc() {
     isPinnedOriginSender,
   });
 
+  registerTerminalLocalPaths({
+    ipcMain,
+    isPinnedOriginSender,
+    serverUrlForEvent: senderServerUrl,
+    // Uncached: the check after the stat must see enrollment that ended during it.
+    isHostThisMachine: isHostThisMachineNow,
+  });
+
   // SPA → this machine's identity: is the CLI installed, and its host id. Both
   // come from local config (no `omnigent host status` subprocess), so this is
   // instant — it lets the new-session picker tag/connect "this machine" without
@@ -6287,6 +6297,8 @@ function registerIpc() {
       floatingComposer: process.platform === "darwin",
       // Settings can read and change the panel's shortcut by id.
       floatingComposerShortcut: process.platform === "darwin",
+      // Own paths of items dropped on a terminal on this machine; typed as POSIX shell words.
+      ...(process.platform === "win32" ? {} : { terminalLocalPaths: { version: 1 } }),
     };
   });
 
