@@ -8,9 +8,11 @@ import random
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI
 
 from omnigent.db.db_models import SqlComment, current_workspace_id
 from omnigent.db.utils import generate_agent_id
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -27,6 +29,10 @@ async def session_id(db_uri: str) -> str:
     agent_store.create(agent_id, name="comment-test-agent", bundle_location="test:///bundle")
     conv = conv_store.create_conversation(agent_id=agent_id)
     return conv.id
+
+
+def _enable_comment_replies(app: FastAPI) -> None:
+    app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "comment_replies"})
 
 
 def _comment_payload(**overrides: object) -> dict:
@@ -366,8 +372,9 @@ async def test_comment_page_rejects_invalid_bounds(
 
 
 async def test_send_comments_includes_thread(
-    client: httpx.AsyncClient, session_id: str, db_uri: str
+    client: httpx.AsyncClient, app: FastAPI, session_id: str, db_uri: str
 ) -> None:
+    _enable_comment_replies(app)
     from omnigent.server.routes.comments import _format_message
 
     store = SqlAlchemyCommentStore(db_uri)
@@ -401,8 +408,9 @@ async def test_send_comments_includes_thread(
 
 
 async def test_send_comments_cards_and_status_choice(
-    client: httpx.AsyncClient, session_id: str, db_uri: str
+    client: httpx.AsyncClient, app: FastAPI, session_id: str, db_uri: str
 ) -> None:
+    _enable_comment_replies(app)
     from omnigent.server.routes.comments import COMMENT_THREAD_FENCE
 
     store = SqlAlchemyCommentStore(db_uri)

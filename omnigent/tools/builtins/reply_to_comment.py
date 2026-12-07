@@ -9,6 +9,13 @@ from typing import Any
 from omnigent.tools.base import Tool, ToolContext
 
 
+def comment_replies_enabled() -> bool:
+    """Whether this process's ``OMNIGENT_FEATURES`` enables comment threads."""
+    from omnigent.server.feature_flags import Feature, resolve_feature_flags
+
+    return resolve_feature_flags().enabled(Feature.COMMENT_REPLIES)
+
+
 class ReplyToCommentTool(Tool):
     """Append an agent-authored reply in the current session."""
 
@@ -50,6 +57,8 @@ class ReplyToCommentTool(Tool):
         """Scope the append to the tool context, never a caller-supplied session."""
         if ctx.conversation_id is None:
             return json.dumps({"error": "no conversation context — cannot scope comment reply"})
+        if not comment_replies_enabled():
+            return json.dumps({"error": "comment replies are not enabled on this server"})
         from omnigent.runtime import get_comment_store
 
         store = get_comment_store()

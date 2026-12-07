@@ -19,6 +19,7 @@ from omnigent.entities import Comment
 from omnigent.entities.comment import CommentReply, PullRequestCommentAnchor
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, AuthProvider
+from omnigent.server.feature_flags import Feature
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import (
     attribution_user,
@@ -239,6 +240,18 @@ class SendCommentsRequest(BaseModel):
     mark_addressed: bool = True
     # "cards" fences each comment thread as JSON for rich rendering.
     format: Literal["text", "cards"] = "text"
+
+
+def comment_replies_enabled(request: Request) -> bool:
+    """Whether this deployment enables comment threads (``OMNIGENT_FEATURES``)."""
+    return request.app.state.feature_flags.enabled(Feature.COMMENT_REPLIES)
+
+
+def _require_comment_replies(request: Request) -> None:
+    if not comment_replies_enabled(request):
+        raise OmnigentError(
+            "Comment replies are not enabled on this server", code=ErrorCode.NOT_FOUND
+        )
 
 
 # ── Router factory ─────────────────────────────────────────────────────────────
@@ -498,6 +511,7 @@ def create_comments_router(
         order: Literal["asc", "desc"] = Query("asc"),
     ) -> CommentReplyPage:
         """Read a thread page (oldest-first by default) with LEVEL_READ access."""
+        _require_comment_replies(request)
         await _require_session_access(get_user_id(request, auth_provider), session_id, LEVEL_READ)
         await _require_parent(comment_id, session_id)
         try:
@@ -551,6 +565,7 @@ def create_comments_router(
         body: AddCommentReplyRequest,
     ) -> CommentReply:
         """Append a user reply with LEVEL_EDIT access; a full thread returns 409."""
+        _require_comment_replies(request)
         user_id = get_user_id(request, auth_provider)
         await _require_session_access(user_id, session_id, LEVEL_EDIT)
         return await _append_reply(user_id, session_id, comment_id, body)
@@ -568,6 +583,7 @@ def create_comments_router(
         whose bound runner must be the source session's runner.
         Any editor may delete these unattributed replies, matching comments.
         """
+        _require_comment_replies(request)
         if conversation_store is None:
             raise OmnigentError("Agent replies require a source session", code=ErrorCode.FORBIDDEN)
         user_id = get_user_id(request, auth_provider)
@@ -599,6 +615,7 @@ def create_comments_router(
 
         This mirrors comment deletion, including agent replies with created_by=None.
         """
+        _require_comment_replies(request)
         user_id = get_user_id(request, auth_provider)
         await _require_session_access(user_id, session_id, LEVEL_EDIT)
         await _require_parent(comment_id, session_id)
@@ -643,6 +660,9 @@ def create_comments_router(
         """
         user_id = get_user_id(request, auth_provider)
         await _require_session_access(user_id, session_id, LEVEL_EDIT)
+        # Without threads, send keeps its original contract: text, marked addressed.
+        replies_on = comment_replies_enabled(request)
+        mark_addressed = body.mark_addressed or not replies_on
 
         # Fetch + mark-addressed for every requested comment runs N sync
         # DB gets + N sync updates. Do the whole batch in one worker-thread
@@ -661,7 +681,7 @@ def create_comments_router(
                         code=ErrorCode.INVALID_INPUT,
                     )
                 fetched.append(comment)
-            if body.mark_addressed:
+            if mark_addressed:
                 for comment in fetched:
                     store.update_comment(comment.id, session_id, status="addressed")
             return fetched
@@ -674,12 +694,12 @@ def create_comments_router(
                     comment.id, session_id, limit=AGENT_COMMENT_REPLY_WINDOW
                 )
                 for comment in to_send
-                if comment.reply_count > 0
+                if replies_on and comment.reply_count > 0
             }
         )
         formatted = (
             _format_cards(to_send, threads)
-            if body.format == "cards"
+            if replies_on and body.format == "cards"
             else _format_message(to_send, threads)
         )
         return {

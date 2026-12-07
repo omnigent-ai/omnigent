@@ -113,6 +113,9 @@ class ListCommentsTool(Tool):
         if status_filter is not None:
             comments = [c for c in comments if c.status == status_filter]
 
+        from omnigent.tools.builtins.reply_to_comment import comment_replies_enabled
+
+        threads_on = comment_replies_enabled()
         result = []
         for comment in comments:
             entry: dict[str, Any] = asdict(comment)
@@ -126,7 +129,7 @@ class ListCommentsTool(Tool):
                     store.recent_replies(
                         comment.id, ctx.conversation_id, limit=AGENT_COMMENT_REPLY_WINDOW
                     )
-                    if comment.reply_count
+                    if threads_on and comment.reply_count
                     else []
                 )
             ]

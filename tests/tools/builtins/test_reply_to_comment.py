@@ -7,6 +7,7 @@ import pytest
 
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.tool_dispatch import _execute_comment_tool, filter_server_tool_schemas
+from omnigent.server.feature_flags import FEATURES_ENV_VAR
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.tools.base import ToolContext
 from omnigent.tools.builtins.list_comments import ListCommentsTool
@@ -24,6 +25,10 @@ def test_reply_tool_and_list_context(db_uri: str, monkeypatch: pytest.MonkeyPatc
         task_id="task-test", agent_id="ag-test", conversation_id=parent.conversation_id
     )
     tool = ReplyToCommentTool()
+    monkeypatch.delenv(FEATURES_ENV_VAR, raising=False)
+    disabled = json.loads(tool.invoke(json.dumps({"comment_id": parent.id, "body": "No"}), ctx))
+    assert "not enabled" in disabled["error"] and parent.reply_count == 0
+    monkeypatch.setenv(FEATURES_ENV_VAR, "comment_replies")
     for index in range(21):
         output = json.loads(
             tool.invoke(json.dumps({"comment_id": parent.id, "body": f"Answer {index}"}), ctx)

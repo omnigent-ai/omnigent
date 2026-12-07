@@ -67,6 +67,7 @@ class Feature(StrEnum):
     USER_INBOX = "user_inbox"
     PI_CLAUDE_PLUGINS = "pi_claude_plugins"
     MEMORY = "memory"
+    COMMENT_REPLIES = "comment_replies"
     QUICK_PICK_PALETTE = "quick_pick_palette"
     FLOATING_COMPOSER = "floating_composer"
     WORKSPACE_SIDEBAR_V2 = "workspace_sidebar_v2"
@@ -267,6 +268,14 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Long-term memory: the memory_* tools and the /v1/memory routes",
         owner="server",
         review_by_release="0.24.0",
+        frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.COMMENT_REPLIES,
+        description="File-comment threads, reply_to_comment and thread cards in comment sends",
+        owner="server",
+        review_by_release="0.28.0",
         frontend_visible=False,
         default_enabled=False,
     ),

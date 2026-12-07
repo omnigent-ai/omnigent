@@ -14,6 +14,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from tests.server.integration.test_comments_routes import _seed_session_with_grants
@@ -22,6 +23,11 @@ pytestmark = pytest.mark.asyncio
 OWNER = "owner@example.test"
 EDITOR = "editor@example.test"
 READER = "reader@example.test"
+
+
+@pytest.fixture(autouse=True)
+def _comment_replies_on(auth_app: FastAPI) -> None:
+    auth_app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "comment_replies"})
 
 
 async def test_reply_routes_permissions_and_pagination(
@@ -172,3 +178,38 @@ async def test_agent_reply_requires_matching_runner_origin(
     assert (
         await auth_client.delete(f"{base}/{reply_id}", headers={"X-Forwarded-Email": EDITOR})
     ).status_code == 200
+
+
+async def test_comment_replies_flag_off_keeps_original_contract(
+    auth_client: httpx.AsyncClient, auth_app: FastAPI, db_uri: str
+) -> None:
+    auth_app.state.feature_flags = resolve_feature_flags({})
+    session_id = _seed_session_with_grants(db_uri, {OWNER: LEVEL_OWNER})
+    store = SqlAlchemyCommentStore(db_uri)
+    comment = store.add(session_id, "file.py", "Question?", 0, 1)
+    existing = store.add_reply(comment.id, session_id, "Earlier answer")
+    assert existing is not None
+    owner = {"X-Forwarded-Email": OWNER}
+    info = (await auth_client.get("/v1/info", headers=owner)).json()
+    assert info["comment_replies"] is False and info["comment_send_cards"] is False
+    base = f"/v1/sessions/{session_id}/comments/{comment.id}/replies"
+    for method, url in (
+        ("GET", base),
+        ("POST", base),
+        ("POST", base + "/agent"),
+        ("DELETE", f"{base}/{existing.id}"),
+    ):
+        response = await auth_client.request(method, url, headers=owner, json={"body": "Hi"})
+        assert response.status_code == 404, (method, url)
+        assert "Comment replies are not enabled" in response.text
+    sent = await auth_client.post(
+        f"/v1/sessions/{session_id}/comments/send",
+        headers=owner,
+        json={"comment_ids": [comment.id], "format": "cards", "mark_addressed": False},
+    )
+    assert sent.status_code == 200
+    message = sent.json()["formatted_message"]
+    assert "omnigent-comment-thread" not in message and "reply_to_comment" not in message
+    assert "Earlier answer" not in message
+    assert store.get(comment.id, session_id).status == "addressed"
+    assert store.get_reply(comment.id, session_id, existing.id) is not None

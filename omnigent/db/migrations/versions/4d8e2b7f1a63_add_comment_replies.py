@@ -3,7 +3,8 @@
 Revision ID: 4d8e2b7f1a63
 Revises: 2f989bb985f7
 
-Deploy schema before reply writers. Older processes ignore the additive table,
+Deploy schema before reply writers, then enable them with
+OMNIGENT_FEATURES=comment_replies. Older processes ignore the additive table,
 index and summary columns, but they refuse unknown revisions at startup
 (omnigent.db.utils). To roll back, stop reply writers and downgrade to 2f989bb985f7
 with this build, which drops only ix_comments_conversation_updated and re-stamps

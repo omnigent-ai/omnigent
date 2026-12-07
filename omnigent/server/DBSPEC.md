@@ -311,7 +311,9 @@ serves oldest-first keyset pagination; the primary-key prefix serves bounded
 cleanup when a thread or conversation is deleted. Application cleanup owns
 these cascades.
 
-Deploy migration `4d8e2b7f1a63` before reply writers. Older binaries reject
+Deploy migration `4d8e2b7f1a63` before reply writers. The schema always
+migrates; the routes, `reply_to_comment` and thread cards stay off until the
+deployment sets `OMNIGENT_FEATURES=comment_replies`. Older binaries reject
 unknown revisions at startup, so to roll back, stop reply writers and downgrade to
 `2f989bb985f7` with the newer build. The downgrade drops only
 `ix_comments_conversation_updated`, which older downgrades would otherwise rebuild

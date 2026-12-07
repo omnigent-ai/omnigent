@@ -8515,12 +8515,12 @@
             "type": "boolean"
           },
           "comment_replies": {
-            "default": true,
+            "default": false,
             "title": "Comment Replies",
             "type": "boolean"
           },
           "comment_send_cards": {
-            "default": true,
+            "default": false,
             "title": "Comment Send Cards",
             "type": "boolean"
           },
