@@ -17,6 +17,8 @@ const DEBOUNCE_MS = 300;
 interface UseUserSearchResult {
   suggestions: UserSuggestion[];
   isLoading: boolean;
+  /** The current text has no search to run, or its lookup completed successfully. */
+  isSettled: boolean;
   /** True when a host searcher is configured (the combobox should be shown). */
   enabled: boolean;
 }
@@ -34,7 +36,7 @@ export function useUserSearch(query: string): UseUserSearchResult {
   const trimmed = debouncedQuery.trim();
   const enabled = !!searchUsers && trimmed.length > 0;
 
-  const { data, isFetching } = useQuery({
+  const { data, isFetching, isSuccess } = useQuery({
     queryKey: ["omnigentUserSearch", trimmed],
     queryFn: ({ signal }) => searchUsers!(trimmed, { signal }),
     enabled,
@@ -47,6 +49,10 @@ export function useUserSearch(query: string): UseUserSearchResult {
   return {
     suggestions: suggestions.current,
     isLoading: enabled && isFetching,
+    isSettled:
+      !searchUsers ||
+      query.trim().length === 0 ||
+      (query === debouncedQuery && isSuccess && !isFetching),
     enabled: !!searchUsers,
   };
 }

@@ -779,6 +779,8 @@ describe("PermissionsModal", () => {
         const input = screen.getByRole("combobox");
         await userEvent.click(input);
         fireEvent.change(input, { target: { value } });
+        await userEvent.keyboard("{Enter}");
+        expect(screen.getByRole("status", { name: "Submitted user" })).toHaveTextContent(value);
         await screen.findByRole("listbox");
         expect(screen.getByRole("option", { name: /Alice/ })).toBeVisible();
         expect(screen.getByRole("option", { name: /Amir/ })).toBeVisible();

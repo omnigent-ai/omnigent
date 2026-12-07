@@ -1,8 +1,9 @@
 // Who a Factory project is shared with, and at which level. Only a Manager, the owner
 // included, may see or change it; the server enforces every level and sharing mode.
 
-import { type FormEvent, useId, useMemo, useState, useSyncExternalStore } from "react";
+import { type FormEvent, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
+  replaceEqualDeep,
   useInfiniteQuery,
   useIsMutating,
   useMutation,
@@ -40,6 +41,7 @@ import {
   writeErrorMessage,
 } from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import type { UserSuggestion } from "@/lib/host";
 import { ApiError } from "@/lib/sessionsApi";
 import { FACTORY_SHARED_PROJECT_KEY } from "./useFactoryProject";
 
@@ -145,6 +147,7 @@ export function FactoryShareDialog({
   const listed = shares.data?.pages.flatMap((page) => page.data) ?? [];
   const [newUserId, setNewUserId] = useState("");
   const userSearch = useUserSearch(newUserId);
+  const previousSuggestions = useRef<UserSuggestion[]>([]);
   const suggestions = useMemo(() => {
     const query = newUserId.trim().toLowerCase();
     const visibleIds =
@@ -155,7 +158,10 @@ export function FactoryShareDialog({
         .map((userId) => [userId, { userId }]),
     );
     for (const person of userSearch.suggestions) people.set(person.userId, person);
-    return [...people.values()];
+    previousSuggestions.current = replaceEqualDeep(previousSuggestions.current, [
+      ...people.values(),
+    ]);
+    return previousSuggestions.current;
   }, [shares.data, newUserId, userSearch.suggestions]);
   const [newLevel, setNewLevel] = useState<FactoryShareLevel>("viewer");
   const [error, setError] = useState<string | null>(null);
@@ -289,6 +295,7 @@ export function FactoryShareDialog({
               id={userFieldId}
               suggestions={suggestions}
               isLoading={userSearch.isLoading}
+              isSearchSettled={userSearch.isSettled}
               value={newUserId}
               onChange={setNewUserId}
               disabled={busy}

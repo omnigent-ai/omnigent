@@ -638,16 +638,33 @@ it("keeps pending sharing open until its error is visible", async () => {
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
 });
 
-it.each([false, true])(
-  "shares a project and links then unlinks its Slack channel (host search: %s)",
-  async (hostSearch) => {
+it.each(["standalone", "host", "host with member"])(
+  "shares a project and links then unlinks its Slack channel (%s)",
+  async (mode) => {
+    const hostSearch = mode !== "standalone";
+    const preloadMember = mode !== "host";
     const server = serve();
+    let finishEmptySearch!: () => void;
+    const emptySearch = new Promise<void>((resolve) => {
+      finishEmptySearch = resolve;
+    });
+    let finishMemberSearch!: () => void;
+    const memberSearch = new Promise<void>((resolve) => {
+      finishMemberSearch = resolve;
+    });
     if (hostSearch) {
       setOmnigentHostConfig({
-        searchUsers: async (query) =>
-          query.toLowerCase().includes("read") ? [{ userId: PERSON }] : [],
+        searchUsers: async (query) => {
+          if (query === "stranger@example.test") await emptySearch;
+          if (query.toLowerCase().includes("read")) {
+            await memberSearch;
+            return [{ userId: PERSON }];
+          }
+          return [];
+        },
       });
-    } else {
+    }
+    if (preloadMember) {
       server.shares = [{ user_id: PERSON, level: "viewer", factory_enabled: true }];
     }
     await resolveIdentity();
@@ -655,13 +672,27 @@ it.each([false, true])(
     fireEvent.click(screen.getByRole("button", { name: "Share" }));
     const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
     // The host boundary supplies new people; standalone suggestions use existing shares.
-    if (!hostSearch) await within(dialog).findByText(PERSON);
+    if (preloadMember) await within(dialog).findByText(PERSON);
     const person = within(dialog).getByRole("combobox", { name: "User ID" });
     const user = userEvent.setup();
-    await user.click(person);
-    fireEvent.change(person, { target: { value: "stranger@example.test" } });
-    expect(within(dialog).queryByRole("option")).toBeNull();
-    if (!hostSearch) {
+    if (mode !== "host with member") {
+      await user.click(person);
+      fireEvent.change(person, { target: { value: "stranger@example.test" } });
+      expect(within(dialog).queryByRole("option")).toBeNull();
+      if (hostSearch) {
+        // Escaped recipient-selection bugs need real Enter before debounce and during lookup.
+        await user.keyboard("{Enter}");
+        expect(server.shares).toEqual([]);
+        expect(person).toHaveValue("stranger@example.test");
+        await within(dialog).findByText("Searching…");
+        await user.keyboard("{Enter}");
+        expect(server.shares).toEqual([]);
+        expect(person).toHaveValue("stranger@example.test");
+        await act(async () => {
+          finishEmptySearch();
+        });
+        await within(dialog).findByText("No matches");
+      }
       await user.keyboard("{Enter}");
       await within(dialog).findByRole("button", {
         name: "Stop sharing with stranger@example.test",
@@ -674,14 +705,25 @@ it.each([false, true])(
     }
     await user.click(person);
     fireEvent.change(person, { target: { value: "REAd" } });
-    expect(await within(dialog).findByRole("option", { name: PERSON })).toBeVisible();
-    fireEvent.keyDown(person, { key: "ArrowDown" });
-    // A debounce rerender must not turn the selected recipient into a free-form prefix grant.
-    await act(async () => {
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, 350);
+    if (preloadMember) {
+      expect(within(dialog).getByRole("option", { name: PERSON })).toBeVisible();
+      fireEvent.keyDown(person, { key: "ArrowDown" });
+    }
+    if (hostSearch) {
+      await within(dialog).findByText("Searching…");
+      await act(async () => {
+        finishMemberSearch();
       });
-    });
+    } else {
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 350);
+        });
+      });
+    }
+    expect(await within(dialog).findByRole("option", { name: PERSON })).toBeVisible();
+    if (!preloadMember) fireEvent.keyDown(person, { key: "ArrowDown" });
+    // A duplicate-only host response must preserve the member highlighted before debounce.
     await user.keyboard("{Enter}");
     expect(server.requests).not.toContain(`PUT ${PROJECT}/factory/shares/REAd`);
     expect(person).toHaveValue(PERSON);

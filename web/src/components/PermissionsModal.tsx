@@ -974,10 +974,13 @@ export function UserSuggestionCombobox({
   id,
   suggestions,
   isLoading = false,
+  isSearchSettled = true,
   requireSuggestionSelection = false,
 }: AddUserFieldProps & {
   suggestions: UserSuggestion[];
   isLoading?: boolean;
+  /** Factory waits through debounce and lookup before Enter can submit a typed ID. */
+  isSearchSettled?: boolean;
   /** Keep Enter in the open list until a suggestion is selected or no matches remain. */
   requireSuggestionSelection?: boolean;
 }) {
@@ -1030,7 +1033,10 @@ export function UserSuggestionCombobox({
       if (isOpen && activeIndex >= 0) {
         e.preventDefault();
         if (!requireSuggestionSelection || !isLoading) commit(activeIndex);
-      } else if (isOpen && requireSuggestionSelection && (isLoading || suggestions.length > 0)) {
+      } else if (
+        requireSuggestionSelection &&
+        (!isSearchSettled || (isOpen && (isLoading || suggestions.length > 0)))
+      ) {
         e.preventDefault();
       }
     } else if (e.key === "Escape") {
@@ -1057,6 +1063,7 @@ export function UserSuggestionCombobox({
         value={value}
         onChange={(e) => {
           onChange(e.target.value);
+          if (requireSuggestionSelection) setActiveIndex(-1);
           setOpen(true);
         }}
         onFocus={() => setOpen(true)}
