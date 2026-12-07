@@ -33,7 +33,7 @@
 //   3. rolls back to "pending" on network error.
 
 import type { NativePermissionDelivery } from "@/lib/nativePermissionDelivery";
-import { type ComponentProps, type ReactNode, useContext, useMemo } from "react";
+import { type ComponentProps, Fragment, type ReactNode, useContext, useMemo } from "react";
 import {
   CheckIcon,
   ChevronRightIcon,
@@ -65,6 +65,7 @@ import {
 import { askUserQuestionSignature } from "@/lib/askUserQuestionDrafts";
 import { splitSentSessionMentions } from "@/lib/composerMentions";
 import { isNativePolicyName, nativeCodingAgentForPolicyName } from "@/lib/nativeCodingAgents";
+import { type BashCommandSubject, bashCommandOf } from "@/lib/approvalSubject";
 import { formatPreview } from "@/lib/previewFormat";
 import type { RenderItem } from "@/lib/renderItems";
 import { Link, useLocation } from "@/lib/routing";
@@ -279,6 +280,74 @@ function SubagentRequesterLine({ sessionId, ancestorSessionId }: SubagentRequest
   );
 }
 
+/** The command a shell prompt would run, with a note when the preview cut it short. */
+function ShellCommandView({
+  subject,
+  preview,
+}: {
+  subject: BashCommandSubject;
+  /** The request's preview text, shown when no command could be recovered from it. */
+  preview: string;
+}) {
+  return (
+    <div className="flex flex-col gap-2 text-sm">
+      {subject.command && (
+        <pre
+          data-testid="approval-card-command"
+          className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words"
+        >
+          {subject.command}
+        </pre>
+      )}
+      {subject.commandTruncated && (
+        <span data-testid="approval-card-command-truncated" className="text-muted-foreground">
+          The command was cut off in the request, so its end isn&apos;t shown here.
+        </span>
+      )}
+      {subject.sandboxDisabled && (
+        <span data-testid="approval-card-sandbox-disabled" className="font-medium text-destructive">
+          Runs outside the sandbox.
+        </span>
+      )}
+      {subject.fields.length > 0 && (
+        <dl className="grid grid-cols-[auto_minmax(0,1fr)] gap-x-3 gap-y-1">
+          {subject.fields.map((field) => (
+            <Fragment key={field.name}>
+              <dt className="font-mono text-muted-foreground">{field.name}</dt>
+              <dd className="min-w-0 break-all">{field.value}</dd>
+            </Fragment>
+          ))}
+        </dl>
+      )}
+      {subject.requestTruncated && (
+        <>
+          <span data-testid="approval-card-request-truncated" className="text-muted-foreground">
+            The request was cut off. The text below is all of it that arrived.
+          </span>
+          {preview && (
+            <pre
+              data-testid="approval-card-request-text"
+              className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm text-foreground whitespace-pre-wrap break-words"
+            >
+              {preview}
+            </pre>
+          )}
+        </>
+      )}
+    </div>
+  );
+}
+
+/** The working directory a prompt's tool runs in. */
+function WorkingDirectory({ cwd }: { cwd: string }) {
+  return (
+    <span className="text-sm" data-testid="approval-card-cwd">
+      <span className="text-muted-foreground">cwd: </span>
+      <code className="rounded bg-muted px-1 py-0.5 font-mono break-all">{cwd}</code>
+    </span>
+  );
+}
+
 interface ApprovalCardProps {
   /** Shown in the open chat, where Esc declines it; not its copy in Inbox. */
   inChat?: boolean;
@@ -320,6 +389,8 @@ interface ApprovalCardProps {
   exitPlanMode?: Record<string, unknown> | null;
   /** The full file-edit tool call; when it describes a change, the card shows it as a diff. */
   fileEdit?: FileEditRequest | null;
+  /** Working directory the gated tool runs in, when the producer sent one. */
+  cwd?: string | null;
   /**
    * Structured Codex command approval details. When present, the
    * card renders command metadata instead of the raw JSON preview.
@@ -395,6 +466,7 @@ export function ApprovalCard({
   askUserQuestion,
   exitPlanMode,
   fileEdit,
+  cwd,
   codexCommand,
   allowAllEdits,
   allowAutoMode,
@@ -548,6 +620,8 @@ export function ApprovalCard({
   // button mode (the buttons render the choices). Codex command
   // approvals get a dedicated command render below, so showing the
   // transport JSON would expose unrelated ids and duplicate details.
+  // A Bash prompt shows its command as text with real line breaks, not as the JSON preview.
+  const shellCommand = useMemo(() => bashCommandOf(contentPreview), [contentPreview]);
   const formattedPreview =
     isAskUserQuestion ||
     isExitPlanMode ||
@@ -1078,11 +1152,16 @@ export function ApprovalCard({
                 rules.
               </span>
             )}
-            {formattedPreview && (
-              <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words">
-                {formattedPreview}
-              </pre>
+            {shellCommand !== null ? (
+              <ShellCommandView subject={shellCommand} preview={formattedPreview} />
+            ) : (
+              formattedPreview && (
+                <pre className="max-h-64 overflow-y-auto rounded bg-muted px-2 py-1 font-mono text-sm whitespace-pre-wrap break-words">
+                  {formattedPreview}
+                </pre>
+              )
             )}
+            {cwd && <WorkingDirectory cwd={cwd} />}
             {fileEditDiff && fileEdit && (
               <FileEditApproval diff={fileEditDiff} toolInput={fileEdit.toolInput} />
             )}
@@ -1166,6 +1245,7 @@ export function ElicitationCard({
       askUserQuestion={item.askUserQuestion}
       exitPlanMode={item.exitPlanMode}
       fileEdit={item.fileEdit}
+      cwd={item.cwd}
       codexCommand={item.codexCommand}
       allowAllEdits={item.allowAllEdits}
       allowAutoMode={item.allowAutoMode}
