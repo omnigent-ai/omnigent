@@ -27,7 +27,8 @@ import {
   useOttoStatus,
   useSendToOtto,
 } from "@/otto/ottoQueries";
-import { toOttoChatEntries } from "@/otto/ottoChat";
+import { latestTurnIsPersons, toOttoChatEntries } from "@/otto/ottoChat";
+import { OttoTurnStatus } from "@/otto/OttoTurnStatus";
 
 export const OTTO_OFFLINE_TITLE = "Otto can't reach its computer.";
 
@@ -236,6 +237,17 @@ export function OttoPage() {
               onAnswer={(answer) => answerPrompt(prompt.elicitationId, answer)}
             />
           ))}
+          {sessionId !== null && (
+            <OttoTurnStatus
+              sessionId={sessionId}
+              personsTurn={latestTurnIsPersons(items.data ?? [])}
+              sending={send.isPending}
+              waitingOnCard={(prompts.data ?? []).some(
+                (prompt) => answers[prompt.elicitationId] === undefined,
+              )}
+              errorShown={entries.at(-1)?.kind === "error"}
+            />
+          )}
           {send.isError && (
             <p role="alert" className="text-sm text-destructive">
               Your message wasn't sent. It's still in the box below, so you can try again.

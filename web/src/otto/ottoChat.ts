@@ -291,6 +291,24 @@ export function toOttoChatEntries(items: ConversationItem[]): OttoChatEntry[] {
   return out;
 }
 
+/**
+ * Whether the newest turn in Otto's session is one the person started, by the same rule the
+ * chat uses: input no person wrote (the doorbell, another session's message) starts a
+ * background turn, and expanded skill text stays in the person's turn.
+ */
+export function latestTurnIsPersons(items: ConversationItem[]): boolean {
+  for (let index = items.length - 1; index >= 0; index -= 1) {
+    const item = items[index];
+    if (!isMessageItem(item) || item.role !== "user") continue;
+    if (item.is_meta === true) {
+      if (item.user_authored === true) continue;
+      return false;
+    }
+    return automaticContentKind(item.content) === null;
+  }
+  return false;
+}
+
 /** A one-line summary of a turn's tool use, such as "Read web-app and 2 more". */
 export function statusSummary(steps: OttoStatusStep[]): string {
   if (steps.length === 0) return "";

@@ -268,6 +268,18 @@ describe("Otto's chat", () => {
     await waitFor(() => expect(sendToOtto).toHaveBeenCalledWith("otto-1", "Remind me Friday", []));
     await waitFor(() => expect(box).toHaveValue(""));
   });
+
+  it("shows Otto working as soon as the person sends", async () => {
+    vi.mocked(sendToOtto).mockReturnValue(new Promise(() => {}));
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+    const box = await screen.findByLabelText("Message Otto");
+    expect(screen.queryByTestId("working-indicator")).toBeNull();
+
+    fireEvent.change(box, { target: { value: "What needs me?" } });
+    fireEvent.keyDown(box, { key: "Enter" });
+
+    expect(await screen.findByTestId("working-indicator")).toBeInTheDocument();
+  });
 });
 
 describe("announcements", () => {

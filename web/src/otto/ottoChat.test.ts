@@ -1,7 +1,13 @@
 import { describe, expect, it } from "vitest";
 
 import type { ConversationItem, FunctionCallItem, MessageItem } from "@/lib/conversationItems";
-import { baseToolName, statusSummary, toOttoChatEntries, toolStepLabel } from "./ottoChat";
+import {
+  baseToolName,
+  latestTurnIsPersons,
+  statusSummary,
+  toOttoChatEntries,
+  toolStepLabel,
+} from "./ottoChat";
 
 let seq = 0;
 function message(role: MessageItem["role"], text: string, extra: Partial<MessageItem> = {}) {
@@ -169,6 +175,21 @@ describe("Otto's chat", () => {
         actions: [{ label: "Open project settings", href: "/projects/docs-refresh" }],
       },
     });
+  });
+
+  it("tells the person's newest turn from a background one", () => {
+    const asked = message("user", "What needs me?");
+    expect(latestTurnIsPersons([asked, message("assistant", "Nothing.")])).toBe(true);
+    expect(latestTurnIsPersons([asked, doorbell()])).toBe(false);
+    expect(
+      latestTurnIsPersons([
+        asked,
+        message("user", "Expanded skill text", { is_meta: true, user_authored: true }),
+      ]),
+    ).toBe(true);
+    const peer = message("user", "[Message from session abc123]\nThe build is queued.");
+    expect(latestTurnIsPersons([asked, peer])).toBe(false);
+    expect(latestTurnIsPersons([])).toBe(false);
   });
 
   it("drops malformed calls and receipts instead of showing them", () => {
