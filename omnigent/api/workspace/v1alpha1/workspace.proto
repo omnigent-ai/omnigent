@@ -719,6 +719,31 @@ message WorkingCopyBase {
   string base_display = 8;
   string head_display = 9;
   bool head_is_working_copy = 10;
+
+  // For a working-copy comparison on a host with the feature
+  // "comparison.working_copy_snapshot": the snapshot the changes were listed
+  // from. Its files' contents come from `ChangedFile.committed` blobs, read
+  // with ReadBaseFile at `snapshot.commit`; the working tree isn't read.
+  WorkingCopySnapshot snapshot = 11;
+}
+
+// The working copy captured as a commit in the host's private store: HEAD's
+// child holding the uncommitted work, untracked files included. Captured in
+// the background; a request never waits for one.
+message WorkingCopySnapshot {
+  // The snapshot commit. Empty when the working copy has no uncommitted
+  // changes, or before the first capture finishes; the changes listed are
+  // then the committed ones alone.
+  string commit = 1;
+
+  // When the snapshot was captured, as Unix seconds; 0 before the first one.
+  int64 captured_at_unix = 2;
+
+  // A capture is running, so a newer snapshot will follow.
+  bool capturing = 3;
+
+  // Changed or untracked files left out of the snapshot by its size limits.
+  uint32 skipped_files = 4;
 }
 
 message ResolveWorkingCopyBaseRequest {
@@ -816,6 +841,13 @@ message ListWorkingCopyChangesRequest {
   // its worktrees inside the workspace, and for any folder when the workspace
   // lies inside a larger repository. Feature "comparison.repository".
   string repository = 2;
+
+  // For a comparison whose head is the working copy, list it from the host's
+  // latest snapshot of the working copy instead of the working tree: the head
+  // side of each file is then a blob of `base.snapshot.commit`, read with
+  // ReadBaseFile. Without it the working tree is listed, as before. Feature
+  // "comparison.working_copy_snapshot"; a host without it ignores the field.
+  bool from_snapshot = 3;
 }
 
 // Files sorted by path, by byte value; at most 10,000.
@@ -908,6 +940,10 @@ message ListBranchCommitsRequest {
   // its worktrees inside the workspace, and for any folder when the workspace
   // lies inside a larger repository. Feature "comparison.repository".
   string repository = 3;
+
+  // Also describe the working copy's snapshot in `working_copy`, capturing it
+  // when one is due. Feature "comparison.working_copy_snapshot".
+  bool include_working_copy = 4;
 }
 
 message BranchCommit {
@@ -935,6 +971,11 @@ message ListBranchCommitsResponse {
   WorkingCopyBase base = 1;
   repeated BranchCommit commits = 2;
   bool truncated = 3;
+
+  // The working copy's uncommitted changes as a commit above HEAD's, on a
+  // host with the feature "comparison.working_copy_snapshot". Listed only
+  // when the request has `include_working_copy` and its head is HEAD.
+  WorkingCopySnapshot working_copy = 4;
 }
 
 message ResolveRepositoryContextRequest {}

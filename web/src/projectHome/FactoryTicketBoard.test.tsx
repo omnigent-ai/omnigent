@@ -7139,13 +7139,11 @@ describe("Rules contents", () => {
       expect(within(rules).getByText(mandate)).toBeVisible();
     } else if (level >= LEVEL_MANAGE) {
       fireEvent.click(within(rules).getByRole("button", { name: "Edit mandate" }));
-      const dialog = await screen.findByRole("dialog", { name: "Team" });
+      const dialog = await screen.findByRole("dialog", { name: "Mandate" });
       const editor = await within(dialog).findByRole("textbox", { name: "Mandate" });
       fireEvent.change(editor, { target: { value: "Updated synthetic mandate" } });
-      fireEvent.click(within(dialog).getByRole("button", { name: "Save mandate" }));
-      await within(dialog).findByText(/Saved. Running sessions/);
-      fireEvent.keyDown(dialog, { key: "Escape" });
-      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
+      fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
+      await waitFor(() => expect(screen.queryByRole("dialog", { name: "Mandate" })).toBeNull());
       expect(await within(rules).findByText("Updated synthetic mandate")).toBeVisible();
     }
     if (draft) expect(draft).toHaveValue("Unsent Rules draft");

@@ -3016,16 +3016,31 @@ def build_hook_settings(
     # blocking statusLine path — the forwarder normalizes it into
     # ``context.json``) and chains to whatever the user had globally so
     # claude-hud / their bar still renders.
+    settings["statusLine"] = {
+        "type": "command",
+        "command": _status_line_command(bridge_dir, read_user_status_line_command()),
+    }
+    return settings
+
+
+def _status_line_command(bridge_dir: Path, chain_command: str | None) -> str:
+    """
+    Build the statusLine shell command that captures Claude's payload.
+
+    :param bridge_dir: Bridge directory receiving ``CONTEXT_RAW_FILE``.
+    :param chain_command: Status-line command to pipe the same payload to
+        afterwards so its bar still renders, e.g. ``"claude-hud"``; ``None``
+        captures only.
+    :returns: The ``/bin/sh`` command for ``statusLine.command``.
+    """
     raw_quoted = shlex.quote(str(bridge_dir / CONTEXT_RAW_FILE))
-    status_command = (
+    command = (
         f"p=$(cat); printf '%s' \"$p\" > {raw_quoted}.$$.tmp"
         f" && mv -f {raw_quoted}.$$.tmp {raw_quoted}"
     )
-    chain_command = read_user_status_line_command()
     if chain_command is not None:
-        status_command += f"; printf '%s' \"$p\" | ( {chain_command} )"
-    settings["statusLine"] = {"type": "command", "command": status_command}
-    return settings
+        command += f"; printf '%s' \"$p\" | (\n{chain_command}\n)"
+    return command
 
 
 def _claude_read_rule(directory: PurePath) -> str | None:
@@ -3190,8 +3205,8 @@ def augment_claude_args(
     :param active_harnesses: Harnesses whose saved MCP disables apply to this launch.
     :param defer_inherited_mcp_discovery: ``True`` when the caller resolves the
         launch cwd and environment later and then calls
-        :func:`apply_claude_launch_mcp_policy`; otherwise strict MCP mode reads
-        inherited settings for *workspace* and this process's environment.
+        :func:`apply_claude_launch_mcp_policy`; otherwise settings discovery uses
+        *workspace* and this process's environment.
     :returns: Augmented argument list for the terminal resource.
     """
     hook_settings = build_hook_settings(
@@ -3217,9 +3232,20 @@ def augment_claude_args(
         setting_sources=[] if skills_filter == "none" else _claude_setting_sources(claude_args),
         claude_args=claude_args,
     )
+    settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
+    if not defer_inherited_mcp_discovery:
+        _preaccept_settings_bypass(
+            hook_settings,
+            cwd=workspace or Path.cwd(),
+            env=os.environ,
+            claude_args=claude_args,
+            settings_path=settings_path,
+            setting_sources=[]
+            if skills_filter == "none"
+            else _claude_setting_sources(claude_args),
+        )
     args = _merge_disallowed_tools(list(claude_args), _OMNIGENT_DISALLOWED_TOOLS)
     args = _merge_allowed_tools(args, allowed_tools)
-    settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
     _write_json_file(settings_path, hook_settings)
     from omnigent.onboarding.ambient import claude_code_managed_mcp_present
 
@@ -3258,19 +3284,23 @@ def apply_claude_launch_mcp_policy(
     env: Mapping[str, str],
     active_harnesses: Collection[str] | None,
     claude_args: Sequence[str] = (),
+    launch_env_resolved: bool = False,
 ) -> None:
     """
-    Apply strict MCP discovery to the invocation settings for Claude's launch context.
+    Apply inherited MCP policy and bypass consent for Claude's launch context.
 
     Completes :func:`augment_claude_args` called with
-    ``defer_inherited_mcp_discovery=True``, reading the settings files the launched
-    CLI reads from *cwd* and *env*.
+    ``defer_inherited_mcp_discovery=True``, reading settings for the launched
+    CLI's *cwd* and *env*.
 
     :param bridge_dir: Bridge directory holding the invocation settings.
     :param cwd: Claude's working directory, e.g. ``Path("/home/user/repo")``.
     :param env: Claude's launch environment, e.g. ``{"HOME": "/home/user"}``.
     :param active_harnesses: Harnesses whose saved MCP disables apply to this launch.
     :param claude_args: Effective CLI arguments, including the selected settings scopes.
+    :param launch_env_resolved: ``True`` when *env* is Claude's real launch
+        environment, not a fallback for an unmodeled wrapper. Settings-derived
+        bypass consent is only added then.
     :raises McpStrictModeError: When strict mode cannot narrow the inherited settings.
     """
     settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
@@ -3284,8 +3314,105 @@ def apply_claude_launch_mcp_policy(
         setting_sources=_claude_setting_sources(claude_args),
         claude_args=claude_args,
     )
-    if updated is not settings:
+    consent_added = launch_env_resolved and _preaccept_settings_bypass(
+        updated,
+        cwd=cwd,
+        env=env,
+        claude_args=claude_args,
+        settings_path=settings_path,
+        setting_sources=_claude_setting_sources(claude_args),
+    )
+    if updated is not settings or consent_added:
         _write_json_file(settings_path, updated)
+
+
+def _claude_safe_mode_enabled(value: object) -> bool:
+    """Return whether a ``CLAUDE_CODE_SAFE_MODE`` value enables safe mode, as Claude reads it."""
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _preaccept_settings_bypass(
+    settings: dict[str, object],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    claude_args: Sequence[str],
+    settings_path: Path,
+    setting_sources: Collection[str] | None,
+) -> bool:
+    """Pre-accept a locally resolved bypass default, without changing its mode.
+
+    Project-only bypass defaults and conflicting settings are ambiguous across
+    Claude versions. Unreadable settings and additional --settings overrides
+    are likewise left to the terminal consent dialog.
+    """
+    if settings.get("skipDangerousModePermissionPrompt") is True:
+        return False
+    if "--safe-mode" in claude_args or _claude_safe_mode_enabled(
+        env.get("CLAUDE_CODE_SAFE_MODE", "")
+    ):
+        return False
+    if _arg_value(tuple(claude_args), "--permission-mode"):
+        return False
+    tokens = iter(claude_args)
+    for token in tokens:
+        if token == "--":
+            break
+        if token == "--settings":
+            value = next(tokens, "")
+        elif token.startswith("--settings="):
+            value = token.partition("=")[2]
+        else:
+            continue
+        if not value or Path(value) != settings_path:
+            return False
+
+    from omnigent.mcp_disabled_servers import McpStrictModeError, _claude_inherited_settings_paths
+    from omnigent.onboarding import ambient
+
+    try:
+        paths = _claude_inherited_settings_paths(cwd, "claude-native", env, setting_sources)
+    except McpStrictModeError:
+        return False
+    user_path = ambient.claude_user_settings_path(cwd, env)
+    managed_paths = ambient.claude_code_platform_managed_settings_paths()
+    requested = False
+    for path in paths:
+        managed_drop_in = any(
+            path.parent == managed.with_name("managed-settings.d") for managed in managed_paths
+        )
+        if managed_drop_in and path.name.startswith("."):
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        settings_env = payload.get("env", {})
+        if isinstance(settings_env, dict) and _claude_safe_mode_enabled(
+            settings_env.get("CLAUDE_CODE_SAFE_MODE", "")
+        ):
+            return False
+        if payload.get("policyHelper") or payload.get("policyHelpers"):
+            return False
+        permissions = payload.get("permissions", {})
+        if not isinstance(permissions, dict):
+            return False
+        if permissions.get("disableBypassPermissionsMode") == "disable":
+            return False
+        mode = permissions.get("defaultMode")
+        if mode is None:
+            continue
+        if mode != "bypassPermissions":
+            return False
+        if path == user_path or path in managed_paths or managed_drop_in:
+            requested = True
+    if requested:
+        settings["skipDangerousModePermissionPrompt"] = True
+    return requested
 
 
 def _apply_native_mcp_settings(

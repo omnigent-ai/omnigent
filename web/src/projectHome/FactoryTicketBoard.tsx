@@ -54,6 +54,7 @@ import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
+import { FactoryMandateDialog } from "./FactoryMandateDialog";
 import { FactoryProjectRules } from "./FactoryProjectRules";
 import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
@@ -227,11 +228,14 @@ function FactoryProjectHome({
   const teamButton = useRef<HTMLButtonElement>(null);
   const shareButton = useRef<HTMLButtonElement>(null);
   const [teamSelection, setTeamSelection] = useState("orchestrator");
-  const [rulesDialog, setRulesDialog] = useState<"stages" | "settings" | null>(null);
+  const [rulesDialog, setRulesDialog] = useState<"stages" | "settings" | "mandate" | null>(null);
   if (
     rulesDialog !== null &&
     (settings.data?.beta_available === false ||
       (rulesDialog === "settings" && !owner) ||
+      (rulesDialog === "mandate" &&
+        settings.data !== undefined &&
+        !teamAccess(owner, settings.data.permission_level).canManage) ||
       (rulesDialog === "stages" &&
         settings.data !== undefined &&
         !canEditBoard(settings.data.permission_level)))
@@ -459,10 +463,7 @@ function FactoryProjectHome({
                     setTeamSelection("orchestrator");
                     teamButton.current?.click();
                   }}
-                  onMandate={() => {
-                    setTeamSelection("mandate");
-                    teamButton.current?.click();
-                  }}
+                  onMandate={() => setRulesDialog("mandate")}
                   onShare={() => shareButton.current?.click()}
                   onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
                   onSettings={owner ? () => setRulesDialog("settings") : undefined}
@@ -487,7 +488,6 @@ function FactoryProjectHome({
                 onClosed={() => setTeamSelection("orchestrator")}
                 projectId={projectId}
                 projectName={projectName}
-                settings={settings.data}
                 access={teamAccess(owner, level)}
               />
             }
@@ -611,6 +611,16 @@ function FactoryProjectHome({
           />
         </aside>
       )}
+      {rulesDialog === "mandate" &&
+        settings.data.beta_available === true &&
+        teamAccess(owner, level).canManage && (
+          <FactoryMandateDialog
+            projectId={projectId}
+            projectName={projectName}
+            owner={owner}
+            onClose={() => setRulesDialog(null)}
+          />
+        )}
       {rulesDialog === "stages" && settings.data.beta_available === true && canEditBoard(level) && (
         <FactoryStagesDialog
           projectId={projectId}

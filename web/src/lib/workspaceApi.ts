@@ -915,9 +915,31 @@ export function listWorkingCopyChangesViaWorkspaceApi(
   return viaWorkspaceApi(
     sessionId,
     "listWorkingCopyChanges",
-    (client) => client.listWorkingCopyChanges({ comparison, repository }, { signal }),
+    // Every reader of this listing reads a snapshot's head side from the snapshot, so it
+    // asks for one; a host without snapshots ignores the field and lists the working tree.
+    (client) =>
+      client.listWorkingCopyChanges({ comparison, repository, fromSnapshot: true }, { signal }),
     { ...GIT_OPTIONS, signal, features: comparisonFeatures(comparison, repository) },
   );
+}
+
+/** Lists working-copy comparisons from a snapshot commit instead of the working tree. */
+export const WORKING_COPY_SNAPSHOT_FEATURE = "comparison.working_copy_snapshot";
+
+/**
+ * Whether the session's host lists the working copy from snapshot commits, so its
+ * uncommitted changes come from the host rather than the runner's walk of the working tree.
+ */
+export async function servesWorkingCopySnapshotsViaWorkspaceApi(
+  sessionId: string,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  const served = await viaWorkspaceApi(sessionId, "listWorkingCopyChanges", async () => true, {
+    ...GIT_OPTIONS,
+    signal,
+    features: [WORKING_COPY_SNAPSHOT_FEATURE],
+  });
+  return served === true;
 }
 
 /**
@@ -993,7 +1015,13 @@ export function listBranchCommitsViaWorkspaceApi(
     "listBranchCommits",
     (client) =>
       client.listBranchCommits(
-        { baseRevision: range.base, headRevision: range.head, repository },
+        // The Commits list shows the working copy's snapshot, where the host keeps one.
+        {
+          baseRevision: range.base,
+          headRevision: range.head,
+          repository,
+          includeWorkingCopy: true,
+        },
         { signal },
       ),
     {
