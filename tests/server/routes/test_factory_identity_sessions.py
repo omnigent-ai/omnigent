@@ -3868,6 +3868,7 @@ async def test_role_handoff_is_only_executable_after_binding(
         "placement-joined",
         "writers-off",
         "finish-writers-off",
+        "finish-source-echo",
         "resume-writers-on",
         "writers-paused",
         "native-paused",
@@ -5219,6 +5220,139 @@ async def test_lead_rollover_crash_and_delivery_contract(
         store.set_labels(
             old.id, {"omnigent.last_context_tokens": "500", "omnigent.last_context_window": "1000"}
         )
+    if phase == "finish-source-echo":
+        # A native source-ID echo must not let interrupted completion execute takeover twice.
+        from omnigent.server.routes.sessions import _persist_external_conversation_item
+        from omnigent.server.schemas import SessionEventInput
+        from tests._helpers.polling import poll_until_async
+        from tests.runner.test_routing import _FakeWebSocket, _hello
+
+        native_token = f"runner-{uuid.uuid4().hex}"
+        native_runner_id = token_bound_runner_id(native_token)
+        successor = store.create_conversation(
+            project_id=project_id,
+            agent_id=NATIVE_AGENT_ID,
+            runner_id=native_runner_id,
+            labels={
+                PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID,
+                PREDECESSOR: old.id,
+                "omnigent.wrapper": CLAUDE_NATIVE_AGENT_NAME,
+            },
+        )
+        permissions.grant(ALICE, successor.id, LEVEL_OWNER)
+        assert factory.identities.set_active_session(
+            project_id, LEAD_IDENTITY_UUID, successor.id, expected=old.id
+        )
+        store.touch_runner_liveness([native_runner_id], now_epoch())
+        accepted: set[str] = set()
+        executions: list[str] = []
+        stream_done = asyncio.Event()
+
+        class FinishStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"type":"session.heartbeat"}\n\n'
+                await stream_done.wait()
+                yield b"data: [DONE]\n\n"
+
+        async def finish_runner(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path.endswith("/stream"):
+                return httpx.Response(200, stream=FinishStream())
+            if request.url.path.endswith("/events"):
+                event = json.loads(request.content)
+                if "active Lead" in str(event):
+                    text = json.dumps(event["content"], sort_keys=True)
+                    if text not in accepted:
+                        accepted.add(text)
+                        executions.append(text)
+                        await _persist_external_conversation_item(
+                            successor.id,
+                            store.get_conversation(successor.id),
+                            SessionEventInput(
+                                type="external_conversation_item",
+                                data={
+                                    "item_type": "message",
+                                    "response_id": "takeover-echo",
+                                    "source_id": f"native-takeover:{len(executions)}",
+                                    "item_data": {"role": "user", "content": event["content"]},
+                                },
+                            ),
+                            store,
+                            created_by=ALICE,
+                        )
+            return httpx.Response(200, json={})
+
+        interrupted = []
+
+        def interrupt_finished(
+            _conn: Any, _cursor: Any, sql: str, _params: Any, context: Any, _many: bool
+        ) -> None:
+            if (
+                sql.lstrip().upper().startswith(("INSERT", "UPDATE"))
+                and "conversation_labels" in sql
+                and any(FINISHED in row.values() for row in context.compiled_parameters or [])
+            ):
+                interrupted.append(True)
+                raise RuntimeError("Interrupted rollover completion")
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(finish_runner), base_url="http://runner"
+        ) as remote:
+            app.state.tunnel_registry.register(
+                native_runner_id,
+                _FakeWebSocket(),
+                _hello(harnesses=["claude-sdk", "claude-native"]),
+                owner=ALICE,
+            )
+            app.state.runner_router._clients[native_runner_id] = remote
+            try:
+                sa.event.listen(sa.Engine, "before_cursor_execute", interrupt_finished)
+                try:
+                    with pytest.raises(RuntimeError, match="Interrupted rollover completion"):
+                        await rollover.check(old.id, ALICE)
+                finally:
+                    sa.event.remove(sa.Engine, "before_cursor_execute", interrupt_finished)
+                await poll_until_async(
+                    lambda: (
+                        len(executions) == 1
+                        and not store.list_pending_inputs(successor.id)
+                        and not app.state.session_inputs._deliveries
+                    ),
+                    timeout_s=10,
+                )
+                assert interrupted
+                assert FINISHED not in store.get_conversation(successor.id).labels
+                takeover_id = uuid.uuid5(
+                    uuid.NAMESPACE_URL, f"lead-rollover:{old.id}:take-over"
+                ).hex
+                assert store.get_item(successor.id, takeover_id) is None
+                labels = store.get_conversation(successor.id).labels
+                assert labels.get(PROJECT_IDENTITY_ROLLOVER_PREFIX + "delivered_through") == "0"
+                accepted.clear()
+                assert await rollover.check(old.id, ALICE)
+                await poll_until_async(
+                    lambda: (
+                        not app.state.session_inputs._deliveries
+                        and not store.list_pending_inputs(successor.id)
+                    ),
+                    timeout_s=10,
+                )
+                assert len(executions) == 1
+                labels = store.get_conversation(successor.id).labels
+                assert labels[FINISHED] == "1"
+                assert not labels.get(PROJECT_IDENTITY_ROLLOVER_PREFIX + "delivered_through")
+                assert await rollover.check(old.id, ALICE)
+                assert len(executions) == 1
+            finally:
+                await app.state.session_inputs.shutdown()
+                stream_done.set()
+                from omnigent.server.routes.sessions import _runner_relay_tasks
+
+                if handle := _runner_relay_tasks.get(successor.id):
+                    handle.task.cancel()
+                    await asyncio.gather(handle.task, return_exceptions=True)
+                app.state.tunnel_registry.deregister(native_runner_id)
+                app.state.runner_router._clients.pop(native_runner_id, None)
+        return
     late_input = NewConversationItem(
         type="message",
         response_id="late",

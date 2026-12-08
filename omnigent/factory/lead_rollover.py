@@ -124,6 +124,7 @@ RESERVATION = ROLLOVER_PREFIX + "reservation"
 PREDECESSOR = ROLLOVER_PREFIX + "predecessor"
 SUCCESSOR = ROLLOVER_PREFIX + "successor"
 FINISHED = ROLLOVER_PREFIX + "finished"
+DELIVERED_THROUGH = ROLLOVER_PREFIX + "delivered_through"
 CHECK_LABEL_KEYS = (
     PROJECT_IDENTITY_LABEL_KEY,
     RESERVATION,
@@ -623,7 +624,9 @@ class LeadRollover:
         if identity is None or identity.active_session_id != successor_id:
             return False
         successor = await asyncio.to_thread(
-            store.get_conversation, successor_id, label_keys=(PREDECESSOR, FINISHED)
+            store.get_conversation,
+            successor_id,
+            label_keys=(PREDECESSOR, FINISHED, DELIVERED_THROUGH),
         )
         if successor is None:
             return False
@@ -644,7 +647,36 @@ class LeadRollover:
                     return False
         context = Request({"type": "http", "app": self.app, "headers": []})
 
-        async def deliver(key: str, text: str, actor: str | None = None) -> bool:
+        progress = successor.labels.get(DELIVERED_THROUGH)
+        finished = False
+
+        def delivered(step: int) -> bool:
+            return finished or (int(progress) >= step if progress else False)
+
+        async def advance(step: int) -> bool:
+            nonlocal progress, finished
+            while not delivered(step):
+                if await asyncio.to_thread(
+                    store.replace_label_if,
+                    successor_id,
+                    DELIVERED_THROUGH,
+                    expected=progress,
+                    value=str(step),
+                ):
+                    progress = str(step)
+                    return True
+                labels = await asyncio.to_thread(
+                    store.get_labels, successor_id, (DELIVERED_THROUGH, FINISHED)
+                )
+                if labels.get(FINISHED):
+                    finished = True
+                    return True
+                progress = labels.get(DELIVERED_THROUGH)
+            return True
+
+        async def deliver(step: int, key: str, text: str, actor: str | None = None) -> bool:
+            if delivered(step):
+                return True
             result = await self.app.state.turn_delivery.deliver(
                 successor_id,
                 TurnDeliveryRequest(
@@ -656,17 +688,24 @@ class LeadRollover:
                     automatic="lead_rollover",
                 ),
             )
-            return result is True
+            if result is not True:
+                return False
+            # Native echoes replace stable IDs; retain acceptance across that replacement.
+            return await advance(step)
 
         takeover_id = uuid.uuid5(uuid.NAMESPACE_URL, f"lead-rollover:{old_id}:take-over").hex
         accepted = await asyncio.to_thread(store.get_item, successor_id, takeover_id)
-        if accepted is None:
+        if accepted is None and not delivered(0):
             handoff = await asyncio.to_thread(build_handoff, self.factory, project, old_id)
-            if not await deliver("take-over", takeover_text(handoff)):
+            if not await deliver(0, "take-over", takeover_text(handoff)):
                 return False
+        if not await advance(0):
+            return False
         if old is None:
             # An owner may delete the predecessor; the board still supplies a safe handoff.
-            await asyncio.to_thread(store.set_labels, successor_id, {FINISHED: "1"})
+            await asyncio.to_thread(
+                store.set_labels, successor_id, {FINISHED: "1", DELIVERED_THROUGH: ""}
+            )
             return True
         from omnigent.util.session_lifecycle import SessionArchiveDeferred, session_archive_guard
 
@@ -749,7 +788,7 @@ class LeadRollover:
             before_position=state["position"],
         )
         before_ids = {item.id for item in before.data}
-        for item in reversed(page.data):
+        for step, item in enumerate(reversed(page.data), start=1):
             if (
                 item.id in before_ids
                 or item.response_id == TRANSFERRED_INPUT_RESPONSE_ID
@@ -766,11 +805,12 @@ class LeadRollover:
                 json.dumps(item.data.content, ensure_ascii=False),
                 max_chars=8000,
             )
-            if not await deliver(item.id, text, item.created_by):
+            if not await deliver(step, item.id, text, item.created_by):
                 return False
         current = await asyncio.to_thread(store.get_conversation, old.id, label_keys=())
         count = (current.next_position or 0) - state["position"] if current else 0
         if count > LATE_ITEMS and not await deliver(
+            LATE_ITEMS + 1,
             "overflow",
             f"The previous Lead has {count} transcript items since the handoff snapshot. "
             f"Forwarding is limited to the latest {LATE_ITEMS} messages. "
@@ -796,13 +836,16 @@ class LeadRollover:
             )
         more = "More may exist. " if unconfirmed.truncated else ""
         if (failed_count or unconfirmed.truncated) and not await deliver(
+            LATE_ITEMS + 2,
             "undelivered",
             f"The previous Lead has {count_text} failed or unconfirmed inputs. {more}"
             f"Inspect archived session {old.id} and verify whether they ran "
             "before repeating them.",
         ):
             return False
-        await asyncio.to_thread(store.set_labels, successor_id, {FINISHED: "1"})
+        await asyncio.to_thread(
+            store.set_labels, successor_id, {FINISHED: "1", DELIVERED_THROUGH: ""}
+        )
         return True
 
     async def _copy_pending_files(
