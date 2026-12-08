@@ -308,8 +308,9 @@ from omnigent.server.session_journal import titled_for_workflow_run
 from omnigent.server.session_level_cap import continuation_level_cap, has_level_cap
 from omnigent.server.session_board import (
     BOARD_ACCEPTED_LABEL_KEY,
-    reject_board_acceptance_seed,
-    stamp_board_acceptance,
+    drop_board_acceptance_seed,
+    resolve_board_acceptance,
+    write_board_acceptance,
 )
 from omnigent.server.session_orchestration import (
     require_archive_outside_source_lineage,
@@ -2581,7 +2582,7 @@ def register_core_routes(
         _reject_reserved_cost_control_label_seed(parsed_metadata.labels)
         _reject_server_reserved_label_seed(parsed_metadata.labels, at_creation=True)
         _scope_muted_label_seed(parsed_metadata.labels, user_id)
-        reject_board_acceptance_seed(parsed_metadata.labels)
+        drop_board_acceptance_seed(parsed_metadata.labels)
         from omnigent.tools.browser_agent_tools import apply_browser_agent_tools_creation_labels
 
         apply_browser_agent_tools_creation_labels(parsed_metadata.labels, request.headers)
@@ -4730,9 +4731,16 @@ def register_core_routes(
             )
             family_pin_value = str(int(time.time() * 1000)) if body.family_pinned else ""
         labels_to_set = dict(body.labels or {})
+        # Validated before other writes; stored last, through the store's check.
+        board_acceptance = None
         if BOARD_ACCEPTED_LABEL_KEY in labels_to_set:
-            labels_to_set[BOARD_ACCEPTED_LABEL_KEY] = await stamp_board_acceptance(
-                conversation_store, session_id, labels_to_set[BOARD_ACCEPTED_LABEL_KEY]
+            if body.model_fields_set != {"labels"} or len(labels_to_set) != 1:
+                raise OmnigentError(
+                    f"{BOARD_ACCEPTED_LABEL_KEY} must be the only change in its request",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            board_acceptance = await resolve_board_acceptance(
+                conversation_store, session_id, labels_to_set.pop(BOARD_ACCEPTED_LABEL_KEY)
             )
         if PROJECT_LABEL_KEY in labels_to_set and (
             not set_project or labels_to_set[PROJECT_LABEL_KEY]
@@ -5642,6 +5650,8 @@ def register_core_routes(
                 await asyncio.to_thread(conversation_store.delete_label, session_id, _clear_key)
         if labels_to_set:
             await asyncio.to_thread(conversation_store.set_labels, session_id, labels_to_set)
+        if board_acceptance is not None:
+            await write_board_acceptance(conversation_store, session_id, board_acceptance)
         # Only when the switch was forwarded: a silent PATCH writes no label,
         # and an unconfirmed mode must not reach the picker.
         if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels_to_set:
