@@ -53,6 +53,15 @@ if TYPE_CHECKING:
 FACTORY_CONFIG_KEY = "factory"
 
 
+def factory_opted_in(config: Mapping[str, Any] | None) -> bool:
+    """Whether the owner turned Factory on for the project whose decoded *config* this is.
+
+    Only Factory's stores write the ``factory`` namespace, so a client can't claim it.
+    """
+    settings = (config or {}).get(FACTORY_CONFIG_KEY)
+    return isinstance(settings, dict) and settings.get("enabled") is True
+
+
 class ProjectOrderPreference(TypedDict):
     sort_mode: Literal["alphabetical", "manual"]
     ordered_project_ids: list[str] | None

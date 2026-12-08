@@ -90,6 +90,7 @@ from omnigent.entities.project_ticket import (
 )
 from omnigent.entities.project_ticket_legacy import legacy_ticket_notes
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.stages import project_stages
 from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.project_status_cache import (
     STATUS_INPUTS,
@@ -97,6 +98,7 @@ from omnigent.server.project_status_cache import (
     invalidate_after_commit,
 )
 from omnigent.server.ticket_review import is_approval_label
+from omnigent.stores.project_store import FACTORY_CONFIG_KEY, factory_opted_in
 from omnigent.stores.project_store.access import (
     accessible_project_ids,
     find_share,
@@ -249,7 +251,17 @@ def _new_owner(session: Session, project: SqlProject, owner_id: str) -> str:
     return person
 
 
+#: Why the board's own stage edit refuses a Factory project.
+FACTORY_STAGES_REFUSAL = (
+    "Factory keeps this project's stages; edit them with Edit stages on its board"
+)
+
+
 def _stages(project: SqlProject) -> TicketStages:
+    config = _decode_config(project.config)
+    # A Factory project's tickets move through Factory's stages, so the board shows those.
+    if factory_opted_in(config):
+        return TicketStages.model_validate(project_stages(config[FACTORY_CONFIG_KEY]).view())
     if project.ticket_stages is None:
         return default_ticket_stages()
     return TicketStages.model_validate(
@@ -3484,6 +3496,8 @@ class ProjectTicketStore:
     ) -> dict[str, Any]:
         def write(session: Session) -> dict[str, Any]:
             project = self._project(session, project_id, actor.user_id, write=True)
+            if factory_opted_in(_decode_config(project.config)):
+                raise OmnigentError(FACTORY_STAGES_REFUSAL, code=ErrorCode.CONFLICT)
             role = project_role(session, project, actor.user_id)
             if not may_edit_project_rules(project, role, actor.user_id):
                 raise OmnigentError(STAGES_EDIT_REFUSAL, code=ErrorCode.FORBIDDEN)

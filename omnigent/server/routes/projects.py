@@ -119,7 +119,13 @@ from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.permission_store import PermissionStore
-from omnigent.stores.project_store import ProjectOrderPreference, ProjectStore, apply_project_order
+from omnigent.stores.project_store import (
+    FACTORY_CONFIG_KEY,
+    ProjectOrderPreference,
+    ProjectStore,
+    apply_project_order,
+    factory_opted_in,
+)
 from omnigent.stores.project_store.access import same_user_id
 from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
 
@@ -135,12 +141,30 @@ _HEAL_RETRY_SECONDS = 60.0
 _MAX_PROJECT_PAGE = 200
 
 
+#: Why the board's own mandate edit refuses a Factory project.
+FACTORY_MANDATE_REFUSAL = "Factory keeps this project's mandate; edit it from the project's Team"
+
+
+def project_mandate(project: Project) -> str | None:
+    """The mandate the project's agents follow: Factory's own, where Factory is on."""
+    if factory_opted_in(project.config):
+        return project.config[FACTORY_CONFIG_KEY].get("mandate") or None
+    return project.mandate
+
+
+def _refuse_factory_mandate_write(project: Project | None) -> None:
+    """Keep one mandate for a Factory project: its board edits Factory's settings instead."""
+    if project is not None and factory_opted_in(project.config):
+        raise OmnigentError(FACTORY_MANDATE_REFUSAL, code=ErrorCode.CONFLICT)
+
+
 def _to_response(project: Project) -> dict[str, Any]:
     """Convert a :class:`Project` entity to a ``ProjectObject`` response dict.
 
     :param project: The entity to convert.
     :returns: Dict matching the :class:`ProjectObject` shape.
     """
+    mandate = project_mandate(project)
     return {
         "id": project.id,
         "object": "project",
@@ -148,9 +172,9 @@ def _to_response(project: Project) -> dict[str, Any]:
         "created_at": project.created_at,
         "updated_at": project.updated_at,
         "config": project.config,
-        "mandate": project.mandate,
+        "mandate": mandate,
         "mandate_proposals": [
-            _proposal_response(entry, project.mandate) for entry in project.mandate_proposals
+            _proposal_response(entry, mandate) for entry in project.mandate_proposals
         ],
         "description": project.description,
         "main_session_id": project.main_session_id,
@@ -939,6 +963,7 @@ def create_projects_router(
             if body.mandate is not None
             else None
         )
+        _refuse_factory_mandate_write(mandate_before)
         project = await asyncio.to_thread(
             project_store.update,
             project_id,
@@ -1008,7 +1033,7 @@ def create_projects_router(
             session_live_state.raise_attention(source_session)
         announce_projects_changed(user_id)
         return {
-            "proposal": _proposal_response(proposal, project.mandate),
+            "proposal": _proposal_response(proposal, project_mandate(project)),
             "project": await response(project, user_id),
         }
 
@@ -1027,6 +1052,10 @@ def create_projects_router(
             raise OmnigentError(
                 "Agents can't accept or dismiss a mandate proposal; a person must",
                 code=ErrorCode.FORBIDDEN,
+            )
+        if accept:
+            _refuse_factory_mandate_write(
+                await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
             )
         project = await asyncio.to_thread(
             project_store.resolve_mandate_proposal,
