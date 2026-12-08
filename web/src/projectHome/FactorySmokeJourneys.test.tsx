@@ -32,6 +32,7 @@ import {
   encodeTriggerPrompt,
   emptyTriggerFields,
   stripTriggerHeader,
+  type TriggerSource,
 } from "@/components/scheduled/triggerTemplates";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { listScheduledTasks } from "@/lib/scheduledTasksApi";
@@ -538,6 +539,7 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
       source: "jira",
       ...emptyTriggerFields("jira"),
       linkBack: false,
+      linkBackTouched: true,
       instructions: "Triage incoming work.",
       scope: "PAY",
       worker: { placement: "same_host", agentId: null, model: "", effort: "", permissionMode: "" },
@@ -642,25 +644,46 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
   // Saved refusals must survive the real edit/save path, including servers without headers.
   const task = (await listScheduledTasks()).find((row) => row.id === "never")!;
   view.unmount();
-  async function editAndSave(headers: boolean) {
+  async function editAndSave({
+    headers,
+    editingTask = task,
+    factory = true,
+    next = "linear",
+    linkBack = false,
+  }: {
+    headers: boolean;
+    editingTask?: typeof task;
+    factory?: boolean;
+    next?: TriggerSource;
+    linkBack?: boolean;
+  }) {
     const editor = mount(
       <SidebarDataProvider identityReady={false}>
         <CreateScheduledTaskDialog
           open
           onOpenChange={() => undefined}
-          editingTask={{ ...task, prompt: headers ? task.prompt : stripTriggerHeader(task.prompt) }}
+          editingTask={{
+            ...editingTask,
+            prompt: headers ? editingTask.prompt : stripTriggerHeader(editingTask.prompt),
+          }}
         />
       </SidebarDataProvider>,
       undefined,
-      { ...CONNECTIONS_INFO, scheduled_task_trigger_headers: headers },
+      {
+        ...CONNECTIONS_INFO,
+        scheduled_task_trigger_headers: headers,
+        factory_available: factory,
+        features: { ...CONNECTIONS_INFO.features, factory },
+      },
     );
     await waitFor(() => expect(screen.getByLabelText("Automation title")).toHaveValue(task.name));
     fireEvent.click(screen.getByTestId("task-trigger-type"));
-    fireEvent.click(await screen.findByTestId("task-trigger-type-linear"));
+    fireEvent.click(await screen.findByTestId(`task-trigger-type-${next}`));
     fireEvent.change(screen.getByTestId("task-trigger-scope"), { target: { value: "PAY" } });
-    expect(
-      screen.getByRole("checkbox", { name: "Comment the session link on the issue" }),
-    ).not.toBeChecked();
+    expect(screen.getByTestId("task-trigger-link-back")).toHaveAttribute(
+      "aria-checked",
+      String(linkBack),
+    );
     const editsBefore = server.taskEdits.length;
     const update = screen.getByTestId("create-scheduled-task-submit");
     await waitFor(() => expect(update).toBeEnabled());
@@ -668,17 +691,59 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
     await waitFor(() => expect(server.taskEdits).toHaveLength(editsBefore + 1));
     const updatedPrompt = String(server.taskEdits[editsBefore].prompt);
     if (headers) {
-      expect(decodeTriggerPrompt(updatedPrompt)?.source).toBe("linear");
-      expect(decodeTriggerPrompt(updatedPrompt)?.linkBack).toBe(false);
+      expect(decodeTriggerPrompt(updatedPrompt)?.source).toBe(next);
+      expect(decodeTriggerPrompt(updatedPrompt)?.linkBack).toBe(linkBack);
     } else {
       expect(decodeTriggerPrompt(updatedPrompt)).toBeNull();
-      expect(updatedPrompt).toContain("Linear");
+      expect(updatedPrompt).toContain(triggerServiceName(next));
     }
-    expect(updatedPrompt).not.toContain("Post each pending link-back");
+    if (linkBack) expect(updatedPrompt).toContain("Post each pending link-back");
+    else expect(updatedPrompt).not.toContain("Post each pending link-back");
     editor.unmount();
   }
-  await editAndSave(true);
-  await editAndSave(false);
+  await editAndSave({ headers: true });
+  await editAndSave({ headers: false });
+  // Untouched Calendar defaults must not become a refusal on ordinary edits with Factory off.
+  const calendar = {
+    ...task,
+    prompt: encodeTriggerPrompt(
+      {
+        source: "google_calendar",
+        ...emptyTriggerFields("google_calendar"),
+        scope: "primary",
+        instructions: "Triage incoming work.",
+        worker: {
+          placement: "same_host",
+          agentId: null,
+          model: "",
+          effort: "",
+          permissionMode: "",
+        },
+      },
+      { sessionLink: "https://omni.example.test/c/example" },
+    ),
+  };
+  await editAndSave({
+    headers: true,
+    editingTask: calendar,
+    factory: false,
+    next: "jira",
+    linkBack: true,
+  });
+  await editAndSave({
+    headers: false,
+    editingTask: calendar,
+    factory: false,
+    next: "jira",
+    linkBack: true,
+  });
+  await editAndSave({
+    headers: false,
+    editingTask: calendar,
+    factory: true,
+    next: "jira",
+    linkBack: false,
+  });
 });
 
 // The real save must retain intake instructions and consent without changing ordinary trigger defaults.
@@ -769,6 +834,9 @@ it.each([
     expect(body.project_id).toBe(ordinary ? undefined : PROJECT_ID);
     const saved = decodeTriggerPrompt(String(body.prompt));
     expect(saved?.source).toBe(provider);
+    expect(saved?.linkBackTouched).toBe(
+      ordinary || provider === "google_calendar" ? undefined : true,
+    );
     expect(saved?.linkBack).toBe((ordinary || optIn) && provider !== "google_calendar");
     expect(String(body.prompt).includes("Post each pending link-back")).toBe(
       (ordinary || optIn) && provider !== "google_calendar",
