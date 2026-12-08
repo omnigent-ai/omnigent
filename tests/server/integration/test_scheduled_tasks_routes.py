@@ -3878,6 +3878,53 @@ async def test_paused_task_has_null_next_run_at(
     assert patched["next_run_at"] is None
 
 
+async def test_draft_saves_paused_without_instructions_until_resumed(
+    auth_client: httpx.AsyncClient, auth_app: FastAPI, db_uri: str
+) -> None:
+    """A draft is created paused with no prompt; it can't run or resume until it has one."""
+    _make_user(db_uri)
+    assert (await auth_client.get("/v1/info")).json()["scheduled_task_drafts"] is True
+    created = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(prompt="", state="paused"), headers=_headers()
+    )
+    assert created.status_code == 200, created.text
+    draft = created.json()
+    assert (draft["state"], draft["prompt"], draft["next_run_at"]) == ("paused", "", None)
+    url = f"/v1/scheduled-tasks/{draft['id']}"
+
+    triggered: list[str] = []
+
+    async def _fake_run_now(workspace_id: int, scheduled_task_id: str) -> bool:
+        triggered.append(scheduled_task_id)
+        return True
+
+    auth_app.state.scheduled_task_run_now = _fake_run_now
+    run = await auth_client.post(f"{url}/run", headers=_headers())
+    assert run.status_code == 400, run.text
+    resumed = await auth_client.patch(url, json={"state": "active"}, headers=_headers())
+    assert resumed.status_code == 400, resumed.text
+    assert "no instructions" in resumed.text
+    assert (await auth_client.get(url, headers=_headers())).json()["state"] == "paused"
+    assert triggered == []
+
+    finished = await auth_client.patch(
+        url, json={"prompt": "triage the queue", "state": "active"}, headers=_headers()
+    )
+    assert finished.status_code == 200, finished.text
+    assert finished.json()["state"] == "active"
+
+
+@pytest.mark.parametrize("state", ["deleted", "completed"])
+async def test_create_refuses_states_other_than_active_or_paused(
+    auth_client: httpx.AsyncClient, db_uri: str, state: str
+) -> None:
+    _make_user(db_uri)
+    resp = await auth_client.post(
+        "/v1/scheduled-tasks", json=_create_body(state=state), headers=_headers()
+    )
+    assert resp.status_code == 422, resp.text
+
+
 # ── POST /v1/scheduled-tasks/{id}/run (run now) ──────────────────────────────
 
 
