@@ -12063,6 +12063,17 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
+    if any(
+        key in labels
+        for key in (
+            "omnigent.last_task_error_code",
+            "omnigent.last_task_error_runner_id",
+            "omnigent.last_task_error_host_id",
+        )
+    ):
+        raise OmnigentError(
+            "Session failure evidence is server-owned", code=ErrorCode.INVALID_INPUT
+        )
     from omnigent.stores.conversation_store import STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY
 
     if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:

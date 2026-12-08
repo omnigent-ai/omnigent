@@ -5083,6 +5083,21 @@ async def test_factory_role_keepalive_gates(
             await keeper.run_pass()
             original = factory.identities.get_identity(pid, _role).active_session_id
             assert original
+            # Recovery evidence is server-owned even when a collaborator can edit the session.
+            from omnigent.server.auth import LEVEL_EDIT
+
+            app.state.permission_store.grant(BOB, original, LEVEL_EDIT)
+            before_labels = factory.conversation_store.get_conversation(original).labels
+            for key, value in (
+                ("omnigent.last_task_error_code", "runner_process_crash"),
+                ("omnigent.last_task_error_runner_id", "forged-runner"),
+                ("omnigent.last_task_error_host_id", host_id),
+            ):
+                forged = await client.patch(
+                    f"/v1/sessions/{original}", json={"labels": {key: value}}, headers=AS_BOB
+                )
+                assert forged.status_code == 400, forged.text
+            assert factory.conversation_store.get_conversation(original).labels == before_labels
             # Real tunnel telemetry cannot clear a crash pause; readiness and reconnect can.
             from asgiref.testing import ApplicationCommunicator
 
