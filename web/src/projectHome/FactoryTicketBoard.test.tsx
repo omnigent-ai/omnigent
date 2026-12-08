@@ -4824,6 +4824,16 @@ describe("Factory project tools", () => {
     expect(ticketPanel).toBeVisible();
     expect(ticketPanel).not.toHaveAttribute("inert");
     expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+    // An expanded ticket already hides the board, so it stays beside Team on the same row.
+    fireEvent.click(
+      within(screen.getByTestId("factory-ticket-panel")).getByRole("button", {
+        name: "Expand ticket",
+      }),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
+    expect(ticketPanel).toBeVisible();
+    expect(ticketPanel).not.toHaveAttribute("inert");
   });
 
   it("lists the Lead and active roles, links each to its session, and opens the Team dialog from Edit team", async () => {

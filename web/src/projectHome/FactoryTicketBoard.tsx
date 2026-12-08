@@ -252,7 +252,9 @@ function FactoryProjectHome({
   const narrowRow =
     rowWidth > 0 &&
     rowWidth < BOARD_MIN_WIDTH_PX + TICKET_MIN_WIDTH_PX + FACTORY_PROJECT_TOOL_MIN_WIDTH_PX;
-  const toolCoversTicket = ticketId !== null && selectedTool !== null && (phone || narrowRow);
+  // An expanded ticket already stands in the board's place, so it fits beside the tool.
+  const toolCoversTicket =
+    ticketId !== null && selectedTool !== null && (phone || (narrowRow && !expanded));
   const ticketPanelRef = useInertRef<HTMLElement>(toolCoversTicket, panelRef);
   const resize = useResizablePanel(
     ticketId !== null && !expanded && !phone,
