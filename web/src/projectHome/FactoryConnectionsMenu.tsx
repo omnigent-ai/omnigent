@@ -181,7 +181,10 @@ function OwnerConnections({
                     Scope: {scope || "Unavailable"}
                   </p>
                   <p>State: {state ? state[0].toUpperCase() + state.slice(1) : "Unavailable"}</p>
-                  <p>Last run: {lastRun[0].toUpperCase() + lastRun.slice(1)}</p>
+                  <p>
+                    Last run:{" "}
+                    {lastRun ? lastRun[0].toUpperCase() + lastRun.slice(1) : "Unavailable"}
+                  </p>
                   <Link className="underline" to={automationPagePath(info, task)}>
                     View settings and runs
                   </Link>

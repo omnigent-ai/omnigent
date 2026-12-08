@@ -225,8 +225,10 @@ the header menu), and each place is a separate entry point.
   edit, label, assign and move tickets, and the server still refuses protected
   labels. On servers with ticket filters, **Group** splits the stage columns into
   the lanes the server lists: Owner lanes, where the database compares owner ids
-  exactly. Each cell pages on its own with **Load more**, and **Load more lanes**
-  fetches the next lanes. Lanes past the eighth start collapsed and load when
+  exactly, or configured Kind lanes, with **No kind** for tickets without an indexed
+  kind. **None** returns to the stage board. Each cell pages on its own with
+  **Load more**, and **Load more lanes** fetches the next lanes. Lanes past the
+  eighth start collapsed and load when
   expanded; folded end stages show as one Finished column there too, reading none
   of their cells. Older servers without ticket-service availability retain the
   sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
@@ -284,8 +286,8 @@ the header menu), and each place is a separate entry point.
   keeps the section unmounted without Slack requests when project Factory or
   beta storage is off. The server's ownership, channel uniqueness and route
   gating contracts are covered by `tests/server/test_factory_beta_slack_link.py`.
-  Managers, the owner included, also get **Share** to list, grant and revoke
-  Viewer, Editor and Manager access. The smoke journey covers an owner granting
+  Managers, the owner included, also get **Share** in the project's ⋯ menu to
+  list, grant and revoke Viewer, Editor and Manager access. The smoke journey covers an owner granting
   and revoking Editor access. The server refuses levels its sharing mode
   disallows (`tests/server/routes/test_factory_routes.py`).
   **Files**, immediately after **Team** (`?view=files`), opens a closable panel
@@ -770,8 +772,10 @@ the header menu), and each place is a separate entry point.
   lanes that don't fit collapse from the right. Phones show one stage at a time
   from tabs that remember the last one. Dragging, collapsing and phone tabs apply
   to the ungrouped stage columns; the Owner-grouped view keeps its stage grid.
-  Managers, the owner included, choose **Share** beside **Team** in the board
-  header to see who has access and grant, change or remove it.
+  Managers, the owner included, choose **Share** in the project's ⋯ menu, or
+  **Edit access** in Rules, to see who has access and grant, change or remove
+  it. Losing Manager closes the dialog for good
+  (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   Choose **Files** to create folders, upload and open a document, download it,
   move it by folder path, or confirm permanent deletion. Select text or PDF
   text to comment; resolve, reopen or reply beside the preview. Removing a
