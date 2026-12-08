@@ -311,8 +311,9 @@ export function ChromeBrowserPane({
 
   useEffect(() => {
     sessionRef.current = conversationId;
-    // A confirmation asked for one session's host never resets another's.
+    // A confirmation or reset asked for one session's host never acts on another's.
     setResetConfirmOpen(false);
+    setResetBusy(false);
     setSetupBusy(false);
     setSetupError(null);
     setSetupNotSupported(false);
@@ -349,6 +350,8 @@ export function ChromeBrowserPane({
     // Counts as opened only once a live connection took it; else the next ready opens it.
     if (!send({ type: "navigate", url: link.url })) return;
     link.navigated = true;
+    // The user asked for this page, so a setup finishing later doesn't take them off it.
+    userActionsRef.current += 1;
     // Remembered like a typed address, so a sign-in it needs reopens it after setup.
     typedUrlRef.current = link.url;
     shownSinceTypedRef.current = new Set();
@@ -768,9 +771,9 @@ export function ChromeBrowserPane({
     const session = conversationId;
     setResetBusy(true);
     const result = await resetChromeBrowser(session);
+    if (sessionRef.current !== session) return;
     setResetBusy(false);
     setResetConfirmOpen(false);
-    if (sessionRef.current !== session) return;
     if (result.status === "ok") {
       setDismissedUrl(null);
       typedUrlRef.current = null;

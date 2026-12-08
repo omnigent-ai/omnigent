@@ -222,6 +222,26 @@ async def test_info_returns_expected_fields(client: httpx.AsyncClient) -> None:
     assert ServerInfoResponse.model_validate(data).automations_enabled is False
 
 
+async def test_info_advertises_chrome_browser_setup_with_the_flag(
+    app: FastAPI,
+    client: httpx.AsyncClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The Chrome browser's setup routes are advertised wherever its flag serves them."""
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    monkeypatch.setattr(
+        app.state,
+        "feature_flags",
+        resolve_feature_flags({"OMNIGENT_FEATURES": "chrome_browser"}),
+    )
+
+    response = await client.get("/v1/info")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["chrome_browser_profile_setup"] is True
+
+
 async def test_info_disables_config_edit_for_unsupported_store(
     app: FastAPI,
     client: httpx.AsyncClient,
