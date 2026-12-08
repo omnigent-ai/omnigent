@@ -23,3 +23,22 @@ export function notifyServerAnswer(restarting: boolean): void {
     window.dispatchEvent(new Event(restarting ? SERVER_RESTART_EVENT : SERVER_ANSWER_EVENT));
   }
 }
+
+// HTTP application requests are observed once: authenticatedFetch, direct identity
+// reads, resolveServerInfo and accountsApi. WebSocket channels recover separately
+// and neither count toward nor reset this streak.
+export async function observeServerResponse(
+  request: () => Promise<Response>,
+  signal?: AbortSignal | null,
+): Promise<Response> {
+  try {
+    const response = await request();
+    if (!signal?.aborted) notifyServerAnswer(isRestartResponse(response));
+    return response;
+  } catch (error) {
+    if (!signal?.aborted && isNetworkFailure(error)) {
+      notifyServerAnswer(true);
+    }
+    throw error;
+  }
+}

@@ -15,7 +15,7 @@
  * into a login redirect.
  */
 
-import { isNetworkFailure, isRestartResponse, notifyServerAnswer } from "./serverRestart";
+import { observeServerResponse } from "./serverRestart";
 import { stripBasePath, withBasePath } from "./basePath";
 import { isAdminViewEnabled } from "./adminView";
 import { getCachedServerInfo } from "./capabilities";
@@ -697,22 +697,6 @@ export async function authenticatedFetch(
   options?: AuthenticatedRequestInit,
 ): Promise<Response> {
   return observeServerResponse(() => fetchWithIdentity(input, options), options?.signal);
-}
-
-async function observeServerResponse(
-  request: () => Promise<Response>,
-  signal?: AbortSignal | null,
-): Promise<Response> {
-  try {
-    const response = await request();
-    if (!signal?.aborted) notifyServerAnswer(isRestartResponse(response));
-    return response;
-  } catch (error) {
-    if (!signal?.aborted && isNetworkFailure(error)) {
-      notifyServerAnswer(true);
-    }
-    throw error;
-  }
 }
 
 async function fetchWithIdentity(

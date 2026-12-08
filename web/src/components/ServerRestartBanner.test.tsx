@@ -1,19 +1,47 @@
 // Guards restart detection and recovery through the real fetch layer and query cache.
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
-import { afterEach, expect, it, vi } from "vitest";
-import {
-  authenticatedFetch,
-  fetchSignedInUserId,
-  isSignInExpired,
-  resolveIdentity,
-} from "@/lib/identity";
-import { apiErrorFromResponse } from "@/lib/sessionsApi";
-import { queryRetryDelay } from "@/lib/queryRetry";
-import { ServerRestartBanner } from "./ServerRestartBanner";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MemoryRouter } from "react-router-dom";
-import { OmnigentApp } from "@/embed";
-import { getEmbedRoot, setOmnigentHostConfig } from "@/lib/host";
+// Load the embed graph during collection so fresh imports fit the normal hook timeout.
+import "@/embed";
+
+import type * as IdentityApi from "@/lib/identity";
+import type * as CapabilitiesApi from "@/lib/capabilities";
+import type * as AccountsApi from "@/lib/accountsApi";
+import type * as SessionsApi from "@/lib/sessionsApi";
+import type * as QueryRetryApi from "@/lib/queryRetry";
+import type * as BannerApi from "./ServerRestartBanner";
+import type * as EmbedApi from "@/embed";
+import type * as HostApi from "@/lib/host";
+
+let authenticatedFetch: typeof IdentityApi.authenticatedFetch;
+let fetchSignedInUserId: typeof IdentityApi.fetchSignedInUserId;
+let isSignInExpired: typeof IdentityApi.isSignInExpired;
+let resolveIdentity: typeof IdentityApi.resolveIdentity;
+let resolveServerInfo: typeof CapabilitiesApi.resolveServerInfo;
+let getMe: typeof AccountsApi.getMe;
+let apiErrorFromResponse: typeof SessionsApi.apiErrorFromResponse;
+let queryRetryDelay: typeof QueryRetryApi.queryRetryDelay;
+let ServerRestartBanner: typeof BannerApi.ServerRestartBanner;
+let OmnigentApp: typeof EmbedApi.OmnigentApp;
+let getEmbedRoot: typeof HostApi.getEmbedRoot;
+let setOmnigentHostConfig: typeof HostApi.setOmnigentHostConfig;
+
+beforeEach(async () => {
+  vi.resetModules();
+  await act(async () => {
+    ({ authenticatedFetch, fetchSignedInUserId, isSignInExpired, resolveIdentity } =
+      await import("@/lib/identity"));
+    ({ resolveServerInfo } = await import("@/lib/capabilities"));
+    ({ getMe } = await import("@/lib/accountsApi"));
+    ({ apiErrorFromResponse } = await import("@/lib/sessionsApi"));
+    ({ queryRetryDelay } = await import("@/lib/queryRetry"));
+    ({ ServerRestartBanner } = await import("./ServerRestartBanner"));
+    ({ OmnigentApp } = await import("@/embed"));
+    ({ getEmbedRoot, setOmnigentHostConfig } = await import("@/lib/host"));
+  });
+});
 
 async function readText(path: string) {
   const response = await authenticatedFetch(path);
@@ -31,7 +59,6 @@ function CurrentData() {
 
 afterEach(() => {
   cleanup();
-  setOmnigentHostConfig({});
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   vi.useRealTimers();
@@ -42,12 +69,21 @@ it("shows sustained restart failures and refreshes cached data after recovery", 
   vi.useFakeTimers();
   vi.spyOn(Math, "random").mockReturnValue(0.5);
   let response:
-    "before" | "unrelated" | "mixed-case-json" | "gateway" | "network" | "identity" | "after" =
-    "before";
+    | "before"
+    | "unrelated"
+    | "mixed-case-json"
+    | "gateway"
+    | "network"
+    | "identity"
+    | "account"
+    | "capabilities"
+    | "after" = "before";
   const networkError = new TypeError("Failed to fetch");
   vi.stubGlobal("fetch", async () => {
     if (response === "network") throw networkError;
     if (response === "identity") return Response.json({ user_id: "viewer@example.com" });
+    if (response === "capabilities") return Response.json({ factory_available: false });
+    if (response === "account") return Response.json({ id: "viewer", is_admin: false });
     if (response === "unrelated" || response === "mixed-case-json") {
       return new Response('{"error":{"code":"runner_unavailable","message":"Runner offline"}}', {
         status: 503,
@@ -75,6 +111,44 @@ it("shows sustained restart failures and refreshes cached data after recovery", 
   const unrelated = await apiErrorFromResponse(await authenticatedFetch("/v1/example"));
   expect(unrelated.message).toBe("Runner offline");
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
+
+  // Account requests use their own transport but still answer for this server.
+  response = "network";
+  await act(async () => {
+    await Promise.all(
+      Array.from({ length: 2 }, () =>
+        expect(authenticatedFetch("/v1/sessions")).rejects.toBe(networkError),
+      ),
+    );
+  });
+  response = "account";
+  await expect(getMe()).resolves.toMatchObject({ id: "viewer" });
+  response = "network";
+  await act(async () => {
+    await expect(authenticatedFetch("/v1/extensions/catalog")).rejects.toBe(networkError);
+  });
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  response = "unrelated";
+  await authenticatedFetch("/v1/example");
+
+  // Cold-start capability discovery must interrupt failures from otherwise unrelated reads.
+  response = "network";
+  await act(async () => {
+    await Promise.all(
+      Array.from({ length: 2 }, () =>
+        expect(authenticatedFetch("/v1/sessions")).rejects.toBe(networkError),
+      ),
+    );
+  });
+  response = "capabilities";
+  await expect(resolveServerInfo()).resolves.toMatchObject({ factory_available: false });
+  response = "network";
+  await act(async () => {
+    await expect(authenticatedFetch("/v1/extensions/catalog")).rejects.toBe(networkError);
+  });
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  response = "unrelated";
+  await authenticatedFetch("/v1/example");
 
   // Identity reads outside authenticatedFetch must also break a nonconsecutive outage streak.
   const checkIdentityReset = async (readIdentity: () => Promise<string | null | undefined>) => {
