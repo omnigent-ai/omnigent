@@ -738,6 +738,7 @@ async def test_filter_routes_bind_capabilities_lanes_and_counts(
         "custom",
         "yours",
         "needs",
+        "needs_input",
         "legacy",
         "reader",
         "tenant",
@@ -756,6 +757,7 @@ async def test_kind_grouping_pages_counts_and_gates(
     from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
 
     call = board.request
+    needs = {"needs": "you", "needs_input": "input"}.get(scenario)
     endpoints = (
         "/lanes?group=kind",
         "/counts?group=kind&value=bug&value=",
@@ -777,7 +779,11 @@ async def test_kind_grouping_pages_counts_and_gates(
             assert not any("project_tickets" in sql for sql in statements)
         return
 
-    _share(db_uri, board.project, LEVEL_READ if scenario == "reader" else LEVEL_EDIT)
+    _share(
+        db_uri,
+        board.project,
+        LEVEL_READ if scenario == "reader" else LEVEL_MANAGE if needs == "input" else LEVEL_EDIT,
+    )
     store = board.factory.tickets
     settings_path = f"/v1/projects/{board.project}/factory"
     rules = (await board.client.get(settings_path, headers=AS_ALICE)).json()["work_rules"]
@@ -794,11 +800,18 @@ async def test_kind_grouping_pages_counts_and_gates(
     for i in range(9):
         labels = [{"key": "kind", "value": "bug"}]
         stage = "review" if i % 3 == 2 else "open"
-        owner = BOB if scenario != "needs" and i % 2 else ALICE
-        asked = scenario == "needs" and i % 2 == 0
+        owner = BOB if needs is None and i % 2 else ALICE
+        asked = needs is not None and i % 2 == 0
         if asked:
-            labels.append({"key": "needs-human", "value": f"@{BOB} please answer"})
-            data = await call("POST", title=f"Grouped {i}", labels=labels, stage_id=stage)
+            responder = ALICE if needs == "input" else BOB
+            labels.append({"key": "needs-human", "value": f"@{responder} please answer"})
+            data = await call(
+                "POST",
+                title=f"Grouped {i}",
+                labels=labels,
+                stage_id=stage,
+                user=AS_BOB if needs == "input" else AS_ALICE,
+            )
             ticket = store.get_ticket(board.project, data["id"])
         else:
             ticket = store.create_ticket(
@@ -864,7 +877,7 @@ async def test_kind_grouping_pages_counts_and_gates(
                     actor=ticket_store.EventActor(user_id=ALICE),
                 )
 
-    user = AS_BOB if scenario in ("yours", "needs", "reader") else AS_ALICE
+    user = AS_BOB if scenario in ("yours", "needs", "needs_input", "reader") else AS_ALICE
     if scenario == "plain":
         for invalid in ("Bug", " bug ", "private prose"):
             await call("GET", "?" + urlencode({"kind": invalid}), user=user, status=400)
@@ -881,13 +894,11 @@ async def test_kind_grouping_pages_counts_and_gates(
     if scenario == "custom":
         expected_lanes.insert(-1, {"value": "incident", "label": "Incident"})
     assert lanes["lanes"] == expected_lanes
-    action = (
-        {"owner": BOB} if scenario == "yours" else {"needs": "you"} if scenario == "needs" else {}
-    )
+    action = {"owner": BOB} if scenario == "yours" else {"needs": needs} if needs else {}
     eligible = [
         (t, kind)
         for t, kind, asked in seeds
-        if (scenario != "yours" or t.owner_id == BOB) and (scenario != "needs" or asked)
+        if (scenario != "yours" or t.owner_id == BOB) and (needs is None or asked)
     ]
     if scenario == "plain":
         for endpoint in ("?kind=bug&owner=a%00b", "/counts?group=kind&value=bug&owner=a%00b"):
@@ -941,6 +952,14 @@ async def test_kind_grouping_pages_counts_and_gates(
     assert {r["id"] for r in no_kind["data"]} == {
         t.id for t, kind in eligible if kind is None and t.stage_id == "open"
     }
+    if scenario == "needs_input":
+        # Asks addressed to Alice need input, but are not Bob's Needs you work.
+        not_yours = await call("GET", "?stage_id=open&kind=bug&needs=you", user=user)
+        assert not_yours["data"] == []
+        not_your_counts = await call("GET", "/counts?group=kind&value=bug&needs=you", user=user)
+        assert {
+            stage["id"]: stage["count"] for stage in not_your_counts["lanes"][0]["stages"]
+        } == {stage["id"]: 0 for stage in settings["stages"]["stages"]}
     if scenario == "legacy":
         # NULL is No kind until an ordinary edit refreshes the existing projection.
         assert next(r for r in no_kind["data"] if r["id"] == legacy.id)["labels"] == legacy.labels

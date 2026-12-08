@@ -225,8 +225,10 @@ the header menu), and each place is a separate entry point.
   edit, label, assign and move tickets, and the server still refuses protected
   labels. On servers with ticket filters, **Group** splits the stage columns into
   the lanes the server lists: Owner lanes, where the database compares owner ids
-  exactly. Each cell pages on its own with **Load more**, and **Load more lanes**
-  fetches the next lanes. Lanes past the eighth start collapsed and load when
+  exactly, or configured Kind lanes, with **No kind** for tickets without an indexed
+  kind. **None** returns to the stage board. Each cell pages on its own with
+  **Load more**, and **Load more lanes** fetches the next lanes. Lanes past the
+  eighth start collapsed and load when
   expanded; folded end stages show as one Finished column there too, reading none
   of their cells. Older servers without ticket-service availability retain the
   sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
