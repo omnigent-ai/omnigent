@@ -21,6 +21,7 @@ import { CommentThread } from "./CommentThread";
 
 const mocks = vi.hoisted(() => ({
   dispatch: vi.fn(),
+  activeSession: "session",
   format: vi.fn(),
   add: vi.fn(),
   remove: vi.fn(),
@@ -63,7 +64,9 @@ vi.mock("@/lib/identity", () => ({
   authenticatedFetch: (...args: unknown[]) => mocks.format(...args),
 }));
 vi.mock("@/store/chatStore", () => ({
-  useChatStore: { getState: () => ({ send: mocks.dispatch }) },
+  useChatStore: {
+    getState: () => ({ send: mocks.dispatch, conversationId: mocks.activeSession }),
+  },
 }));
 const comment = {
   id: "comment",
@@ -90,6 +93,8 @@ function reply(id: string, author_kind: "user" | "agent", created_by: string | n
 beforeEach(() => {
   conversationRegistry.clear();
   mocks.cards = false;
+  mocks.activeSession = "session";
+  mocks.dispatch.mockReset().mockResolvedValue(undefined);
   mocks.turn = { status: "idle", sessionStatus: "idle", activeResponse: null };
   mocks.query.mockClear();
   mocks.loadError = false;
@@ -174,6 +179,51 @@ it.each([false, true])(
     );
   },
 );
+it("pins Ask agent to its source session after a delayed save and sender unmount", async () => {
+  let resolveSave!: (value: object) => void;
+  mocks.add.mockReturnValue(
+    new Promise((resolve) => {
+      resolveSave = resolve;
+    }),
+  );
+  mocks.format.mockResolvedValue({
+    ok: true,
+    json: async () => ({ formatted_message: "Ask", sent_comment_ids: [comment.id] }),
+  });
+  let deliveredTo: string | undefined;
+  mocks.dispatch.mockImplementation(async (_text, _agent, _files, options) => {
+    deliveredTo = options.pinnedConversationId ?? mocks.activeSession;
+  });
+  const client = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+  const sender = renderHook(() => useSendCommentsToAgent("session", "agent"), {
+    wrapper: ({ children }) => (
+      <QueryClientProvider client={client}>{children}</QueryClientProvider>
+    ),
+  });
+  mocks.send.mockImplementation(sender.result.current.mutateAsync);
+  const view = render(panel());
+  fireEvent.focus(screen.getByRole("textbox"));
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Explain this" } });
+  fireEvent.click(screen.getByText("Ask agent"));
+  expect(mocks.add).toHaveBeenCalledWith("Explain this");
+  expect(mocks.dispatch).not.toHaveBeenCalled();
+
+  view.unmount();
+  sender.unmount();
+  mocks.activeSession = "other-session";
+  await act(async () => resolveSave({}));
+
+  await waitFor(() => expect(deliveredTo).toBe("session"));
+  expect(mocks.dispatch).toHaveBeenCalledWith(
+    "Ask",
+    "agent",
+    undefined,
+    expect.objectContaining({
+      pinnedConversationId: "session",
+    }),
+  );
+});
+
 it("preserves failed drafts and never sends after failed POST", async () => {
   mocks.add.mockRejectedValue(new Error("Reply cap reached"));
   render(panel());

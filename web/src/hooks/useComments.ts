@@ -257,7 +257,9 @@ export function useSendCommentsToAgent(sessionId: string, agentId: string) {
     onSuccess: async (data, payload) => {
       let deliveryError: string | undefined;
       await useChatStore.getState().send(data.formatted_message, agentId, undefined, {
-        ...(gridEnabled ? { pinnedConversationId: sessionId } : {}),
+        ...(gridEnabled || payload.delivery_error === "inline"
+          ? { pinnedConversationId: sessionId }
+          : {}),
         ...(payload.delivery_error === "inline"
           ? {
               onError: (message: string) => {
