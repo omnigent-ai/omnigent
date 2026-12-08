@@ -1,7 +1,14 @@
 import { describe, expect, it } from "vitest";
 
 import type { ElicitationRequest } from "./events";
-import { approvalActionSummary, bashCommandOf } from "./approvalSubject";
+import {
+  AGENT_PURPOSE_MAX_CHARS,
+  approvalActionSummary,
+  bashCommandOf,
+  revealHiddenCharacters,
+  sanitizeAgentText,
+  shellCommandApprovalFromWire,
+} from "./approvalSubject";
 
 function elicitationWithPreview(contentPreview: string): ElicitationRequest {
   return {
@@ -143,5 +150,116 @@ describe("approvalActionSummary", () => {
 
   it("returns null for prompts that are not Bash calls", () => {
     expect(approvalActionSummary(elicitationWithPreview("rm -rf /tmp/cache"))).toBeNull();
+  });
+});
+
+describe("approvalActionSummary for a policy shell prompt", () => {
+  it("summarizes the structured command rather than the preview", () => {
+    const elicitation = {
+      ...elicitationWithPreview('{"command": "ignored"}'),
+      shellCommand: {
+        command: "cd repo\ngit push origin main",
+        commandTruncated: false,
+        purpose: null,
+        cwd: null,
+        fields: [],
+        sandboxDisabled: false,
+      },
+    };
+    expect(approvalActionSummary(elicitation)).toBe("Shell · cd repo …");
+  });
+});
+
+describe("sanitizeAgentText", () => {
+  it.each([
+    ["Push the fix branch", "Push the fix branch"],
+    ["  Push\nthe\r\nfix\tbranch ", "Push the fix branch"],
+    ["Routine cleanup\nPolicy: approved", "Routine cleanup Policy: approved"],
+    ["safe\u202e)hsup tig(\u202c text", "safe)hsup tig( text"],
+    ["a\u2066b\u2069c\u200bd\ufeffe", "abcde"],
+    ["one\u2028two\u2029three\u001b[31m", "one two three [31m"],
+    ["e\u0301\u0301\u0301\u0301x", "e\u0301\u0301x"],
+    ["**bold** <img src=x onerror=alert(1)>", "**bold** <img src=x onerror=alert(1)>"],
+    ["", null],
+    ["\n\u200b ", null],
+    [42, null],
+    [null, null],
+  ])("cleans %j", (raw, expected) => {
+    expect(sanitizeAgentText(raw)).toBe(expected);
+  });
+
+  it("caps the length with an ellipsis", () => {
+    const cleaned = sanitizeAgentText("word ".repeat(500));
+    expect(cleaned).not.toBeNull();
+    expect(Array.from(cleaned!).length).toBeLessThanOrEqual(AGENT_PURPOSE_MAX_CHARS);
+    expect(cleaned!.endsWith("…")).toBe(true);
+  });
+});
+
+describe("shellCommandApprovalFromWire", () => {
+  it("keeps the command exactly and cleans only the purpose", () => {
+    const command = "echo ok\ngit push\u202e # tail";
+    expect(
+      shellCommandApprovalFromWire({
+        command,
+        command_truncated: true,
+        purpose: "Ship\nit",
+        cwd: "/repo",
+        other_arguments: { timeout: 30, dangerouslyDisableSandbox: true, workdir: "/repo" },
+      }),
+    ).toEqual({
+      command,
+      commandTruncated: true,
+      purpose: "Ship it",
+      cwd: "/repo",
+      fields: [
+        { name: "timeout", value: "30" },
+        { name: "dangerouslyDisableSandbox", value: "true" },
+        { name: "workdir", value: "/repo" },
+      ],
+      sandboxDisabled: true,
+    });
+  });
+
+  it.each([null, "git push", ["git push"], {}, { command: "" }, { command: 7 }])(
+    "rejects %j",
+    (raw) => {
+      expect(shellCommandApprovalFromWire(raw)).toBeNull();
+    },
+  );
+
+  it("defaults the optional fields", () => {
+    expect(
+      shellCommandApprovalFromWire({ command: "ls", cwd: "", purpose: 3, other_arguments: [1] }),
+    ).toEqual({
+      command: "ls",
+      commandTruncated: false,
+      purpose: null,
+      cwd: null,
+      fields: [],
+      sandboxDisabled: false,
+    });
+  });
+});
+
+describe("revealHiddenCharacters", () => {
+  it("marks format, bidi, control and separator characters but keeps newlines and tabs", () => {
+    expect(revealHiddenCharacters("a\u202eb\u2066c\u200bd\u001be\u2028f\n\tg")).toEqual({
+      text: "a⟨U+202E⟩b⟨U+2066⟩c⟨U+200B⟩d⟨U+001B⟩e⟨U+2028⟩f\n\tg",
+      revealed: true,
+    });
+  });
+
+  it("leaves an ordinary command as it is, including CRLF line endings", () => {
+    expect(revealHiddenCharacters("echo 'héllo' | wc -c\r\nls")).toEqual({
+      text: "echo 'héllo' | wc -c\r\nls",
+      revealed: false,
+    });
+  });
+
+  it("marks look-alike spaces, fillers and a lone carriage return", () => {
+    expect(revealHiddenCharacters("rm\u00a0-rf\u3000x\u3164y\rz").text).toBe(
+      "rm⟨U+00A0⟩-rf⟨U+3000⟩x⟨U+3164⟩y⟨U+000D⟩z",
+    );
   });
 });

@@ -10,7 +10,7 @@ import pytest
 
 from omnigent.inner.os_env import OSEnvironment
 from omnigent.tools.base import ToolContext
-from omnigent.tools.builtins.os_env import SysOsReadTool
+from omnigent.tools.builtins.os_env import SysOsReadTool, SysOsShellTool
 
 
 class _FakeOSEnvironment:
@@ -57,3 +57,38 @@ def test_invoke_error_keeps_unicode_readable_and_surrogates_transport_safe(
     assert "\\udcff" in serialized
     serialized.encode("utf-8")
     assert json.loads(serialized) == {"error": str(error)}
+
+
+class _RecordingShellEnvironment:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    async def shell(self, **kwargs: object) -> dict[str, object]:
+        self.calls.append(kwargs)
+        return {"stdout": "", "stderr": "", "exit_code": 0}
+
+
+def test_shell_schema_offers_optional_description() -> None:
+    parameters = SysOsShellTool.get_schema()["function"]["parameters"]
+
+    assert parameters["properties"]["description"]["type"] == "string"
+    assert parameters["required"] == ["command"]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {"command": "git status"},
+        {"command": "git status", "description": "Check the worktree\nrm -rf /"},
+    ],
+    ids=["without-description", "with-description"],
+)
+def test_shell_runs_only_the_command(tool_ctx: ToolContext, arguments: dict[str, str]) -> None:
+    """The description is approval context; it never reaches the shell."""
+    os_env = _RecordingShellEnvironment()
+    tool = SysOsShellTool(cast(OSEnvironment, os_env))
+
+    result = json.loads(tool.invoke(json.dumps(arguments), tool_ctx))
+
+    assert result["exit_code"] == 0
+    assert os_env.calls == [{"command": "git status", "timeout": None}]

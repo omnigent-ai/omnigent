@@ -318,6 +318,7 @@ export function PendingApprovalCard({
       rememberScope={item.elicitation.rememberScope}
       codexPersistModes={item.elicitation.codexPersistModes}
       agyPermission={item.elicitation.agyPermission}
+      shellCommand={item.elicitation.shellCommand}
       onSubmit={onSubmit}
       requester={
         item.resolveSessionId !== item.row.id

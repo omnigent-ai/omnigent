@@ -218,7 +218,7 @@ def test_pending_approval_surfaces_and_resolves_in_inbox(
     expect(item).to_be_visible(timeout=30_000)
     card = item.locator(_APPROVAL_CARD)
     expect(card).to_be_visible()
-    expect(card.get_by_text("Approval required")).to_be_visible()
+    expect(card.get_by_text("Command approval")).to_be_visible()
 
     # Approve from the inbox: the verdict routes to the owning session, the
     # server drains the prompt, and the row's pending count drops to zero so

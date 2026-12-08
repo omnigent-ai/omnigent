@@ -198,6 +198,19 @@ async def _write_policy_state_serialized(
     await _build_policy_engine_serialized(session_id, write, *args)
 
 
+def _hook_reported_cwd(event: dict[str, Any]) -> str | None:
+    """
+    Return the working directory a native hook reported for its tool call.
+
+    :param event: The proto ``EvaluationRequest.event`` dict, e.g.
+        ``{"type": "PHASE_TOOL_CALL", "context": {"cwd": "/work/repo"}}``.
+    :returns: The cwd, e.g. ``"/work/repo"``, or ``None`` when absent.
+    """
+    context = event.get("context")
+    cwd = context.get("cwd") if isinstance(context, dict) else None
+    return cwd if isinstance(cwd, str) and cwd else None
+
+
 def _no_policy_allow_body(
     caps: RuntimeCaps,
     session_id: str,
@@ -1265,6 +1278,7 @@ def register_hooks_routes(
                                 result=result,
                                 conversation_store=conversation_store,
                                 elicitation_id=hook_elicitation_id,
+                                cwd=_hook_reported_cwd(event),
                             )
                         except ElicitationDeclinedError as exc:
                             # Explicit user decline: interrupt the native

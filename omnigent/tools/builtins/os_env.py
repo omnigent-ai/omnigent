@@ -130,6 +130,14 @@ _OS_SHELL_SCHEMA: dict[str, Any] = {
             "type": "integer",
             "description": "Timeout in seconds.",
         },
+        "description": {
+            "type": "string",
+            "description": (
+                "Optional short statement of what the command is for, e.g. "
+                "'Push the fix branch for review'. Shown to the user if the "
+                "command needs approval; it does not change what runs."
+            ),
+        },
     },
     "required": ["command"],
 }
@@ -369,7 +377,8 @@ class SysOsShellTool(_OSEnvBackedTool):
         """
         Forward to :meth:`OSEnvironment.shell`.
 
-        :param kwargs: Parsed args; ``command`` is required.
+        :param kwargs: Parsed args; ``command`` is required. The optional
+            ``description`` is approval-card context only and never runs.
         :returns: OpResult from the OSEnvironment.
         """
         return dict(

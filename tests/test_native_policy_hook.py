@@ -42,13 +42,15 @@ def test_pre_tool_use_maps_to_phase_tool_call() -> None:
     """
     result = hook_payload_to_evaluation_request(
         "PreToolUse",
-        {"tool_name": "Bash", "tool_input": {"command": "rm -rf /"}},
+        {"tool_name": "Bash", "tool_input": {"command": "rm -rf /"}, "cwd": "/work/repo"},
     )
     assert result is not None
     event = result["event"]
     assert event["type"] == "PHASE_TOOL_CALL"
     # The command must survive into args, or the policy can't inspect it.
     assert event["data"] == {"name": "Bash", "arguments": {"command": "rm -rf /"}}
+    # The working directory rides in the context for the approval card, not in the arguments.
+    assert event["context"] == {"cwd": "/work/repo"}
 
 
 def test_post_tool_use_maps_to_phase_tool_result() -> None:
