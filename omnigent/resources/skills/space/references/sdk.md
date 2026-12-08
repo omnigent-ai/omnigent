@@ -113,6 +113,13 @@ export interface OmnigentSessionListPage {
   nextCursor: string | null;
 }
 
+export interface OmnigentPendingInputChipOptions {
+  label?: string;
+  alwaysShow?: boolean;
+  onError?: (error: OmnigentError) => void;
+  onClose?: (result: { answered: boolean }) => void;
+}
+
 export interface OmnigentSessions {
   readonly canList: boolean;
   list: (
@@ -128,6 +135,10 @@ export interface OmnigentSessions {
     sessionId: string,
     options: { anchor: Element } & OmnigentCallOptions,
   ) => Promise<{ answered: boolean }>;
+  pendingInputChip: (
+    sessionId: string,
+    options?: OmnigentPendingInputChipOptions,
+  ) => HTMLButtonElement;
 }
 
 export type OmnigentNavigationDisplay = SpaceNavigationDisplay;
@@ -341,7 +352,9 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   reason shown.
 - **Sessions.** `client.sessions` needs the `sessions.read` capability: `canList` is false without it, and calls
   then fail with `UNSUPPORTED`. The first call asks the viewer to allow it. `onPendingInputChange` reports a failed
-  start through its `onError`; nothing retries it, so call it again to retry.
+  start through its `onError`; nothing retries it, so call it again to retry. Use `pendingInputChip(sessionId, options)`
+  to render a clickable "Needs approval" / "Needs answer" chip that opens Omnigent's answer popover beside itself,
+  rather than hand-rolling static badges.
 - **Navigation.** Each navigation call must follow a click inside the app. `display` is `tab` (the default), `page`
   (this tab, with Back returning to the app), or `panel` (beside this app, for `newSession` and `openSession` only).
   `newSession`'s prompt is a draft the viewer reads before sending. `newAutomation` always opens the create dialog.

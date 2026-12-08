@@ -162,6 +162,20 @@ export interface OmnigentSessionListPage {
   nextCursor: string | null;
 }
 
+export interface OmnigentPendingInputChipOptions {
+  /** Label shown when the pending kind is unknown (for example before consent). Default: "Needs response". */
+  label?: string;
+  /**
+   * Keep the chip visible even when the space hasn't subscribed to live pending state yet
+   * (clicking it asks Omnigent for access and opens the answer popover). Default: false.
+   */
+  alwaysShow?: boolean;
+  /** Called when clicking the chip fails to open the answer UI (for example permission denied). */
+  onError?: (error: OmnigentError) => void;
+  /** Called when the answer UI opened from the chip closes. */
+  onClose?: (result: { answered: boolean }) => void;
+}
+
 export interface OmnigentSessions {
   /** False until the host grants `sessions.read` for this revision; calls then fail with `UNSUPPORTED`. */
   readonly canList: boolean;
@@ -192,6 +206,15 @@ export interface OmnigentSessions {
     sessionId: string,
     options: { anchor: Element } & OmnigentCallOptions,
   ) => Promise<{ answered: boolean }>;
+  /**
+   * Returns a host-styled clickable chip for a session waiting on the viewer. Clicking it opens
+   * Omnigent's answer UI beside the chip. When `alwaysShow` is false (default), it follows live
+   * pending state and hides itself whenever the session is not waiting.
+   */
+  pendingInputChip: (
+    sessionId: string,
+    options?: OmnigentPendingInputChipOptions,
+  ) => HTMLButtonElement;
 }
 
 /** Opens Omnigent pages in a new tab. Each call must follow a click inside the app. */
