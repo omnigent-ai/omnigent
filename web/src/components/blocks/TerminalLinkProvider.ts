@@ -2,7 +2,7 @@
 // copyright (c) 2017-2019 The xterm.js authors, MIT license (see NOTICE), and
 // extended to follow a URL across the hard rows a program leaves at the pane width.
 
-import type { IBufferCell, IBufferLine, ILink, ILinkProvider, Terminal } from "@xterm/xterm";
+import type { IBufferLine, ILink, ILinkProvider, Terminal } from "@xterm/xterm";
 
 // Everything from http:// or https:// up to the first whitespace or quote,
 // excluding RFC 3986/1738 unsafe characters, and ending before trailing
@@ -113,22 +113,6 @@ function continuesFullRowToken(above: IBufferLine, row: IBufferLine, cols: numbe
 }
 
 /**
- * Whether ``row`` ends in the empty cell xterm leaves when a wide character didn't fit in
- * the last column and wrapped onto ``next`` early. Row text reads that cell as a space.
- */
-function endsInWideWrapPadding(
-  row: IBufferLine,
-  next: IBufferLine | undefined,
-  cell: IBufferCell,
-): boolean {
-  if (!next?.isWrapped || row.length === 0) return false;
-  row.getCell(row.length - 1, cell);
-  if (cell.getChars() !== "" || cell.getWidth() !== 1) return false;
-  next.getCell(0, cell);
-  return cell.getWidth() === 2;
-}
-
-/**
  * Map an offset into the joined text back to a 0-based buffer position, walking cells
  * from ``column`` of line ``lineIndex``; ``[-1, -1]`` when the walk leaves the buffer.
  */
@@ -151,9 +135,14 @@ function bufferPosition(
       const chars = cell.getChars();
       if (cell.getWidth()) {
         remaining -= chars.length || 1;
-        // The empty cell before an early-wrapped wide character isn't in the trimmed row text.
-        if (i === row.length - 1 && endsInWideWrapPadding(row, buffer.getLine(line + 1), cell)) {
-          remaining += 1;
+        // A wide character that did not fit in the last cell wrapped early,
+        // leaving an empty cell that the trimmed row text skipped.
+        if (i === row.length - 1 && chars === "") {
+          const next = buffer.getLine(line + 1);
+          if (next?.isWrapped) {
+            next.getCell(0, cell);
+            if (cell.getWidth() === 2) remaining += 1;
+          }
         }
       }
       if (remaining < 0) return [line, i];
