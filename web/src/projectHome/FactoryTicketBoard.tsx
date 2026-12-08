@@ -62,6 +62,7 @@ import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { FactoryShareButton } from "./FactoryShareDialog";
+import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
@@ -533,6 +534,16 @@ function FactoryProjectHome({
                   Files
                 </Button>
               }
+              connectionsButton={
+                <FactoryConnectionsMenu
+                  key={projectId}
+                  projectId={projectId}
+                  projectName={projectName}
+                  owner={owner}
+                  slackAvailable={settings.data.beta_available === true}
+                  onOpenSlackSettings={() => setRulesDialog("settings")}
+                />
+              }
               shareButton={
                 <FactoryShareButton
                   buttonRef={shareButton}
@@ -669,6 +680,7 @@ const DRAG_CLICK_SUPPRESS_MS = 250;
 export function FactoryTicketBoard({
   teamButton,
   filesButton,
+  connectionsButton,
   shareButton,
   betaViews,
   viewNavigation,
@@ -698,6 +710,7 @@ export function FactoryTicketBoard({
   canEdit: boolean;
   teamButton: ReactNode;
   filesButton: ReactNode;
+  connectionsButton?: ReactNode;
   shareButton: ReactNode;
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
@@ -871,6 +884,7 @@ export function FactoryTicketBoard({
       )}
       {teamButton}
       {filesButton}
+      {connectionsButton}
       {shareButton}
       {betaViews}
       {move.isError && (

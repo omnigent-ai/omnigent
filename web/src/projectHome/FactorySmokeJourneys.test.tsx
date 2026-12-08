@@ -1,4 +1,6 @@
 // Factory components must complete their main flows together through real hooks and HTTP adapters.
+// Load the real setup UI before timing its interactions.
+import "@/components/scheduled/CreateScheduledTaskDialog";
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -7,7 +9,7 @@ import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import {
   factoryKeys,
   type FactoryShare,
@@ -23,6 +25,10 @@ import { setOmnigentHostConfig } from "@/lib/host";
 import { resolveIdentity } from "@/lib/identity";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { encodeTriggerPrompt, emptyTriggerFields } from "@/components/scheduled/triggerTemplates";
+import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import { SCHEDULED_TASKS_KEY } from "@/hooks/useScheduledTasks";
+import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { FactoryOptInField } from "./FactoryOptInField";
 import { FactoryShareButton } from "./FactoryShareDialog";
 import { FactorySlackLinksSettings } from "./FactorySlackLinksSettings";
@@ -121,6 +127,8 @@ let unhandled: string[] = [];
 function serve({ enabled = true, betaAvailable = true } = {}) {
   const state = {
     enabled,
+    taskRows: [] as Record<string, unknown>[],
+    refuseTasks: false,
     ticket: newTicket(),
     stages: structuredClone(STAGES),
     events: [comment(0, "Initial report")],
@@ -152,6 +160,14 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
     state.requests.push(`${method} ${path}`);
     if (path === "/v1/me") return json({ user_id: OWNER });
     if (path === "/v1/info") return json(INFO);
+    if (path === "/v1/scheduled-tasks")
+      return state.refuseTasks
+        ? json({ error: { message: "PRIVATE provider detail", code: "unavailable" } }, 503)
+        : json({ scheduled_tasks: state.taskRows });
+    if (path === "/v1/agents") return json({ data: [], has_more: false });
+    if (path === "/v1/hosts") return json({ hosts: [] });
+    if (path === "/v1/harnesses") return json({ data: [] });
+    if (path === "/v1/sessions") return json({ data: [], has_more: false, last_id: null });
     if (path === "/v1/sessions/projects") return json([{ id: PROJECT_ID, name: "Payments" }]);
     if (path === PROJECT)
       return json({
@@ -313,7 +329,11 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
   return state;
 }
 
-function mount(children: ReactNode, entry = `/projects/Payments?ticket=${TICKET_ID}`) {
+function mount(
+  children: ReactNode,
+  entry = `/projects/Payments?ticket=${TICKET_ID}`,
+  info: ServerInfo = INFO,
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -322,7 +342,7 @@ function mount(children: ReactNode, entry = `/projects/Payments?ticket=${TICKET_
     client,
     ...render(
       <QueryClientProvider client={client}>
-        <CapabilitiesProvider info={INFO}>
+        <CapabilitiesProvider info={info}>
           <TooltipProvider>
             <MemoryRouter initialEntries={[entry]}>{children}</MemoryRouter>
           </TooltipProvider>
@@ -399,6 +419,160 @@ afterEach(() => {
   localStorage.removeItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY);
   vi.unstubAllGlobals();
   expect(unhandled).toEqual([]);
+});
+
+const CONNECTIONS_INFO = {
+  ...INFO,
+  features: { factory: true, session_orchestration: true, automations_v2: true },
+  scheduled_task_projects: true,
+  scheduled_task_session_modes: true,
+  enabled_connections: ["github", "mcp"],
+};
+
+// Permission and visibility boundaries must not become a background task inventory.
+it.each(["owner", "shared", "factory-off", "automations-off", "projects-off", "unavailable"])(
+  "gates Connections requests for %s and leaves a closed menu idle",
+  async (mode) => {
+    const server = serve();
+    server.refuseTasks = mode === "unavailable";
+    const info = {
+      ...CONNECTIONS_INFO,
+      features: { ...CONNECTIONS_INFO.features, factory: mode !== "factory-off" },
+      automations_enabled: mode !== "automations-off",
+      scheduled_task_projects: mode !== "projects-off",
+    };
+    const view = mount(
+      <FactoryConnectionsMenu
+        projectId={PROJECT_ID}
+        projectName="Payments"
+        owner={mode !== "shared"}
+        onOpenSlackSettings={() => undefined}
+      />,
+      undefined,
+      info,
+    );
+    const taskReads = () =>
+      server.requests.filter((request) => request.includes("scheduled-tasks"));
+    expect(taskReads()).toEqual([]);
+    if (mode.endsWith("off")) {
+      expect(screen.queryByRole("button", { name: "Connections" })).toBeNull();
+      return;
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+    if (mode === "shared") {
+      expect(screen.getByText(/Source automations are private/)).toBeVisible();
+      expect(screen.queryByText("Your automations", { exact: false })).toBeNull();
+      expect(taskReads()).toEqual([]);
+      return;
+    }
+    if (mode === "unavailable") {
+      await screen.findByText("Could not load your automations.");
+      expect(screen.queryByText("No automations configured.")).toBeNull();
+      expect(screen.queryByText("PRIVATE provider detail")).toBeNull();
+      return;
+    }
+    await screen.findAllByText("No automations configured.");
+    expect(taskReads()).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+    await act(() => view.client.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY }));
+    expect(taskReads()).toHaveLength(1);
+  },
+);
+
+// A successful task/run is not proof of provider access or confirmed ticket intake.
+it("opens board Connections, keeps stale rows and distinguishes task and run states", async () => {
+  const server = serve();
+  const prompt = encodeTriggerPrompt(
+    {
+      source: "jira",
+      ...emptyTriggerFields("jira"),
+      scope: "PAY",
+      worker: { placement: "same_host", agentId: null, model: "", effort: "", permissionMode: "" },
+    },
+    { sessionLink: "https://omni.example.test/c/example" },
+  );
+  const base = {
+    prompt,
+    project_id: PROJECT_ID,
+    session_mode: "continue",
+    owner_user_id: OWNER,
+    last_run_at: null,
+    last_run_status: null,
+    state: "active",
+  };
+  server.taskRows = [
+    { ...base, id: "never", name: "New source" },
+    { ...base, id: "paused", name: "Paused source", state: "paused" },
+    {
+      ...base,
+      id: "completed",
+      name: "Finite source",
+      state: "completed",
+      last_run_status: "succeeded",
+      last_run_at: 1_700_000_000,
+    },
+    ...["failed", "running", "scheduled", "incomplete"].map((status) => ({
+      ...base,
+      id: status,
+      name: `${status} source`,
+      last_run_status: status,
+      last_run_at: status === "scheduled" ? null : 1_700_000_000,
+      error_detail: "PRIVATE provider detail",
+    })),
+    { ...base, id: "shared", name: "Someone else's source", viewer_role: "viewer" },
+    { ...base, id: "elsewhere", name: "Another project", project_id: "other" },
+  ];
+  await resolveIdentity();
+  const view = mount(
+    <SidebarDataProvider identityReady={false}>
+      <BoardView />
+    </SidebarDataProvider>,
+    "/projects/Payments",
+    CONNECTIONS_INFO,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+  await screen.findByText("New source");
+  for (const text of [
+    "State: Active",
+    "State: Completed",
+    "State: Paused",
+    "Last run: Never run",
+    "Last run: Succeeded",
+    "Last run: Failed",
+    "Last run: Running",
+    "Last run: Scheduled",
+    "Last run: Incomplete",
+  ])
+    expect(screen.getAllByText(text).length).toBeGreaterThan(0);
+  expect(screen.queryByText("Someone else's source")).toBeNull();
+  expect(screen.queryByText("Another project")).toBeNull();
+  expect(screen.queryByText("PRIVATE provider detail")).toBeNull();
+  expect(screen.getAllByText("Scope: PAY")[0]).toBeVisible();
+  expect(screen.getAllByRole("link", { name: "View settings and runs" })[0]).toHaveAttribute(
+    "href",
+    "/tasks/never",
+  );
+  server.refuseTasks = true;
+  await act(() => view.client.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY }));
+  await screen.findByText(/Could not refresh/);
+  expect(screen.getByText("New source")).toBeVisible();
+  expect(screen.queryByText("PRIVATE provider detail")).toBeNull();
+  server.refuseTasks = false;
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(screen.queryByText(/Could not refresh/)).toBeNull());
+  expect(screen.getByText("Verified account access: Not available yet")).toBeVisible();
+  expect(screen.getByText("Confirmed ticket intake: Not available yet")).toBeVisible();
+  fireEvent.click(
+    within(screen.getByRole("region", { name: "Jira" })).getByRole("button", {
+      name: "Set up automation",
+    }),
+  );
+  await screen.findByRole("dialog");
+  fireEvent.click(screen.getByRole("button", { name: /Advanced settings/ }));
+  expect(await screen.findByTestId("task-project-trigger")).toHaveTextContent("Payments");
+  expect(server.requests.some((request) => request.startsWith("POST"))).toBe(false);
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Connections" })).toHaveFocus());
 });
 
 it("opens a ticket, edits it, mentions a role and attaches a pull request", async () => {
