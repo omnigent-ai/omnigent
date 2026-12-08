@@ -2366,14 +2366,21 @@ function AppShellImpl() {
     }
     setSidebarOpen(sidebarOpenBeforeMaximizeRef.current);
   }, [setSidebarOpen]);
-  // A space opened from inside Omnigent fills the screen and leaves the sidebar as it was, open
-  // or closed, and leaving full screen leaves it as the viewer then has it. A space tab never
-  // has a file selected, so the file URL is left alone.
+  // A space opened from inside Omnigent or maximized from its right-sidebar tab fills the screen
+  // and leaves the sidebar as it was, open or closed, and leaving full screen leaves it as the
+  // viewer then has it. A space tab never has a file selected, so the file URL is left alone.
   const maximizeRightPanelKeepingSidebar = useCallback(() => {
     if (rightPanelMaximized) return;
     maximizeKeptSidebarRef.current = true;
     setRightPanelMaximized(true);
   }, [rightPanelMaximized]);
+  // A space link opened fresh in a new tab fills the screen and collapses the sidebar, without
+  // reopening the sidebar when the viewer later exits full screen.
+  const maximizeRightPanelCollapsingSidebar = useCallback(() => {
+    maximizeKeptSidebarRef.current = true;
+    setSidebarOpen(false);
+    if (!rightPanelMaximized) setRightPanelMaximized(true);
+  }, [rightPanelMaximized, setSidebarOpen]);
   const toggleRightPanelMaximized = useCallback(() => {
     if (!rightPanelMaximized) {
       maximizeKeptSidebarRef.current = false;
@@ -4070,6 +4077,7 @@ function AppShellImpl() {
                     maximized={rightPanelMaximized}
                     onToggleMaximized={toggleRightPanelMaximized}
                     onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
+                    onMaximizeCollapsingSidebar={maximizeRightPanelCollapsingSidebar}
                     sidebarOpen={sidebarOpen}
                     onOpenSidebar={handleSidebarOpen}
                     permissionLevel={permissionLevel}

@@ -1121,8 +1121,10 @@ interface WorkspacePanelProps {
   maximized: boolean;
   /** Toggle the rail's maximized state. */
   onToggleMaximized: () => void;
-  /** Maximizes the rail and leaves the sidebar open, for a space opened from the sidebar. */
+  /** Maximizes the rail and leaves the sidebar as it is, for in-app space opens and space full screen. */
   onMaximizeKeepingSidebar?: () => void;
+  /** Maximizes the rail and collapses the sidebar without reopening it on exit (fresh-tab space link). */
+  onMaximizeCollapsingSidebar?: () => void;
   /** Whether the sidebar is open, for a full screen space's bar. */
   sidebarOpen?: boolean;
   /** Opens the sidebar from a full screen space's bar. */
@@ -1278,6 +1280,7 @@ function WorkspacePanelImpl({
   maximized,
   onToggleMaximized,
   onMaximizeKeepingSidebar,
+  onMaximizeCollapsingSidebar,
   sidebarOpen,
   onOpenSidebar,
   permissionLevel,
@@ -1312,6 +1315,8 @@ function WorkspacePanelImpl({
     onMaximizedChange: (next, options) => {
       if (next === maximized) return;
       if (next && options?.keepSidebar && onMaximizeKeepingSidebar) onMaximizeKeepingSidebar();
+      else if (next && !options?.keepSidebar && onMaximizeCollapsingSidebar)
+        onMaximizeCollapsingSidebar();
       else onToggleMaximized();
     },
     // Phones have no rail: a requested space covers the session in its own drawer.
@@ -2585,7 +2590,11 @@ function WorkspacePanelImpl({
                   variant="ghost"
                   aria-label={fullScreenLabel}
                   aria-pressed={maximized}
-                  onClick={onToggleMaximized}
+                  onClick={
+                    spaceSelected && !maximized && onMaximizeKeepingSidebar
+                      ? onMaximizeKeepingSidebar
+                      : onToggleMaximized
+                  }
                   disabled={pending}
                   size="icon-xs"
                   className="flex size-6 text-muted-foreground hover:text-foreground"
