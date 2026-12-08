@@ -43,14 +43,11 @@ _INDEXES = (
         ["workspace_id", "conversation_id", "comment_id", "created_at", "id"],
     ),
 )
-# Summary column -> (CHECK name, SQLite/D1 only) pairs, in creation order.
+# Summary column -> its CHECK names, in creation order; some exist only on SQLite/D1.
 _SUMMARY_CHECKS = {
-    "reply_count": (
-        ("ck_comments_reply_count", False),
-        ("ck_comments_reply_count_integer", True),
-    ),
-    "last_reply_author_kind": (("ck_comments_last_reply_author_kind", False),),
-    "last_reply_created_at": (("ck_comments_last_reply_created_at_integer", True),),
+    "reply_count": ("ck_comments_reply_count", "ck_comments_reply_count_integer"),
+    "last_reply_author_kind": ("ck_comments_last_reply_author_kind",),
+    "last_reply_created_at": ("ck_comments_last_reply_created_at_integer",),
 }
 
 
@@ -159,7 +156,6 @@ def _create_replies_table(constraints: list[sa.CheckConstraint]) -> None:
 def downgrade() -> None:
     """Drop replies after all reply writers have stopped; each step skips absent objects."""
     bind = op.get_bind()
-    sqlite_family = bind.dialect.name in ("sqlite", "cloudflare_d1")
     if bind.dialect.name == "sqlite" and not getattr(
         bind.connection.driver_connection, "in_transaction", False
     ):
@@ -175,10 +171,12 @@ def downgrade() -> None:
     dropped = [name for name in _SUMMARY_CHECKS if name in present]
     if not dropped:
         return
+    # MySQL commits each DROP on its own, so a retry may find some CHECKs gone already.
+    checks = {check["name"] for check in sa.inspect(bind).get_check_constraints("comments")}
     with op.batch_alter_table("comments") as batch:
         for column in dropped:
-            for check, sqlite_only in _SUMMARY_CHECKS[column]:
-                if sqlite_family or not sqlite_only:
+            for check in _SUMMARY_CHECKS[column]:
+                if check in checks:
                     batch.drop_constraint(check, type_="check")
         for column in reversed(dropped):
             batch.drop_column(column)

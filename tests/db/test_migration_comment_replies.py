@@ -5,7 +5,8 @@ from pathlib import Path
 import pytest
 import sqlalchemy as sa
 from alembic import command
-from alembic.runtime.migration import HeadMaintainer
+from alembic.operations import Operations
+from alembic.runtime.migration import HeadMaintainer, MigrationContext
 from sqlalchemy.exc import IntegrityError
 
 from omnigent.db.db_models import SqlComment, SqlCommentReply
@@ -197,6 +198,15 @@ def test_retry_after_failed_version_stamp(
         with engine.begin() as connection:
             connection.execute(comments.insert().values(**legacy))
         _migrate_on_one_connection(engine, start)
+        if not upgrading:
+            # MySQL commits each DROP CHECK alone; model one that landed before an interruption.
+            with engine.begin() as connection:
+                operations = Operations(MigrationContext.configure(connection))
+                with operations.batch_alter_table("comments") as batch:
+                    batch.drop_constraint("ck_comments_reply_count", type_="check")
+            assert "ck_comments_reply_count" not in {
+                check["name"] for check in sa.inspect(engine).get_check_constraints("comments")
+            }
 
         def fail_stamp(*args: object, **kwargs: object) -> None:
             raise RuntimeError("version stamp interrupted")
