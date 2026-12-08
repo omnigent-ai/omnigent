@@ -320,7 +320,7 @@ async def test_a_seventh_forward_retries_after_an_earlier_input_ends(
 async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limits(
     manager: Any, reply_permalink: bool
 ) -> None:
-    """Real tools preserve root destinations, duplicate checks and quotas across sessions."""
+    """Saved labels and caller roles must be rechecked when reserving, not just when filed."""
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.instructions import FactoryInstructionsProvider
     from tests.factory._beta_helpers import FakeClock
@@ -399,19 +399,37 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
     assert failed and "limit" in limited and "10" in limited and "20" in limited, limited
     assert len(posts) == 10 and sum(post[2] == text for post in posts) == 1
     old_headers = {**_bind_runner(env.db_uri, previous), ORCHESTRATION_SOURCE_HEADER: previous}
-    for tool, arguments in (
-        ("slack_thread_reply_slot", {"ticket_id": ticket_id, "text": "From an old Lead"}),
-        ("slack_thread_reply_record", {"reservation": slot["reservation"], "ok": False}),
-    ):
-        failed, refused = await _call(env.client, old_headers, tool, **arguments)
-        assert failed and "current router" in refused, refused
+    ordinary = (await create_test_session(env.client))["id"]
+    env.conversations.set_conversation_project(ordinary, env.project)
+    ordinary_headers = {
+        **_bind_runner(env.db_uri, ordinary),
+        ORCHESTRATION_SOURCE_HEADER: ordinary,
+    }
+    for caller in (old_headers, ordinary_headers):
+        for tool, arguments in (
+            ("slack_thread_reply_slot", {"ticket_id": ticket_id, "text": "Not the current Lead"}),
+            ("slack_thread_reply_record", {"reservation": slot["reservation"], "ok": False}),
+        ):
+            failed, refused = await _call(env.client, caller, tool, **arguments)
+            assert failed and "current router" in refused, refused
+    clock.now += 3600
+    failed, live = await _call(
+        env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text="Before unlink"
+    )
+    assert not failed, live
+    unlinked = await env.client.delete(f"/v1/projects/{env.project}/slack/links/{env.binding}")
+    assert unlinked.is_success, unlinked.text
+    failed, refused = await _call(
+        env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text="After unlink"
+    )
+    assert failed and "linked channel" in refused, refused
 
 
 @pytest.mark.asyncio
 async def test_a_slack_answer_becomes_a_capped_lead_comment(
     manager: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A forwarded answer stays fenced and Editor-capped when recorded on the ticket."""
+    """Keep this cross-tool journey: a saved forward's cap must also constrain ticket writes."""
     from omnigent.server.feature_flags import resolve_feature_flags
     from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
     from tests.server.test_factory_tools import _call, _with_tools
