@@ -145,7 +145,7 @@ def test_role_sdk_permission_uses_the_effective_harness(
 
 def _message_runtime(sessions: dict[str, Conversation]) -> FactoryRuntime:
     conversations = Mock(spec=ConversationStore)
-    conversations.get_conversation.side_effect = sessions.get
+    conversations.get_conversation.side_effect = lambda session_id, **_: sessions.get(session_id)
     return FactoryRuntime(
         "sqlite://",
         enabled_for=lambda owner: True,

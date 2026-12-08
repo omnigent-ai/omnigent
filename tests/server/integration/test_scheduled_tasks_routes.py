@@ -6850,6 +6850,31 @@ async def test_only_a_roles_own_session_changes_automations_for_it(
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("in_a_roles_lineage", [False, True])
+async def test_a_worker_whose_creator_is_gone_keeps_its_automations_outside_a_roles_lineage(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, in_a_roles_lineage: bool
+) -> None:
+    from omnigent.stores.conversation_store import (
+        CREATED_BY_SESSION_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    )
+
+    task_id = await _create_task(auth_client)
+    labels = {CREATED_BY_SESSION_LABEL_KEY: uuid.uuid4().hex}
+    if in_a_roles_lineage:
+        labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
+    worker = _agent_headers(db_uri, labels=labels)
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    deleted = await auth_client.delete(f"/v1/scheduled-tasks/{task_id}", headers=worker)
+    if in_a_roles_lineage:
+        assert deleted.status_code == 403, deleted.text
+    else:
+        assert deleted.status_code == 200, deleted.text
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
 @pytest.mark.parametrize("factory_on", [False, True])
 @pytest.mark.parametrize("runner", ["crowded", "allow_listed"])
 @pytest.mark.parametrize("continued", ["ordinary", "role_side_chat"])

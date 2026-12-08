@@ -68,6 +68,7 @@ from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     DeletedConversation,
 )
@@ -1204,25 +1205,44 @@ class FactoryRuntime:
         if source is not None:
             visit(source)
 
+    def require_role_lineage_limits(self, source_session_id: str, action: str) -> None:
+        """:meth:`require_coordination` for an agent's change outside Factory's own routes.
+
+        A session in a role's lineage carries the role's approval label, so an ancestry
+        that can't be read, such as a worker whose creator was deleted, restricts only a
+        session that carries it.
+
+        :raises OmnigentError: ``FORBIDDEN`` as :meth:`require_coordination` decides,
+            except an unreadable ancestry for a session without the label.
+        """
+        try:
+            self.require_coordination(source_session_id, action)
+        except RoleSideChatRefused:
+            raise
+        except OmnigentError:
+            source = (
+                self._sessions.get_conversation(
+                    source_session_id,
+                    label_keys=(PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY),
+                )
+                if self._sessions
+                else None
+            )
+            if source is None or role_requires_approval(source.labels):
+                raise
+
     def require_message_target(self, source_session_id: str, target_session_id: str) -> None:
         """Let a role's side chat, or a session under one, message only that role's session.
 
-        A session in a role's lineage carries the role's approval label, so an ancestry
-        that can't be read restricts only a session that carries it.
-
-        :raises OmnigentError: ``FORBIDDEN`` for any other target, or an ancestry that
-            can't be checked for a session carrying the label.
+        :raises OmnigentError: ``FORBIDDEN`` for any other target, as
+            :meth:`require_role_lineage_limits` decides.
         """
         try:
-            self.require_coordination(source_session_id, "Messaging other sessions")
+            self.require_role_lineage_limits(source_session_id, "Messaging other sessions")
         except RoleSideChatRefused as refused:
             if refused.role_session_id is None or normalize_uuid(
                 refused.role_session_id
             ) != normalize_uuid(target_session_id):
-                raise
-        except OmnigentError:
-            source = self._sessions.get_conversation(source_session_id) if self._sessions else None
-            if source is None or role_requires_approval(source.labels):
                 raise
 
     def check_identity_start(

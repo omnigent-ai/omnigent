@@ -1043,7 +1043,7 @@ def create_scheduled_tasks_router(
                 )
             if origin.overflow or not origin.session_ids:
                 target = (
-                    conversation_store.get_conversation(target_session_id)
+                    conversation_store.get_conversation(target_session_id, label_keys=())
                     if target_session_id is not None
                     else None
                 )
@@ -1059,10 +1059,10 @@ def create_scheduled_tasks_router(
                         f"{action} from an agent needs the session it comes from",
                         code=ErrorCode.FORBIDDEN,
                     )
-                factory.require_coordination(target.id, action)
+                factory.require_role_lineage_limits(target.id, action)
                 return
             for session_id in sorted(origin.session_ids):
-                factory.require_coordination(session_id, action)
+                factory.require_role_lineage_limits(session_id, action)
 
         await asyncio.to_thread(refuse)
 
