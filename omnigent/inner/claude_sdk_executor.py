@@ -126,6 +126,7 @@ from .executor import (
     classify_tool_result,
     describe_exception,
     is_interruption_marker,
+    unterminated_turn_usage_reporter,
     without_tool_history,
 )
 from .native_attachments import framework_notices, unresolved_attachment_marker
@@ -3896,6 +3897,8 @@ class ClaudeSDKExecutor(Executor):
         texts: list[str] = []
         result_text = ""
         call_usage = _SummaryBilling()
+        # Unset when no model is pinned; the CLI reports the one it chose.
+        call_model = model
         try:
             client_state = await self._open_client(
                 sdk,
@@ -3910,14 +3913,17 @@ class ClaudeSDKExecutor(Executor):
             await client.query(request, session_id=key)
             async for message in client.receive_response():
                 if isinstance(message, sdk.AssistantMessage):
+                    call_model = (
+                        concrete_reported_model(getattr(message, "model", None)) or call_model
+                    )
                     texts.extend(
                         block.text for block in message.content if isinstance(block, sdk.TextBlock)
                     )
                 elif isinstance(message, sdk.ResultMessage):
                     # Spent tokens count even when the summary is then rejected.
-                    billing.add(message.usage, model)
-                    call_usage.add(message.usage, model)
-                    _notify_usage_from_dict(model=model, usage=call_usage.merged_into(None))
+                    billing.add(message.usage, call_model)
+                    call_usage.add(message.usage, call_model)
+                    _notify_usage_from_dict(model=call_model, usage=call_usage.merged_into(None))
                     stop_reason = getattr(message, "stop_reason", None)
                     if message.is_error or stop_reason == "max_tokens":
                         raise RuntimeError(
@@ -3936,7 +3942,7 @@ class ClaudeSDKExecutor(Executor):
         await self._check_replay_summary_policy(
             "PHASE_LLM_RESPONSE",
             {
-                "model": model,
+                "model": call_model,
                 "text_preview": summary[:500],
                 "tool_calls_count": 0,
                 "usage": call_usage.merged_into(None) or {},
@@ -5108,12 +5114,21 @@ class ClaudeSDKExecutor(Executor):
         that summarized a restored history.
         """
         billing = _SummaryBilling()
+        billed = False
+        report_unterminated_usage = unterminated_turn_usage_reporter()
         events = self._run_turn_events(messages, tools, system_prompt, config, billing)
-        async with aclosing(events):
-            async for event in events:
-                if isinstance(event, (TurnComplete, TurnCancelled, ExecutorError)):
-                    event.usage = billing.merged_into(event.usage)
-                yield event
+        try:
+            async with aclosing(events):
+                async for event in events:
+                    if isinstance(event, (TurnComplete, TurnCancelled, ExecutorError)):
+                        event.usage = billing.merged_into(event.usage)
+                        billed = True
+                    yield event
+        except BaseException:
+            # Cancelled or abandoned with no terminal event, e.g. by a watchdog.
+            if not billed and billing.usage:
+                report_unterminated_usage(cast(ExecutorUsage, billing.merged_into(None)))
+            raise
 
     async def _run_turn_events(
         self,
@@ -5638,7 +5653,7 @@ class ClaudeSDKExecutor(Executor):
                                         _estimated_replay_tokens(_render_prior_message(message))
                                         for message in compaction.messages
                                     ),
-                                    model=model,
+                                    model=billing.model or model,
                                     compacted_messages=[
                                         _checkpoint_item(message)
                                         for message in compaction.messages

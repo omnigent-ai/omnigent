@@ -10925,12 +10925,13 @@ async def _relay_runner_stream_once(
     heartbeat_seen = False
     try:
         # Every connection reopens this stream, so the runner relearns that inferred
-        # status edges and input-only failures are handled below; an older runner
-        # ignores the parameters.
+        # status edges, input-only failures and restored-history summary evaluations
+        # are handled here; an older runner ignores the parameters.
         async with runner_client.stream(
             "GET",
             f"/v1/sessions/{session_id}/stream"
-            "?accepts_inferred_status=true&accepts_input_only_failures=true",
+            "?accepts_inferred_status=true&accepts_input_only_failures=true"
+            "&accepts_replay_summary_policy=true",
             timeout=_relay_timeout,
         ) as resp:
             resp.raise_for_status()

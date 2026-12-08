@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import contextvars
 import enum
 import json
 import threading
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator, Callable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Protocol, TypeAlias, runtime_checkable
 
@@ -67,6 +68,41 @@ def describe_exception(exc: BaseException) -> str:
     :returns: ``str(exc)`` when non-empty, otherwise ``repr(exc)``.
     """
     return str(exc) or repr(exc)
+
+
+# Receives the usage of a turn that ends without a terminal event, such as one
+# a harness watchdog cancels; set by the harness adapter around ``run_turn``.
+_unterminated_turn_usage_sink: contextvars.ContextVar[Callable[[ExecutorUsage], None] | None] = (
+    contextvars.ContextVar("unterminated_turn_usage_sink", default=None)
+)
+
+
+@contextlib.contextmanager
+def collect_unterminated_turn_usage(sink: Callable[[ExecutorUsage], None]) -> Iterator[None]:
+    """
+    Route reporters from :func:`unterminated_turn_usage_reporter` here to *sink*.
+
+    :param sink: Called with the usage of model calls a turn made before it
+        ended without a terminal event, e.g. ``{"input_tokens": 120}``.
+    """
+    token = _unterminated_turn_usage_sink.set(sink)
+    try:
+        yield
+    finally:
+        _unterminated_turn_usage_sink.reset(token)
+
+
+def unterminated_turn_usage_reporter() -> Callable[[ExecutorUsage], None]:
+    """
+    Return where this turn reports usage if it ends without a terminal event.
+
+    Call it when the turn starts: a generator closed later may run in another
+    turn's context. Outside :func:`collect_unterminated_turn_usage` the
+    reporter discards the usage.
+
+    :returns: A callable taking usage shaped like :attr:`TurnComplete.usage`.
+    """
+    return _unterminated_turn_usage_sink.get() or (lambda _usage: None)
 
 
 @runtime_checkable

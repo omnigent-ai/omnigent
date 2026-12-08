@@ -521,6 +521,9 @@ _server_version: str | None = None
 _server_accepts_inferred_status = False
 # Whether the current server supports input-only settlement; cleared on reconnect.
 _server_accepts_input_only_failures = False
+# Whether the current server keeps a denied restored-history summary from
+# replacing the turn's own reply; cleared on reconnect.
+_server_accepts_replay_summary_policy = False
 # Queued on a session's event stream to make an open stream deliver its held
 # input-only reports; never sent.
 _INPUT_REPORTS_READY: dict[str, object] = {"type": "runner.input_reports_ready"}
@@ -3015,11 +3018,12 @@ def create_runner_app(
         validate_runner_inference_config(envelope.snapshot.inference_config)
 
         global _server_version, _server_accepts_inferred_status
-        global _server_accepts_input_only_failures
+        global _server_accepts_input_only_failures, _server_accepts_replay_summary_policy
         _server_version = envelope.server_version
         set_remote_routing_available(envelope.smart_routing_available)
         _server_accepts_inferred_status = envelope.accepts_inferred_status
         _server_accepts_input_only_failures = envelope.accepts_input_only_failures
+        _server_accepts_replay_summary_policy = envelope.accepts_replay_summary_policy
         if _server_accepts_input_only_failures:
             _wake_input_report_delivery()
         snapshot = envelope.snapshot
@@ -4250,14 +4254,18 @@ def create_runner_app(
         session_id: str,
         accepts_inferred_status: bool = False,
         accepts_input_only_failures: bool = False,
+        accepts_replay_summary_policy: bool = False,
     ) -> StreamingResponse:
         global _server_accepts_inferred_status, _server_accepts_input_only_failures
+        global _server_accepts_replay_summary_policy
         # A reconnecting server reopens every bound session's stream, idle ones included.
         if accepts_inferred_status:
             _server_accepts_inferred_status = True
         if accepts_input_only_failures:
             _server_accepts_input_only_failures = True
             _wake_input_report_delivery()
+        if accepts_replay_summary_policy:
+            _server_accepts_replay_summary_policy = True
 
         async def _event_generator() -> AsyncIterator[bytes]:
             queue = _session_event_queues.get(session_id)
@@ -8140,6 +8148,9 @@ def create_runner_app(
                                                     _resync_turn_state_on_delivery_failure,
                                                     response_id=_response_id,
                                                 ),
+                                                server_accepts_replay_summary=(
+                                                    _server_accepts_replay_summary_policy
+                                                ),
                                             )
                                         )
                                     )
@@ -10181,11 +10192,13 @@ def create_runner_app(
 
     async def _catch_up_scan() -> None:
         global _server_accepts_inferred_status, _server_accepts_input_only_failures
+        global _server_accepts_replay_summary_policy
         invalidate_server_workflow_flag(server_client)
-        # The new connection may reach an older server; it must accept inferred status
-        # and input-only failures anew.
+        # The new connection may reach an older server; it must accept inferred status,
+        # input-only failures and restored-history summary evaluations anew.
         _server_accepts_inferred_status = False
         _server_accepts_input_only_failures = False
+        _server_accepts_replay_summary_policy = False
         recreated_prompts = pending_approvals.notify_server_reconnect()
         if recreated_prompts:
             _logger.info(

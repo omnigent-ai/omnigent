@@ -8325,17 +8325,20 @@ def _make_recovery_fake_sdk(summaries=()):
     """Fake SDK whose clients record construction and queried prompts.
 
     :param summaries: Reply scripts for restored-history summarizer clients, in
-        creation order: a result text, result fields to override, an exception
-        the response stream raises, or an :class:`asyncio.Event` the stream
-        waits on. Other clients, and summarizers past the script, reply
-        ``"recovered"``.
+        creation order: a result text, result fields to override (a ``model``
+        field instead precedes the result with an assistant message from that
+        model), an exception the response stream raises, or an
+        :class:`asyncio.Event` the stream waits on. Other clients, and
+        summarizers past the script, reply ``"recovered"``.
     """
+    from claude_agent_sdk.types import AssistantMessage as SDKAssistantMessage
     from claude_agent_sdk.types import (
         ClaudeAgentOptions as SDKClaudeAgentOptions,
     )
     from claude_agent_sdk.types import HookMatcher as SDKHookMatcher
     from claude_agent_sdk.types import ResultMessage as SDKResultMessage
     from claude_agent_sdk.types import StreamEvent as SDKStreamEvent
+    from claude_agent_sdk.types import TextBlock as SDKTextBlock
 
     from omnigent.inner.claude_sdk_executor import _replay_summary_system_prompt
 
@@ -8357,7 +8360,8 @@ def _make_recovery_fake_sdk(summaries=()):
     )
 
     class _FakeSDK:
-        AssistantMessage = _Sentinel
+        AssistantMessage = SDKAssistantMessage
+        TextBlock = SDKTextBlock
         UserMessage = _Sentinel
         SystemMessage = _Sentinel
         StreamEvent = SDKStreamEvent
@@ -8396,7 +8400,11 @@ def _make_recovery_fake_sdk(summaries=()):
                     yield replace(sdk_result, result=self.reply)
                     return
                 if isinstance(self.reply, dict):
-                    yield replace(sdk_result, **self.reply)
+                    fields = dict(self.reply)
+                    model = fields.pop("model", None)
+                    if model is not None:
+                        yield SDKAssistantMessage(content=[], model=model)
+                    yield replace(sdk_result, **fields)
                     return
                 yield sdk_result
 
@@ -8700,6 +8708,25 @@ async def test_restored_history_over_budget_is_summarized_before_the_first_turn(
     [[rebuilt_prompt]] = [client.prompts for client in rebuilt_sdk.turn_clients]
     assert "BLUEHERON; turns 1-2 read." in rebuilt_prompt and "turn-3" in rebuilt_prompt
 
+    # Once later history outgrows the replay again, the checkpoint is summarized with it.
+    grown_sdk = _make_recovery_fake_sdk()
+    grown = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=4_200)
+    grown_history = _translate_input_to_messages(
+        [
+            *completed.compacted_messages,
+            *({"type": "message", **message} for message in _long_prior_messages()),
+            {"type": "message", "role": "user", "content": "Code name, again?"},
+        ],
+        include_tool_history=True,
+    )
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=grown_sdk):
+        grown_events = [event async for event in grown.run_turn(grown_history, [], "")]
+    [regrown] = [event for event in grown_events if isinstance(event, CompactionComplete)]
+    assert "BLUEHERON; turns 1-2 read." in grown_sdk.summarizers[0].prompts[0]
+    [[grown_prompt]] = [client.prompts for client in grown_sdk.turn_clients]
+    assert regrown.summary in grown_prompt and "omitted" not in grown_prompt
+    assert "BLUEHERON; turns 1-2 read." not in grown_prompt
+
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
@@ -8884,14 +8911,28 @@ async def test_summary_that_still_overflows_the_replay_is_summarized_again(round
 
 
 @pytest.mark.asyncio
-async def test_cold_compact_command_summarizes_the_whole_restored_history() -> None:
+@pytest.mark.parametrize("pinned_model", ["claude-sonnet-4-5", None])
+async def test_cold_compact_command_summarizes_the_whole_restored_history(pinned_model) -> None:
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
     from omnigent.inner.executor import CompactionComplete
 
     fake_sdk = _make_recovery_fake_sdk(
-        [{"result": "Everything so far.", "usage": {"input_tokens": 400, "output_tokens": 30}}]
+        [
+            {
+                "result": "Everything so far.",
+                "usage": {"input_tokens": 400, "output_tokens": 30},
+                "model": "claude-opus-4-8",
+            }
+        ]
     )
-    executor = ClaudeSDKExecutor(model="claude-sonnet-4-5")
+    executor = ClaudeSDKExecutor(model=pinned_model)
+    evaluated = []
+
+    async def allow(phase, data):
+        evaluated.append((phase, data))
+        return SimpleNamespace(action="POLICY_ACTION_ALLOW", reason=None)
+
+    executor._policy_evaluator = allow
     fact = base64.b64encode(b"Deploy key is OSPREY-42.").decode()
     messages = [
         {
@@ -8919,13 +8960,17 @@ async def test_cold_compact_command_summarizes_the_whole_restored_history() -> N
     [turn_client] = fake_sdk.turn_clients
     assert turn_client.prompts == [] and turn_client.disconnected
     assert executor._clients == {}
-    # The summarizer is the only model call, so the turn bills it and measures no window.
+    # The summarizer is the only model call, so the turn bills it, on the model the CLI
+    # reported, and measures no window.
     assert events[-1].usage == {
         "input_tokens": 400,
         "output_tokens": 30,
         "total_tokens": 430,
-        "model": "claude-sonnet-4-5",
+        "model": "claude-opus-4-8",
     }
+    assert completed.model == "claude-opus-4-8"
+    [summary_response] = [data for phase, data in evaluated if phase == "PHASE_LLM_RESPONSE"]
+    assert summary_response["model"] == "claude-opus-4-8"
 
 
 @pytest.mark.asyncio
@@ -8996,6 +9041,55 @@ async def test_interrupt_stops_a_restored_history_summary(stop) -> None:
     assert len(fake_sdk.summarizers) <= 1 and len(fake_sdk.turn_clients) == 1
     assert fake_sdk.turn_clients[0].prompts == []
     await executor.close()
+
+
+@pytest.mark.asyncio
+async def test_watchdog_failure_bills_the_summary_chunks_already_made(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A summary the harness watchdog fails still bills its completed requests."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.runtime.harnesses import _scaffold
+    from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
+    from omnigent.runtime.harnesses._scaffold import TurnContext
+    from omnigent.server.schemas import CreateResponseRequest
+
+    monkeypatch.setattr(_scaffold, "_TURN_IDLE_TIMEOUT_S", 0.5)
+    # The second summary request never answers.
+    fake_sdk = _make_recovery_fake_sdk(
+        [{"result": "a", "usage": {"input_tokens": 120, "output_tokens": 9}}, asyncio.Event()]
+    )
+    executor = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=4_200)
+
+    async def allow(phase, data):
+        return SimpleNamespace(action="POLICY_ACTION_ALLOW", reason=None)
+
+    executor._policy_evaluator = allow
+    adapter = ExecutorAdapter(executor_factory=lambda: executor)
+    ctx = TurnContext("resp_watchdog", asyncio.Queue(), asyncio.Event())
+    request = CreateResponseRequest(
+        model="test-agent",
+        input=[
+            {"type": "message", **message}
+            for message in [*_long_prior_messages(), {"role": "user", "content": "What next?"}]
+        ],
+    )
+    try:
+        with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+            run_task = asyncio.create_task(adapter._guarded_run_turn(request, ctx))
+            with pytest.raises(RuntimeError, match="idle watchdog"):
+                await asyncio.wait_for(asyncio.shield(run_task), timeout=10)
+        terminal = await adapter._build_terminal_event(
+            ctx, model="test-agent", run_task=run_task, sequence=1
+        )
+    finally:
+        await adapter.on_shutdown()
+
+    assert len(fake_sdk.summarizers) == 2 and fake_sdk.turn_clients[0].prompts == []
+    assert terminal.type == "response.failed"
+    usage = terminal.response.usage
+    assert (usage.input_tokens, usage.output_tokens) == (120, 9)
+    assert usage.model == "claude-sonnet-4-5"
 
 
 @pytest.mark.asyncio

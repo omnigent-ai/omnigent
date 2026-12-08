@@ -123,6 +123,59 @@ async def test_success_deny_verdict_passed_through() -> None:
     assert verdict["reason"] == "blocked"
 
 
+class _LegacyDenyingServerClient:
+    """A server predating side calls: any LLM_RESPONSE deny marks the turn's reply denied."""
+
+    def __init__(self) -> None:
+        self.evaluated: list[dict[str, Any]] = []
+        self.reply_marked_denied = False
+
+    async def post(self, _url: str, *, json: dict[str, Any], timeout: float) -> httpx.Response:
+        self.evaluated.append(json["event"])
+        if json["event"]["type"] == "PHASE_LLM_RESPONSE":
+            self.reply_marked_denied = True
+        return httpx.Response(200, json={"result": "POLICY_ACTION_DENY", "reason": "secret"})
+
+
+@pytest.mark.parametrize("phase", ["PHASE_LLM_REQUEST", "PHASE_LLM_RESPONSE"])
+@pytest.mark.parametrize("server_accepts", [False, True], ids=["older-server", "current-server"])
+async def test_replay_summary_evaluations_reach_only_servers_that_accept_them(
+    phase: str, server_accepts: bool
+) -> None:
+    """A summary denied on an older server would replace the turn's own reply."""
+    server = _LegacyDenyingServerClient()
+    harness = _CapturingHarnessClient()
+    await _evaluate_policy_via_omnigent(
+        server_client=server,  # type: ignore[arg-type]
+        harness_client=harness,  # type: ignore[arg-type]
+        conversation_id="conv_test",
+        evaluation_id="poleval_test",
+        phase=phase,
+        data={"text_preview": "summary", "replay_summary": True},
+        server_accepts_replay_summary=server_accepts,
+    )
+    [verdict] = harness.posted
+    # Either way the harness drops the summary and trims, as before summaries existed.
+    assert verdict["action"] == "POLICY_ACTION_DENY"
+    if server_accepts:
+        assert [event["type"] for event in server.evaluated] == [phase]
+    else:
+        assert server.evaluated == [] and not server.reply_marked_denied
+        assert "restored-history summaries" in verdict["reason"]
+
+    # The turn's own evaluations still reach an older server.
+    ordinary = _LegacyDenyingServerClient()
+    await _evaluate_policy_via_omnigent(
+        server_client=ordinary,  # type: ignore[arg-type]
+        harness_client=harness,  # type: ignore[arg-type]
+        conversation_id="conv_test",
+        evaluation_id="poleval_turn",
+        phase=phase,
+        data={"text_preview": "reply"},
+    )
+    assert [event["type"] for event in ordinary.evaluated] == [phase]
+
+
 # ── ExecutorAdapter._stable_policy_evaluator fail-closed ──────────────────
 
 
