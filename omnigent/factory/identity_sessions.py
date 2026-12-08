@@ -444,6 +444,8 @@ async def _start_identity_session(
         return None
 
     async def ready_joined_role(started: RoleSessionReply) -> RoleSessionReply:
+        from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
+
         ready = await _ready_role_session(factory, project.id, snapshot.id, started)
         if (
             not isinstance(request.app.state.role_sessions, HttpRoleSessions)
@@ -452,7 +454,7 @@ async def _start_identity_session(
             session = await asyncio.to_thread(
                 factory._sessions.get_conversation,
                 ready.session_id,
-                label_keys=ROLE_LIFECYCLE_LABEL_KEYS,
+                label_keys=(*ROLE_LIFECYCLE_LABEL_KEYS, REQUESTED_HOST_ID_LABEL_KEY),
             )
             if session is not None and session.host_id is not None:
                 from omnigent.planes.inprocess import ensure_role_session_runner

@@ -635,6 +635,10 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
             host_id = _online_host(remote, monkeypatch)
         store = SqlAlchemyConversationStore(db_uri)
         store.set_host_id(session_id, host_id, workspace="/work/p")
+        if state == "placed-lead-managed-offline":
+            from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
+
+            store.set_labels(session_id, {REQUESTED_HOST_ID_LABEL_KEY: host_id})
         remote_role = remote is not app
         if remote_role:
             store.set_runner_id(session_id, "remote-lead-runner")
@@ -673,9 +677,15 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         )
         assert remote.state.tunnel_registry.get(session.runner_id) is not None
         if state == "placed-lead-managed-offline":
+            from omnigent.onboarding.sandboxes.base import render_host_config_write_command
+
             assert hosts.is_online(host_id)
             assert hosts.get_host(host_id).sandbox_id != "sb-stopped-role"
             assert session.host_id == host_id
+            assert (
+                render_host_config_write_command({"host": {"slice_key_enabled": True}})
+                in launcher.commands
+            )
         assert identities.get_identity(project_id, identity_id).active_session_id == session_id
         return
     if state.startswith("deadline-"):
@@ -3464,17 +3474,33 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
 
 def _online_host(app: FastAPI, monkeypatch: pytest.MonkeyPatch) -> str:
     """A host of Alice's that answers workspace checks and launches."""
-    from omnigent.host.frames import HostRunnerStatusFrame, decode_host_frame
-    from tests.server.helpers import register_test_runner
     from tests.server.integration.test_session_orchestration import _answer_workspace_and_launch
     from tests.server.integration.test_sessions_permissions import _register_online_host
 
     host_id = uuid.uuid4().hex
     _register_online_host(app, host_id, ALICE)
+    from omnigent.host.frames import (
+        HostModelOptionsFrame,
+        HostRunnerStatusFrame,
+        HostStatFrame,
+        decode_host_frame,
+    )
+    from tests.server.helpers import register_test_runner
 
     def answer(connection, payload):
         frame = decode_host_frame(payload)
-        if isinstance(frame, HostRunnerStatusFrame):
+        if isinstance(frame, HostStatFrame) and frame.path == "~":
+            connection.pending_stats[frame.request_id].set_result(
+                {
+                    "status": "ok",
+                    "exists": True,
+                    "type": "directory",
+                    "canonical_path": "/home/alice",
+                }
+            )
+        elif isinstance(frame, HostModelOptionsFrame):
+            connection.pending_model_options[frame.request_id].set_result({"models": []})
+        elif isinstance(frame, HostRunnerStatusFrame):
             register_test_runner(app, frame.runner_id, owner=ALICE)
             connection.pending_runner_status[frame.request_id].set_result({"status": "alive"})
         else:
