@@ -6906,7 +6906,7 @@ async def test_context_tokens_uses_last_call_not_cumulative_on_multi_iteration_t
 
 
 def _scripted_usage_sdk(turn_scripts: list[list[object]]):
-    """Real SDK message types whose client replays one script per turn."""
+    """Real SDK message types whose client replays one script per turn; exceptions are raised."""
     from claude_agent_sdk import types as sdk_types
 
     class _FakeSDK(_sdk_types()):
@@ -6924,6 +6924,8 @@ def _scripted_usage_sdk(turn_scripts: list[list[object]]):
         class ClaudeSDKClient(_SDKClient):
             async def receive_response(self):
                 for message in turn_scripts.pop(0):
+                    if isinstance(message, BaseException):
+                        raise message
                     yield message
 
     return _FakeSDK
@@ -7314,6 +7316,7 @@ async def test_assistant_message_model_flows_to_turn_usage(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("turn_fails", [False, True], ids=["completed", "failed"])
 @pytest.mark.parametrize(
     ("model", "declared_window", "model_override", "expected_window"),
     [
@@ -7325,45 +7328,28 @@ async def test_assistant_message_model_flows_to_turn_usage(
     ],
 )
 async def test_turn_usage_reports_the_configured_context_window(
-    model, declared_window, model_override, expected_window, monkeypatch
+    model, declared_window, model_override, expected_window, turn_fails, monkeypatch
 ) -> None:
     """Usage carries the window the session configures, which the CLI's model report drops."""
-    from claude_agent_sdk.types import ClaudeAgentOptions as SDKClaudeAgentOptions
-    from claude_agent_sdk.types import ResultMessage as SDKResultMessage
-    from claude_agent_sdk.types import StreamEvent as SDKStreamEvent
+    from claude_agent_sdk.types import AssistantMessage, TextBlock
 
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import ExecutorError
 
     monkeypatch.delenv("AP_CONTEXT_WINDOW_OVERRIDE", raising=False)
-
-    class _AsstMsg:
-        def __init__(self) -> None:
-            self.content: list[object] = []
-            self.model = "claude-sonnet-4-5"
-
-    class _FakeSDK(_sdk_types()):
-        AssistantMessage = _AsstMsg
-        StreamEvent = SDKStreamEvent
-        ResultMessage = SDKResultMessage
-        ClaudeAgentOptions = SDKClaudeAgentOptions
-
-        class ClaudeSDKClient(_SDKClient):
-            async def receive_response(self):  # type: ignore[no-untyped-def]
-                yield _AsstMsg()
-                yield SDKResultMessage(
-                    subtype="result",
-                    session_id="s1",
-                    result="hi",
-                    total_cost_usd=0.0,
-                    duration_ms=1,
-                    duration_api_ms=1,
-                    is_error=False,
-                    num_turns=1,
-                    usage={"input_tokens": 100, "output_tokens": 50},
-                )
+    call_usage = {"input_tokens": 100, "output_tokens": 50}
+    script = [
+        AssistantMessage(
+            content=[TextBlock(text="hi")], model="claude-sonnet-4-5", usage=call_usage
+        ),
+        RuntimeError("stream lost") if turn_fails else _sdk_result(call_usage, num_turns=1),
+    ]
 
     executor = ClaudeSDKExecutor(model=model, context_window=declared_window)
-    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=_FakeSDK):
+    with patch(
+        "omnigent.inner.claude_sdk_executor._ensure_sdk",
+        return_value=_scripted_usage_sdk([script]),
+    ):
         events = [
             e
             async for e in executor.run_turn(
@@ -7371,7 +7357,8 @@ async def test_turn_usage_reports_the_configured_context_window(
             )
         ]
 
-    turn = next(e for e in events if isinstance(e, TurnComplete))
+    terminal_type = ExecutorError if turn_fails else TurnComplete
+    turn = next(e for e in events if isinstance(e, terminal_type))
     assert turn.usage is not None
     assert turn.usage["model"] == "claude-sonnet-4-5"
     assert turn.usage.get("context_window") == expected_window

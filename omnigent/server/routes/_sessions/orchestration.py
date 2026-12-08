@@ -11590,13 +11590,8 @@ async def _relay_runner_stream_once(
                         _context_labels: dict[str, str] = {}
                         if evt_type == "response.completed":
                             # Persist the context-window indicator labels for an
-                            # in-process turn (claude-sdk / openai-agents / pi):
-                            # numerator from usage.context_tokens, denominator
-                            # from usage.context_window or the observed model's
-                            # window. The model fallback is the only path that
-                            # gives a model-unpinned claude-sdk session a context
-                            # ring — it has no spec model to size the window
-                            # from — and mirrors the labels the native
+                            # in-process turn (claude-sdk / openai-agents / pi),
+                            # mirroring the labels the native
                             # external_session_usage path writes. Empty (a no-op)
                             # for a turn without context_tokens, so native
                             # terminal harnesses (which post their own usage) are

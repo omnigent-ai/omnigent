@@ -740,6 +740,22 @@ def _configured_context_window(
     return _resolve_replay_context_window(declared_window, model, model_override)
 
 
+def _with_context_window(
+    usage: dict[str, Any] | None,  # type: ignore[explicit-any]
+    context_window: int | None,
+) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+    """
+    Stamp a turn's usage with the configured context window.
+
+    :param usage: The turn's usage dict, or ``None`` when nothing was observed.
+    :param context_window: The window from :func:`_configured_context_window`.
+    :returns: ``usage``, carrying ``context_window`` when both are known.
+    """
+    if usage is not None and context_window is not None:
+        usage["context_window"] = context_window
+    return usage
+
+
 def _render_prior_message(message: Message) -> list[_JsonObject]:
     """
     Render one prior message as role-labelled blocks for the history replay.
@@ -5099,9 +5115,12 @@ class ClaudeSDKExecutor(Executor):
                     f"CLI stderr:\n{stderr_text}\n"
                     f"CLI system diagnostics:\n{diagnostics_text}"
                 ),
-                usage=turn_usage
-                if turn_usage is not None
-                else _usage_from_observed_call(last_call_usage, observed_model or model),
+                usage=_with_context_window(
+                    turn_usage
+                    if turn_usage is not None
+                    else _usage_from_observed_call(last_call_usage, observed_model or model),
+                    configured_window,
+                ),
                 runtime_connection=runtime_connection,
                 preserve_session=self._has_replacement_client(session_key, client),
             )
@@ -5122,8 +5141,7 @@ class ClaudeSDKExecutor(Executor):
         # it runs.
         if turn_usage is None:
             turn_usage = _usage_from_observed_call(last_call_usage, observed_model or model)
-        if turn_usage is not None and configured_window is not None:
-            turn_usage["context_window"] = configured_window
+        turn_usage = _with_context_window(turn_usage, configured_window)
         if client_state is not None and (turn_usage is not None or compaction_occurred):
             # Compaction makes an older reading stale.
             client_state.last_context_tokens = (
