@@ -10,8 +10,10 @@ approver (the owner, plus the project's ``product_approvers`` config) has added
 from __future__ import annotations
 
 import re
+from collections.abc import Collection
 from typing import Any
 
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.board_readers import BOARD_READERS_CONFIG_KEY
 from omnigent.server.reviewer_identities import REVIEWER_IDENTITIES_CONFIG_KEY
 
@@ -256,6 +258,26 @@ def risk_ok_refusal(project: Any) -> str:
     return f"Only the project owner or a product approver can add `{RISK_OK_LABEL}`" + (
         f": {', '.join(givers)}" if givers else ""
     )
+
+
+def refuse_sign_offs_not_theirs(
+    project: Any, user_id: str | None, changed: Collection[str]
+) -> None:
+    """Refuse the sign-offs in *changed* that *user_id* may not give or remove on *project*.
+
+    ``product-ok`` is a product approver's, ``risk-ok`` the owner's or a product approver's, and
+    ``owner-ok`` the owner's alone. Other labels in *changed* are left to the caller.
+
+    :raises OmnigentError: ``FORBIDDEN`` for the first sign-off that isn't theirs.
+    """
+    if PRODUCT_OK_LABEL in changed and user_id not in product_approvers(project):
+        raise OmnigentError(approver_refusal(project), code=ErrorCode.FORBIDDEN)
+    if RISK_OK_LABEL in changed and user_id not in risk_ok_givers(project):
+        raise OmnigentError(risk_ok_refusal(project), code=ErrorCode.FORBIDDEN)
+    if OWNER_OK_LABEL in changed and project.user_id != user_id:
+        raise OmnigentError(
+            f"Only the project owner can set `{OWNER_OK_LABEL}`", code=ErrorCode.FORBIDDEN
+        )
 
 
 def pending_sign_off_approvers(

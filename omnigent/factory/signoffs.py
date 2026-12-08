@@ -2,9 +2,10 @@
 
 A sign-off is a label that lets a ticket go ahead:
 
-- ``product-ok``, ``risk-ok`` and ``push-ok``: a person, never an agent, with
-  Manager access or more;
-- ``owner-ok``: the project's owner in person, naming the commit it accepts;
+- ``product-ok``, ``risk-ok`` and ``push-ok``: a person with Manager access or more,
+  or their own Otto for them, never another agent;
+- ``owner-ok``: the project's owner in person or by their own Otto, naming the commit
+  it accepts;
 - ``approved``: the owner in person, or the session of the identity the owner chose
   as the project's reviewer, naming the commit reviewed.
 
@@ -102,6 +103,9 @@ def given_sign_offs(
     old, new = label_values(before), label_values(after)
     given = [key for key in SIGN_OFFS if key in new and new[key] != old.get(key)]
     person = caller.source_session_id is None
+    # The person's own Otto gives their sign-offs at their level; it is still an agent for
+    # risk, kind and approved.
+    signer = person or caller.assistant
     manager = person and caller.level >= LEVEL_MANAGE
     # The project's own agents act for the owner, so their sessions run at its level.
     reviewer = from_reviewer and caller.is_owner
@@ -117,11 +121,11 @@ def given_sign_offs(
         )
     for key in given:
         if key in MANAGER_SIGN_OFFS:
-            if not person:
+            if not signer:
                 raise _forbidden(f"Only a person can add {key}, not an agent")
             if caller.level < LEVEL_MANAGE:
                 raise _forbidden(f"Only the project owner or a Manager can add {key}")
-        elif key == OWNER_OK_LABEL and not (caller.is_owner and person):
+        elif key == OWNER_OK_LABEL and not (caller.is_owner and signer):
             raise _forbidden(f"Only the project owner, in person, can add {key}")
         elif key == APPROVED_LABEL and not ((caller.is_owner and person) or reviewer):
             raise _forbidden(f"Only the project owner or its reviewer can set {key}")

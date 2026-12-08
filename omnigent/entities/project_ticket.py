@@ -719,6 +719,8 @@ class TicketActor:
     agent_id: str | None = None
     # A person's request: the app it came from, recorded on the sign-offs it gives.
     client: SignOffClient | None = None
+    # The person's own verified Otto session, giving their sign-offs for them.
+    assistant: bool = False
 
 
 class ImportPullRequest(BaseModel):

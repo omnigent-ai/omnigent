@@ -68,7 +68,13 @@ async def test_each_sign_off_records_its_app_and_the_audit_flags_unknown_ones(
     ]
 
     audit = (await project_client.get(f"{base}/sign-offs")).json()
-    assert audit["counts"] == {"board": 1, "cli": 1, "unknown": 1, "not_recorded": 0}
+    assert audit["counts"] == {
+        "board": 1,
+        "cli": 1,
+        "unknown": 1,
+        "assistant": 0,
+        "not_recorded": 0,
+    }
     assert [entry["labels"] for entry in audit["data"]] == [
         ["owner-ok"],
         ["approved"],

@@ -65,6 +65,7 @@ from omnigent.server.product_approval import (
     risk_ok_givers,
 )
 from omnigent.server.reviewer_identities import approving_persona_ids
+from omnigent.telemetry.surface import ASSISTANT_SIGN_OFF_CLIENT
 
 _logger = logging.getLogger(__name__)
 
@@ -645,24 +646,27 @@ class LandingQueue:
         )
 
     @staticmethod
-    def _may_give_risk_ok(project: Any, event: dict[str, Any] | None) -> bool:
-        """A person's own edit, by the owner or a product approver."""
+    def _signed_by(event: dict[str, Any] | None, key: str, people: Any) -> bool:
+        """Whether *event* gave sign-off *key* as one of *people*: in person, or by their
+        own Otto, whose sign-off the server records with the ``assistant`` client."""
+        if event is None or event.get("user_id") not in people:
+            return False
+        if event.get("session_id") is None and event.get("agent_id") is None:
+            return True
+        record = (event.get("payload") or {}).get("sign_off")
         return (
-            event is not None
-            and event.get("session_id") is None
-            and event.get("agent_id") is None
-            and event.get("user_id") in risk_ok_givers(project)
+            isinstance(record, dict)
+            and record.get("client") == ASSISTANT_SIGN_OFF_CLIENT
+            and key in (record.get("labels") or [])
         )
 
-    @staticmethod
-    def _is_product_approver(project: Any, event: dict[str, Any] | None) -> bool:
-        """A person's own edit, by someone on the project's product-approver list."""
-        return (
-            event is not None
-            and event.get("session_id") is None
-            and event.get("agent_id") is None
-            and event.get("user_id") in product_approvers(project)
-        )
+    def _may_give_risk_ok(self, project: Any, event: dict[str, Any] | None) -> bool:
+        """The owner's or a product approver's own sign-off."""
+        return self._signed_by(event, RISK_OK_LABEL, risk_ok_givers(project))
+
+    def _is_product_approver(self, project: Any, event: dict[str, Any] | None) -> bool:
+        """The own sign-off of someone on the project's product-approver list."""
+        return self._signed_by(event, PRODUCT_OK_LABEL, product_approvers(project))
 
     async def _trust(self, project: Any, event: dict[str, Any]) -> tuple[bool, bool]:
         """Whether *event* is the owner's or a reviewer's, and whether it is a reviewer's.
@@ -735,8 +739,8 @@ class LandingQueue:
                 )
         if is_outside_requester(ticket.get("requested_by")):
             owner_ok = setters.get((OWNER_OK_LABEL, sha), [])
-            if labels.get(OWNER_OK_LABEL) != sha or not self._is_owner(
-                project, owner_ok[0] if owner_ok else None
+            if labels.get(OWNER_OK_LABEL) != sha or not self._signed_by(
+                owner_ok[0] if owner_ok else None, OWNER_OK_LABEL, {project.user_id}
             ):
                 raise refuse(
                     f"This change came from an outside pull request "

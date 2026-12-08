@@ -1933,6 +1933,8 @@ def _publish_elicitation_resolved_to_ancestors(
     elicitation_id: str,
     action: str | None = None,
     reason: str | None = None,
+    *,
+    answered_by: str | None = None,
 ) -> None:
     """
     Mirror an elicitation-resolved event into each ancestor stream.
@@ -1946,6 +1948,8 @@ def _publish_elicitation_resolved_to_ancestors(
         mirrors; see :func:`_publish_elicitation_resolved`.
     :param reason: Optional no-verdict reason carried through to the
         mirrors; see :func:`_publish_elicitation_resolved`.
+    :param answered_by: Who answered for the person, carried through to the
+        mirrors; see :func:`_publish_elicitation_resolved`.
     """
     ancestor_ids = _ancestor_session_ids(conv_store, session_id)
     with _ancestor_elicitation_mirror_lock:
@@ -1953,7 +1957,7 @@ def _publish_elicitation_resolved_to_ancestors(
             return  # The child re-asked under this id; its request mirror owns the card.
         for ancestor_id in ancestor_ids:
             _publish_elicitation_resolved(
-                ancestor_id, elicitation_id, action=action, reason=reason
+                ancestor_id, elicitation_id, action=action, reason=reason, answered_by=answered_by
             )
 
 
@@ -3797,6 +3801,8 @@ def _publish_elicitation_resolved(
     elicitation_id: str,
     action: str | None = None,
     reason: str | None = None,
+    *,
+    answered_by: str | None = None,
 ) -> None:
     """
     Universal "approval done" signal — single publish drives both
@@ -3818,6 +3824,8 @@ def _publish_elicitation_resolved(
         it. Omitted when unknown, not a recognised reason, or when a
         verdict is present — a verdict and a no-verdict reason are
         mutually exclusive on the wire.
+    :param answered_by: ``"assistant"`` when the person's own Otto gave the
+        verdict for them. Omitted otherwise, and without a verdict.
     """
     payload: dict[str, Any] = {
         "type": "response.elicitation_resolved",
@@ -3825,6 +3833,8 @@ def _publish_elicitation_resolved(
     }
     if action in _VALID_ELICITATION_ACTIONS:
         payload["action"] = action
+        if answered_by == "assistant":
+            payload["answered_by"] = answered_by
     elif reason in _VALID_ELICITATION_RESOLVED_REASONS:
         payload["reason"] = reason
     session_stream.publish(session_id, payload)

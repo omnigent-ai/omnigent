@@ -177,6 +177,9 @@ def test_a_card_is_built_for_each_gated_tool_and_for_no_other() -> None:
         "assistant_ticket_update",
         "assistant_role_session_open",
         "assistant_sessions_archive",
+        "assistant_sign_off",
+        "assistant_answer_prompt",
+        "assistant_mandate_proposal",
     }
     assert assistant_card_extras(None, "assistant_flag", {"reason": "x"}) is None
     assert assistant_card_extras(None, "sys_session_list", {}) is None

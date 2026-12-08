@@ -1,4 +1,5 @@
-"""Otto's reads of the workspace: the overview, and one project's board, tickets, team and files.
+"""Otto's reads of the workspace: the overview, and one project's board, tickets, team, files and
+mandate.
 
 A person reads a project they own or that is shared with them, under the same rules their own
 reads use. A project where Factory runs is read through Factory's services with the person's
@@ -14,6 +15,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from omnigent.entities import Project
+from omnigent.entities.mandate_sections import proposal_is_stale, proposal_target
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import files as factory_files
 from omnigent.factory import identities as factory_identities
@@ -41,7 +43,7 @@ OVERVIEW_PROJECTS_MAX = 50
 OVERVIEW_SESSION_SCAN = 200
 OVERVIEW_RUNNING_LISTED = 5
 RUNNING_STATUSES = frozenset({"running", "waiting"})
-PROJECT_VIEWS = ("board", "tickets", "ticket", "team", "files")
+PROJECT_VIEWS = ("board", "tickets", "ticket", "team", "files", "mandate")
 PAGE_DEFAULT = 10
 PAGE_MAX = 25
 #: Longest text kept from one field; a longer description is cut with an ellipsis.
@@ -174,10 +176,34 @@ def _clip_strings(value: Any) -> Any:
     return value
 
 
-def fenced_read(payload: Any, source: str = DATA_SOURCE) -> str:
-    """The payload as JSON inside an untrusted-data fence, cut at :data:`READ_MAX_CHARS`."""
-    text = json.dumps(_clip_strings(payload), default=str, sort_keys=True)
+def fenced_read(payload: Any, source: str = DATA_SOURCE, *, clip: bool = True) -> str:
+    """The payload as JSON inside an untrusted-data fence, cut at :data:`READ_MAX_CHARS`.
+
+    :param clip: Cut each field at :data:`FIELD_MAX_CHARS`; a mandate is read whole.
+    """
+    text = json.dumps(_clip_strings(payload) if clip else payload, default=str, sort_keys=True)
     return fenced_data(DATA_LABEL, source, text, max_chars=READ_MAX_CHARS)
+
+
+def _mandate_view(read: ReadProject) -> dict[str, Any]:
+    """The project's mandate, and in a project the person owns its pending proposals."""
+    mandate = read.project.mandate or ""
+    data: dict[str, Any] = {"mandate": mandate}
+    if read.owned:
+        data["proposals"] = [
+            {
+                "id": proposal.id,
+                "text": proposal.text,
+                "mode": proposal.mode,
+                "section": proposal.section,
+                "replaces": proposal_target(mandate, proposal),
+                "stale": proposal_is_stale(mandate, proposal),
+                "from_session_id": proposal.session_id,
+                "created_at": proposal.created_at,
+            }
+            for proposal in read.project.mandate_proposals
+        ]
+    return data
 
 
 def _feature_open_tickets(
@@ -421,7 +447,8 @@ def project_view(
     cursor: str | None = None,
     limit: int = PAGE_DEFAULT,
 ) -> dict[str, Any]:
-    """One view of the project: its ``board``, ``tickets``, a ``ticket``, ``team`` or ``files``.
+    """One view of the project: its ``board``, ``tickets``, a ``ticket``, ``team``, ``files`` or
+    ``mandate``.
 
     :raises OmnigentError: ``INVALID_INPUT`` for an unknown view, or a ``ticket`` view with no
         ticket ID.
@@ -432,6 +459,13 @@ def project_view(
         )
     if view == "ticket" and not ticket_id:
         raise OmnigentError("The ticket view needs ticket_id", code=ErrorCode.INVALID_INPUT)
+    if view == "mandate":
+        return {
+            "object": "assistant.project",
+            "view": view,
+            "project": read.summary(),
+            "content": fenced_read({"view": view, **_mandate_view(read)}, clip=False),
+        }
     if read.factory_caller is not None and factory is not None:
         data = _factory_view(
             read,

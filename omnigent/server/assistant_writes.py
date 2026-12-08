@@ -564,7 +564,7 @@ async def archive_owned_sessions(
     if normalize_uuid(source_session_id) in {normalize_uuid(item) for item in targets}:
         raise OmnigentError("Otto can't archive its own session", code=ErrorCode.FORBIDDEN)
     await asyncio.to_thread(
-        _refuse_unowned_sessions,
+        refuse_unowned_sessions,
         targets,
         user_id=user_id,
         conversation_store=conversation_store,
@@ -599,7 +599,7 @@ async def archive_owned_sessions(
     }
 
 
-def _refuse_unowned_sessions(
+def refuse_unowned_sessions(
     session_ids: list[str],
     *,
     user_id: str | None,

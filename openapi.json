@@ -796,6 +796,47 @@
         "title": "AnsweringRoleBody",
         "type": "object"
       },
+      "AssistantMandateProposal": {
+        "additionalProperties": false,
+        "description": "The arguments of `assistant_mandate_proposal`: accept or dismiss one pending proposal.",
+        "properties": {
+          "accept": {
+            "title": "Accept",
+            "type": "boolean"
+          },
+          "project": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Project",
+            "type": "string"
+          },
+          "proposal_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Proposal Id",
+            "type": "string"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By"
+          }
+        },
+        "required": [
+          "project",
+          "proposal_id",
+          "accept"
+        ],
+        "title": "AssistantMandateProposal",
+        "type": "object"
+      },
       "AssistantProjectCreate": {
         "additionalProperties": false,
         "description": "The arguments of `assistant_project_create`. `requested_by` is card text only.",
@@ -823,6 +864,51 @@
           "name"
         ],
         "title": "AssistantProjectCreate",
+        "type": "object"
+      },
+      "AssistantPromptAnswer": {
+        "additionalProperties": false,
+        "description": "The arguments of `assistant_answer_prompt`: approve or decline one approval prompt.",
+        "properties": {
+          "answer": {
+            "enum": [
+              "accept",
+              "decline"
+            ],
+            "title": "Answer",
+            "type": "string"
+          },
+          "elicitation_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Elicitation Id",
+            "type": "string"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By"
+          },
+          "session_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "elicitation_id",
+          "answer"
+        ],
+        "title": "AssistantPromptAnswer",
         "type": "object"
       },
       "AssistantRoleSessionOpen": {
@@ -961,6 +1047,66 @@
           "session_ids"
         ],
         "title": "AssistantSessionsArchive",
+        "type": "object"
+      },
+      "AssistantSignOff": {
+        "additionalProperties": false,
+        "description": "The arguments of `assistant_sign_off`: give or withdraw one sign-off on one ticket.",
+        "properties": {
+          "label": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Label",
+            "type": "string"
+          },
+          "project": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Project",
+            "type": "string"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By"
+          },
+          "ticket_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Ticket Id",
+            "type": "string"
+          },
+          "value": {
+            "anyOf": [
+              {
+                "maxLength": 256,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Value"
+          },
+          "withdraw": {
+            "default": false,
+            "title": "Withdraw",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "project",
+          "ticket_id",
+          "label"
+        ],
+        "title": "AssistantSignOff",
         "type": "object"
       },
       "AssistantStatus": {
@@ -3900,6 +4046,20 @@
             "default": null,
             "description": "Optional MCP verdict recorded when the resolution carried a human decision (`\"accept\"` / `\"decline\"` / `\"cancel\"`). `None` for resolutions without a verdict \u2014 timeout, severed wait, or a runner that predates verdict carriage \u2014 so consumers can say \"no verdict was recorded\" rather than guessing one.",
             "title": "Action"
+          },
+          "answered_by": {
+            "anyOf": [
+              {
+                "const": "assistant",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "`\"assistant\"` when the person's own Otto gave the verdict for them; `None` for the person's own answer.",
+            "title": "Answered By"
           },
           "elicitation_id": {
             "description": "Correlation id of the elicitation being cleared, e.g. `\"elicit_abc123\"`. Must match the id of a prior `ElicitationRequestEvent`.",
@@ -24786,6 +24946,49 @@
         ]
       }
     },
+    "/v1/assistant/agent/mandate-proposals": {
+      "post": {
+        "operationId": "agent_mandate_proposal_v1_assistant_agent_mandate_proposals_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssistantMandateProposal"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Agent Mandate Proposal V1 Assistant Agent Mandate Proposals Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Agent Mandate Proposal",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
     "/v1/assistant/agent/needs-you": {
       "get": {
         "operationId": "agent_needs_you_v1_assistant_agent_needs_you_get",
@@ -25061,6 +25264,49 @@
         ]
       }
     },
+    "/v1/assistant/agent/prompts/answer": {
+      "post": {
+        "operationId": "agent_prompt_answer_v1_assistant_agent_prompts_answer_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssistantPromptAnswer"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Agent Prompt Answer V1 Assistant Agent Prompts Answer Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Agent Prompt Answer",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
     "/v1/assistant/agent/propose": {
       "post": {
         "operationId": "propose_v1_assistant_agent_propose_post",
@@ -25185,6 +25431,49 @@
           }
         },
         "summary": "Agent Sessions Archive",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
+    "/v1/assistant/agent/sign-offs": {
+      "post": {
+        "operationId": "agent_sign_off_v1_assistant_agent_sign_offs_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssistantSignOff"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Agent Sign Off V1 Assistant Agent Sign Offs Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Agent Sign Off",
         "tags": [
           "assistant"
         ]

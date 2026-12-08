@@ -22,7 +22,10 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     SESSION_CREDENTIAL_HEADER,
 )
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
+from omnigent.runtime import pending_elicitations
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.routes._sessions import helpers as session_helpers
+from omnigent.server.routes._sessions import orchestration
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.assistant_support import bind_runner, build_app, fake_session_create
@@ -792,3 +795,508 @@ async def test_a_person_or_another_session_cannot_archive_through_otto(
 
     assert response.status_code == 403
     assert not _archived(writes, owned)
+
+
+# Sign-offs, approval prompts and mandate proposals: the person's own decisions, made by Otto
+
+AGENT_SIGN_OFF_PATH = "/v1/assistant/agent/sign-offs"
+AGENT_PROMPT_ANSWER_PATH = "/v1/assistant/agent/prompts/answer"
+AGENT_MANDATE_PATH = "/v1/assistant/agent/mandate-proposals"
+SHA = "0123456789abcdef0123456789abcdef01234567"
+
+
+def _project_session(writes: Writes, project: str | None, **fields: Any) -> str:
+    """A session Alice owns, bound to the runner: a project's worker, or a plain chat."""
+    session = writes.app.state.test_conversations.create_conversation(
+        title="Worker", project_id=project, **fields
+    ).id
+    SqlAlchemyPermissionStore(writes.db_uri).grant(ALICE, session, LEVEL_OWNER)
+    _bind_runner(writes.app, session)
+    return session
+
+
+async def _person_ticket(
+    writes: Writes, user: str, project: str, labels: list[dict[str, Any]]
+) -> str:
+    filed = await writes.client.post(
+        f"/v1/projects/{project}/tickets",
+        json={"title": "Ship the export fix", "labels": labels},
+        headers=_as(user),
+    )
+    assert filed.status_code == 201, filed.text
+    return filed.json()["id"]
+
+
+async def _label_keys(writes: Writes, project: str, ticket: str) -> set[str]:
+    read = await writes.client.get(f"/v1/projects/{project}/tickets/{ticket}", headers=_as(ALICE))
+    assert read.status_code == 200, read.text
+    return {label["key"] for label in read.json()["labels"]}
+
+
+async def test_otto_gives_and_withdraws_its_owners_sign_off_and_answers_their_ask(
+    writes: Writes,
+) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+    ticket = await _person_ticket(writes, ALICE, project, [{"key": "risk", "value": "auth"}])
+    worker = _project_session(writes, project)
+    asked = await writes.client.patch(
+        f"/v1/projects/{project}/tickets/{ticket}",
+        json={"add_labels": [{"key": "needs-human", "value": "risk-ok?"}], "comment": "risk-ok?"},
+        headers=_as(ALICE, worker),
+    )
+    assert asked.status_code == 200, asked.text
+
+    given = await writes.client.post(
+        AGENT_SIGN_OFF_PATH,
+        json={"project": project, "ticket_id": ticket, "label": "risk-ok"},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert given.status_code == 200, given.text
+    assert given.json()["board"] == "tickets"
+    assert await _label_keys(writes, project, ticket) == {"risk", "risk-ok"}
+    events = (
+        await writes.client.get(
+            f"/v1/projects/{project}/tickets/{ticket}/events", headers=_as(ALICE)
+        )
+    ).json()["data"]
+    signed = next(event for event in events if "sign_off" in event["payload"])
+    assert signed["session_id"] == writes.otto
+    assert signed["payload"]["sign_off"] == {
+        "labels": ["risk-ok"],
+        "client": "assistant",
+        "surface": "otto",
+    }
+    assert signed["payload"]["gate_labels_added"] == ["risk-ok"]
+    audit = await writes.client.get(
+        f"/v1/projects/{project}/tickets/sign-offs", headers=_as(ALICE)
+    )
+    assert audit.json()["counts"]["assistant"] == 1, audit.text
+
+    withdrawn = await writes.client.post(
+        AGENT_SIGN_OFF_PATH,
+        json={"project": project, "ticket_id": ticket, "label": "risk-ok", "withdraw": True},
+        headers=_as(ALICE, writes.otto),
+    )
+    assert withdrawn.status_code == 200, withdrawn.text
+    assert await _label_keys(writes, project, ticket) == {"risk"}
+
+
+@pytest.mark.parametrize(
+    ("share", "allowed"),
+    [
+        # A member gives only what any editor can.
+        ("member", {"push-ok"}),
+        # A product approver also gives product-ok and risk-ok; owner-ok stays the owner's.
+        ("approver", {"push-ok", "product-ok", "risk-ok"}),
+        ("read_only", set()),
+    ],
+)
+async def test_on_a_shared_project_otto_gives_only_the_sign_offs_its_owner_could(
+    writes: Writes, share: str, allowed: set[str]
+) -> None:
+    shared = await _feature_project(writes.client, BOB, "Bob's board")
+    await _share_with_alice(writes, shared, read_only=share == "read_only")
+    if share == "approver":
+        configured = await writes.client.patch(
+            f"{PROJECTS_PATH}/{shared}",
+            json={"config": {"product_approvers": [ALICE]}},
+            headers=_as(BOB),
+        )
+        assert configured.status_code == 200, configured.text
+    ticket = await _person_ticket(writes, BOB, shared, [])
+
+    for label in ("push-ok", "product-ok", "risk-ok", "owner-ok"):
+        response = await writes.client.post(
+            AGENT_SIGN_OFF_PATH,
+            json={
+                "project": shared,
+                "ticket_id": ticket,
+                "label": label,
+                **({"value": SHA} if label == "owner-ok" else {}),
+            },
+            headers=_as(ALICE, writes.otto),
+        )
+        assert response.status_code == (200 if label in allowed else 403), (label, response.text)
+
+    read = await writes.client.get(f"/v1/projects/{shared}/tickets/{ticket}", headers=_as(BOB))
+    assert {label["key"] for label in read.json()["labels"]} == allowed
+
+
+async def test_a_sign_off_on_a_project_its_owner_cannot_see_is_not_found(writes: Writes) -> None:
+    hidden = await _feature_project(writes.client, BOB, "Bob's private board")
+    ticket = await _person_ticket(writes, BOB, hidden, [])
+
+    response = await writes.client.post(
+        AGENT_SIGN_OFF_PATH,
+        json={"project": hidden, "ticket_id": ticket, "label": "push-ok"},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 404
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        {"label": "approved", "value": SHA},
+        {"label": "kind", "value": "fix"},
+        {"label": "needs-human", "value": "x"},
+        {"label": "owner-ok"},
+        {"label": "risk-ok", "withdraw": True, "value": "x"},
+    ],
+)
+async def test_approved_and_other_labels_are_never_otto_s_sign_offs(
+    writes: Writes, body: dict[str, Any]
+) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+    ticket = await _person_ticket(writes, ALICE, project, [])
+
+    response = await writes.client.post(
+        AGENT_SIGN_OFF_PATH,
+        json={"project": project, "ticket_id": ticket, **body},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 422, response.text
+    assert await _label_keys(writes, project, ticket) == set()
+
+
+@pytest.mark.parametrize("caller", ["person", "chat", "worker"])
+async def test_no_other_agent_gives_a_sign_off(writes: Writes, caller: str) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+    ticket = await _person_ticket(writes, ALICE, project, [{"key": "risk", "value": "auth"}])
+    source = {"person": None, "chat": writes.other, "worker": _project_session(writes, project)}
+
+    through_otto = await writes.client.post(
+        AGENT_SIGN_OFF_PATH,
+        json={"project": project, "ticket_id": ticket, "label": "risk-ok"},
+        headers=_as(ALICE, source[caller]),
+    )
+
+    assert through_otto.status_code == 403, through_otto.text
+    if caller == "worker":
+        # On the board's own route, the project's agents stay refused as before.
+        direct = await writes.client.patch(
+            f"/v1/projects/{project}/tickets/{ticket}",
+            json={"add_labels": [{"key": "risk-ok"}]},
+            headers=_as(ALICE, source[caller]),
+        )
+        assert direct.status_code == 403, direct.text
+        assert "Only a person can set" in direct.text
+    assert await _label_keys(writes, project, ticket) == {"risk"}
+
+
+async def test_otto_signs_off_only_through_its_own_route(writes: Writes) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+    ticket = await _person_ticket(writes, ALICE, project, [{"key": "risk", "value": "auth"}])
+
+    direct = await writes.client.patch(
+        f"/v1/projects/{project}/tickets/{ticket}",
+        json={"add_labels": [{"key": "risk-ok"}]},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert direct.status_code == 403, direct.text
+    assert await _label_keys(writes, project, ticket) == {"risk"}
+
+
+@pytest.mark.parametrize(("level", "status"), [(LEVEL_MANAGE, 200), (LEVEL_EDIT, 403)])
+async def test_on_a_factory_board_otto_signs_off_at_its_owners_level(
+    writes_factory: Writes, level: int, status: int
+) -> None:
+    writes = writes_factory
+    owned = await _factory_project(writes.client, writes.db_uri, "Alice's factory")
+    shared = await _feature_project(writes.client, BOB, "Bob's factory")
+    SqlAlchemyFactorySettingsStore(writes.db_uri).update(
+        shared, actor_user_id=BOB, changes={"enabled": True}
+    )
+    project = SqlAlchemyProjectStore(writes.db_uri).get(shared, user_id=BOB)
+    assert project is not None
+    SqlProjectShareProvider(writes.db_uri).grant(project, ALICE, level, actor=BOB)
+
+    for project_id, expected in ((owned, 200), (shared, status)):
+        filed = await writes.client.post(
+            f"/v1/projects/{project_id}/factory/tickets",
+            json={"title": "Ship it", "labels": [{"key": "risk", "value": "auth"}]},
+            headers=_as(ALICE),
+        )
+        assert filed.status_code in (200, 201), filed.text
+        ticket = filed.json()["id"]
+        response = await writes.client.post(
+            AGENT_SIGN_OFF_PATH,
+            json={"project": project_id, "ticket_id": ticket, "label": "risk-ok"},
+            headers=_as(ALICE, writes.otto),
+        )
+        assert response.status_code == expected, response.text
+        read = await writes.client.get(
+            f"/v1/projects/{project_id}/factory/tickets/{ticket}", headers=_as(ALICE)
+        )
+        keys = {label["key"] for label in read.json()["labels"]}
+        assert ("risk-ok" in keys) is (expected == 200)
+
+
+def _pending_prompt(session_id: str, elicitation_id: str, **params: Any) -> None:
+    pending_elicitations.record_publish(
+        session_id,
+        {
+            "type": "response.elicitation_request",
+            "elicitation_id": elicitation_id,
+            "params": {"message": "Run git push?", **params},
+        },
+    )
+
+
+@pytest.fixture
+def forwarded(monkeypatch: pytest.MonkeyPatch) -> list[dict[str, Any]]:
+    """The verdicts sent on to a session's runner, which these tests don't run."""
+    sent: list[dict[str, Any]] = []
+
+    async def forward(session_id: str, data: dict[str, Any], *_: Any, **__: Any) -> None:
+        sent.append({"session_id": session_id, **data})
+
+    monkeypatch.setattr(orchestration, "_forward_approval_to_runner", forward)
+    return sent
+
+
+class _RecordedStream:
+    """The session stream, keeping a copy of each event published on it."""
+
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+        self.published: list[tuple[str, dict[str, Any]]] = []
+
+    def publish(self, session_id: str, event: dict[str, Any]) -> Any:
+        self.published.append((session_id, event))
+        return self.stream.publish(session_id, event)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self.stream, name)
+
+
+@pytest.mark.parametrize("answer", ["accept", "decline"])
+async def test_otto_answers_an_approval_prompt_in_a_session_its_owner_owns(
+    writes: Writes,
+    forwarded: list[dict[str, Any]],
+    monkeypatch: pytest.MonkeyPatch,
+    answer: str,
+) -> None:
+    elicitation = f"elicit_{answer}"
+    _pending_prompt(writes.other, elicitation)
+    stream = _RecordedStream(session_helpers.session_stream)
+    monkeypatch.setattr(session_helpers, "session_stream", stream)
+
+    response = await writes.client.post(
+        AGENT_PROMPT_ANSWER_PATH,
+        json={"session_id": writes.other, "elicitation_id": elicitation, "answer": answer},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == 200, response.text
+    assert response.json()["answered_by"] == "assistant"
+    resolved = [
+        event
+        for session_id, event in stream.published
+        if session_id == writes.other and event["type"] == "response.elicitation_resolved"
+    ]
+    assert resolved == [
+        {
+            "type": "response.elicitation_resolved",
+            "elicitation_id": elicitation,
+            "action": answer,
+            "answered_by": "assistant",
+        }
+    ]
+    assert pending_elicitations.lookup(elicitation, conversation_id=writes.other) is None
+    assert forwarded == [
+        {"session_id": writes.other, "elicitation_id": elicitation, "action": answer}
+    ]
+
+
+@pytest.mark.parametrize("target", ["otto", "sub_agent", "shared", "unknown"])
+async def test_otto_never_answers_its_own_its_sub_agents_or_a_shared_sessions_prompt(
+    writes: Writes, forwarded: list[dict[str, Any]], target: str
+) -> None:
+    sessions = {
+        "otto": writes.otto,
+        "sub_agent": _project_session(writes, None, parent_conversation_id=writes.otto),
+        "unknown": "0" * 32,
+    }
+    if target == "shared":
+        bobs = writes.app.state.test_conversations.create_conversation(title="Bob's chat").id
+        permissions = SqlAlchemyPermissionStore(writes.db_uri)
+        permissions.grant(BOB, bobs, LEVEL_OWNER)
+        permissions.grant(ALICE, bobs, LEVEL_EDIT)
+        sessions["shared"] = bobs
+    session_id = sessions[target]
+    _pending_prompt(session_id, f"elicit_{target}")
+
+    response = await writes.client.post(
+        AGENT_PROMPT_ANSWER_PATH,
+        json={"session_id": session_id, "elicitation_id": f"elicit_{target}", "answer": "accept"},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == (403 if target in ("otto", "sub_agent") else 404), response.text
+    assert pending_elicitations.lookup(f"elicit_{target}", conversation_id=session_id) is not None
+    assert forwarded == []
+
+
+async def test_a_question_or_a_prompt_that_is_not_pending_is_left_to_the_person(
+    writes: Writes, forwarded: list[dict[str, Any]]
+) -> None:
+    _pending_prompt(
+        writes.other, "elicit_question", ask_user_question={"questions": [{"question": "Why?"}]}
+    )
+
+    asked = await writes.client.post(
+        AGENT_PROMPT_ANSWER_PATH,
+        json={"session_id": writes.other, "elicitation_id": "elicit_question", "answer": "accept"},
+        headers=_as(ALICE, writes.otto),
+    )
+    gone = await writes.client.post(
+        AGENT_PROMPT_ANSWER_PATH,
+        json={"session_id": writes.other, "elicitation_id": "elicit_gone", "answer": "accept"},
+        headers=_as(ALICE, writes.otto),
+    )
+    remembered = await writes.client.post(
+        AGENT_PROMPT_ANSWER_PATH,
+        json={
+            "session_id": writes.other,
+            "elicitation_id": "elicit_question",
+            "answer": "accept",
+            "content": {"remember": True},
+        },
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert asked.status_code == 403, asked.text
+    assert gone.status_code == 404, gone.text
+    assert remembered.status_code == 422, remembered.text
+    assert forwarded == []
+
+
+@pytest.mark.parametrize("caller", ["person", "chat"])
+async def test_no_other_agent_answers_an_approval_prompt(
+    writes: Writes, forwarded: list[dict[str, Any]], caller: str
+) -> None:
+    target = _project_session(writes, None)
+    _pending_prompt(target, "elicit_x")
+    source = writes.other if caller == "chat" else None
+
+    through_otto = await writes.client.post(
+        AGENT_PROMPT_ANSWER_PATH,
+        json={"session_id": target, "elicitation_id": "elicit_x", "answer": "accept"},
+        headers=_as(ALICE, source),
+    )
+
+    assert through_otto.status_code == 403, through_otto.text
+    # The person's own route still refuses every agent, Otto included.
+    for agent in (writes.other, writes.otto):
+        direct = await writes.client.post(
+            f"/v1/sessions/{target}/elicitations/elicit_x/resolve",
+            json={"action": "accept"},
+            headers=_as(ALICE, agent),
+        )
+        assert direct.status_code == 403, direct.text
+    assert pending_elicitations.lookup("elicit_x", conversation_id=target) is not None
+    assert forwarded == []
+
+
+async def _proposal(writes: Writes, user: str, project: str, text: str) -> str:
+    proposed = await writes.client.post(
+        f"{PROJECTS_PATH}/{project}/mandate/proposals", json={"text": text}, headers=_as(user)
+    )
+    assert proposed.status_code == 200, proposed.text
+    return proposed.json()["proposal"]["id"]
+
+
+async def test_otto_reads_accepts_and_dismisses_mandate_proposals_in_an_owned_project(
+    writes: Writes,
+) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+    keep = await _proposal(writes, ALICE, project, "Run the UI tests before review.")
+    drop = await _proposal(writes, ALICE, project, "Skip the UI tests.")
+
+    view = await writes.client.get(
+        "/v1/assistant/agent/project",
+        params={"project": project, "view": "mandate"},
+        headers=_as(ALICE, writes.otto),
+    )
+    assert view.status_code == 200, view.text
+    assert keep in view.json()["content"] and drop in view.json()["content"]
+
+    accepted = await writes.client.post(
+        AGENT_MANDATE_PATH,
+        json={"project": project, "proposal_id": keep, "accept": True},
+        headers=_as(ALICE, writes.otto),
+    )
+    dismissed = await writes.client.post(
+        AGENT_MANDATE_PATH,
+        json={"project": project, "proposal_id": drop, "accept": False},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert accepted.status_code == 200, accepted.text
+    assert dismissed.status_code == 200, dismissed.text
+    stored = SqlAlchemyProjectStore(writes.db_uri).get(project, user_id=ALICE)
+    assert stored is not None
+    assert "Run the UI tests before review." in (stored.mandate or "")
+    assert "Skip the UI tests." not in (stored.mandate or "")
+    assert stored.mandate_proposals == []
+
+
+@pytest.mark.parametrize("share", ["member", "approver", "hidden"])
+async def test_otto_leaves_a_shared_projects_mandate_to_its_owner(
+    writes: Writes, share: str
+) -> None:
+    shared = await _feature_project(writes.client, BOB, "Bob's board")
+    if share != "hidden":
+        await _share_with_alice(writes, shared, read_only=False)
+    if share == "approver":
+        configured = await writes.client.patch(
+            f"{PROJECTS_PATH}/{shared}",
+            json={"config": {"product_approvers": [ALICE]}},
+            headers=_as(BOB),
+        )
+        assert configured.status_code == 200, configured.text
+    proposal = await _proposal(writes, BOB, shared, "Run the UI tests before review.")
+
+    response = await writes.client.post(
+        AGENT_MANDATE_PATH,
+        json={"project": shared, "proposal_id": proposal, "accept": True},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert response.status_code == (404 if share == "hidden" else 403), response.text
+    stored = SqlAlchemyProjectStore(writes.db_uri).get(shared, user_id=BOB)
+    assert stored is not None and [entry.id for entry in stored.mandate_proposals] == [proposal]
+
+
+@pytest.mark.parametrize("caller", ["person", "chat", "worker", "otto"])
+async def test_no_other_agent_accepts_a_mandate_proposal(writes: Writes, caller: str) -> None:
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+    proposal = await _proposal(writes, ALICE, project, "Run the UI tests before review.")
+    source = {
+        "person": None,
+        "chat": writes.other,
+        "worker": _project_session(writes, project),
+        "otto": writes.otto,
+    }[caller]
+
+    if caller != "otto":
+        through_otto = await writes.client.post(
+            AGENT_MANDATE_PATH,
+            json={"project": project, "proposal_id": proposal, "accept": True},
+            headers=_as(ALICE, source),
+        )
+        assert through_otto.status_code == 403, through_otto.text
+    if caller != "person":
+        # The person's own route still refuses every agent, Otto included.
+        direct = await writes.client.post(
+            f"{PROJECTS_PATH}/{project}/mandate/proposals/{proposal}/accept",
+            headers=_as(ALICE, source),
+        )
+        assert direct.status_code == 403, direct.text
+    stored = SqlAlchemyProjectStore(writes.db_uri).get(project, user_id=ALICE)
+    assert stored is not None and [entry.id for entry in stored.mandate_proposals] == [proposal]

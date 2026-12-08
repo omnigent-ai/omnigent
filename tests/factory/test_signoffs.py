@@ -425,6 +425,46 @@ def test_the_last_owed_sign_off_answers_a_sign_off_ask(
     assert last["payload"]["cleared_by"] == "product-ok"
 
 
+def _otto(project: Project, user: str = OWNER) -> FactoryCaller:
+    """*user*'s own verified Otto, at *user*'s level."""
+    return FactoryCaller(user, project, LEVELS[user], uuid.uuid4().hex, assistant=True)
+
+
+def test_the_persons_own_otto_gives_their_sign_offs_and_answers_their_ask(
+    factory: FactoryRuntime, project: Project
+) -> None:
+    labels = [{"key": "kind", "value": "feature"}, {"key": "risk", "value": "auth"}]
+    ticket = tickets.create_ticket(factory, _as(project, MANAGER), title="New", labels=labels)[
+        "id"
+    ]
+    _add(factory, _agent(project), ticket, needs_human="Please sign off")
+    # Otto has its person's level: an Editor's Otto gives no Manager's sign-off, and only the
+    # owner's gives owner-ok. approved stays the Reviewer's.
+    _refused(lambda: _add(factory, _otto(project, EDITOR), ticket, risk_ok=""))
+    _refused(lambda: _add(factory, _otto(project, MANAGER), ticket, owner_ok=SHA))
+    _refused(lambda: _add(factory, _otto(project), ticket, approved=SHA))
+
+    _add(factory, _otto(project), ticket, risk_ok="")
+    assert "needs-human" in _labels(factory, project, ticket)
+    answered = _add(factory, _otto(project, MANAGER), ticket, product_ok="")
+    _add(factory, _otto(project), ticket, owner_ok=SHA)
+
+    assert answered["ask"] is None
+    assert {"risk-ok", "product-ok", "owner-ok"} <= set(_labels(factory, project, ticket))
+    assert "needs-human" not in _labels(factory, project, ticket)
+    events = tickets.list_events(factory, _as(project, OWNER), ticket)["data"]
+    signed = [event["payload"]["sign_off"] for event in events if "sign_off" in event["payload"]]
+    assert signed == [
+        {"labels": [key], "client": "assistant"} for key in ("risk-ok", "product-ok", "owner-ok")
+    ]
+    assert events[-2]["payload"]["cleared_by"] == "product-ok"
+
+    # Otto never answers a question with a comment: that stays the person's.
+    _add(factory, _agent(project), ticket, needs_human="Which base branch?")
+    tickets.update_ticket(factory, _otto(project), ticket, comment="Use main.")
+    assert "needs-human" in _labels(factory, project, ticket)
+
+
 def test_a_ticket_labeled_before_asks_were_recorded_waits_on_the_owner(
     factory: FactoryRuntime, project: Project
 ) -> None:

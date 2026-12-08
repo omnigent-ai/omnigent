@@ -102,6 +102,7 @@ from omnigent.factory.ticket_store import (
     ticket_filter,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
+from omnigent.telemetry.surface import ASSISTANT_SIGN_OFF_CLIENT
 
 logger = logging.getLogger(__name__)
 
@@ -623,6 +624,8 @@ class _Settled:
     cleared_by: str | None = None
     previous: Ask | None = None
     acted: bool = False
+    #: The sign-offs the write gives, for a record of Otto's.
+    signed: tuple[str, ...] = ()
 
 
 def _settle(
@@ -670,18 +673,31 @@ def _settle(
         stored_question = comment if comment is not None else needs_human(after)
         ask = replace(ask, question=normalize_question(stored_question))
         return _Settled(after, raised=ask, previous=current)
-    acted = current is not None and answers(caller, current)
-    if explicit or not acted:
-        return _Settled(after, previous=current, acted=acted)
     signed = [key for key in given if key in GATE_LABELS]
+    # The person's own Otto answers their ask with a sign-off, never with a comment.
+    acted = current is not None and (
+        answers(caller, current)
+        or (
+            caller.assistant
+            and bool(signed)
+            and comment is None
+            and answers(replace(caller, source_session_id=None), current)
+        )
+    )
+    if explicit or not acted:
+        return _Settled(after, previous=current, acted=acted, signed=tuple(signed))
     if comment is not None:
         cleared_by = "comment"
     elif signed and not pending_sign_offs(after, requested_by=requested_by, owner=owner):
         cleared_by = signed[-1]
     else:
-        return _Settled(after, previous=current, acted=True)
+        return _Settled(after, previous=current, acted=True, signed=tuple(signed))
     return _Settled(
-        without_needs_human(after), cleared_by=cleared_by, previous=current, acted=True
+        without_needs_human(after),
+        cleared_by=cleared_by,
+        previous=current,
+        acted=True,
+        signed=tuple(signed),
     )
 
 
@@ -901,6 +917,11 @@ def update_ticket(
         payload: dict[str, Any] = {"changes": changes}
         if settled.cleared_by is not None:
             payload["cleared_by"] = settled.cleared_by
+        if caller.assistant and settled.signed:
+            payload["sign_off"] = {
+                "labels": list(settled.signed),
+                "client": ASSISTANT_SIGN_OFF_CLIENT,
+            }
         if redacted := _redacted_writes(found, changes):
             payload["redacted"] = redacted
         if moved_to is not None:

@@ -40,12 +40,15 @@ class FactoryCaller:
         which a Manager holds too, so :attr:`is_owner` never reads it.
     :param source_session_id: The verified agent session the request came from, or
         ``None`` for a person.
+    :param assistant: The source is the person's own verified Otto, giving their
+        sign-offs for them.
     """
 
     user_id: str | None
     project: Project
     level: int
     source_session_id: str | None = None
+    assistant: bool = False
 
     @property
     def is_owner(self) -> bool:

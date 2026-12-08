@@ -71,6 +71,21 @@ _ROUTES: dict[str, tuple[str, str, tuple[str, ...]]] = {
             "requested_by",
         ),
     ),
+    "assistant_sign_off": (
+        "POST",
+        "/v1/assistant/agent/sign-offs",
+        ("project", "ticket_id", "label", "value", "withdraw", "requested_by"),
+    ),
+    "assistant_answer_prompt": (
+        "POST",
+        "/v1/assistant/agent/prompts/answer",
+        ("session_id", "elicitation_id", "answer", "requested_by"),
+    ),
+    "assistant_mandate_proposal": (
+        "POST",
+        "/v1/assistant/agent/mandate-proposals",
+        ("project", "proposal_id", "accept", "requested_by"),
+    ),
 }
 ASSISTANT_WORKSPACE_ROUTE_NAMES: frozenset[str] = frozenset(_ROUTES)
 

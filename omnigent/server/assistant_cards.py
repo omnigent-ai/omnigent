@@ -25,6 +25,9 @@ ASSISTANT_CARD_TOOLS: dict[str, tuple[str, str]] = {
     "assistant_ticket_update": ("ticket_update", "Edit ticket"),
     "assistant_role_session_open": ("role_session_open", "Open role session"),
     "assistant_sessions_archive": ("sessions_archive", "Archive sessions"),
+    "assistant_sign_off": ("sign_off", "Give sign-off"),
+    "assistant_answer_prompt": ("prompt_answer", "Answer approval prompt"),
+    "assistant_mandate_proposal": ("mandate_proposal", "Decide mandate proposal"),
 }
 
 _FIELD_LABELS: dict[str, str] = {
@@ -39,6 +42,14 @@ _FIELD_LABELS: dict[str, str] = {
     "ticket_id": "Ticket",
     "identity_id": "Role",
     "session_ids": "Sessions",
+    "label": "Sign-off",
+    "value": "Value",
+    "withdraw": "Withdraw",
+    "session_id": "Session",
+    "elicitation_id": "Prompt",
+    "answer": "Answer",
+    "proposal_id": "Proposal",
+    "accept": "Accept",
     "requested_by": "Requested by",
 }
 

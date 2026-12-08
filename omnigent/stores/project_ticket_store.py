@@ -112,7 +112,7 @@ from omnigent.stores.project_store.sqlalchemy_store import (
     may_edit_project_rules,
     router_session_id_for_row,
 )
-from omnigent.telemetry.surface import SIGN_OFF_CLIENTS
+from omnigent.telemetry.surface import ASSISTANT_SIGN_OFF_CLIENT, SIGN_OFF_CLIENTS
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
 TICKET_ACTIVITY_SESSION_MAX = 100
@@ -445,9 +445,15 @@ def _sign_off_record(labels: list[str], actor: TicketActor) -> dict[str, Any]:
 
 
 def _sign_off_entry(row: SqlProjectTicketEvent) -> dict[str, Any] | None:
-    """One sign-off for the audit, or ``None`` when the event gave none."""
+    """One sign-off for the audit, or ``None`` when the event gave none.
+
+    An agent's event counts only as the person's own Otto giving their sign-off.
+    """
     payload = row.payload
     record = payload.get("sign_off")
+    if row.session_id is not None or row.agent_id is not None:
+        if not isinstance(record, dict) or record.get("client") != ASSISTANT_SIGN_OFF_CLIENT:
+            return None
     if isinstance(record, dict):
         labels = record.get("labels") or []
         client = record.get("client")
@@ -1835,14 +1841,22 @@ class ProjectTicketStore:
         )
 
     def _answers_open_ask(
-        self, session: Session, project: SqlProject, ticket: SqlProjectTicket, actor: TicketActor
+        self,
+        session: Session,
+        project: SqlProject,
+        ticket: SqlProjectTicket,
+        actor: TicketActor,
+        *,
+        by_sign_off: bool = False,
     ) -> bool:
-        """Whether a person's comment answers the ticket's open needs-human ask.
+        """Whether a person's comment or sign-off answers the ticket's open needs-human ask.
 
         Mirrors the Inbox: the commenter must be someone the ask is routed to, and a
-        person's follow-up on their own ask doesn't answer it.
+        person's follow-up on their own ask doesn't answer it. The person's own Otto
+        answers for them only with a sign-off, never a comment.
         """
-        if actor.session_id is not None or actor.agent_id is not None:
+        agent = actor.session_id is not None or actor.agent_id is not None
+        if agent and not (by_sign_off and actor.assistant):
             return False
         if not _has_needs_human(ticket.labels):
             return False
@@ -3602,7 +3616,8 @@ class ProjectTicketStore:
                 and _needs_human_value(changes.get("labels")) != _needs_human_value(row.labels)
             )
             # A person's sign-off label answers their ask; judged on the labels before it.
-            person = actor.session_id is None and actor.agent_id is None
+            # Their own Otto's sign-off counts as theirs.
+            person = (actor.session_id is None and actor.agent_id is None) or actor.assistant
             gates_added = (
                 _gate_labels_added(row.labels, changes.get("labels"))
                 if touches_labels and person
@@ -3617,7 +3632,7 @@ class ProjectTicketStore:
             # One sign-off answers the ask only when it was the last one the ticket waited on.
             label_answers_ask = (
                 bool(gates_added)
-                and self._answers_open_ask(session, project, row, actor)
+                and self._answers_open_ask(session, project, row, actor, by_sign_off=True)
                 and not self._sign_offs_left(project, row, changes.get("labels"))
             )
             # A new owner is its own event, as when a person hands the ticket over, so the
@@ -3947,6 +3962,8 @@ class ProjectTicketStore:
     ) -> dict[str, Any]:
         """People's sign-offs since *since*, newest first, with the app each came from.
 
+        A sign-off the person's own Otto gave for them counts, with the ``assistant`` client.
+
         Sign-offs from before apps were recorded count as ``not_recorded``. ``counts``
         covers the whole window; ``data`` holds up to *limit* of them, of *client* only
         when given. The read stops after ``SIGN_OFF_SCAN_MAX`` events and says so in
@@ -3961,8 +3978,6 @@ class ProjectTicketStore:
                     SqlProjectTicketEvent.workspace_id == project.workspace_id,
                     SqlProjectTicketEvent.project_id == project.id,
                     SqlProjectTicketEvent.kind.in_(NEW_UPDATE_KINDS),
-                    SqlProjectTicketEvent.session_id.is_(None),
-                    SqlProjectTicketEvent.agent_id.is_(None),
                     SqlProjectTicketEvent.created_at >= since,
                 )
                 .order_by(

@@ -1,7 +1,8 @@
 """Otto's ask-first write routes, under ``/v1/assistant/agent/``.
 
-Each route answers only the owner's Otto session, through ``agent_assistant``, and changes only a
-project the owner owns. The tool's approval card runs before any of these routes is called.
+Each route answers only the owner's Otto session, through ``agent_assistant``, and changes only
+what the owner could change themselves. The tool's approval card runs before any of these routes
+is called.
 """
 
 from __future__ import annotations
@@ -10,6 +11,14 @@ from typing import Any
 
 from fastapi import APIRouter, Depends, Request
 
+from omnigent.server.assistant_person_actions import (
+    AssistantMandateProposal,
+    AssistantPromptAnswer,
+    AssistantSignOff,
+    answer_prompt_for_owner,
+    resolve_mandate_proposal_for_owner,
+    sign_off_for_owner,
+)
 from omnigent.server.assistant_writes import (
     AssistantProjectCreate,
     AssistantRoleSessionOpen,
@@ -25,6 +34,7 @@ from omnigent.server.assistant_writes import (
 )
 from omnigent.server.auth import AuthProvider
 from omnigent.server.routes._assistant_authority import agent_assistant, assistant_feature_gate
+from omnigent.server.routes._sessions.common import get_server_runner_router
 from omnigent.stores import ConversationStore, PermissionStore, ProjectStore
 from omnigent.stores.project_ticket_store import ProjectTicketStore
 
@@ -149,6 +159,67 @@ def create_assistant_writes_router(
             body,
             conversation_store=conversations,
             permission_store=permissions,
+        )
+
+    @router.post("/assistant/agent/sign-offs")
+    async def agent_sign_off(request: Request, body: AssistantSignOff) -> dict[str, Any]:
+        user_id, owner, source = await agent_assistant(
+            request,
+            "Giving sign-offs",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            permissions=permissions,
+        )
+        return await sign_off_for_owner(
+            request,
+            user_id,
+            owner,
+            source,
+            body,
+            project_store=project_store,
+            ticket_store=ticket_store,
+            auth_provider=auth_provider,
+        )
+
+    @router.post("/assistant/agent/prompts/answer")
+    async def agent_prompt_answer(request: Request, body: AssistantPromptAnswer) -> dict[str, Any]:
+        user_id, _, source = await agent_assistant(
+            request,
+            "Answering approval prompts",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            permissions=permissions,
+        )
+        state = request.app.state
+        return await answer_prompt_for_owner(
+            user_id,
+            source,
+            body,
+            conversation_store=conversations,
+            permission_store=permissions,
+            agent_store=state.agent_store,
+            runner_router=getattr(state, "runner_router", None) or get_server_runner_router(),
+        )
+
+    @router.post("/assistant/agent/mandate-proposals")
+    async def agent_mandate_proposal(
+        request: Request, body: AssistantMandateProposal
+    ) -> dict[str, Any]:
+        user_id, owner, _ = await agent_assistant(
+            request,
+            "Accepting mandate proposals",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            permissions=permissions,
+        )
+        return await resolve_mandate_proposal_for_owner(
+            request,
+            user_id,
+            owner,
+            body,
+            project_store=project_store,
+            conversation_store=conversations,
+            auth_provider=auth_provider,
         )
 
     return router

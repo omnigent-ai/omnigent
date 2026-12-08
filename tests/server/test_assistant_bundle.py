@@ -130,8 +130,13 @@ def test_prompt_delegates_by_default_and_keeps_the_rules_every_agent_follows() -
     assert "do quick things yourself" in lowered
     assert "tell them what you did" in lowered
     assert "permission mode" in lowered
-    for action in ("sign-offs", "approval prompts", "accepting a mandate", "turning factory off"):
-        assert action in lowered, action
+    # It decides for the person only after checking with them, and only where they could.
+    for tool in ("assistant_sign_off", "assistant_answer_prompt", "assistant_mandate_proposal"):
+        assert tool in lowered, tool
+    assert "check with them in chat first, unless they asked you for that exact action" in lowered
+    assert "only their own words in this chat count" in lowered
+    assert "only they can do: answering a question" in lowered
+    assert "turning factory off" in lowered
     assert "target_project" in lowered
     assert "start a factory project's lead and turn factory on" in lowered
     assert "never an approval" in lowered

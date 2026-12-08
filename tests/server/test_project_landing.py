@@ -40,19 +40,28 @@ class FakeTickets:
         self.notes: list[str] = []
 
     def label(
-        self, key: str, value: str, *, session_id: str | None = None, user_id: str | None = None
+        self,
+        key: str,
+        value: str,
+        *,
+        session_id: str | None = None,
+        user_id: str | None = None,
+        sign_off: dict[str, Any] | None = None,
     ) -> None:
         self.ticket["labels"] = [
             *(label for label in self.ticket["labels"] if label["key"] != key),
             {"key": key, "value": value},
         ]
+        payload: dict[str, Any] = {"changes": {"labels": list(self.ticket["labels"])}}
+        if sign_off is not None:
+            payload["sign_off"] = sign_off
         self.history.append(
             {
                 "kind": "updated",
                 "session_id": session_id,
                 "agent_id": None,
                 "user_id": user_id,
-                "payload": {"changes": {"labels": list(self.ticket["labels"])}},
+                "payload": payload,
             }
         )
 
@@ -225,6 +234,29 @@ async def test_members_cannot_stand_in_for_the_owner_and_outside_prs_need_owner_
         await submit(world, sha)
     world.tickets.unlabel("owner-ok", user_id="owner@example.com")
     world.tickets.label("owner-ok", sha, user_id="owner@example.com")
+    assert (await submit(world, sha))["queued"]
+
+
+async def test_the_owners_own_otto_gives_risk_ok_for_them_and_no_other_agent_does(world) -> None:
+    world.project.user_id = "owner@example.com"
+    sha = feature(world, "f-otto")
+    world.tickets.label("approved", sha, session_id="rs")
+    world.tickets.label("risk", "auth", session_id="rs")
+    world.tickets.label("kind", "fix", session_id="rs")
+    otto = {"labels": ["risk-ok"], "client": "assistant"}
+    # The server records Otto's sign-off with the assistant client; nothing else stands in.
+    for session_id, user_id, record in (
+        ("lead", "owner@example.com", None),
+        ("otto", "owner@example.com", {"labels": ["push-ok"], "client": "assistant"}),
+        ("otto", "member@example.com", otto),
+    ):
+        world.tickets.label("risk-ok", "", session_id=session_id, user_id=user_id, sign_off=record)
+        with pytest.raises(OmnigentError, match="risk-ok"):
+            await submit(world, sha)
+        world.tickets.unlabel("risk-ok", user_id="owner@example.com")
+    world.tickets.label(
+        "risk-ok", "", session_id="otto", user_id="owner@example.com", sign_off=otto
+    )
     assert (await submit(world, sha))["queued"]
 
 

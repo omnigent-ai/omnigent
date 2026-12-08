@@ -62,7 +62,9 @@ def resolve_client_surface(headers: Mapping[str, str]) -> str:
 
 # Surfaces that are the board: the web app in a browser, or the desktop and mobile apps.
 _BOARD_SURFACES = frozenset({"web", "desktop", "ios", "android", "mobile"})
-SIGN_OFF_CLIENTS = ("board", "cli", "unknown")
+SIGN_OFF_CLIENTS = ("board", "cli", "unknown", "assistant")
+# The client recorded on a sign-off the person's own Otto gave for them.
+ASSISTANT_SIGN_OFF_CLIENT = "assistant"
 # Enough of a User-Agent to tell clients apart in an audit, without storing all of it.
 _SIGN_OFF_USER_AGENT_CHARS = 200
 
@@ -71,7 +73,7 @@ _SIGN_OFF_USER_AGENT_CHARS = 200
 class SignOffClient:
     """The app a person's request came from, as recorded on their sign-offs.
 
-    :param client: ``"board"``, ``"cli"`` or ``"unknown"``.
+    :param client: ``"board"``, ``"cli"``, ``"unknown"`` or, for Otto, ``"assistant"``.
     :param surface: The request's surface from :func:`resolve_client_surface`, e.g. ``"web"``.
     :param user_agent: The start of the request's ``User-Agent``, if it sent one.
     """

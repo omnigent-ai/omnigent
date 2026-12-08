@@ -786,21 +786,8 @@ def create_project_tickets_router(
                 )
         if is_agent:
             return
-        if product_approval.PRODUCT_OK_LABEL in changed and who.user_id not in approvers:
-            raise OmnigentError(
-                product_approval.approver_refusal(project), code=ErrorCode.FORBIDDEN
-            )
-        if RISK_OK_LABEL in changed and who.user_id not in product_approval.risk_ok_givers(
-            project
-        ):
-            raise OmnigentError(
-                product_approval.risk_ok_refusal(project), code=ErrorCode.FORBIDDEN
-            )
-        owner_only = [
-            key
-            for key in changed
-            if is_approval_label(key) or key == github_pr_intake.OWNER_OK_LABEL
-        ]
+        product_approval.refuse_sign_offs_not_theirs(project, who.user_id, changed)
+        owner_only = [key for key in changed if is_approval_label(key)]
         if owner_only and project.user_id != who.user_id:
             raise OmnigentError(
                 f"Only the project owner can set {', '.join(f'`{key}`' for key in owner_only)}",

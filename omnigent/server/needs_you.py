@@ -321,7 +321,7 @@ def read_factory_decisions(inputs: NeedsYouInputs) -> SourceRead:
     return SourceRead(items, complete=scan.complete)
 
 
-def _has_question_form(params: Mapping[str, Any]) -> bool:
+def has_question_form(params: Mapping[str, Any]) -> bool:
     """Whether a prompt asks a question, rather than asking to approve an action."""
     form = params.get("ask_user_question")
     return isinstance(form, dict) and isinstance(form.get("questions"), list)
@@ -421,7 +421,7 @@ def read_session_prompts(inputs: NeedsYouInputs) -> SourceRead:
         project_ref = _project_ref(project, inputs.factory_running_ids)
         session_label = _clip(conversation.title or "", SESSION_LABEL_MAX_CHARS)
         refs = {"session_id": holder, "elicitation_id": elicitation_id}
-        if _has_question_form(params):
+        if has_question_form(params):
             items.append(
                 NeedsYouItem(
                     id=f"{BLOCKED}:{holder}:{elicitation_id}",
