@@ -2,6 +2,7 @@ import type { Meta, StoryObj } from "@storybook/react-vite";
 import type { QueuedMessage } from "@/store/chatStore";
 import { QueuedMessagesStrip } from "@/pages/QueuedMessagesStrip";
 import { ComposerWorkspaceBar } from "./ComposerControls";
+import { ComposerFixSessionChip } from "./ComposerFixSessionChip";
 import { ComposerWorkspaceStatus } from "./ComposerWorkspaceStatus";
 
 const meta = {
@@ -64,6 +65,28 @@ export const QueuedPresentNesting: Story = {
         />
         <ComposerWorkspaceBar className="rounded-t-none border-t-0 border-border/50 before:pointer-events-none before:absolute before:inset-x-4 before:top-0 before:h-px before:bg-border/50 before:content-['']">
           <Story />
+        </ComposerWorkspaceBar>
+      </div>
+    ),
+  ],
+};
+
+export const WithFixSessionAction: Story = {
+  args: {
+    workspacePath: "/Users/dev/projects/omnigent",
+    worktreePath: "/Users/dev/projects/omnigent-worktrees/composer-layout",
+    isWorktree: true,
+    branch: "composer-layout",
+    branchState: "branch",
+    creationBranch: "main",
+    showWorktree: true,
+  },
+  decorators: [
+    (Story) => (
+      <div className="w-[680px] rounded-2xl bg-muted/30 p-6">
+        <ComposerWorkspaceBar>
+          <Story />
+          <ComposerFixSessionChip visible onFix={() => undefined} />
         </ComposerWorkspaceBar>
       </div>
     ),
