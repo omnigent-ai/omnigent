@@ -29,7 +29,7 @@ import { useProjectConfig, useUpdateProjectConfig } from "@/hooks/useConversatio
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useHostModelOptions, useHosts } from "@/hooks/useHosts";
 import { selectableSessionAgents } from "@/lib/agentGrouping";
-import { sandboxOptionLabel } from "@/lib/capabilities";
+import { isFeatureEnabled, sandboxOptionLabel } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { readAlwaysUseWorktree } from "@/lib/worktreeDefaultPreferences";
 import { SANDBOX_HOST_CHOICE } from "@/lib/hostPreferences";
@@ -175,7 +175,8 @@ export function ProjectSettingsDialog({
     (stored as (ProjectConfig & { factory?: { enabled?: unknown } }) | undefined)?.factory
       ?.enabled === true;
   const factoryEnabled =
-    factoryStatus?.projectId === projectId ? factoryStatus.enabled : storedFactoryEnabled;
+    isFeatureEnabled(info, "factory") &&
+    (factoryStatus?.projectId === projectId ? factoryStatus.enabled : storedFactoryEnabled);
 
   // The agent picker and the host Select portal their dropdowns OUTSIDE
   // DialogContent, so their dismiss (pick an option / click the body while

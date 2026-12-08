@@ -119,9 +119,11 @@ async def test_factory_project_create_requires_complete_runtime_defaults(
 
 async def test_enabled_factory_project_update_requires_complete_runtime_defaults(
     project_client: httpx.AsyncClient,
+    project_app: FastAPI,
     db_uri: str,
 ) -> None:
     """An enabled legacy project cannot save an incomplete connected-host runtime."""
+    project_app.state.factory_enabled_for = lambda _user_id: True
     created = await project_client.post(
         "/v1/projects",
         json={
@@ -153,6 +155,32 @@ async def test_enabled_factory_project_update_requires_complete_runtime_defaults
         json={"config": {"host_type": "managed", "icon": "folder"}},
     )
     assert managed.status_code == 200, managed.text
+
+
+async def test_rollout_off_factory_project_update_can_repair_runtime(
+    project_client: httpx.AsyncClient,
+    project_app: FastAPI,
+    db_uri: str,
+) -> None:
+    """A saved opt-in does not enforce Factory validation while its rollout is off."""
+    created = await project_client.post(
+        "/v1/projects",
+        json={"name": "Disabled Factory", "config": {"host_id": "host_abc"}},
+    )
+    assert created.status_code == 200, created.text
+    project_id = created.json()["id"]
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=None, changes={"enabled": True}
+    )
+    project_app.state.factory_enabled_for = lambda _user_id: False
+
+    repaired = await project_client.patch(
+        f"/v1/projects/{project_id}",
+        json={"config": {"host_id": "host_other"}},
+    )
+
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["config"]["host_id"] == "host_other"
 
 
 async def test_create_trims_and_rejects_empty(project_client: httpx.AsyncClient) -> None:

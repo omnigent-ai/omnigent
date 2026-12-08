@@ -290,7 +290,14 @@ def create_projects_router(
             runtime_changed = factory_project_runtime_target(
                 body.config
             ) != factory_project_runtime_target(current.config)
-            if runtime_changed and isinstance(settings, dict) and settings.get("enabled") is True:
+            factory_enabled_for = getattr(request.app.state, "factory_enabled_for", None)
+            if (
+                runtime_changed
+                and isinstance(settings, dict)
+                and settings.get("enabled") is True
+                and callable(factory_enabled_for)
+                and factory_enabled_for(user_id)
+            ):
                 await _validate_factory_runtime(request, user_id, body.config)
             expected_runtime_config = current.config
         update_kwargs: dict[str, Any] = {

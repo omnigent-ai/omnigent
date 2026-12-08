@@ -15,10 +15,17 @@ import {
 } from "@/lib/projectLaunchPreferences";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
-const { factoryEnabledMock } = vi.hoisted(() => ({
+const { factoryEnabledMock, serverInfoMock } = vi.hoisted(() => ({
   factoryEnabledMock: {
     value: false as boolean | null,
     report: null as ((enabled: boolean) => void) | null,
+  },
+  serverInfoMock: {
+    value: {
+      managed_sandboxes_enabled: false,
+      sandbox_provider: null,
+      features: { factory: true },
+    },
   },
 }));
 
@@ -77,7 +84,7 @@ function pickerAgent(overrides: Record<string, unknown> = {}) {
   };
 }
 vi.mock("@/lib/CapabilitiesContext", () => ({
-  useServerInfo: () => ({ managed_sandboxes_enabled: false, sandbox_provider: null }),
+  useServerInfo: () => serverInfoMock.value,
 }));
 // The filesystem browser owns its own data-fetching; stub its explicit commit
 // action so this suite can drive the shared dialog without filesystem plumbing.
@@ -123,6 +130,11 @@ function chooseHost(name: string) {
 beforeEach(() => {
   factoryEnabledMock.value = false;
   factoryEnabledMock.report = null;
+  serverInfoMock.value = {
+    managed_sandboxes_enabled: false,
+    sandbox_provider: null,
+    features: { factory: true },
+  };
   getProjectMock.mockReset();
   updateMock.mockReset();
   createMock.mockReset();
@@ -441,6 +453,38 @@ describe("ProjectSettingsDialog", () => {
     );
     expect(screen.queryByText("/old-host/repo")).toBeNull();
     expect(updateMock).not.toHaveBeenCalled();
+  });
+
+  it("ignores saved Factory state while the owner rollout is off", async () => {
+    factoryEnabledMock.value = null;
+    serverInfoMock.value = {
+      managed_sandboxes_enabled: false,
+      sandbox_provider: null,
+      features: { factory: false },
+    };
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: {
+        factory: { enabled: true },
+        host_id: "h1",
+        workspace: "/old-host/repo",
+      } as ProjectConfig,
+    });
+    renderDialog();
+    await waitFor(() => expect(screen.getByText("/old-host/repo")).toBeInTheDocument());
+
+    chooseHost("Desktop");
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    await waitFor(() =>
+      expect(updateMock).toHaveBeenCalledWith("p_1", {
+        factory: { enabled: true },
+        host_id: "h2",
+        workspace: "/old-host/repo",
+      }),
+    );
+    expect(screen.queryByRole("alert")).toBeNull();
   });
 
   it("requires a directory for the selected host when Factory is enabled before Save", async () => {
