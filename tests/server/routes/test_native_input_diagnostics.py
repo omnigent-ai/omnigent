@@ -491,9 +491,12 @@ async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_la
         fire_expiry.set()
         await asyncio.gather(*watches)
         if not cancelled:
+            sent_attempt = store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))[
+                startup_inputs.SENT_AT_LABEL
+            ]
             await service._report_failure(
                 conv.id,
-                f"unconfirmed_{queued.id}",
+                startup_inputs._unconfirmed_failure_key(sent_attempt),
                 startup_inputs._UNCONFIRMED_INPUT_NOTE,
                 publish_status=False,
             )

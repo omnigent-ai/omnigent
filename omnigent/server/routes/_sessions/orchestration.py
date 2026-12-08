@@ -451,6 +451,7 @@ from omnigent.server.session_mcp_selection import (
 )
 from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import (
+    SENT_AT_LABEL,
     STARTUP_LABEL,
     StartupInputContext,
     input_content,
@@ -484,6 +485,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
+    DeliveryClaim,
     NameAlreadyExistsError,
     SessionActivity,
     SpawnTreeUsage,
@@ -3707,6 +3709,8 @@ async def _persist_external_conversation_item_unlocked(
     # text match jumped over: a user message with a retry-safe identity
     # surfaces them as undelivered; a source-less mirror or a slash command
     # only holds them and puts them back afterwards.
+    terminal_item = item
+    late_claim: DeliveryClaim | None = None
     skipped_pending: list[pending_inputs.DrainedInput] = []
     uncertain_pending: list[pending_inputs.DrainedInput] = []
     held_older: list[pending_inputs.DrainedInput] = []
@@ -3745,11 +3749,12 @@ async def _persist_external_conversation_item_unlocked(
             # message would brand everything queued in between undelivered.
             # Leave the older entries queued for a later mirror instead.
             held_older = [*matched.skipped, *matched.uncertain]
-        late_receipt = (
+        late_match = (
             await late_native_receipt(conversation_store, session_id, text)
             if drained is None and not agent_message_candidate and STARTUP_LABEL in conv.labels
             else None
         )
+        late_receipt = late_match[0] if late_match is not None else None
         if (
             drained is None
             and late_receipt is None
@@ -3808,6 +3813,13 @@ async def _persist_external_conversation_item_unlocked(
                         "data": item.data.model_copy(update={"origin": late_receipt.data.origin})
                     }
                 )
+            assert late_match is not None and item.stable_id is not None
+            late_claim = DeliveryClaim(
+                conversation_id=session_id,
+                label_key=SENT_AT_LABEL,
+                expected=late_match[1],
+                completed=item.stable_id,
+            )
         elif item.created_by is None and created_by is not None:
             # No pending entry — direct terminal input. Fall back to the
             # identity authenticated on the forwarder's own request.
@@ -3868,7 +3880,34 @@ async def _persist_external_conversation_item_unlocked(
             event=SessionEventInput(type=item.type, data=item.data.model_dump()),
             enabled=enabled and (drained is None or drained.background_titles_enabled),
         )
-        persisted_items = await asyncio.to_thread(conversation_store.append, session_id, batch)
+        try:
+            persisted_items = await asyncio.to_thread(
+                conversation_store.append,
+                session_id,
+                batch,
+                **({"delivery_claim": late_claim} if late_claim is not None else {}),
+            )
+        except OmnigentError as exc:
+            if (
+                late_claim is None
+                or exc.code != ErrorCode.CONFLICT
+                or exc.message != "Delivery claim changed"
+            ):
+                raise
+            _logger.warning("Late receipt lost its delivery claim for session %s", session_id)
+            item = terminal_item
+            if item.created_by is None and created_by is not None:
+                item = item.model_copy(update={"created_by": created_by})
+            cleared_pending_id = None
+            pending_background_title = prepare_background_session_title(
+                coordinator=background_title_coordinator,
+                conversation=conv,
+                event=SessionEventInput(type=item.type, data=item.data.model_dump()),
+                enabled=enabled,
+            )
+            persisted_items = await asyncio.to_thread(
+                conversation_store.append, session_id, [item]
+            )
     except Exception:
         # Nothing was committed: unhold every drained entry so the forwarder's
         # retry drains the same entries and surfaces the same undelivered
