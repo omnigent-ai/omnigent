@@ -1,6 +1,7 @@
 // Project sharing: the owner adds or revokes users who may read and write
 // everything in the project (board, tickets, files and every session), and may
-// make a member a Manager, who can also add and remove ordinary members.
+// make a member a Manager, who can also add and remove ordinary members and make
+// members Managers.
 
 import {
   type UseQueryResult,
@@ -123,7 +124,8 @@ const ROLE_LABELS: Record<ProjectShareRole, string> = { member: "Member", manage
 
 /**
  * The settings dialog's Sharing section. The owner adds, removes and sets roles;
- * a Manager adds and removes ordinary members; members see the list read-only.
+ * a Manager adds and removes ordinary members and makes members Managers; members
+ * see the list read-only.
  */
 export function ProjectSharingSection({ projectId }: { projectId: string }) {
   const queryClient = useQueryClient();
@@ -185,9 +187,9 @@ export function ProjectSharingSection({ projectId }: { projectId: string }) {
       </div>
       <p className="text-muted-foreground text-sm">
         {isOwner
-          ? "People you share with can open the board, tickets, files and every session here, and chat in them. Sessions you started still run on your agents and hosts. Managers can also add and remove members."
+          ? "People you share with can open the board, tickets, files and every session here, and chat in them. Sessions you started still run on your agents and hosts. Managers can also add and remove members, and make members Managers."
           : isManager
-            ? `Shared with you by ${owner ?? "the owner"}. As a Manager you can add and remove members; only the owner can change roles or remove a Manager.`
+            ? `Shared with you by ${owner ?? "the owner"}. As a Manager you can add and remove members and make members Managers; only the owner can demote or remove a Manager.`
             : `Shared with you by ${owner ?? "the owner"}. Only the owner or a Manager can change who has access.`}
       </p>
       {canInvite && (
@@ -232,6 +234,8 @@ export function ProjectSharingSection({ projectId }: { projectId: string }) {
         {members.map((share) => {
           const role: ProjectShareRole = share.role ?? "member";
           const canRemove = isOwner || (isManager && role === "member");
+          // A Manager can promote a member; only the owner demotes a Manager.
+          const canSetRole = isOwner || (isManager && role === "member");
           return (
             <li
               key={share.user_id}
@@ -240,7 +244,7 @@ export function ProjectSharingSection({ projectId }: { projectId: string }) {
             >
               <span className="truncate">{share.user_id}</span>
               <span className="flex shrink-0 items-center gap-1">
-                {isOwner ? (
+                {canSetRole ? (
                   <Select
                     value={role}
                     onValueChange={(next) =>

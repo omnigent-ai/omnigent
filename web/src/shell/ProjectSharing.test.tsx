@@ -8,6 +8,7 @@ import {
   listProjectIdentities,
   listProjectShares,
   revokeProjectShare,
+  setProjectShareRole,
   shareProject,
   updateProjectConfig,
 } from "@/lib/projectsApi";
@@ -98,17 +99,33 @@ function sharedWith(viewerRole: "manager" | "member") {
 }
 
 describe("ProjectSharingSection roles", () => {
-  it("lets a Manager invite and remove members but not Managers", async () => {
+  it("lets a Manager invite, remove and promote members but not demote or remove Managers", async () => {
     sharedWith("manager");
     vi.mocked(revokeProjectShare).mockResolvedValue();
+    vi.mocked(setProjectShareRole).mockResolvedValue({
+      user_id: "pat@example.com",
+      created_at: 2,
+      role: "manager",
+    } as Awaited<ReturnType<typeof setProjectShareRole>>);
     renderSection();
 
     expect(await screen.findByTestId("project-share-input")).toBeTruthy();
-    expect(screen.queryByTestId("project-share-role")).toBeNull();
+    // The Manager row is a label; the member row has the role menu.
     const labels = (await screen.findAllByTestId("project-share-role-label")).map(
       (el) => el.textContent,
     );
-    expect(labels).toEqual(["Manager", "Member"]);
+    expect(labels).toEqual(["Manager"]);
+    const picker = screen.getByRole("combobox", { name: "Role for pat@example.com" });
+    picker.focus();
+    fireEvent.keyDown(picker, { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: "Manager" }));
+    await waitFor(() =>
+      expect(vi.mocked(setProjectShareRole)).toHaveBeenCalledWith(
+        "proj_1",
+        "pat@example.com",
+        "manager",
+      ),
+    );
     const revokes = screen.getAllByTestId("project-share-revoke");
     expect(revokes).toHaveLength(1);
     fireEvent.click(revokes[0] as HTMLElement);

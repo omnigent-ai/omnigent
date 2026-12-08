@@ -6763,7 +6763,7 @@ class ProjectShareObject(BaseModel):
     :param created_at: Unix epoch seconds when the share was added.
     :param created_by: The owner or Manager who added it.
     :param role: ``"member"``, or ``"manager"`` for one who may also invite and
-        remove ordinary members.
+        remove ordinary members and make members Managers.
     """
 
     object: Literal["project.share"] = "project.share"
@@ -6787,7 +6787,7 @@ class ShareProjectRequest(BaseModel):
 
     :param user_id: The user to share with, as the server identifies them
         (e.g. the email the sign-in proxy asserts).
-    :param role: ``"member"`` (default), or ``"manager"``, which only the owner may grant.
+    :param role: ``"member"`` (default), or ``"manager"``, which the owner or a Manager may grant.
     """
 
     user_id: str = Field(min_length=1, max_length=128)
@@ -6795,9 +6795,10 @@ class ShareProjectRequest(BaseModel):
 
 
 class UpdateProjectShareRequest(BaseModel):
-    """Body for ``PATCH /v1/projects/{project_id}/shares/{member_id}``; owner-only.
+    """Body for ``PATCH /v1/projects/{project_id}/shares/{member_id}``.
 
-    :param role: The member's new role: ``"member"`` or ``"manager"``.
+    :param role: The member's new role: ``"member"`` or ``"manager"``. A Manager may
+        only promote to ``"manager"``; demoting is the owner's.
     """
 
     role: Literal["member", "manager"]

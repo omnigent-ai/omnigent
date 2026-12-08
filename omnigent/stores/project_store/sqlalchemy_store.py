@@ -1464,10 +1464,6 @@ class SqlAlchemyProjectStore(ProjectStore):
         def write(session: Session) -> ProjectShare:
             require_active_account(session, user_id)
             row, caller_role = self._require_share_manager(session, project_id, user_id)
-            if caller_role != "owner" and role != "member":
-                raise OmnigentError(
-                    "Only the project owner can make someone a Manager", code=ErrorCode.FORBIDDEN
-                )
             if same_user_id(member_id, row.user_id):
                 raise OmnigentError(
                     "The owner already has access to this project", code=ErrorCode.INVALID_INPUT
@@ -1485,8 +1481,10 @@ class SqlAlchemyProjectStore(ProjectStore):
                 )
                 session.add(existing)
                 session.flush()
-            elif caller_role == "owner" and any(share.role != role for share in variants):
-                # A Manager re-inviting someone never changes their role.
+            elif any(share.role != role for share in variants) and (
+                caller_role == "owner" or role == "manager"
+            ):
+                # A Manager re-inviting someone may promote them, never demote them.
                 for share in variants:
                     share.role = role
                 session.flush()
@@ -1502,10 +1500,16 @@ class SqlAlchemyProjectStore(ProjectStore):
 
         def write(session: Session) -> ProjectShare:
             require_active_account(session, user_id)
-            self._require_owner(session, project_id, user_id, action="change a member's role")
+            _, caller_role = self._require_share_manager(session, project_id, user_id)
             variants = matching_shares(session, current_workspace_id(), project_id, member_id)
             if not variants:
                 raise OmnigentError("Share not found", code=ErrorCode.NOT_FOUND)
+            # A Manager may make a member a Manager; only the owner demotes one.
+            if caller_role != "owner" and role != "manager":
+                if any(share.role != "member" for share in variants):
+                    raise OmnigentError(
+                        "Only the project owner can demote a Manager", code=ErrorCode.FORBIDDEN
+                    )
             # Older shares may name one person in several letter cases; they move together.
             if any(share.role != role for share in variants):
                 for share in variants:

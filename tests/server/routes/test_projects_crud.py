@@ -2598,13 +2598,15 @@ async def test_the_server_refuses_coordination_from_a_role_side_chat(
     assert plain.status_code == 201, plain.text
 
 
-async def test_a_manager_invites_members_but_owner_only_settings_stay_with_the_owner(
+async def test_a_manager_invites_and_promotes_but_owner_only_settings_stay_with_the_owner(
     multi_user_client: httpx.AsyncClient,
 ) -> None:
-    """The owner promotes a member to Manager and back; a Manager only adds and removes members."""
+    """A Manager adds members and Managers and promotes members; demoting or removing a
+    Manager, ownership and owner-only settings stay the owner's; agents change nothing."""
     client = multi_user_client
     owner, bob = _as_user(ALICE), _as_user(BOB)
-    carol, dan = "carol@example.com", "dan@example.com"
+    carol, dan, erin = "carol@example.com", "dan@example.com", "erin@example.com"
+    stranger = _as_user("zz-stranger@example.com")
     created = (await client.post("/v1/projects", json={"name": "Managed"}, headers=owner)).json()
     path = f"/v1/projects/{created['id']}"
     shares = f"{path}/shares"
@@ -2625,32 +2627,67 @@ async def test_a_manager_invites_members_but_owner_only_settings_stay_with_the_o
     invited = await client.post(shares, json={"user_id": carol}, headers=bob)
     assert (invited.json()["role"], invited.json()["created_by"]) == ("member", BOB)
     assert (await client.get(shares, headers=_as_user(carol))).json()["viewer_role"] == "member"
+    # The Manager invites a Manager and promotes a member.
+    manager = await client.post(shares, json={"user_id": dan, "role": "manager"}, headers=bob)
+    assert (manager.json()["role"], manager.json()["created_by"]) == ("manager", BOB)
+    await client.post(shares, json={"user_id": erin}, headers=bob)
+    raised = await client.patch(f"{shares}/{erin}", json={"role": "manager"}, headers=bob)
+    assert raised.json()["role"] == "manager", raised.text
+    member = _as_user(carol)
     for refused in (
-        await client.post(shares, json={"user_id": dan, "role": "manager"}, headers=bob),
-        await client.patch(f"{shares}/{carol}", json={"role": "manager"}, headers=bob),
+        # Only the owner demotes or removes a Manager, or hands the project on.
+        await client.patch(f"{shares}/{dan}", json={"role": "member"}, headers=bob),
+        await client.delete(f"{shares}/{dan}", headers=bob),
+        await client.post(f"{path}/transfer", json={"user_id": BOB}, headers=bob),
+        await client.patch(f"{shares}/{ALICE}", json={"role": "member"}, headers=bob),
         await client.patch(path, json={"config": {"product_approvers": [BOB]}}, headers=bob),
         await client.delete(path, headers=bob),
+        # A member can't promote anyone; a stranger can't see the project.
+        await client.patch(f"{shares}/{carol}", json={"role": "manager"}, headers=member),
+        await client.patch(f"{shares}/{carol}", json={"role": "manager"}, headers=stranger),
         # Agents never change access, even in the owner's own sessions.
         await client.post(
-            shares, json={"user_id": dan}, headers={**owner, ORCHESTRATION_SOURCE_HEADER: "x"}
+            shares,
+            json={"user_id": "zz-agent@example.com"},
+            headers={**owner, ORCHESTRATION_SOURCE_HEADER: "x"},
         ),
         await client.post(
-            shares, json={"user_id": dan}, headers={**owner, RUNNER_TUNNEL_TOKEN_HEADER: "x"}
+            shares,
+            json={"user_id": "zz-agent@example.com", "role": "manager"},
+            headers={**bob, RUNNER_TUNNEL_TOKEN_HEADER: "x"},
         ),
         await client.patch(
-            f"{shares}/{BOB}",
-            json={"role": "member"},
+            f"{shares}/{carol}",
+            json={"role": "manager"},
+            headers={**owner, ORCHESTRATION_SOURCE_HEADER: "x"},
+        ),
+        await client.patch(
+            f"{shares}/{carol}",
+            json={"role": "manager"},
             headers={**bob, RUNNER_TUNNEL_TOKEN_HEADER: "x"},
         ),
         await client.delete(f"{shares}/{carol}", headers={**bob, RUNNER_TUNNEL_TOKEN_HEADER: "x"}),
     ):
         assert refused.status_code in (403, 404), refused.text
+    roles = {
+        share["user_id"]: share["role"]
+        for share in (await client.get(shares, headers=owner)).json()["data"]
+    }
+    assert roles == {BOB: "manager", carol: "member", dan: "manager", erin: "manager"}
     assert (await client.get(path, headers=bob)).status_code == 200
 
+    # Re-inviting a Manager as a member through a Manager never demotes them.
+    again = await client.post(shares, json={"user_id": dan}, headers=bob)
+    assert again.json()["role"] == "manager", again.text
     assert (await client.delete(f"{shares}/{carol}", headers=bob)).status_code == 200
+    # The owner demotes and removes Managers; a demoted Manager loses the powers at once.
+    assert (await client.delete(f"{shares}/{erin}", headers=owner)).status_code == 200
     demoted = await client.patch(f"{shares}/{BOB}", json={"role": "member"}, headers=owner)
     assert demoted.json()["role"] == "member"
-    assert (await client.post(shares, json={"user_id": dan}, headers=bob)).status_code == 403
+    assert (await client.post(shares, json={"user_id": carol}, headers=bob)).status_code == 403
+    assert (
+        await client.patch(f"{shares}/{dan}", json={"role": "manager"}, headers=bob)
+    ).status_code == 403
 
 
 async def test_only_the_owner_lists_other_projects_that_may_read_the_board(

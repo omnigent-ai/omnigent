@@ -835,10 +835,11 @@ def test_older_shares_in_two_letter_cases_change_and_go_together(
         assert store.get(pid, user_id=signed_in) is None
 
 
-def test_manager_invites_and_removes_members_but_not_managers(
+def test_a_manager_adds_members_and_managers_but_only_the_owner_demotes_or_removes_one(
     store: SqlAlchemyProjectStore,
 ) -> None:
-    """A Manager adds and removes ordinary members; roles and Managers stay owner-only."""
+    """A Manager invites, removes members and promotes them; demoting and removing Managers,
+    and every owner-only power, stay the owner's."""
     pid = _uid("managed")
     store.create(pid, "Managed", "alice@example.com")
     store.add_share(pid, "bob@example.com", user_id="alice@example.com")
@@ -858,33 +859,53 @@ def test_manager_invites_and_removes_members_but_not_managers(
     assert (carol.role, carol.created_by) == ("member", "bob@example.com")
     assert store.get(pid, user_id="carol@example.com") is not None
 
+    # The Manager makes Managers: inviting one, promoting a member, or re-inviting as one.
+    dan = store.add_share(pid, "dan@example.com", user_id="bob@example.com", role="manager")
+    assert (dan.role, dan.created_by) == ("manager", "bob@example.com")
+    assert store.set_share_role(
+        pid, "carol@example.com", "manager", user_id="bob@example.com"
+    ).role == ("manager")
+    store.add_share(pid, "frank@example.com", user_id="bob@example.com")
+    assert (
+        store.add_share(pid, "frank@example.com", user_id="bob@example.com", role="manager").role
+        == "manager"
+    )
+
+    # Demoting or removing a Manager, and the owner's own powers, stay the owner's.
     for attempt in (
-        lambda: store.add_share(pid, "dan@example.com", user_id="bob@example.com", role="manager"),
-        lambda: store.set_share_role(
-            pid, "carol@example.com", "manager", user_id="bob@example.com"
-        ),
+        lambda: store.set_share_role(pid, "dan@example.com", "member", user_id="bob@example.com"),
+        lambda: store.set_share_role(pid, "bob@example.com", "member", user_id="dan@example.com"),
+        lambda: store.remove_share(pid, "dan@example.com", user_id="bob@example.com"),
         lambda: store.set_lead_charter(pid, user_id="bob@example.com", charter="Mine."),
     ):
         with pytest.raises(OmnigentError) as denied:
             attempt()
         assert denied.value.code == ErrorCode.FORBIDDEN
+    # The owner isn't a share a Manager can touch.
+    with pytest.raises(OmnigentError) as missing:
+        store.set_share_role(pid, "alice@example.com", "member", user_id="bob@example.com")
+    assert missing.value.code == ErrorCode.NOT_FOUND
     assert store.delete(pid, user_id="bob@example.com") is False
-
-    # A second Manager can't be removed by the first; members can.
-    store.add_share(pid, "erin@example.com", user_id="alice@example.com", role="manager")
-    with pytest.raises(OmnigentError) as denied:
-        store.remove_share(pid, "erin@example.com", user_id="bob@example.com")
-    assert denied.value.code == ErrorCode.FORBIDDEN
     # Re-inviting a Manager as a member through a Manager changes nothing.
-    assert store.add_share(pid, "erin@example.com", user_id="bob@example.com").role == "manager"
-    assert store.remove_share(pid, "carol@example.com", user_id="bob@example.com")
-    assert store.get(pid, user_id="carol@example.com") is None
+    assert store.add_share(pid, "dan@example.com", user_id="bob@example.com").role == "manager"
+    store.add_share(pid, "erin@example.com", user_id="bob@example.com")
+    assert store.remove_share(pid, "erin@example.com", user_id="bob@example.com")
+    assert store.get(pid, user_id="erin@example.com") is None
 
+    # The owner demotes and removes Managers; a demoted Manager loses the powers at once.
+    assert store.set_share_role(
+        pid, "dan@example.com", "member", user_id="alice@example.com"
+    ).role == ("member")
+    assert store.remove_share(pid, "carol@example.com", user_id="alice@example.com")
     demoted = store.set_share_role(pid, "bob@example.com", "member", user_id="alice@example.com")
     assert demoted.role == "member"
-    with pytest.raises(OmnigentError) as denied:
-        store.add_share(pid, "carol@example.com", user_id="bob@example.com")
-    assert denied.value.code == ErrorCode.FORBIDDEN
+    for attempt in (
+        lambda: store.add_share(pid, "gina@example.com", user_id="bob@example.com"),
+        lambda: store.set_share_role(pid, "dan@example.com", "manager", user_id="bob@example.com"),
+    ):
+        with pytest.raises(OmnigentError) as denied:
+            attempt()
+        assert denied.value.code == ErrorCode.FORBIDDEN
 
 
 def test_only_the_owner_changes_the_mandate(store: SqlAlchemyProjectStore) -> None:

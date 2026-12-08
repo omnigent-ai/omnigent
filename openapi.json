@@ -18861,7 +18861,7 @@
         "properties": {
           "role": {
             "default": "member",
-            "description": "`\"member\"` (default), or `\"manager\"`, which only the owner may grant.",
+            "description": "`\"member\"` (default), or `\"manager\"`, which the owner or a Manager may grant.",
             "enum": [
               "member",
               "manager"
@@ -20634,10 +20634,10 @@
         "type": "object"
       },
       "UpdateProjectShareRequest": {
-        "description": "Body for `PATCH /v1/projects/{project_id}/shares/{member_id}`; owner-only.",
+        "description": "Body for `PATCH /v1/projects/{project_id}/shares/{member_id}`.",
         "properties": {
           "role": {
-            "description": "The member's new role: `\"member\"` or `\"manager\"`.",
+            "description": "The member's new role: `\"member\"` or `\"manager\"`. A Manager may only promote to `\"manager\"`; demoting is the owner's.",
             "enum": [
               "member",
               "manager"
@@ -29282,7 +29282,7 @@
         ]
       },
       "post": {
-        "description": "Share a project with another user. Never from an agent tool.\n\nThe owner may add a member or a Manager (re-adding sets the role). A\nManager may add ordinary members only. The member can then open the\nboard, tickets, files and every session in the project. Their actions\nin owner-created sessions run on the owner's agents and hosts.",
+        "description": "Share a project with another user. Never from an agent tool.\n\nThe owner or a Manager may add a member or a Manager. The owner's re-add\nsets the role; a Manager's may promote but never demote. The member can then open the\nboard, tickets, files and every session in the project. Their actions\nin owner-created sessions run on the owner's agents and hosts.",
         "operationId": "share_project_v1_projects__project_id__shares_post",
         "parameters": [
           {
@@ -29389,7 +29389,7 @@
         ]
       },
       "patch": {
-        "description": "Make a member a Manager or back. Owner-only and never from an agent tool.",
+        "description": "Make a member a Manager, or (owner only) back. Never from an agent tool.\n\nA Manager may promote a member; only the owner demotes a Manager.",
         "operationId": "update_project_share_v1_projects__project_id__shares__member_id__patch",
         "parameters": [
           {

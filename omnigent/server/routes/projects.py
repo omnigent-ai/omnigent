@@ -2337,7 +2337,7 @@ def create_projects_router(
             working_state_copied=copied,
         )
 
-    # -- Shares: the owner (or a Manager, for ordinary members) gives other users access --
+    # -- Shares: the owner or a Manager gives other users access; only the owner demotes --
 
     @router.get("/projects/{project_id}/shares")
     async def list_project_shares(request: Request, project_id: str) -> dict[str, Any]:
@@ -2372,8 +2372,8 @@ def create_projects_router(
     ) -> dict[str, Any]:
         """Share a project with another user. Never from an agent tool.
 
-        The owner may add a member or a Manager (re-adding sets the role). A
-        Manager may add ordinary members only. The member can then open the
+        The owner or a Manager may add a member or a Manager. The owner's re-add
+        sets the role; a Manager's may promote but never demote. The member can then open the
         board, tickets, files and every session in the project. Their actions
         in owner-created sessions run on the owner's agents and hosts.
         """
@@ -2402,7 +2402,10 @@ def create_projects_router(
     async def update_project_share(
         request: Request, project_id: str, member_id: str, body: UpdateProjectShareRequest
     ) -> dict[str, Any]:
-        """Make a member a Manager or back. Owner-only and never from an agent tool."""
+        """Make a member a Manager, or (owner only) back. Never from an agent tool.
+
+        A Manager may promote a member; only the owner demotes a Manager.
+        """
         user_id = require_user(request, auth_provider)
         _refuse_agent_share_write(request)
         share = await asyncio.to_thread(

@@ -352,16 +352,20 @@ class ProjectStore(ABC):
     ) -> ProjectShare:
         """Share a project with *member_id* as *role*.
 
-        The owner may add a member or a Manager, and re-adding an existing share
-        sets its role. A Manager may add ordinary members only; re-adding an
-        existing share changes nothing. Anyone else is refused.
+        The owner or a Manager may add a member or a Manager. Re-adding an existing
+        share sets its role when the owner does it; a Manager's re-add may promote a
+        member to Manager but never demotes. Anyone else is refused.
         """
         raise NotImplementedError
 
     def set_share_role(
         self, project_id: str, member_id: str, role: str, *, user_id: str | None
     ) -> ProjectShare:
-        """Change an existing share's role. Owner-only; ``NOT_FOUND`` when absent."""
+        """Change an existing share's role; ``NOT_FOUND`` when absent.
+
+        The owner may set either role. A Manager may only make a member a Manager;
+        demoting a Manager is the owner's alone.
+        """
         raise NotImplementedError
 
     def remove_share(self, project_id: str, member_id: str, *, user_id: str | None) -> bool:
