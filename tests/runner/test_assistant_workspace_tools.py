@@ -116,6 +116,7 @@ def test_the_tools_have_the_contract_names() -> None:
         "assistant_sign_off",
         "assistant_answer_prompt",
         "assistant_mandate_proposal",
+        "assistant_session_mode",
     } == ASSISTANT_WORKSPACE_TOOL_NAMES
     assert ASSISTANT_WORKSPACE_ROUTE_NAMES == ASSISTANT_WORKSPACE_TOOL_NAMES
 

@@ -28,6 +28,7 @@ ASSISTANT_CARD_TOOLS: dict[str, tuple[str, str]] = {
     "assistant_sign_off": ("sign_off", "Give sign-off"),
     "assistant_answer_prompt": ("prompt_answer", "Answer approval prompt"),
     "assistant_mandate_proposal": ("mandate_proposal", "Decide mandate proposal"),
+    "assistant_session_mode": ("session_mode", "Change permission mode"),
 }
 
 _FIELD_LABELS: dict[str, str] = {
@@ -50,6 +51,7 @@ _FIELD_LABELS: dict[str, str] = {
     "answer": "Answer",
     "proposal_id": "Proposal",
     "accept": "Accept",
+    "mode": "Mode",
     "requested_by": "Requested by",
 }
 

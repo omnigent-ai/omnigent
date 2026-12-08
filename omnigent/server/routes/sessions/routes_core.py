@@ -891,11 +891,14 @@ def register_core_routes(
     register_session_create: Callable[[PersonSessionCreate], None] | None = None,
     register_project_session_create: Callable[..., None] | None = None,
     register_project_session_branch: Callable[..., None] | None = None,
+    register_session_update: Callable[..., None] | None = None,
 ) -> ClearSessionIntoFreshSession:
     """Register the core session routes on router.
 
     :param register_session_create: Receives the JSON create, for server routes that
         start a session for the person making their request.
+    :param register_session_update: Receives ``PATCH /v1/sessions/{id}``'s handler, for
+        server routes that change a session with every check that route makes.
     :returns: The claude-sdk ``/clear`` rotation the events route calls.
     """
 
@@ -6060,6 +6063,9 @@ def register_core_routes(
         )
         snapshot.side_chat_allowed = await side_chat_allowed(user_id, session_id)
         return snapshot
+
+    if register_session_update is not None:
+        register_session_update(update_session)
 
     # ── POST /sessions/{source_id}/fork ─────────────────────────
 

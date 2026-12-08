@@ -6,6 +6,7 @@ Agent calls carry Otto's session as the source, bound to a runner token, as the 
 
 from __future__ import annotations
 
+import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -1300,3 +1301,138 @@ async def test_no_other_agent_accepts_a_mandate_proposal(writes: Writes, caller:
         assert direct.status_code == 403, direct.text
     stored = SqlAlchemyProjectStore(writes.db_uri).get(project, user_id=ALICE)
     assert stored is not None and [entry.id for entry in stored.mandate_proposals] == [proposal]
+
+
+# Session permission modes: the person's own switch, made by Otto
+
+AGENT_SESSION_MODE_PATH = "/v1/assistant/agent/sessions/permission-mode"
+CLAUDE_WRAPPER = {"omnigent.wrapper": "claude-code-native-ui"}
+
+
+def _native_session(writes: Writes, *, owner: str = ALICE, **fields: Any) -> str:
+    """A Claude Code session *owner* owns, with no runner unless a test stands one in."""
+    labels = {**CLAUDE_WRAPPER, **fields.pop("labels", {})}
+    session = writes.app.state.test_conversations.create_conversation(
+        title="Role", labels=labels, **fields
+    ).id
+    SqlAlchemyPermissionStore(writes.db_uri).grant(owner, session, LEVEL_OWNER)
+    return session
+
+
+def _launch_args(writes: Writes, session_id: str) -> list[str] | None:
+    session = writes.app.state.test_conversations.get_conversation(session_id)
+    assert session is not None
+    return session.terminal_launch_args
+
+
+async def _set_mode(writes: Writes, session_id: str, mode: str, source: str | None = None) -> Any:
+    return await writes.client.post(
+        AGENT_SESSION_MODE_PATH,
+        json={"session_id": session_id, "mode": mode},
+        headers=_as(ALICE, writes.otto if source is None else source),
+    )
+
+
+async def test_otto_switches_a_running_session_through_the_owners_own_switch(
+    writes: Writes, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.server import assistant_person_actions
+    from omnigent.server.routes._sessions.helpers import _RunnerForwardResult
+    from omnigent.server.routes.sessions import routes_core
+
+    # A bound agent, as every running session has; the wrapper label names the harness.
+    otto = writes.app.state.test_conversations.get_conversation(writes.otto)
+    assert otto is not None
+    session = _native_session(writes, agent_id=otto.agent_id)
+    forwarded: list[dict[str, Any]] = []
+
+    async def running(*_: Any, **__: Any) -> object:
+        return object()
+
+    async def forward(session_id: str, _router: Any, event: dict[str, Any], **_: Any) -> Any:
+        forwarded.append({"session_id": session_id, **event})
+        return _RunnerForwardResult(200, json.dumps({"permission_mode": event["permission_mode"]}))
+
+    monkeypatch.setattr(assistant_person_actions, "_get_runner_client", running)
+    monkeypatch.setattr(routes_core, "_forward_session_change_to_runner", forward)
+
+    response = await _set_mode(writes, session, "auto")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["applied"] == "now"
+    assert forwarded == [
+        {"session_id": session, "type": "permission_mode_change", "permission_mode": "auto"}
+    ]
+    assert _launch_args(writes, session) == ["--permission-mode", "auto"]
+
+
+@pytest.mark.parametrize("role", [False, True])
+async def test_a_stopped_session_starts_in_the_mode_otto_set(writes: Writes, role: bool) -> None:
+    labels = {"omnigent.project_identity_id": "a" * 32} if role else {}
+    session = _native_session(
+        writes, labels=labels, terminal_launch_args=None if role else ["--model", "opus"]
+    )
+
+    response = await _set_mode(writes, session, "auto")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["applied"] == "next_launch"
+    expected = (
+        ["--permission-mode", "auto"] if role else ["--model", "opus", "--permission-mode", "auto"]
+    )
+    assert _launch_args(writes, session) == expected
+
+
+@pytest.mark.parametrize(
+    ("target", "status"),
+    [
+        ("otto", 403),
+        ("sub_agent", 403),
+        ("side_chat", 403),
+        ("skipping_mode", 403),
+        ("bobs_session", 404),
+        ("no_mode", 400),
+        ("stopped_codex", 503),
+    ],
+)
+async def test_otto_leaves_its_own_sessions_and_skipping_modes_to_the_person(
+    writes: Writes, target: str, status: int
+) -> None:
+    mode = "bypassPermissions" if target == "skipping_mode" else "auto"
+    sessions = {
+        "otto": lambda: writes.otto,
+        "sub_agent": lambda: _native_session(writes, parent_conversation_id=writes.otto),
+        "side_chat": lambda: _native_session(
+            writes,
+            labels={"omnigent.side_chat": "1", "omnigent.side_chat.source_id": writes.otto},
+        ),
+        "skipping_mode": lambda: _native_session(writes),
+        "bobs_session": lambda: _native_session(writes, owner=BOB),
+        "no_mode": lambda: writes.other,
+        "stopped_codex": lambda: _native_session(
+            writes, labels={"omnigent.wrapper": "codex-native-ui"}
+        ),
+    }
+    session = sessions[target]()
+    before = _launch_args(writes, session)
+
+    response = await _set_mode(writes, session, mode)
+
+    assert response.status_code == status, response.text
+    assert _launch_args(writes, session) == before
+
+
+@pytest.mark.parametrize("caller", ["person", "chat"])
+async def test_no_other_caller_switches_a_session_through_otto(
+    writes: Writes, caller: str
+) -> None:
+    session = _native_session(writes)
+
+    response = await writes.client.post(
+        AGENT_SESSION_MODE_PATH,
+        json={"session_id": session, "mode": "auto"},
+        headers=_as(ALICE, writes.other if caller == "chat" else None),
+    )
+
+    assert response.status_code == 403, response.text
+    assert _launch_args(writes, session) is None

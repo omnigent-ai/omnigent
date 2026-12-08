@@ -14,14 +14,17 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.requests import Request
 
+from omnigent.entities import Conversation
 from omnigent.entities.project import Project
 from omnigent.entities.project_ticket import TicketActor, TicketLabel, UpdateTicket
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import tickets as factory_tickets
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.signoffs import GATE_LABELS, OWNER_OK_LABEL
+from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
 from omnigent.runner.routing import RunnerRouter
 from omnigent.runtime import pending_elicitations
+from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.assistant_messages import REQUESTED_BY_MAX_CHARS
 from omnigent.server.assistant_write_limits import ID_MAX_CHARS, LABEL_VALUE_MAX_CHARS
 from omnigent.server.assistant_writes import (
@@ -33,15 +36,24 @@ from omnigent.server.assistant_writes import (
 from omnigent.server.auth import AuthProvider
 from omnigent.server.needs_you import has_question_form
 from omnigent.server.product_approval import refuse_sign_offs_not_theirs
+from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_PERMISSION_MODES
 from omnigent.server.routes._sessions.helpers import (
     _ancestor_session_ids,
     _apply_pending_policy_ask_writes,
+    _get_runner_client,
+    _pin_claude_permission_launch_args,
     _session_owns_pending_elicitation,
     announce_projects_changed,
 )
 from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+from omnigent.server.schemas import UpdateSessionRequest
 from omnigent.server.stale_runner_refresh import TextChange, recycle_stale_sessions_soon
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore, ProjectStore
+from omnigent.stores.conversation_store import (
+    ASSISTANT_LABEL_KEY,
+    SIDE_CHAT_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+)
 from omnigent.stores.project_ticket_store import ProjectTicketStore
 from omnigent.telemetry.surface import ASSISTANT_SIGN_OFF_CLIENT, SignOffClient
 from omnigent.util.uuid import normalize_uuid
@@ -299,3 +311,149 @@ async def resolve_mandate_proposal_for_owner(
         "proposal_id": proposal_id,
         "accepted": body.accept,
     }
+
+
+class AssistantSessionMode(BaseModel):
+    """The arguments of ``assistant_session_mode``: one session's permission mode."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    session_id: str = Field(min_length=1, max_length=ID_MAX_CHARS)
+    mode: str = Field(min_length=1, max_length=ID_MAX_CHARS)
+    requested_by: str | None = Field(default=None, max_length=REQUESTED_BY_MAX_CHARS)
+
+
+async def set_session_mode_for_owner(
+    request: Request,
+    user_id: str | None,
+    source_session_id: str,
+    body: AssistantSessionMode,
+    *,
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+    agent_store: AgentStore,
+    agent_cache: AgentCache | None,
+    runner_router: RunnerRouter | None,
+) -> dict[str, Any]:
+    """Switch a session the owner owns to *body*'s mode, as the owner's own switch does.
+
+    A running session switches through ``PATCH /v1/sessions/{id}``'s handler, with every check
+    that route makes. A Claude Code session that isn't running keeps the mode in its launch
+    settings, so its next launch starts in it. Otto never picks a mode that skips approval, and
+    never touches an Otto session, its own sub-agents or its side chats.
+
+    :raises OmnigentError: ``FORBIDDEN`` for Otto's own lineage or a mode that skips approval,
+        ``NOT_FOUND`` for a session the owner doesn't own or can't reach, ``INVALID_INPUT`` for
+        a harness with no mode to switch.
+    """
+    from omnigent.server.agent_session_scope import require_session_scope
+    from omnigent.server.routes.sessions.routes_core import _permission_harness_for_session
+
+    session_id = normalize_uuid(body.session_id.strip())
+    source = normalize_uuid(source_session_id)
+    if not session_id:
+        raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
+    target = await asyncio.to_thread(conversation_store.get_conversation, session_id)
+    if target is None:
+        raise OmnigentError("Session not found", code=ErrorCode.NOT_FOUND)
+    await _refuse_otto_lineage(target, source, conversation_store)
+    if body.mode in APPROVAL_SKIPPING_PERMISSION_MODES:
+        raise OmnigentError(
+            "Only the person can pick a mode that skips approval", code=ErrorCode.FORBIDDEN
+        )
+    await asyncio.to_thread(
+        refuse_unowned_sessions,
+        [session_id],
+        user_id=user_id,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+    )
+    await require_session_scope(request, session_id)
+    harness = await asyncio.to_thread(
+        lambda: _permission_harness_for_session(
+            target, agent_store=agent_store, agent_cache=agent_cache
+        )
+    )
+    field = _MODE_FIELDS.get(harness or "")
+    if field is None:
+        raise OmnigentError(
+            "This session has no permission mode Otto can switch", code=ErrorCode.INVALID_INPUT
+        )
+    if await _get_runner_client(session_id, runner_router) is not None:
+        update = getattr(request.app.state, "session_update", None)
+        if update is None:
+            raise OmnigentError(
+                "This server can't change sessions", code=ErrorCode.RUNNER_UNAVAILABLE
+            )
+        change = UpdateSessionRequest.model_validate({field: body.mode})
+        await update(request, session_id, change, include_usage=False)
+        applied = "now"
+    elif harness == "claude-native":
+        await asyncio.to_thread(_pin_offline_claude_mode, conversation_store, target, body.mode)
+        applied = "next_launch"
+    else:
+        raise OmnigentError(
+            "That session isn't running; start it, then switch its mode",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )
+    _logger.info(
+        "Otto session %s set session %s to permission mode %s for its owner (%s)",
+        source,
+        session_id,
+        body.mode,
+        applied,
+    )
+    return {
+        "object": "assistant.session_mode",
+        "session_id": session_id,
+        "mode": body.mode,
+        "applied": applied,
+    }
+
+
+# The PATCH field each switchable native harness takes its mode in.
+_MODE_FIELDS = {
+    "claude-native": "permission_mode",
+    "devin-native": "permission_mode",
+    "codex-native": "approval_mode",
+}
+
+
+async def _refuse_otto_lineage(
+    target: Conversation, source: str | None, conversation_store: ConversationStore
+) -> None:
+    """Refuse an Otto session, Otto's sub-agents and side chats: their modes are the person's."""
+    labels = target.labels or {}
+    lineage = await asyncio.to_thread(_ancestor_session_ids, conversation_store, target.id)
+    side_chat_source = labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
+    if (
+        target.id == source
+        or labels.get(ASSISTANT_LABEL_KEY)
+        or source in lineage
+        or (labels.get(SIDE_CHAT_LABEL_KEY) and side_chat_source in (source, *lineage))
+    ):
+        raise OmnigentError(
+            "Otto's own sessions keep the mode the person picks", code=ErrorCode.FORBIDDEN
+        )
+
+
+def _pin_offline_claude_mode(
+    conversation_store: ConversationStore, target: Conversation, mode: str
+) -> None:
+    """Keep *mode* in a stopped Claude Code session's launch settings for its next launch.
+
+    A project role takes only the safe flags generated for its mode; any other session keeps
+    its other launch args, as a live switch pins them.
+    """
+    from omnigent.factory.role_launch import role_permission_args, role_requires_approval
+
+    if mode not in _CLAUDE_NATIVE_PERMISSION_MODES:
+        raise OmnigentError(
+            f"mode must be one of {sorted(_CLAUDE_NATIVE_PERMISSION_MODES)}",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    if role_requires_approval(target.labels or {}):
+        args = role_permission_args("claude-native", mode)
+    else:
+        args = _pin_claude_permission_launch_args(target.terminal_launch_args, mode)
+    conversation_store.update_conversation(target.id, terminal_launch_args=args)

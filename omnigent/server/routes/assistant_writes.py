@@ -14,9 +14,11 @@ from fastapi import APIRouter, Depends, Request
 from omnigent.server.assistant_person_actions import (
     AssistantMandateProposal,
     AssistantPromptAnswer,
+    AssistantSessionMode,
     AssistantSignOff,
     answer_prompt_for_owner,
     resolve_mandate_proposal_for_owner,
+    set_session_mode_for_owner,
     sign_off_for_owner,
 )
 from omnigent.server.assistant_writes import (
@@ -198,6 +200,28 @@ def create_assistant_writes_router(
             conversation_store=conversations,
             permission_store=permissions,
             agent_store=state.agent_store,
+            runner_router=getattr(state, "runner_router", None) or get_server_runner_router(),
+        )
+
+    @router.post("/assistant/agent/sessions/permission-mode")
+    async def agent_session_mode(request: Request, body: AssistantSessionMode) -> dict[str, Any]:
+        user_id, _, source = await agent_assistant(
+            request,
+            "Changing a session's permission mode",
+            auth_provider=auth_provider,
+            conversations=conversations,
+            permissions=permissions,
+        )
+        state = request.app.state
+        return await set_session_mode_for_owner(
+            request,
+            user_id,
+            source,
+            body,
+            conversation_store=conversations,
+            permission_store=permissions,
+            agent_store=state.agent_store,
+            agent_cache=getattr(state, "agent_cache", None),
             runner_router=getattr(state, "runner_router", None) or get_server_runner_router(),
         )
 

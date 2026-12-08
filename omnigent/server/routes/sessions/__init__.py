@@ -836,6 +836,7 @@ def create_sessions_router(
     register_project_session_create: Callable[..., None] | None = None,
     register_project_session_delete: Callable[..., None] | None = None,
     register_project_session_branch: Callable[..., None] | None = None,
+    register_session_update: Callable[..., None] | None = None,
 ) -> APIRouter:
     """
     Factory that builds the sessions router.
@@ -947,6 +948,7 @@ def create_sessions_router(
         register_session_create=register_session_create,
         register_project_session_create=register_project_session_create,
         register_project_session_branch=register_project_session_branch,
+        register_session_update=register_session_update,
     )
 
     register_hooks_routes(

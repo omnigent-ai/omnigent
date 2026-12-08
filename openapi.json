@@ -1017,6 +1017,42 @@
         "title": "AssistantSendBody",
         "type": "object"
       },
+      "AssistantSessionMode": {
+        "additionalProperties": false,
+        "description": "The arguments of `assistant_session_mode`: one session's permission mode.",
+        "properties": {
+          "mode": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Mode",
+            "type": "string"
+          },
+          "requested_by": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Requested By"
+          },
+          "session_id": {
+            "maxLength": 200,
+            "minLength": 1,
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "mode"
+        ],
+        "title": "AssistantSessionMode",
+        "type": "object"
+      },
       "AssistantSessionsArchive": {
         "additionalProperties": false,
         "description": "The arguments of `assistant_sessions_archive`: up to 20 sessions the owner owns.",
@@ -25431,6 +25467,49 @@
           }
         },
         "summary": "Agent Sessions Archive",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
+    "/v1/assistant/agent/sessions/permission-mode": {
+      "post": {
+        "operationId": "agent_session_mode_v1_assistant_agent_sessions_permission_mode_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/AssistantSessionMode"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Agent Session Mode V1 Assistant Agent Sessions Permission Mode Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Agent Session Mode",
         "tags": [
           "assistant"
         ]

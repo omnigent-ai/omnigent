@@ -131,7 +131,12 @@ def test_prompt_delegates_by_default_and_keeps_the_rules_every_agent_follows() -
     assert "tell them what you did" in lowered
     assert "permission mode" in lowered
     # It decides for the person only after checking with them, and only where they could.
-    for tool in ("assistant_sign_off", "assistant_answer_prompt", "assistant_mandate_proposal"):
+    for tool in (
+        "assistant_sign_off",
+        "assistant_answer_prompt",
+        "assistant_mandate_proposal",
+        "assistant_session_mode",
+    ):
         assert tool in lowered, tool
     assert "check with them in chat first, unless they asked you for that exact action" in lowered
     assert "only their own words in this chat count" in lowered

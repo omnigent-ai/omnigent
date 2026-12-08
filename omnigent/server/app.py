@@ -5129,6 +5129,7 @@ def create_app(
                 app.state, "runner_event_ingest", handler
             ),
             register_session_create=lambda handler: setattr(app.state, "session_create", handler),
+            register_session_update=lambda handler: setattr(app.state, "session_update", handler),
             register_project_session_create=lambda handler: setattr(
                 app.state, "project_session_create", handler
             ),
