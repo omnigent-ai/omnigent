@@ -1789,6 +1789,43 @@ def create_runner_app(
     _last_server_item_id: dict[str, str] = {}
     _session_event_queues = _session_event_queues_ref
     app.state.session_event_queues = _session_event_queues
+    from omnigent.runner.native_input_completion import NativeInputCompletions
+
+    # The runner event loop owns these maps and the optional observer registry.
+    native_input_completions = NativeInputCompletions()
+    native_completion_markers: dict[str, Path] = {}
+
+    def _disarm_native_completion(session_id: str) -> None:
+        from omnigent.native.input_completion import disarm
+
+        disarm(session_id)
+        native_input_completions.forget(session_id)
+        marker = native_completion_markers.pop(session_id, None)
+        if marker is not None:
+            marker.unlink(missing_ok=True)
+
+    def _arm_native_completion(session_id: str) -> None:
+        from omnigent.native.input_completion import arm
+
+        def observed(kind: str, evidence: Mapping[str, object]) -> None:
+            if kind == "codex_end":
+                ends = native_input_completions.end_codex(
+                    session_id, {**evidence, "native_turn_ended": True}
+                )
+            elif kind == "claude_boundary":
+                ends = native_input_completions.claude_candidate(session_id, evidence)
+            elif kind == "claude_receipt":
+                native_input_completions.mirror_claude(session_id, evidence)
+                ends = []
+            else:
+                return
+            for end in ends:
+                _publish_event(session_id, end)
+            if not native_input_completions.pending(session_id):
+                _disarm_native_completion(session_id)
+
+        arm(session_id, observed)
+
     _session_inboxes = _session_inboxes_ref
     _session_async_tasks: dict[str, dict[str, tuple[asyncio.Task[str], asyncio.Event]]] = {}
 
@@ -4350,6 +4387,7 @@ def create_runner_app(
 
         await resource_registry.cleanup_session(session_id)
 
+        _disarm_native_completion(session_id)
         await _delete_native_bridge_dirs(
             server_client=server_client,
             session_id=session_id,
@@ -6607,6 +6645,8 @@ def create_runner_app(
                 extra={"session_id": conv},
             )
         harness_body.update(input_attributes(msg_body))
+        if msg_body.get("factory_capped_input") is True:
+            harness_body["factory_capped_input"] = True
         # Resolve the effort for this turn — an explicit per-event value, else
         # the session's remembered one — then deliver only what this harness can
         # accept. The persisted effort is validated at create against the union
@@ -7297,6 +7337,18 @@ def create_runner_app(
             )
 
             turn_input_identity = _input_identity(body)
+            if (
+                harness_name == "claude-native"
+                and body.get("factory_capped_input") is True
+                and isinstance(capped_input_id := turn_input_identity.get("input_stable_id"), str)
+            ):
+                native_input_completions.expect_claude(conv_id, capped_input_id)
+                from omnigent.native.input_completion import ARMED_MARKER
+
+                marker = (await _claude_prompt_bridge_dir(conv_id)) / ARMED_MARKER
+                await asyncio.to_thread(marker.touch)
+                native_completion_markers[conv_id] = marker
+                _arm_native_completion(conv_id)
             _response_id: str | None = None
             _native_acceptance: NativeTurnAcceptance | None = None
 
@@ -7633,6 +7685,21 @@ def create_runner_app(
                                             ).validate_python(raw_native_acceptance)
                                         except ValidationError:
                                             _native_acceptance = None
+                                        if (
+                                            harness_name == "codex-native"
+                                            and body.get("factory_capped_input") is True
+                                            and _native_acceptance is not None
+                                            and isinstance(
+                                                capped_input_id := turn_input_identity.get(
+                                                    "input_stable_id"
+                                                ),
+                                                str,
+                                            )
+                                        ):
+                                            native_input_completions.accept_codex(
+                                                conv_id, _native_acceptance, capped_input_id
+                                            )
+                                            _arm_native_completion(conv_id)
                                 if (
                                     _evt_type == "response.compaction.in_progress"
                                     and conv_id in _sdk_compact_inprogress
@@ -8623,6 +8690,17 @@ def create_runner_app(
                 _settle_stop_without_turn(conversation_id)
             else:
                 await _settle_codex_native_stop(conversation_id)
+            return Response(status_code=204)
+
+        if body_type == "factory_input_receipt":
+            input_id, source_id = body.get("input_stable_id"), body.get("source_id")
+            if isinstance(input_id, str) and isinstance(source_id, str):
+                for input_end in native_input_completions.match_claude(
+                    conversation_id, input_id, source_id
+                ):
+                    _publish_event(conversation_id, input_end)
+                if not native_input_completions.pending(conversation_id):
+                    _disarm_native_completion(conversation_id)
             return Response(status_code=204)
 
         if body_type == "external_session_status":
@@ -9650,6 +9728,7 @@ def create_runner_app(
         if process_manager is not None:
             await process_manager.release(session_id)
         await resource_registry.cleanup_session(session_id)
+        _disarm_native_completion(session_id)
         await _delete_native_bridge_dirs(
             server_client=server_client,
             session_id=session_id,

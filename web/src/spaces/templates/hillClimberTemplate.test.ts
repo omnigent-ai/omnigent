@@ -2098,6 +2098,31 @@ describe("hill climber failed actions", () => {
     requestedAt: "2026-12-02T10:00:00Z",
   };
 
+  it("says why an interrupted action stopped in words, and shows no text for other reasons", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    const interrupted = (reason: string) =>
+      page.actionWatches[0].listener({
+        status: "live",
+        items: [{ ...FAILED_EVALUATION, status: "interrupted", reason, summary: null }],
+      } as never);
+    interrupted("not_started");
+    await waitFor(() => expect(document.body.textContent).toContain("Didn't start"));
+    // The same action, only its reason changes: the page shows the new reason.
+    interrupted("runner_offline");
+    await waitFor(() => expect(document.body.textContent).toContain("Lost its session's host"));
+    expect(document.body.textContent).not.toContain("Didn't start");
+    // A reason outside the list, or an inherited property name, shows no text of its own.
+    interrupted("some_unlisted_reason");
+    await waitFor(() => expect(document.body.textContent).toContain("Ended: interrupted"));
+    expect(document.body.textContent).not.toContain("unlisted");
+    interrupted("constructor");
+    await waitFor(() => expect(document.body.textContent).not.toContain("Lost its session's host"));
+    expect(document.body.textContent).toContain("Ended: interrupted");
+    expect(document.body.textContent).not.toContain("function");
+  });
+
   it("shows a failed evaluation and offers Evaluate again, not discard, when the page did not send it", async () => {
     const page = startClimber();
     await waitFor(() => expect(page.ready()).toBe(true));

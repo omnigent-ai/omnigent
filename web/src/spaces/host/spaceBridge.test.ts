@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { waitFor } from "@testing-library/react";
 
@@ -539,6 +539,103 @@ describe("startSpaceBridge", () => {
     expect(callRpc).not.toHaveBeenCalled();
   });
 
+  describe("the viewer's decision on letting the space see their sessions", () => {
+    const SESSIONS_READ_CONTEXT = {
+      ...CONTEXT,
+      capabilities: ["data.read" as const, "sessions.read" as const],
+    };
+    // Answers only when the bridge aborts the call, as the viewer's list read would at its deadline.
+    const neverAnswers = (_request: unknown, signal: AbortSignal) =>
+      new Promise<never>((_resolve, reject) => {
+        signal.addEventListener("abort", () => reject(new DOMException("aborted", "AbortError")));
+      });
+    const sessionRequest = (id: string, method: string, deadlineMs: number) => ({
+      v: 1,
+      kind: "request",
+      id,
+      method,
+      params: method === "sessions.v1.list" ? { limit: 5 } : {},
+      deadlineMs,
+    });
+
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("holds a session call's deadline while the decision is open, then runs it from a full deadline", async () => {
+      const listSessions = vi.fn(neverAnswers);
+      const { port, bridge } = start({ context: SESSIONS_READ_CONTEXT, listSessions });
+      port.fromFrame(sessionRequest("r1", "sessions.v1.list", 1_000));
+
+      bridge.setConsentPending(true);
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(port.responseFor("r1")).toBeUndefined();
+
+      bridge.setConsentPending(false);
+      await vi.advanceTimersByTimeAsync(999);
+      expect(port.responseFor("r1")).toBeUndefined();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED" },
+      });
+    });
+
+    it("holds a session call that starts while the decision is open", async () => {
+      const listSessions = vi.fn(neverAnswers);
+      const { port, bridge } = start({ context: SESSIONS_READ_CONTEXT, listSessions });
+      bridge.setConsentPending(true);
+      port.fromFrame(sessionRequest("r1", "sessions.v1.list", 1_000));
+
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(port.responseFor("r1")).toBeUndefined();
+      bridge.setConsentPending(false);
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED" },
+      });
+    });
+
+    it("keeps a data call's deadline running while the decision is open", async () => {
+      const callRpc = vi.fn<CallRpc>((_method, _params, signal) => neverAnswers(undefined, signal));
+      const { port, bridge } = start({ context: SESSIONS_READ_CONTEXT, callRpc });
+      bridge.setConsentPending(true);
+      port.fromFrame({
+        ...request("r1", "data.v1.get", { collection: "cards", id: "c1" }),
+        deadlineMs: 1_000,
+      });
+
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "DEADLINE_EXCEEDED" },
+      });
+    });
+
+    it("tells the frame when the decision opens and when it is made, once each", () => {
+      const { port, bridge } = start({ context: SESSIONS_READ_CONTEXT });
+      const consentEvents = () =>
+        port.posted.filter(
+          (message) =>
+            typeof message === "object" &&
+            message !== null &&
+            (message as { event?: string }).event === "sessions.consent",
+        );
+
+      bridge.setConsentPending(true);
+      bridge.setConsentPending(true);
+      bridge.setConsentPending(false);
+      expect(consentEvents()).toEqual([
+        { v: 1, kind: "event", event: "sessions.consent", pending: true },
+        { v: 1, kind: "event", event: "sessions.consent", pending: false },
+      ]);
+    });
+  });
+
   describe("navigation", () => {
     it("opens a New session page without any capability and without calling the server", () => {
       const openPage = vi.fn((_request: SpacePageRequest) => true);
@@ -605,6 +702,62 @@ describe("startSpaceBridge", () => {
         display: "tab",
       });
       expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { opened: true } });
+    });
+
+    it("opens an external https URL", () => {
+      const openPage = vi.fn((_request: SpacePageRequest) => true);
+      const { port } = start({ openPage });
+
+      port.fromFrame(
+        request("r1", "navigation.v1.openUrl", {
+          url: "https://example.com/issues/123?tab=all#top",
+        }),
+      );
+
+      expect(openPage).toHaveBeenCalledWith({
+        kind: "openUrl",
+        url: "https://example.com/issues/123?tab=all#top",
+      });
+      expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { opened: true } });
+    });
+
+    it.each([
+      "http://example.com/plain",
+      "javascript:alert(1)",
+      "data:text/html,hello",
+      "blob:https://example.com/1234",
+      "file:///etc/passwd",
+      "/relative/path",
+      "example.com/no-scheme",
+      "https://user:pass@example.com/secret",
+      "https://user@example.com/secret",
+      "https://example.com/bad\nline",
+      "\nhttps://example.com/leading-newline",
+      "https://example.com/trailing-tab\t",
+      `https://example.com/${"a".repeat(SPACE_LIMITS.maxExternalUrlLength)}`,
+      "",
+    ])("refuses non-https, relative, or credentialed URL %j", (url) => {
+      const openPage = vi.fn((_request: SpacePageRequest) => true);
+      const { port } = start({ openPage });
+
+      port.fromFrame(request("r1", "navigation.v1.openUrl", { url }));
+
+      expect(openPage).not.toHaveBeenCalled();
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "INVALID_ARGUMENT" },
+      });
+    });
+
+    it("refuses navigation.v1.openUrl when navigation is off (preview mode)", () => {
+      const { port } = start({ openPage: undefined });
+
+      port.fromFrame(request("r1", "navigation.v1.openUrl", { url: "https://example.com/docs" }));
+
+      expect(port.responseFor("r1")).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      });
     });
 
     it.each([

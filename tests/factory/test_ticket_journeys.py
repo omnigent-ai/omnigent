@@ -1077,6 +1077,8 @@ async def test_list_card_session_facts_follow_live_read_access(
         sessions.set_session_live_status(session.id, "idle")
         sessions.touch_runner_liveness(["facts-runner"], now)
         listed = (await board.request("GET", user=AS_BOB))["data"][0]
+        # Browser freshness calculations need the server's observation time, not the session's age.
+        assert listed["card_status"]["observed_at"] >= now
         assert listed["card_status"]["agents"][0]["state"] == expected
     sessions.set_pending_elicitation_count(session.id, 0)
     sessions.set_session_live_status(session.id, "running")
@@ -1122,7 +1124,14 @@ async def test_list_card_session_facts_follow_live_read_access(
     from omnigent.db.envelope import EnvelopeCipherUnavailableError, EnvelopeDecodeError
 
     diagnostic = "private-cipher-diagnostic-example"
-    for failure in ("statement", "decode", "cipher", "chain", "driver", "total"):
+    for failure, expected_class in (
+        ("statement", "StatementError"),
+        ("decode", "EnvelopeDecodeError"),
+        ("cipher", "EnvelopeCipherUnavailableError"),
+        ("chain", "RuntimeError"),
+        ("driver", "OperationalError"),
+        ("total", "RuntimeError"),
+    ):
 
         def fail_session_read(
             _conn: Any, _cursor: Any, sql: str, params: Any, *_args: Any, failure: str = failure
@@ -1169,6 +1178,8 @@ async def test_list_card_session_facts_follow_live_read_access(
             if record.name == "omnigent.factory.ticket_card_status"
         ]
         assert records and all(record.exc_info is None for record in records)
+        # Keep the safe diagnostic useful without exposing the nested exception or its message.
+        assert all(f"({expected_class})" in record.getMessage() for record in records)
 
     # Ask decryption remains a route error, distinct from best-effort agent hydration.
     from omnigent.factory.ticket_store import EventActor

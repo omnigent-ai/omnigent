@@ -8001,7 +8001,11 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   });
   const client = renderHome(true);
   await screen.findByText("Older server");
-  const card = (title: string) => within(screen.getByText(title, { exact: true }).closest("a")!);
+  const board = within(screen.getByTestId("factory-ticket-board"));
+  const navigation = screen.getByRole("navigation", { name: "Project views" });
+  const projectViews = within(navigation);
+  const projectHeader = within(navigation.parentElement!);
+  const card = (title: string) => within(board.getByText(title, { exact: true }).closest("a")!);
   for (const [title, _status, expected] of cases) {
     if (expected)
       expect
@@ -8017,7 +8021,7 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   const lists = () =>
     recorded.filter(({ path }) => path.split("?")[0] === `/v1/projects/${PROJECT_ID}/tickets`)
       .length;
-  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
+  fireEvent.click(board.getByRole("button", { name: "Load more" }));
   await waitFor(() => expect(releasePage).toBeDefined());
   await act(async () => {
     vi.advanceTimersByTime(31_000);
@@ -8026,7 +8030,7 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   await act(async () => {
     releasePage!();
   });
-  await screen.findByText("Another agent ticket");
+  await board.findByText("Another agent ticket");
   const initial = lists();
   const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
   fireEvent(document, new Event("visibilitychange"));
@@ -8067,21 +8071,21 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
       Object.fromEntries(Object.entries(beforeBatch).map(([path, count]) => [path, count + 1])),
     ),
   );
-  fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+  fireEvent.click(projectViews.getByRole("link", { name: "Summary" }));
   const beforeCovered = lists();
   await act(async () => {
     vi.advanceTimersByTime(31_000);
     await vi.advanceTimersByTimeAsync(10);
   });
   expect(lists()).toBe(beforeCovered);
-  fireEvent.click(screen.getByRole("link", { name: "Board" }));
+  fireEvent.click(projectViews.getByRole("link", { name: "Board" }));
   await waitFor(() => expect(lists()).toBeGreaterThan(beforeCovered));
   expect(card("Running").getByTestId("factory-card-status-text")).toHaveTextContent(
     "Linked session running",
   );
-  fireEvent.click(screen.getByRole("button", { name: "Files" }));
+  fireEvent.click(projectHeader.getByRole("button", { name: "Files" }));
   await screen.findByRole("complementary", { name: "Files" });
-  expect(screen.getByText("Running", { exact: true })).toBeVisible();
+  expect(board.getByText("Running", { exact: true })).toBeVisible();
   const beforeFiles = perList();
   // Observe successful reads between batches, without rendering every simulated second.
   await act(async () => {
@@ -8166,8 +8170,9 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
     });
     const gatedClient = renderHome(true);
     await screen.findByText("Gated running");
-    expect(screen.getByRole("img", { name: "Needs a person" })).toBeInTheDocument();
-    expect(screen.queryByRole("img", { name: "Needs you" })).toBeNull();
+    const gatedBoard = within(screen.getByTestId("factory-ticket-board"));
+    expect(gatedBoard.getByRole("img", { name: "Needs a person" })).toBeInTheDocument();
+    expect(gatedBoard.queryByRole("img", { name: "Needs you" })).toBeNull();
     expect(screen.queryByTestId("factory-card-status")).toBeNull();
     const before = factoryRequests(gated).length;
     await act(async () => {
