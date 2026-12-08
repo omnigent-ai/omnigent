@@ -596,17 +596,20 @@ def _task_event(task: ScheduledTask) -> SessionEventInput:
     )
 
 
-def build_on_missed(deps: FireDeps) -> Callable[[int, str, int], Awaitable[None]]:
+def build_on_missed(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable[None]]:
     """Report a gap in legacy timers once, without replaying agent work."""
     from omnigent.server.scheduled.rrule import get_next_fire_time
 
-    async def on_missed(workspace_id: int, task_id: str, observed_at: int) -> None:
-        with workspace_scope(workspace_id):
+    async def on_missed(task: ScheduledTask, observed_at: int) -> None:
+        with workspace_scope(task.workspace_id):
             store = deps.scheduled_task_store
-            task = await asyncio.to_thread(store.get, task_id)
-            if task is None or task.state != "active" or task.kind == "timer":
+            current = await asyncio.to_thread(store.get, task.id)
+            if current is None or current.state != "active" or current.kind == "timer":
                 return
-            runs, _ = await asyncio.to_thread(store.list_runs, task.id, limit=1)
+            # Later firings must not move this observation's accounting watermark.
+            runs, _ = await asyncio.to_thread(
+                store.list_runs, task.id, limit=1, scheduled_through=observed_at
+            )
             after = max(task.created_at, task.updated_at or 0, task.last_run_at or 0)
             if runs:
                 latest = runs[0]
@@ -620,7 +623,8 @@ def build_on_missed(deps: FireDeps) -> Callable[[int, str, int], Awaitable[None]
                 return
             scheduled_at = int(missed.timestamp())
             run_id = uuid.uuid5(
-                uuid.NAMESPACE_URL, f"scheduled-missed:{workspace_id}:{task.id}:{scheduled_at}"
+                uuid.NAMESPACE_URL,
+                f"scheduled-missed:{task.workspace_id}:{task.id}:{scheduled_at}",
             ).hex
             if await asyncio.to_thread(store.get_run, run_id) is not None:
                 return
@@ -1968,10 +1972,11 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
             )
         return replace(task, host_id=None, workspace=None)
 
-    await _await_host_reconnect(deps, task)
-    host_id = task.host_id
+    host_id = await _await_host_reconnect(deps, task)
     if host_id is None:
-        host_id = await _resolve_owner_host(deps, task)
+        host_id = task.host_id
+        if host_id is None:
+            host_id = await _resolve_owner_host(deps, task)
     workspace = task.workspace
     if workspace is None:
         # Authorize a PINNED host's ownership BEFORE the home-dir stat below.
@@ -2017,21 +2022,27 @@ def _online_owner_hosts(deps: FireDeps, task: ScheduledTask) -> list[str]:
     ]
 
 
-async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> None:
-    """Give a registered host a bounded chance to reconnect before resolving it."""
+async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> str | None:
+    """Wait briefly for an eligible host and return its reusable selection."""
     registry, store = deps.host_registry, deps.host_store
     grace_s = deps.host_reconnect_grace_s
     if registry is None or store is None or grace_s <= 0:
-        return
+        return None
 
-    def online() -> bool:
+    async def available_host() -> str | None:
         if task.host_id is not None:
-            return registry.get(task.host_id) is not None
-        return bool(_online_owner_hosts(deps, task))
+            return task.host_id if registry.get(task.host_id) is not None else None
+        try:
+            return await _resolve_owner_host(deps, task)
+        except _CannotLaunchScheduledFire as exc:
+            if exc.error_code != "no_online_host":
+                raise
+            return None
 
-    # The normal resolution and preflight already authorize an online host.
-    if online():
-        return
+    # Reuse unpinned selection's keyed authorization instead of reading it twice.
+    host_id = await available_host()
+    if host_id is not None:
+        return host_id
     if task.host_id is not None:
         await _authorize_pinned_host(deps, task, task.host_id)
     _logger.info("scheduled fire: task %s waiting up to %.0fs for its host", task.id, grace_s)
@@ -2039,7 +2050,8 @@ async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> None:
     deadline = time.monotonic() + grace_s
     while (remaining := deadline - time.monotonic()) > 0:
         await asyncio.sleep(min(1.0, remaining))
-        if online():
+        host_id = await available_host()
+        if host_id is not None:
             break
     current = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
     if current is None or before_wait is None or current.state == "deleted":
@@ -2068,6 +2080,7 @@ async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> None:
             raise _CannotLaunchScheduledFire(
                 skip, error_code="proactive_agent_off", status="skipped"
             )
+    return host_id
 
 
 async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:

@@ -486,6 +486,7 @@ async def test_ten_minute_timer_by_execution(execution_target, session_mode):
     "scenario",
     [
         "reconnect",
+        "refused_then_reconnect",
         "offline",
         "missed",
         "reporter_failure",
@@ -590,10 +591,10 @@ async def test_host_reconnect_and_missed_run_history(
         )
         report_missed = fire_module.build_on_missed(deps)
 
-        async def missed_callback(workspace_id, task_id, observed_at):
-            if task_id == task.id:
+        async def missed_callback(snapshot, observed_at):
+            if snapshot.id == task.id:
                 raise RuntimeError("history storage unavailable")
-            await report_missed(workspace_id, task_id, observed_at)
+            await report_missed(snapshot, observed_at)
 
     if scenario == "reporter_delay":
         from datetime import UTC, datetime
@@ -601,6 +602,7 @@ async def test_host_reconnect_and_missed_run_history(
 
         from omnigent.server.scheduled.rrule import get_next_fire_time
 
+        clock.advance(7200)
         occurrence = get_next_fire_time(
             task.rrule, datetime.fromtimestamp(clock.now(), UTC), ZoneInfo("UTC")
         )
@@ -609,9 +611,23 @@ async def test_host_reconnect_and_missed_run_history(
         observed_at = int(clock.now())
         observations = []
 
-        async def missed_callback(workspace_id, task_id, boundary):
-            observations.append(boundary)
-            clock.advance(0.2)
+        report_missed = fire_module.build_on_missed(deps)
+        monkeypatch.setattr(
+            "omnigent.stores.scheduled_task_store.sqlalchemy_store.now_epoch",
+            lambda: int(clock.now()),
+        )
+
+        async def missed_callback(*observation):
+            observations.append(observation[-1])
+            if len(observations) == 1:
+                jobs = list(engine._jobs.values())
+                assert len(jobs) == 2 and all(job.next_run_epoch == due for job in jobs)
+                clock.advance(0.2)
+                for job in jobs:
+                    await _fire_timer(job.timer)
+                await asyncio.gather(*list(fire_module._PENDING_FIRES))
+                assert all(len(store.list_runs(row.id)[0]) == 1 for row in (task, neighbor))
+            await report_missed(*observation)
 
     scheduler_options = {"on_missed": missed_callback} if missed_callback else {}
 
@@ -633,21 +649,38 @@ async def test_host_reconnect_and_missed_run_history(
         if scenario == "host_reads":
             hosts.upsert_on_connect(host_id, "scheduled-host", "local")
             conn = registry.register(host_id, FakeWebSocket(), _make_hello(), owner="local")
+    refused_host_id = None
+    if scenario == "refused_then_reconnect":
+        # A live connection is not ready until its durable host record is eligible.
+        task = store.update(task.id, host_id=None)
+        refused_host_id = uuid.uuid4().hex
+        hosts.reserve_sandbox_host(
+            host_id=refused_host_id,
+            name="ordinary-sign-in-sandbox",
+            user_id="local",
+            provider="modal",
+        )
+        hosts.upsert_on_connect(refused_host_id, "ordinary-sign-in-sandbox", "local")
+        registry.register(refused_host_id, FakeWebSocket(), _make_hello(), owner="local")
+        assert not registry.get(refused_host_id).registered_with_managed_token
     engine = scheduler()
     if scenario == "reporter_delay":
-        # Slow advisory history must not discard the next occurrence of either task.
+        # A newer run must not erase the outage while another task's report is delayed.
         deps.host_reconnect_grace_s = 0
         try:
             await engine.start()
-            jobs = list(engine._jobs.values())
-            assert len(jobs) == 2 and all(job.next_run_epoch == due for job in jobs)
             assert observations == [observed_at, observed_at]
-            for job in jobs:
-                await _fire_timer(job.timer)
-            await asyncio.gather(*list(fire_module._PENDING_FIRES))
-            for task_id in (task.id, neighbor.id):
-                (run,) = store.list_runs(task_id)[0]
-                assert run.scheduled_at == due and run.error_code == "host_offline"
+            for row in (task, neighbor):
+                runs = store.list_runs(row.id)[0]
+                missed = [run for run in runs if run.error_code == "schedule_missed"]
+                fired = [run for run in runs if run.error_code == "host_offline"]
+                assert len(missed) == 1, "A newer occurrence hid the preceding outage"
+                assert len(fired) == 1 and fired[0].scheduled_at == due
+                assert missed[0].scheduled_at < observed_at < fired[0].scheduled_at
+            engine.stop()
+            engine = scheduler()
+            await engine.start()
+            assert all(len(store.list_runs(row.id)[0]) == 2 for row in (task, neighbor))
         finally:
             engine.stop()
         return
@@ -755,8 +788,12 @@ async def test_host_reconnect_and_missed_run_history(
 
             statements = capture.enter_context(recorded_statements(db_uri))
         if scenario == "host_reads":
-            await fire_module._await_host_reconnect(deps, task)
-            assert not statements, "An online host added preflight database reads"
+            resolved = await fire_module._resolve_effective_task(deps, task)
+            assert resolved.host_id == host_id
+            host_reads = [query for query in statements if "from hosts" in query.lower()]
+            assert len(host_reads) == 1, "Availability must reuse selection's keyed read"
+            assert "hosts.host_id =" in host_reads[0]
+            statements.clear()
             peer = asyncio.create_task(host_peer())
             await timers.fire_latest()
             await poll_until_async(lambda: bool(launch_frames), timeout_s=10, interval_s=0.01)
@@ -838,7 +875,13 @@ async def test_host_reconnect_and_missed_run_history(
                 updated = store.update(task.id, **changes)
                 assert updated.updated_at == task.updated_at
         if (
-            scenario in {"reconnect", "host_reads_reconnect", "accounting_during_wait"}
+            scenario
+            in {
+                "reconnect",
+                "host_reads_reconnect",
+                "accounting_during_wait",
+                "refused_then_reconnect",
+            }
             or changed_during_wait
         ):
             hosts.upsert_on_connect(host_id, "scheduled-host", "local")
@@ -884,6 +927,8 @@ async def test_host_reconnect_and_missed_run_history(
         capture.close()
         engine.stop()
         registry.deregister(host_id)
+        if refused_host_id is not None:
+            registry.deregister(refused_host_id)
         if scheduled_fire is not None:
             scheduled_fire.cancel()
             with contextlib.suppress(asyncio.CancelledError):

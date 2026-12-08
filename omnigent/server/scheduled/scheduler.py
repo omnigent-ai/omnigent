@@ -79,6 +79,7 @@ class _Job:
     workspace_id: int
     trigger: RRuleTrigger
     tz: ZoneInfo
+    snapshot: ScheduledTask
     next_run: datetime | None = None
     next_run_epoch: float | None = None
     timer: Any = None
@@ -107,8 +108,8 @@ class ScheduledTaskScheduler:
         scheduled_task_id)`` when a task is due. Exceptions are caught and
         logged so a failing fire never stops the timer from re-arming.
         Returning False unregisters the job; True or None keeps it armed.
-    :param on_missed: Optional callback reporting missed occurrences through an
-        observed epoch, at startup or after a late timer. Never launches work.
+    :param on_missed: Optional callback receiving the task snapshot and observed
+        epoch, at startup or after a late timer. Never launches work.
     :param now: Returns the current epoch seconds. Injectable for tests;
         defaults to :func:`time.time`.
     :param schedule_call: Arms a timer: ``(delay_s, factory) -> handle`` where
@@ -123,7 +124,7 @@ class ScheduledTaskScheduler:
         store: _ActiveTaskSource,
         on_fire: OnFire,
         *,
-        on_missed: Callable[[int, str, int], Awaitable[None]] | None = None,
+        on_missed: Callable[[ScheduledTask, int], Awaitable[None]] | None = None,
         now: Callable[[], float] = time.time,
         schedule_call: Callable[[float, Callable[[], Any]], Any] | None = None,
         cancel_call: Callable[[Any], None] | None = None,
@@ -183,7 +184,7 @@ class ScheduledTaskScheduler:
                     if self._startup_changes is not changed:
                         return
                     if self._jobs.get((job.workspace_id, job.task_id)) is job:
-                        await self._report_missed(job.workspace_id, job.task_id, observed_at)
+                        await self._report_missed(job, observed_at)
         finally:
             if self._startup_changes is changed:
                 self._startup_changes = None
@@ -280,6 +281,7 @@ class ScheduledTaskScheduler:
             workspace_id=task.workspace_id,
             trigger=trigger,
             tz=_resolve_tz(task.timezone),
+            snapshot=task,
         )
         self._jobs[(task.workspace_id, task.id)] = job
         self._arm(job)
@@ -329,15 +331,15 @@ class ScheduledTaskScheduler:
             if self._jobs.get((job.workspace_id, job.task_id)) is job:
                 self._arm(job)
 
-    async def _report_missed(self, workspace_id: int, task_id: str, observed_at: int) -> None:
+    async def _report_missed(self, job: _Job, observed_at: int) -> None:
         """Keep advisory history failures from interrupting task scheduling."""
         if self._on_missed is None:
             return
         try:
-            await self._on_missed(workspace_id, task_id, observed_at)
+            await self._on_missed(job.snapshot, observed_at)
         except Exception:
             _logger.warning(
-                "scheduler: could not report missed runs for task %s", task_id, exc_info=True
+                "scheduler: could not report missed runs for task %s", job.task_id, exc_info=True
             )
 
     async def _fire_job(self, job: _Job, *, scheduled_epoch: float) -> bool:
@@ -356,7 +358,7 @@ class ScheduledTaskScheduler:
                 now_epoch - scheduled_epoch,
             )
             if self._on_missed is not None:
-                await self._report_missed(job.workspace_id, job.task_id, int(now_epoch))
+                await self._report_missed(job, int(now_epoch))
             return False
         job.running = True
         try:
