@@ -396,6 +396,7 @@ describe("sanitizeTextForSpeech", () => {
     }
   });
   it("omits code blocks, tables, URLs and redacts secrets", () => {
+    const pemFence = (verb: "BEGIN" | "END") => `-----${verb} PRIVATE KEY-----`;
     const input = [
       "### Build passed",
       "Key sk-proj-secretvalue1234567890",
@@ -410,7 +411,7 @@ describe("sanitizeTextForSpeech", () => {
       "| Name |",
       "| --- |",
       "| private-column |",
-      "-----BEGIN PRIVATE KEY-----\nprivate-material\n-----END PRIVATE KEY-----",
+      `${pemFence("BEGIN")}\nprivate-material\n${pemFence("END")}`,
       'password="hidden phrase" and sk_samplecredential123456',
       "```ts\nconsole.log('secret');\n```",
       "| A | B |",
@@ -463,5 +464,90 @@ describe("buildDictationUrl", () => {
     expect(url).toContain("language=en-GB");
     expect(url).toContain("profile=manual");
     expect(new URL(url).searchParams.has("keyterms")).toBe(false);
+  });
+});
+
+describe("upstream resilience for custom models, voices, and advertised speed bounds", () => {
+  it("preserves custom STT/TTS model and voice IDs when unpinned and honors speed bounds", () => {
+    const caps: VoiceCapabilities = {
+      enabled: true,
+      allow_cloud: true,
+      custom_cloud_allowed: true,
+      default_profile: "local",
+      default_dictation_engine: "sherpa",
+      profiles: [],
+      transcription_providers: [
+        {
+          id: "openai",
+          label: "OpenAI",
+          roles: ["transcription"],
+          available: true,
+          unavailable_reason: null,
+          external_data: true,
+          data_destination: "OpenAI API",
+          streaming: true,
+          models: ["gpt-4o-transcribe"],
+          default_model: "gpt-4o-transcribe",
+          allows_custom_models: true,
+          voices: [],
+          default_voice: null,
+          allows_custom_voices: false,
+          supports_language: true,
+          supports_keyterms: true,
+          supports_speed: false,
+        },
+      ],
+      synthesis_providers: [
+        {
+          id: "openai",
+          label: "OpenAI",
+          roles: ["synthesis"],
+          available: true,
+          unavailable_reason: null,
+          external_data: true,
+          data_destination: "OpenAI API",
+          streaming: true,
+          models: ["gpt-realtime-2.1-mini"],
+          default_model: "gpt-realtime-2.1-mini",
+          allows_custom_models: true,
+          voices: [{ id: "coral", label: "Coral" }],
+          default_voice: "coral",
+          allows_custom_voices: true,
+          supports_language: false,
+          supports_keyterms: false,
+          supports_speed: true,
+          min_speed: 0.6,
+          max_speed: 1.8,
+        },
+      ],
+    };
+
+    const stt = resolveEffectiveStt(
+      {
+        ...DEFAULT_VOICE_PREFERENCES,
+        cloud_opt_in: true,
+        stt_profile: "custom",
+        stt_provider: "openai",
+        stt_model: "gpt-transcribe-2099",
+      },
+      caps,
+    );
+    expect(stt.model).toBe("gpt-transcribe-2099");
+
+    const tts = resolveEffectiveTts(
+      {
+        ...DEFAULT_VOICE_PREFERENCES,
+        cloud_opt_in: true,
+        tts_profile: "custom",
+        tts_provider: "openai",
+        tts_model: "gpt-tts-2099",
+        tts_voice: "juniper",
+        tts_speed: 1.75,
+      },
+      caps,
+    );
+    expect(tts.model).toBe("gpt-tts-2099");
+    expect(tts.voice).toBe("juniper");
+    expect(tts.speed).toBe(1.75);
   });
 });

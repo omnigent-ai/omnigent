@@ -598,15 +598,22 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
             return
 
         if etype == "input_audio_buffer.speech_stopped":
-            self._vad_items.add(str(event["item_id"]))
-            self._vad_audio_end_ms = int(event["audio_end_ms"])
+            item_id = event.get("item_id")
+            if item_id is not None:
+                self._vad_items.add(str(item_id))
+            audio_end = event.get("audio_end_ms")
+            if isinstance(audio_end, (int, float)) and not isinstance(audio_end, bool):
+                self._vad_audio_end_ms = int(audio_end)
             return
 
         if etype in {
             "conversation.item.input_audio_transcription.completed",
             "input_audio_buffer.committed",
         }:
-            item_id = str(event["item_id"])
+            raw_item_id = event.get("item_id")
+            if raw_item_id is None:
+                return
+            item_id = str(raw_item_id)
             if item_id in self._emitted_segments:
                 return
             if etype == "input_audio_buffer.committed":
@@ -906,7 +913,7 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
                 raise VoiceProviderError(
                     "unexpected_commit", "ElevenLabs returned an unexpected transcript segment."
                 )
-            self._emit_final(event["text"])
+            self._emit_final(str(event.get("text") or ""))
             self._pending_commits -= 1
             if not self._pending_commits:
                 self._finish_event.set()
@@ -1029,7 +1036,7 @@ def _resolve_stt_options(
     options: STTStreamOptions | None,
 ) -> STTStreamOptions:
     requested_model = options.model.strip() if options and options.model else ""
-    if requested_model and requested_model not in config.stt_models:
+    if requested_model and not config.allows_stt_model(requested_model):
         raise VoiceProviderError(
             "model_unavailable",
             f"Model {requested_model!r} is not enabled for {config.provider_id} transcription.",

@@ -45,10 +45,23 @@ let sessionStopMock: Mock<() => Promise<string>>;
 let sessionCancelMock: Mock<() => void>;
 let sessionEvents: DictationSessionEvents | null;
 
+import type * as VoicePreferencesModule from "@/lib/voicePreferences";
+
+vi.mock("@/lib/voicePreferences", async (importOriginal) => {
+  const voice = await importOriginal<typeof VoicePreferencesModule>();
+  return {
+    ...voice,
+    useVoiceInputReady: () => true,
+    useVoicePreferences: () => voice.DEFAULT_VOICE_PREFERENCES,
+  };
+});
+
 vi.mock("@/lib/dictation", () => {
   class DictationBusyError extends Error {}
+  class DictationProviderError extends Error {}
   return {
     DictationBusyError,
+    DictationProviderError,
     DictationSession: {
       start: (events: DictationSessionEvents) => sessionStartMock(events),
     },
