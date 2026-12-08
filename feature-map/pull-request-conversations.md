@@ -83,10 +83,10 @@ together in Comments.
   the PR's repository, number, title and state. The card's one action is the
   PR's other place: **Open on GitHub** when a click opens the sidebar, **Open in
   sidebar** when a click opens GitHub and the sidebar shows PRs in their own tabs,
-  else none. Tab moves into it from the focused link. A PR linked to the session,
-  or on its branch, shows its state and card from the PR data the app already
-  has, without a lookup, when that data was read in the last five minutes. A
-  host that can't look PRs up keeps the link plain, with no card.
+  else none. Tab moves into it from the focused link. The session's own PR shows
+  its state and card without a lookup when the app read its overview in the last
+  five minutes; other PRs, including those only the session's stored list names,
+  are looked up. A host that can't look PRs up keeps the link plain, with no card.
 - `chat-link-click`: With `pull_requests_v2`, a plain click on a PR link in chat,
   tool output and side chats included, opens it where **Settings › General ›
   Links › Open pull requests in** says, per device: **Omnigent** shows it in its

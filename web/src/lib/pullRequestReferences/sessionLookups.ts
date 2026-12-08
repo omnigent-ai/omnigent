@@ -5,7 +5,6 @@
 import type { QueryClient } from "@tanstack/react-query";
 
 import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
-import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
 
 import { MAX_LOOKUPS_PER_PAGE, type PageLookupBudget } from "./lookupQueue";
 import { sessionPullRequestTarget } from "./reference";
@@ -109,17 +108,13 @@ export function followSharedReferenceAnswers(
   });
 }
 
-/** A PR linked to a session, as the session's stored list or overview last fetched it. */
+/** A PR linked to a session, as the session's stored list or overview names it. */
 export interface KnownLinkedPullRequest {
   url: string;
   number: number;
   host?: string | null;
   provider?: string | null;
   title?: string | null;
-  state?: string | null;
-  is_draft?: boolean;
-  /** Epoch seconds of the fetch that read `state`; null before one did. */
-  state_checked_at?: number | null;
 }
 
 /** What a session's PR data already in the app says of its PRs, with no read of its own. */
@@ -145,44 +140,33 @@ export const NO_KNOWN_SESSION_PULL_REQUESTS: KnownSessionPullRequests = {
 };
 
 /**
- * The PRs a session already knows, as found answers for its chat's references: each linked PR
- * as the host last fetched it, and the selected PR as of the read that described it. A read older
- * than a found answer stays fresh at `now` says nothing, so the link looks the PR up instead.
+ * The PRs a session already knows, as found answers for its chat's references: its selected PR,
+ * as of when the read that described it went out, while that read is still fresh at `now`. Only
+ * the browser's own reads count, since their send times compare with its lookups'. A stored PR's
+ * check time is on the server's clock, so its link looks it up instead.
  */
 export function sessionPullRequestSeeds(
   known: KnownSessionPullRequests,
   now: number,
 ): SessionPullRequestSeed[] {
-  const seeds: SessionPullRequestSeed[] = [];
-  const add = (
-    url: string,
-    pr: Omit<PullRequestSuggestion, "url" | "repository">,
-    readAt: number,
-  ) => {
-    if (now - readAt > FOUND_FRESH_MS) return;
-    const target = sessionPullRequestTarget(url, known.linked) ?? parseCodeHostPullRequestUrl(url);
-    if (!target) return;
-    seeds.push({
+  const { selected, selectedReadAt } = known;
+  if (!selected || selectedReadAt <= 0 || now - selectedReadAt > FOUND_FRESH_MS) return [];
+  const target =
+    sessionPullRequestTarget(selected.url, known.linked) ??
+    parseCodeHostPullRequestUrl(selected.url);
+  if (!target) return [];
+  const { number, title, state, is_draft } = selected;
+  const pr = { number, title, state, is_draft, updated_at: null };
+  return [
+    {
       url: target.url,
       found: {
         kind: "found",
         pr: { ...pr, url: target.url, repository: target.repository },
-        readAt,
+        readAt: selectedReadAt,
       },
-    });
-  };
-  for (const pr of known.linked) {
-    // Only a PR whose title and state the host has fetched says enough for a card.
-    if (!pr.title || !pr.state || !pr.state_checked_at) continue;
-    const fields = { number: pr.number, title: pr.title, state: pr.state, updated_at: null };
-    add(pr.url, { ...fields, is_draft: pr.is_draft ?? false }, pr.state_checked_at * 1000);
-  }
-  const { selected, selectedReadAt } = known;
-  if (selected && selectedReadAt > 0) {
-    const { number, title, state, is_draft } = selected;
-    add(selected.url, { number, title, state, is_draft, updated_at: null }, selectedReadAt);
-  }
-  return seeds;
+    },
+  ];
 }
 
 /** One PR a session already knows, under the URL its chat's references read it by. */
@@ -193,7 +177,8 @@ export interface SessionPullRequestSeed {
 
 /**
  * Puts what the session knows of its PRs where its chat's references look: in `record`, so a card
- * for one sends no lookup, and in the shared cache. The newer read wins, as for a lookup.
+ * for one sends no lookup, and in the shared cache. The newest of the seed, the record's answer
+ * and the cached one wins, and both get it, so one the cache let go can't come back older.
  */
 export function seedSessionReferences(
   queryClient: QueryClient,
@@ -203,10 +188,12 @@ export function seedSessionReferences(
 ): void {
   for (const { url, found } of seeds) {
     const key = referenceQueryKey(url, hostSession);
+    const recordKey = JSON.stringify(key);
     const cached = queryClient.getQueryData<ReferenceLookup>(key);
-    record.answered(JSON.stringify(key), found);
-    if (cached) record.answered(JSON.stringify(key), cached);
-    if (keepsCachedReference(cached, found)) continue;
-    queryClient.setQueryData(key, found, { updatedAt: found.readAt });
+    record.answered(recordKey, found);
+    if (cached) record.answered(recordKey, cached);
+    const newest = record.remembered(recordKey) ?? found;
+    if (newest === cached) continue;
+    queryClient.setQueryData(key, newest, { updatedAt: newest.readAt });
   }
 }

@@ -157,72 +157,35 @@ describe("followSharedReferenceAnswers", () => {
 });
 
 describe("sessionPullRequestSeeds", () => {
-  /** A minute after the linked PR's fetch. */
   const NOW = 1_760_000;
-  const LINKED = "https://github.com/acme/app/pull/12";
-  const association = (fields: Record<string, unknown> = {}) => ({
-    url: LINKED,
-    host: "github.com",
-    repository: "acme/app",
-    number: 12,
-    title: "Teach the parser",
-    relationship: "attached" as const,
-    state: "OPEN",
-    is_draft: true,
-    state_checked_at: 1_700,
-    ...fields,
-  });
+  const URL = "https://github.com/acme/app/pull/40";
+  const selected = {
+    url: URL,
+    number: 40,
+    title: "Split words",
+    state: "MERGED",
+    is_draft: false,
+  } satisfies KnownSessionPullRequests["selected"];
 
-  it("describes a linked PR as the host last fetched it, at that fetch's time", () => {
+  it("describes the selected PR as of when its read went out", () => {
     expect(
-      sessionPullRequestSeeds({ linked: [association()], selected: null, selectedReadAt: 0 }, NOW),
+      sessionPullRequestSeeds({ linked: [], selected, selectedReadAt: 1_750_000 }, NOW),
     ).toEqual([
       {
-        url: LINKED,
+        url: URL,
         found: {
           kind: "found",
           pr: {
-            url: LINKED,
-            number: 12,
-            title: "Teach the parser",
-            state: "OPEN",
-            is_draft: true,
+            url: URL,
+            number: 40,
+            title: "Split words",
+            state: "MERGED",
+            is_draft: false,
             repository: "acme/app",
             updated_at: null,
           },
-          readAt: 1_700_000,
+          readAt: 1_750_000,
         },
-      },
-    ]);
-  });
-
-  it.each([
-    ["no title", { title: null }],
-    ["no state", { state: null }],
-    ["no fetch", { state_checked_at: null }],
-  ])("skips a linked PR with %s", (_name, fields) => {
-    expect(
-      sessionPullRequestSeeds(
-        { linked: [association(fields)], selected: null, selectedReadAt: 0 },
-        NOW,
-      ),
-    ).toEqual([]);
-  });
-
-  it("describes the selected PR as of when its read went out", () => {
-    const selected = {
-      url: "https://github.com/acme/app/pull/40",
-      number: 40,
-      title: "Split words",
-      state: "MERGED",
-      is_draft: false,
-    } satisfies KnownSessionPullRequests["selected"];
-    expect(
-      sessionPullRequestSeeds({ linked: [], selected, selectedReadAt: 1_750_000 }, NOW),
-    ).toMatchObject([
-      {
-        url: "https://github.com/acme/app/pull/40",
-        found: { pr: { state: "MERGED" }, readAt: 1_750_000 },
       },
     ]);
     // An overview with no send time says nothing a later read couldn't be mistaken for.
@@ -230,17 +193,31 @@ describe("sessionPullRequestSeeds", () => {
   });
 
   it("leaves a PR read longer ago than a found answer stays fresh to its link's lookup", () => {
-    const selected = {
-      url: "https://github.com/acme/app/pull/40",
-      number: 40,
-      title: "Split words",
-      state: "OPEN",
-      is_draft: false,
-    } satisfies KnownSessionPullRequests["selected"];
-    const known = { linked: [association()], selected, selectedReadAt: 1_700_000 };
-    expect(sessionPullRequestSeeds(known, 1_700_000 + FOUND_FRESH_MS)).toHaveLength(2);
+    const known = { linked: [], selected, selectedReadAt: 1_700_000 };
+    expect(sessionPullRequestSeeds(known, 1_700_000 + FOUND_FRESH_MS)).toHaveLength(1);
     expect(sessionPullRequestSeeds(known, 1_700_000 + FOUND_FRESH_MS + 1)).toEqual([]);
   });
+
+  it.each([
+    ["ahead of", 60_000],
+    ["behind", -60_000],
+  ])(
+    "describes no linked PR by the server's check time, with its clock %s the browser's",
+    (_name, skew) => {
+      // The server checked it just now by its own clock, which the browser's can't be compared with.
+      const linked = {
+        url: "https://github.com/acme/app/pull/12",
+        number: 12,
+        title: "Teach the parser",
+        state: "OPEN",
+        is_draft: false,
+        state_checked_at: (NOW + skew) / 1000,
+      };
+      expect(
+        sessionPullRequestSeeds({ linked: [linked], selected: null, selectedReadAt: 0 }, NOW),
+      ).toEqual([]);
+    },
+  );
 });
 
 describe("seedSessionReferences", () => {
@@ -279,6 +256,16 @@ describe("seedSessionReferences", () => {
       },
       readAt,
     },
+  });
+
+  it("keeps the record's newer answer over an older seed once the cache has let it go", () => {
+    const queryClient = new QueryClient();
+    const lookups = createSessionReferenceLookups();
+    const key = referenceQueryKey("u", "s1");
+    lookups.record.answered(JSON.stringify(key), seed(3_000, "MERGED").found);
+    seedSessionReferences(queryClient, lookups.record, "s1", [seed(1_000)]);
+    expect(queryClient.getQueryData(key)).toEqual(seed(3_000, "MERGED").found);
+    expect(lookups.record.remembered(JSON.stringify(key))).toEqual(seed(3_000, "MERGED").found);
   });
 
   it.each([

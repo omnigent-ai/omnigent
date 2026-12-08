@@ -205,22 +205,16 @@ describe("a chat PR link's hover card", () => {
     });
 
   it.each([
-    ["the main chat's stored list", "conv_1", undefined, "stored"],
-    ["the main chat's overview", "conv_1", undefined, "overview"],
-    ["a side chat's stored list", "side_1", "side_1", "stored"],
-    ["a side chat's overview", "side_1", "side_1", "overview"],
+    ["the main chat's overview", "conv_1", undefined],
+    ["a side chat's overview", "side_1", "side_1"],
   ])(
     "shows a PR %s already has, with no lookup and no read of its own",
-    async (_name, session, sideChat, source) => {
+    async (_name, session, sideChat) => {
       const user = userEvent.setup();
-      if (source === "stored") {
-        queryClient.setQueryData(sessionPullRequestsKey(session), stored("MERGED"));
-      } else {
-        queryClient.setQueryData(
-          ["pr-page-github-info", session],
-          overview("MERGED", Date.now() - 5_000),
-        );
-      }
+      queryClient.setQueryData(
+        ["pr-page-github-info", session],
+        overview("MERGED", Date.now() - 5_000),
+      );
       renderChat({ sideChat });
       const link = await screen.findByRole("link", { name: `the fix, Merged: ${FOUND.title}` });
       expect(link).toHaveAttribute("data-pull-request-state", "merged");
@@ -261,9 +255,31 @@ describe("a chat PR link's hover card", () => {
     expect(await screen.findByRole("link", { name: /the fix, Closed/ })).toBeInTheDocument();
   });
 
-  it("looks up a PR whose stored state was fetched too long ago to stand in for a read", async () => {
-    // Stored as OPEN ten minutes ago; it has merged since.
-    queryClient.setQueryData(sessionPullRequestsKey("conv_1"), stored("OPEN", 10 * 60_000));
+  it.each([
+    ["ahead of", 60_000],
+    ["behind", -60_000],
+  ])(
+    "keeps a newer lookup over the stored list, with the server's clock %s the browser's",
+    async (_name, skew) => {
+      // A lookup said MERGED; the stored list, checked by the server's clock, still says OPEN.
+      queryClient.setQueryData(referenceQueryKey(PR_URL, "conv_1"), {
+        kind: "found",
+        pr: { ...FOUND, state: "MERGED" },
+        readAt: Date.now() - 1_000,
+      });
+      renderChat();
+      expect(await screen.findByRole("link", { name: /the fix, Merged/ })).toBeInTheDocument();
+      act(() => {
+        queryClient.setQueryData(sessionPullRequestsKey("conv_1"), stored("OPEN", -skew));
+      });
+      await settle();
+      await settle();
+      expect(screen.getByRole("link", { name: /the fix, Merged/ })).toBeInTheDocument();
+    },
+  );
+
+  it("looks up a PR only the stored list knows, since its check time is on the server's clock", async () => {
+    queryClient.setQueryData(sessionPullRequestsKey("conv_1"), stored("OPEN"));
     renderChat();
     await answer({ ...FOUND, state: "MERGED" });
     expect(host.lookups.map(({ url }) => url)).toEqual([PR_URL]);
