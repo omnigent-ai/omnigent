@@ -1424,6 +1424,25 @@ async def test_a_stopped_session_starts_in_the_mode_otto_set(writes: Writes, rol
     assert _launch_args(writes, session) == expected
 
 
+async def test_otto_puts_a_role_without_factory_in_auto_and_keeps_its_model(
+    writes: Writes,
+) -> None:
+    # Without Factory a role keeps the board's rule: its model stays, Auto keeps approval.
+    project = await _feature_project(writes.client, ALICE, "Feature board")
+    session = _native_session(
+        writes,
+        labels={"omnigent.project_identity_id": "a" * 32},
+        terminal_launch_args=["--model", "opus"],
+    )
+    writes.app.state.test_conversations.set_conversation_project(session, project)
+
+    response = await _set_mode(writes, session, "auto")
+
+    assert response.status_code == 200, response.text
+    assert response.json()["applied"] == "next_launch"
+    assert _launch_args(writes, session) == ["--model", "opus", "--permission-mode", "auto"]
+
+
 @pytest.mark.parametrize(
     ("target", "status"),
     [

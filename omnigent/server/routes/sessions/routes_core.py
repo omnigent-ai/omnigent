@@ -471,36 +471,53 @@ async def _validate_factory_role_edit(
     *,
     agent_store: AgentStore,
     agent_cache: AgentCache | None,
+    factory: Any,
 ) -> None:
-    """Validate a Factory role's permission or launch-argument edit.
+    """Validate a role's permission or launch-argument edit.
 
     A role's session runs with the project owner's credentials, so it never switches to
-    a mode that skips approval, even at the owner's request. The server sets the role
-    label itself, so this reads only the session row, never a Factory table, and an
-    ordinary session is unaffected.
+    a mode that skips approval, even at the owner's request. Where Factory runs the
+    project, Factory's role rules also refuse other launch args. Elsewhere the board's
+    rule applies: a model, an effort or a mode that keeps approval is fine. An ordinary
+    session is unaffected.
 
     :raises OmnigentError: ``INVALID_INPUT`` for a role's session.
     """
     session = await asyncio.to_thread(conversation_store.get_conversation, session_id)
     from omnigent.factory.role_launch import role_requires_approval
 
-    if session is not None and role_requires_approval(session.labels or {}):
-        from omnigent.factory.role_launch import require_role_launch_flags, role_permission_args
-
-        require_role_launch_flags(body.terminal_launch_args)
-        if _update_skips_approval(body):
-            raise OmnigentError(
-                "A Factory role's session can't use a mode that skips approval",
-                code=ErrorCode.INVALID_INPUT,
-            )
-        harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
-        if body.permission_mode is not None or body.approval_mode is not None:
-            role_permission_args(harness, body.permission_mode or body.approval_mode)
+    if session is None or not role_requires_approval(session.labels or {}):
+        return
+    if session.project_id is not None and not await _factory_runs_for_project(
+        factory, session.project_id
+    ):
         labels = body.labels or {}
-        if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels:
-            role_permission_args("claude-native", labels[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY])
-        if body.terminal_launch_args is not None:
-            body.terminal_launch_args = role_permission_args(harness, None)
+        choice = approval_skipping_choice(
+            permission_mode=body.permission_mode
+            or body.approval_mode
+            or labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY),
+            terminal_launch_args=body.terminal_launch_args,
+            labels=labels,
+        )
+        if choice is not None:
+            refuse_role_session_skip_mode(choice)
+        return
+    from omnigent.factory.role_launch import require_role_launch_flags, role_permission_args
+
+    require_role_launch_flags(body.terminal_launch_args)
+    if _update_skips_approval(body):
+        raise OmnigentError(
+            "A Factory role's session can't use a mode that skips approval",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    harness = _resolve_harness(session, agent_store=agent_store, agent_cache=agent_cache)
+    if body.permission_mode is not None or body.approval_mode is not None:
+        role_permission_args(harness, body.permission_mode or body.approval_mode)
+    labels = body.labels or {}
+    if _CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY in labels:
+        role_permission_args("claude-native", labels[_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY])
+    if body.terminal_launch_args is not None:
+        body.terminal_launch_args = role_permission_args(harness, None)
 
 
 def _without_side_chats(conversations: list[Conversation]) -> list[Conversation]:
@@ -4853,6 +4870,7 @@ def register_core_routes(
                 body,
                 agent_store=agent_store,
                 agent_cache=agent_cache,
+                factory=getattr(request.app.state, "factory", None),
             )
         # A session shared with edit access must not let collaborators refile,
         # rename, pin or archive the owner's other sessions through agent tools.

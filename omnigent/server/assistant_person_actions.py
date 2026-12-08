@@ -36,6 +36,7 @@ from omnigent.server.assistant_writes import (
 from omnigent.server.auth import AuthProvider
 from omnigent.server.needs_you import has_question_form
 from omnigent.server.product_approval import refuse_sign_offs_not_theirs
+from omnigent.server.role_session_modes import disallowed_role_launch_arg
 from omnigent.server.routes._sessions.common import _CLAUDE_NATIVE_PERMISSION_MODES
 from omnigent.server.routes._sessions.helpers import (
     _ancestor_session_ids,
@@ -45,7 +46,10 @@ from omnigent.server.routes._sessions.helpers import (
     _session_owns_pending_elicitation,
     announce_projects_changed,
 )
-from omnigent.server.routes._sessions.orchestration import _resolve_elicitation
+from omnigent.server.routes._sessions.orchestration import (
+    _factory_runs_for_project,
+    _resolve_elicitation,
+)
 from omnigent.server.schemas import UpdateSessionRequest
 from omnigent.server.stale_runner_refresh import TextChange, recycle_stale_sessions_soon
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore, ProjectStore
@@ -392,7 +396,17 @@ async def set_session_mode_for_owner(
         await update(request, session_id, change, include_usage=False)
         applied = "now"
     elif harness == "claude-native":
-        await asyncio.to_thread(_pin_offline_claude_mode, conversation_store, target, body.mode)
+        # A role in a project without Factory follows the board's rule, not Factory's.
+        factory_rules = target.project_id is None or await _factory_runs_for_project(
+            getattr(request.app.state, "factory", None), target.project_id
+        )
+        await asyncio.to_thread(
+            _pin_offline_claude_mode,
+            conversation_store,
+            target,
+            body.mode,
+            factory_rules=factory_rules,
+        )
         applied = "next_launch"
     else:
         raise OmnigentError(
@@ -441,12 +455,17 @@ async def _refuse_otto_lineage(
 
 
 def _pin_offline_claude_mode(
-    conversation_store: ConversationStore, target: Conversation, mode: str
+    conversation_store: ConversationStore,
+    target: Conversation,
+    mode: str,
+    *,
+    factory_rules: bool = True,
 ) -> None:
     """Keep *mode* in a stopped Claude Code session's launch settings for its next launch.
 
-    A project role takes only the safe flags generated for its mode; any other session keeps
-    its other launch args, as a live switch pins them.
+    Under Factory's rules a project role takes only the flags generated for its mode.
+    Without them a role keeps its safe flags, such as its model, as any other session
+    keeps its launch args.
     """
     from omnigent.factory.role_launch import role_permission_args, role_requires_approval
 
@@ -455,8 +474,8 @@ def _pin_offline_claude_mode(
             f"mode must be one of {sorted(_CLAUDE_NATIVE_PERMISSION_MODES)}",
             code=ErrorCode.INVALID_INPUT,
         )
-    if role_requires_approval(target.labels or {}):
+    role = role_requires_approval(target.labels or {})
+    args = _pin_claude_permission_launch_args(target.terminal_launch_args, mode)
+    if role and (factory_rules or disallowed_role_launch_arg(args) is not None):
         args = role_permission_args("claude-native", mode)
-    else:
-        args = _pin_claude_permission_launch_args(target.terminal_launch_args, mode)
     conversation_store.update_conversation(target.id, terminal_launch_args=args)
