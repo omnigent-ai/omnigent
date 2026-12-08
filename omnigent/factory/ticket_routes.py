@@ -508,6 +508,13 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             if isinstance(batch, list)
             for status in batch
         }
+        for batch, provider_urls in zip(
+            batches, (github_urls, [url for url in urls if url not in github_urls]), strict=True
+        ):
+            if isinstance(batch, BaseException):
+                reason = "timeout" if isinstance(batch, TimeoutError) else "provider_error"
+                for url in provider_urls:
+                    by_url[url] = {"url": url, "availability": "unavailable", "reason": reason}
         statuses = [by_url[url] for url in urls if url in by_url]
         return {"object": "list", "data": statuses}
 

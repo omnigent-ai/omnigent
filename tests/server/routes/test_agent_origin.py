@@ -386,20 +386,84 @@ async def test_forwarding_preserves_agent_origin(
     async with httpx.AsyncClient(
         transport=httpx.ASGITransport(app=private, client=None), base_url="http://private"
     ) as client:
-        for supplied in (None, "wrong"):
-            forged = dict(headers)
-            if supplied is None:
-                forged.pop("X-Omnigent-Plane-Token")
-            else:
-                forged["X-Omnigent-Plane-Token"] = supplied
-            assert (await client.get(path, headers=forged)).status_code == 401
+        if caller == "owner" and loopback and not prefix:
+            # Real project wiring must reject the transport token before caller authorization.
+            forged = dict(headers, Authorization="Bearer invalid-caller-credential")
+            forged["X-Omnigent-Plane-Token"] = "wrong"
+            response = await client.get(path, headers=forged)
+            assert response.status_code == 401 and response.content == b""
         # A valid token without an original peer must not invent loopback privileges.
         unknown = {key: value for key, value in headers.items() if key != "X-Omnigent-Plane-Peer"}
         unknown["X-Omnigent-Plane-Token"] = "plane-test-token"
         expected_unknown = 401 if caller in {"missing", "invalid"} else 403
         assert (await client.get(path, headers=unknown)).status_code == expected_unknown
 
-    # Private websockets must be refused before any application routing or identity handling.
+
+async def test_private_transport_rejects_forged_credentials_and_malformed_peers():
+    # A single ASGI boundary grid guards malformed private input without caller/store setup.
+    import httpx
+    from fastapi import FastAPI
+
+    from omnigent.planes.api import PLANE_TOKEN_HEADER
+    from omnigent.planes.forwarding import PLANE_PEER_HEADER, ProjectRoutesOnly
+    from omnigent.planes.handlers import SharedTokenAuth
+
+    app = FastAPI()
+
+    @app.get("/v1/projects/example/factory")
+    async def echo(request: Request):
+        return {"client": request.scope["client"], "headers": dict(request.headers)}
+
+    path = "/v1/projects/example/factory"
+    guarded = ProjectRoutesOnly(
+        app, routes=tuple(app.routes[-1:]), auth=SharedTokenAuth("private-token")
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=guarded, client=None), base_url="http://private"
+    ) as client:
+        for token in (None, "wrong"):
+            headers = {PLANE_TOKEN_HEADER: token} if token is not None else {}
+            response = await client.get(path, headers=headers)
+            assert response.status_code == 401
+        for peer in (
+            "{",
+            "{}",
+            '["127.0.0.1"]',
+            '["not-an-ip",1234]',
+            '["127.0.0.1","1234"]',
+            '["127.0.0.1",-1]',
+            '["127.0.0.1",65536]',
+        ):
+            response = await client.get(
+                path, headers={PLANE_TOKEN_HEADER: "private-token", PLANE_PEER_HEADER: peer}
+            )
+            assert response.status_code == 400, peer
+        response = await client.get(
+            path,
+            headers={
+                PLANE_TOKEN_HEADER: "private-token",
+                PLANE_PEER_HEADER: '["127.0.0.1",1234]',
+                "Connection": "x-hop",
+                "X-Hop": "remove",
+                "Keep-Alive": "timeout=5",
+                "Authorization": "Bearer caller-credential",
+            },
+        )
+        response.raise_for_status()
+        body = response.json()
+        assert body["client"] == ["127.0.0.1", 1234]
+        assert body["headers"]["authorization"] == "Bearer caller-credential"
+        assert (
+            not {
+                PLANE_TOKEN_HEADER.lower(),
+                PLANE_PEER_HEADER.lower(),
+                "connection",
+                "x-hop",
+                "keep-alive",
+            }
+            & body["headers"].keys()
+        )
+
     messages = []
 
     async def receive_websocket():
@@ -408,7 +472,7 @@ async def test_forwarding_preserves_agent_origin(
     async def send_websocket(message):
         messages.append(message)
 
-    await project(
+    await guarded(
         {"type": "websocket", "path": path, "headers": [], "query_string": b""},
         receive_websocket,
         send_websocket,

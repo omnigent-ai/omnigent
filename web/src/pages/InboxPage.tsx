@@ -127,6 +127,7 @@ import {
   listSuggestions,
   OPEN_SUGGESTION_STATUSES,
   PROACTIVE_AGENT_DISPLAY_NAME,
+  PROACTIVE_INBOX_QUERY_ROOT,
   suggestionKindLabel,
   suggestionLinkTarget,
   suggestionPreview,
@@ -225,6 +226,7 @@ export function InboxPage() {
   const { trackClick } = useOmnigentAnalytics();
   useEffect(() => {
     void queryClient.invalidateQueries({ queryKey: ["automation-inbox"] });
+    void queryClient.invalidateQueries({ queryKey: [PROACTIVE_INBOX_QUERY_ROOT] });
   }, [queryClient]);
   const {
     inbox: conversationsQuery,
@@ -529,7 +531,7 @@ export function InboxPage() {
   const defaultExpandedKey = items[0] && `approval:${items[0].elicitation.elicitationId}`;
 
   const snapshotVersionKey = snapshotQueries.map((q) => q.dataUpdatedAt ?? 0).join(",");
-  const { verdictFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
+  const { verdictFor, failureFor, makeSubmit } = useApprovalVerdicts(items, snapshotVersionKey);
 
   // "Settled" gating for the empty state: while the session list is
   // still paging or ANY snapshot is in flight, an empty `items` only
@@ -760,6 +762,7 @@ export function InboxPage() {
           <PendingApprovalCard
             item={item}
             verdict={verdict}
+            sendFailure={failureFor(item)}
             onSubmit={makeSubmit(item)}
             className="border-0 bg-transparent p-0"
           />

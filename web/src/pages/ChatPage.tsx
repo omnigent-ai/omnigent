@@ -2,6 +2,7 @@ import { ChatPullRequestReferenceScope } from "@/shell/pullRequestReferences/Cha
 import { clearLocalReviewContexts, usePendingLocalReviewContexts } from "@/lib/localReviewContext";
 import { buildOutgoingMessage, carriesMessageContext } from "@/lib/outgoingComposerMessage";
 import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
+import { ApprovalAnswerableContext } from "@/components/blocks/ApprovalCard";
 import { SelectionPopup } from "@/components/chat/SelectionPopup";
 import {
   EditSentMessageContext,
@@ -1922,6 +1923,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   });
 
   const composerReadOnly = isComposerReadOnly(permissionLevel, readOnlyReason, sendDisabledReason);
+  const canAnswerApprovals = isEditorLevel(permissionLevel);
   // A space filling the screen over this session can show this composer next to its Reply; the
   // composer then renders there, so the draft, sending and its controls stay this one's.
   const dockTarget = useSpaceComposerDockTarget(conversationId ?? null);
@@ -1965,20 +1967,22 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
           subscription and the bubble pipeline, so an SSE frame re-renders it
           alone — this surface's composer and chrome below bail out. */}
           <EditSentMessageContext.Provider value={composerReadOnly ? null : editSentMessage}>
-            <Transcript
-              setConversationEl={setConversationEl}
-              containerEl={containerEl}
-              scroller={scroller}
-              setScroller={setScroller}
-              sendScrollNonce={sendScrollNonce}
-              hasMoreHistory={hasMoreHistory}
-              loadingMoreHistory={loadingMoreHistory}
-              isMobileViewport={isMobileViewport}
-              showsWorking={showsWorking}
-              agentsError={agentsError}
-              sandboxLaunching={sandboxLaunching}
-              spacerMeasureRef={spacerMeasureRef}
-            />
+            <ApprovalAnswerableContext.Provider value={canAnswerApprovals}>
+              <Transcript
+                setConversationEl={setConversationEl}
+                containerEl={containerEl}
+                scroller={scroller}
+                setScroller={setScroller}
+                sendScrollNonce={sendScrollNonce}
+                hasMoreHistory={hasMoreHistory}
+                loadingMoreHistory={loadingMoreHistory}
+                isMobileViewport={isMobileViewport}
+                showsWorking={showsWorking}
+                agentsError={agentsError}
+                sandboxLaunching={sandboxLaunching}
+                spacerMeasureRef={spacerMeasureRef}
+              />
+            </ApprovalAnswerableContext.Provider>
           </EditSentMessageContext.Provider>
           {/* Floating reply button — scoped to the conversation container.
           Withheld when the composer refuses quotes (read-only grant or a
