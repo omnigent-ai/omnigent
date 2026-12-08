@@ -1,6 +1,6 @@
 // Factory components must complete their main flows together through real hooks and HTTP adapters.
 // Load the real setup UI before timing its interactions.
-import "@/components/scheduled/CreateScheduledTaskDialog";
+import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -25,8 +25,13 @@ import { setOmnigentHostConfig } from "@/lib/host";
 import { resolveIdentity } from "@/lib/identity";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
-import { encodeTriggerPrompt, emptyTriggerFields } from "@/components/scheduled/triggerTemplates";
+import {
+  decodeTriggerPrompt,
+  encodeTriggerPrompt,
+  emptyTriggerFields,
+} from "@/components/scheduled/triggerTemplates";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import { listScheduledTasks } from "@/lib/scheduledTasksApi";
 import { SCHEDULED_TASKS_KEY } from "@/hooks/useScheduledTasks";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { FactoryOptInField } from "./FactoryOptInField";
@@ -128,6 +133,7 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
   const state = {
     enabled,
     taskRows: [] as Record<string, unknown>[],
+    taskEdits: [] as Record<string, unknown>[],
     refuseTasks: false,
     ticket: newTicket(),
     stages: structuredClone(STAGES),
@@ -160,12 +166,26 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
     state.requests.push(`${method} ${path}`);
     if (path === "/v1/me") return json({ user_id: OWNER });
     if (path === "/v1/info") return json(INFO);
+    if (path.startsWith("/v1/scheduled-tasks/") && method === "PATCH") {
+      state.taskEdits.push(body);
+      const row = state.taskRows.find((task) => task.id === path.split("/").at(-1));
+      if (!row) return json({ detail: "Not found" }, 404);
+      Object.assign(row, body);
+      return json(row);
+    }
     if (path === "/v1/scheduled-tasks")
       return state.refuseTasks
         ? json({ error: { message: "PRIVATE provider detail", code: "unavailable" } }, 503)
         : json({ scheduled_tasks: state.taskRows });
-    if (path === "/v1/agents") return json({ data: [], has_more: false });
-    if (path === "/v1/hosts") return json({ hosts: [] });
+    if (path === "/v1/agents")
+      return json({
+        data: [{ id: "intake-agent", name: "intake", harness: null, skills: [] }],
+        has_more: false,
+      });
+    if (path === "/v1/hosts")
+      return json({
+        hosts: [{ host_id: "intake-host", name: "Synthetic host", status: "online" }],
+      });
     if (path === "/v1/harnesses") return json({ data: [] });
     if (path === "/v1/sessions") return json({ data: [], has_more: false, last_id: null });
     if (path === "/v1/sessions/projects") return json([{ id: PROJECT_ID, name: "Payments" }]);
@@ -439,6 +459,7 @@ afterEach(() => {
 const CONNECTIONS_INFO = {
   ...INFO,
   features: { factory: true, session_orchestration: true, automations_v2: true },
+  scheduled_task_trigger_headers: true,
   scheduled_task_projects: true,
   scheduled_task_session_modes: true,
   enabled_connections: ["github", "mcp"],
@@ -503,6 +524,9 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
     {
       source: "jira",
       ...emptyTriggerFields("jira"),
+      linkBack: false,
+      linkBackTouched: true,
+      instructions: "Triage incoming work.",
       scope: "PAY",
       worker: { placement: "same_host", agentId: null, model: "", effort: "", permissionMode: "" },
     },
@@ -511,6 +535,8 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
   const base = {
     prompt,
     project_id: PROJECT_ID,
+    agent_id: "intake-agent",
+    host_id: "intake-host",
     session_mode: "continue",
     owner_user_id: OWNER,
     last_run_at: null,
@@ -601,6 +627,28 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
   await waitFor(() =>
     expect(screen.queryByRole("heading", { name: "Connections", hidden: true })).toBeNull(),
   );
+  // A saved explicit refusal must survive a provider switch through the real edit/save path.
+  const task = (await listScheduledTasks()).find((row) => row.id === "never")!;
+  view.unmount();
+  mount(
+    <SidebarDataProvider identityReady={false}>
+      <CreateScheduledTaskDialog open onOpenChange={() => undefined} editingTask={task} />
+    </SidebarDataProvider>,
+    undefined,
+    CONNECTIONS_INFO,
+  );
+  await waitFor(() => expect(screen.getByLabelText("Automation title")).toHaveValue(task.name));
+  fireEvent.click(screen.getByTestId("task-trigger-type"));
+  fireEvent.click(await screen.findByTestId("task-trigger-type-linear"));
+  fireEvent.change(screen.getByTestId("task-trigger-scope"), { target: { value: "PAY" } });
+  const update = screen.getByTestId("create-scheduled-task-submit");
+  await waitFor(() => expect(update).toBeEnabled());
+  fireEvent.click(update);
+  await waitFor(() => expect(server.taskEdits).toHaveLength(1));
+  const updatedPrompt = String(server.taskEdits[0].prompt);
+  expect(decodeTriggerPrompt(updatedPrompt)?.source).toBe("linear");
+  expect(decodeTriggerPrompt(updatedPrompt)?.linkBack).toBe(false);
+  expect(updatedPrompt).not.toContain("Post each pending link-back");
 });
 
 it("opens a ticket, edits it, mentions a role and attaches a pull request", async () => {

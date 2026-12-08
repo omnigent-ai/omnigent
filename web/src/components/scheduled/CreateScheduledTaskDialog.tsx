@@ -1755,11 +1755,18 @@ export function CreateScheduledTaskDialog({
       setTrigger(null);
     } else {
       setTrigger(next);
-      setTriggerFields(
-        next === editingTriggerSource
+      const nextFields = {
+        ...(next === editingTriggerSource
           ? saved.savedFields!
-          : (editSourceDrafts.current[next] ?? { ...emptyTriggerFields(next), instructions }),
-      );
+          : (editSourceDrafts.current[next] ?? { ...emptyTriggerFields(next), instructions })),
+      };
+      if (triggerFields.linkBackTouched) {
+        const defaults = emptyTriggerFields(next);
+        const canKeepChoice = !triggerFields.linkBack || defaults.linkBack;
+        nextFields.linkBack = canKeepChoice ? triggerFields.linkBack : defaults.linkBack;
+        nextFields.linkBackTouched = canKeepChoice ? true : defaults.linkBackTouched;
+      }
+      setTriggerFields(nextFields);
     }
     // Fall back to the saved workers if the prompt editor's creation call no longer parses.
     setSwitchedWorkerSettings(workerSettings ?? savedWorkerSettings);
