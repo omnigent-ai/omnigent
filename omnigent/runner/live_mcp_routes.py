@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import logging
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Callable
 
 import httpx
 from fastapi import FastAPI, Request
@@ -12,6 +12,7 @@ from fastapi.responses import JSONResponse, Response
 from omnigent.runner.app_support import _client_safe_error_detail
 from omnigent.runner.native import _forward_harness_response
 from omnigent.runtime.harnesses.process_manager import HarnessProcessManager, NoLiveHarnessError
+from omnigent.util.json_types import JsonObject
 
 _logger = logging.getLogger("omnigent.runner.app")
 
@@ -22,23 +23,31 @@ _LIVE_MCP_RECONNECT_TIMEOUT_S = 60.0
 
 
 def register_live_mcp_routes(
-    app: FastAPI, *, process_manager: HarnessProcessManager | None
+    app: FastAPI,
+    *,
+    process_manager: HarnessProcessManager | None,
+    agent_mcp_servers: Callable[[str], list[JsonObject]] = lambda _session_id: [],
 ) -> None:
     """Register ``/v1/sessions/{session_id}/live-mcp-servers[/reconnect]`` on *app*.
 
     Both routes reach only a harness that is already running; they never start one.
+    Each answer also carries ``agent_servers``: *agent_mcp_servers*' read of the
+    agent's own servers, which the runner connects whether or not a harness runs.
     """
 
     @app.get("/v1/sessions/{session_id}/live-mcp-servers")
     async def get_live_mcp_servers(session_id: str) -> Response:
         client = await _running_harness_client(process_manager, session_id)
         if client is None:
-            return JSONResponse({"running": False, "servers": []})
+            return JSONResponse(
+                {"running": False, "servers": [], "agent_servers": agent_mcp_servers(session_id)}
+            )
         return await _forward(
             client.get(
                 f"/v1/sessions/{session_id}/mcp-status", timeout=_LIVE_MCP_STATUS_TIMEOUT_S
             ),
             context="live MCP status",
+            agent_servers=lambda: agent_mcp_servers(session_id),
         )
 
     @app.post("/v1/sessions/{session_id}/live-mcp-servers/reconnect")
@@ -62,6 +71,7 @@ def register_live_mcp_routes(
                 timeout=_LIVE_MCP_RECONNECT_TIMEOUT_S,
             ),
             context="live MCP reconnect",
+            agent_servers=lambda: agent_mcp_servers(session_id),
         )
 
 
@@ -80,18 +90,34 @@ async def _running_harness_client(
         return None
 
 
-async def _forward(request: Awaitable[httpx.Response], *, context: str) -> Response:
+async def _forward(
+    request: Awaitable[httpx.Response],
+    *,
+    context: str,
+    agent_servers: Callable[[], list[JsonObject]],
+) -> Response:
     try:
         response = await request
     except httpx.TimeoutException:
-        return JSONResponse({"error": "harness_timeout"}, status_code=504)
+        return JSONResponse(
+            {"error": "harness_timeout", "agent_servers": agent_servers()}, status_code=504
+        )
     except httpx.HTTPError as exc:
         _logger.warning("%s forward failed", context, exc_info=True)
         return JSONResponse(
             {
                 "error": "harness_unreachable",
                 "detail": _client_safe_error_detail(exc, context=context),
+                "agent_servers": agent_servers(),
             },
             status_code=502,
         )
-    return _forward_harness_response(response)
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+    if not isinstance(payload, dict):
+        return _forward_harness_response(response)
+    return JSONResponse(
+        {**payload, "agent_servers": agent_servers()}, status_code=response.status_code
+    )

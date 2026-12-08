@@ -227,18 +227,25 @@ def create_session_mcp_servers_router(
             )
         if response is None:
             return SessionLiveMCPServers(live=False, reason="not_running")
+        agent_servers = _live_mcp_entries(_runner_error_payload(response).get("agent_servers"))
         if response.status_code == status.HTTP_404_NOT_FOUND:
             # The harness cannot report MCP status, or the runner predates this route.
-            return SessionLiveMCPServers(live=False, reason="unsupported")
+            return SessionLiveMCPServers(
+                live=False, reason="unsupported", agent_servers=agent_servers
+            )
         if response.status_code == status.HTTP_504_GATEWAY_TIMEOUT:
             return SessionLiveMCPServers(
-                live=False, reason="unavailable", detail=_HARNESS_BUSY_MESSAGE
+                live=False,
+                reason="unavailable",
+                detail=_HARNESS_BUSY_MESSAGE,
+                agent_servers=agent_servers,
             )
         if response.is_error:
             return SessionLiveMCPServers(
                 live=False,
                 reason="unavailable",
                 detail=_runner_error_detail(response) or "The session's agent could not report.",
+                agent_servers=agent_servers,
             )
         return _live_mcp_servers_from_runner(response)
 
@@ -674,30 +681,44 @@ def _runner_error_detail(response: httpx.Response) -> str | None:
 
 
 def _live_mcp_servers_from_runner(response: httpx.Response) -> SessionLiveMCPServers:
-    """Translate the runner's ``{running, servers, status_unavailable?, reconnect_error?}``."""
+    """Translate the runner's ``{running, servers, agent_servers?, reconnect_error?, ...}``."""
     payload = _runner_error_payload(response)
     reconnect_error = payload.get("reconnect_error")
     reconnect_error = reconnect_error if isinstance(reconnect_error, str) else None
+    agent_servers = _live_mcp_entries(payload.get("agent_servers"))
     if payload.get("running") is not True:
         return SessionLiveMCPServers(
-            live=False, reason="not_running", reconnect_error=reconnect_error
+            live=False,
+            reason="not_running",
+            agent_servers=agent_servers,
+            reconnect_error=reconnect_error,
         )
     if payload.get("status_unavailable") is True:
         return SessionLiveMCPServers(
             live=False,
             reason="unavailable",
             detail="The session's agent could not report its MCP connections.",
+            agent_servers=agent_servers,
             reconnect_error=reconnect_error,
         )
+    return SessionLiveMCPServers(
+        live=True,
+        servers=_live_mcp_entries(payload.get("servers")),
+        agent_servers=agent_servers,
+        reconnect_error=reconnect_error,
+    )
+
+
+def _live_mcp_entries(entries: object) -> list[LiveMCPServerStatus]:
     servers: list[LiveMCPServerStatus] = []
-    for entry in payload.get("servers") or []:
+    for entry in entries if isinstance(entries, list) else []:
         if not isinstance(entry, dict):
             continue
         try:
             servers.append(LiveMCPServerStatus.model_validate(entry))
         except ValueError:
             _logger.debug("skipping malformed live MCP entry %r", entry)
-    return SessionLiveMCPServers(live=True, servers=servers, reconnect_error=reconnect_error)
+    return servers
 
 
 def _publish_agent_changed(session_id: str, agent: Agent) -> None:

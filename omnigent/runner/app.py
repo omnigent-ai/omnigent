@@ -9677,7 +9677,15 @@ def create_runner_app(
     _opencode_native_model_options = _native_controls.opencode_native_model_options
     _teardown_session_terminals = _native_controls.teardown_session_terminals
 
-    register_live_mcp_routes(app, process_manager=process_manager)
+    def _agent_mcp_server_statuses(session_id: str) -> list[_JsonObject]:
+        spec = _unwrap_spec_entry(_session_spec_cache.get(session_id))
+        if mcp_manager is None or spec is None:
+            return []
+        return mcp_manager.server_statuses(spec)
+
+    register_live_mcp_routes(
+        app, process_manager=process_manager, agent_mcp_servers=_agent_mcp_server_statuses
+    )
     register_model_option_routes(
         app,
         _claude_model_options_rows=_claude_model_options_rows,

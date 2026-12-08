@@ -27,6 +27,8 @@ export interface SessionLiveMcpServers {
   reason?: "not_running" | "unsupported" | "unavailable" | null;
   detail?: string | null;
   servers: LiveMcpServer[];
+  /** The agent's own servers as the session's runner connected them, whatever `live` says. */
+  agent_servers?: LiveMcpServer[];
   /** On a reconnect response, the harness's reason it refused. */
   reconnect_error?: string | null;
 }
@@ -103,7 +105,9 @@ export function useSessionLiveMcpServers(sessionId: string | null, enabled: bool
     staleTime: 0,
     retry: false,
     refetchInterval: (query) =>
-      query.state.data?.servers.some((server) => server.status === "pending")
+      [...(query.state.data?.servers ?? []), ...(query.state.data?.agent_servers ?? [])].some(
+        (server) => server.status === "pending",
+      )
         ? LIVE_MCP_PENDING_POLL_MS
         : false,
   });

@@ -16,6 +16,7 @@ from mcp.types import ElicitRequestParams, ElicitResult
 from mcp.types import Tool as McpToolDef
 
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.process_logging import redact_log_text
 from omnigent.runner.mcp_metrics import record_connection_outcome
 from omnigent.spec.types import AgentSpec, MCPServerConfig, RetryPolicy
 from omnigent.tools.base import is_valid_tool_name
@@ -83,6 +84,13 @@ def _build_accept_content(
 
 
 _POOL_SPEC_CAPACITY = 8
+
+
+def _describe_connect_error(exc: BaseException) -> str:
+    """Name the connect failure itself, not the MCP client's one-task exception group."""
+    while isinstance(exc, BaseExceptionGroup) and len(exc.exceptions) == 1:
+        exc = exc.exceptions[0]
+    return redact_log_text(f"{type(exc).__name__}: {exc}")
 
 
 @dataclass
@@ -822,7 +830,7 @@ class RunnerMcpManager:
                 except Exception as exc:  # noqa: BLE001
                     record_connection_outcome(server.config.transport, "error")
                     async with self._lock:
-                        server.error = f"{type(exc).__name__}: {exc}"
+                        server.error = _describe_connect_error(exc)
                         server.connection = None
                         server.tools = []
                     _logger.warning(
@@ -871,6 +879,25 @@ class RunnerMcpManager:
 
         if close_after_connect is not None:
             await self._safe_close(close_after_connect, spec_hash, server.config.name)
+
+    def server_statuses(self, spec: AgentSpec) -> list[_JsonObject]:
+        """Connection state of each of *spec*'s pooled MCP servers that has tried to connect."""
+        configs = [c for c in (spec.mcp_servers or []) if c.transport != "registry"]
+        if not configs:
+            return []
+        entry = self._specs.get(compute_spec_hash(configs, self._stdio_cwd))
+        if entry is None:
+            return []
+        statuses: list[_JsonObject] = []
+        for name, ref in entry.servers.items():
+            server = ref.entry
+            if server.connection is not None:
+                statuses.append({"name": name, "status": "connected"})
+            elif server.connect_task is not None and not server.connect_task.done():
+                statuses.append({"name": name, "status": "pending"})
+            elif server.error is not None:
+                statuses.append({"name": name, "status": "failed", "error": server.error})
+        return statuses
 
     def status_snapshot(self) -> _JsonObject:
         """JSON-able view of pool state for introspection."""

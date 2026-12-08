@@ -27,6 +27,7 @@ from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
+import httpx
 import pytest
 from mcp.types import Tool as McpToolDef
 from opentelemetry.sdk.metrics import MeterProvider
@@ -184,25 +185,41 @@ async def test_partial_failure_surfaces_healthy_servers(
 ) -> None:
     """One MCP failing at connect must not poison the others.
 
-    Schemas from the healthy server appear; the broken one shows up
-    in ``failures`` only.
+    Schemas from the healthy server appear; the broken one is reported by
+    its underlying cause in ``failures`` and ``server_statuses`` instead.
     """
     patch_connection["__tools_for__"]["good"] = [_make_tool_def("good_tool")]
-    patch_connection["__raise_for__"]["bad"] = RuntimeError("upstream down")
+    # The MCP client raises a connect failure wrapped in its task group's exception group.
+    patch_connection["__raise_for__"]["bad"] = ExceptionGroup(
+        "unhandled errors in a TaskGroup",
+        [httpx.ConnectError("All connection attempts failed")],
+    )
 
     spec = _make_spec(_make_config("good"), _make_config("bad"))
+    prewarmed_spec = _make_spec(_make_config("good"), _make_config("bad"), _make_config("untried"))
     manager = RunnerMcpManager()
     try:
         result = await manager.schemas_for(spec)
+        assert result.failures == {"bad": "ConnectError: All connection attempts failed"}
+        await manager.prewarm(prewarmed_spec)
+        statuses = manager.server_statuses(spec)
+        prewarmed_statuses = manager.server_statuses(prewarmed_spec)
     finally:
         await manager.shutdown()
 
     assert result.tool_names == {"good__good_tool"}, (
         "Healthy server's tool must surface even though 'bad' failed"
     )
-    assert "bad" in result.failures, "Broken server must appear in failures"
-    assert "upstream down" in result.failures["bad"]
-    assert "good" not in result.failures
+    assert statuses == [
+        {"name": "good", "status": "connected"},
+        {
+            "name": "bad",
+            "status": "failed",
+            "error": "ConnectError: All connection attempts failed",
+        },
+    ]
+    # A server that has not tried to connect yet has no state to report.
+    assert prewarmed_statuses == statuses
     assert _connection_counts(connection_metrics) == {("http", "success"): 1, ("http", "error"): 1}
 
 
@@ -691,6 +708,7 @@ async def test_shutdown_cancels_in_flight_schema_connect(
     assert connect_task is not None and not connect_task.done(), (
         "connect task must be in flight before shutdown"
     )
+    assert manager.server_statuses(spec) == [{"name": "hangs", "status": "pending"}]
 
     await manager.shutdown()
     # Give the cancellation a tick to propagate.
