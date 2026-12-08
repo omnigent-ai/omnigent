@@ -303,11 +303,19 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         request: Request, binding_id: str, caller: BetaCaller = owner
     ) -> dict[str, Any]:
         """Remove a link, so any project can link its channel."""
+        from omnigent.factory.beta.slack_forwarding import drop_queued_forwards
+
         key = parse_id(binding_id)
         if key is None or not await asyncio.to_thread(
             unlink, beta(request), caller.project.id, key, actor=caller.user_id
         ):
             raise OmnigentError("This project has no such Slack link", code=ErrorCode.NOT_FOUND)
+        try:
+            # Forwards the link left queued for the Lead don't run once it's gone.
+            await drop_queued_forwards(request.app, caller.project, key)
+        except Exception:
+            # The link stays removed; forwards still queued will run.
+            _logger.exception("Could not drop the queued forwards of Slack link %s", key)
         return {"object": "project.slack_link", "id": key, "deleted": True}
 
     @router.put(base + "/links/{binding_id}/manager")
