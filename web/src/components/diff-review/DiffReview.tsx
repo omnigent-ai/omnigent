@@ -2110,10 +2110,13 @@ export function DiffReview<A = undefined>({
           ? unavailableBecause(MARK_ALL_VIEWED_LOADING_REASON)
           : AVAILABLE,
         run: () => {
+          const marked = batch.toMark.map(({ path }) => path);
           for (const { path, fingerprint } of batch.toMark) {
             markViewed(reviewScope, path, fingerprint);
           }
-          forgetCollapsed(batch.toMark.map(({ path }) => path));
+          // As marking one file does, they stay listed, folded, until a filter changes.
+          setJustMarkedPaths((current) => new Set([...current, ...marked]));
+          forgetCollapsed(marked);
         },
       });
     }

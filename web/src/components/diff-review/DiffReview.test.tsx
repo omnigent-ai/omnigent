@@ -1843,6 +1843,23 @@ describe("file headers", () => {
     );
   });
 
+  it("keeps every file Mark all marks while viewed files are hidden listed, folded, as one", () => {
+    render(<DiffReview {...review({ commandHeading: "Changes" })} />);
+    const listed = () =>
+      codeView.items.filter((item) => item.id.startsWith("diff:")).map((item) => item.id);
+    const viewedFiles = () => settingIn(toolbarCommandGroups()[0]!.commands, "Viewed files");
+    act(() => void chooseSettingValue(viewedFiles(), "Hide"));
+    act(() => paletteCommand("mark-all-viewed")!.run());
+    expect(listed()).toEqual([`diff:${FIRST}`, `diff:${SECOND}`]);
+    expect(itemFor(FIRST).collapsed).toBe(true);
+    expect(itemFor(SECOND).collapsed).toBe(true);
+    act(() => void chooseSettingValue(viewedFiles(), "Show"));
+    act(() => void chooseSettingValue(viewedFiles(), "Hide"));
+    expect(screen.getByTestId("diff-review-file-count")).toHaveTextContent(
+      "2 / 2 viewed · 0 shown",
+    );
+  });
+
   it("offers Viewed files in ⌘K wherever files can be marked, without the filter commands", () => {
     // A pull request's review marks files viewed but offers no generated or language rows.
     render(<DiffReview {...review({ presentation: {} })} />);
