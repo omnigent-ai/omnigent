@@ -1,7 +1,7 @@
 // @vitest-environment-options {"url":"http://app.example.test/"}
 // Guards shared-project discovery, owner filtering and revocation across real sidebar hooks.
 import { afterEach, expect, it, vi } from "vitest";
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -9,6 +9,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { sidebarConfig } from "@/lib/sidebarConfig";
+import { ProjectHomeTitle } from "@/projectHome/ProjectHomeHeader";
 import { useFactoryProject } from "@/projectHome/useFactoryProject";
 import { Sidebar } from "./Sidebar";
 
@@ -203,3 +204,106 @@ it("lists the server's shared projects only in the selected owner scope and remo
     expect(screen.getByTestId("opened-project")).toHaveTextContent("null:false:false"),
   );
 });
+
+// A stale name plus an explicit owned ID must never sweep the namesake's sessions.
+it.each(["rename", "delete"] as const)(
+  "keeps %s scoped to the owned ID in a stale project URL",
+  async (action) => {
+    const current = { id: "a".repeat(32), name: "Current", config: {} };
+    const namesake = { id: "b".repeat(32), name: "Old", config: {} };
+    const projects = [current, namesake];
+    const sessions = projects.map((project, index) => ({
+      id: `session_${index}`,
+      title: `${project.name} notes`,
+      project_id: project.id,
+      archived: false,
+      owner: "member@example.test",
+      permission_level: 4,
+      created_at: 1,
+      updated_at: 1,
+      labels: { omni_project: project.name } as Record<string, string>,
+    }));
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        const url = new URL(
+          input instanceof Request ? input.url : String(input),
+          window.location.origin,
+        );
+        const project = projects.find((p) => url.pathname === `/v1/projects/${p.id}`);
+        const session = sessions.find((s) => url.pathname === `/v1/sessions/${s.id}`);
+        let body: unknown = { data: [], has_more: false };
+        if (url.pathname === "/v1/sessions/projects") body = projects;
+        else if (url.pathname === "/v1/me") body = { user_id: "member@example.test" };
+        else if (project) {
+          if (init?.method === "PATCH") Object.assign(project, JSON.parse(String(init.body)));
+          if (init?.method === "DELETE") projects.splice(projects.indexOf(project), 1);
+          body = project;
+        } else if (session && init?.method === "PATCH") {
+          const patch = JSON.parse(String(init.body));
+          const labels = { ...session.labels, ...patch.labels };
+          if (labels.omni_project === "") delete labels.omni_project;
+          Object.assign(session, patch, { labels });
+          body = session;
+        } else if (url.pathname === "/v1/sessions") {
+          const name = url.searchParams.get("project");
+          body = { data: sessions.filter((s) => s.labels.omni_project === name), has_more: false };
+        } else if (url.pathname.endsWith("/factory")) body = { enabled: true, permission_level: 4 };
+        else if (url.pathname.endsWith("/tickets:delete-all"))
+          body = { deleted: 0, removed_rows: 0, remaining: 0 };
+        else if (url.pathname === "/v1/user/settings") body = {};
+        return new Response(JSON.stringify(body), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }),
+    );
+    client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
+    render(
+      <QueryClientProvider client={client}>
+        <CapabilitiesProvider
+          info={{ ...FALLBACK_SERVER_INFO, factory_available: true, features: { factory: true } }}
+        >
+          <TooltipProvider>
+            <MemoryRouter initialEntries={[`/projects/Old?projectId=${current.id}`]}>
+              <ProjectHomeTitle projectName="Old" />
+            </MemoryRouter>
+          </TooltipProvider>
+        </CapabilitiesProvider>
+      </QueryClientProvider>,
+    );
+    fireEvent.pointerDown(await screen.findByTestId("project-home-actions"), {
+      button: 0,
+      ctrlKey: false,
+    });
+    fireEvent.click(
+      screen.getByRole("menuitem", {
+        name: action === "rename" ? "Rename project" : "Delete project",
+      }),
+    );
+    if (action === "rename") {
+      const dialog = await screen.findByRole("dialog", { name: "Rename project" });
+      fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: "Renamed" } });
+      fireEvent.click(within(dialog).getByTestId("rename-project-confirm"));
+      await waitFor(() =>
+        expect(screen.queryByRole("dialog", { name: "Rename project" })).toBeNull(),
+      );
+      expect(current.name).toBe("Renamed");
+      expect(sessions[0].labels.omni_project).toBeUndefined();
+      expect(sessions[0].project_id).toBe(current.id);
+    } else {
+      const dialog = await screen.findByRole("dialog", { name: "Delete project?" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Delete project" }));
+      await waitFor(() => expect(projects).not.toContain(current));
+      expect(sessions[0].archived).toBe(true);
+      expect(sessions[0].project_id).toBe("");
+    }
+    expect(projects).toContain(namesake);
+    expect(namesake.name).toBe("Old");
+    expect(sessions[1]).toMatchObject({
+      project_id: namesake.id,
+      archived: false,
+      labels: { omni_project: "Old" },
+    });
+  },
+);

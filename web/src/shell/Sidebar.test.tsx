@@ -338,8 +338,7 @@ function renderSidebar(
   };
 }
 
-// Session scope lives in the Sessions heading's filter menu; pick an option to
-// switch the slice the list shows (the default filter is "All sessions").
+// Owner and Archived live in the sidebar's filter menu; the default owner is Me.
 function selectSessionFilter(value: "all" | "mine" | "shared" | "archived") {
   fireEvent.pointerDown(screen.getByTestId("session-filter"), {
     button: 0,
@@ -921,16 +920,29 @@ describe("Sidebar session list", () => {
     expect(slot).not.toHaveClass("w-6");
   });
 
-  it("offers Owner checkboxes and defaults to Me", () => {
-    mockConversations(THREE_TYPE_CONVERSATIONS);
-    renderSidebar();
-    fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
-    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
-    expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByTestId("session-owner-shared")).toHaveAttribute("aria-checked", "false");
-    expect(screen.getByRole("menuitem", { name: "Only Me" })).toBeInTheDocument();
-    expect(screen.getByRole("menuitem", { name: "Only Others" })).toBeInTheDocument();
-  });
+  it.each([false, true])(
+    "offers Owner checkboxes and defaults to Me (local frontend: %s)",
+    (local) => {
+      isServerLocalMock.mockReturnValue(local);
+      mockConversations([
+        conv("conv_mine", "Claude Code"),
+        conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
+      ]);
+      renderSidebar();
+      fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
+      fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+      expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
+      expect(screen.getByTestId("session-owner-shared")).toHaveAttribute("aria-checked", "false");
+      expect(screen.getByRole("menuitem", { name: "Only Me" })).toBeInTheDocument();
+      expect(screen.getByRole("menuitem", { name: "Only Others" })).toBeInTheDocument();
+      // A local frontend can proxy a sharing backend; its normal menu must reach both owners.
+      fireEvent.click(screen.getByTestId("session-owner-shared"));
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+      expect(screen.getByText("conv_mine")).toBeInTheDocument();
+      expect(screen.getByText("conv_shared")).toBeInTheDocument();
+    },
+  );
 
   it("keeps the picked filter across a remount", () => {
     localStorage.clear();
@@ -940,8 +952,7 @@ describe("Sidebar session list", () => {
     ]);
     renderSidebar();
 
-    // A direct Archived toggle must preserve the implicit Me default on reload;
-    // selecting an owner first masks this migration bug, which escaped review.
+    // Archiving from the default Me view preserves the owner scope after remount.
     fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
     fireEvent.click(screen.getByTestId("session-filter-archived"));
     cleanup();
@@ -1042,13 +1053,14 @@ describe("Sidebar session list", () => {
   });
 
   it("drops a persisted Shared filter on a single-user server", () => {
-    // "Shared with me" isn't in the menu on a loopback-only server, so honoring
-    // a value stored against a multi-user one would scope the list to a slice
-    // the viewer has no option to leave.
+    // A backend without sharing drops a saved Others-only scope.
     localStorage.setItem("omnigent:session-filter", "shared");
     isServerLocalMock.mockReturnValue(true);
     mockConversations([conv("conv_mine", "Claude Code")]);
-    renderSidebar();
+    renderSidebar(true, "/", undefined, undefined, [], undefined, {
+      ...sidebarConfig,
+      sharedAvailable: false,
+    });
 
     expect(screen.getByText("conv_mine")).toBeInTheDocument();
     fireEvent.pointerDown(screen.getByTestId("session-filter"), {
@@ -2814,15 +2826,17 @@ describe("Sidebar tabs", () => {
     expect(screen.queryByText("conv_shared")).toBeNull();
   });
 
-  it("drops the Shared filter option on a single-user (local) server", () => {
-    // A loopback-only server can't share sessions, so that one option is
-    // meaningless there. The rest of the menu keeps working.
+  it("drops the Shared filter option on a backend without sharing", () => {
+    // A backend without sharing omits Others while retaining the archive control.
     isServerLocalMock.mockReturnValue(true);
     mockConversations([
       conv("conv_mine", "Claude Code"),
       conv("conv_done", "Claude Code", { archived: true }),
     ]);
-    renderSidebar();
+    renderSidebar(true, "/", undefined, undefined, [], undefined, {
+      ...sidebarConfig,
+      sharedAvailable: false,
+    });
 
     fireEvent.pointerDown(screen.getByTestId("session-filter"), {
       button: 0,

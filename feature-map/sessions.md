@@ -526,8 +526,11 @@ the header menu), and each place is a separate entry point.
   back row with its name, and reopening the menu starts at the main list.
   With `quick_pick_palette` on, ⌘K offers each submenu as a setting showing its
   choice ("Session List: Group by", "Sidebar: Owner", "Session List: Sort
-  by", and "Session List: Property visibility: …" for each field), running the menu's handlers;
-  without the grouping flag only Owner and Archived are offered
+  by", "Session List: Archived", and "Session List: Property visibility: …" for each field), running the menu's handlers.
+  Shared projects have **Show more projects** for another page and **Retry shared
+  projects** after a failed request. Owner choices follow the backend's sharing
+  configuration, including when the frontend runs on localhost.
+  Without the grouping flag only Owner and Archived are offered
   (`web/src/shell/Sidebar.paletteCommands.test.tsx`,
   `tests/e2e_ui/sessions/test_quick_pick_palette.py::test_quick_pick_switches_the_session_lists_display`).
   Created ordering keeps sessions newest-created first as messages

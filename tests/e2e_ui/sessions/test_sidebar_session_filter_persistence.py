@@ -11,13 +11,9 @@ against a live server: seed an owned session and a shared one over the REST
 API, pick a filter through the live funnel, reload the browser, and assert
 the list is still scoped and the owner checkbox still reads checked.
 
-Also covered is the read-side guard. "Shared with me" is dropped from the
-menu on a loopback-only server (one user, so the slice is meaningless), so a
-value stored against a multi-user server must not be honored there — it would
-scope the list to a slice with no menu entry to leave it by. That half runs
-against the single-user ``live_server``; the persistence halves need the
-multi-user server, since the shared filter is what makes a reload's scoping
-observable (rows drop *out*, rather than merely staying put).
+A saved Others-only choice remains available on a localhost frontend: browser
+origin does not describe the backend's sharing capability. Its normal Owner
+menu can return to Me even when the selected scope is empty.
 """
 
 from __future__ import annotations
@@ -186,35 +182,22 @@ def test_shared_sessions_filter_survives_a_reload(
 
 
 @pytest.mark.flaky(reruns=2, reruns_delay=5)
-def test_stored_shared_filter_is_dropped_on_a_single_user_server(
+def test_stored_shared_filter_remains_reachable_on_a_local_frontend(
     page: Page,
     live_server: str,
     seeded_session: tuple[str, str],
 ) -> None:
-    """A persisted "shared" doesn't strand the viewer on a single-user server.
-
-    ``live_server`` is loopback-only, so the funnel drops "Shared with me" —
-    there's one user and the slice is meaningless. Seeding the stored value
-    that a multi-user server would have written (or a hand-edited entry) must
-    therefore fall back to the "Me" default: honoring it would scope
-    the list to a slice with no menu entry to leave it by, i.e. an empty list
-    the viewer can't escape.
-
-    Uses ``add_init_script`` so the value is in storage *before* any app script
-    runs, which is what a returning viewer's first paint actually sees.
-    """
+    """A local frontend keeps Others reachable and lets the viewer return to Me."""
     _base_url, session_id = seeded_session
     page.add_init_script(f"localStorage.setItem({_STORAGE_KEY!r}, 'shared');")
 
     page.goto(f"{live_server}/c/{session_id}")
     expect(page.locator(_FILTER)).to_be_visible(timeout=30_000)
 
-    # The viewer's own session renders (an honored "shared" would hide it), and
-    # the menu falls back to the "Me" default with no Shared option to
-    # have selected.
-    expect(_row(page, session_id)).to_be_visible(timeout=30_000)
+    expect(_row(page, session_id)).to_have_count(0)
     open_session_filters(page)
-    expect(page.locator('[data-testid="session-owner-mine"]')).to_have_attribute(
+    expect(page.get_by_test_id("session-owner-shared")).to_have_attribute(
         "aria-checked", "true", timeout=15_000
     )
-    expect(page.locator('[data-testid="session-filter-shared"]')).to_have_count(0)
+    page.get_by_test_id("session-filter-mine").click()
+    expect(_row(page, session_id)).to_be_visible(timeout=30_000)

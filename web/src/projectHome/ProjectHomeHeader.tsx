@@ -83,12 +83,12 @@ function useProjectHomeConfig(projectName: string) {
   const { data: projects, isLoading: projectsLoading } = useProjects();
   const [searchParams] = useSearchParams();
   const requestedId = searchParams.get(PROJECT_ID_PARAM);
-  const projectId =
-    projects?.find((project) =>
-      requestedId ? project.id === requestedId : project.name === projectName,
-    )?.id ?? null;
+  const project = projects?.find((candidate) =>
+    requestedId ? candidate.id === requestedId : candidate.name === projectName,
+  );
+  const projectId = project?.id ?? null;
   const { data: config } = useProjectConfig(projectId);
-  return { projectId, config, projectsLoading };
+  return { projectId, projectName: project?.name ?? projectName, config, projectsLoading };
 }
 
 /**
@@ -96,9 +96,9 @@ function useProjectHomeConfig(projectName: string) {
  * project actions beside it. Phones have no room for it, so they keep the name
  * for screen readers only; their actions sit in the header's right-hand group.
  */
-export function ProjectHomeTitle({ projectName }: { projectName: string }) {
+export function ProjectHomeTitle({ projectName: routeName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
-  const { projectId, config, projectsLoading } = useProjectHomeConfig(projectName);
+  const { projectId, projectName, config, projectsLoading } = useProjectHomeConfig(routeName);
   const factoryFeature = useFactoryFeature();
   const serverInfo = useServerInfo();
   const { owner } = useFactoryProject(projectName);
@@ -219,7 +219,7 @@ function FactoryProjectHomeActions({ projectName }: { projectName: string }) {
 
 /** :param ownerActions: Whether to offer project settings, rename and delete. */
 function ProjectHomeActionsMenu({
-  projectName,
+  projectName: routeName,
   ownerActions,
 }: {
   projectName: string;
@@ -227,7 +227,7 @@ function ProjectHomeActionsMenu({
 }) {
   const isMobile = useIsMobileViewport();
   const navigate = useNavigate();
-  const { projectId, config } = useProjectHomeConfig(projectName);
+  const { projectId, projectName, config } = useProjectHomeConfig(routeName);
   const [searchParams] = useSearchParams();
   const { actions, dialogs } = useProjectFolderMenu(
     projectName,

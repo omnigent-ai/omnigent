@@ -23,10 +23,9 @@ const SESSION_FILTERS = new Set<string>(["all", "mine", "shared", "archived"]);
  * never throws, so a corrupt or stale entry can't strand the viewer on a slice
  * the menu can't show.
  *
- * `multiUser` mirrors the sidebar's own gate: a loopback-only server has one
- * user, so "Shared with me" is dropped from the menu there. A "shared" value
- * stored against a multi-user server therefore falls back to the default
- * rather than scoping the list to a slice with no menu entry to leave it by.
+ * `multiUser` mirrors the sidebar's backend sharing configuration. When sharing
+ * is unavailable, a saved "shared" value falls back to the default rather than
+ * scoping the list to a slice with no menu entry to leave it by.
  */
 export function readSessionFilter(multiUser: boolean): SessionFilter {
   if (typeof window === "undefined") return DEFAULT_SESSION_FILTER;
