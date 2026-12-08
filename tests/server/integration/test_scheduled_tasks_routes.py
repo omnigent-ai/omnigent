@@ -2071,25 +2071,36 @@ async def test_create_rejects_unsupported_public_fields(
     assert resp.status_code == 422, resp.text
 
 
+@pytest.mark.parametrize("workspace", [None, "/other-repo"], ids=["omitted-null", "explicit"])
 async def test_update_changes_fields_and_validates_rrule(
-    auth_client: httpx.AsyncClient, db_uri: str
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, workspace: str | None
 ) -> None:
+    # Factory-on edits must preserve omitted NULL workspaces and apply explicit paths.
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,-automations_v2,-workflows"}
+    )
     _make_user(db_uri)
-    created = (
-        await auth_client.post("/v1/scheduled-tasks", json=_create_body(), headers=_headers())
-    ).json()
+    body = _create_body()
+    body.pop("workspace")
+    created = (await auth_client.post("/v1/scheduled-tasks", json=body, headers=_headers())).json()
     task_id = created["id"]
+    assert created["workspace"] is None
 
     # Valid partial update.
+    changes: dict[str, Any] = {"name": "renamed", "state": "paused", "notifications": False}
+    if workspace is not None:
+        changes["workspace"] = workspace
     patched = await auth_client.patch(
         f"/v1/scheduled-tasks/{task_id}",
-        json={"name": "renamed", "state": "paused", "notifications": False},
+        json=changes,
         headers=_headers(),
     )
     assert patched.status_code == 200, patched.text
     assert patched.json()["name"] == "renamed"
     assert patched.json()["state"] == "paused"
     assert patched.json()["notifications"] is False
+    assert patched.json()["workspace"] == workspace
+    assert auth_app.state.scheduled_task_store.get(task_id).workspace == workspace
 
     # Invalid rrule on update is a 400.
     bad = await auth_client.patch(
