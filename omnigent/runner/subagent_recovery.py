@@ -99,6 +99,7 @@ def build_subagent_recovery(
             agent=agent,
             title=snapshot.sub_agent_name or "",
             wrapper_label=snapshot.wrapper_label,
+            side_chat=snapshot.side_chat,
         )
 
     async def _parent_is_nested_subagent(entry: _SubagentWorkEntry) -> bool:
