@@ -462,7 +462,8 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
         for form in ("inprocess", "http")
         if (state, form) != ("deadline-cancel", "http")
     ]
-    + [("placed-lead-no-runner", form) for form in ("inprocess", "http")],
+    + [("placed-lead-no-runner", form) for form in ("inprocess", "http")]
+    + [("placed-lead-other-replica", "inprocess"), ("placed-lead-managed-offline", "inprocess")],
 )
 async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     client_for: Any,
@@ -486,8 +487,8 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     claimed = None
-    if state == "placed-lead-no-runner":
-        # Local runner recovery must not mistake a healthy remote Lead for an offline one.
+    if state.startswith("placed-lead-"):
+        # Absent local tunnels can mean a healthy remote role or a stopped managed sandbox.
         from omnigent.host.frames import (
             HostLaunchRunnerFrame,
             HostRunnerStatusFrame,
@@ -509,18 +510,63 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 ),
             )
         else:
-            remote = app
+            remote = (
+                client_for("factory")._transport.app
+                if state == "placed-lead-other-replica"
+                else app
+            )
         identity_id = LEAD_IDENTITY_UUID
         started = await _start(first, project_id, identity_id)
         assert started.status_code == 200, started.text
         session_id = started.json()["session_id"]
-        host_id = _online_host(remote, monkeypatch)
+        if state == "placed-lead-managed-offline":
+            from omnigent.server.managed_hosts import (
+                ManagedSandboxConfig,
+                ManagedSandboxDeployment,
+            )
+            from tests.server.helpers import FakeSandboxLauncher
+            from tests.server.integration.test_sessions_permissions import _register_online_host
+
+            host_id = uuid.uuid4().hex
+            hosts = HostStore(db_uri)
+            hosts.register_managed_host(
+                host_id=host_id,
+                name="role-sandbox",
+                user_id=ALICE,
+                token="sandbox-token",
+                provider="modal",
+                sandbox_id="sb-stopped-role",
+                token_expires_at=2**31 - 1,
+            )
+            loop = asyncio.get_running_loop()
+            launcher = FakeSandboxLauncher(
+                on_host_start=lambda invocation: loop.call_soon_threadsafe(
+                    _register_online_host, app, invocation.host_id, ALICE
+                )
+            )
+            app.state.sandbox_config = ManagedSandboxDeployment.single(
+                ManagedSandboxConfig(
+                    server_url="https://sandbox.example.test",
+                    launcher_factory=lambda: launcher,
+                    token_ttl_s=3600,
+                    provider="modal",
+                )
+            )
+            assert not hosts.is_online(host_id)
+        else:
+            host_id = _online_host(remote, monkeypatch)
         store = SqlAlchemyConversationStore(db_uri)
         store.set_host_id(session_id, host_id, workspace="/work/p")
-        if split_plane:
+        remote_role = remote is not app
+        if remote_role:
             store.set_runner_id(session_id, "remote-lead-runner")
             register_test_runner(remote, "remote-lead-runner", owner=ALICE)
             assert app.state.host_registry.get(host_id) is None
+            if not split_plane:
+                from omnigent.server.routes import _host_launch
+
+                monkeypatch.setattr(_host_launch, "_host_sharded", True)
+                assert app.state.runner_router.host_is_on_another_replica(host_id)
         launches = []
 
         def answer(connection, payload):
@@ -539,15 +585,19 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         resumed = await _start(first, project_id, identity_id)
         assert resumed.status_code == 200, resumed.text
         assert (resumed.json()["session_id"], resumed.json()["created"]) == (session_id, False)
-        assert len(launches) == (0 if split_plane else 1), resumed.json()
+        assert len(launches) == (0 if remote_role else 1), resumed.json()
         session = store.get_conversation(session_id)
         assert session is not None and not session.archived
         assert session.runner_id == (
             "remote-lead-runner"
-            if split_plane
+            if remote_role
             else token_bound_runner_id(launches[0].binding_token)
         )
         assert remote.state.tunnel_registry.get(session.runner_id) is not None
+        if state == "placed-lead-managed-offline":
+            assert hosts.is_online(host_id)
+            assert hosts.get_host(host_id).sandbox_id != "sb-stopped-role"
+            assert session.host_id == host_id
         assert identities.get_identity(project_id, identity_id).active_session_id == session_id
         return
     if state.startswith("deadline-"):

@@ -168,6 +168,7 @@ async def ensure_role_session_runner(
     role_name: str,
 ) -> None:
     """Restore a local role runner through ordinary on-demand session recovery."""
+    from omnigent.server.routes._sessions.orchestration import _managed_host_connected_elsewhere
     from omnigent.server.routes.sessions import (
         _get_runner_client,
         ensure_runner_connected,
@@ -175,13 +176,29 @@ async def ensure_role_session_runner(
 
     runner_router = request.app.state.runner_router
     runner_client = await _get_runner_client(session.id, runner_router, conversation=session)
-    if runner_client is None:
-        if request.app.state.host_registry.get(session.host_id) is None:
+    if runner_client is not None:
+        return
+    if request.app.state.host_registry.get(session.host_id) is None:
+        host_store = request.app.state.host_store
+        host = (
+            await asyncio.to_thread(host_store.get_host, session.host_id)
+            if host_store is not None
+            else None
+        )
+        if host is not None and host.sandbox_provider is not None:
+            if await _managed_host_connected_elsewhere(session, host, request.app.state):
+                return
+        else:
+            if runner_router is not None and await asyncio.to_thread(
+                runner_router.host_is_on_another_replica, session.host_id
+            ):
+                return
             raise OmnigentError(
                 f"Connect a host to start the {role_name}",
                 code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
             )
-        runner_client, _ = await ensure_runner_connected(
+    try:
+        runner_client, session = await ensure_runner_connected(
             session_id=session.id,
             conv=session,
             app_state=request.app.state,
@@ -190,11 +207,19 @@ async def ensure_role_session_runner(
             raise_host_refusal=True,
             request=request,
         )
-        if runner_client is None:
-            raise OmnigentError(
-                "The role session's runner is unavailable; retry the request",
-                code=ErrorCode.RUNNER_UNAVAILABLE,
-            )
+    except OmnigentError as exc:
+        if exc.code == ErrorCode.WRONG_REPLICA:
+            return
+        raise
+    if runner_client is None:
+        if runner_router is not None and await asyncio.to_thread(
+            runner_router.host_is_on_another_replica, session.host_id
+        ):
+            return
+        raise OmnigentError(
+            "The role session's runner is unavailable; retry the request",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )
 
 
 class InProcessRoleSessions:
