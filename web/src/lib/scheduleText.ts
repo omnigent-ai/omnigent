@@ -434,7 +434,12 @@ export function describeSchedule(rrule: string | null, timezone?: string): strin
 
   if (o.freq === RRule.MONTHLY) {
     const monthDays = normalizeNums(o.bymonthday);
-    const on = monthDays.length > 0 ? ` on the ${ordinalList(monthDays)}` : "";
+    const weekday = monthWeekdayText(o);
+    const on = weekday
+      ? ` on the ${weekday}`
+      : monthDays.length > 0
+        ? ` on the ${ordinalList(monthDays)}`
+        : "";
     if (interval > 1) return `Every ${interval} months${on}${timeSuffix}`;
     return `Monthly${on}${timeSuffix}`;
   }
@@ -449,7 +454,12 @@ export function describeSchedule(rrule: string | null, timezone?: string): strin
             .filter(Boolean)
             .join(", ")}`
         : "";
-    const on = monthDays.length > 0 ? ` on the ${ordinalList(monthDays)}` : "";
+    const weekday = monthWeekdayText(o);
+    const on = weekday
+      ? ` on the ${weekday}`
+      : monthDays.length > 0
+        ? ` on the ${ordinalList(monthDays)}`
+        : "";
     if (interval > 1) return `Every ${interval} years${inMonth}${on}${timeSuffix}`;
     return `Yearly${inMonth}${on}${timeSuffix}`;
   }
@@ -464,10 +474,16 @@ export function describeSchedule(rrule: string | null, timezone?: string): strin
 
 /**
  * Whether the phrases in `describeSchedule` state every field of a rule: the shapes the
- * visual builder makes. Rules with, e.g., BYSETPOS or several hours are shown as written.
+ * visual builder makes. Compound position filters or several hours stay as written.
  */
 function phrasesStateEveryField(o: RRule["origOptions"]): boolean {
-  if (o.bysetpos != null || o.byyearday != null || o.byweekno != null || o.byeaster != null)
+  const monthWeekday = monthWeekdayText(o);
+  if (
+    (o.bysetpos != null && monthWeekday === null) ||
+    o.byyearday != null ||
+    o.byweekno != null ||
+    o.byeaster != null
+  )
     return false;
   if (normalizeNums(o.bysecond).some((second) => second !== 0)) return false;
   const hours = normalizeNums(o.byhour);
@@ -475,8 +491,11 @@ function phrasesStateEveryField(o: RRule["origOptions"]): boolean {
   const months = normalizeNums(o.bymonth);
   const monthDays = normalizeNums(o.bymonthday);
   const weekdays = o.byweekday == null ? [] : [o.byweekday].flat();
-  // A numbered weekday such as 1MO (the first Monday) has no phrase.
-  if (weekdays.some((day) => typeof day === "object" && day.n != null && day.n !== 0)) return false;
+  if (
+    weekdays.some((day) => typeof day === "object" && day.n != null && day.n !== 0) &&
+    monthWeekday === null
+  )
+    return false;
   if (hours.length > 1 || minutes.length > 1) return false;
   const inRange = (values: number[], min: number, max: number) =>
     values.every((value) => value >= min && value <= max);
@@ -502,13 +521,34 @@ function phrasesStateEveryField(o: RRule["origOptions"]): boolean {
       );
     }
     case RRule.MONTHLY:
-      return weekdays.length + months.length === 0;
+      return months.length === 0 && (weekdays.length === 0 || monthWeekday !== null);
     case RRule.YEARLY:
       // Without BYMONTH, BYMONTHDAY runs in every month.
-      return weekdays.length === 0 && (monthDays.length === 0 || months.length > 0);
+      return (
+        (weekdays.length === 0 && (monthDays.length === 0 || months.length > 0)) ||
+        monthWeekday !== null
+      );
     default:
       return false;
   }
+}
+
+function monthWeekdayText(o: RRule["origOptions"]): string | null {
+  if (o.freq !== RRule.MONTHLY && o.freq !== RRule.YEARLY) return null;
+  if (o.freq === RRule.YEARLY && normalizeNums(o.bymonth).length !== 1) return null;
+  if (normalizeNums(o.bymonthday).length > 0) return null;
+  const weekdays = o.byweekday == null ? [] : [o.byweekday].flat();
+  if (weekdays.length !== 1) return null;
+  const day = weekdays[0]!;
+  const positions = normalizeNums(o.bysetpos);
+  const numbered = typeof day === "object" ? day.n : undefined;
+  if (numbered != null && positions.length > 0) return null;
+  const position = numbered ?? (positions.length === 1 ? positions[0] : undefined);
+  if (position == null || ![1, 2, 3, 4, 5, -1].includes(position)) return null;
+  const weekday =
+    typeof day === "number" ? day : typeof day === "string" ? RRule[day].weekday : day.weekday;
+  const name = DAY_LABELS[weekday];
+  return name ? `${position === -1 ? "last" : ordinal(position)} ${name}` : null;
 }
 
 /** Weekday-set phrasing for the interval-1 weekly case (with shorthands). */

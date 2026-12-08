@@ -1,15 +1,13 @@
 // @vitest-environment node
-// Tests for the RRULE builder's Hourly minute-of-hour handling.
-//
-// The broad buildRRule/validateSchedule coverage lives in scheduleText.test.ts
-// (it exercises every preset + Custom frequency). This file adds the case that
-// closes a specific bug: the Hourly preset must honor the chosen minute-of-hour
-// rather than hard-coding :00, so "Hourly at :30" actually fires at :30.
+// Recurrence parsing, serialization and validation, including ordinal weekday round trips.
 
 import { describe, expect, it } from "vitest";
+import { RRule } from "rrule";
 import {
   buildRRule,
   DEFAULT_SCHEDULE_MODEL,
+  MONTH_WEEK_ORDINALS,
+  WEEKDAY_CODES,
   parseRRuleToScheduleModel,
   type ScheduleModel,
   validateRuleText,
@@ -87,6 +85,8 @@ describe("parseRRuleToScheduleModel", () => {
     { customFreq: "weekly", interval: 3, weekdays: ["MO", "FR"] },
     { customFreq: "monthly", interval: 1, monthDays: [1, 15, 31] },
     { customFreq: "yearly", interval: 2, month: 6, monthDays: [1, 15] },
+    { customFreq: "monthly", interval: 1, monthWeekday: { ordinal: 1, weekday: "MO" } },
+    { customFreq: "yearly", interval: 1, month: 3, monthWeekday: { ordinal: -1, weekday: "FR" } },
   ] as Partial<ScheduleModel>[])(
     "round-trips custom recurrence %j with each ending",
     (overrides) => {
@@ -107,12 +107,55 @@ describe("parseRRuleToScheduleModel", () => {
     },
   );
 
+  it.each(
+    (["MONTHLY", "YEARLY"] as const).flatMap((frequency) =>
+      MONTH_WEEK_ORDINALS.flatMap((ordinal) =>
+        WEEKDAY_CODES.map((weekday) => ({ frequency, ordinal, weekday })),
+      ),
+    ),
+  )("preserves occurrence dates for ordinal weekdays: %j", ({ frequency, ordinal, weekday }) => {
+    const month = frequency === "YEARLY" ? ";BYMONTH=3" : "";
+    const rule = `FREQ=${frequency}${month};BYDAY=${ordinal}${weekday};BYHOUR=9;BYMINUTE=15;COUNT=5`;
+    const parsed = parseRRuleToScheduleModel(rule);
+    expect(parsed).toMatchObject({
+      preset: "custom",
+      customFreq: frequency.toLowerCase(),
+      monthWeekday: { ordinal, weekday },
+      hour: 9,
+      minute: 15,
+      end: { type: "count", count: 5 },
+    });
+    const dates = (rrule: string) =>
+      new RRule({ ...RRule.parseString(rrule), dtstart: new Date("2026-01-01T00:00:00Z") })
+        .all()
+        .map((date) => date.toISOString());
+    expect(dates(buildRRule(parsed!))).toEqual(dates(rule));
+  });
+
+  it.each([1, 2, 3, 4, 5, -1])("reads the equivalent BYSETPOS weekday spelling: %i", (ordinal) => {
+    const parsed = parseRRuleToScheduleModel(
+      `FREQ=MONTHLY;BYDAY=MO;BYSETPOS=${ordinal};BYHOUR=9;BYMINUTE=0`,
+    );
+    expect(parsed).toMatchObject({
+      customFreq: "monthly",
+      monthWeekday: { ordinal, weekday: "MO" },
+    });
+    expect(buildRRule(parsed!)).toBe(
+      `FREQ=MONTHLY;INTERVAL=1;BYDAY=${ordinal}MO;BYHOUR=9;BYMINUTE=0`,
+    );
+  });
+
   it.each([
     "FREQ=MINUTELY;INTERVAL=10;BYMINUTE=5",
     "FREQ=MINUTELY;INTERVAL=10;BYHOUR=9",
     "FREQ=MINUTELY;INTERVAL=10;BYSECOND=30",
     "FREQ=DAILY;BYHOUR=9;BYMINUTE=0;BYSECOND=30",
     "FREQ=WEEKLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+    "FREQ=MONTHLY;BYDAY=1MO,-1FR;BYHOUR=9;BYMINUTE=0",
+    "FREQ=MONTHLY;BYDAY=1MO;BYMONTHDAY=1;BYHOUR=9;BYMINUTE=0",
+    "FREQ=MONTHLY;BYDAY=1MO;BYSETPOS=1;BYHOUR=9;BYMINUTE=0",
+    "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;BYHOUR=9;BYMINUTE=0",
+    "FREQ=YEARLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
     "FREQ=DAILY;BYHOUR=9;BYMINUTE=0;INTERVAL=367",
     "FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=32;BYHOUR=9;BYMINUTE=0",
     "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9,10,11,12,13,14,15,16,17;BYMINUTE=0",
@@ -133,11 +176,13 @@ describe("parseRRuleToScheduleModel", () => {
     const until = "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0;UNTIL=20271231T155959Z";
     const parsed = parseRRuleToScheduleModel(until);
     expect(parsed).toMatchObject({
-      customFreq: "rule",
-      rule: "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+      customFreq: "monthly",
+      monthWeekday: { ordinal: 1, weekday: "MO" },
       end: { type: "until", until: "20271231T155959Z" },
     });
-    expect(buildRRule(parsed!)).toBe(until);
+    expect(buildRRule(parsed!)).toBe(
+      "FREQ=MONTHLY;INTERVAL=1;BYDAY=1MO;BYHOUR=9;BYMINUTE=0;UNTIL=20271231T155959Z",
+    );
     expect(
       buildRRule(
         model({ preset: "custom", customFreq: "rule", rule: " rrule:freq=yearly;byeaster=0 " }),
@@ -157,8 +202,8 @@ describe("parseRRuleToScheduleModel", () => {
     [
       " freq=monthly;byday=1mo;byhour=9;byminute=0;until=20271231T155959Z ",
       {
-        customFreq: "rule",
-        rule: "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+        customFreq: "monthly",
+        monthWeekday: { ordinal: 1, weekday: "MO" },
         end: { type: "until", until: "20271231T155959Z" },
       },
     ],

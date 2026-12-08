@@ -12,6 +12,9 @@ export type CustomFreq = "minutely" | "hourly" | "daily" | "weekly" | "monthly" 
 export const WEEKDAY_CODES = ["MO", "TU", "WE", "TH", "FR", "SA", "SU"] as const;
 export type WeekdayCode = (typeof WEEKDAY_CODES)[number];
 
+export const MONTH_WEEK_ORDINALS = [1, 2, 3, 4, 5, -1] as const;
+export type MonthWeekOrdinal = (typeof MONTH_WEEK_ORDINALS)[number];
+
 /** Months 1–12 for the Custom Yearly `BYMONTH`. */
 export const MONTHS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12] as const;
 
@@ -31,6 +34,8 @@ export interface ScheduleModel {
   interval: number;
   /** Days-of-month (1–31) for Custom Monthly / Yearly (multi-select). */
   monthDays: number[];
+  /** An ordinal weekday instead of numbered dates for Custom Monthly / Yearly. */
+  monthWeekday?: { ordinal: MonthWeekOrdinal; weekday: WeekdayCode };
   /** Month 1–12 for Custom Yearly. */
   month: number;
   /** RRULE text for `customFreq === "rule"`, without COUNT or UNTIL, which `end` holds. */
@@ -166,7 +171,8 @@ function parseVisualRule(parts: Map<string, string>): ScheduleModel | null {
   if (customFreq !== "minutely") allowed.push("BYMINUTE");
   if (customFreq !== "hourly" && customFreq !== "minutely") allowed.push("BYHOUR");
   if (customFreq === "weekly") allowed.push("BYDAY");
-  if (customFreq === "monthly" || customFreq === "yearly") allowed.push("BYMONTHDAY");
+  if (customFreq === "monthly" || customFreq === "yearly")
+    allowed.push("BYMONTHDAY", "BYDAY", "BYSETPOS");
   if (customFreq === "yearly") allowed.push("BYMONTH");
   if (hasUnsupportedParts(parts, allowed)) return null;
 
@@ -184,12 +190,25 @@ function parseVisualRule(parts: Map<string, string>): ScheduleModel | null {
     model.weekdays = weekdays;
   }
   if (customFreq === "monthly" || customFreq === "yearly") {
-    const days = parts
-      .get("BYMONTHDAY")
-      ?.split(",")
-      .map((day) => parseNumberPart(day, 1, 31));
-    if (!days?.length || days.some((day) => day === null)) return null;
-    model.monthDays = normalizeMonthDays(days as number[]);
+    if (parts.has("BYDAY")) {
+      if (parts.has("BYMONTHDAY")) return null;
+      const match = parts.get("BYDAY")!.match(/^(-1|[1-5])?(MO|TU|WE|TH|FR|SA|SU)$/);
+      if (!match || (match[1] !== undefined && parts.has("BYSETPOS"))) return null;
+      const ordinal = Number(match[1] ?? parts.get("BYSETPOS"));
+      if (!MONTH_WEEK_ORDINALS.includes(ordinal as MonthWeekOrdinal)) return null;
+      model.monthWeekday = {
+        ordinal: ordinal as MonthWeekOrdinal,
+        weekday: match[2] as WeekdayCode,
+      };
+    } else {
+      if (parts.has("BYSETPOS")) return null;
+      const days = parts
+        .get("BYMONTHDAY")
+        ?.split(",")
+        .map((day) => parseNumberPart(day, 1, 31));
+      if (!days?.length || days.some((day) => day === null)) return null;
+      model.monthDays = normalizeMonthDays(days as number[]);
+    }
   }
   if (customFreq === "yearly") {
     const month = parseNumberPart(parts.get("BYMONTH"), 1, 12);
@@ -243,17 +262,22 @@ function buildCustomRRule(model: ScheduleModel): string {
       return `FREQ=WEEKLY;INTERVAL=${interval};BYDAY=${byday};BYHOUR=${hour};BYMINUTE=${minute}`;
     }
     case "monthly": {
-      const days = normalizeMonthDays(model.monthDays).join(",") || "1";
-      return `FREQ=MONTHLY;INTERVAL=${interval};BYMONTHDAY=${days};BYHOUR=${hour};BYMINUTE=${minute}`;
+      return `FREQ=MONTHLY;INTERVAL=${interval};${buildMonthPattern(model)};BYHOUR=${hour};BYMINUTE=${minute}`;
     }
     case "yearly": {
-      const days = normalizeMonthDays(model.monthDays).join(",") || "1";
       const month = clampMonth(model.month);
-      return `FREQ=YEARLY;INTERVAL=${interval};BYMONTH=${month};BYMONTHDAY=${days};BYHOUR=${hour};BYMINUTE=${minute}`;
+      return `FREQ=YEARLY;INTERVAL=${interval};BYMONTH=${month};${buildMonthPattern(model)};BYHOUR=${hour};BYMINUTE=${minute}`;
     }
     default:
       return `FREQ=DAILY;INTERVAL=${interval};BYHOUR=${hour};BYMINUTE=${minute}`;
   }
+}
+
+function buildMonthPattern(model: ScheduleModel): string {
+  if (model.monthWeekday) {
+    return `BYDAY=${model.monthWeekday.ordinal}${model.monthWeekday.weekday}`;
+  }
+  return `BYMONTHDAY=${normalizeMonthDays(model.monthDays).join(",") || "1"}`;
 }
 
 function parseRuleParts(rrule: string): Map<string, string> | null {
@@ -365,10 +389,16 @@ export function validateSchedule(
       return "Pick at least one day of the week.";
     }
     if (model.customFreq === "monthly" || model.customFreq === "yearly") {
-      if (model.monthDays.length === 0) return "Pick at least one day of the month.";
-      if (model.monthDays.some((day) => !Number.isInteger(day) || day < 1 || day > 31))
-        return "Days of the month must be whole numbers from 1 to 31.";
-      if (new Set(model.monthDays).size > 24) return "Pick at most 24 days of the month.";
+      if (model.monthWeekday) {
+        if (!MONTH_WEEK_ORDINALS.includes(model.monthWeekday.ordinal))
+          return "Choose First, Second, Third, Fourth, Fifth or Last.";
+        if (!WEEKDAY_CODES.includes(model.monthWeekday.weekday)) return "Pick a valid weekday.";
+      } else {
+        if (model.monthDays.length === 0) return "Pick at least one day of the month.";
+        if (model.monthDays.some((day) => !Number.isInteger(day) || day < 1 || day > 31))
+          return "Days of the month must be whole numbers from 1 to 31.";
+        if (new Set(model.monthDays).size > 24) return "Pick at most 24 days of the month.";
+      }
     }
   }
   if (
@@ -379,7 +409,7 @@ export function validateSchedule(
     return "Pick a valid month.";
   const endError = validateEnd(model, allowPastEnd, now);
   if (endError !== null) return endError;
-  if (model.preset === "custom" && model.customFreq === "yearly") {
+  if (model.preset === "custom" && model.customFreq === "yearly" && !model.monthWeekday) {
     const daysInMonth = new Date(Date.UTC(2016, model.month, 0)).getUTCDate();
     if (!model.monthDays.some((day) => day <= daysInMonth))
       return "Pick a day that exists in the selected month.";

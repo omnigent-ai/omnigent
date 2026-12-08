@@ -27,6 +27,7 @@ import {
   MAX_MINUTE_INTERVAL,
   minimumScheduleInterval,
   MIN_SUBHOUR_MINUTE_INTERVAL,
+  MONTH_WEEK_ORDINALS,
   formatUntil,
   normalizeRuleText,
   parseRRuleToScheduleModel,
@@ -34,6 +35,7 @@ import {
   validateSchedule,
   WEEKDAY_CODES,
   type CustomFreq,
+  type MonthWeekOrdinal,
   type ScheduleModel,
   type SchedulePreset,
   type WeekdayCode,
@@ -79,6 +81,14 @@ const WEEKDAY_NAMES: Record<WeekdayCode, string> = {
   SA: "Saturday",
   SU: "Sunday",
 };
+const MONTH_WEEK_NAMES: Record<MonthWeekOrdinal, string> = {
+  1: "First",
+  2: "Second",
+  3: "Third",
+  4: "Fourth",
+  5: "Fifth",
+  [-1]: "Last",
+};
 const choiceClass = "h-8 w-auto min-w-0 text-ui";
 const inlineChoiceClass =
   "max-w-full border-0 bg-transparent text-muted-foreground shadow-none dark:bg-transparent";
@@ -95,6 +105,8 @@ export function ScheduleFields({
   onTimezoneChange,
   onSelectOpenChange,
   onRecurrenceSelect,
+  editor: controlledEditor,
+  onEditorChange,
   recurrenceUnsupported = false,
   allowPastEnd = false,
   embedded = false,
@@ -111,6 +123,8 @@ export function ScheduleFields({
   onTimezoneChange: (timezone: string) => void;
   onSelectOpenChange?: (open: boolean) => void;
   onRecurrenceSelect?: () => void;
+  editor?: "visual" | "rule";
+  onEditorChange?: (editor: "visual" | "rule") => void;
   recurrenceUnsupported?: boolean;
   allowPastEnd?: boolean;
   /** Remove the outer cards when the fields already live in a menu surface. */
@@ -121,8 +135,14 @@ export function ScheduleFields({
   const endingErrorId = useId();
   const ruleInputId = useId();
   const ruleHintId = useId();
-  // The visual schedule to return to when RRULE text has no visual equivalent.
+  // Replacing a nonvisual rule can restore the user's previous visual schedule.
   const [visualBeforeRule, setVisualBeforeRule] = useState<ScheduleModel | null>(null);
+  const [nonvisualRule, setNonvisualRule] = useState<string | null>(null);
+  const [localEditor, setLocalEditor] = useState<"visual" | "rule">("visual");
+  function selectEditor(next: "visual" | "rule") {
+    setLocalEditor(next);
+    onEditorChange?.(next);
+  }
   const minuteSchedulesSupported =
     minimumScheduleInterval(
       "minutely",
@@ -167,12 +187,15 @@ export function ScheduleFields({
     activeDateInput?.error ??
     validateSchedule({ ...DEFAULT_SCHEDULE_MODEL, end: model.end }, { allowPastEnd });
   const until = model.end?.type === "until" ? parseUntil(model.end.until) : null;
-  const ruleMode = model.preset === "custom" && model.customFreq === "rule";
+  const ruleModel = model.preset === "custom" && model.customFreq === "rule";
+  const ruleMode = ruleModel || (controlledEditor ?? localEditor) === "rule";
   const minutely = model.preset === "custom" && model.customFreq === "minutely";
   const custom = !ruleMode && model.preset === "custom" && (!minutely || customMinutes);
   const hourly = model.preset === "hourly" || (custom && model.customFreq === "hourly");
   const weekly = model.preset === "weekly" || (custom && model.customFreq === "weekly");
-  const monthDays = custom && (model.customFreq === "monthly" || model.customFreq === "yearly");
+  const monthlyPattern =
+    custom && (model.customFreq === "monthly" || model.customFreq === "yearly");
+  const monthWeekday = model.monthWeekday ?? { ordinal: 1 as const, weekday: "MO" as const };
   let selectedFrequency: string = model.preset;
   if (minutely && !custom) selectedFrequency = "interval";
   if (recurrenceUnsupported) selectedFrequency = "";
@@ -232,17 +255,26 @@ export function ScheduleFields({
 
   function changeEditor(value: string) {
     if (value === "rule") {
+      setNonvisualRule(null);
       setVisualBeforeRule(model);
-      onChange({ ...model, preset: "custom", customFreq: "rule", rule: buildRecurringRule(model) });
+      selectEditor("rule");
     } else {
-      const parsed = parseRRuleToScheduleModel(normalizeRuleText(model.rule));
-      const visual =
-        parsed !== null && parsed.customFreq !== "rule"
-          ? parsed
-          : (visualBeforeRule ?? DEFAULT_SCHEDULE_MODEL);
-      setCustomMinutes(visual.preset === "custom");
-      onChange({ ...visual, end: model.end });
+      const parsed = parseRRuleToScheduleModel(ruleText);
+      if (parsed === null || parsed.customFreq === "rule") {
+        setNonvisualRule(model.rule);
+        return;
+      }
+      showVisualSchedule(parsed);
+      return;
     }
+    onRecurrenceSelect?.();
+  }
+
+  function showVisualSchedule(visual: ScheduleModel) {
+    setNonvisualRule(null);
+    selectEditor("visual");
+    setCustomMinutes(visual.preset === "custom");
+    onChange({ ...visual, end: model.end });
     onRecurrenceSelect?.();
   }
 
@@ -355,7 +387,7 @@ export function ScheduleFields({
       </DropdownMenuContent>
     </DropdownMenu>
   );
-  const ruleText = normalizeRuleText(model.rule);
+  const ruleText = normalizeRuleText(ruleModel ? model.rule : buildRecurringRule(model));
   const ruleSummary = ruleMode && !error ? describeSchedule(ruleText) : null;
   const timezoneRow = (className: string) => (
     <div className={cn("flex min-w-0 items-center justify-between gap-3", className)}>
@@ -365,6 +397,22 @@ export function ScheduleFields({
   );
   const ruleFields = (
     <>
+      {nonvisualRule === model.rule && (
+        <div className="space-y-2 py-3">
+          <p role="status" className="text-sm text-muted-foreground">
+            This rule can&apos;t be edited visually. Keep it in RRULE, or replace it with a visual
+            schedule.
+          </p>
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={() => showVisualSchedule(visualBeforeRule ?? DEFAULT_SCHEDULE_MODEL)}
+          >
+            Replace with visual schedule
+          </Button>
+        </div>
+      )}
       <div className="space-y-1.5 py-3">
         <label htmlFor={ruleInputId}>RRULE string</label>
         <Textarea
@@ -377,13 +425,16 @@ export function ScheduleFields({
           placeholder={RULE_EXAMPLE}
           aria-invalid={error ? true : undefined}
           aria-describedby={error ? `${errorId} ${ruleHintId}` : ruleHintId}
-          value={model.rule}
+          value={ruleModel ? model.rule : ruleText}
           className="font-mono break-all"
           // A rule is one line; Enter shouldn't add a second.
           onKeyDown={(event) => {
             if (event.key === "Enter") event.preventDefault();
           }}
-          onChange={(event) => onChange({ ...model, rule: event.target.value })}
+          onChange={(event) => {
+            onChange({ ...model, preset: "custom", customFreq: "rule", rule: event.target.value });
+            onRecurrenceSelect?.();
+          }}
         />
         <p
           id={ruleHintId}
@@ -399,9 +450,20 @@ export function ScheduleFields({
       {timezoneRow("py-2")}
     </>
   );
+  const recurrenceRowClassName = cn(
+    "flex items-center justify-between gap-3",
+    embedded ? "py-2" : "py-3",
+  );
   const recurrenceFields = (
-    <div className="flex min-w-0 flex-col gap-2" data-testid="schedule-fields">
-      <Tabs value={ruleMode ? "rule" : "visual"} onValueChange={changeEditor} className="px-3 pt-2">
+    <div
+      className={cn("flex min-w-0 shrink-0 flex-col gap-2", embedded && "bg-card-solid")}
+      data-testid="schedule-fields"
+    >
+      <Tabs
+        value={ruleMode ? "rule" : "visual"}
+        onValueChange={changeEditor}
+        className={cn("px-3 pt-2", embedded && "sticky top-0 z-10 bg-popover pb-2")}
+      >
         <TabsList variant="pill" aria-label="Schedule editor">
           <TabsTrigger value="visual" className="flex-none px-2 py-0.5 text-xs">
             Visual
@@ -424,7 +486,7 @@ export function ScheduleFields({
       >
         {ruleMode ? (
           ruleFields
-        ) : embedded ? (
+        ) : embedded && !model.monthWeekday ? (
           <div
             className="pb-2"
             role="radiogroup"
@@ -456,10 +518,7 @@ export function ScheduleFields({
             })}
           </div>
         ) : (
-          <div
-            className="flex items-center justify-between gap-3 py-3"
-            data-testid="schedule-frequency-time-row"
-          >
+          <div className={recurrenceRowClassName} data-testid="schedule-frequency-time-row">
             <span>Repeat</span>
             <ScheduleChoice
               label="Frequency"
@@ -475,7 +534,7 @@ export function ScheduleFields({
         )}
         {custom && (
           <>
-            <div className="flex items-center justify-between gap-3 py-3">
+            <div className={recurrenceRowClassName}>
               <span>Repeats</span>
               <ScheduleChoice
                 label="Repeat unit"
@@ -493,7 +552,7 @@ export function ScheduleFields({
                 onOpenChange={onSelectOpenChange}
               />
             </div>
-            <div className="flex items-center justify-between gap-3 py-3">
+            <div className={recurrenceRowClassName}>
               <span>Every</span>
               <div className="flex items-center gap-2">
                 {intervalInput}
@@ -504,7 +563,7 @@ export function ScheduleFields({
               </div>
             </div>
             {model.customFreq === "yearly" && (
-              <div className="flex items-center justify-between gap-3 py-3">
+              <div className={recurrenceRowClassName}>
                 <span>Month</span>
                 <ScheduleChoice
                   label="Month"
@@ -548,7 +607,67 @@ export function ScheduleFields({
             </ScheduleDaysPopover>
           </div>
         )}
-        {monthDays && (
+        {monthlyPattern && (
+          <div className={recurrenceRowClassName}>
+            <span>On</span>
+            <ScheduleChoice
+              label="Monthly pattern"
+              className={inlineChoiceClass}
+              disabled={!anchoredScheduling}
+              value={model.monthWeekday ? "weekday" : "dates"}
+              options={[
+                { value: "dates", label: "Days of the month" },
+                { value: "weekday", label: "Weekday of the month" },
+              ]}
+              onChange={(value) =>
+                onChange({ ...model, monthWeekday: value === "weekday" ? monthWeekday : undefined })
+              }
+              onOpenChange={onSelectOpenChange}
+            />
+          </div>
+        )}
+        {monthlyPattern && model.monthWeekday && (
+          <div className={cn(recurrenceRowClassName, "flex-wrap")}>
+            <span>Weekday</span>
+            <div className="flex items-center gap-2">
+              <ScheduleChoice
+                label="Week of month"
+                className={inlineChoiceClass}
+                disabled={!anchoredScheduling}
+                value={String(monthWeekday.ordinal)}
+                options={MONTH_WEEK_ORDINALS.map((ordinal) => ({
+                  value: String(ordinal),
+                  label: MONTH_WEEK_NAMES[ordinal],
+                }))}
+                onChange={(value) =>
+                  onChange({
+                    ...model,
+                    monthWeekday: { ...monthWeekday, ordinal: Number(value) as MonthWeekOrdinal },
+                  })
+                }
+                onOpenChange={onSelectOpenChange}
+              />
+              <ScheduleChoice
+                label="Day of week"
+                className={inlineChoiceClass}
+                disabled={!anchoredScheduling}
+                value={monthWeekday.weekday}
+                options={WEEKDAY_CODES.map((weekday) => ({
+                  value: weekday,
+                  label: WEEKDAY_NAMES[weekday],
+                }))}
+                onChange={(value) =>
+                  onChange({
+                    ...model,
+                    monthWeekday: { ...monthWeekday, weekday: value as WeekdayCode },
+                  })
+                }
+                onOpenChange={onSelectOpenChange}
+              />
+            </div>
+          </div>
+        )}
+        {monthlyPattern && !model.monthWeekday && (
           <div className="flex min-w-0 items-center justify-between gap-3 py-3">
             <span>On</span>
             <ScheduleDaysPopover onOpenChange={onSelectOpenChange}>
