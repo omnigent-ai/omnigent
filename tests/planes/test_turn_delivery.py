@@ -17,6 +17,7 @@ from omnigent.planes.api import (
     RoleSessionRequest,
     TurnDeliveryRequest,
 )
+from omnigent.planes.http_client import HttpTurnDelivery
 from omnigent.planes.inprocess import InProcessTurnDelivery
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
@@ -51,6 +52,12 @@ FIXTURE_HASHES = {
     "turn-saved.reply.json": ("8637a522598b740766499085b11f803ab9bc4aa42e7c5d044a7ca556e3e94872"),
     "turn-saved.request.json": (
         "7268bcfd93d45a869a57da2430e8daf892eab9062bede51f621c224980f42d6f"
+    ),
+    "withdraw-forwards.reply.json": (
+        "8adab08c2a1f6ff667f7921cc52dfcd9d7cec8e1620e63883529b2c713b62aa2"
+    ),
+    "withdraw-forwards.request.json": (
+        "8afb5b3507312c534e074670e7830fa60789d21f102a4cda8a00a0de88f65ee1"
     ),
 }
 
@@ -179,7 +186,7 @@ async def test_delivery_acceptance_grid(
                         json=request.model_dump(),
                         headers={"X-Omnigent-Plane-Token": TOKEN},
                     )
-                assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
+                assert response.headers["X-Omnigent-Plane-Api"] == PLANE_API_VERSION
                 assert response.status_code == (
                     200 if expected else 404 if expected is False else 503
                 )
@@ -198,7 +205,12 @@ async def test_delivery_acceptance_grid(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "path", ["/internal/v1/sessions/missing/turns", "/internal/v1/role-sessions"]
+    "path",
+    [
+        "/internal/v1/sessions/missing/turns",
+        "/internal/v1/turns/withdraw-forwards",
+        "/internal/v1/role-sessions",
+    ],
 )
 async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, path: str) -> None:
     # Malformed bodies and foreign tenant IDs must not trigger reads before authentication.
@@ -224,13 +236,13 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, p
                 )
             assert response.status_code == 401
             assert response.json()["code"] == "unauthorized"
-            assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
+            assert response.headers["X-Omnigent-Plane-Api"] == PLANE_API_VERSION
             assert statements == []
         response = await client.post(
             "/internal/v1/missing", headers={"X-Omnigent-Plane-Token": TOKEN}
         )
         assert response.status_code == 404 and response.json()["code"] == "not_found"
-        assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
+        assert response.headers["X-Omnigent-Plane-Api"] == PLANE_API_VERSION
         app.state.feature_flags = FeatureFlags()
         with recorded_statements(db_uri) as statements:
             response = await client.post(
@@ -263,6 +275,8 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, p
                     "start_key": "b" * 32 + ":none",
                     "title": "Role",
                     "user_id": None,
+                    "session_id": "d" * 32,
+                    "binding_id": "e" * 32,
                 },
                 headers={"X-Omnigent-Plane-Token": TOKEN},
             )
@@ -305,7 +319,7 @@ async def test_golden_requests_and_replies(
                         headers={"X-Omnigent-Plane-Token": TOKEN, "X-Workspace-Id": "999"},
                     )
                     assert response.status_code == 200 and response.json() == reply
-                    assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
+                    assert response.headers["X-Omnigent-Plane-Api"] == PLANE_API_VERSION
                 async with HttpTurnDelivery(
                     token=TOKEN, transport=httpx.ASGITransport(app=internal)
                 ) as client:
@@ -494,6 +508,7 @@ async def test_public_app_refuses_private_paths_with_spa_and_prefix(
                 "/internal",
                 "/internal/",
                 "/internal/v1/sessions/x/turns",
+                "/internal/v1/turns/withdraw-forwards",
                 "/internal/v1/projects/x/session-events",
                 "/internal/v1/role-sessions",
                 "/internal/existing.txt",
@@ -531,7 +546,7 @@ async def test_public_app_refuses_private_paths_with_spa_and_prefix(
 
 def test_v1_wire_fixtures_are_immutable() -> None:
     # Keep old-wire bytes fixed; breaking edits belong in a new version directory.
-    for prefix in ("turn-", "role-"):
+    for prefix in ("turn-", "role-", "withdraw-"):
         assert_fixture_hashes(
             prefix,
             {name: digest for name, digest in FIXTURE_HASHES.items() if name.startswith(prefix)},
@@ -649,3 +664,257 @@ async def test_role_transport_failure_grid_preserves_the_claim(
             with pytest.raises(OmnigentError):
                 await client.create(request)
     assert attempts == [request.start_key] * budget
+
+
+async def _queue_forward(inputs: ManagedStartupInputs, session_id: str, binding: str) -> str:
+    """Save a capped forward through *binding*, as the Slack forwarding route does."""
+    from starlette.datastructures import Headers
+
+    from omnigent.factory.session_messaging import forwarded_message, link_context
+    from omnigent.server.auth import LEVEL_EDIT
+    from omnigent.server.schemas import SessionEventInput
+
+    text = forwarded_message(link_context(PROJECT, binding, "C0LINK"), "Please investigate.")
+    event = SessionEventInput(
+        type="message",
+        data={
+            "role": "user",
+            "content": [
+                {"type": "input_text", "text": f"[Message from session {'9' * 32}]\n{text}"}
+            ],
+        },
+    )
+    saved = await inputs.enqueue(
+        session_id,
+        event,
+        user_id=None,
+        headers=Headers(),
+        first=False,
+        factory_level_cap=LEVEL_EDIT,
+    )
+    return saved.id
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+@pytest.mark.parametrize("target", ["lead", "other-project", "other-workspace"])
+async def test_withdrawing_forwards_drops_only_that_links_unclaimed_forwards(
+    runtime_init: None, db_uri: str, tmp_path: Path, form: str, target: str
+) -> None:
+    # A claimed input, one through another link or one in another tenant's session must
+    # survive: dropping it would lose a running turn's cap or another sender's request.
+    from omnigent.server.factory_turn_cap import entries
+    from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+
+    link, other_link = "e" * 32, "f" * 32
+    with workspace_scope(WORKSPACE):
+        store = SqlAlchemyConversationStore(db_uri)
+        conv = store.create_conversation(project_id=PROJECT, agent_id=uuid.uuid4().hex)
+        inputs = ManagedStartupInputs(store, HostRegistry())
+        app = _app(db_uri, tmp_path, "factory", host_sharded=True)
+        app.state.session_inputs = inputs
+        delivery: InProcessTurnDelivery | HttpTurnDelivery | None = None
+        try:
+            claimed = await _queue_forward(inputs, conv.id, link)
+            assert store.transition_pending_input(
+                conv.id, claimed, expected="in_progress", status="incomplete"
+            )
+            waiting = await _queue_forward(inputs, conv.id, link)
+            other = await _queue_forward(inputs, conv.id, other_link)
+            if form == "http":
+                from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
+
+                internal = create_session_plane_app(app, auth=SharedTokenAuth(TOKEN))
+                delivery = HttpTurnDelivery(
+                    token=TOKEN, transport=httpx.ASGITransport(app=internal)
+                )
+            else:
+                delivery = InProcessTurnDelivery(app, inputs)
+            dropped = await delivery.withdraw_forwards(
+                conv.id,
+                WORKSPACE + 1 if target == "other-workspace" else WORKSPACE,
+                "b" * 32 if target == "other-project" else PROJECT,
+                link,
+            )
+            kept = {claimed: "incomplete", other: "in_progress"}
+            if target != "lead":
+                kept[waiting] = "in_progress"
+            assert dropped == (1 if target == "lead" else 0)
+            assert {item.id: item.status for item in store.list_pending_inputs(conv.id)} == kept
+            written = store.get_labels(conv.id, (FORWARDED_INPUT_CAP_LABEL,))
+            assert set(entries(written[FORWARDED_INPUT_CAP_LABEL])) == set(kept)
+            notes = store.list_items(conv.id, type="error").data
+            assert len(notes) == (1 if target == "lead" else 0)
+        finally:
+            if isinstance(delivery, HttpTurnDelivery):
+                await delivery.aclose()
+            await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+async def test_golden_withdraw_forwards_request_and_reply(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    # Frozen wire examples catch skew that a same-version round trip conceals.
+    from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
+
+    [(wire, reply)] = fixture_pairs("withdraw-")
+    with workspace_scope(WORKSPACE):
+        store = SqlAlchemyConversationStore(db_uri)
+        conv = store.create_conversation(project_id=PROJECT, agent_id=uuid.uuid4().hex)
+        inputs = ManagedStartupInputs(store, HostRegistry())
+        app = _app(db_uri, tmp_path, "factory", host_sharded=True)
+        app.state.session_inputs = inputs
+        internal = create_session_plane_app(app, auth=SharedTokenAuth(TOKEN))
+        try:
+            await _queue_forward(inputs, conv.id, wire["binding_id"])
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=internal), base_url="http://plane"
+            ) as raw:
+                response = await raw.post(
+                    "/internal/v1/turns/withdraw-forwards",
+                    json={**wire, "session_id": conv.id, "future_optional": True},
+                    headers={"X-Omnigent-Plane-Token": TOKEN, "X-Workspace-Id": "999"},
+                )
+            assert response.status_code == 200 and response.json() == reply
+            assert response.headers["X-Omnigent-Plane-Api"] == PLANE_API_VERSION
+            await _queue_forward(inputs, conv.id, wire["binding_id"])
+            async with HttpTurnDelivery(
+                token=TOKEN, transport=httpx.ASGITransport(app=internal)
+            ) as client:
+                assert (
+                    await client.withdraw_forwards(
+                        conv.id, wire["workspace_id"], wire["project_id"], wire["binding_id"]
+                    )
+                    == reply["dropped"]
+                )
+        finally:
+            await inputs.shutdown()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply", ["route-missing", "method-missing", "gone", "unavailable", "unreachable"]
+)
+async def test_an_older_session_plane_skips_withdrawing_forwards(
+    reply: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    # A session plane released before this request must not fail the link's removal; any
+    # other non-answer raises, so its caller logs it.
+
+    def server(request: httpx.Request) -> httpx.Response:
+        if reply == "unreachable":
+            raise httpx.ConnectError("unreachable", request=request)
+        status = {"route-missing": 404, "method-missing": 405, "gone": 404, "unavailable": 503}
+        code = {"route-missing": "not_found", "gone": "gone"}.get(reply, "retry")
+        return httpx.Response(
+            status[reply],
+            headers={PLANE_API_HEADER: "1.1" if reply.endswith("missing") else "1.2"},
+            json={"code": code, "message": "test"},
+        )
+
+    async with HttpTurnDelivery(token=TOKEN, transport=httpx.MockTransport(server)) as client:
+        if reply in ("unavailable", "unreachable"):
+            with pytest.raises((RuntimeError, httpx.RequestError)):
+                await client.withdraw_forwards("d" * 32, WORKSPACE, PROJECT, "e" * 32)
+        else:
+            assert await client.withdraw_forwards("d" * 32, WORKSPACE, PROJECT, "e" * 32) == 0
+    assert ("can't withdraw queued forwards" in caplog.text) is reply.endswith("missing")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", ["first", "later"])
+async def test_a_cancelled_withdrawal_still_reports_each_committed_removal(
+    runtime_init: None, db_uri: str, tmp_path: Path, held: str
+) -> None:
+    # Shutdown can cancel a withdrawal while a removal commits. The note must still count
+    # it and its cap must still go, since no later pass can repeat the drop.
+    import asyncio
+    import sqlite3
+
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import SqlConversationItem
+    from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+    from tests._helpers.polling import poll_until_async
+
+    dialect = sa.make_url(db_uri).get_backend_name()
+    if dialect not in ("sqlite", "postgresql"):
+        pytest.skip("Lock-wait detection is only reliable on SQLite and PostgreSQL")
+    if held == "later" and dialect == "sqlite":
+        pytest.skip("SQLite locks the whole database, so only the first removal can be held")
+    link = "e" * 32
+    with workspace_scope(WORKSPACE):
+        store = SqlAlchemyConversationStore(db_uri)
+        conv = store.create_conversation(project_id=PROJECT, agent_id=uuid.uuid4().hex)
+        inputs = ManagedStartupInputs(store, HostRegistry())
+        app = _app(db_uri, tmp_path, "factory", host_sharded=True)
+        app.state.session_inputs = inputs
+        ids = [
+            await _queue_forward(inputs, conv.id, link) for _ in range(2 if held == "later" else 1)
+        ]
+        # Another connection holds the lock the held removal's write needs.
+        if dialect == "sqlite":
+            holder = sqlite3.connect(sa.make_url(db_uri).database, isolation_level=None)
+            holder.execute("BEGIN IMMEDIATE")
+            release = holder.close
+        else:
+            engine = sa.create_engine(db_uri)
+            connection = engine.connect()
+            transaction = connection.begin()
+            holder_id = connection.execute(sa.text("SELECT pg_backend_pid()")).scalar()
+            connection.execute(
+                sa.select(SqlConversationItem.id)
+                .where(
+                    SqlConversationItem.workspace_id == WORKSPACE,
+                    SqlConversationItem.conversation_id == conv.id,
+                    SqlConversationItem.id == ids[-1],
+                )
+                .with_for_update()
+            )
+
+            def release() -> None:
+                transaction.rollback()
+                connection.close()
+
+        def waiting() -> bool:
+            if dialect == "sqlite":
+                # The pass is inside its joined removal, which the lock now holds back.
+                coro = withdrawal.get_coro()
+                while coro is not None:
+                    if getattr(coro, "cr_code", None) and coro.cr_code.co_name == "await_joined":
+                        return True
+                    coro = getattr(coro, "cr_await", None)
+                return False
+            # Only a wait on this test's own holder counts.
+            query = (
+                "SELECT COUNT(*) FROM pg_stat_activity WHERE :holder = ANY(pg_blocking_pids(pid))"
+            )
+            with engine.connect() as probe:
+                return bool(probe.execute(sa.text(query), {"holder": holder_id}).scalar())
+
+        withdrawal = asyncio.create_task(
+            InProcessTurnDelivery(app, inputs).withdraw_forwards(conv.id, WORKSPACE, PROJECT, link)
+        )
+        try:
+            await poll_until_async(waiting, timeout_s=10)
+            withdrawal.cancel()
+        finally:
+            release()
+        with pytest.raises(asyncio.CancelledError):
+            await withdrawal
+        try:
+            assert store.list_pending_inputs(conv.id) == []
+            notes = [item.data.message for item in store.list_items(conv.id, type="error").data]
+            assert notes == [
+                "A queued Slack request wasn't sent: its Slack link was removed."
+                if held == "first"
+                else "2 queued Slack requests weren't sent: their Slack link was removed."
+            ]
+            assert FORWARDED_INPUT_CAP_LABEL not in store.get_labels(
+                conv.id, (FORWARDED_INPUT_CAP_LABEL,)
+            )
+        finally:
+            if dialect != "sqlite":
+                engine.dispose()
+            await inputs.shutdown()

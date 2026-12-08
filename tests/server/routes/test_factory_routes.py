@@ -221,6 +221,47 @@ async def test_shared_projects_past_the_first_page_are_reachable(
     assert ordered.status_code == 200, ordered.text
     assert ordered.json()["ordered_project_ids"] == [owned_id]
 
+    # Server truth for Me, Others and both, including recipient isolation and revocation.
+    outsider = {"X-Forwarded-Email": "other@example.test"}
+    private = await client.post("/v1/projects", json={"name": "Private roadmap"}, headers=outsider)
+    assert private.status_code == 200, private.text
+    for revoked in (False, True):
+        if revoked:
+            removed = await client.delete(
+                f"/v1/projects/{shared[0]}/factory/shares/{BOB}", headers=AS_ALICE
+            )
+            assert removed.status_code == 204, removed.text
+        for headers, own_ids, shared_ids in (
+            (AS_BOB, {owned_id}, set(shared[1:] if revoked else shared)),
+            (outsider, {private.json()["id"]}, set()),
+        ):
+            projects = (await client.get("/v1/projects", headers=headers)).json()
+            own_rows = projects["data"]
+            shared_rows = projects["shared_projects"]
+            cursor = projects.get("shared_next_cursor")
+            while cursor is not None:
+                page = (
+                    await client.get(
+                        "/v1/factory/shared-projects", params={"after": cursor}, headers=headers
+                    )
+                ).json()
+                shared_rows += page["data"]
+                cursor = page["next_cursor"]
+            for rows, expected_ids in (
+                (own_rows, own_ids),
+                (shared_rows, shared_ids),
+                (own_rows + shared_rows, own_ids | shared_ids),
+            ):
+                assert {row["id"] for row in rows} == expected_ids
+                for row in rows:
+                    assert (
+                        await client.get(f"/v1/projects/{row['id']}", headers=headers)
+                    ).status_code == 200
+            for project in set(shared) - shared_ids:
+                assert (
+                    await client.get(f"/v1/projects/{project}", headers=headers)
+                ).status_code == 404
+
 
 @pytest.mark.asyncio
 async def test_shared_project_pages_are_bounded_and_refuse_a_bad_cursor(

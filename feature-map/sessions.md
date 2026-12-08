@@ -86,9 +86,6 @@ the header menu), and each place is a separate entry point.
   panes and terminal-styled shell output the active theme's colors, custom themes
   included, following theme changes without reconnecting; Off keeps the fixed
   terminal palette.
-  **Files in terminals** (`terminal_file_upload`) has terminals take files pasted
-  or dropped on them instead of losing them or typing a bare name; see
-  `terminals.md`'s `file-input`. Off leaves every paste and drop as before.
 - `palette-session-commands`: ⌘K lists the open session's header-menu actions
   under **Session**: Add nested agent, Pin or Unpin, Share, Fork, Export,
   Rename, Mark as unread, Create automation, Archive or Unarchive, and Delete.
@@ -234,8 +231,9 @@ the header menu), and each place is a separate entry point.
   sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactorySmokeJourneys.test.tsx` for the main board,
   detail, activity and mention flows).
-  When beta is available, the board's spend control is marked **Beta** and shows
-  the last seven UTC days of approximate spend. Its daily breakdown identifies
+  When beta is available, the spend control in the project title row on desktop
+  and the board controls row on phones is marked **Beta** and shows the last seven
+  UTC days of approximate spend. Its daily breakdown identifies
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.
@@ -531,16 +529,19 @@ the header menu), and each place is a separate entry point.
 - `canvas-session-health`: an opened Canvas session receives host health and
   live updates even before it appears in the loaded sidebar pages.
 - `view-options`: the one filter menu, on the Projects header, with Grouping
-  (Default / Status / Harness / Created / Updated), Display (All / My / Shared with me / Archived), Ordering
-  (Updated / Created / Custom) and Show (Harness / Project / Updated / Environment / Repo /
-  Branch) submenus, saved per device. Show → Project names a row's project (its emoji, else a
+  (Default / Status / Harness / Created / Updated), Owner (Me / Others checkboxes), Archived as a separate on/off row, Ordering
+  (Updated / Created / Custom) and Property visibility (Harness / Project / Updated / Environment / Repo /
+  Branch) submenus, saved per device. Property visibility → Project names a row's project (its emoji, else a
   folder glyph) under the title wherever the row isn't inside that project's folder: pins,
   Shared with me, and every grouping but Default. On phone layouts a submenu replaces the menu's list under a
   back row with its name, and reopening the menu starts at the main list.
   With `quick_pick_palette` on, ⌘K offers each submenu as a setting showing its
-  choice ("Session List: Group by", "Session List: Display", "Session List: Sort
-  by", and "Session List: Show …" for each field), running the menu's handlers;
-  without the grouping flag only Display is offered
+  choice ("Session List: Group by", "Sidebar: Owner", "Session List: Sort
+  by", "Session List: Archived", and "Session List: Property visibility: …" for each field), running the menu's handlers.
+  Shared projects have **Show more projects** for another page and **Retry shared
+  projects** after a failed request. Owner choices follow the backend's sharing
+  configuration, including when the frontend runs on localhost.
+  Without the grouping flag only Owner and Archived are offered
   (`web/src/shell/Sidebar.paletteCommands.test.tsx`,
   `tests/e2e_ui/sessions/test_quick_pick_palette.py::test_quick_pick_switches_the_session_lists_display`).
   Created ordering keeps sessions newest-created first as messages
@@ -570,8 +571,7 @@ the header menu), and each place is a separate entry point.
   Projects, Shared and Sessions with titled groups; the first group's header takes
   the Projects header's place. Select sessions sits beside the filter and selects every list below it at once. Behind
   the `sidebar_grouping_ui` release flag, on by default; with
-  `OMNIGENT_FEATURES=-sidebar_grouping_ui`, the Sessions header keeps a flat
-  Display filter and the tooltip keeps its plain layout.
+  `OMNIGENT_FEATURES=-sidebar_grouping_ui`, the Sessions header keeps Owner and Archived controls and the tooltip keeps its plain layout.
 - `mobile-drawer-swipe`: on phone layouts, swiping left on the open sidebar
   drawer or the dimmed chat strip beside it drags the drawer shut. Lifting past
   a third of its width, or after a quick flick, closes it; a shorter drag springs
@@ -696,8 +696,15 @@ the header menu), and each place is a separate entry point.
 
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
-  name must identify exactly one shared project. Select a ticket card to open
-  `?ticket=<ticket-id>`, search tickets from the header, or choose **New ticket**.
+  name must identify exactly one shared project. Shared sidebar links include
+  `?projectId=<project-id>` so projects with the same name open the selected
+  shared project rather than an owned namesake. Ticket links preserve that id.
+  Shared boards remain accessible when personal session boards are disabled;
+  the server still checks access to the selected project on every request.
+  Select a ticket card to open `?ticket=<ticket-id>`, search tickets from the
+  board controls row, or choose **New ticket**. The same row holds view navigation
+  and the **All tickets**, **Needs you**, **Needs input** and **Yours** filters;
+  **All tickets** clears the needs and Yours filters.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day
@@ -752,8 +759,9 @@ the header menu), and each place is a separate entry point.
   entered its end stages, and reopening clears that. Several end stages fold
   into one **Finished** strip that opens them together, cards in a cancelled
   stage are muted, and Editors change stages, end stages and their Done or
-  Cancelled outcomes from the project menu's **Edit stages**, which also sets
-  each stage's color and icon and, for the owner, the **Review stage**. The same
+  Cancelled outcomes from **Edit stages** at the right of the board controls row
+  or in the project menu. Both entry points also set each stage's color and icon
+  and, for the owner, the **Review stage**. The project
   menu's **Edit mandate** (owner and Managers) opens the project's mandate on
   **Write**, beside a rendered **Preview**, and **Save** stores it; a long
   mandate shows its size against the 32,000-byte limit. Everyone else who can
@@ -911,10 +919,13 @@ Open the imported session and choose a host and working directory to resume it,
 then continue from Chat or Terminal.
 
 **Sidebar row:** hover a row and open its menu, or right-click the row. Both
-offer pin, fork, rename, mark as unread or read, create automation (when
+offer pin, copy link, fork, rename, mark as unread or read, create automation (when
 automations are on), Move session, archive or unarchive,
-and delete. Create automation opens the New automation dialog for the session;
-saving files its copy in the automation's project and opens the automation. The
+and delete. Copy link copies the session's full link and confirms with a "Link
+copied" toast; if the clipboard refuses, an error toast shows the link to copy by
+hand. With `quick_pick_palette` on, ⌘K's actions for a session (⌘↵ on its row)
+offer it too. Create automation opens the New automation dialog for
+the session; saving files its copy in the automation's project and opens the automation. The
 dialog and the automation's page link the session it starts from under Starts
 from. Deleting a session an automation runs from asks to Delete both, and leaves
 the automation's page for the automations list. With automations off for the
@@ -971,7 +982,9 @@ notify or show as before. Turning the setting off releases held notifications.
 **Project folder:** right-click its header or open its three-dot menu, then
 choose Rename project. Start typing as soon as the dialog opens. Or double-click
 the folder's name (not its chevron) to edit it in place: Enter or blur saves,
-Escape cancels, and the dialog remains the place to change its emoji. Delete project
+Escape cancels, and the dialog remains the place to change its emoji. Copy link
+in the same menus copies the project's full link, which carries its ID, with the
+same toasts. Delete project
 archives every session in the folder; when any of them has an agent working,
 awaiting approval, or running background work, the dialog says how many and
 that deleting stops them, then asks again with Delete anyway.
@@ -1094,23 +1107,20 @@ control from Settings search. Search by title or message text, optionally narrow
 by project, then choose Unarchive to open a restored session. A direct link to
 the search control focuses it. The page is also available in mobile browsers.
 
-**Archived view:** choose Display → Archived sessions in the sidebar filter
-menu to show archived sessions in the sidebar. This is separate from the
+**Archived view:** turn on Archived in the sidebar filter menu to show archived sessions in the sidebar. This is separate from the
 searchable list in Settings.
 
 **Sidebar filter menu:** with `sidebar_grouping_ui` on (the default), the funnel on the
-Projects header holds Grouping, Display, Ordering and Show. In
+Projects header holds Grouping, Owner, Ordering, Property visibility and a separate Archived switch. In
 Status, Harness, Created or Updated grouping, Projects is hidden and the funnel sits in the same spot on the
 first group's header. The Select sessions button sits beside it and selects
 project, Shared and Sessions rows together; the Sessions header keeps only New
-session. On Display → Shared with me, Projects is hidden (folders hold only the
-viewer's own sessions) and the Shared with me header carries the funnel, New
-session and Select sessions. Hovering a row opens
+session. Owner defaults to Me; Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five
 minutes old. With the flag off, the funnel sits on the Sessions header and
-offers Display only.
+offers Owner and Archived only.
 
 **Offline pull requests:** link PRs to a session, then stop its host. Open the
 Pull Requests tab from the Workspace rail or composer (desktop and mobile).

@@ -6,17 +6,24 @@ identity/share pages; edits remain in the existing dialogs.
 
 ## Sub-features
 
-- `navigation`: `tab=rules` selects Rules. `rules_section=tools` selects Project
-  tools; absent/unknown values select Overview. This key is independent of Summary's
-  `section`. View and section links push normal browser history.
-  Header ticket search leaves Rules for Board, removes `tab`, and keeps the other
-  URL parameters, including an open ticket and chat.
+- `navigation`: `tab=rules` selects Rules. Its five sections are Mandate (the
+  default), Stages, Who approves what, Ownership & access, and Advanced. The
+  `rules_section` values are `mandate`, `stages`, `approvals`, `people`, and
+  `advanced`; the legacy `tools` value opens Advanced, and absent/unknown values
+  select Mandate. There is no Project tools tab. This key is independent of
+  Summary's `section`. View and section links push normal browser history and
+  preserve unrelated query parameters.
+  Ticket search in the board controls row leaves Rules for Board, removes `tab`,
+  and keeps the other URL parameters, including an open ticket and chat.
 - `mounted-state`: Board and Summary stay mounted; Rules contents mount on the first
   Rules visit and then stay mounted. Desktop switches retain ticket/chat, unsent
   chat messages and ticket drafts, Summary window and board scroll. Phone ticket overlays
   cover the main view. Rules scroll is retained per project and section.
-- `contents`: Overview shows mandate, stages/review stage, configured ticket kinds,
-  start guidance and landing profiles. It does not infer effective sign-off policy
+- `contents`: Only the selected section is visible. Mandate shows the agent
+  instructions; Stages shows the stages/review stage; Who approves what shows
+  configured ticket kinds, start guidance, landing profiles and team routing.
+  Ownership & access shows the caller's access and permitted sharing details;
+  Advanced holds Session defaults. Rules does not infer effective sign-off policy
   or product approvers; unsupported fields are explicitly unavailable.
   Invalid stored work rules are shown as needing owner repair, separately from an
   older server that does not return work rules.
@@ -25,6 +32,10 @@ identity/share pages; edits remain in the existing dialogs.
   instructions stay in Team.
 - `access`: Own access comes from settings. Only Managers/owners request shares;
   only owners see board readers when returned. These are not product-approver roles.
+- `copy-url`: Copy URL in Ownership & access copies a shareable project link with
+  `tab=rules&rules_section=people`, not an open ticket or chat. A successful copy
+  shows "Link copied"; a failed copy shows "Couldn't copy the link" with the URL
+  for manual copying. Copying a link does not grant access.
 - `dialogs`: Mandate, team/routing and access edits need Manager. Stage editing
   needs Editor, with review-stage changes still owner-only. Project settings is
   owner-only here. Team and Share reuse their existing button hosts. Rules hosts
@@ -41,10 +52,11 @@ identity/share pages; edits remain in the existing dialogs.
 
 ## How to get to it (user POV)
 
-Open an enabled Factory project and select Rules. Read Overview or open Project
-tools. An authorized Edit link opens the existing dialog. Switch views with an
+Open an enabled Factory project and select Rules. Choose a section in Rules'
+navigation, or use Copy URL in Ownership & access to share that section.
+An authorized Edit link opens the existing dialog. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
-Use the header ticket search to return to matching tickets on Board.
+Use ticket search in the board controls row to return to matching tickets on Board.
 
 ## Driving it with the repro environment
 
@@ -54,8 +66,11 @@ with a Viewer and Manager.
 Open `?tab=rules` as each caller. Check their readable sections and permitted Edit
 links. Load another roles page, open Edit mandate as Manager, save in its dedicated
 Mandate dialog without losing a ticket's unsent comment. Check browser Back between
-Rules sections. `FactoryTicketBoard.test.tsx` covers navigation and a permission,
-older-server and refusal journey through the HTTP boundary.
+Rules sections. Open an old `?tab=rules&rules_section=tools` bookmark and check
+that Advanced is selected. `FactoryTicketBoard.test.tsx` covers navigation and a
+permission, older-server and refusal journey through the HTTP boundary.
+`FactoryProjectRules.test.tsx` covers legacy links, query preservation and Copy
+URL feedback; `shareLink.test.ts` covers deployment and embedded routing.
 
 ## Gotchas
 
