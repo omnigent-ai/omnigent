@@ -1,3 +1,4 @@
+import { ProjectFileScopeContext } from "@/projectHome/projectFileViewerScope";
 // TipTap comment interaction layer: floating "Add Comment" button,
 // pending decoration lifecycle, click-outside handling, and scroll-to-active.
 //
@@ -11,7 +12,7 @@
 // Keeps commentStateRef in sync and dispatches a rebuild transaction whenever
 // comments, activeSelection, or pendingRange changes.
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useContext, useCallback, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { ADD_COMMENT_BUTTON_CLASS_NAME } from "./addCommentButtonStyles";
 import { MessageSquarePlusIcon } from "lucide-react";
@@ -69,6 +70,7 @@ export function MarkdownCommentPlugin({
   pendingBodyRef,
   canEdit = true,
 }: MarkdownCommentPluginProps): ReactElement | null {
+  const projectScope = useContext(ProjectFileScopeContext);
   const contentRef = useRef(content);
   useEffect(() => {
     contentRef.current = content;
@@ -253,6 +255,6 @@ export function MarkdownCommentPlugin({
       <MessageSquarePlusIcon className="size-3.5" />
       Add comment
     </button>,
-    getEmbedRoot() ?? document.body,
+    projectScope?.portalContainer ?? getEmbedRoot() ?? document.body,
   );
 }

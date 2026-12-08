@@ -334,8 +334,14 @@ the header menu), and each place is a separate entry point.
   preview raster images, PDFs, Markdown and text or download files; Editors
   upload, move, delete and review them. HTML and SVG offer download only.
   Markdown uses hardened Factory prose: remote images are blocked and raw HTML
-  stays text. **Show source** exposes literal Markdown for text selection and
-  comments. Ticket → Attachments → **Upload file** accepts the server-supported
+  stays text. Project files and ticket uploads open the shared document viewer with
+  a compact title/path toolbar, Preview/Edit/Source where supported, Comments,
+  Download, Copy link, Open in new tab and Fullscreen. Editors can replace supported
+  text through the existing upload API; a refused save keeps their live text.
+  Comments and their selected ranges survive reopening. Unsent new-comment and comment-edit
+  drafts stay in this window, scoped to the person, project and file. Missing or
+  stale quotes are shown as unanchored without jumping to unrelated text. Resolve
+  and reopen use the existing comment PATCH; there is no bulk agent delivery. Ticket → Attachments → **Upload file** accepts the server-supported
   image, PDF, text and code extensions. Large files stay download-only instead
   of allocating a browser preview.
   Older ticket servers without file routes keep usable tickets and show a
@@ -839,8 +845,10 @@ the header menu), and each place is a separate entry point.
   it. Losing Manager closes the dialog for good
   (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   Choose **Files** to create folders, upload and open a document, download it,
-  move it by folder path, or confirm permanent deletion. Select text or PDF
-  text to comment; resolve, reopen or reply beside the preview. Removing a
+  use **File actions → Manage file…** to move it by folder path or confirm deletion.
+  Select text or PDF text to comment, then click a comment to highlight its context;
+  resolve, reopen or reply beside the preview. Toggle Comments or reopen the file
+  to check unsent drafts, and use a copied file/comment link after refresh. Removing a
   folder placeholder keeps its files and returns to its parent. Tickets and
   the new-session composer opened from Files return to that folder on close;
   choosing **Files** dismisses the composer. Ticket attachments use the same
