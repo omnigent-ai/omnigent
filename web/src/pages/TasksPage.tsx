@@ -55,6 +55,7 @@ import {
   useUpdateScheduledTask,
 } from "@/hooks/useScheduledTasks";
 import { useNow } from "@/hooks/useNow";
+import { isRestrictedFactoryWatcher } from "@/hooks/useFactoryWatcher";
 import { useViewerId } from "@/hooks/useViewerId";
 import {
   automationShareDisabledReason,
@@ -307,47 +308,56 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
             ? cloneMutation.variables?.id
             : undefined;
 
-  // Palette actions also resolve marked tasks through the binding-aware detail view.
-  function openMarkedWatcher(task: ScheduledTask) {
+  // Recheck binding ownership before intercepting an ordinary menu or palette action.
+  function withWatcherCheck(task: ScheduledTask, ordinaryAction: () => void) {
     if (
       (info === "loading" || isFeatureEnabled(info, "factory")) &&
       factoryWatcherTarget(task.prompt)
     ) {
-      navigate(`/tasks/${encodeURIComponent(task.id)}`);
-      return true;
+      const openWatcher = () => navigate(`/tasks/${encodeURIComponent(task.id)}`);
+      if (info === "loading") {
+        openWatcher();
+        return;
+      }
+      void isRestrictedFactoryWatcher(task).then(
+        (restricted) => (restricted ? openWatcher() : ordinaryAction()),
+        openWatcher,
+      );
+      return;
     }
-    return false;
+    ordinaryAction();
   }
 
   function handlePauseToggle(task: ScheduledTask) {
-    if (openMarkedWatcher(task)) return;
-    updateMutation.mutate({
-      id: task.id,
-      input: { state: task.state === "paused" ? "active" : "paused" },
-    });
+    withWatcherCheck(task, () =>
+      updateMutation.mutate({
+        id: task.id,
+        input: { state: task.state === "paused" ? "active" : "paused" },
+      }),
+    );
   }
 
   function handleDelete(task: ScheduledTask) {
-    if (openMarkedWatcher(task)) return;
-    deleteMutation.mutate(task.id);
+    withWatcherCheck(task, () => deleteMutation.mutate(task.id));
   }
 
   function handleRunNow(task: ScheduledTask) {
-    if (openMarkedWatcher(task)) return;
-    runNowMutation.mutate(task.id, {
-      onSuccess: () => {
-        showToast(
-          "Run triggered, it will start shortly. Open automation details to check run history.",
-        );
-      },
-      onError: (err) => {
-        if (err instanceof ScheduledTaskApiError && err.status === 409) {
-          showToast("This run is already in progress");
-        } else {
-          showToast("Couldn't start the run");
-        }
-      },
-    });
+    withWatcherCheck(task, () =>
+      runNowMutation.mutate(task.id, {
+        onSuccess: () => {
+          showToast(
+            "Run triggered, it will start shortly. Open automation details to check run history.",
+          );
+        },
+        onError: (err) => {
+          if (err instanceof ScheduledTaskApiError && err.status === 409) {
+            showToast("This run is already in progress");
+          } else {
+            showToast("Couldn't start the run");
+          }
+        },
+      }),
+    );
   }
 
   const cloneAvailable = info !== "loading" && info.scheduled_task_clone === true;
@@ -366,10 +376,11 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   }
 
   function handleEdit(task: ScheduledTask) {
-    if (openMarkedWatcher(task)) return;
-    setTemplateId(null);
-    setEditingTask(task);
-    setManualOpen(true);
+    withWatcherCheck(task, () => {
+      setTemplateId(null);
+      setEditingTask(task);
+      setManualOpen(true);
+    });
   }
 
   function handleShare(task: ScheduledTask) {

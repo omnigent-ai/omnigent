@@ -49,6 +49,16 @@ async function watcherLinks(projectId: string, after: string | null = null): Pro
     : page.data;
 }
 
+/** Refresh ownership before a list action so stale markers do not replace ordinary actions. */
+export async function isRestrictedFactoryWatcher(task: ScheduledTask): Promise<boolean> {
+  const target = factoryWatcherTarget(task.prompt);
+  if (!target) return false;
+  const binding = (await watcherLinks(target.projectId)).find(
+    (link) => link.id === target.bindingId,
+  );
+  return binding?.manager_task_id === task.id;
+}
+
 function BindingWatcher({
   taskId,
   target,

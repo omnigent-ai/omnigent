@@ -341,8 +341,10 @@ function AppRoutes({ basename }: AppProps) {
             <Route
               path={`${prefix}/tasks/:taskId`}
               element={
-                <FeatureGatedPage feature="automations_v2">
-                  <TaskDetailPage />
+                <FeatureGatedPage
+                  feature={isFeatureEnabled(info, "automations_v2") ? "automations_v2" : "factory"}
+                >
+                  <TaskDetailPage watcherOnly={!isFeatureEnabled(info, "automations_v2")} />
                 </FeatureGatedPage>
               }
             />

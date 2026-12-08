@@ -9,6 +9,10 @@ import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateSchedule
 import factorySlackManager from "@/components/scheduled/__fixtures__/factorySlackManager.json";
 import { SCHEDULED_TASKS_KEY, useScheduledTask } from "@/hooks/useScheduledTasks";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import { TaskDetailPage } from "@/pages/TaskDetailPage";
+import { TasksPage } from "@/pages/TasksPage";
+import { registeredPaletteCommands } from "@/test/paletteCommands";
+import { usePaletteCommandsStore } from "@/store/paletteCommands";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
@@ -1215,14 +1219,25 @@ it.each([
 });
 
 // Generated watchers are read-only, also while opted out; a missing link still permits cleanup.
-it.each(["generated", "unavailable", "factory-off", "opted-out", "foreign", "missing"])(
-  "opens stored watcher ownership safely: %s",
-  async (mode) => {
+it.each([
+  ...["generated", "unavailable", "factory-off", "opted-out", "foreign", "missing"].map((mode) => ({
+    mode,
+    automationsV2: true,
+  })),
+  { mode: "generated", automationsV2: false },
+  { mode: "opted-out", automationsV2: false },
+  { mode: "missing", automationsV2: false },
+])(
+  "opens stored watcher ownership safely: $mode, automations_v2=$automationsV2",
+  async ({ mode, automationsV2 }) => {
     const server = serve();
     const factoryFetch = globalThis.fetch;
     const task = {
       ...factorySlackManager,
       id: "factory-manager",
+      owner_user_id: OWNER,
+      created_at: 1,
+      updated_at: 2,
       name: "Slack manager",
       agent_id: "manager-agent",
       timezone: "UTC",
@@ -1238,6 +1253,8 @@ it.each(["generated", "unavailable", "factory-off", "opted-out", "foreign", "mis
     vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(input), "http://localhost").pathname;
       if (path === "/v1/scheduled-tasks/factory-manager") return Promise.resolve(json(task));
+      if (path === "/v1/scheduled-tasks/factory-manager/runs")
+        return Promise.resolve(json({ runs: [] }));
       if (path === `/v1/projects/${"1".repeat(32)}/slack/links`) {
         server.requests.push(`GET ${path}`);
         // The server hides links of another owner's or an opted-out project.
@@ -1292,6 +1309,52 @@ it.each(["generated", "unavailable", "factory-off", "opted-out", "foreign", "mis
       expect(
         server.requests.filter((request) => request.includes(`/projects/${"1".repeat(32)}/`)),
       ).toEqual([]);
+    view.unmount();
+    server.taskRows = [task];
+    const list = mount(
+      <SidebarDataProvider>
+        <Routes>
+          <Route path="/tasks" element={<TasksPage />} />
+          <Route path="/tasks/:taskId" element={<TaskDetailPage watcherOnly={!automationsV2} />} />
+        </Routes>
+      </SidebarDataProvider>,
+      "/tasks",
+      {
+        ...CONNECTIONS_INFO,
+        features: {
+          ...CONNECTIONS_INFO.features,
+          factory: mode !== "factory-off",
+          automations_v2: automationsV2,
+          quick_pick_palette: true,
+        },
+      },
+    );
+    await screen.findByTestId("scheduled-task-row");
+    await waitFor(() => expect(list.client.isFetching()).toBe(0));
+    if (
+      mode === "generated" ||
+      mode === "opted-out" ||
+      mode === "unavailable" ||
+      mode === "foreign"
+    ) {
+      fireEvent.pointerDown(screen.getByTestId("task-row-menu"), { button: 0 });
+      expect(screen.getByTestId("task-edit")).toHaveAttribute("aria-disabled", "true");
+      fireEvent.click(screen.getByRole("menuitem", { name: "Open watcher" }));
+      await screen.findByTestId("task-detail-page");
+      expect(screen.getByTestId("task-detail-edit")).toBeDisabled();
+      expect(screen.getByTestId("task-detail-delete")).toBeDisabled();
+      expect(screen.getByTestId("task-detail-pause-toggle")).toBeDisabled();
+      await screen.findByText("No runs yet.");
+    } else {
+      const edit = registeredPaletteCommands().find(
+        (command) => command.label === "Edit “Slack manager”…",
+      );
+      expect(edit).toBeDefined();
+      act(() => edit!.run());
+      expect(await screen.findByTestId("task-name-input")).toHaveValue("Slack manager");
+      expect(screen.queryByTestId("task-detail-page")).toBeNull();
+    }
+    usePaletteCommandsStore.setState({ groups: {} });
     expect(server.requests.some((request) => /^(PATCH|DELETE|POST) /.test(request))).toBe(false);
   },
 );

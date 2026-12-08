@@ -32,6 +32,7 @@ import {
 import { Link, useNavigate, useParams, useRebasePath, useSearchParams } from "@/lib/routing";
 import { getShareableSessionLink } from "@/lib/shareLink";
 import { PageScroll } from "@/components/PageScroll";
+import { NotFoundPage } from "@/pages/NotFoundPage";
 import { Button } from "@/components/ui/button";
 import { Switch } from "@/components/ui/switch";
 import { Collapsible, CollapsibleContent, CollapsibleTrigger } from "@/components/ui/collapsible";
@@ -137,21 +138,35 @@ import { cn } from "@/lib/utils";
 const RUN_HIGHLIGHT_DURATION_MS = 3_000;
 const RUN_HIGHLIGHT_WAIT_MS = 120_000;
 
-export function TaskDetailPage() {
+export function TaskDetailPage({ watcherOnly = false }: { watcherOnly?: boolean }) {
   const { taskId = "" } = useParams<{ taskId: string }>();
   // Remount per task: the run-tracking state below belongs to one task's
   // history, and moving between tasks in browser history can keep this route
   // mounted.
-  return <TaskDetail key={taskId} taskId={taskId} />;
+  return <TaskDetail key={taskId} taskId={taskId} watcherOnly={watcherOnly} />;
 }
 
-function TaskDetail({ taskId }: { taskId: string }) {
+function TaskDetail({ taskId, watcherOnly }: { taskId: string; watcherOnly: boolean }) {
   const taskQuery = useScheduledTask(taskId);
   return (
     <FactoryWatcherProvider task={taskQuery.data}>
-      <TaskDetailContent taskId={taskId} taskQuery={taskQuery} />
+      <TaskDetailAccess taskId={taskId} taskQuery={taskQuery} watcherOnly={watcherOnly} />
     </FactoryWatcherProvider>
   );
+}
+
+function TaskDetailAccess({
+  taskId,
+  taskQuery,
+  watcherOnly,
+}: {
+  taskId: string;
+  taskQuery: ReturnType<typeof useScheduledTask>;
+  watcherOnly: boolean;
+}) {
+  const watcher = useFactoryWatcher();
+  if (watcherOnly && taskQuery.data && !watcher.restricted) return <NotFoundPage />;
+  return <TaskDetailContent taskId={taskId} taskQuery={taskQuery} />;
 }
 
 function TaskDetailContent({
