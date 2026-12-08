@@ -446,6 +446,43 @@ def test_delete_conversation_subtree_cleans_both_dbs(
     assert _count(omnigent_db, "omnigent_conversation_metadata") == 0
 
 
+def test_delete_conversation_error_leaves_everything_for_a_retry(
+    omnigent_db: Path, conv_db: Path, store: SqlAlchemyConversationStore
+) -> None:
+    from sqlalchemy.exc import OperationalError
+
+    conv = store.create_conversation(title="to-delete", runner_id="r1")
+    with sqlite3.connect(str(conv_db)) as conn:
+        conn.execute("ALTER TABLE conversation_labels RENAME TO conversation_labels_unavailable")
+
+    with pytest.raises(OperationalError):
+        asyncio.run(store.delete_conversation(conv.id))
+    assert _count(conv_db, "conversations") == 1
+    assert _count(omnigent_db, "omnigent_conversation_metadata") == 1
+
+    with sqlite3.connect(str(conv_db)) as conn:
+        conn.execute("ALTER TABLE conversation_labels_unavailable RENAME TO conversation_labels")
+    assert asyncio.run(store.delete_conversation(conv.id)) is True
+    assert _count(conv_db, "conversations") == 0
+    assert _count(omnigent_db, "omnigent_conversation_metadata") == 0
+
+
+def test_delete_conversation_logs_cleanup_failure_after_its_rows_are_gone(
+    omnigent_db: Path,
+    conv_db: Path,
+    store: SqlAlchemyConversationStore,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    conv = store.create_conversation(title="to-delete", runner_id="r1")
+    with sqlite3.connect(str(omnigent_db)) as conn:
+        conn.execute("ALTER TABLE comments RENAME TO comments_unavailable")
+
+    assert asyncio.run(store.delete_conversation(conv.id)) is True
+    assert _count(conv_db, "conversations") == 0
+    assert _count(omnigent_db, "omnigent_conversation_metadata") == 1
+    assert f"Deleted conversation {conv.id} but failed to clean up" in caplog.text
+
+
 # ── get_runner_ids / get_session_connectivity ──────────
 
 
