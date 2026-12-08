@@ -5471,11 +5471,7 @@ async def _prepare_claude_terminal_via_daemon(
             )
         else:
             # Fresh launch: the runner auto-creates the terminal on session-start,
-            # so runner-online and terminal-ready are sequential from the runner's
-            # side but independent from the CLI's perspective — the terminal poll
-            # returns None (404) until the runner creates it. Run both concurrently:
-            # wait_for_runner_online provides the fail-fast dead-runner signal;
-            # _wait_for_claude_terminal_ready drives to completion.
+            # so wait for both together; see _wait_for_runner_and_claude_terminal.
             _mark_startup_step(
                 startup_profiler,
                 "waiting for runner online and claude terminal ready",
