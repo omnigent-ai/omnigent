@@ -59,6 +59,7 @@ vi.mock("@/newPullRequestPage/hooks/useSessionPullRequests", async (importOrigin
 
 import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { pullRequestInfoQueryKey } from "@/hooks/usePullRequests";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 
 import { PULL_REQUEST_OPEN_DESTINATION_STORAGE_KEY } from "@/lib/pullRequestOpenDestination";
@@ -169,6 +170,45 @@ describe("a chat PR link's hover card", () => {
     // Without pull request tabs in this chat's sidebar, a click already opens it on GitHub.
     expect(within(card).queryByRole("button")).toBeNull();
   });
+
+  it.each([
+    ["the main chat", "conv_1", undefined],
+    ["a side chat", "side_1", "side_1"],
+  ])(
+    "shows a PR %s's session already knows without looking it up",
+    async (_name, session, sideChat) => {
+      const user = userEvent.setup();
+      queryClient.setQueryData(pullRequestInfoQueryKey(session), {
+        object: "session.github.info",
+        available: true,
+        prs: [
+          {
+            url: PR_URL,
+            host: "github.com",
+            repository: "acme/app",
+            number: 12,
+            title: FOUND.title,
+            relationship: "attached",
+            state: "MERGED",
+            is_draft: false,
+            state_checked_at: 1_700_000_000,
+          },
+        ],
+      });
+      renderChat({ sideChat });
+      const link = await screen.findByRole("link", { name: `the fix, Merged: ${FOUND.title}` });
+      expect(link).toHaveAttribute("data-pull-request-state", "merged");
+      await user.tab();
+      const card = await screen.findByTestId("pull-request-reference-card");
+      expect(within(card).getByLabelText("Pull request status: Merged")).toBeInTheDocument();
+      await act(async () => {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 50);
+        });
+      });
+      expect(host.lookups).toHaveLength(0);
+    },
+  );
 
   it("keeps the chat's PR menu on the link, before and after its status arrives", async () => {
     renderChat();

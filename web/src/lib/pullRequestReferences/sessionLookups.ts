@@ -4,8 +4,17 @@
 
 import type { QueryClient } from "@tanstack/react-query";
 
+import type { PullRequestInfo } from "@/hooks/usePullRequests";
+import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
+
 import { MAX_LOOKUPS_PER_PAGE, type PageLookupBudget } from "./lookupQueue";
-import { keepsCachedReference, type ReferenceLookup } from "./useReferencedPullRequest";
+import { sessionPullRequestTarget } from "./reference";
+import {
+  keepsCachedReference,
+  type ReferenceLookup,
+  referenceQueryKey,
+} from "./useReferencedPullRequest";
 
 /** How long a failed lookup waits before its one retry. */
 export const FAILED_RETRY_MS = 30_000;
@@ -98,4 +107,70 @@ export function followSharedReferenceAnswers(
     const answer = event.query.state.data as ReferenceLookup | undefined;
     if (answer && record.tracks(key)) record.answered(key, answer);
   });
+}
+
+/**
+ * The PRs a session's own PR info describes, as found answers for its chat's references: each
+ * linked PR as the host last fetched it, and the selected PR as of the info's read at `infoReadAt`.
+ */
+export function sessionPullRequestSeeds(
+  info: Pick<PullRequestInfo, "prs" | "pr"> | undefined,
+  infoReadAt: number,
+): SessionPullRequestSeed[] {
+  const linked = info?.prs ?? [];
+  const seeds: SessionPullRequestSeed[] = [];
+  const add = (
+    url: string,
+    pr: Omit<PullRequestSuggestion, "url" | "repository">,
+    readAt: number,
+  ) => {
+    const target = sessionPullRequestTarget(url, linked) ?? parseCodeHostPullRequestUrl(url);
+    if (!target) return;
+    seeds.push({
+      url: target.url,
+      found: {
+        kind: "found",
+        pr: { ...pr, url: target.url, repository: target.repository },
+        readAt,
+      },
+    });
+  };
+  for (const pr of linked) {
+    // Only a PR whose title and state the host has fetched says enough for a card.
+    if (!pr.title || !pr.state || !pr.state_checked_at) continue;
+    const fields = { number: pr.number, title: pr.title, state: pr.state, updated_at: null };
+    add(pr.url, { ...fields, is_draft: pr.is_draft ?? false }, pr.state_checked_at * 1000);
+  }
+  const selected = info?.pr;
+  if (selected && infoReadAt > 0) {
+    const { number, title, state, is_draft } = selected;
+    add(selected.url, { number, title, state, is_draft, updated_at: null }, infoReadAt);
+  }
+  return seeds;
+}
+
+/** One PR a session already knows, under the URL its chat's references read it by. */
+export interface SessionPullRequestSeed {
+  url: string;
+  found: Extract<ReferenceLookup, { kind: "found" }>;
+}
+
+/**
+ * Puts what the session knows of its PRs where its chat's references look: in `record`, so a card
+ * for one sends no lookup, and in the shared cache. The newer read wins, as for a lookup.
+ */
+export function seedSessionReferences(
+  queryClient: QueryClient,
+  record: ReferenceLookupRecord,
+  hostSession: string,
+  seeds: readonly SessionPullRequestSeed[],
+): void {
+  for (const { url, found } of seeds) {
+    const key = referenceQueryKey(url, hostSession);
+    const cached = queryClient.getQueryData<ReferenceLookup>(key);
+    record.answered(JSON.stringify(key), found);
+    if (cached) record.answered(JSON.stringify(key), cached);
+    if (keepsCachedReference(cached, found)) continue;
+    queryClient.setQueryData(key, found, { updatedAt: found.readAt });
+  }
 }

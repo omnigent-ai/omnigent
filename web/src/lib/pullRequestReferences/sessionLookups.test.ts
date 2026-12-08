@@ -6,9 +6,11 @@ import {
   FAILED_RETRY_MS,
   followSharedReferenceAnswers,
   MAX_ATTEMPTS_PER_REFERENCE,
+  seedSessionReferences,
+  sessionPullRequestSeeds,
   type SessionReferenceLookups,
 } from "./sessionLookups";
-import type { ReferenceLookup } from "./useReferencedPullRequest";
+import { type ReferenceLookup, referenceQueryKey } from "./useReferencedPullRequest";
 
 const FOUND: ReferenceLookup = {
   kind: "found",
@@ -145,5 +147,90 @@ describe("followSharedReferenceAnswers", () => {
     const newest: ReferenceLookup = { ...FOUND, readAt: FOUND.readAt + 9 };
     queryClient.setQueryData(read, newest);
     expect(record.remembered(JSON.stringify(read))).toEqual(newer);
+  });
+});
+
+describe("sessionPullRequestSeeds", () => {
+  const LINKED = "https://github.com/acme/app/pull/12";
+  const association = (fields: Record<string, unknown> = {}) => ({
+    url: LINKED,
+    host: "github.com",
+    repository: "acme/app",
+    number: 12,
+    title: "Teach the parser",
+    relationship: "attached" as const,
+    state: "OPEN",
+    is_draft: true,
+    state_checked_at: 1_700,
+    ...fields,
+  });
+
+  it("describes a linked PR as the host last fetched it, at that fetch's time", () => {
+    expect(sessionPullRequestSeeds({ prs: [association()] }, 0)).toEqual([
+      {
+        url: LINKED,
+        found: {
+          kind: "found",
+          pr: {
+            url: LINKED,
+            number: 12,
+            title: "Teach the parser",
+            state: "OPEN",
+            is_draft: true,
+            repository: "acme/app",
+            updated_at: null,
+          },
+          readAt: 1_700_000,
+        },
+      },
+    ]);
+  });
+
+  it.each([
+    ["no title", { title: null }],
+    ["no state", { state: null }],
+    ["no fetch", { state_checked_at: null }],
+  ])("skips a linked PR with %s", (_name, fields) => {
+    expect(sessionPullRequestSeeds({ prs: [association(fields)] }, 0)).toEqual([]);
+  });
+
+  it("describes the selected PR as of the info's own read", () => {
+    const selected = {
+      url: "https://github.com/acme/app/pull/40",
+      number: 40,
+      title: "Split words",
+      state: "MERGED",
+      is_draft: false,
+    } as never;
+    expect(sessionPullRequestSeeds({ pr: selected }, 5_000)).toMatchObject([
+      {
+        url: "https://github.com/acme/app/pull/40",
+        found: { pr: { state: "MERGED" }, readAt: 5_000 },
+      },
+    ]);
+    // Info never read describes nothing.
+    expect(sessionPullRequestSeeds({ pr: selected }, 0)).toEqual([]);
+  });
+});
+
+describe("seedSessionReferences", () => {
+  it("answers a seeded PR from the record, so no lookup goes out, and keeps a newer read", () => {
+    const queryClient = new QueryClient();
+    const lookups = createSessionReferenceLookups();
+    const key = referenceQueryKey("u", "s1");
+    const newer = { ...FOUND, readAt: 5_000 } satisfies ReferenceLookup;
+    queryClient.setQueryData(key, newer);
+    seedSessionReferences(queryClient, lookups.record, "s1", [
+      { url: "u", found: FOUND as Extract<ReferenceLookup, { kind: "found" }> },
+    ]);
+    expect(lookups.record.insteadOfLookup(JSON.stringify(key), 0)).toEqual(newer);
+    expect(queryClient.getQueryData(key)).toEqual(newer);
+    // With nothing cached, the seed answers both.
+    const other = referenceQueryKey("v", "s1");
+    seedSessionReferences(queryClient, lookups.record, "s1", [
+      { url: "v", found: FOUND as Extract<ReferenceLookup, { kind: "found" }> },
+    ]);
+    expect(lookups.record.insteadOfLookup(JSON.stringify(other), 0)).toEqual(FOUND);
+    expect(queryClient.getQueryData(other)).toEqual(FOUND);
   });
 });

@@ -5,6 +5,7 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 
+import { usePullRequestInfoSnapshot } from "@/hooks/usePullRequests";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import {
   PullRequestReferenceScopeContext,
@@ -13,6 +14,8 @@ import {
 import {
   createSessionReferenceLookups,
   followSharedReferenceAnswers,
+  seedSessionReferences,
+  sessionPullRequestSeeds,
 } from "@/lib/pullRequestReferences/sessionLookups";
 
 export function ChatPullRequestReferenceScope({
@@ -43,6 +46,14 @@ export function ChatPullRequestReferenceScope({
     () => (pullRequestsV2 ? followSharedReferenceAnswers(queryClient, lookups.record) : undefined),
     [pullRequestsV2, queryClient, lookups],
   );
+  // The PRs the session already knows show their status and card without a lookup. Seeded while
+  // rendering, before any link below reads them, and again as the session's PR info changes.
+  const info = usePullRequestInfoSnapshot(pullRequestsV2 ? (sessionId ?? undefined) : undefined);
+  const seedsKey = JSON.stringify(sessionPullRequestSeeds(info.data, info.dataUpdatedAt));
+  useMemo(() => {
+    if (!pullRequestsV2 || !sessionId) return;
+    seedSessionReferences(queryClient, lookups.record, sessionId, JSON.parse(seedsKey));
+  }, [pullRequestsV2, sessionId, queryClient, lookups, seedsKey]);
   const value = useMemo(
     () => (pullRequestsV2 ? sessionReferenceScope(null, lookups, sessionId ?? undefined) : null),
     [pullRequestsV2, lookups, sessionId],
