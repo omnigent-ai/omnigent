@@ -1,6 +1,6 @@
 import { act, renderHook, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type * as WorkspaceChangedFiles from "./useWorkspaceChangedFiles";
 import {
   usePullRequestChangedFiles,
@@ -264,5 +264,112 @@ it("does not restore an unlinked GitLab MR from an older host's stale selection"
   expect(client.getQueryData(["github-info", "conv", url])).toMatchObject({
     prs: [],
     selected_pr_url: undefined,
+  });
+});
+
+describe("a link or unlink answered with only the session's PRs", () => {
+  const first = "https://github.com/example/one/pull/42";
+  const second = "https://github.com/example/two/pull/7";
+  const details = {
+    object: "session.github.info",
+    available: true,
+    tracking_available: true,
+    selected_pr_url: first,
+    prs: [{ url: first }],
+    pr: { url: first, number: 42, title: "First" },
+    workspace_repo: { name_with_owner: "example/one", host: "github.com" },
+  };
+
+  function render(answer: unknown) {
+    const requests: { method?: string; body: unknown; url: string }[] = [];
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        requests.push({
+          method: init?.method,
+          body: init?.body ? JSON.parse(String(init.body)) : undefined,
+          url: String(input),
+        });
+        return new Response(JSON.stringify(init?.method === "POST" ? answer : details), {
+          status: 200,
+        });
+      }),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(["github-info", "conv"], details);
+    client.setQueryData(["github-info", "conv", first], details);
+    const hook = renderHook(() => useUpdateSessionPr("conv"), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    return { client, requests, hook };
+  }
+
+  it("asks for the short answer and lists the new PR without reading any details again", async () => {
+    const answer = {
+      object: "session.github.info",
+      reply: "association",
+      tracking_available: true,
+      selected_pr_url: second,
+      prs: [{ url: first }, { url: second, title: "Second", state: "OPEN" }],
+    };
+    const { client, requests, hook } = render(answer);
+    let linked: string | undefined;
+    await act(async () => {
+      linked = (await hook.result.current.mutateAsync({ url: second, action: "attach" }))
+        .selected_pr_url;
+    });
+    expect(linked).toBe(second);
+    expect(requests[0]).toMatchObject({
+      method: "POST",
+      body: { url: second, action: "attach", reply: "association" },
+    });
+    for (const key of [
+      ["github-info", "conv"],
+      ["github-info", "conv", first],
+    ]) {
+      expect(client.getQueryData(key)).toMatchObject({
+        pr: details.pr,
+        workspace_repo: details.workspace_repo,
+        selected_pr_url: first,
+        prs: answer.prs,
+      });
+      expect(client.getQueryState(key)?.isInvalidated).toBe(false);
+    }
+    // The new PR's own entry isn't faked from the short answer; its query reads it.
+    expect(client.getQueryData(["github-info", "conv", second])).toBeUndefined();
+    expect(requests).toHaveLength(1);
+  });
+
+  it("drops a selection the unlink removed", async () => {
+    const answer = {
+      object: "session.github.info",
+      reply: "association",
+      tracking_available: true,
+      prs: [],
+    };
+    const { client, hook } = render(answer);
+    await act(() => hook.result.current.mutateAsync({ url: first, action: "remove" }));
+    const root = client.getQueryData<{ selected_pr_url?: string; prs: unknown[]; pr: unknown }>([
+      "github-info",
+      "conv",
+    ]);
+    expect(root?.prs).toEqual([]);
+    expect(root?.selected_pr_url).toBeUndefined();
+    expect(root?.pr).toBeNull();
+    expect(root).toMatchObject({ workspace_repo: details.workspace_repo });
+    // The removed PR's entry stays as it was until the panel switches selection.
+    expect(client.getQueryData(["github-info", "conv", first])).toEqual(details);
+    expect(client.getQueryState(["github-info", "conv", first])?.isInvalidated).toBe(false);
+  });
+
+  it("still caches an older server's whole-panel answer", async () => {
+    const full = { ...details, selected_pr_url: second, prs: [{ url: first }, { url: second }] };
+    const { client, hook } = render(full);
+    await act(() => hook.result.current.mutateAsync({ url: second, action: "attach" }));
+    expect(client.getQueryData(["github-info", "conv", second])).toMatchObject({
+      selected_pr_url: second,
+    });
   });
 });
