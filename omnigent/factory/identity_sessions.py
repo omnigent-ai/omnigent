@@ -443,6 +443,25 @@ async def _start_identity_session(
             return RoleSessionReply(session_id=session.id, joined=True)
         return None
 
+    async def ready_joined_role(started: RoleSessionReply) -> RoleSessionReply:
+        ready = await _ready_role_session(factory, project.id, snapshot.id, started)
+        if (
+            not isinstance(request.app.state.role_sessions, HttpRoleSessions)
+            and factory._sessions is not None
+        ):
+            session = await asyncio.to_thread(
+                factory._sessions.get_conversation,
+                ready.session_id,
+                label_keys=ROLE_LIFECYCLE_LABEL_KEYS,
+            )
+            if session is not None and session.host_id is not None:
+                from omnigent.planes.inprocess import ensure_role_session_runner
+
+                await ensure_role_session_runner(
+                    request, session, factory._sessions, snapshot.name
+                )
+        return ready
+
     joined = (
         await asyncio.to_thread(
             factory.identities.prepare_session_start, project.id, identity_id, join_live
@@ -451,7 +470,7 @@ async def _start_identity_session(
         else None
     )
     if joined is not None:
-        ready = await _ready_role_session(factory, project.id, snapshot.id, joined)
+        ready = await ready_joined_role(joined)
         return {
             "object": "project.identity.session",
             "identity_id": api_identity_id(snapshot.id),
@@ -653,20 +672,7 @@ async def _start_identity_session(
     )
     if isinstance(create_request, RoleSessionReply):
         await require_starter_access()
-        started = await _ready_role_session(factory, project.id, snapshot.id, create_request)
-        if (
-            not isinstance(request.app.state.role_sessions, HttpRoleSessions)
-            and factory._sessions is not None
-        ):
-            session = await asyncio.to_thread(
-                factory._sessions.get_conversation, started.session_id
-            )
-            if session is not None and session.host_id is not None:
-                from omnigent.planes.inprocess import ensure_role_session_runner
-
-                await ensure_role_session_runner(
-                    request, session, factory._sessions, snapshot.name
-                )
+        started = await ready_joined_role(create_request)
     else:
         await require_starter_access()
         role_sessions = request.app.state.role_sessions

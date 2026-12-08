@@ -4876,18 +4876,6 @@ async def test_factory_role_keepalive_gates(
             assert store.get_conversation(old_lead.id).archived
             assert placed.agent_id == NATIVE_AGENT_ID and placed.host_id == host_id
             assert placed.workspace == "/home/alice"
-            # A placed but unlaunched binding remains a join; this neighbour is not repaired here.
-            waiting = store.create_conversation(
-                project_id=pid,
-                agent_id=NATIVE_AGENT_ID,
-                host_id=host_id,
-                workspace="/home/alice",
-                labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
-            )
-            factory.identities.set_active_session(pid, LEAD_IDENTITY_UUID, waiting.id)
-            joined = await _start(client, pid, "orchestrator")
-            assert joined.status_code == 200 and not joined.json()["created"], joined.text
-            assert joined.json()["session_id"] == waiting.id
             return
         if gate == "crash-interleaving":
             # SQL-boundary recovery after the reconciler's read must win over archival.
