@@ -750,6 +750,13 @@ to share one policy across `sys_os_*` and terminals, and how to set up network
 egress rules, see the `sandbox:` examples below and the sandbox source under
 `omnigent/inner/`.
 
+`sandbox.docker_build` is an experimental boolean request for Linux bwrap
+build support, and defaults to `false`. This release has no build engine:
+setting it to `true` logs read-only prerequisite diagnostics and leaves the
+existing sandbox restrictions intact. Unverified storage, launcher permissions
+and shared resource accounting are reported as unavailable. It never connects
+to a host Docker daemon. With the option absent or `false`, no build checks run.
+
 Runner-local `sys_os_read`, `sys_os_write` and `sys_os_edit` calls reuse a helper
 within a session when the environment spec, sandbox mounts and inherited
 environment values remain unchanged.

@@ -393,9 +393,9 @@ def _configure_brokered_codex_with_ucode(
         )
         if spec.os_env is None:
             # Worker only: a spec without os_env has no OS tools to contain.
-            env["HARNESS_CODEX_OS_ENV"] = json.dumps(
-                dataclasses.asdict(OSEnvSpec(sandbox=sandbox))
-            )
+            serialized = _serialize_os_env(OSEnvSpec(sandbox=sandbox))
+            assert serialized is not None
+            env["HARNESS_CODEX_OS_ENV"] = serialized
         else:
             # In place, so the session's OS tools share the worker's sandbox.
             spec.os_env.sandbox = sandbox
