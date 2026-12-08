@@ -5,10 +5,10 @@ not require a live runner connection.  The MCP endpoint proxies
 JSON-RPC requests to the runner's MCP servers; these tests exercise
 the validation layer and error handling on the AP server side.
 
-Uses the shared ``client`` fixture from ``tests/server/conftest.py``
-which wires a real ``RunnerRouter`` with an empty tunnel registry,
-so the endpoint is reachable and runner-dependent methods return the
-"no runner bound" application error.
+Uses the shared ``client`` fixture over the host-store ``app`` from
+``test_session_host_launch``, which wires a real ``RunnerRouter`` with an
+empty tunnel registry, so the endpoint is reachable and runner-dependent
+methods return the "no runner bound" application error.
 """
 
 from __future__ import annotations
@@ -17,10 +17,17 @@ from typing import Any
 
 import httpx
 import pytest
+from fastapi import FastAPI
 
+from omnigent.runtime import get_conversation_store
+from omnigent.server.routes._sessions import orchestration
 from tests.server.helpers import create_test_session
+from tests.server.integration.test_session_host_launch import app as app
 
 pytestmark = pytest.mark.asyncio
+
+_HOST_ID = "a3f9c2e17b4d4e0f9c1a2b3c4d5e6f70"
+_RUNNER_ID = "b4e0d3f28c5e4f1a0d2b3c4d5e6f7a81"
 
 
 # ── Helpers ───────────────────────────────────────────────
@@ -166,6 +173,58 @@ async def test_mcp_tools_list_no_runner_returns_error(
     assert payload["id"] == 5
     assert payload["error"]["code"] == -32000
     assert "No runner bound" in payload["error"]["message"]
+
+
+@pytest.mark.parametrize("host_online", [True, False], ids=["host-elsewhere", "host-offline"])
+@pytest.mark.parametrize(
+    ("method", "params"),
+    [
+        ("tools/list", None),
+        ("tools/call", {"name": "sys_os_read", "arguments": {"path": "README.md"}}),
+    ],
+    ids=["list", "call"],
+)
+async def test_mcp_runner_on_another_replica_returns_wrong_replica_before_policy(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    monkeypatch: pytest.MonkeyPatch,
+    method: str,
+    params: dict[str, Any] | None,
+    host_online: bool,
+) -> None:
+    """A runner tunnelled to another replica gets a re-addressable ``wrong_replica``.
+
+    The runner resends that refusal keyed to the named host, so it must precede
+    policy writes. A host offline everywhere keeps the "no runner bound" error.
+    """
+    session = await create_test_session(client, name="mcp-runner-elsewhere")
+    store = get_conversation_store()
+    store.set_host_id(session["id"], _HOST_ID, "/tmp/mcp-workspace")
+    store.replace_runner_id(session["id"], _RUNNER_ID)
+    app.state.host_store.upsert_on_connect(_HOST_ID, "replica-host", "local")
+    if not host_online:
+        app.state.host_store.set_offline(_HOST_ID)
+    evaluated: list[str] = []
+    evaluate = orchestration._evaluate_policy_with_fresh_engine
+
+    async def record_policy(session_id: str, *args: Any) -> Any:
+        evaluated.append(session_id)
+        return await evaluate(session_id, *args)
+
+    monkeypatch.setattr(orchestration, "_evaluate_policy_with_fresh_engine", record_policy)
+
+    resp = await _post_mcp(client, session["id"], _jsonrpc(method, rpc_id=7, params=params))
+
+    if host_online:
+        assert resp.status_code == 400, resp.text
+        error = resp.json()["error"]
+        assert error["code"] == "wrong_replica"
+        assert error["slice_key"] == _HOST_ID
+        assert evaluated == []
+    else:
+        assert resp.status_code == 200, resp.text
+        assert "No runner bound" in resp.json()["error"]["message"]
+        assert evaluated == ([session["id"]] if method == "tools/call" else [])
 
 
 # ── Tests: tools/call validation ──────────────────────────

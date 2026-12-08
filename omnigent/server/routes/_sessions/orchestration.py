@@ -366,6 +366,7 @@ from omnigent.server.routes._sessions.helpers import (
     _publish_status,
     _publish_terminal_pending,
     _query_host_runner_status,
+    _raise_if_session_runner_on_another_replica,
     _read_state_entry,
     _record_daily_cost,
     _reject_reserved_cost_control_label_seed,
@@ -14888,6 +14889,9 @@ async def _child_session_summaries_from_conversations(
     ]
 
 
+_ADVISE_MODELS_TOOL_NAMES = frozenset({"sys_advise_models", "mcp__omnigent__sys_advise_models"})
+
+
 async def _handle_mcp_tools_call(
     rpc_id: int | str | None,
     session_id: str,
@@ -14944,6 +14948,7 @@ async def _handle_mcp_tools_call(
         ``content`` blocks, an ``InputRequiredResult`` on ASK, or an
         error response when the call is denied, the runner is
         unavailable, or the underlying MCP call fails.
+    :raises WrongReplicaError: The session's runner is on another replica.
     """
 
     namespaced_name = params.get("name", "")
@@ -14993,6 +14998,26 @@ async def _handle_mcp_tools_call(
     spec = await asyncio.to_thread(_load_agent_spec_for_session, conv, agent_store)
     if spec is None:
         return _mcp_error_response(rpc_id, -32000, f"Agent not found: {conv.agent_id!r}")
+
+    registry_config = None
+    if request is not None and getattr(request.app.state, "mcp_registry", None) is not None:
+        registry_config = next(
+            (
+                c
+                for c in spec.mcp_servers
+                if c.transport == "registry" and namespaced_name.startswith(c.name + "__")
+            ),
+            None,
+        )
+    if (
+        execute_tool is None
+        and registry_config is None
+        and namespaced_name not in _ADVISE_MODELS_TOOL_NAMES
+    ):
+        # Re-address before policy runs: ALLOW persists label and counter writes.
+        await _raise_if_session_runner_on_another_replica(
+            session_id, runner_router, conversation=conv
+        )
 
     if is_retry:
         # ── Retry path: user has responded to the elicitation ────────
@@ -15146,7 +15171,7 @@ async def _handle_mcp_tools_call(
     # ── Server-side sys_advise_models intercept ──────────────────────────
     # After policy evaluation (DENY/ASK handled above); arguments may have
     # been transformed. The advisor runs server-side where routing_client lives.
-    if namespaced_name in ("sys_advise_models", "mcp__omnigent__sys_advise_models"):
+    if namespaced_name in _ADVISE_MODELS_TOOL_NAMES:
         return await _handle_advise_models_mcp(
             rpc_id,
             conv,
@@ -15159,16 +15184,6 @@ async def _handle_mcp_tools_call(
     from omnigent.runner.tool_dispatch import MCP_PROXY_FORWARD_TIMEOUT_S
 
     runner_client: httpx.AsyncClient | None = None
-    registry_config = None
-    if request is not None and getattr(request.app.state, "mcp_registry", None) is not None:
-        registry_config = next(
-            (
-                c
-                for c in spec.mcp_servers
-                if c.transport == "registry" and namespaced_name.startswith(c.name + "__")
-            ),
-            None,
-        )
     if execute_tool is not None:
         exec_data = await execute_tool(arguments)
     elif registry_config is not None:
