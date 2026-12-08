@@ -31,7 +31,7 @@ from omnigent.entities import (
     ReasoningData,
     ResourceEventData,
 )
-from omnigent.errors import StaleCursorError
+from omnigent.errors import OmnigentError, StaleCursorError
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.session_import import (
     IMPORT_EXTERNAL_SESSION_ID_LABEL_KEY,
@@ -39,6 +39,8 @@ from omnigent.session_import import (
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import (
+    MAX_PENDING_INPUTS,
+    PENDING_INPUT_RESPONSE_ID,
     PROJECT_IDENTITY_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
@@ -9822,6 +9824,24 @@ def test_same_stable_id_twice_in_one_batch_inserts_once(
     assert a.deduplicated is False
     assert b.deduplicated is True
     assert len(conversation_store.list_items(conv.id).data) == 1
+
+    # Differing duplicate statuses can make admission disagree with the inserted row.
+    waiting = item.model_copy(
+        update={"response_id": PENDING_INPUT_RESPONSE_ID, "status": "in_progress"}
+    )
+    conversation_store.append(
+        conv.id,
+        [
+            waiting.model_copy(update={"stable_id": uuid.uuid4().hex})
+            for _ in range(MAX_PENDING_INPUTS)
+        ],
+    )
+    twin = waiting.model_copy(update={"stable_id": uuid.uuid4().hex})
+    with pytest.raises(OmnigentError, match="Too many messages waiting for startup"):
+        conversation_store.append(conv.id, [twin, twin.model_copy(update={"status": "failed"})])
+    assert len(conversation_store.list_pending_inputs(conv.id)) == MAX_PENDING_INPUTS
+    assert conversation_store.get_item(conv.id, twin.stable_id) is None
+    assert conversation_store.settle_pending_inputs(conv.id, cancel=True) == []
 
 
 def test_repeated_persisted_twin_batch_leaves_conversation_metadata_alone(

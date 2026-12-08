@@ -3448,22 +3448,31 @@ class SqlAlchemyConversationStore(ConversationStore):
             room = MAX_PENDING_INPUTS - _count_waiting_inputs(
                 session, conversation_id, label.value if label is not None else None
             )
-            rows = list(
-                session.scalars(
-                    select(SqlConversationItem)
-                    .where(
-                        SqlConversationItem.workspace_id == current_workspace_id(),
-                        SqlConversationItem.conversation_id == conversation_id,
-                        SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
-                        SqlConversationItem.status == encode_item_status("failed"),
-                    )
-                    .order_by(SqlConversationItem.position)
-                    .limit(room)
-                )
+            if room <= 0:
+                return 0
+            query = select(SqlConversationItem).where(
+                SqlConversationItem.workspace_id == current_workspace_id(),
+                SqlConversationItem.conversation_id == conversation_id,
+                SqlConversationItem.response_id == PENDING_INPUT_RESPONSE_ID,
             )
-            for row in rows:
+            failures: list[SqlConversationItem] = []
+            after = None
+            while True:
+                page = query if after is None else query.where(SqlConversationItem.id > after)
+                rows = list(
+                    session.scalars(
+                        page.order_by(SqlConversationItem.id).limit(MAX_PENDING_INPUTS)
+                    )
+                )
+                failures.extend(row for row in rows if row.status == encode_item_status("failed"))
+                if len(rows) < MAX_PENDING_INPUTS:
+                    break
+                after = rows[-1].id
+            # Seek through pending rows by id before sorting; position order can scan history.
+            retried = sorted(failures, key=lambda row: (row.position, row.id))[:room]
+            for row in retried:
                 row.status = encode_item_status("in_progress")
-            return len(rows)
+            return len(retried)
 
         return run_write_transaction(self._conv_session_immediate, "retry_pending_inputs", write)
 
@@ -4096,12 +4105,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                     )
 
-            new_pending = {
-                cast(str, values["id"]): item.status
-                for item, values, _ in prepared_rows
-                if item.response_id == PENDING_INPUT_RESPONSE_ID
-                and item.stable_id not in existing_by_id
-            }
+            new_pending = {}
+            seen_stable_ids = set(existing_by_id)
+            for item, values, _ in append_rows:
+                if item.stable_id is not None:
+                    if item.stable_id in seen_stable_ids:
+                        continue
+                    seen_stable_ids.add(item.stable_id)
+                if item.response_id == PENDING_INPUT_RESPONSE_ID:
+                    new_pending[cast(str, values["id"])] = item.status
             if new_pending:
                 startup = session.get(
                     SqlConversationLabel, (workspace_id, conversation_id, STARTUP_LABEL)

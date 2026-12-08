@@ -209,6 +209,7 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
     if case == "snapshot":
         # Failure history must not turn a session snapshot into a per-message query loop.
         failures = env.conv_store.append(session_id, [saved("failed") for _ in range(3)])
+        waiting = env.conv_store.append(session_id, [saved("in_progress")])
         budgets = []
         for extra in (0, 297):
             if extra:
@@ -220,11 +221,13 @@ async def test_saved_queue_admission_matches_visible_waiting_inputs(
             assert response.status_code == 200, response.text
             budgets.append(sum(sql.lstrip().upper().startswith("SELECT") for sql in statements))
             shown = response.json()["failed_inputs"]
-            assert shown[-1]["pending_id"] == pending_inputs.make_pending_id(
-                session_id, failures[-1].id
-            )
+            assert [entry["pending_id"] for entry in shown] == [
+                pending_inputs.make_pending_id(session_id, item.id) for item in failures[-5:]
+            ]
+            assert [entry["pending_id"] for entry in response.json()["pending_inputs"]] == [
+                pending_inputs.make_pending_id(session_id, item.id) for item in waiting
+            ]
         assert budgets[0] == budgets[1], budgets
-        assert len(shown) <= MAX_PENDING_INPUTS
         return
 
     leftovers = env.conv_store.append(

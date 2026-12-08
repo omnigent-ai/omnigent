@@ -324,3 +324,48 @@ def test_pending_input_pages_continue_in_submission_order(db_uri):
     assert [item.id for item in store.list_pending_inputs(session.id)] == [
         item.id for item in saved
     ]
+
+
+def test_retry_plan_avoids_transcript_history(db_uri):
+    # A position-index scan can hide behind a small retry result as transcript history grows.
+    store = SqlAlchemyConversationStore(db_uri)
+    dialect = store._conv_engine.dialect.name
+    if dialect not in {"sqlite", "postgresql"}:
+        pytest.skip("Retry plan coverage uses SQLite and PostgreSQL EXPLAIN")
+    conversation = store.create_conversation()
+    store.append(
+        conversation.id,
+        [_input().model_copy(update={"response_id": "history"}) for _ in range(1000)],
+    )
+    failed = store.append(conversation.id, [_input().model_copy(update={"status": "failed"})])[0]
+    store.append(conversation.id, [_input() for _ in range(MAX_PENDING_INPUTS - 1)])
+    statements = []
+
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        if (
+            statement.lstrip().upper().startswith("SELECT")
+            and "FROM conversation_items" in statement
+        ):
+            statements.append((statement, parameters))
+
+    event.listen(store._conv_engine, "before_cursor_execute", capture)
+    try:
+        assert store.retry_pending_inputs(conversation.id) == 1
+    finally:
+        event.remove(store._conv_engine, "before_cursor_execute", capture)
+    with store._conv_engine.connect() as connection:
+        if dialect == "postgresql":
+            connection.exec_driver_sql("ANALYZE conversation_items")
+        prefix = "EXPLAIN QUERY PLAN " if dialect == "sqlite" else "EXPLAIN "
+        plans = [
+            str(connection.exec_driver_sql(prefix + statement, parameters).all())
+            for statement, parameters in statements
+        ]
+    assert plans
+    assert all("ix_conversation_items_conversation_id_position" not in plan for plan in plans), (
+        plans
+    )
+    assert all("ix_conversation_items_response_id" in plan for plan in plans), plans
+    assert store.get_item(conversation.id, failed.id).status == "in_progress"
+    assert store.retry_pending_inputs(conversation.id) == 0
+    assert store.settle_pending_inputs(conversation.id, cancel=True) == []
