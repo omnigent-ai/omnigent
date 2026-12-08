@@ -685,10 +685,13 @@ class ChromeProfileSetup:
                 return REASON_CHROME_EXITED
             if self._apply_event(pages, event):
                 last_progress = self._clock()
+            if not pages:
+                if not await self._adopt_new_window(cdp, pages):
+                    return REASON_CANCELLED if self._cancel.is_set() else REASON_WINDOW_CLOSED
+                last_progress = self._clock()
+            # After adoption too: the adopted page may already be the done page.
             if is_done():
                 return None
-            if not pages and not await self._adopt_new_window(cdp, pages):
-                return REASON_CANCELLED if self._cancel.is_set() else REASON_WINDOW_CLOSED
 
     async def _adopt_new_window(
         self, cdp: CdpConnection, pages: dict[str, tuple[str, str]]

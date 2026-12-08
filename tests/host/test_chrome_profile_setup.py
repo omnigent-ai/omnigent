@@ -652,3 +652,41 @@ async def test_a_session_that_ends_during_setup_gets_no_reopened_pages(
     urls = await _page_urls(host)
     assert [urls[tab] for tab in state.tabs["session-a"]] == ["https://a.example.com/doc"]
     assert "https://b.example.com/mail" not in urls.values()
+
+
+class _ScriptedCdp:
+    """A setup window's DevTools connection that answers getTargets in turn."""
+
+    def __init__(self, snapshots: list[list[dict[str, Any]]], events: list[dict[str, Any]]):
+        self._snapshots = snapshots
+        self.events: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        for event in events:
+            self.events.put_nowait(event)
+
+    async def command(self, method: str, params: Any = None) -> dict[str, Any]:
+        if method == "Target.getTargets":
+            return {"targetInfos": self._snapshots.pop(0) if self._snapshots else []}
+        return {}
+
+
+def _page(target_id: str, url: str, profile: str) -> dict[str, Any]:
+    return {"targetId": target_id, "type": "page", "url": url, "browserContextId": profile}
+
+
+@pytest.mark.parametrize("found_by", ["event", "snapshot"])
+async def test_an_adopted_window_already_on_the_done_page_finishes_setup(
+    tmp_path: Path, found_by: str
+) -> None:
+    first = _page("first", "https://sso.example.com/start", "unmanaged")
+    done = _page("new", "https://done.example.com/home", "work")
+    events = [{"method": "Target.targetDestroyed", "params": {"targetId": "first"}}]
+    snapshots = [[first]]
+    if found_by == "event":
+        events.append({"method": "Target.targetCreated", "params": {"targetInfo": done}})
+    else:
+        snapshots.append([done])
+    setup = _setup(_new_host(tmp_path), [], abandon_after_s=0.5, last_tab_grace_s=0.1)
+    cdp = _ScriptedCdp(snapshots, events)
+
+    # No event follows the adoption, so only a check right after it can finish.
+    assert await setup._follow(cdp, _SETTING, already_set_up=False) is None  # type: ignore[arg-type]
