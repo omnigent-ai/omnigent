@@ -1215,6 +1215,30 @@ describe("SpaceFrame", () => {
           expect.objectContaining({ token, answered: true }),
         ]),
       );
+
+      // A mirrored child answered directly in its session or Inbox (without opening the space's
+      // popover) is still reported as answered when its parent row clears.
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child_2" } },
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_500 });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: expect.arrayContaining([expect.objectContaining({ sessionId: "child_2" })]),
+        }),
+      );
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 0 }, server: { parent: 0 }, serverUpdatedAt: 1_700_000_600 });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: [],
+          answered: expect.arrayContaining(["child_2"]),
+        }),
+      );
     });
 
     it("keeps a mirrored child's card while its answer is in flight, and back after it fails", async () => {

@@ -767,7 +767,13 @@ export function SpaceFrame({
   const sentPendingInputRef = useRef<SpacePendingInputItem[]>([]);
   useEffect(() => {
     if (!pendingInputActive) return;
-    const items = pendingLatestRef.current.items;
+    const latest = pendingLatestRef.current;
+    // Record which parent row mirrors each waiting child before it leaves, so answering it outside
+    // the space's popover still resolves as answered instead of unknown.
+    for (const [targetId, target] of pendingInputTargets(latest.rows, latest.bySession)) {
+      if (target.rowId !== targetId) mirroredUnderRef.current.set(targetId, target.rowId);
+    }
+    const items = latest.items;
     const sent = sentPendingInputRef.current;
     sentPendingInputRef.current = items;
     const answered = sent

@@ -1201,6 +1201,8 @@ describe("startSpaceBridge", () => {
       // Cleared in the session: the report names it as answered, once.
       bridge.setPendingInput([], [waiting.sessionId]);
       bridge.setPendingInput([], [waiting.sessionId]);
+      // When items stay identical and only answered metadata changes, the frame is notified again.
+      bridge.setPendingInput([], []);
       // Pushed out of the loaded rows without an answer: the report names nothing.
       bridge.setPendingInput([waiting]);
       bridge.setPendingInput([]);
@@ -1212,6 +1214,7 @@ describe("startSpaceBridge", () => {
           items: [],
           answered: [waiting.sessionId],
         },
+        { v: 1, kind: "event", event: "sessions.pendingInput", items: [], answered: [] },
         { v: 1, kind: "event", event: "sessions.pendingInput", items: [waiting], answered: [] },
         { v: 1, kind: "event", event: "sessions.pendingInput", items: [], answered: [] },
       ]);
