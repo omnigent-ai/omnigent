@@ -725,6 +725,9 @@ describe("SpaceFrame", () => {
       const frameWindow = frame.contentWindow as Window;
       vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
       greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+      // Establish a focused-frame gesture so denial proves preview disables navigation itself.
+      frame.focus();
+      fireEvent.blur(window);
       const port = FakeMessageChannel.created.at(-1)!.port1;
       const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
       act(() => {

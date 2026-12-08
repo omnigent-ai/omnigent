@@ -433,11 +433,12 @@ export function toPageRequest(
   }
   if (method === "navigation.v1.openUrl") {
     requireKeys(params, ["url"]);
-    const raw = requireString(params, "url", SPACE_LIMITS.maxExternalUrlLength).trim();
-    const hasControl = Array.from(raw).some((ch) => {
+    const input = requireString(params, "url", SPACE_LIMITS.maxExternalUrlLength);
+    const hasControl = Array.from(input).some((ch) => {
       const code = ch.charCodeAt(0);
       return code < 0x20 || code === 0x7f;
     });
+    const raw = input.trim();
     if (raw === "" || hasControl) {
       throw new BridgeError("INVALID_ARGUMENT", "url must be a valid https URL");
     }

@@ -635,6 +635,9 @@ describe("startSpaceBridge", () => {
       "https://user:pass@example.com/secret",
       "https://user@example.com/secret",
       "https://example.com/bad\nline",
+      "\nhttps://example.com/leading-newline",
+      "https://example.com/trailing-tab\t",
+      `https://example.com/${"a".repeat(SPACE_LIMITS.maxExternalUrlLength)}`,
       "",
     ])("refuses non-https, relative, or credentialed URL %j", (url) => {
       const openPage = vi.fn((_request: SpacePageRequest) => true);
