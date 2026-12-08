@@ -1003,6 +1003,13 @@ async def test_captures_that_time_out_back_off_until_one_finishes(
     assert waits == [30, 60, 120, 240, 480, 960, 1800, 1800]
     # Past where doubling a float overflows, the wait is still the cap.
     assert snapshot_capture._retry_wait(1025) == snapshot_capture.MAX_TIMEOUT_BACKOFF_S
+    # About three weeks of timeouts in a row at the cap: one more still waits the cap.
+    state.timeouts = 5000
+    await _settled(snapshots, checkout, root)
+    assert state.timeouts == 5001
+    assert state.retry_after - clock[0] == snapshot_capture.MAX_TIMEOUT_BACKOFF_S
+    assert snapshots.latest(checkout, root) is None and not snapshots.capturing(checkout)
+    clock[0] = state.retry_after
     times_out[0] = False
     await _settled(snapshots, checkout, root)
     assert snapshots.published(checkout) is not None
@@ -1021,29 +1028,6 @@ async def test_captures_that_time_out_back_off_until_one_finishes(
     assert await wait_after(*[HeadMoved] * (1 + snapshot_capture.MAX_RERUNS)) == 30
     assert await wait_after() == 60
     assert await wait_after(NO_FIRST_COMMIT) == 30
-
-
-async def test_a_checkout_that_has_timed_out_for_weeks_still_waits_its_capped_backoff(
-    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """At the 30-minute cap, about three weeks of timeouts in a row: the wait still holds."""
-    root = _repository(tmp_path / "repo")
-    checkout = await _discover(root)
-    clock = [1000.0]
-    snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
-
-    async def times_out(*_args: object, **_kwargs: object) -> None:
-        raise GitError(GitProblem.TIMEOUT)
-
-    monkeypatch.setattr(snapshot_capture, "capture", times_out)
-    state = snapshots._checkouts.setdefault(checkout.top_level, snapshot_capture._Checkout())
-    state.timeouts = 5000
-
-    await _settled(snapshots, checkout, root)
-
-    assert state.timeouts == 5001
-    assert state.retry_after == clock[0] + snapshot_capture.MAX_TIMEOUT_BACKOFF_S
-    assert snapshots.latest(checkout, root) is None and not snapshots.capturing(checkout)
 
 
 async def test_a_store_mid_capture_is_never_evicted_and_a_new_checkout_waits(

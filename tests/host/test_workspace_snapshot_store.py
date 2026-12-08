@@ -247,16 +247,31 @@ async def test_a_capture_that_starts_while_its_store_is_being_evicted_gets_a_who
             assert finish_deleting.wait(10)
         real_remove(path)
 
+    remaking = threading.Event()
+    real_wait = stores._wait_until_removed
+
+    def observed_wait(path: Path) -> None:
+        if path == first_path:
+            remaking.set()  # the capture is making its store again, behind the deletion
+        real_wait(path)
+
     monkeypatch.setattr(snapshot_store, "_remove_tree", held_removal)
-    evicting = asyncio.ensure_future(stores.store_for(second, second.top_level, Deadline(10)))
-    assert await asyncio.to_thread(deleting.wait, 10)
+    monkeypatch.setattr(stores, "_wait_until_removed", observed_wait)
+    try:
+        evicting = asyncio.ensure_future(stores.store_for(second, second.top_level, Deadline(10)))
+        assert await asyncio.to_thread(deleting.wait, 10)
 
-    with stores.in_use(first.top_level):
-        returning = asyncio.ensure_future(stores.store_for(first, first.top_level, Deadline(10)))
-        # It can't be handed the store being deleted, nor make one where deletion still runs.
-        await asyncio.wait({returning}, timeout=1)
-        finish_deleting.set()
-        store = await returning
-        await evicting
+        with stores.in_use(first.top_level):
+            returning = asyncio.ensure_future(
+                stores.store_for(first, first.top_level, Deadline(10))
+            )
+            # It isn't handed the store being deleted; it waits to make one where it was.
+            assert await asyncio.to_thread(remaking.wait, 10)
+            assert not returning.done()
+            finish_deleting.set()
+            store = await returning
+            await evicting
 
-        assert store.intact() and first_path.is_dir()
+            assert store.intact() and first_path.is_dir()
+    finally:
+        finish_deleting.set()  # never leave the deleting thread waiting
