@@ -4273,6 +4273,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         .scalars()
                         .all()
                     )
+                locally_present = {row.id for row in existing_rows}
                 replaced_ids = {item.replaces_pending_id for item in items}
                 existing_rows = [
                     row
@@ -4289,7 +4290,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         for row, data in zip(existing_rows, decoded, strict=True)
                     }
                 )
-                missing = [item_id for item_id in stable_ids if item_id not in existing_by_id]
+                missing = [item_id for item_id in stable_ids if item_id not in locally_present]
                 successor_id = (
                     self.input_successor(load_input_labels)
                     if missing and self.input_successor is not None

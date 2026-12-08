@@ -544,7 +544,9 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                     key_counts.append(1)
             # Queue admission also reads its fixed set of ten lifecycle keys.
             assert max(key_counts) <= 10
-            assert key_counts.count(2) >= 4
+            # The recipient projection also carries the three required handoff labels.
+            assert key_counts.count(2) == 3
+            assert key_counts.count(4) == 1
             assert sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) <= 64
         if scenario == "query-budget":
             # Local draining must keep its label cost independent of unrelated labels.
