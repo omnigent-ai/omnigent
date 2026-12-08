@@ -70,9 +70,11 @@ together in Comments.
   key on a PR link in chat, a side chat included, opens a menu. It offers **Link
   to this session**, **Open in workspace sidebar** (where the sidebar shows PRs in
   their own tabs), **Open on GitHub**, **Copy GitHub link** and **Copy pull
-  request number**. Link is greyed out with its reason when the session already
-  links the PR, is full, or its host can't check the link. While the link has
-  keyboard focus, ⌘K offers the same actions. A side chat's link goes to the side
+  request number**, plus **Copy title** once the session's PR list, its overview
+  or the link's card has read the PR and **Copy branch name** for the session's
+  own PR. Link is greyed out with its reason when the session already links the
+  PR, is full, or its host can't check the link. While the link has keyboard
+  focus, ⌘K offers the same actions. A side chat's link goes to the side
   chat's own session. A GitHub Enterprise link gets the menu only where the
   session already has a PR on that host.
 - `chat-link-card`: With `pull_requests_v2`, where the session's host can look
@@ -81,8 +83,10 @@ together in Comments.
   the PR's repository, number, title and state. The card's one action is the
   PR's other place: **Open on GitHub** when a click opens the sidebar, **Open in
   sidebar** when a click opens GitHub and the sidebar shows PRs in their own tabs,
-  else none. Tab moves into it from the focused link. A host that can't look PRs
-  up keeps the link plain, with no card.
+  else none. Tab moves into it from the focused link. The session's own PR shows
+  its state and card without a lookup when the app read its overview in the last
+  five minutes; other PRs, including those only the session's stored list names,
+  are looked up. A host that can't look PRs up keeps the link plain, with no card.
 - `chat-link-click`: With `pull_requests_v2`, a plain click on a PR link in chat,
   tool output and side chats included, opens it where **Settings › General ›
   Links › Open pull requests in** says, per device: **Omnigent** shows it in its
@@ -221,7 +225,8 @@ stays text. With #4242 linked, have the agent write "PR 4243": it links to pull
 4243 in #4242's repo by number range. Repeat in a side chat and through /btw.
 
 `chat-link-menu`: `web/src/shell/pullRequestLinks/ChatPullRequestLinkMenu.test.tsx`
-covers the items, reasons, linking, side chats, Enterprise hosts and ⌘K, and
+covers the items, reasons, linking, side chats, Enterprise hosts, ⌘K and the
+title and branch it can copy, and
 `tests/e2e_ui/github/test_new_pull_request_page.py::test_a_chat_pull_request_link_opens_its_menu`
 right-clicks an agent's PR link, opens the menu again with Shift+F10, and opens
 the PR in the workspace sidebar. Manually, with `pull_requests_v2` on, right-click
@@ -230,7 +235,8 @@ it and the Pull Requests tab shows the PR.
 
 `chat-link-card`: `web/src/shell/pullRequestReferences/ChatPullRequestReferenceScope.test.tsx`
 covers the read through the session's host, side chats, session switches, the flag, a
-host that can't look PRs up and the card's action, and
+host that can't look PRs up, the card's action and a PR the session already knows,
+`web/src/lib/pullRequestReferences/sessionLookups.test.ts` covers those seeds, and
 `tests/e2e_ui/github/test_new_pull_request_page.py::test_a_chat_pull_request_link_shows_its_hover_card`
 hovers an agent's PR link on a real host, checks the card and its Open on GitHub action,
 and checks a PR link in a table keeps its column. Manually, with
