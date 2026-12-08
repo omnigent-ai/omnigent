@@ -125,6 +125,53 @@ it in the current task, so don't add one on your own.
 The app URL is printed by `verify` and by
 `databricks apps get daniel-omni-test-app --profile ai-oss-ecosystem-integration-testing`.
 
+## Persistent host that tracks the integration branch
+
+Runner-side changes (agent instructions, bundled skills, harness code) only
+take effect on a host running that code. A watcher in tmux session
+`omni-test-app` keeps one host for the test app on the latest commit of
+`origin/daniellok/kanban-team-ux`, and redeploys the app to match:
+
+```bash
+# One-time: a dedicated, detached worktree with its own .venv
+git -C ~/omnigent-worktrees/kanban-team-ux worktree add --detach \
+    ~/omnigent-worktrees/kanban-team-ux-host origin/daniellok/kanban-team-ux
+(cd ~/omnigent-worktrees/kanban-team-ux-host && OMNIGENT_SKIP_WEB_UI=true uv sync --extra all \
+    && git checkout -- uv.lock)
+
+python3 .claude/skills/deploy-test-app/deploy_test_app.py watch-start
+python3 .claude/skills/deploy-test-app/deploy_test_app.py watch-status
+python3 .claude/skills/deploy-test-app/deploy_test_app.py watch-stop
+tmux attach -t omni-test-app        # watch it live; detach with Ctrl-b d
+```
+
+What the watcher does:
+
+- Runs `OMNIGENT_WRAPPER_BYPASS=1 uv run --no-sync omni host --server <app URL>/`
+  from `~/omnigent-worktrees/kanban-team-ux-host`, like the owner's other hosts:
+  regular `~/.omnigent` state, so it signs in with the existing workspace
+  grant and adds only a per-server auth entry. It never runs `omni login`, so
+  the default server isn't changed; it logs an `ALERT` if the default server or
+  another server's auth entry changes.
+- Every 60 s fetches the branch. On a new commit it deploys the app from that
+  commit (`deploy --ref`, under the deploy lock, including `verify`), then
+  stops the host, checks the worktree out at the commit, runs `uv sync`, and
+  starts the host. The host keeps running the old code until the new app
+  build passes `verify`. A failed sync is logged and retried after 15 minutes.
+- Restarts the host if it exits, with backoff up to 5 minutes.
+- Logs each event with a UTC timestamp and SHA to
+  `~/.cache/omnigent-test-app-deploys/daniel-omni-test-app/watch/watch.log`;
+  each deploy's output goes to `watch/sync-logs/`.
+- Runs from a copy of these scripts in `watch/bin`, so moving the worktree
+  never changes its own code. Run `watch-stop` then `watch-start` to pick up a
+  new version of the watcher.
+
+Guards: the session must be `omni-test-app` (the owner's `omni`, `omni-app`
+and `omni-app-2` are refused), the worktree must be the dedicated detached
+one, the server is the app URL the pinned workspace reports, and the host's
+environment drops `OMNIGENT_*` and `CLAUDE*` variables inherited from an
+agent session; `watch-start` also runs it with the tmux server's environment. Never run `omni host enable` for it.
+
 ## First-time setup
 
 The owner creates the app itself (Databricks UI, or
