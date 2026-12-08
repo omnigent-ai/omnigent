@@ -2282,10 +2282,12 @@ describe("CreateScheduledTaskDialog submit", () => {
   });
 
   it("typing a non-quarter-hour time flows into the submitted RRULE", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
     renderDialog();
     fireEvent.change(screen.getByTestId("task-name-input"), { target: { value: "T" } });
     fireEvent.change(screen.getByTestId("task-prompt-input"), { target: { value: "P" } });
     const time = screen.getByLabelText("Time", { exact: true });
+    expect(time).toHaveValue("09:30 AM");
     await userEvent.click(time);
     expect(time).toHaveFocus();
     expect(screen.getByTestId("schedule-time-picker")).toBeVisible();
@@ -7486,6 +7488,7 @@ describe("creating an automation from a session", () => {
   });
 
   it("saves the session as the source, allows empty instructions, and runs where the session ran", async () => {
+    vi.spyOn(Math, "random").mockReturnValue(0.5);
     const onCreated = vi.fn();
     renderFromSession({ onCreated });
 
@@ -7497,6 +7500,8 @@ describe("creating an automation from a session", () => {
       prompt: "",
       hostId: "host_1",
       workspace: "/home/me/repo",
+      // A new draft starts at its drawn minute.
+      rrule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=30",
     });
     expect(input).not.toHaveProperty("sessionMode");
     expect(input).not.toHaveProperty("executionTarget");
@@ -8946,38 +8951,7 @@ describe("a new automation's random minute", () => {
     expect(await submittedRule()).toBe("FREQ=MINUTELY;INTERVAL=30");
   });
 
-  it("starts an automation made from a session at the draft's minute", async () => {
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-    sourceSnapshot.current = null;
-    render(
-      <MemoryRouter>
-        <CreateScheduledTaskDialog
-          open
-          onOpenChange={vi.fn()}
-          sourceSession={{
-            id: "conv_src",
-            title: "Weekly rubric",
-            agentId: "ag_claude_native",
-            agentName: "Claude Code",
-            hostId: "host_1",
-            workspace: "/home/me/repo",
-            labels: {},
-          }}
-        />
-      </MemoryRouter>,
-      { info: AUTOMATION_INFO },
-    );
-    expect(timeField()).toHaveValue("09:30 AM");
-    expect(await submittedRule()).toBe("FREQ=DAILY;BYHOUR=9;BYMINUTE=30");
-  });
-
   it.each([
-    {
-      preset: "Every day",
-      field: "Time",
-      value: "10:15 AM",
-      rule: "FREQ=DAILY;BYHOUR=10;BYMINUTE=15",
-    },
     {
       preset: "Every day",
       field: "Time",
@@ -9058,6 +9032,7 @@ describe("a new automation's random minute", () => {
     { pending: SERVER_INFO_OFFLINE_FALLBACK, focused: false, typed: null, time: [9, 30] },
     { pending: "loading" as const, focused: true, typed: null, time: [9, 30] },
     { pending: "loading" as const, focused: true, typed: "7:45 am", time: [7, 45] },
+    { pending: "loading" as const, focused: true, typed: "9:00 AM", time: [9, 0] },
   ])(
     "picks the minute once /v1/info settles, keeping a time typed before (focused: $focused, typed: $typed)",
     async ({ pending, focused, typed, time: [hour, minute] }) => {
@@ -9077,11 +9052,11 @@ describe("a new automation's random minute", () => {
       const clock = `${hour}:${String(minute).padStart(2, "0")}`;
       // Typed text stays as typed until blur; an untouched field already shows the drawn minute.
       expect(timeField()).toHaveValue(typed ?? `${clock.padStart(5, "0")} AM`);
-      fireEvent.blur(timeField());
-      expect(timeField()).toHaveValue(`${clock.padStart(5, "0")} AM`);
       expect(screen.getByTestId("task-schedule-trigger")).toHaveTextContent(
         `Every day at ${clock} AM`,
       );
+      fireEvent.blur(timeField());
+      expect(timeField()).toHaveValue(`${clock.padStart(5, "0")} AM`);
       fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Review" } });
       fireEvent.change(screen.getByRole("textbox", { name: "Instructions" }), {
         target: { value: "Review pull requests" },
