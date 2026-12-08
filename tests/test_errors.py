@@ -88,6 +88,7 @@ def test_omnigent_error_with_harness_violation_code_returns_500() -> None:
         (ErrorCode.HOST_OFFLINE, 503),
         (ErrorCode.UPSTREAM_CANCELLED, 499),
         (ErrorCode.UPSTREAM_PERMISSION_DENIED, 403),
+        (ErrorCode.UPSTREAM_UNAVAILABLE, 503),
         (ErrorCode.STALE_CURSOR, 400),
     ],
 )
@@ -134,6 +135,7 @@ def test_every_error_code_has_a_concrete_category() -> None:
         (ErrorCode.WORKSPACE_MISSING, ErrorCategory.USER),
         (ErrorCode.UPSTREAM_CANCELLED, ErrorCategory.UPSTREAM),
         (ErrorCode.UPSTREAM_PERMISSION_DENIED, ErrorCategory.UPSTREAM),
+        (ErrorCode.UPSTREAM_UNAVAILABLE, ErrorCategory.UPSTREAM),
         (ErrorCode.STALE_CURSOR, ErrorCategory.USER),
     ],
 )
@@ -206,6 +208,7 @@ def test_every_error_code_has_an_impact() -> None:
         (ErrorCode.HOST_OFFLINE, ErrorImpact.TRANSIENT),
         (ErrorCode.WRONG_REPLICA, ErrorImpact.TRANSIENT),
         (ErrorCode.UPSTREAM_CANCELLED, ErrorImpact.TRANSIENT),
+        (ErrorCode.UPSTREAM_UNAVAILABLE, ErrorImpact.TRANSIENT),
         # Benign: a rejected request that leaves the session healthy.
         (ErrorCode.NOT_FOUND, ErrorImpact.BENIGN),
         (ErrorCode.INVALID_INPUT, ErrorImpact.BENIGN),
@@ -401,10 +404,20 @@ def test_classify_exception_cancelled_rpc_is_transient_upstream() -> None:
         ErrorCategory.UPSTREAM,
         ErrorImpact.TRANSIENT,
     )
-    # A non-cancelled RpcError keeps the honest UNKNOWN bucket.
-    assert classify_exception(_make_rpc_error("UNAVAILABLE")) == (
+    # An RpcError with no recognized status keeps the honest UNKNOWN bucket.
+    assert classify_exception(_make_rpc_error("UNAUTHENTICATED")) == (
         ErrorCategory.UNKNOWN,
         ErrorImpact.UNKNOWN,
+    )
+
+
+def test_classify_exception_unavailable_rpc_is_transient_upstream() -> None:
+    """A throttling or restarting dependency's UNAVAILABLE is a transient
+    upstream blip, and its wire code stays pinned (clients dispatch on it)."""
+    assert ErrorCode.UPSTREAM_UNAVAILABLE == "upstream_unavailable"
+    assert classify_exception(_make_rpc_error("UNAVAILABLE")) == (
+        ErrorCategory.UPSTREAM,
+        ErrorImpact.TRANSIENT,
     )
 
 
@@ -443,6 +456,7 @@ def test_every_error_code_has_a_phase() -> None:
         (ErrorCode.INTERNAL_ERROR, ErrorPhase.UNKNOWN, False),
         (ErrorCode.UPSTREAM_CANCELLED, ErrorPhase.UNKNOWN, False),
         (ErrorCode.UPSTREAM_PERMISSION_DENIED, ErrorPhase.UNKNOWN, False),
+        (ErrorCode.UPSTREAM_UNAVAILABLE, ErrorPhase.UNKNOWN, False),
     ],
 )
 def test_code_phase_and_harness_boundary(
