@@ -23,6 +23,7 @@ import logging
 import subprocess
 import threading
 import time
+import uuid
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -35,6 +36,7 @@ from fastapi import FastAPI
 
 from omnigent.cli_invocation import cli_invocation
 from omnigent.entities import Conversation, MessageData, NewConversationItem
+from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.entities.scheduled_task import ScheduledRunLogContext
 from omnigent.host.connect import HostProcess
 from omnigent.host.frames import (
@@ -73,6 +75,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.budgets import Deadline, budget
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.helpers import create_test_agent
@@ -5820,3 +5823,160 @@ async def test_recovery_binding_is_durable_before_host_receives_launch(
     )
     assert (await task).runner_id == bound_id
     await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+
+
+# A project's Lead or role that was started but never run on a host
+
+
+async def _unhosted_project_session(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    config: dict[str, Any],
+    role: bool = True,
+) -> str:
+    """A native session in a new project, with no host and no runner, as a Factory start
+    leaves it. With *role* it works as one of the project's identities."""
+    projects = SqlAlchemyProjectStore(db_uri)
+    project_id = uuid.uuid4().hex
+    projects.create(project_id, f"Triage {project_id[:6]}", None, config=config)
+    monkeypatch.setattr(app.state, "project_store", projects, raising=False)
+    agent = await create_test_agent(client)
+    labels = {"omnigent.wrapper": "claude-code-native-ui"}
+    if role:
+        labels[PROJECT_IDENTITY_LABEL_KEY] = uuid.uuid4().hex
+    conversation = SqlAlchemyConversationStore(db_uri).create_conversation(
+        agent_id=agent["id"], project_id=project_id, labels=labels
+    )
+    assert conversation.host_id is None and conversation.runner_id is None
+    return conversation.id
+
+
+async def test_a_message_starts_an_unhosted_project_role_on_its_project_host(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The project's host runs the role, as the project's Lead is placed, and the message that
+    found it with no runner is delivered as its next turn."""
+    from omnigent.runtime import set_runner_client
+    from omnigent.server.routes import sessions as sessions_module
+
+    monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.0)
+    comm = await _connect_host(app)
+    session_id = await _unhosted_project_session(
+        client, app, db_uri, monkeypatch, config={"host_id": _HOST_ID, "workspace": _WORKSPACE}
+    )
+    set_runner_client(None)
+    forwarded: list[str] = []
+
+    def runner(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST" and request.url.path == "/v1/sessions":
+            return httpx.Response(
+                201, json={"session_init_protocol_version": 2, "terminal_ready": True}
+            )
+        if request.url.path.endswith("/events"):
+            forwarded.append(json.loads(request.content)["content"][0]["text"])
+            return httpx.Response(202, json={"queued": True})
+        return httpx.Response(200, json={})
+
+    fake_runner = httpx.AsyncClient(transport=httpx.MockTransport(runner), base_url="http://r")
+
+    async def no_runner_yet(*_: Any, **__: Any) -> None:
+        return None
+
+    async def relaunched(*_: Any, runner_id: str | None, **__: Any) -> httpx.AsyncClient:
+        assert runner_id is not None and runner_id.startswith("runner_token_")
+        return fake_runner
+
+    async def relay_ready(*_: Any, **__: Any) -> None:
+        return None
+
+    monkeypatch.setattr(sessions_module, "_get_runner_client", no_runner_yet)
+    monkeypatch.setattr(sessions_module, "_wait_for_runner_client", relaunched)
+    monkeypatch.setattr(sessions_module, "_ensure_runner_relay_ready", relay_ready)
+    launch = asyncio.create_task(_serve_one_launch(comm, launch_status="launched"))
+    try:
+        response = await _post_hello(client, session_id)
+        frame = await launch
+    finally:
+        await fake_runner.aclose()
+
+    assert response.status_code == 202, response.text
+    assert frame.workspace == _WORKSPACE
+    bound = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert bound is not None
+    assert (bound.host_id, bound.workspace) == (_HOST_ID, _WORKSPACE)
+    assert bound.runner_id is not None and bound.runner_id.startswith("runner_token_")
+    assert forwarded == ["hello"]
+
+
+@pytest.mark.parametrize("case", ["no_host_online", "persons_own_session"])
+async def test_a_message_to_a_session_that_never_ran_is_refused_with_its_reason(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    case: str,
+) -> None:
+    """With no host to start it on, or for a person's own session, which the project doesn't
+    place, the sender is told why and keeps the message; no failed turn is recorded."""
+    from omnigent.runtime import set_runner_client
+    from omnigent.server.routes.sessions import routes_events
+
+    if case == "persons_own_session":
+        comm = await _connect_host(app)
+    session_id = await _unhosted_project_session(
+        client,
+        app,
+        db_uri,
+        monkeypatch,
+        config={"host_id": _HOST_ID, "workspace": _WORKSPACE}
+        if case == "persons_own_session"
+        else {},
+        role=case != "persons_own_session",
+    )
+    set_runner_client(None)
+
+    response = await _post_hello(client, session_id)
+
+    assert response.status_code == 503, response.text
+    assert response.json()["error"] == {
+        "code": "runner_unavailable",
+        "message": routes_events._unhosted_session_message(),
+    }
+    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    assert [item for item in items if item["type"] in ("error", "message")] == []
+    unbound = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert unbound is not None and unbound.host_id is None and unbound.runner_id is None
+    if case == "persons_own_session":
+        with pytest.raises(TimeoutError):
+            await comm.receive_output(timeout=0.2)
+
+
+async def test_a_message_to_a_role_whose_project_host_is_offline_says_so(
+    client: httpx.AsyncClient,
+    app: FastAPI,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The project's saved host is offline: the sender gets the host-offline refusal."""
+    from omnigent.runtime import set_runner_client
+
+    session_id = await _unhosted_project_session(
+        client, app, db_uri, monkeypatch, config={"host_id": _HOST_ID, "workspace": _WORKSPACE}
+    )
+    set_runner_client(None)
+
+    response = await _post_hello(client, session_id)
+
+    assert response.status_code == 503, response.text
+    assert response.json()["error"] == {
+        "code": "runner_unavailable",
+        "message": _host_offline_message(),
+    }
+    items = (await client.get(f"/v1/sessions/{session_id}/items")).json()["data"]
+    assert [item for item in items if item["type"] in ("error", "message")] == []

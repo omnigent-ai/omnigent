@@ -12,14 +12,20 @@ from fastapi import Request
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.db.utils import shared_read_scope
-from omnigent.entities import Project
+from omnigent.entities import Conversation, Project
+from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
+from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_LOCAL
 from omnigent.server.role_session_modes import drop_stored_skip_modes
 from omnigent.server.routes._auth_helpers import can_access_loaded_session, require_access
 from omnigent.server.routes._session_create_validation import _authorize_host_for_workspace
-from omnigent.server.routes._workspace_validation import WorkspaceValidationError, _ask_host_stat
+from omnigent.server.routes._workspace_validation import (
+    WorkspaceValidationError,
+    _ask_host_stat,
+    validate_workspace,
+)
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore
 from omnigent.stores.project_store import ProjectStore
 from omnigent.util.uuid import normalize_uuid
@@ -253,6 +259,21 @@ async def project_session_payload(
             payload[target] = config[source]
     # Lead and role sessions never start in a mode that skips approvals.
     drop_stored_skip_modes(payload, project_id=project.id)
+    return await project_host_placement(request, project, payload)
+
+
+async def project_host_placement(
+    request: Request, project: Project, payload: dict[str, Any]
+) -> dict[str, Any]:
+    """Place *payload* where the project's sessions run: its saved host, else an online host the
+    owner runs, in the project's workspace or that host's home. A workspace already in *payload*
+    is kept.
+
+    :returns: *payload* with ``host_type``, and ``host_id`` and ``workspace`` on an outside host.
+        Neither is set when no host is online for the owner.
+    :raises OmnigentError: ``INVALID_INPUT`` when the host went offline or has no home.
+    """
+    config = project.config
     host_id = config.get("host_id")
     registry = getattr(request.app.state, "host_registry", None)
     if not host_id and registry is not None:
@@ -288,5 +309,87 @@ async def project_session_payload(
                 raise OmnigentError(
                     "Project host home is unavailable", code=ErrorCode.INVALID_INPUT
                 )
-            payload["workspace"] = home.get("canonical_path")
+            if not payload.get("workspace"):
+                payload["workspace"] = home.get("canonical_path")
     return payload
+
+
+class ProjectHostOffline(Exception):
+    """The project saves a host for its sessions, and that host is offline."""
+
+    def __init__(self, host_id: str) -> None:
+        super().__init__(host_id)
+        self.host_id = host_id
+
+
+async def place_unhosted_project_session(
+    request: Request,
+    conversation: Conversation,
+    *,
+    conversation_store: ConversationStore,
+    agent_store: AgentStore | None,
+    agent_cache: AgentCache | None,
+) -> Conversation | None:
+    """Bind a project's Lead or role session that never had a host to the project's host.
+
+    Such a session was started before anything ran it. It goes where the project's Lead is
+    placed (:func:`project_host_placement`), with its workspace checked as a launch on that host
+    checks it, so the next launch can run it there.
+
+    :returns: The bound session, or ``None`` when it isn't such a session or no host is online.
+    :raises ProjectHostOffline: When the project's saved host is offline.
+    :raises OmnigentError: ``INVALID_INPUT`` when the workspace isn't allowed on that host.
+    """
+    state = request.app.state
+    projects = getattr(state, "project_store", None)
+    if (
+        conversation.host_id is not None
+        or conversation.runner_id is not None
+        or conversation.project_id is None
+        or projects is None
+    ):
+        return None
+    project = (await asyncio.to_thread(projects.get_for_access, [conversation.project_id])).get(
+        conversation.project_id
+    )
+    if project is None or not _runs_for_project(conversation, project):
+        return None
+    registry = getattr(state, "host_registry", None)
+    saved_host = project.config.get("host_id")
+    if (
+        isinstance(saved_host, str)
+        and saved_host != "__sandbox__"
+        and registry is not None
+        and registry.get(saved_host) is None
+    ):
+        raise ProjectHostOffline(saved_host)
+    saved = conversation.workspace or project.config.get("workspace")
+    placed = await project_host_placement(request, project, {"workspace": saved} if saved else {})
+    host_id, workspace = placed.get("host_id"), placed.get("workspace")
+    if not host_id or not workspace or registry is None:
+        return None
+    from omnigent.server.routes.hosts import _resolve_agent_spec_cwd
+
+    spec_cwd = (
+        await _resolve_agent_spec_cwd(conversation, agent_store, agent_cache)
+        if agent_store is not None and agent_cache is not None
+        else None
+    )
+    try:
+        workspace = await validate_workspace(
+            host_registry=registry, host_id=host_id, workspace=workspace, spec_cwd=spec_cwd
+        )
+    except WorkspaceValidationError as exc:
+        raise OmnigentError(exc.message, code=ErrorCode.INVALID_INPUT) from exc
+    await asyncio.to_thread(
+        conversation_store.set_host_id, conversation.id, host_id, workspace, None
+    )
+    return await asyncio.to_thread(conversation_store.get_conversation, conversation.id)
+
+
+def _runs_for_project(conversation: Conversation, project: Project) -> bool:
+    """Whether *conversation* is the project's Lead or one of its roles, which the project
+    places, rather than a person's own session filed in it."""
+    return conversation.id == project.main_session_id or bool(
+        (conversation.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY)
+    )

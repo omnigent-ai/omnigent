@@ -743,6 +743,14 @@ def _client_holds_host_offline_sends(headers: Mapping[str, str]) -> bool:
     return headers.get(HOST_OFFLINE_HOLD_HEADER, "").lower() == "on"
 
 
+def _unhosted_session_message() -> str:
+    """Return the refusal text for a send to a session that has never run on a host."""
+    return (
+        "This session isn't running on a host yet, and no host is online to start it on. "
+        "Connect a host or open the session to choose one, then send the message again."
+    )
+
+
 def _host_offline_hold_message() -> str:
     """Return the refusal text for a send the client holds until the host reconnects."""
     return "The host for this session is offline. Your message will be sent when it reconnects."
@@ -3862,6 +3870,37 @@ def register_events_routes(
         relaunch_refusal_visible = False
         host_wait_started = time.monotonic()
         _host_conn: HostConnection | None = None
+        if (
+            runner_client is None
+            and conv.host_id is None
+            and body.type == "message"
+            and _is_native_terminal_session(conv)
+        ):
+            from omnigent.server.project_main_session import (
+                ProjectHostOffline,
+                place_unhosted_project_session,
+            )
+
+            # A project's Lead or role that was started but never run goes to the project's
+            # host, as the Lead is placed, so the launch below runs it and delivers this input.
+            try:
+                placed = await place_unhosted_project_session(
+                    cast(Request, request),
+                    conv,
+                    conversation_store=conversation_store,
+                    agent_store=agent_store,
+                    agent_cache=agent_cache,
+                )
+            except ProjectHostOffline as offline:
+                _refuse_offline_host_send(
+                    headers=request.headers,
+                    session_id=session_id,
+                    runner_id=None,
+                    host_id=offline.host_id,
+                    waited_s=0.0,
+                )
+            if placed is not None:
+                conv = placed
         if runner_client is None and conv.host_id is not None:
             known_exit = (
                 runner_exit_reports.get(conv.runner_id)
@@ -4162,14 +4201,27 @@ def register_events_routes(
                         "Wait for it to reconnect and send the message again.",
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
+                own_runner = (
+                    side_chat_source is not None
+                    or (conv.labels or {}).get(SIDE_CHAT_LABEL_KEY) != "1"
+                )
+                if (
+                    runner_owner.host_id is None
+                    and runner_owner.runner_id is None
+                    and runner_owner.kind != "sub_agent"
+                    and own_runner
+                    and not exit_cause
+                ):
+                    # Never run on any host, and none could be found to start it on: refuse so
+                    # the sender keeps the message, rather than record a runner that never was.
+                    raise OmnigentError(
+                        _unhosted_session_message(), code=ErrorCode.RUNNER_UNAVAILABLE
+                    )
                 if (
                     runner_owner.host_id is None
                     and runner_owner.runner_id is not None
                     and runner_owner.kind != "sub_agent"
-                    and (
-                        side_chat_source is not None
-                        or (conv.labels or {}).get(SIDE_CHAT_LABEL_KEY) != "1"
-                    )
+                    and own_runner
                     and not exit_cause
                 ):
                     # A runner bound without a host (a local terminal) can't be relaunched;
