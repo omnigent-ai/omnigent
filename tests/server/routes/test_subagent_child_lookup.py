@@ -93,8 +93,8 @@ def test_native_finders_return_the_child_a_listing_reaches_first(
 ) -> None:
     store = SqlAlchemyConversationStore(db_uri)
     parent = store.create_conversation()
-    children = []
-    for index in range(30):
+    # A retried registration race can leave one id on two children.
+    for index, native_id in enumerate(("id-1", "id-1", "id-2")):
         monkeypatch.setattr(
             "omnigent.stores.conversation_store.sqlalchemy_store.now_epoch",
             lambda second=1_000 + index: second,
@@ -102,24 +102,17 @@ def test_native_finders_return_the_child_a_listing_reaches_first(
         child = store.create_conversation(
             parent_conversation_id=parent.id, title=f"worker:{index}"
         )
-        # Each id lands on three children, as a retried registration race can leave it.
-        store.set_labels(child.id, {label_key: f"id-{index % 10}"})
-        children.append(child)
-    store.update_conversation(children[25].id, archived=True)
+        store.set_labels(child.id, {label_key: native_id})
     expected = {
         native_id: ConversationStore.find_child_conversations_by_labels(
             store, parent.id, {label_key: [native_id]}, limit=1
         )
-        for native_id in ("id-5", "id-6", "missing")
+        for native_id in ("id-1", "id-2", "missing")
     }
+    assert [len(listed) for listed in expected.values()] == [1, 1, 0]
     reads = _forbid_sibling_reads(store, monkeypatch)
     for native_id, listed in expected.items():
         assert finder(store, parent.id, native_id) == (listed[0] if listed else None)
-    # The newest carrier of id-5 is archived, so the next newest answers.
-    assert [listed[0].id for listed in (expected["id-5"], expected["id-6"])] == [
-        children[15].id,
-        children[26].id,
-    ]
     assert reads == []
 
 

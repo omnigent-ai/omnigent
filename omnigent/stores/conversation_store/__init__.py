@@ -1045,8 +1045,8 @@ class ConversationStore(ABC):
         order :meth:`list_conversations` lists the parent's children, newest
         first, so the first match is the one a full listing reaches first.
 
-        A store should answer this without reading every sibling; this default
-        pages through :meth:`list_conversations`.
+        A store may scan every child's id and labels, but should hydrate only
+        the matches; this default pages through :meth:`list_conversations`.
 
         :param parent_conversation_id: Parent conversation id, e.g.
             ``"conv_parent987"``.

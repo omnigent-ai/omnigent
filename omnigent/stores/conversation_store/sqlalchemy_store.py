@@ -313,7 +313,7 @@ _WORKSPACE_SHARER_SCAN_LIMIT = 32
 # keys asked for, each a primary-key point read.
 _CHILD_LABEL_PROBE_MAX_ROWS = 200
 
-# Matching children hydrated per get_conversations call, as one listing page did.
+# Matching children hydrated per get_conversations call, no more than a listing page.
 _CHILD_LABEL_HYDRATE_BATCH = 100
 
 # Both child-label statements read a bounded index range or primary-key points,
