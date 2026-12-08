@@ -252,6 +252,8 @@ class ErrorCode:
     ALREADY_EXISTS = "already_exists"
     CONFLICT = "conflict"
     QUEUE_FULL = "queue_full"
+    FACTORY_ROLE_AGENT_REQUIRED = "factory_role_agent_required"
+    FACTORY_ROUTER_UNAVAILABLE = "factory_router_unavailable"
     INTERNAL_ERROR = "internal_error"
     STORAGE_UNAVAILABLE = "storage_unavailable"
     STORED_CONTENT_UNREADABLE = "stored_content_unreadable"
@@ -293,6 +295,8 @@ _CODE_TO_HTTP_STATUS: dict[str, int] = {
     ErrorCode.ALREADY_EXISTS: 409,
     ErrorCode.CONFLICT: 409,
     ErrorCode.QUEUE_FULL: 409,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: 400,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: 409,
     ErrorCode.INTERNAL_ERROR: 500,
     ErrorCode.STORAGE_UNAVAILABLE: 503,
     ErrorCode.STORED_CONTENT_UNREADABLE: 500,
@@ -350,6 +354,8 @@ _CODE_TO_CATEGORY: dict[str, ErrorCategory] = {
     ErrorCode.ALREADY_EXISTS: ErrorCategory.USER,
     ErrorCode.CONFLICT: ErrorCategory.USER,
     ErrorCode.QUEUE_FULL: ErrorCategory.USER,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: ErrorCategory.USER,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorCategory.USER,
     # Our fault, raised where the site knows it is ours.
     ErrorCode.INTERNAL_ERROR: ErrorCategory.SERVER,
     ErrorCode.STORAGE_UNAVAILABLE: ErrorCategory.SERVER,
@@ -426,6 +432,8 @@ _CODE_TO_IMPACT: dict[str, ErrorImpact] = {
     ErrorCode.ALREADY_EXISTS: ErrorImpact.BENIGN,
     ErrorCode.CONFLICT: ErrorImpact.BENIGN,
     ErrorCode.QUEUE_FULL: ErrorImpact.BENIGN,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: ErrorImpact.BENIGN,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorImpact.BENIGN,
     ErrorCode.REFRESH_UNSUPPORTED: ErrorImpact.BENIGN,
     ErrorCode.LOGIN_UNSUPPORTED: ErrorImpact.BENIGN,
     ErrorCode.STALE_CURSOR: ErrorImpact.BENIGN,
@@ -456,6 +464,8 @@ _CODE_TO_PHASE: dict[str, ErrorPhase] = {
     ErrorCode.ALREADY_EXISTS: ErrorPhase.REQUEST,
     ErrorCode.CONFLICT: ErrorPhase.REQUEST,
     ErrorCode.QUEUE_FULL: ErrorPhase.REQUEST,
+    ErrorCode.FACTORY_ROLE_AGENT_REQUIRED: ErrorPhase.REQUEST,
+    ErrorCode.FACTORY_ROUTER_UNAVAILABLE: ErrorPhase.REQUEST,
     ErrorCode.WRONG_REPLICA: ErrorPhase.ROUTING,
     ErrorCode.RUNNER_UNAVAILABLE: ErrorPhase.RUNNER_LAUNCH,
     ErrorCode.HOST_OFFLINE: ErrorPhase.RUNNER_LAUNCH,

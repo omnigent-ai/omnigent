@@ -2022,3 +2022,67 @@ async def test_role_clear_and_rewind_transfer_the_active_identity_before_handoff
         assert resumed.status_code == 200, resumed.text
         assert resumed.json()["session_id"] == successor_id
         assert resumed.json()["created"] is False
+
+
+async def test_a_role_without_a_saved_agent_starts_on_the_native_default_once_a_host_connects(
+    client_for: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The role is created in the store, so no session started with it.
+    client = client_for("factory")
+    app = client._transport.app
+    created = await client.post("/v1/projects", json={"name": "First project"}, headers=HEADERS)
+    assert created.status_code == 200, created.text
+    pid = created.json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    role = app.state.factory.identities.create_identity(pid, actor_user_id=ALICE, name="Developer")
+
+    refused = await _start(client, pid, role.id)
+    assert refused.status_code == 400, refused.text
+    assert refused.json()["error"] == {
+        "code": "factory_role_agent_required",
+        "message": "Connect a host to start the Developer",
+    }
+
+    _online_host(app, monkeypatch)
+    started = await _start(client, pid, role.id)
+    assert started.status_code == 200, started.text
+    session = app.state.factory.conversation_store.get_conversation(started.json()["session_id"])
+    assert session is not None and session.agent_id == NATIVE_AGENT_ID
+    again = await _start(client, pid, role.id)
+    assert again.status_code == 200 and again.json()["session_id"] == session.id
+
+
+@pytest.mark.parametrize("placement", [{"host_type": "managed"}, {"host_id": "__sandbox__"}])
+async def test_a_sandbox_role_without_a_default_agent_requests_agent_selection(
+    client_for: Any,
+    placement: dict[str, str],
+) -> None:
+    """A sandbox role's missing default is repaired by agent selection, not host connection."""
+    from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
+
+    client = client_for("factory")
+    app = client._transport.app
+    app.state.suppressed_agent_names = frozenset(
+        native.agent_name for native in NATIVE_CODING_AGENTS
+    )
+    created = await client.post(
+        "/v1/projects",
+        json={"name": "Sandbox defaults", "config": placement},
+        headers=HEADERS,
+    )
+    assert created.status_code == 200, created.text
+    pid = created.json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    started = await _start(client, pid, "orchestrator")
+    assert started.status_code == 400, started.text
+    assert started.json()["error"] == {
+        "code": "factory_role_agent_required",
+        "message": "Choose an agent for the Lead",
+    }
+    assert app.state.factory.conversation_store.list_conversations().data == []

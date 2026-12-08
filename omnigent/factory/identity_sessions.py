@@ -19,12 +19,15 @@ from typing import Annotated, Any
 from fastapi import APIRouter, Depends, Path, Request
 
 from omnigent.db.db_models import current_workspace_id
-from omnigent.entities import Conversation
+from omnigent.entities import Agent, Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
+from omnigent.factory.agent_rules import usable_by_identities
 from omnigent.factory.identity_store import ProjectIdentity, api_identity_id
 from omnigent.factory.module import gate
 from omnigent.factory.runtime import FactoryRuntime, IdentitySessionLive
+from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.server.schemas import ProjectSessionCreateRequest
 
 _ID_MAX_CHARS = 64
@@ -50,6 +53,72 @@ def _identity_to_start(
         from_agent=caller.source_session_id is not None,
     )
     return identity, factory.live_identity_session(project, identity)
+
+
+def default_project_agent(request: Request, factory: FactoryRuntime) -> Agent | None:
+    """Choose the first registered native agent allowed by the server."""
+    suppressed = getattr(request.app.state, "suppressed_agent_names", ())
+    for native in NATIVE_CODING_AGENTS:
+        if native.agent_name in suppressed:
+            continue
+        agent = factory.agent_store.get_by_name(native.agent_name) if factory.agent_store else None
+        if agent is not None and agent.operator_authored:
+            return agent
+    return None
+
+
+def _default_agent_for(
+    request: Request,
+    factory: FactoryRuntime,
+    caller: FactoryCaller,
+    project: Any,
+    identity: ProjectIdentity,
+) -> str | None:
+    """The agent to start *identity* with when neither it nor its project saved one.
+
+    A role with a saved selection keeps it. Without one, the server's first native agent
+    runs it, once a host that could run it is online.
+
+    :raises OmnigentError: ``FACTORY_ROLE_AGENT_REQUIRED`` when no host is online or no
+        native agent is usable.
+    """
+    saved = (
+        identity.agent_id
+        or identity.session_overrides.get("agent_id")
+        or project.config.get("agent_id")
+    )
+    if saved:
+        return None
+    saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
+    sandbox = saved_host == "__sandbox__" or project.config.get("host_type") == "managed"
+    hosts = getattr(request.app.state, "host_store", None)
+    if saved_host and not sandbox and hosts is not None:
+        from omnigent.server.routes._host_launch import resolve_host_owner
+
+        resolve_host_owner(user_id=caller.user_id, host_id=saved_host, host_store=hosts)
+    online = (
+        hosts.is_online(saved_host)
+        if hosts is not None and saved_host and not sandbox
+        else hosts.owner_may_have_online_host(project.user_id or RESERVED_USER_LOCAL)
+        if hosts is not None and not sandbox
+        else False
+    )
+    if not online and not sandbox:
+        raise OmnigentError(
+            f"Connect a host to start the {identity.name}",
+            code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+        )
+    agent = default_project_agent(request, factory)
+    if agent is None:
+        raise OmnigentError(
+            f"Choose an agent for the {identity.name}",
+            code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+        )
+    if not usable_by_identities(agent, project):
+        raise OmnigentError(
+            "Choose an agent for this role", code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED
+        )
+    return agent.id
 
 
 async def start_identity_session(
@@ -92,6 +161,10 @@ async def start_identity_session(
             body = ProjectSessionCreateRequest(
                 project_id=project.id, project_identity_id=identity.id, title=identity.name
             )
+            # Set only when chosen here: an explicit agent_id would skip the project's defaults.
+            default_agent = _default_agent_for(request, factory, caller, project, identity)
+            if default_agent is not None:
+                body = body.model_copy(update={"agent_id": default_agent})
             try:
                 started = await create(
                     request, caller.user_id, body, identity_source=caller.source_session_id
