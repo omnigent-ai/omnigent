@@ -550,6 +550,21 @@ export function DiffReview<A = undefined>({
   }, []);
   useEffect(() => markRenderedContextLoads(), [contextLoadsByPath, markRenderedContextLoads]);
 
+  // A viewed file starts collapsed, until its changes differ from the ones marked.
+  const storedViewedMarks = useViewedMarks(reviewScope);
+  const viewedMarks = viewedMarksOffered ? storedViewedMarks : NO_VIEWED_MARKS;
+  const filesByPath = useMemo(() => new Map(files.map((file) => [file.path, file])), [files]);
+  const viewedPaths = useMemo(() => {
+    const viewed = new Set<string>();
+    // Only marked files are fingerprinted, so a review nobody marked hashes nothing.
+    for (const [path, mark] of viewedMarks) {
+      const file = filesByPath.get(path);
+      if (file && viewedMarkCovers(mark, viewedFingerprint(file, contents.get(path)))) {
+        viewed.add(path);
+      }
+    }
+    return viewed;
+  }, [filesByPath, contents, viewedMarks]);
   // The opened file stays listed when filters hide it, until the person changes a filter.
   const [pinnedPath, setPinnedPath] = useState(revealPath ?? null);
   const [pinnedFor, setPinnedFor] = useState(revealPath ?? null);
@@ -558,8 +573,8 @@ export function DiffReview<A = undefined>({
     setPinnedPath(revealPath ?? null);
   }
   const shownFiles = useMemo(
-    () => visibleReviewFiles(files, filters, pinnedPath ?? undefined),
-    [files, filters, pinnedPath],
+    () => visibleReviewFiles(files, filters, pinnedPath ?? undefined, viewedPaths),
+    [files, filters, pinnedPath, viewedPaths],
   );
   const shownPaths = useMemo(() => shownFiles.map((file) => file.path), [shownFiles]);
   const searchedPaths = useMemo(
@@ -585,21 +600,6 @@ export function DiffReview<A = undefined>({
   useLayoutEffect(() => {
     committedRich.current = shownRich;
   });
-  // A viewed file starts collapsed, until its changes differ from the ones marked.
-  const storedViewedMarks = useViewedMarks(reviewScope);
-  const viewedMarks = viewedMarksOffered ? storedViewedMarks : NO_VIEWED_MARKS;
-  const filesByPath = useMemo(() => new Map(files.map((file) => [file.path, file])), [files]);
-  const viewedPaths = useMemo(() => {
-    const viewed = new Set<string>();
-    // Only marked files are fingerprinted, so a review nobody marked hashes nothing.
-    for (const [path, mark] of viewedMarks) {
-      const file = filesByPath.get(path);
-      if (file && viewedMarkCovers(mark, viewedFingerprint(file, contents.get(path)))) {
-        viewed.add(path);
-      }
-    }
-    return viewed;
-  }, [filesByPath, contents, viewedMarks]);
   const sourceAnnotations = source?.annotations;
   const [previewItemCache] = useState<MarkdownPreviewItemCache>(() => new Map());
   const items = useMemo(
@@ -2288,6 +2288,13 @@ export function DiffReview<A = undefined>({
             count: generatedCount,
             setShown: (value: boolean) => dispatchFilter({ type: "setShowGeneratedFiles", value }),
           },
+          ...(viewedMarksOffered && {
+            viewedFiles: {
+              shown: filters.showViewedFiles,
+              count: viewedPaths.size,
+              setShown: (value: boolean) => dispatchFilter({ type: "setShowViewedFiles", value }),
+            },
+          }),
           languages: {
             counts,
             selected: filters.selectedLanguages,
@@ -2307,6 +2314,8 @@ export function DiffReview<A = undefined>({
       filterCommands,
       listedFiles.length,
       generatedCount,
+      viewedMarksOffered,
+      viewedPaths.size,
       ownedFiles,
       counts,
       treeShown,
