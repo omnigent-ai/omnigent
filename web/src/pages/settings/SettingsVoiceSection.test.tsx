@@ -739,4 +739,81 @@ describe("SettingsVoiceSection", () => {
       expect(savedPatches).toContainEqual({ conversation_model: "gpt-realtime-next" });
     });
   });
+
+  it("saves Live dispatch preference when live_auto_dispatch_allowed is true and disables Auto-dispatch when false", async () => {
+    const savedPatches: Record<string, unknown>[] = [];
+    const capsAllowed = {
+      ...mocks.serverInfo.voice,
+      live_auto_dispatch_allowed: true,
+    };
+    let currentSettings = { ...DEFAULT_VOICE_PREFERENCES };
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/capabilities") {
+        return { ok: true, json: async () => capsAllowed };
+      }
+      if (path === "/v1/settings/voice" && init?.method === "PUT") {
+        const patch = JSON.parse(String(init.body)) as Record<string, unknown>;
+        savedPatches.push(patch);
+        currentSettings = { ...currentSettings, ...patch };
+        return { ok: true, json: async () => currentSettings };
+      }
+      if (path === "/v1/settings/voice") {
+        return { ok: true, json: async () => currentSettings };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    const { unmount } = render(
+      <MemoryRouter initialEntries={["/settings/voice"]}>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+
+    const dispatchSelect = await screen.findByTestId("voice-conversation-live-dispatch-select");
+    expect(dispatchSelect).toHaveTextContent("Confirm before dispatch");
+    expect(screen.queryByTestId("voice-live-dispatch-policy-notice")).toBeNull();
+
+    fireEvent.keyDown(dispatchSelect, { key: "Enter" });
+    const autoOption = await screen.findByRole("option", { name: "Auto-dispatch turns" });
+    expect(autoOption).not.toHaveAttribute("aria-disabled", "true");
+    fireEvent.click(autoOption);
+
+    await waitFor(() => {
+      expect(savedPatches).toContainEqual({ conversation_live_dispatch: "auto" });
+    });
+
+    unmount();
+    resetVoicePreferencesCache();
+
+    // When server policy disallows auto-dispatch, the Auto-dispatch option is disabled with inline notice.
+    const capsDisallowed = {
+      ...mocks.serverInfo.voice,
+      live_auto_dispatch_allowed: false,
+    };
+    mocks.hostFetch.mockImplementation(async (path: string) => {
+      if (path === "/v1/voice/capabilities") {
+        return { ok: true, json: async () => capsDisallowed };
+      }
+      if (path === "/v1/settings/voice") {
+        return { ok: true, json: async () => DEFAULT_VOICE_PREFERENCES };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/settings/voice"]}>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId("voice-live-dispatch-policy-notice")).toHaveTextContent(
+      "Disabled by server policy",
+    );
+    const blockedSelect = screen.getByTestId("voice-conversation-live-dispatch-select");
+    fireEvent.keyDown(blockedSelect, { key: "Enter" });
+    const disabledAutoOption = await screen.findByRole("option", {
+      name: /Auto-dispatch turns \(Disabled by server policy\)/i,
+    });
+    expect(disabledAutoOption).toHaveAttribute("aria-disabled", "true");
+  });
 });

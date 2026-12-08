@@ -120,6 +120,24 @@ export const VOICE_CONVERSATION_TURN_MODE_ENTRY = settingsEntry({
   keywords: ["conversation", "turn", "push to talk", "manual", "silence", "pause"],
 });
 
+export const VOICE_CONVERSATION_LIVE_DISPATCH_ENTRY = settingsEntry({
+  id: "voice-conversation-live-dispatch",
+  section: "voice",
+  label: "Live dispatch",
+  description:
+    "Default dispatch policy for Live voice turns. You can also toggle per-session in the Live voice dock; !shell commands stay blocked and protected coding-session approvals still appear in the chat UI.",
+  keywords: [
+    "conversation",
+    "live",
+    "dispatch",
+    "auto-dispatch",
+    "auto dispatch",
+    "confirm",
+    "confirmation",
+    "voice",
+  ],
+});
+
 export const VOICE_CONVERSATION_PROFILE_ENTRY = settingsEntry({
   id: "voice-conversation-profile",
   section: "voice",
@@ -143,5 +161,6 @@ export const VOICE_SETTINGS = [
   VOICE_CONVERSATION_VOICE_ENTRY,
   VOICE_CONVERSATION_INSTRUCTIONS_ENTRY,
   VOICE_CONVERSATION_TURN_MODE_ENTRY,
+  VOICE_CONVERSATION_LIVE_DISPATCH_ENTRY,
   VOICE_CONVERSATION_PROFILE_ENTRY,
 ] as const;

@@ -59,15 +59,46 @@ export interface VoiceLiveSessionSnapshot {
   voice: string;
   state: string;
   sideband_connected: boolean;
+  auto_dispatch?: boolean;
   expires_in_s: number;
   transcript: VoiceLiveTranscriptEntry[];
   receipts: VoiceDelegationReceipt[];
 }
 
+export type VoiceLiveEvent =
+  | { type: "snapshot"; session: VoiceLiveSessionSnapshot }
+  | {
+      type: "transcript";
+      entry_id: string;
+      role: VoiceLiveTranscriptEntry["role"];
+      text: string;
+      final: boolean;
+      timestamp: number;
+    }
+  | {
+      type: "delegation_confirmation_required" | "delegation_receipt_updated";
+      receipt: VoiceDelegationReceipt;
+    }
+  | {
+      type: "dispatch_mode_updated";
+      auto_dispatch: boolean;
+    }
+  | {
+      type: "connection_state";
+      state: string;
+      sideband_connected?: boolean;
+    }
+  | {
+      type: "error" | "delegation_denied";
+      message?: string;
+      reason?: string;
+    };
+
 export interface VoiceLiveCallbacks {
   onSnapshot?: (snapshot: VoiceLiveSessionSnapshot) => void;
   onTranscript?: (entry: VoiceLiveTranscriptEntry) => void;
   onReceipt?: (receipt: VoiceDelegationReceipt) => void;
+  onDispatchModeChange?: (autoDispatch: boolean) => void;
   onConnectionState?: (state: { state: string; sideband_connected?: boolean }) => void;
   onAudioBlocked?: (blocked: boolean) => void;
   onError?: (message: string) => void;
@@ -79,11 +110,14 @@ export interface StartVoiceLiveOptions {
   voice?: string | null;
   profile?: string | null;
   instructions?: string | null;
+  autoDispatch?: boolean;
   audioElement?: HTMLAudioElement | null;
   onSession?: (client: VoiceLiveClient) => void;
   signal?: AbortSignal;
   callbacks?: VoiceLiveCallbacks;
 }
+
+export type VoiceLiveStartOptions = StartVoiceLiveOptions;
 
 export class VoiceLiveHttpError extends Error {
   readonly status: number;
@@ -176,6 +210,9 @@ export class VoiceLiveClient {
   private readonly path: string;
   private readonly routingKey: string | null | undefined;
   private readonly config: VoiceLiveSessionConfig;
+  private autoDispatch: boolean;
+  private snapshot: VoiceLiveSessionSnapshot | null;
+  private activeCallbacks: VoiceLiveCallbacks | null = null;
   private transport: AbortController | null = null;
   private mediaStream: MediaStream | null = null;
   private dataChannel: RTCDataChannel | null = null;
@@ -187,15 +224,27 @@ export class VoiceLiveClient {
     id: string,
     routingKey: string | null | undefined,
     config: VoiceLiveSessionConfig,
+    autoDispatch: boolean,
+    snapshot: VoiceLiveSessionSnapshot,
   ) {
     this.voiceSessionId = id;
     this.path = `/v1/voice/sessions/${encodeURIComponent(id)}`;
     this.routingKey = routingKey;
     this.config = config;
+    this.autoDispatch = autoDispatch;
+    this.snapshot = snapshot;
   }
 
   get isEnded(): boolean {
     return this.ended;
+  }
+
+  get isAutoDispatch(): boolean {
+    return this.autoDispatch;
+  }
+
+  get currentSnapshot(): VoiceLiveSessionSnapshot | null {
+    return this.snapshot;
   }
 
   matchesOptions(
@@ -236,6 +285,7 @@ export class VoiceLiveClient {
         profile: options.profile,
         model: options.model,
         voice: options.voice,
+        auto_dispatch: Boolean(options.autoDispatch),
         ...(options.instructions ? { instructions: options.instructions } : {}),
       }),
     });
@@ -246,10 +296,16 @@ export class VoiceLiveClient {
       );
     }
     const snapshot = (await created.json()) as VoiceLiveSessionSnapshot;
+    const initialAutoDispatch =
+      typeof snapshot.auto_dispatch === "boolean"
+        ? snapshot.auto_dispatch
+        : Boolean(options.autoDispatch);
     const client = new VoiceLiveClient(
       snapshot.voice_session_id,
       routingKey,
       normalizeConfig(options),
+      initialAutoDispatch,
+      snapshot,
     );
     if (options.signal?.aborted) {
       await client.close();
@@ -271,6 +327,7 @@ export class VoiceLiveClient {
     if (this.ended || this.transport) throw new Error("Voice session is unavailable.");
     const transport = new AbortController();
     this.transport = transport;
+    this.activeCallbacks = callbacks ?? null;
     let ws: WebSocket | undefined;
     let pc: RTCPeerConnection | undefined;
     let audio: HTMLAudioElement | undefined = audioElement ?? undefined;
@@ -298,6 +355,7 @@ export class VoiceLiveClient {
         clearIceGraceTimer();
         signal?.removeEventListener("abort", abort);
         this.transport = null;
+        this.activeCallbacks = null;
         this.mediaStream?.getTracks().forEach((track) => track.stop());
         this.mediaStream = null;
         this.dataChannel = null;
@@ -369,6 +427,10 @@ export class VoiceLiveClient {
           }
           if (frame.type === "snapshot") {
             const snapshot = frame.session as VoiceLiveSessionSnapshot;
+            this.snapshot = snapshot;
+            if (typeof snapshot.auto_dispatch === "boolean") {
+              this.autoDispatch = snapshot.auto_dispatch;
+            }
             clearTimeout(snapshotTimer);
             snapshotTimer = undefined;
             clearTimeout(deadline);
@@ -392,6 +454,13 @@ export class VoiceLiveClient {
             frame.type === "delegation_receipt_updated"
           ) {
             callbacks?.onReceipt?.(frame.receipt as VoiceDelegationReceipt);
+          } else if (frame.type === "dispatch_mode_updated") {
+            const autoDispatch = frame.auto_dispatch === true;
+            this.autoDispatch = autoDispatch;
+            if (this.snapshot) {
+              this.snapshot = { ...this.snapshot, auto_dispatch: autoDispatch };
+            }
+            callbacks?.onDispatchModeChange?.(autoDispatch);
           } else if (frame.type === "connection_state") {
             if (frame.sideband_connected === false) drop();
             else
@@ -566,6 +635,29 @@ export class VoiceLiveClient {
       this.dataChannel.send(JSON.stringify({ type: "response.cancel" }));
       this.dataChannel.send(JSON.stringify({ type: "output_audio_buffer.clear" }));
     }
+  }
+
+  /** Update per-session auto-dispatch mode mid-session without tearing down WebRTC. */
+  async setAutoDispatch(autoDispatch: boolean): Promise<VoiceLiveSessionSnapshot> {
+    const res = await authenticatedFetch(this.path, {
+      method: "PATCH",
+      headers: { "Content-Type": "application/json" },
+      pinnedRoutingKey: this.routingKey,
+      body: JSON.stringify({ auto_dispatch: autoDispatch }),
+    });
+    if (!res.ok) {
+      throw new VoiceLiveHttpError(
+        res.status,
+        await parseErrorDetail(res, `Could not update dispatch mode (${res.status}).`),
+      );
+    }
+    const snapshot = (await res.json()) as VoiceLiveSessionSnapshot;
+    const nextAuto =
+      typeof snapshot.auto_dispatch === "boolean" ? snapshot.auto_dispatch : autoDispatch;
+    this.autoDispatch = nextAuto;
+    this.snapshot = { ...snapshot, auto_dispatch: nextAuto };
+    this.activeCallbacks?.onDispatchModeChange?.(nextAuto);
+    return this.snapshot;
   }
 
   /** Explicitly confirm a pending delegation receipt so the server dispatches the turn. */

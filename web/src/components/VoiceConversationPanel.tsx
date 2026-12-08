@@ -6,6 +6,7 @@ import { Button } from "@/components/ui/button";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { resumeReadAloud, stopReadAloud, useReadAloudState } from "@/lib/readAloud";
 import {
+  formatConversationFooterSummary,
   resolveEffectiveConversation,
   resolveEffectiveStt,
   useLiveVoiceCapabilities,
@@ -81,6 +82,7 @@ export function VoiceConversationPanel({
     mode,
     serverDictationAvailable,
   );
+  const footerSummary = formatConversationFooterSummary(effectiveConv);
 
   const cascaded = useCascadedVoiceTurn({
     sessionId,
@@ -233,7 +235,11 @@ export function VoiceConversationPanel({
               liveMuted={live.liveMuted}
               liveAudioBlocked={live.liveAudioBlocked}
               sidebandConnected={live.sidebandConnected}
+              liveAutoDispatchAllowed={live.liveAutoDispatchAllowed}
+              liveAutoDispatch={live.liveAutoDispatch}
+              liveAutoDispatchPending={live.liveAutoDispatchPending}
               onConnect={() => void live.startLiveConnection()}
+              onToggleAutoDispatch={() => void live.toggleLiveAutoDispatch()}
               onToggleMute={live.toggleMute}
               onEnableAudio={live.resumeLiveAudio}
               onInterruptPlayback={live.interruptLivePlayback}
@@ -305,10 +311,9 @@ export function VoiceConversationPanel({
       <p
         className="mt-1.5 truncate text-[10.5px] text-muted-foreground/80"
         data-testid="voice-privacy-notice"
-        title={`${effectiveConv.label} · Destination: ${effectiveConv.dataDestination}. Ending or muting voice never stops running agent tasks.`}
+        title={`${footerSummary}. Ending or muting voice never stops running agent tasks.`}
       >
-        {effectiveConv.label} · {effectiveConv.dataDestination} · Ending voice never stops agent
-        tasks
+        {footerSummary} · Ending voice never stops agent tasks
       </p>
     </div>
   );

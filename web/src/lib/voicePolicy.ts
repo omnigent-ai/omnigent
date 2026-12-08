@@ -12,6 +12,7 @@ import type { DictationStartOptions } from "./dictation";
 
 export type VoiceConversationMode = "cascaded" | "live";
 export type VoiceConversationTurnMode = "manual" | "silence";
+export type VoiceLiveDispatchMode = "confirm" | "auto";
 
 export const MAX_CONVERSATION_INSTRUCTIONS_CHARS = 500;
 
@@ -53,8 +54,11 @@ export interface VoicePreferences {
   conversation_voice: string | null;
   conversation_instructions: string | null;
   conversation_turn_mode: VoiceConversationTurnMode;
+  conversation_live_dispatch: VoiceLiveDispatchMode;
   cloud_opt_in: boolean;
 }
+
+export type VoicePreferencesPatch = Partial<VoicePreferences>;
 
 export const DEFAULT_VOICE_PREFERENCES: VoicePreferences = {
   stt_profile: "local",
@@ -73,6 +77,7 @@ export const DEFAULT_VOICE_PREFERENCES: VoicePreferences = {
   conversation_voice: null,
   conversation_instructions: null,
   conversation_turn_mode: "manual",
+  conversation_live_dispatch: "confirm",
   cloud_opt_in: false,
 };
 
@@ -163,6 +168,8 @@ export function normalizeVoicePreferences(raw: unknown): VoicePreferences {
   );
   const conversation_turn_mode: VoiceConversationTurnMode =
     obj.conversation_turn_mode === "silence" ? "silence" : "manual";
+  const conversation_live_dispatch: VoiceLiveDispatchMode =
+    obj.conversation_live_dispatch === "auto" ? "auto" : "confirm";
   const cloud_opt_in = obj.cloud_opt_in === true;
 
   return {
@@ -188,6 +195,7 @@ export function normalizeVoicePreferences(raw: unknown): VoicePreferences {
     conversation_voice,
     conversation_instructions,
     conversation_turn_mode,
+    conversation_live_dispatch,
     cloud_opt_in,
   };
 }
@@ -582,4 +590,39 @@ export function resolveEffectiveConversation(
     label: descriptor?.label ?? fallbackLabel,
     dataDestination: descriptor?.data_destination ?? fallbackDestination,
   };
+}
+
+/** Whether server policy permits opt-in Live voice auto-dispatch. */
+export function resolveLiveAutoDispatchAllowed(caps: VoiceCapabilities | null): boolean {
+  return Boolean(caps?.live_auto_dispatch_allowed);
+}
+
+/**
+ * Build a concise, non-redundant provider/destination summary for the Voice
+ * Conversation dock footer. Avoids duplicating the provider name when the
+ * advertised destination already includes it.
+ */
+export function formatConversationFooterSummary(
+  conv: Pick<EffectiveConversationSelection, "mode" | "label" | "dataDestination">,
+): string {
+  const label = conv.label.trim();
+  const destination = conv.dataDestination.trim();
+  if (!destination) return label;
+  if (!label) return destination;
+
+  const normLabel = label.toLowerCase();
+  const normDest = destination.toLowerCase();
+  const baseLabel = normLabel.replace(/\s*\([^)]*\)\s*/g, " ").trim();
+
+  if (
+    normDest === normLabel ||
+    normDest.includes(normLabel) ||
+    (baseLabel.length > 0 && normDest.includes(baseLabel))
+  ) {
+    return destination;
+  }
+  if (normLabel.includes(normDest)) {
+    return label;
+  }
+  return `${label} · ${destination}`;
 }

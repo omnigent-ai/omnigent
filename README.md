@@ -643,9 +643,15 @@ session and data destination shown in the dock.
   of **Live voice style instructions** under **Settings → Voice** to tune
   spoken tone, brevity, or vocabulary (they never override tool or approval
   rules and are disabled on named server profiles).
-  When the voice assistant proposes work, review the full instruction and
-  choose **Confirm & dispatch** or **Cancel**.
-  Protected actions still require approval in the coding session.
+  By default (`conversation_live_dispatch: "confirm"`), when the voice assistant
+  proposes work, review the full instruction and choose **Confirm & dispatch**
+  or **Cancel**. When server policy allows it (`voice.allow_live_auto_dispatch`
+  or `OMNIGENT_VOICE_ALLOW_LIVE_AUTO_DISPATCH`, allowed by default on local
+  single-user servers and disabled by default on shared servers), you can opt
+  in to automatic dispatch (`"auto"`) in **Settings → Voice** or toggle it
+  mid-session from the Live dock (`PATCH /v1/voice/sessions/{id}`). Direct
+  `!shell` input stays blocked through voice, and protected coding-session
+  actions still require visual approval in the chat UI.
 
 Use **Stop playback** to silence the reply or **End conversation** to close
 the dock. Both leave the coding turn running. Choose **Interrupt agent** to stop it.

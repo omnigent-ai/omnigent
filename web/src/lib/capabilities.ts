@@ -169,6 +169,7 @@ export interface VoiceCapabilities {
   enabled: boolean;
   allow_cloud: boolean;
   custom_cloud_allowed: boolean;
+  live_auto_dispatch_allowed?: boolean;
   default_profile: string;
   default_dictation_engine: string;
   profiles: VoiceProfileCapability[];
@@ -1049,6 +1050,7 @@ export function parseVoiceCapabilities(raw: unknown): VoiceCapabilities | null {
     enabled: data.enabled !== false,
     allow_cloud: data.allow_cloud === true,
     custom_cloud_allowed: data.custom_cloud_allowed === true,
+    live_auto_dispatch_allowed: data.live_auto_dispatch_allowed === true,
     default_profile: typeof data.default_profile === "string" ? data.default_profile : "local",
     default_dictation_engine:
       typeof data.default_dictation_engine === "string" ? data.default_dictation_engine : "sherpa",

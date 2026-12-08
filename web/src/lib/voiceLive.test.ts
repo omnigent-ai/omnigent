@@ -413,4 +413,121 @@ describe("VoiceLiveClient", () => {
 
     await client.close();
   });
+
+  it("sends auto_dispatch on start, updates mid-session via PATCH, and handles dispatch_mode_updated WS events", async () => {
+    const snapshot = {
+      voice_session_id: "voice_auto",
+      target_session_id: "chat",
+      provider: "openai-live",
+      model: "gpt-realtime",
+      voice: "coral",
+      state: "active",
+      sideband_connected: true,
+      auto_dispatch: true,
+      expires_in_s: 600,
+      transcript: [],
+      receipts: [],
+    };
+    const updatedSnapshot = { ...snapshot, auto_dispatch: false };
+
+    vi.mocked(authenticatedFetch)
+      .mockResolvedValueOnce(Response.json(snapshot))
+      .mockResolvedValueOnce(
+        Response.json({ sideband_connected: true, sdp_answer: "v=0\r\nanswer" }),
+      )
+      .mockResolvedValueOnce(Response.json(updatedSnapshot))
+      .mockResolvedValueOnce(
+        Response.json({ error: { message: "Auto-dispatch disabled by policy" } }, { status: 403 }),
+      )
+      .mockResolvedValueOnce(new Response(null, { status: 204 }));
+
+    const stop = vi.fn();
+    vi.stubGlobal("navigator", {
+      mediaDevices: {
+        getUserMedia: vi.fn(async () => ({
+          getTracks: () => [{ stop }],
+          getAudioTracks: () => [],
+        })),
+      },
+    });
+    const fakePeer = makeFakePeer();
+    vi.stubGlobal(
+      "RTCPeerConnection",
+      vi.fn(function () {
+        return fakePeer;
+      }),
+    );
+    let socket!: { onmessage?: (event: { data: string }) => void };
+    stubWebSocket((ws) => {
+      socket = ws;
+      queueMicrotask(() =>
+        ws.onmessage?.({ data: JSON.stringify({ type: "snapshot", session: snapshot }) }),
+      );
+    });
+
+    const onDispatchModeChange = vi.fn();
+    const client = await VoiceLiveClient.start({
+      targetSessionId: "chat",
+      model: "gpt-realtime",
+      voice: "coral",
+      autoDispatch: true,
+      callbacks: { onDispatchModeChange },
+    });
+
+    // POST /v1/voice/sessions includes auto_dispatch: true
+    expect(authenticatedFetch).toHaveBeenNthCalledWith(
+      1,
+      "/v1/voice/sessions",
+      expect.objectContaining({
+        method: "POST",
+        body: expect.stringContaining('"auto_dispatch":true'),
+      }),
+    );
+    expect(client.isAutoDispatch).toBe(true);
+
+    // Toggling autoDispatch does not invalidate matchesOptions
+    expect(
+      client.matchesOptions({
+        targetSessionId: "chat",
+        model: "gpt-realtime",
+        voice: "coral",
+        profile: null,
+        instructions: null,
+      }),
+    ).toBe(true);
+
+    // Mid-session PATCH updates state cleanly without closing WebRTC
+    const patched = await client.setAutoDispatch(false);
+    expect(authenticatedFetch).toHaveBeenNthCalledWith(
+      3,
+      "/v1/voice/sessions/voice_auto",
+      expect.objectContaining({
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        pinnedRoutingKey: undefined,
+        body: JSON.stringify({ auto_dispatch: false }),
+      }),
+    );
+    expect(patched.auto_dispatch).toBe(false);
+    expect(client.isAutoDispatch).toBe(false);
+    expect(client.currentSnapshot?.auto_dispatch).toBe(false);
+    expect(onDispatchModeChange).toHaveBeenCalledWith(false);
+    expect(stop).not.toHaveBeenCalled();
+
+    // Non-OK PATCH throws VoiceLiveHttpError and leaves internal state unchanged
+    const patchErr = await client.setAutoDispatch(true).catch((err) => err as unknown);
+    expect(patchErr).toBeInstanceOf(VoiceLiveHttpError);
+    expect((patchErr as VoiceLiveHttpError).status).toBe(403);
+    expect(client.isAutoDispatch).toBe(false);
+
+    // Server-pushed WS dispatch_mode_updated updates snapshot and listener
+    socket.onmessage?.({
+      data: JSON.stringify({ type: "dispatch_mode_updated", auto_dispatch: true }),
+    });
+    expect(client.isAutoDispatch).toBe(true);
+    expect(client.currentSnapshot?.auto_dispatch).toBe(true);
+    expect(onDispatchModeChange).toHaveBeenLastCalledWith(true);
+
+    await client.close();
+  });
 });

@@ -1298,3 +1298,75 @@ def test_voice_settings_validates_conversation_profile_modes_and_model_id(
         )
         assert sess.status_code == 201
         assert sess.json()["voice"] == "ash"
+
+
+def test_live_auto_dispatch_policy_defaults_overrides_capabilities_and_settings(
+    voice_store: UserSettingsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """live_auto_dispatch_allowed defaults by mode, honors YAML/env overrides, and advertises."""
+    from omnigent.server.voice import ALLOW_LIVE_AUTO_DISPATCH_ENV, voice_capabilities
+
+    monkeypatch.delenv(ALLOW_LIVE_AUTO_DISPATCH_ENV, raising=False)
+
+    # Defaults: True on single-user, False on multi-user.
+    default_cfg = load_voice_config()
+    assert default_cfg.allow_live_auto_dispatch is None
+    assert default_cfg.live_auto_dispatch_allowed(single_user=True) is True
+    assert default_cfg.live_auto_dispatch_allowed(single_user=False) is False
+    assert voice_capabilities(single_user=True)["live_auto_dispatch_allowed"] is True
+    assert voice_capabilities(single_user=False)["live_auto_dispatch_allowed"] is False
+
+    # Explicit YAML override beats mode default in both directions.
+    yaml_enabled = load_voice_config({"voice": {"allow_live_auto_dispatch": True}})
+    assert yaml_enabled.allow_live_auto_dispatch is True
+    assert yaml_enabled.live_auto_dispatch_allowed(single_user=False) is True
+    assert yaml_enabled.live_auto_dispatch_allowed(single_user=True) is True
+
+    yaml_disabled = load_voice_config({"voice": {"allow_live_auto_dispatch": False}})
+    assert yaml_disabled.allow_live_auto_dispatch is False
+    assert yaml_disabled.live_auto_dispatch_allowed(single_user=True) is False
+    assert yaml_disabled.live_auto_dispatch_allowed(single_user=False) is False
+
+    # Env var overrides YAML.
+    monkeypatch.setenv(ALLOW_LIVE_AUTO_DISPATCH_ENV, "1")
+    env_enabled = load_voice_config({"voice": {"allow_live_auto_dispatch": False}})
+    assert env_enabled.live_auto_dispatch_allowed(single_user=False) is True
+
+    monkeypatch.setenv(ALLOW_LIVE_AUTO_DISPATCH_ENV, "0")
+    env_disabled = load_voice_config({"voice": {"allow_live_auto_dispatch": True}})
+    assert env_disabled.live_auto_dispatch_allowed(single_user=True) is False
+    monkeypatch.delenv(ALLOW_LIVE_AUTO_DISPATCH_ENV, raising=False)
+
+    # Capabilities endpoint and settings round-trip for conversation_live_dispatch.
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    app = FastAPI()
+    app.include_router(
+        create_voice_router(
+            auth_provider=None,
+            user_settings_store=voice_store,
+            server_config={"voice": {"allow_cloud": True}},
+        ),
+        prefix="/v1",
+    )
+    with TestClient(app) as tc:
+        caps = tc.get("/v1/voice/capabilities")
+        assert caps.status_code == 200
+        assert caps.json()["live_auto_dispatch_allowed"] is True
+
+        initial = tc.get("/v1/settings/voice")
+        assert initial.status_code == 200
+        assert initial.json()["conversation_live_dispatch"] == "confirm"
+
+        invalid_dispatch = tc.put(
+            "/v1/settings/voice", json={"conversation_live_dispatch": "invalid"}
+        )
+        assert invalid_dispatch.status_code == 422
+
+        auto = tc.put("/v1/settings/voice", json={"conversation_live_dispatch": "auto"})
+        assert auto.status_code == 200
+        assert auto.json()["conversation_live_dispatch"] == "auto"
+        assert tc.get("/v1/settings/voice").json()["conversation_live_dispatch"] == "auto"
+
+        reset = tc.put("/v1/settings/voice", json={"conversation_live_dispatch": None})
+        assert reset.status_code == 200
+        assert reset.json()["conversation_live_dispatch"] == "confirm"

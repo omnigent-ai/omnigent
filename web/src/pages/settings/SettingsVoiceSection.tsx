@@ -351,6 +351,7 @@ function VoiceSettings({ scope }: { scope: string }) {
       <div className="mt-6">
         <VoiceConversationSection
           prefs={prefs}
+          caps={caps}
           liveDescriptor={liveDescriptor}
           liveProfiles={liveProfiles}
           customCloudAllowed={customCloudAllowed}

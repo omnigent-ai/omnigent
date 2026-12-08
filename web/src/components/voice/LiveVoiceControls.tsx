@@ -7,7 +7,9 @@ import {
   MicIcon,
   MicOffIcon,
   PlayIcon,
+  ShieldCheckIcon,
   VolumeXIcon,
+  ZapIcon,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { VoiceLiveTranscriptEntry } from "@/lib/voiceLive";
@@ -20,7 +22,11 @@ export interface LiveVoiceControlsProps {
   liveMuted: boolean;
   liveAudioBlocked: boolean;
   sidebandConnected: boolean;
+  liveAutoDispatchAllowed: boolean;
+  liveAutoDispatch: boolean;
+  liveAutoDispatchPending: boolean;
   onConnect: () => void;
+  onToggleAutoDispatch: () => void;
   onToggleMute: () => void;
   onEnableAudio: () => void;
   onInterruptPlayback: () => void;
@@ -32,7 +38,11 @@ export function LiveVoiceControls({
   liveMuted,
   liveAudioBlocked,
   sidebandConnected,
+  liveAutoDispatchAllowed,
+  liveAutoDispatch,
+  liveAutoDispatchPending,
   onConnect,
+  onToggleAutoDispatch,
   onToggleMute,
   onEnableAudio,
   onInterruptPlayback,
@@ -106,6 +116,37 @@ export function LiveVoiceControls({
             {liveMuted ? "Muted" : sidebandConnected ? "Live" : "Connected"}
           </span>
         </>
+      )}
+      {liveAutoDispatchAllowed && (
+        <Button
+          type="button"
+          size="sm"
+          variant={liveAutoDispatch ? "secondary" : "outline"}
+          disabled={liveAutoDispatchPending || liveState === "connecting" || !inputReady}
+          aria-pressed={liveAutoDispatch}
+          onClick={onToggleAutoDispatch}
+          data-testid="voice-live-dispatch-toggle"
+          title={
+            liveAutoDispatch
+              ? "Auto-dispatch ON: sends voice turns directly without a confirmation card. Direct !shell commands stay blocked and Omnigent approval prompts still require visual approval."
+              : "Confirm turns ON: shows a confirmation card before dispatching each voice turn. Enable Auto-dispatch to send turns directly (!shell stays blocked and Omnigent approval prompts still require visual approval)."
+          }
+          className={cn(
+            "h-7 px-2 text-xs",
+            liveAutoDispatch
+              ? "border border-amber-500/40 bg-amber-500/10 text-amber-800 hover:bg-amber-500/20 dark:text-amber-300"
+              : "text-muted-foreground hover:text-foreground",
+          )}
+        >
+          {liveAutoDispatchPending ? (
+            <Loader2Icon className="mr-1 size-3 animate-spin" />
+          ) : liveAutoDispatch ? (
+            <ZapIcon className="mr-1 size-3" />
+          ) : (
+            <ShieldCheckIcon className="mr-1 size-3" />
+          )}
+          {liveAutoDispatch ? "Auto-dispatch" : "Confirm turns"}
+        </Button>
       )}
     </div>
   );

@@ -11,7 +11,11 @@ import {
   type VoiceDelegationReceipt,
   type VoiceLiveTranscriptEntry,
 } from "@/lib/voiceLive";
-import { resolveEffectiveConversation, type VoicePreferences } from "@/lib/voicePreferences";
+import {
+  resolveEffectiveConversation,
+  resolveLiveAutoDispatchAllowed,
+  type VoicePreferences,
+} from "@/lib/voicePreferences";
 
 export type LiveConnectionPhase = "idle" | "connecting" | "active" | "error";
 
@@ -43,6 +47,21 @@ export function useLiveVoiceSession({
   const [liveCaptions, setLiveCaptions] = useState<VoiceLiveTranscriptEntry[]>([]);
   const [receipts, setReceipts] = useState<VoiceDelegationReceipt[]>([]);
   const [receiptBusyId, setReceiptBusyId] = useState<string | null>(null);
+  const [autoDispatchOverride, setAutoDispatchOverride] = useState<{
+    scopeKey: string;
+    value: boolean;
+  } | null>(null);
+  const [liveAutoDispatchPending, setLiveAutoDispatchPending] = useState(false);
+
+  const sessionScopeKey = `${sessionId}\0${voiceScope}`;
+  const liveAutoDispatchAllowed = resolveLiveAutoDispatchAllowed(voiceCaps);
+  const defaultAutoDispatch =
+    liveAutoDispatchAllowed && voicePrefs.conversation_live_dispatch === "auto";
+  const scopedAutoDispatchOverride =
+    autoDispatchOverride?.scopeKey === sessionScopeKey ? autoDispatchOverride.value : null;
+  const liveAutoDispatch = liveAutoDispatchAllowed
+    ? (scopedAutoDispatchOverride ?? defaultAutoDispatch)
+    : false;
 
   const liveClientRef = useRef<VoiceLiveClient | null>(null);
   const connectAbortRef = useRef<AbortController | null>(null);
@@ -80,6 +99,8 @@ export function useLiveVoiceSession({
     setLiveState("connecting");
     const controller = new AbortController();
     connectAbortRef.current = controller;
+    const desiredAutoDispatch = liveAutoDispatch;
+    const hadPreConnectOverride = scopedAutoDispatchOverride !== null;
     try {
       const options: StartVoiceLiveOptions = {
         targetSessionId: sessionId,
@@ -87,6 +108,7 @@ export function useLiveVoiceSession({
         voice: liveSelection.voice,
         profile: liveSelection.profile,
         instructions: liveSelection.instructions,
+        autoDispatch: desiredAutoDispatch,
         audioElement: audioRef.current,
         onSession: (client) => {
           liveClientRef.current = client;
@@ -97,6 +119,12 @@ export function useLiveVoiceSession({
             setSidebandConnected(snap.sideband_connected);
             setLiveCaptions(snap.transcript);
             setReceipts(snap.receipts);
+            if (typeof snap.auto_dispatch === "boolean") {
+              setAutoDispatchOverride({
+                scopeKey: sessionScopeKey,
+                value: snap.auto_dispatch,
+              });
+            }
           },
           onTranscript: (entry) => {
             setLiveCaptions((prev) => {
@@ -119,6 +147,9 @@ export function useLiveVoiceSession({
               }
               return [receipt, ...prev];
             });
+          },
+          onDispatchModeChange: (autoDispatch) => {
+            setAutoDispatchOverride({ scopeKey: sessionScopeKey, value: autoDispatch });
           },
           onConnectionState: (st) => {
             if (typeof st.sideband_connected === "boolean") {
@@ -154,8 +185,10 @@ export function useLiveVoiceSession({
       }
 
       if (client) {
+        let reusedExisting = false;
         try {
           await client.connect(options);
+          reusedExisting = true;
         } catch (reconnectErr) {
           if (controller.signal.aborted || !isStaleVoiceSessionError(reconnectErr)) {
             throw reconnectErr;
@@ -164,6 +197,29 @@ export function useLiveVoiceSession({
           liveClientRef.current = null;
           await client.close().catch(() => {});
           client = await VoiceLiveClient.start(options);
+        }
+        if (
+          reusedExisting &&
+          !controller.signal.aborted &&
+          hadPreConnectOverride &&
+          typeof client.setAutoDispatch === "function" &&
+          client.isAutoDispatch !== desiredAutoDispatch
+        ) {
+          try {
+            const updated = await client.setAutoDispatch(desiredAutoDispatch);
+            setAutoDispatchOverride({
+              scopeKey: sessionScopeKey,
+              value:
+                typeof updated.auto_dispatch === "boolean"
+                  ? updated.auto_dispatch
+                  : desiredAutoDispatch,
+            });
+          } catch (syncErr) {
+            const msg =
+              syncErr instanceof Error ? syncErr.message : "Could not update live dispatch mode.";
+            onError(msg);
+            showToast(msg);
+          }
         }
       } else {
         client = await VoiceLiveClient.start(options);
@@ -195,12 +251,49 @@ export function useLiveVoiceSession({
   }, [
     audioRef,
     inputReady,
+    liveAutoDispatch,
     liveState,
     onBeforeMicStart,
     onError,
+    scopedAutoDispatchOverride,
     sessionId,
+    sessionScopeKey,
     voiceCaps,
     voicePrefs,
+  ]);
+
+  const toggleLiveAutoDispatch = useCallback(async () => {
+    if (!liveAutoDispatchAllowed || liveAutoDispatchPending || liveState === "connecting") return;
+    const previous = liveAutoDispatch;
+    const next = !previous;
+    const client = liveClientRef.current;
+    if (liveState === "active" && client && !client.isEnded) {
+      setLiveAutoDispatchPending(true);
+      setAutoDispatchOverride({ scopeKey: sessionScopeKey, value: next });
+      try {
+        const updated = await client.setAutoDispatch(next);
+        setAutoDispatchOverride({
+          scopeKey: sessionScopeKey,
+          value: typeof updated.auto_dispatch === "boolean" ? updated.auto_dispatch : next,
+        });
+      } catch (err) {
+        setAutoDispatchOverride({ scopeKey: sessionScopeKey, value: previous });
+        const msg = err instanceof Error ? err.message : "Could not update live dispatch mode.";
+        onError(msg);
+        showToast(msg);
+      } finally {
+        setLiveAutoDispatchPending(false);
+      }
+      return;
+    }
+    setAutoDispatchOverride({ scopeKey: sessionScopeKey, value: next });
+  }, [
+    liveAutoDispatch,
+    liveAutoDispatchAllowed,
+    liveAutoDispatchPending,
+    liveState,
+    onError,
+    sessionScopeKey,
   ]);
 
   const toggleMute = useCallback(() => {
@@ -272,9 +365,13 @@ export function useLiveVoiceSession({
     liveCaptions,
     receipts,
     receiptBusyId,
+    liveAutoDispatchAllowed,
+    liveAutoDispatch,
+    liveAutoDispatchPending,
     startLiveConnection,
     stopLiveConnection,
     abortPendingConnect,
+    toggleLiveAutoDispatch,
     toggleMute,
     resumeLiveAudio,
     interruptLivePlayback,
