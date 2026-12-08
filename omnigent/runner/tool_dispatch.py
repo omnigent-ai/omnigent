@@ -1877,6 +1877,7 @@ async def _send_to_in_flight_child(
     title: str,
     child_display_title: str,
     wrapper_label: str | None,
+    side_chat: bool,
     created_by: str | None = None,
 ) -> str:
     """Steer a message into a sub-agent whose turn is already in flight.
@@ -1927,6 +1928,7 @@ async def _send_to_in_flight_child(
     :param title: Sub-agent instance title, echoed in the handle.
     :param child_display_title: Display title for the fan-out registration.
     :param wrapper_label: Optional child ``omnigent.wrapper`` label.
+    :param side_chat: Whether the child is a Codex ``/side`` chat.
     :param created_by: Human actor that sent the nudge, if known.
     :returns: A JSON handle on success; a descriptive error string otherwise.
     """
@@ -1977,6 +1979,7 @@ async def _send_to_in_flight_child(
                 agent=agent,
                 title=title,
                 wrapper_label=wrapper_label,
+                side_chat=side_chat,
                 created_by=created_by,
                 work_id=work_id,
             )
@@ -2904,6 +2907,7 @@ async def _execute_subagent_tool(
     assert not isinstance(existing, str)
     created_child = False
     child_wrapper_label: str | None = None
+    child_side_chat = False
     work_id = _subagent_work.new_subagent_work_id()
     if existing is not None:
         child_session_id = existing.get("id")
@@ -2947,6 +2951,7 @@ async def _execute_subagent_tool(
                 "fresh session with the requested budget."
             )
         child_wrapper_label = _session_wrapper_label(existing)
+        child_side_chat = _subagent_work.side_chat_from_labels(existing.get("labels"))
         existing_work = _subagent_work.get_subagent_work(child_session_id)
         if existing_work is not None and existing_work.status == "launching":
             # The child's turn hasn't started streaming yet, so there is no
@@ -2980,6 +2985,7 @@ async def _execute_subagent_tool(
                 title=str(session_name),
                 child_display_title=f"{sub_agent_name}:{session_name}",
                 wrapper_label=child_wrapper_label,
+                side_chat=child_side_chat,
                 created_by=dispatch_created_by,
             )
     else:
@@ -3322,6 +3328,7 @@ async def _execute_subagent_tool(
         agent=str(sub_agent_name),
         title=session_name,
         wrapper_label=child_wrapper_label,
+        side_chat=child_side_chat,
         created_by=dispatch_created_by,
         work_id=work_id,
     )
@@ -3488,6 +3495,7 @@ async def _send_to_existing_session(
         or "agent"
     )
     instance_title = parsed.title if parsed.title is not None else (display_title or "")
+    side_chat = _subagent_work.side_chat_from_labels(snap_data.get("labels"))
     existing_work = _subagent_work.get_subagent_work(target_session_id)
     if existing_work is not None and existing_work.status == "launching":
         # No active turn to inject into yet; a send now could race a parallel
@@ -3514,6 +3522,7 @@ async def _send_to_existing_session(
             title=instance_title,
             child_display_title=display_title or "",
             wrapper_label=_session_wrapper_label(snap_data),
+            side_chat=side_chat,
             created_by=created_by,
         )
     work_id = _subagent_work.new_subagent_work_id()
@@ -3535,6 +3544,7 @@ async def _send_to_existing_session(
         agent=agent_label,
         title=instance_title,
         wrapper_label=_session_wrapper_label(snap_data),
+        side_chat=side_chat,
         created_by=created_by,
         work_id=work_id,
     )

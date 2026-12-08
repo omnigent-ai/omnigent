@@ -863,7 +863,8 @@ def test_new_send_clears_drained_optimistic_cancellation() -> None:
         subagent_work._session_inboxes_ref.pop(parent_id, None)
 
 
-def test_corrected_completion_redelivers_when_inbox_returns() -> None:
+@pytest.mark.parametrize("side_chat", [False, True], ids=["codex-child", "side-chat"])
+def test_corrected_completion_redelivers_when_inbox_returns(side_chat: bool) -> None:
     """A correction blocked by a missing parent inbox is redelivered on retry.
 
     The parent drains an optimistic cancellation (retaining the provisional
@@ -872,7 +873,10 @@ def test_corrected_completion_redelivers_when_inbox_returns() -> None:
     cannot deliver yet. Once the inbox returns, retrying the confirmed completion
     delivers the real result exactly once -- still carrying the superseding
     ``corrected_status`` -- and a further retry acknowledges it as already
-    delivered rather than resending.
+    delivered rather than resending. The re-registered dispatch keeps its
+    side-chat flag, so an idle parent is woken only for a non-side-chat child.
+
+    :param side_chat: Whether the corrected child is a Codex ``/side`` chat.
     """
     parent_id = uuid.uuid4().hex
     child_id = uuid.uuid4().hex
@@ -883,6 +887,8 @@ def test_corrected_completion_redelivers_when_inbox_returns() -> None:
         child_session_id=child_id,
         agent="researcher",
         title="cite-check",
+        wrapper_label="codex-native-ui-subagent",
+        side_chat=side_chat,
     )
     try:
         # The optimistic cancellation is delivered, then drained by the parent.
@@ -907,6 +913,11 @@ def test_corrected_completion_redelivers_when_inbox_returns() -> None:
             child_id, status="completed", output="the verdict", confirmed_completion=True
         )
         assert redelivered.delivered and redelivered.delivered_now
+        assert redelivered.entry is not None and redelivered.entry.side_chat is side_chat
+        assert (
+            subagent_work.subagent_needs_inbox_wake(redelivered.entry, parent_turn_active=False)
+            is not side_chat
+        )
         items = []
         while not inbox.empty():
             items.append(inbox.get_nowait())
