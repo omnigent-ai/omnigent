@@ -279,7 +279,9 @@ async def test_lifespan_database_switch_dispatches_claim_and_drains(
     async with app.router.lifespan_context(app):
         scheduler = app.state.scheduled_task_scheduler
         assert isinstance(scheduler, PersistentTaskScheduler)
-        for name, value in settings.model_dump(exclude={"startup_retry_seconds"}).items():
+        for name, value in settings.model_dump(
+            exclude={"startup_retry_seconds", "host_reconnect_grace_seconds"}
+        ).items():
             assert getattr(scheduler, f"_{name}") == value
         new_task = store.create(
             _uid("new-dispatch"), "new", "prompt", "FREQ=DAILY", None, _uid("agent"), "UTC"

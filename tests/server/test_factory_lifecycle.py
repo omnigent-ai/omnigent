@@ -530,8 +530,10 @@ async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
 async def test_retention_asks_the_gate_before_each_run(
     db_uri: str, beta_doc_kind: str, opens_later: bool
 ) -> None:
-    # Real worker effects catch a startup-only gate that looks safe in loop-only tests.
+    # Real retention must gate every pass and retire managers before their bindings vanish.
     from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+    from omnigent.factory.beta.slack_manager import manager_configuration
+    from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 
     expired, orphan = uuid.uuid4().hex, uuid.uuid4().hex
     # Only purge can remove the live project's expired document; sweep owns the orphan.
@@ -539,6 +541,29 @@ async def test_retention_asks_the_gate_before_each_run(
     store = SqlAlchemyBetaFactoryStore(db_uri, gate=lambda _project: True)
     for project in (expired, orphan):
         assert store.put_doc(project, beta_doc_kind, "k", {"v": 1})
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    binding, manager = uuid.uuid4().hex, uuid.uuid4().hex
+    tasks.create(
+        manager,
+        "Slack manager",
+        **manager_configuration(orphan, binding, "C0RETENTION"),
+        user_id=OWNER,
+        agent_id=uuid.uuid4().hex,
+        timezone="UTC",
+    )
+    store.put_with_claim(
+        orphan,
+        "slack_binding",
+        binding,
+        {
+            "v": 1,
+            "channel_id": "C0RETENTION",
+            "manager_task_id": manager,
+            "created_manager_task_id": manager,
+            "linked_by": OWNER,
+        },
+        claim_kind="slack_channel",
+    )
     with get_or_create_engine(db_uri).begin() as connection:
         connection.execute(
             sa.update(SqlBetaFactoryDoc)
@@ -546,9 +571,12 @@ async def test_retention_asks_the_gate_before_each_run(
             .values(expires_day=0)
         )
     store.close()
+
     runtime = FactoryRuntime(
         db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
     )
+    runtime.slack_manager_tasks = lambda: tasks
+    runtime.slack_manager_permissions = SqlAlchemyPermissionStore(db_uri)
     closed_ticks, pass_finished = asyncio.Event(), asyncio.Event()
     gate_open, ran, checks = False, False, 0
 
@@ -586,10 +614,17 @@ async def test_retention_asks_the_gate_before_each_run(
             .select_from(SqlBetaFactoryDoc)
             .where(
                 SqlBetaFactoryDoc.project_id.in_([expired, orphan]),
-                SqlBetaFactoryDoc.kind == kinds.DOC_KINDS[beta_doc_kind].code,
+                SqlBetaFactoryDoc.kind.in_(
+                    [kinds.DOC_KINDS[beta_doc_kind].code, kinds.DOC_KINDS["slack_binding"].code]
+                ),
             )
         )
-    assert remaining == (0 if opens_later else 2)
+    assert remaining == (0 if opens_later else 3)
+    saved = tasks.get(manager)
+    if opens_later:
+        assert saved is None
+    else:
+        assert saved is not None and saved.state == "active"
     assert task is not None and task.cancelled()
 
 
@@ -698,8 +733,12 @@ async def test_role_continuations_detach_only_deleted_identities(
     command: str,
     identity_state: str,
 ) -> None:
-    from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
+    from omnigent.factory.role_launch import (
+        ROLE_CONTINUATION_SOURCE_LABEL_KEY,
+        role_requires_approval,
+    )
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
     from omnigent.stores.conversation_store import (
         PROJECT_IDENTITY_LABEL_KEY,
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -738,6 +777,8 @@ async def test_role_continuations_detach_only_deleted_identities(
     elif identity_state == "deleted_project":
         deleted = await client.delete(f"/v1/projects/{project_id}")
         assert deleted.status_code == 200, deleted.text
+        if command == "native":
+            store.set_conversation_project(source_id, None)
     elif identity_state == "globally_disabled":
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     elif identity_state == "stale":
@@ -747,11 +788,21 @@ async def test_role_continuations_detach_only_deleted_identities(
     source = store.get_conversation(source_id)
     assert source is not None
 
+    filed_peer = None
     with recorded_statements(db_uri) as statements:
         async with install_live_runner(app, monkeypatch):
             if command == "native":
                 token = f"runner-{uuid.uuid4().hex}"
                 store.replace_runner_id(source_id, token_bound_runner_id(token))
+                if identity_state == "deleted_project":
+                    assert source.project_id is None and role_requires_approval(source.labels)
+                    assert _TURN_LEVEL_CAP_LABEL not in source.labels
+                    other_project = await _create_project(client)
+                    filed_peer = store.create_conversation(
+                        agent_id=source.agent_id,
+                        project_id=other_project,
+                        runner_id=token_bound_runner_id(token),
+                    )
                 response = await client.post(
                     "/v1/sessions",
                     json={
@@ -779,6 +830,10 @@ async def test_role_continuations_detach_only_deleted_identities(
     assert successor is not None
     assert successor.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
     assert successor.project_id == (None if identity_state == "deleted_project" else project_id)
+    if filed_peer is not None:
+        assert response.json()["project_id"] is None
+        assert _TURN_LEVEL_CAP_LABEL not in successor.labels
+        assert store.get_conversation(filed_peer.id).project_id == filed_peer.project_id
     if identity_state == "live":
         assert active is not None and active.active_session_id == successor.id
         assert successor.labels[PROJECT_IDENTITY_LABEL_KEY] == identity.id

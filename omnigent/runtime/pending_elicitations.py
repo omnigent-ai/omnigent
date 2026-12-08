@@ -59,6 +59,10 @@ from omnigent.db.workspace_cache import WorkspaceScopedCache
 # SSE chokepoint). Empty inner dicts are popped eagerly so
 # :func:`count_for` doesn't see stale keys.
 _pending: WorkspaceScopedCache[str, dict[str, dict[str, Any]]] = WorkspaceScopedCache()
+# Each pending session's root conversation, recorded by the ancestor mirror so a
+# snapshot can skip other trees' sessions unread. Dropped with the session's
+# ``_pending`` entry.
+_roots: WorkspaceScopedCache[str, str] = WorkspaceScopedCache()
 # Absence from the pending index is not proof of confirmation. Keep recent
 # resolution evidence for polling clients, bounded across all workspaces.
 _native_resolutions: WorkspaceScopedCache[tuple[str, str], Literal["unanswered", "confirmed"]] = (
@@ -240,6 +244,7 @@ def resolve(conversation_id: str, elicitation_id: str) -> None:
         count = len(ids)
         if not ids:
             _pending.pop(conversation_id, None)
+            _roots.pop(conversation_id, None)
         if removed:
             _bump_revision_locked(conversation_id)
     if removed:
@@ -358,6 +363,36 @@ def pending_session_ids() -> list[str]:
     """
     with _lock:
         return list(_pending.keys())
+
+
+def record_root(conversation_id: str, root_conversation_id: str) -> None:
+    """
+    Record the root conversation of a session with outstanding prompts.
+
+    A no-op when the session has none, e.g. when its prompt resolved before
+    the recording mirror ran, so nothing outlives the session's entry.
+
+    :param conversation_id: Session with outstanding prompts, e.g.
+        ``"conv_child123"``.
+    :param root_conversation_id: The session's ``root_conversation_id``,
+        e.g. ``"conv_root123"``.
+    """
+    with _lock:
+        if conversation_id in _pending:
+            _roots[conversation_id] = root_conversation_id
+
+
+def roots_for(conversation_ids: list[str]) -> dict[str, str]:
+    """
+    Return the recorded root conversations of the given sessions.
+
+    :param conversation_ids: Session ids to look up, e.g.
+        ``["conv_child123", "conv_other456"]``.
+    :returns: Mapping from each id with a recorded root to that root. Ids
+        without one are omitted.
+    """
+    with _lock:
+        return {conv_id: _roots[conv_id] for conv_id in conversation_ids if conv_id in _roots}
 
 
 def snapshot_for(conversation_id: str) -> list[dict[str, Any]]:
@@ -489,6 +524,7 @@ def reset_for_tests() -> None:
     global _observer
     with _lock:
         _pending.clear()
+        _roots.clear()
         _native_resolutions.clear()
         _revisions.clear()
     _observer = None

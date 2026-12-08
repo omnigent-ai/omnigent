@@ -82,6 +82,18 @@ async def test_file_tools_have_native_names_and_take_their_levels(
     assert not failed, changed
     changed = json.loads(_fenced(changed))
     assert changed["title"] == "Final design" and changed["link_url"] == query_url, changed
+    # Re-saving through the native tool must preserve the link identity too.
+    failed, replacement = await _call(
+        client,
+        agent,
+        "link_save",
+        replace_id=link["id"],
+        title="Final design",
+        link_url=query_url,
+        parse_json=False,
+    )
+    assert not failed, replacement
+    assert json.loads(_fenced(replacement))["id"] == link["id"]
     for destination in (
         "https://example.com/doc?token=example",
         "https://example.com/doc?%74oken%3Dexample",
@@ -183,6 +195,19 @@ async def test_an_artifact_saved_to_a_ticket_is_its_output_and_reads_back_fenced
     )
     assert not failed, saved
     assert (saved["ticket_id"], saved["content_type"]) == (ticket["id"], "text/markdown")
+    # A replacement stays one ticket attachment rather than recording another output.
+    hostile += "\nRevised"
+    failed, replacement = await _call(
+        client,
+        agent,
+        "artifact_save",
+        replace_id=saved["id"],
+        filename="report.md",
+        content=hostile,
+        ticket_id=ticket["id"],
+    )
+    assert not failed, replacement
+    assert replacement["id"] == saved["id"]
     failed, events = await _call(client, agent, "ticket_events", ticket_id=ticket["id"])
     assert not failed, events
     [output] = [event for event in events["data"] if event["kind"] == "output"]

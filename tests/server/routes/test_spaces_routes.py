@@ -1973,3 +1973,95 @@ def test_only_a_uuid_source_header_becomes_the_audit_session(
         assert dl.current_request_audit_attrs().get("session_id") == recorded
     finally:
         dl._audit_attrs_var.reset(token)
+
+
+async def test_space_sharing_off_refuses_grants_but_keeps_existing_ones(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    async for client in _client(_app(stores, tmp_path)):
+        space = await _published(client)
+        template = await _published(client, as_template=True)
+        base = f"/v1/spaces/{space['id']}"
+        template_base = f"/v1/spaces/{template['id']}"
+        granted = await client.put(
+            f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+        )
+        assert granted.status_code == 200, granted.text
+        template_granted = await client.put(
+            f"{template_base}/permissions", json={"user_id": BOB, "level": 0}, headers=_as(ALICE)
+        )
+        assert template_granted.status_code == 200, template_granted.text
+
+    async for client in _client(_app(stores, tmp_path, features="spaces,-space_sharing")):
+        info = (await client.get("/v1/info")).json()
+        assert info["space_sharing"] is False and info["space_template_links"] is False
+        assert info["space_templates"] is True and info["space_shared_list"] is True
+
+        # Neither a new share, a raised level, nor a template grant is recorded.
+        for target, body in [
+            (base, {"user_id": "carol@example.com", "level": 1}),
+            (base, {"user_id": BOB, "level": 2}),
+            (template_base, {"user_id": "carol@example.com", "level": 0}),
+        ]:
+            refused = await client.put(f"{target}/permissions", json=body, headers=_as(ALICE))
+            assert refused.status_code == 403, refused.text
+            assert refused.json()["error"]["code"] == "PERMISSION_DENIED"
+        listed = (await client.get(f"{base}/permissions", headers=_as(ALICE))).json()
+        assert [(item["user_id"], item["level"]) for item in listed["permissions"]] == [(BOB, 1)]
+
+        # The existing grants still open the space, the template and its use.
+        seen = await client.get(base, headers=_as(BOB))
+        assert seen.status_code == 200 and seen.json()["permissions"]["read"] is True
+        shared = await client.get("/v1/spaces/shared", headers=_as(BOB))
+        assert [item["id"] for item in shared.json()["items"]] == [space["id"]]
+        used = await client.post(
+            f"/v1/spaces/templates/{template['template_id']}/use", json={}, headers=_as(BOB)
+        )
+        assert used.status_code == 201, used.text
+
+        # The owner can still end a share, and then the grantee loses access.
+        revoked = await client.delete(f"{base}/permissions/{BOB}", headers=_as(ALICE))
+        assert revoked.status_code == 204
+        assert (await client.get(base, headers=_as(BOB))).status_code == 404
+
+
+async def test_turning_space_sharing_off_applies_to_a_running_server(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    app = _app(stores, tmp_path)
+    enabled = app.state.feature_flags
+    disabled = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,-space_sharing"})
+    async for client in _client(app):
+        space = await _published(client)
+        base = f"/v1/spaces/{space['id']}"
+        app.state.feature_flags = disabled
+        assert (await client.get("/v1/info")).json()["space_sharing"] is False
+        refused = await client.put(
+            f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+        )
+        assert refused.status_code == 403, refused.text
+        assert (await client.get(base, headers=_as(BOB))).status_code == 404
+
+        app.state.feature_flags = enabled
+        granted = await client.put(
+            f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+        )
+        assert granted.status_code == 200, granted.text
+
+
+async def test_owners_keep_their_own_templates_with_space_sharing_off(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    async for client in _client(_app(stores, tmp_path, features="spaces,-space_sharing")):
+        space = await _published(client, as_template=True)
+        template_id = space["template_id"]
+        listed = await client.get("/v1/spaces/templates", headers=_as(ALICE))
+        assert [item["shared_via"] for item in listed.json()["items"]] == ["owner"]
+        made = await client.post(
+            f"/v1/spaces/templates/{template_id}/use", json={}, headers=_as(ALICE)
+        )
+        assert made.status_code == 201, made.text
+        assert made.json()["owner_id"] == ALICE
+        # Nobody without a grant reaches the template, now or with sharing off.
+        other = await client.get(f"/v1/spaces/templates/{template_id}", headers=_as(BOB))
+        assert other.status_code == 404

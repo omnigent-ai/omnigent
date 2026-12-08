@@ -1427,11 +1427,11 @@ describe("ChatPage warm switch", () => {
     window.getSelection()?.removeAllRanges();
     window.getSelection()?.addRange(range);
     fireEvent(document, new Event("selectionchange"));
-    expect(screen.getByRole("button", { name: "Reply ↵" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reply" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
 
-    expect(screen.queryByRole("button", { name: "Reply ↵" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
     expect(transcriptNode()).toBe(surface);
   });
 });

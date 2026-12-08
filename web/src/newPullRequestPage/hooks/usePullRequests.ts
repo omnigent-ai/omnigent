@@ -56,7 +56,15 @@ import {
   PULL_REQUEST_CHECKS_PACING_FLAG,
 } from "@/lib/pullRequestChecksPacing";
 import { useDesktopFeatureFlag } from "@/hooks/useDesktopFeatureFlag";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  useCallback,
+  useEffect,
+  useMemo,
+  useReducer,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
 import {
   hashKey,
   onlineManager,
@@ -84,6 +92,7 @@ import {
   sessionRecordOwner,
 } from "@/lib/pullRequestRecord";
 import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { ASSOCIATION_REPLY } from "@/lib/sessionPullRequestReply";
 import type { CodeHostReadPriority } from "@/lib/nativeBridge";
 import {
   infoReadMeta,
@@ -429,6 +438,8 @@ export interface PullRequestInfo {
   prs?: PullRequestAssociation[];
   selected_pr_url?: string;
   tracking_available?: boolean;
+  /** `"association"` on a link or unlink answer that lists only the session's PRs. */
+  reply?: typeof ASSOCIATION_REPLY;
   /**
    * Set by this client when the session's host answered with its whole list of the session's
    * PRs, rather than this Mac's links standing in or a partial answer. Never sent by the server.
@@ -1857,7 +1868,7 @@ export async function updateSessionPr(
     {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, reply: ASSOCIATION_REPLY }),
     },
   );
   if (!response.ok) throw await errorFromResponse(response);
@@ -3037,6 +3048,9 @@ function draftWaiting(draft: PullRequestCommentDraft): boolean {
 
 function usePullRequestCommentDraft(key: readonly string[]) {
   const queryClient = useQueryClient();
+  // React Query re-renders a moment after a write. A field showing the draft must re-render
+  // within its input event, or React resets the field and the caret jumps to the end.
+  const [, showWrite] = useReducer((writes: number) => writes + 1, 0);
   const initialDraft: PullRequestCommentDraft = { body: "", pending: false, error: null };
   const { data: draft = initialDraft } = useQuery<PullRequestCommentDraft>({
     queryKey: key,
@@ -3045,10 +3059,12 @@ function usePullRequestCommentDraft(key: readonly string[]) {
     enabled: false,
     gcTime: 24 * 60 * 60 * 1000,
   });
-  const updateDraft = (update: Partial<PullRequestCommentDraft>) =>
+  const updateDraft = (update: Partial<PullRequestCommentDraft>) => {
     queryClient.setQueryData<PullRequestCommentDraft>(key, (current) =>
       current ? { ...current, ...update } : current,
     );
+    showWrite();
+  };
   return { draft, updateDraft };
 }
 
