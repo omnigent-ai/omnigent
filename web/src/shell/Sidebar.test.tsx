@@ -1318,14 +1318,22 @@ describe("Sidebar session list", () => {
     expect(screen.queryByText("conv_live")).toBeNull();
   });
 
-  it("re-scopes the list across every filter, in both directions", () => {
-    // One fixture spanning all three states the filters slice on, cycled through
-    // each option (and back) so a filter that leaks rows — or strands them after
-    // a previous selection — fails here rather than only in one direction.
+  it("re-scopes the list across Owner and Archived combinations, in both directions", () => {
     mockConversations([
-      conv("conv_owned", "Claude Code"),
-      conv("conv_from_other", "Claude Code", { owner: "other@example.com" }),
-      conv("conv_archived", "Claude Code", { archived: true }),
+      conv("conv_owned", "Claude Code", { permission_level: 4 }),
+      conv("conv_from_other", "Claude Code", {
+        owner: "other@example.test",
+        permission_level: 1,
+      }),
+      conv("conv_archived", "Claude Code", {
+        permission_level: 4,
+        archived: true,
+      }),
+      conv("conv_archived_other", "Claude Code", {
+        owner: "other@example.test",
+        permission_level: 1,
+        archived: true,
+      }),
     ]);
     renderSidebar();
 
@@ -1333,27 +1341,52 @@ describe("Sidebar session list", () => {
       owned: screen.queryByText("conv_owned") !== null,
       shared: screen.queryByText("conv_from_other") !== null,
       archived: screen.queryByText("conv_archived") !== null,
+      sharedArchived: screen.queryByText("conv_archived_other") !== null,
     });
 
-    // Default: the viewer's own sessions only ("My sessions").
-    expect(visible()).toEqual({ owned: true, shared: false, archived: false });
+    expect(visible()).toEqual({
+      owned: true,
+      shared: false,
+      archived: false,
+      sharedArchived: false,
+    });
 
-    selectSessionFilter("all");
-    expect(visible()).toEqual({ owned: true, shared: true, archived: false });
-
-    selectSessionFilter("shared");
-    expect(visible()).toEqual({ owned: false, shared: true, archived: false });
-
-    selectSessionFilter("archived");
-    expect(visible()).toEqual({ owned: false, shared: false, archived: true });
-
-    // Back to My sessions: leaving Archived restores the viewer's own rows.
-    selectSessionFilter("mine");
-    expect(visible()).toEqual({ owned: true, shared: false, archived: false });
-
-    // And Archived is still reachable a second time (state isn't one-shot).
-    selectSessionFilter("archived");
-    expect(visible()).toEqual({ owned: false, shared: false, archived: true });
+    for (const owner of ["all", "shared", "none", "mine"] as const) {
+      fireEvent.pointerDown(screen.getByTestId("session-filter"), {
+        button: 0,
+        ctrlKey: false,
+      });
+      fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+      chooseSidebarOwners(owner);
+      const mine = owner === "all" || owner === "mine";
+      const shared = owner === "all" || owner === "shared";
+      for (const archived of [false, true, false]) {
+        fireEvent.pointerDown(screen.getByTestId("session-filter"), {
+          button: 0,
+          ctrlKey: false,
+        });
+        const archiveOption = screen.getByTestId("session-filter-archived");
+        if ((archiveOption.getAttribute("aria-checked") === "true") !== archived)
+          fireEvent.click(archiveOption);
+        fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+        expect(screen.getByTestId("session-owner-mine")).toHaveAttribute(
+          "aria-checked",
+          String(mine),
+        );
+        expect(screen.getByTestId("session-owner-shared")).toHaveAttribute(
+          "aria-checked",
+          String(shared),
+        );
+        fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+        fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+        expect(visible()).toEqual({
+          owned: mine && !archived,
+          shared: shared && !archived,
+          archived: mine && archived,
+          sharedArchived: shared && archived,
+        });
+      }
+    }
   });
 
   it("keeps the filter menu reachable when the chosen filter matches nothing", () => {
@@ -3115,21 +3148,58 @@ describe("Sidebar tabs", () => {
     expect(within(archivedPinned).getByText("conv_shared")).toBeInTheDocument();
   });
 
-  it("keeps the Projects section available for shared projects on Others", () => {
-    // Folders only hold the viewer's own sessions, so they have nothing to show
-    // among sessions shared with the viewer.
+  it("keeps shared projects reachable through paging failures and recovery on Others", async () => {
     projectsMock.push("Alpha");
     mockConversations([
       conv("conv_mine", "Claude Code", { labels: { omni_project: "Alpha" } }),
       conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
     ]);
-    renderSidebar();
+    const first = { id: "a".repeat(32), name: "Shared planning" };
+    const second = { id: "b".repeat(32), name: "Shared delivery" };
+    let failedPage: string | null | undefined = null;
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
+      if (url.pathname !== "/v1/factory/shared-projects") return originalFetch(input, init);
+      const cursor = url.searchParams.get("after");
+      if (cursor === failedPage) return Response.json({ detail: "Unavailable" }, { status: 503 });
+      return Response.json({
+        object: "list",
+        data: cursor === null ? [first] : [second],
+        next_cursor: cursor === null ? "next-projects" : null,
+      });
+    });
+    onTestFinished(() => {
+      vi.stubGlobal("fetch", originalFetch);
+    });
+    renderSidebar(true, "/", undefined, { ...FALLBACK_SERVER_INFO, factory_available: true });
     expect(screen.getByText("Projects")).toBeInTheDocument();
 
     showSharedTab();
     expect(screen.getByText("Projects")).toBeInTheDocument();
     expect(screen.queryByText("Alpha")).toBeNull();
     expect(screen.getByText("conv_shared")).toBeInTheDocument();
+    const initialRetry = await screen.findByRole("button", { name: "Retry shared projects" });
+    failedPage = undefined;
+    fireEvent.click(initialRetry);
+    const firstLink = await screen.findByTitle(`Shared project: ${first.name}`);
+    expect(firstLink).toHaveAttribute("href", `/projects/Shared%20planning?projectId=${first.id}`);
+    failedPage = "next-projects";
+    fireEvent.click(screen.getByRole("button", { name: "Show more projects" }));
+    const retry = await screen.findByRole("button", { name: "Retry shared projects" });
+    failedPage = undefined;
+    fireEvent.click(retry);
+    await screen.findByTitle(`Shared project: ${first.name}`);
+    fireEvent.click(screen.getByRole("button", { name: "Show more projects" }));
+    expect(await screen.findByTitle(`Shared project: ${second.name}`)).toHaveAttribute(
+      "href",
+      `/projects/Shared%20delivery?projectId=${second.id}`,
+    );
+    expect(screen.getByTitle(`Shared project: ${first.name}`)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Show more projects" })).toBeNull();
+    selectSessionFilter("mine");
+    expect(screen.getByRole("button", { name: "Alpha" })).toBeInTheDocument();
+    expect(screen.queryByTitle(`Shared project: ${second.name}`)).toBeNull();
   });
 
   it("keeps a shared session in the flat list on a project-name collision", () => {
