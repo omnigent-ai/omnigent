@@ -172,6 +172,16 @@ class LeadRollover:
         """Use the existing closure fence for ordinary sends only while writes are enabled."""
         return self.writes_enabled() and self.factory.pending_input_closed(load_labels)
 
+    def fresh_input_echo(self, load_labels: Callable[[], Mapping[str, str]]) -> bool:
+        """Place a Lead's delivered input after the output preceding its arrival."""
+        from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+
+        return (
+            self.writes_enabled()
+            and self.factory.may_be_enabled()
+            and load_labels().get(PROJECT_IDENTITY_LABEL_KEY) == LEAD_IDENTITY_UUID
+        )
+
     async def needs_native_admission(self, conversation: Conversation) -> bool:
         """Only an enabled, retirable Lead needs a durable in-flight receipt."""
         from omnigent.errors import OmnigentError

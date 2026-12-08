@@ -841,7 +841,7 @@ async def test_stop_cancels_local_dispatch_and_clears_saved_input(
     settlement_entered, release_settlement = threading.Event(), threading.Event()
     settle = env.conv_store.settle_pending_inputs
 
-    def held_settlement(session: str, *, cancel: bool = False) -> list[str]:
+    def held_settlement(session: str, *, cancel: bool = False) -> list[tuple[str, int]]:
         if cancel:
             settlement_entered.set()
             assert release_settlement.wait(10)
@@ -955,7 +955,7 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
     settle = env.conv_store.settle_pending_inputs
     late_inputs: list[str] = []
 
-    def claim_before_cleanup(session: str, *, cancel: bool = False) -> list[str]:
+    def claim_before_cleanup(session: str, *, cancel: bool = False) -> list[tuple[str, int]]:
         if cancel:
             assert env.conv_store.transition_pending_input(
                 session, entry.id, expected="in_progress", status="incomplete"

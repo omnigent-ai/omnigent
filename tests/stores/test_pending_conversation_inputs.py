@@ -90,9 +90,9 @@ def test_restart_and_concurrent_submission_claims(db_uri, monkeypatch):
             assert not finish.done() and not other_stop.done()
         finally:
             release.set()
-        assert cleanup.result(timeout=5) == [item.id]
-        assert finish.result(timeout=5) == [item.id]
-        assert other_stop.result(timeout=5) == [item.id]
+        assert cleanup.result(timeout=5) == [(item.id, item.position)]
+        assert finish.result(timeout=5) == [(item.id, item.position)]
+        assert other_stop.result(timeout=5) == [(item.id, item.position)]
     if db_uri.startswith("sqlite"):
         assert len(lock_updates) == 2
         assert all("WHERE WORKSPACE_ID = " in sql and "AND ID = " in sql for sql in lock_updates)

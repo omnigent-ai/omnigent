@@ -9767,6 +9767,11 @@ async def _dispatch_session_event_to_runner_impl(
                     # Another replica may have refused or settled the durable attempt.
                     pending_inputs.resolve(session_id, repeated_pending_id)
                     repeated_pending_id = None
+            if repeated_pending_id is not None and native_admission is not None:
+                raise OmnigentError(
+                    "This input is still awaiting delivery confirmation. Retry after it settles.",
+                    code=ErrorCode.CONFLICT,
+                )
             if repeated_pending_id is not None:
                 # A client retry of a send the runner already received (its
                 # response was lost in flight). Forwarding it again would run

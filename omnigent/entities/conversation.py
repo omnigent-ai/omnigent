@@ -568,6 +568,12 @@ class ErrorData(BaseModel):
     )
     remediation: str | None = None
 
+    @field_validator("original_input")
+    @classmethod
+    def omit_startup_options(cls, value: MessageData | None) -> MessageData | None:
+        """Keep delivery controls out of retained requests served to clients."""
+        return value.model_copy(update={"startup_options": None}) if value else None
+
     @field_validator("code", "message")
     @classmethod
     def require_non_empty_text(cls, value: str) -> str:

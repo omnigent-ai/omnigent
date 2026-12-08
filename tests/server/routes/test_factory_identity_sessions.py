@@ -3866,6 +3866,18 @@ async def test_role_handoff_is_only_executable_after_binding(
         "writers-paused",
         "native-paused",
         "native-before-snapshot",
+        "native-busy-before-snapshot",
+        "queued-busy-before-snapshot",
+        "queued-echo-writes-off",
+        "native-worker-recovery",
+        "native-worker-cancelled",
+        "native-settle-error",
+        "native-deadline-error",
+        "native-discard-error",
+        "native-legacy-watch",
+        "native-expired-bubble",
+        "native-cancelled-5xx",
+        "native-retry-inflight",
         "native-incomplete",
         "native-attributed",
         "native-timer",
@@ -3896,7 +3908,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
 
     features = (
         "factory"
-        if phase in {"writers-off", "native-writers-off"}
+        if phase in {"writers-off", "native-writers-off", "queued-echo-writes-off"}
         else "factory,factory_lead_rollover_writes"
     )
     client = client_for(features if phase != "off" else "")
@@ -4041,6 +4053,64 @@ async def test_lead_rollover_crash_and_delivery_contract(
         )
         assert PREDECESSOR not in candidate.labels
         return
+    if phase in {"queued-busy-before-snapshot", "queued-echo-writes-off"}:
+        from starlette.datastructures import Headers
+
+        from omnigent.server.schemas import SessionEventInput
+
+        queued = await app.state.session_inputs.enqueue(
+            old.id,
+            SessionEventInput.model_validate(_message("Queued while the Lead was busy")),
+            user_id=ALICE,
+            headers=Headers(),
+            first=False,
+        )
+        assert store.transition_pending_input(
+            old.id, queued.id, expected="in_progress", status="incomplete"
+        )
+        [answer] = store.append(
+            old.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="earlier-turn-answer",
+                    data=MessageData(
+                        role="assistant",
+                        agent="claude",
+                        content=[{"type": "output_text", "text": "Earlier work completed"}],
+                    ),
+                )
+            ],
+        )
+        [echo] = store.append(
+            old.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="queued-echo",
+                    stable_id=queued.id,
+                    replaces_pending_id=queued.id,
+                    data=queued.data.model_copy(update={"startup_options": None}),
+                    created_by=ALICE,
+                )
+            ],
+        )
+        assert echo.id == queued.id
+        newest = store.list_items(old.id, type="message", order="desc", limit=1).data[0]
+        if phase == "queued-echo-writes-off":
+            assert echo.position == queued.position and echo.created_at == queued.created_at
+            assert newest.id == answer.id
+        else:
+            assert echo.position > answer.position
+            assert newest.id == echo.id
+            store.set_session_live_status(old.id, "idle")
+            assert not await rollover.check(old.id, ALICE)
+            assert RESERVATION not in store.get_labels(old.id, (RESERVATION,))
+            assert (
+                factory.identities.get_identity(project_id, LEAD_IDENTITY_UUID).active_session_id
+                == old.id
+            )
+        return
     if phase.startswith("native-"):
         # A real native send must hold retirement until its echo, without a second delivery.
         from omnigent.runtime import pending_inputs
@@ -4084,9 +4154,12 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     seen.append(event)
                     arrived.set()
                     await release.wait()
-                    if phase == "native-forward-failed" and len(seen) == 1:
+                    if (
+                        phase in {"native-forward-failed", "native-retry-inflight"}
+                        and len(seen) == 1
+                    ):
                         return httpx.Response(409, json={"detail": "Runner refused input"})
-                    if phase == "native-server-error":
+                    if phase in {"native-server-error", "native-cancelled-5xx"}:
                         return httpx.Response(500, json={"detail": "Internal server error"})
                     if phase == "native-ambiguous":
                         raise httpx.ReadTimeout("Forward reply was lost", request=request)
@@ -4150,6 +4223,8 @@ async def test_lead_rollover_crash_and_delivery_contract(
             }
             if phase == "native-attributed":
                 body["created_by"] = ALICE
+            if phase == "native-ambiguous":
+                body["model_override"] = "private-model"
 
             async def send() -> httpx.Response:
                 if phase == "native-timer":
@@ -4228,10 +4303,189 @@ async def test_lead_rollover_crash_and_delivery_contract(
                 [inflight] = store.list_pending_inputs(old.id)
                 if phase in {"native-timer", "native-parent-wake"}:
                     assert inflight.status == "incomplete"
+                    release.set()
+                    assert (await sending).status_code == 202
+                    assert len(seen) == 1
+                    assert "Native work during retirement" in str(seen[0])
                     return
                 assert inflight.id == stable_id and inflight.status == "incomplete"
                 if phase == "native-attributed":
                     assert inflight.created_by == ALICE
+                    return
+                if phase in {
+                    "native-worker-recovery",
+                    "native-worker-cancelled",
+                    "native-settle-error",
+                    "native-deadline-error",
+                    "native-discard-error",
+                    "native-legacy-watch",
+                    "native-expired-bubble",
+                    "native-cancelled-5xx",
+                    "native-retry-inflight",
+                }:
+                    from types import SimpleNamespace
+
+                    from tests._helpers.polling import poll_until_async
+
+                    inputs = app.state.session_inputs
+                    if phase == "native-retry-inflight":
+                        retry = await client.post(
+                            f"/v1/sessions/{old.id}/events", json=body, headers=headers
+                        )
+                        assert retry.status_code == 409, retry.text
+                        release.set()
+                        assert (await sending).status_code == 502
+                        assert len(seen) == 1
+                        # The conflict did not promise success; the client can retry this ID.
+                        retry = await client.post(
+                            f"/v1/sessions/{old.id}/events", json=body, headers=headers
+                        )
+                        assert retry.status_code == 202, retry.text
+                        assert len(seen) == 2
+                        return
+                    if phase == "native-cancelled-5xx":
+                        store.set_labels(old.id, {"omnigent.startup": "cancelled"})
+                        release.set()
+                        assert (await sending).status_code == 502
+                        failed = store.get_item(old.id, stable_id)
+                        assert failed is not None and failed.data.code == "input_unconfirmed"
+                        assert pending_inputs.snapshot_for(old.id) == []
+                        return
+                    if phase == "native-deadline-error":
+                        from omnigent.db.query_context import current_query_name
+
+                        await inputs.shutdown()
+                        monkeypatch.setattr(
+                            "omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0.01
+                        )
+                        faults = []
+
+                        def fail_deadline_once(*_args: Any) -> None:
+                            if not faults and (current_query_name() or "").endswith(
+                                ".replace_native_input_with_error"
+                            ):
+                                faults.append(True)
+                                raise RuntimeError("Transient deadline storage failure")
+
+                        sa.event.listen(sa.Engine, "before_cursor_execute", fail_deadline_once)
+                        try:
+                            inputs._watch_receipt(
+                                old.id,
+                                stable_id,
+                                native_admission=True,
+                                admission_position=inflight.position,
+                            )
+                            await poll_until_async(
+                                lambda: store.get_item(old.id, stable_id).type == "error",
+                                timeout_s=5,
+                            )
+                            assert faults
+                            assert not await inputs.retry(old.id)
+                        finally:
+                            sa.event.remove(sa.Engine, "before_cursor_execute", fail_deadline_once)
+                        return
+                    # A database fault during settle must leave a live generation-bound deadline.
+                    if phase in {"native-settle-error", "native-discard-error"}:
+                        from omnigent.db.query_context import current_query_name
+
+                        def fail_replace(*_args: Any) -> None:
+                            if (current_query_name() or "").endswith(
+                                ".discard_native_admission"
+                                if phase == "native-discard-error"
+                                else ".replace_native_input_with_error"
+                            ):
+                                raise RuntimeError("Injected settlement storage failure")
+
+                        sa.event.listen(sa.Engine, "before_cursor_execute", fail_replace)
+                        try:
+                            with pytest.raises(RuntimeError, match="Injected settlement"):
+                                await inputs.fail_native_admission(
+                                    old.id,
+                                    stable_id,
+                                    expected_position=inflight.position,
+                                    definitely_not_sent=phase == "native-discard-error",
+                                )
+                        finally:
+                            sa.event.remove(sa.Engine, "before_cursor_execute", fail_replace)
+                        assert (
+                            current_workspace_id(),
+                            old.id,
+                            stable_id,
+                            inflight.position,
+                        ) in inputs._receipt_watches
+                        return
+                    await inputs.shutdown()
+                    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0.15)
+                    if phase == "native-legacy-watch":
+                        inputs._watch_receipt(old.id, stable_id)
+                        await asyncio.gather(*list(inputs._receipt_watches.values()))
+                        assert store.get_item(old.id, stable_id).status == "incomplete"
+                        legacy_failed = store.append(
+                            old.id,
+                            [
+                                NewConversationItem(
+                                    type="message",
+                                    response_id=inflight.response_id,
+                                    status="failed",
+                                    data=inflight.data,
+                                )
+                            ],
+                        )[0]
+                        assert not await inputs.retry(old.id)
+                        assert store.get_item(old.id, legacy_failed.id).status == "failed"
+                        return
+                    if phase == "native-worker-cancelled":
+                        await inputs.cancel(old.id)
+                    elif phase == "native-expired-bubble":
+                        inputs._watch_receipt(
+                            old.id,
+                            stable_id,
+                            native_admission=True,
+                            admission_position=inflight.position,
+                        )
+                        await persist_echo()
+                        # Recreate an obsolete UI bubble after its durable echo has settled.
+                        pending_inputs.record(old.id, body["data"]["content"], stable_id=stable_id)
+                    else:
+                        await inputs._recover_session(
+                            app, old.id, SimpleNamespace(host_id=old.host_id)
+                        )
+                    if phase == "native-expired-bubble":
+                        await poll_until_async(lambda: not inputs._receipt_watches, timeout_s=5)
+                        assert pending_inputs.snapshot_for(old.id) == []
+                        return
+                    restored = list(inputs._receipt_watches.values())
+                    assert restored
+                    # A real stale watch survives another replica's refusal and new admission.
+                    store.discard_native_admission(
+                        old.id, stable_id, expected_position=inflight.position
+                    )
+                    from starlette.datastructures import Headers
+
+                    fresh = await inputs.enqueue(
+                        old.id,
+                        SessionEventInput.model_validate(body),
+                        user_id=ALICE,
+                        headers=Headers(),
+                        first=False,
+                        submitted=True,
+                    )
+                    for key, watch in list(inputs._receipt_watches.items()):
+                        if len(key) == 4 and key[3] == fresh.position:
+                            watch.cancel()
+                            await asyncio.gather(watch, return_exceptions=True)
+                    await asyncio.gather(*restored)
+                    assert store.get_item(old.id, stable_id).status == "incomplete"
+                    # Worker restoration must expire the new row into a non-executable receipt.
+                    monkeypatch.setattr("omnigent.server.startup_inputs._RECEIPT_TIMEOUT_S", 0.01)
+                    await inputs._recover_session(
+                        app, old.id, SimpleNamespace(host_id=old.host_id)
+                    )
+                    await poll_until_async(
+                        lambda: store.get_item(old.id, stable_id).type == "error", timeout_s=5
+                    )
+                    assert not await inputs.retry(old.id)
+                    assert store.list_pending_inputs(old.id) == []
                     return
                 if rolling is not None:
                     state = json.loads(store.get_labels(old.id, (RESERVATION,))[RESERVATION])
@@ -4249,11 +4503,37 @@ async def test_lead_rollover_crash_and_delivery_contract(
                         == old.id
                     )
                     return
-                if phase == "native-before-snapshot":
+                if phase in {"native-before-snapshot", "native-busy-before-snapshot"}:
+                    if phase == "native-busy-before-snapshot":
+                        # T1 completes after X is admitted, but before X's echo arrives.
+                        store.set_session_live_status(old.id, "running")
+                        [previous_answer] = store.append(
+                            old.id,
+                            [
+                                NewConversationItem(
+                                    type="message",
+                                    response_id="previous-turn-answer",
+                                    data=MessageData(
+                                        role="assistant",
+                                        agent="claude",
+                                        content=[
+                                            {
+                                                "type": "output_text",
+                                                "text": "Previous turn completed",
+                                            }
+                                        ],
+                                    ),
+                                )
+                            ],
+                        )
                     release.set()
                     response = await sending
                     assert response.status_code == 202, response.text
                     await persist_echo()
+                    if phase == "native-busy-before-snapshot":
+                        assert (
+                            store.get_item(old.id, stable_id).position > previous_answer.position
+                        )
                     # Native live status can lag an echo; unanswered work still owns the Lead.
                     store.set_session_live_status(old.id, "idle")
                     assert not await rollover.check(old.id, ALICE)
@@ -4293,11 +4573,6 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     ), response.text
                     if phase == "native-forward-failed":
                         assert store.get_item(old.id, stable_id) is None
-                        # A deadline already in flight must not resurrect a refused admission.
-                        await app.state.session_inputs._record_unconfirmed_native(
-                            old.id, stable_id, expected_position=boundary - 1
-                        )
-                        assert store.get_item(old.id, stable_id) is None
                         # A different replica can still retain its old optimistic bubble.
                         pending_inputs.record(
                             old.id, body["data"]["content"], created_by=ALICE, stable_id=stable_id
@@ -4307,10 +4582,6 @@ async def test_lead_rollover_crash_and_delivery_contract(
                         )
                         assert retry.status_code == 202, retry.text
                         assert len(seen) == 2
-                        # Another replica's old deadline must not settle the new same-ID attempt.
-                        await app.state.session_inputs._record_unconfirmed_native(
-                            old.id, stable_id, expected_position=boundary - 1
-                        )
                         assert store.get_item(old.id, stable_id).status == "incomplete"
                         await persist_echo()
                     elif phase in {"native-ambiguous", "native-server-error"}:
@@ -4319,6 +4590,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
                         assert failed.type == "error" and failed.data.code == "input_unconfirmed"
                         assert "Native work during retirement" in failed.data.model_dump_json()
                         assert failed.created_by == ALICE
+                        assert "startup_options" not in failed.data.model_dump_json()
                         assert store.list_pending_inputs(old.id) == []
                         assert not await app.state.session_inputs.retry(old.id)
                         retry = await client.post(
@@ -4351,7 +4623,13 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     store.set_runner_id(active, runner_id)
                     store.touch_runner_liveness([runner_id], now_epoch())
                     if phase == "native-dead-sender":
-                        await rollover.check(old.id, ALICE)
+                        from types import SimpleNamespace
+
+                        await replica.state.session_inputs._recover_session(
+                            app,
+                            old.id,
+                            SimpleNamespace(host_id=store.get_conversation(old.id).host_id),
+                        )
                         await poll_until_async(
                             lambda: store.get_item(old.id, stable_id).type == "error", timeout_s=5
                         )
@@ -4376,11 +4654,13 @@ async def test_lead_rollover_crash_and_delivery_contract(
                 store.set_runner_id(active, runner_id)
                 store.touch_runner_liveness([runner_id], now_epoch())
                 finished = await rollover.check(old.id, ALICE)
-                assert finished is (phase == "native-before-snapshot")
-                assert store.get_conversation(old.id).archived is (
-                    phase == "native-before-snapshot"
+                assert finished is (
+                    phase in {"native-before-snapshot", "native-busy-before-snapshot"}
                 )
-                if phase != "native-before-snapshot":
+                assert store.get_conversation(old.id).archived is (
+                    phase in {"native-before-snapshot", "native-busy-before-snapshot"}
+                )
+                if phase not in {"native-before-snapshot", "native-busy-before-snapshot"}:
                     release.set()
                     response = await sending
                     assert response.status_code == 202, response.text

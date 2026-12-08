@@ -3118,6 +3118,16 @@
             "title": "Message",
             "type": "string"
           },
+          "original_input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MessageData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "remediation": {
             "anyOf": [
               {
@@ -10284,6 +10294,16 @@
             "title": "Message",
             "type": "string"
           },
+          "original_input": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/MessageData"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
           "remediation": {
             "anyOf": [
               {
@@ -15816,6 +15836,11 @@
               }
             ],
             "title": "Model Override"
+          },
+          "native_admission": {
+            "default": false,
+            "title": "Native Admission",
+            "type": "boolean"
           },
           "scheduled_run": {
             "anyOf": [

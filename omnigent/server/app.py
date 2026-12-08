@@ -3220,8 +3220,6 @@ def create_app(
         if plane == "project"
         else app.state.role_session_create
     )
-    if app.state.factory is not None and plane != "project":
-        conversation_store.pending_input_closed = app.state.factory.pending_input_closed
     app.state.factory_rollover = (
         LeadRollover(
             app,
@@ -3235,7 +3233,11 @@ def create_app(
         else None
     )
     if app.state.factory_rollover is not None:
-        conversation_store.ordinary_input_closed = app.state.factory_rollover.ordinary_input_closed
+        conversation_store.set_input_guards(
+            pending=app.state.factory.pending_input_closed,
+            ordinary=app.state.factory_rollover.ordinary_input_closed,
+            fresh_echo=app.state.factory_rollover.fresh_input_echo,
+        )
         app.state.factory_rollover.register_delivery()
     queues = (startup_inputs, factory_inputs)
     for inputs in {id(queue): queue for queue in queues if queue is not None}.values():

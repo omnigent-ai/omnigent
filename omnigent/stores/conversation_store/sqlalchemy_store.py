@@ -6,7 +6,7 @@ import asyncio
 import json
 import logging
 import uuid
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterator, Mapping
 from contextlib import contextmanager, suppress
 from dataclasses import asdict, fields, replace
 from itertools import batched
@@ -3239,7 +3239,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         retained = error.model_copy(
             update={
-                "original_input": original,
+                "original_input": original.model_copy(update={"startup_options": None}),
                 "cause": "Original request: " + text[:2000]
                 if text
                 else "The original request includes attachments.",
@@ -3292,16 +3292,6 @@ class SqlAlchemyConversationStore(ConversationStore):
             ).one_or_none()
             if current is None or tuple(current) != (created_at, position, raw_data):
                 return None
-            cancelled = session.scalar(
-                select(literal(1))
-                .where(
-                    SqlConversationLabel.workspace_id == workspace_id,
-                    SqlConversationLabel.conversation_id == conversation_id,
-                    SqlConversationLabel.key == STARTUP_LABEL,
-                    SqlConversationLabel.value == "cancelled",
-                )
-                .limit(1)
-            )
             session.execute(
                 delete(SqlConversationItem).where(
                     SqlConversationItem.workspace_id == workspace_id,
@@ -3310,8 +3300,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                     SqlConversationItem.created_at == created_at,
                 )
             )
-            if cancelled:
-                return None
             session.execute(insert(SqlConversationItem), [values])
             if search:
                 insert_fts_bulk(session, [(item_id, conversation_id, search)])
@@ -3422,10 +3410,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         items = [_to_item(row, data) for row, data in zip(rows, decoded, strict=True)]
         return items, rows[-1].position if more else None
 
-    def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
+    def settle_pending_inputs(
+        self, conversation_id: str, *, cancel: bool = False
+    ) -> list[tuple[str, int]]:
         """Settle startup and queued inputs under the same lock as claims and appends."""
 
-        def write(session: Session) -> list[str]:
+        def write(session: Session) -> list[tuple[str, int]]:
             self._lock_conversation(session, conversation_id)
             rows = list(
                 session.scalars(
@@ -3441,7 +3431,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
             if len(rows) > MAX_PENDING_INPUTS:
                 raise OmnigentError("Too many startup inputs to settle", code=ErrorCode.CONFLICT)
-            submitted = [row.id for row in rows if row.status == encode_item_status("incomplete")]
+            submitted = [
+                (row.id, row.position)
+                for row in rows
+                if row.status == encode_item_status("incomplete")
+            ]
             remaining = rows
             if cancel:
                 remaining = []
@@ -3746,8 +3740,19 @@ class SqlAlchemyConversationStore(ConversationStore):
         if guard is None:
             return False
 
+        return guard(self._input_guard_label_loader(session, conversation_id))
+
+    def _input_guard_label_loader(
+        self, session: Session, conversation_id: str
+    ) -> Callable[[], Mapping[str, str]]:
+        """Share one lazy bounded label read among guards in a write transaction."""
+        labels: Mapping[str, str] | None = None
+
         def load_labels() -> Mapping[str, str]:
-            return dict(
+            nonlocal labels
+            if labels is not None:
+                return labels
+            labels = dict(
                 session.execute(
                     select(SqlConversationLabel.key, SqlConversationLabel.value).where(
                         SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -3764,7 +3769,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .all()
             )
 
-        return guard(load_labels)
+            return labels
+
+        return load_labels
 
     def transition_pending_input(
         self,
@@ -3776,6 +3783,10 @@ class SqlAlchemyConversationStore(ConversationStore):
     ) -> bool:
         item = self.get_item(conversation_id, item_id)
         if item is None or item.response_id != PENDING_INPUT_RESPONSE_ID:
+            return False
+        options = getattr(item.data, "startup_options", None)
+        if options and options.native_admission:
+            # Native admissions are never executable retries, including from legacy watches.
             return False
 
         def write(session: Session) -> bool:
@@ -3795,6 +3806,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             if (
                 row is None
                 or row.response_id != PENDING_INPUT_RESPONSE_ID
+                or row.position != item.position
                 or row.status != encode_item_status(expected)
             ):
                 return False
@@ -4290,6 +4302,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                         seen_stable_ids.add(item.stable_id)
                 append_rows.append((item, prepared, search))
 
+            load_input_labels = self._input_guard_label_loader(session, conversation_id)
+            fresh_echo: bool | None = None
             replacements: dict[str, tuple[int, int]] = {}
             for item, prepared, _ in prepared_rows:
                 if item.replaces_pending_id is None or item.stable_id in existing_by_id:
@@ -4305,7 +4319,12 @@ class SqlAlchemyConversationStore(ConversationStore):
                     .limit(1)
                 )
                 if row is not None:
-                    replacements[cast(str, prepared["id"])] = (row.position, row.created_at)
+                    if fresh_echo is None:
+                        fresh_echo = bool(
+                            self.fresh_input_echo and self.fresh_input_echo(load_input_labels)
+                        )
+                    if not fresh_echo:
+                        replacements[cast(str, prepared["id"])] = (row.position, row.created_at)
                     session.execute(
                         delete(SqlConversationItem).where(
                             SqlConversationItem.workspace_id == workspace_id,
@@ -4315,13 +4334,17 @@ class SqlAlchemyConversationStore(ConversationStore):
                         )
                     )
 
-            if any(
-                item.admit_input
-                and item.response_id != PENDING_INPUT_RESPONSE_ID
-                and item.stable_id not in existing_by_id
-                and item.replaces_pending_id is None
-                for item in items
-            ) and self._pending_input_closed(session, conversation_id, ordinary=True):
+            if (
+                any(
+                    item.admit_input
+                    and item.response_id != PENDING_INPUT_RESPONSE_ID
+                    and item.stable_id not in existing_by_id
+                    and item.replaces_pending_id is None
+                    for item in items
+                )
+                and self.ordinary_input_closed is not None
+                and self.ordinary_input_closed(load_input_labels)
+            ):
                 raise OmnigentError(
                     "This role's input queue moved to its successor", code=ErrorCode.CONFLICT
                 )
@@ -4332,7 +4355,9 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and item.stable_id not in existing_by_id
             }
             if new_pending:
-                if self._pending_input_closed(session, conversation_id):
+                if self.pending_input_closed is not None and self.pending_input_closed(
+                    load_input_labels
+                ):
                     raise OmnigentError(
                         "This role's input queue moved to its successor", code=ErrorCode.CONFLICT
                     )

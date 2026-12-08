@@ -395,6 +395,16 @@ class ManagedStartupInputs:
                 "its results before sending it again with a new input id.",
                 code=ErrorCode.CONFLICT,
             )
+        if (
+            submitted
+            and saved[0].deduplicated
+            and saved[0].response_id == PENDING_INPUT_RESPONSE_ID
+            and saved[0].status == "incomplete"
+        ):
+            raise OmnigentError(
+                "This input is still awaiting delivery confirmation. Retry after it settles.",
+                code=ErrorCode.CONFLICT,
+            )
         if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
             raise OmnigentError(
                 "This input id already belongs to a different message", code=ErrorCode.CONFLICT
@@ -481,17 +491,24 @@ class ManagedStartupInputs:
             watch.cancel()
             # Join any in-flight deadline write before clearing the ID for a retry.
             await asyncio.gather(watch, return_exceptions=True)
-        if definitely_not_sent:
-            await to_thread_joined(
-                self.conversations.discard_native_admission,
-                session_id,
-                item_id,
-                expected_position=expected_position,
+        try:
+            if definitely_not_sent:
+                await to_thread_joined(
+                    self.conversations.discard_native_admission,
+                    session_id,
+                    item_id,
+                    expected_position=expected_position,
+                )
+            else:
+                await self._record_unconfirmed_native(
+                    session_id, item_id, expected_position=expected_position
+                )
+        except BaseException:
+            # A storage failure must not strand the still-incomplete generation.
+            self._watch_receipt(
+                session_id, item_id, native_admission=True, admission_position=expected_position
             )
-        else:
-            await self._record_unconfirmed_native(
-                session_id, item_id, expected_position=expected_position
-            )
+            raise
 
     async def record_launch_failure(
         self,
@@ -840,7 +857,7 @@ class ManagedStartupInputs:
                         interrupted = [item for item in items if item.status == "incomplete"]
                         if interrupted:
                             for item in interrupted:
-                                self._watch_receipt(session_id, item.id)
+                                self._watch_item(session_id, item)
                             with contextlib.suppress(TimeoutError):
                                 await asyncio.wait_for(wake.wait(), timeout=0.25)
                             continue
@@ -859,7 +876,7 @@ class ManagedStartupInputs:
                     else:
                         # Submitted and waiting for its receipt, or being delivered.
                         if head.status == "incomplete":
-                            self._watch_receipt(session_id, head.id)
+                            self._watch_item(session_id, head)
                         delay = min(delay * 2, 5.0)
                 except Exception:
                     _logger.exception("Unable to deliver saved inputs for session %s", session_id)
@@ -892,7 +909,7 @@ class ManagedStartupInputs:
             interrupted = [item for item in items if item.status == "incomplete"]
             if interrupted:
                 for item in interrupted:
-                    self._watch_receipt(session_id, item.id)
+                    self._watch_item(session_id, item)
                 return False
             await self._finish(session_id)
         # A refused input waits for an explicit retry without holding back the
@@ -909,7 +926,7 @@ class ManagedStartupInputs:
                 )
                 self._deliveries[key] = task
             elif head.status == "incomplete":
-                self._watch_receipt(session_id, head.id)
+                self._watch_item(session_id, head)
             return head.status == "in_progress"
         if state == "pending" and conv.runner_id is None:
             # The launch bound this host on a replica without its tunnel, so it
@@ -1032,7 +1049,7 @@ class ManagedStartupInputs:
                         cleared_pending_id=pending_inputs.make_pending_id(session_id, item.id),
                     )
                 elif pending_id := response.get("pending_id"):
-                    self._watch_receipt(session_id, item.id, str(pending_id))
+                    self._watch_item(session_id, item, str(pending_id))
                 # A Stop committed during delivery must remain cancelled.
                 await asyncio.to_thread(
                     self.conversations.replace_label_if,
@@ -1128,6 +1145,19 @@ class ManagedStartupInputs:
         _logger.info("Saved message for session %s waits for /clear to finish", session_id)
         return True
 
+    def _watch_item(
+        self, session_id: str, item: ConversationItem, pending_id: str | None = None
+    ) -> None:
+        """Recover the receipt's kind and generation from its persisted row."""
+        options = getattr(item.data, "startup_options", None)
+        self._watch_receipt(
+            session_id,
+            item.id,
+            pending_id,
+            native_admission=bool(options and options.native_admission),
+            admission_position=item.position,
+        )
+
     def _watch_receipt(
         self,
         session_id: str,
@@ -1152,19 +1182,18 @@ class ManagedStartupInputs:
             or pending_inputs.pending_id_for_stable_id(session_id, item_id)
             or pending_inputs.make_pending_id(session_id, item_id)
         )
-        watch = asyncio.create_task(
+        expiry = (
             self._expire_unconfirmed(
                 session_id,
                 item_id,
                 pending_id,
-                **(
-                    {"native_admission": True, "admission_position": admission_position}
-                    if native_admission
-                    else {}
-                ),
-            ),
-            name=f"startup-input-receipt-{session_id}",
+                native_admission=True,
+                admission_position=admission_position,
+            )
+            if native_admission
+            else self._expire_unconfirmed(session_id, item_id, pending_id)
         )
+        watch = asyncio.create_task(expiry, name=f"startup-input-receipt-{session_id}")
         self._receipt_watches[key] = watch
 
         def forget(done: asyncio.Task[None]) -> None:
@@ -1178,13 +1207,7 @@ class ManagedStartupInputs:
         await restore_pending_inputs(self.conversations, session_id)
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
             if item.status == "incomplete":
-                options = getattr(item.data, "startup_options", None)
-                self._watch_receipt(
-                    session_id,
-                    item.id,
-                    native_admission=bool(options and options.native_admission),
-                    admission_position=item.position,
-                )
+                self._watch_item(session_id, item)
 
     async def _expire_unconfirmed(
         self,
@@ -1196,24 +1219,18 @@ class ManagedStartupInputs:
         admission_position: int | None = None,
     ) -> None:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
+        if native_admission:
+            assert admission_position is not None
+            await self._expire_native_admission(
+                session_id, item_id, pending_id, admission_position
+            )
+            return
         await asyncio.sleep(_RECEIPT_TIMEOUT_S)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None:
             return
         cancelled = conv.labels.get(STARTUP_LABEL) == "cancelled"
         # The echo replaces the row, so append's stable-ID dedup preserves a confirmed input.
-        if native_admission:
-            assert admission_position is not None
-            replaced = await self._record_unconfirmed_native(
-                session_id, item_id, expected_position=admission_position
-            )
-            if replaced:
-                pending_inputs.resolve(session_id, pending_id)
-            if conv.host_id is not None:
-                wake_startup_worker(conv.host_id)
-            if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
-                drain[1].set()
-            return
         if not await asyncio.to_thread(
             self.conversations.transition_pending_input,
             session_id,
@@ -1233,10 +1250,46 @@ class ManagedStartupInputs:
         if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
             drain[1].set()
 
+    async def _expire_native_admission(
+        self, session_id: str, item_id: str, pending_id: str, admission_position: int
+    ) -> None:
+        """Keep the same generation's deadline alive across transient storage failures."""
+        while True:
+            await asyncio.sleep(_RECEIPT_TIMEOUT_S)
+            try:
+                conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+                if conv is None:
+                    pending_inputs.resolve(session_id, pending_id)
+                    return
+                replaced = await self._record_unconfirmed_native(
+                    session_id, item_id, expected_position=admission_position
+                )
+                if not replaced:
+                    current = await asyncio.to_thread(
+                        self.conversations.get_item, session_id, item_id
+                    )
+                    if (
+                        current is not None
+                        and current.response_id == PENDING_INPUT_RESPONSE_ID
+                        and current.position != admission_position
+                    ):
+                        return
+                pending_inputs.resolve(session_id, pending_id)
+                if conv.host_id is not None:
+                    wake_startup_worker(conv.host_id)
+                if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
+                    drain[1].set()
+                return
+            except Exception:
+                _logger.warning(
+                    "Native input receipt settlement failed; retaining its deadline", exc_info=True
+                )
+
     async def retry(self, session_id: str) -> bool:
         changed = False
         for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
-            if item.status == "failed":
+            options = getattr(item.data, "startup_options", None)
+            if item.status == "failed" and not (options and options.native_admission):
                 changed |= await asyncio.to_thread(
                     self.conversations.transition_pending_input,
                     session_id,
@@ -1261,11 +1314,22 @@ class ManagedStartupInputs:
         if task is not None:
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
-        for item_id in interrupted:
+        before = {(item.id, item.position): item for item in items}
+        for item_id, position in interrupted:
+            item = before.get((item_id, position))
+            if item is None:
+                # A concurrent admission or claim was not in the pre-settlement snapshot.
+                item = await asyncio.to_thread(self.conversations.get_item, session_id, item_id)
+                if (
+                    item is None
+                    or item.response_id != PENDING_INPUT_RESPONSE_ID
+                    or item.status != "incomplete"
+                ):
+                    continue
             pending_inputs.mark_interrupted(
-                session_id, [pending_inputs.make_pending_id(session_id, item_id)]
+                session_id, [pending_inputs.make_pending_id(session_id, item.id)]
             )
-            self._watch_receipt(session_id, item_id)
+            self._watch_item(session_id, item)
         if (drain := self._drains.get(key)) is not None:
             drain[1].set()
 

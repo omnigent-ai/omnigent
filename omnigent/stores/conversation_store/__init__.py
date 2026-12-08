@@ -610,6 +610,19 @@ class ConversationStore(ABC):
     # Invoked under the conversation lock; the guard uses only memory and this label loader.
     pending_input_closed: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None
     ordinary_input_closed: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None
+    fresh_input_echo: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None
+
+    def set_input_guards(
+        self,
+        *,
+        pending: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None,
+        ordinary: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None,
+        fresh_echo: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None,
+    ) -> None:
+        """Install guards on the store itself, including through a forwarding proxy."""
+        self.pending_input_closed = pending
+        self.ordinary_input_closed = ordinary
+        self.fresh_input_echo = fresh_echo
 
     def list_pending_inputs_page(
         self,
@@ -693,12 +706,14 @@ class ConversationStore(ABC):
         """Reopen a live linked predecessor and clear only the observed transfer attempt."""
         raise NotImplementedError
 
-    def settle_pending_inputs(self, conversation_id: str, *, cancel: bool = False) -> list[str]:
+    def settle_pending_inputs(
+        self, conversation_id: str, *, cancel: bool = False
+    ) -> list[tuple[str, int]]:
         """Atomically settle the startup label against current pending rows.
 
         With *cancel*, delete unsent inputs and retain cancellation for submitted
         inputs. Serialize with input claims, appends, and other settlement calls.
-        Return the submitted input IDs that remain after settlement.
+        Return submitted input IDs and immutable positions after settlement.
         """
         raise NotImplementedError
 
