@@ -505,6 +505,9 @@ export function useProjectTicketSearchNavigation() {
   };
 }
 
+// Only an immediate replacement may inherit the removed field's focus.
+let transferProjectSearchFocus = false;
+
 /** Filters the board; Factory phones open the same field from their search button. */
 export function ProjectBoardSearch({
   label = "Filter sessions",
@@ -524,11 +527,18 @@ export function ProjectBoardSearch({
   const query = useProjectBoardSearchStore((state) => state.query);
   const setQuery = useProjectBoardSearchStore((state) => state.setQuery);
   const inputRef = useRef<HTMLInputElement>(null);
-  const hadQueryOnMount = useRef(query !== "");
-  // A Factory settings read can move an in-progress search from the header to the board.
+  // Settings can move the search from the header to the board, even before any typing.
   useLayoutEffect(() => {
-    if (hadQueryOnMount.current && document.activeElement === document.body)
-      inputRef.current?.focus();
+    const input = inputRef.current;
+    if (transferProjectSearchFocus && document.activeElement === document.body) input?.focus();
+    transferProjectSearchFocus = false;
+    return () => {
+      if (input !== document.activeElement) return;
+      transferProjectSearchFocus = true;
+      queueMicrotask(() => {
+        transferProjectSearchFocus = false;
+      });
+    };
   }, []);
   const field = (
     <div
