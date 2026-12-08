@@ -59,9 +59,23 @@ def build_realtime_session_config(
     instructions: str,
     transcription_model: str,
     tools: list[dict[str, Any]],
+    turn_detection_type: str = "server_vad",
+    vad_eagerness: str = "auto",
+    retention_ratio: float | None = 0.8,
 ) -> dict[str, Any]:
     """Construct the OpenAI Realtime session JSON sent alongside the SDP offer."""
-    return {
+    if turn_detection_type == "semantic_vad":
+        turn_detection: dict[str, Any] = {
+            "type": "semantic_vad",
+            "eagerness": vad_eagerness,
+            "create_response": True,
+        }
+    else:
+        turn_detection = {
+            "type": "server_vad",
+            "create_response": True,
+        }
+    config: dict[str, Any] = {
         "type": "realtime",
         "model": model,
         "output_modalities": ["audio"],
@@ -69,10 +83,7 @@ def build_realtime_session_config(
         "audio": {
             "input": {
                 "transcription": {"model": transcription_model},
-                "turn_detection": {
-                    "type": "server_vad",
-                    "create_response": True,
-                },
+                "turn_detection": turn_detection,
             },
             "output": {
                 "voice": openai_wire_voice(voice),
@@ -81,6 +92,12 @@ def build_realtime_session_config(
         "tools": tools,
         "tool_choice": "auto",
     }
+    if retention_ratio is not None:
+        config["truncation"] = {
+            "type": "retention_ratio",
+            "retention_ratio": retention_ratio,
+        }
+    return config
 
 
 async def hangup_openai_realtime_call(
@@ -205,11 +222,26 @@ _LIFECYCLE_LOG_EVENTS = frozenset(
     {
         "session.created",
         "session.updated",
-        "input_audio_buffer.speech_started",
-        "input_audio_buffer.speech_stopped",
-        "response.done",
     }
 )
+_SIMPLE_FLOOR_EVENTS: dict[str, str] = {
+    "input_audio_buffer.speech_started": "user_speech_started",
+    "input_audio_buffer.speech_stopped": "user_speech_stopped",
+    "output_audio_buffer.started": "output_audio_started",
+    "output_audio_buffer.stopped": "output_audio_stopped",
+}
+
+
+def _extract_response_id(value: Any) -> str | None:
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    return None
+
+
+def _extract_str_metadata(raw: Any) -> dict[str, str]:
+    if not isinstance(raw, Mapping):
+        return {}
+    return {str(k): str(v) for k, v in raw.items() if isinstance(k, str) and isinstance(v, str)}
 
 
 def normalize_openai_sideband_event(
@@ -234,16 +266,48 @@ def normalize_openai_sideband_event(
         )
         return {
             "kind": "error",
+            "error_code": vendor_code or None,
             "vendor_code": vendor_code or "unknown",
             "vendor_type": vendor_type or "unknown",
             "message": safe_msg,
         }
 
+    simple_floor = _SIMPLE_FLOOR_EVENTS.get(etype)
+    if simple_floor is not None:
+        return {
+            "kind": "floor",
+            "event": simple_floor,
+            "event_type": etype,
+        }
+
+    if etype == "response.created":
+        resp = event.get("response") if isinstance(event.get("response"), Mapping) else {}
+        response_id = _extract_response_id(resp.get("id")) or _extract_response_id(
+            event.get("response_id")
+        )
+        return {
+            "kind": "floor",
+            "event": "response_created",
+            "event_type": etype,
+            "response_id": response_id,
+            "metadata": _extract_str_metadata(resp.get("metadata")),
+        }
+
+    if etype == "response.done":
+        resp = event.get("response") if isinstance(event.get("response"), Mapping) else {}
+        response_id = _extract_response_id(resp.get("id")) or _extract_response_id(
+            event.get("response_id")
+        )
+        return {
+            "kind": "floor",
+            "event": "response_done",
+            "event_type": etype,
+            "response_id": response_id,
+            "status": resp.get("status"),
+        }
+
     if etype in _LIFECYCLE_LOG_EVENTS:
-        status = None
-        if etype == "response.done" and isinstance(event.get("response"), Mapping):
-            status = event["response"].get("status")
-        return {"kind": "lifecycle_log", "event_type": etype, "status": status}
+        return {"kind": "lifecycle_log", "event_type": etype, "status": None}
 
     if etype == "conversation.item.input_audio_transcription.delta":
         delta = str(event.get("delta") or "")
@@ -302,6 +366,7 @@ def normalize_openai_sideband_event(
                 "call_id": call_id,
                 "name": str(item.get("name") or ""),
                 "raw_args": str(item.get("arguments") or "{}"),
+                "response_id": _extract_response_id(event.get("response_id")),
             }
 
     return None
@@ -312,9 +377,10 @@ async def send_sideband_tool_result(
     *,
     call_id: str,
     result: Mapping[str, Any],
+    request_response: bool = True,
     timeout_s: float = SIDEBAND_SEND_TIMEOUT_S,
 ) -> None:
-    """Send a bounded ``function_call_output`` + ``response.create`` pair over the sideband."""
+    """Send a bounded ``function_call_output`` and optional ``response.create`` over sideband."""
     try:
         async with asyncio.timeout(timeout_s):
             await ws.send(
@@ -329,11 +395,43 @@ async def send_sideband_tool_result(
                     }
                 )
             )
-            await ws.send(json.dumps({"type": "response.create"}))
+            if request_response:
+                await ws.send(json.dumps({"type": "response.create"}))
     except TimeoutError:
         _logger.warning("Timed out sending Realtime sideband tool output for call_id=%s", call_id)
     except Exception:  # noqa: BLE001 - sideband send failure must not crash tool execution
         _logger.debug("Skipped Realtime sideband tool output send for call_id=%s", call_id)
+
+
+async def send_sideband_context_item(
+    ws: Any,
+    *,
+    text: str,
+    role: str = "system",
+    send_timeout_s: float = SIDEBAND_SEND_TIMEOUT_S,
+) -> bool:
+    """Send a bounded silent context message item over the sideband WebSocket."""
+    try:
+        async with asyncio.timeout(send_timeout_s):
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "conversation.item.create",
+                        "item": {
+                            "type": "message",
+                            "role": role,
+                            "content": [{"type": "input_text", "text": text}],
+                        },
+                    }
+                )
+            )
+        return True
+    except TimeoutError:
+        _logger.warning("Timed out sending Realtime sideband context item")
+        return False
+    except Exception:  # noqa: BLE001 - best-effort context sync must not crash caller
+        _logger.debug("Skipped Realtime sideband context item send")
+        return False
 
 
 async def send_sideband_system_notice(
@@ -343,24 +441,46 @@ async def send_sideband_system_notice(
     timeout_s: float = SIDEBAND_SEND_TIMEOUT_S,
 ) -> None:
     """Send a bounded system notice item over the sideband WebSocket."""
+    await send_sideband_context_item(
+        ws,
+        text=notice,
+        role="system",
+        send_timeout_s=timeout_s,
+    )
+
+
+async def send_sideband_response_create(
+    ws: Any,
+    *,
+    instructions: str,
+    metadata: dict[str, str] | None = None,
+    tool_choice: str = "none",
+    send_timeout_s: float = SIDEBAND_SEND_TIMEOUT_S,
+) -> bool:
+    """Trigger a bounded proactive Realtime response (tool-free by default)."""
+    response_body: dict[str, Any] = {
+        "instructions": instructions,
+        "tool_choice": tool_choice,
+    }
+    if metadata:
+        response_body["metadata"] = dict(metadata)
     try:
-        async with asyncio.timeout(timeout_s):
+        async with asyncio.timeout(send_timeout_s):
             await ws.send(
                 json.dumps(
                     {
-                        "type": "conversation.item.create",
-                        "item": {
-                            "type": "message",
-                            "role": "user",
-                            "content": [{"type": "input_text", "text": notice}],
-                        },
+                        "type": "response.create",
+                        "response": response_body,
                     }
                 )
             )
+        return True
     except TimeoutError:
-        _logger.warning("Timed out sending Realtime sideband confirmation notice")
-    except Exception:  # noqa: BLE001 - confirmation dispatch already succeeded
-        _logger.debug("Skipped Realtime sideband confirmation notice send")
+        _logger.warning("Timed out sending Realtime sideband response.create")
+        return False
+    except Exception:  # noqa: BLE001 - best-effort announcement must not crash caller
+        _logger.debug("Skipped Realtime sideband response.create send")
+        return False
 
 
 async def send_sideband_session_instructions(

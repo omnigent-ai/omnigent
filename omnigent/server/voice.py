@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 import os
 import re
 import ssl
@@ -68,7 +69,13 @@ from omnigent.server.voice_sanitize import (
     TRUNCATION_NOTICE as TRUNCATION_NOTICE,
 )
 from omnigent.server.voice_sanitize import (
+    sanitize_for_voice_context as sanitize_for_voice_context,
+)
+from omnigent.server.voice_sanitize import (
     sanitize_text_for_speech as sanitize_text_for_speech,
+)
+from omnigent.server.voice_sanitize import (
+    wrap_untrusted_voice_data as wrap_untrusted_voice_data,
 )
 
 _logger = logging.getLogger(__name__)
@@ -96,6 +103,7 @@ REASON_UNSUPPORTED_PROVIDER = "unsupported_provider"
 ALLOW_CLOUD_ENV = "OMNIGENT_VOICE_ALLOW_CLOUD"
 ALLOW_CUSTOM_CLOUD_ENV = "OMNIGENT_VOICE_ALLOW_CUSTOM_CLOUD"
 ALLOW_LIVE_AUTO_DISPATCH_ENV = "OMNIGENT_VOICE_ALLOW_LIVE_AUTO_DISPATCH"
+LIVE_CONTEXT_MODE_ENV = "OMNIGENT_VOICE_LIVE_CONTEXT_MODE"
 OPENAI_API_KEY_ENV = "OPENAI_API_KEY"
 OPENAI_VOICE_API_KEY_ENV = "OMNIGENT_VOICE_OPENAI_API_KEY"
 OPENAI_STT_MODEL_ENV = "OMNIGENT_VOICE_OPENAI_STT_MODEL"
@@ -103,6 +111,8 @@ OPENAI_TTS_MODEL_ENV = "OMNIGENT_VOICE_OPENAI_TTS_MODEL"
 OPENAI_TTS_VOICE_ENV = "OMNIGENT_VOICE_OPENAI_TTS_VOICE"
 OPENAI_LIVE_MODEL_ENV = "OMNIGENT_VOICE_OPENAI_LIVE_MODEL"
 OPENAI_LIVE_TRANSCRIPTION_MODEL_ENV = "OMNIGENT_VOICE_OPENAI_LIVE_TRANSCRIPTION_MODEL"
+OPENAI_LIVE_TURN_DETECTION_ENV = "OMNIGENT_VOICE_OPENAI_LIVE_TURN_DETECTION"
+OPENAI_LIVE_VAD_EAGERNESS_ENV = "OMNIGENT_VOICE_OPENAI_LIVE_VAD_EAGERNESS"
 
 ELEVENLABS_API_KEY_ENV = "ELEVENLABS_API_KEY"
 ELEVENLABS_VOICE_API_KEY_ENV = "OMNIGENT_VOICE_ELEVENLABS_API_KEY"
@@ -140,6 +150,15 @@ VALID_TURN_DETECTION_MODES = frozenset({"server_vad", "manual"})
 VALID_CONVERSATION_MODES = frozenset({"cascaded", "live"})
 VALID_CONVERSATION_TURN_MODES = frozenset({"manual", "silence"})
 VALID_CONVERSATION_LIVE_DISPATCH_MODES = frozenset({"confirm", "auto"})
+DEFAULT_LIVE_CONTEXT_MODE = "sanitized"
+VALID_LIVE_CONTEXT_MODES = frozenset({"sanitized", "metadata_only"})
+DEFAULT_LIVE_TURN_DETECTION = "server_vad"
+VALID_LIVE_TURN_DETECTION_MODES = frozenset({"server_vad", "semantic_vad"})
+DEFAULT_LIVE_VAD_EAGERNESS = "auto"
+VALID_LIVE_VAD_EAGERNESS_MODES = frozenset({"low", "medium", "high", "auto"})
+DEFAULT_LIVE_TRUNCATION_RETENTION_RATIO = 0.8
+MIN_LIVE_TRUNCATION_RETENTION_RATIO = 0.1
+MAX_LIVE_TRUNCATION_RETENTION_RATIO = 1.0
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 _SAFE_VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -209,6 +228,9 @@ class CloudProviderConfig:
     live_models: tuple[str, ...] = ()
     default_live_model: str | None = None
     live_transcription_model: str | None = None
+    live_turn_detection: str = DEFAULT_LIVE_TURN_DETECTION
+    live_vad_eagerness: str = DEFAULT_LIVE_VAD_EAGERNESS
+    live_truncation_retention_ratio: float | None = DEFAULT_LIVE_TRUNCATION_RETENTION_RATIO
     stt_models_pinned: bool = False
     tts_models_pinned: bool = False
     live_models_pinned: bool = False
@@ -339,6 +361,7 @@ class VoiceServerConfig:
     allow_cloud: bool = True
     allow_custom_cloud: bool = False
     allow_live_auto_dispatch: bool | None = None
+    live_context_mode: str = DEFAULT_LIVE_CONTEXT_MODE
     default_profile: str = DEFAULT_VOICE_PROFILE
     profiles: dict[str, VoiceProfileSpec] = field(default_factory=dict)
     openai: CloudProviderConfig | None = None
@@ -574,6 +597,30 @@ def _resolve_valid_voice_override(
     return fallback
 
 
+def _resolve_valid_choice_override(
+    env_var: str | None,
+    cfg_value: Any,
+    *,
+    allowed: frozenset[str],
+    fallback: str,
+    context: str,
+) -> str:
+    if env_var:
+        env_raw = os.environ.get(env_var, "").strip().lower()
+        if env_raw:
+            if env_raw in allowed:
+                return env_raw
+            _logger.warning("ignoring invalid %s value %r", env_var, env_raw)
+    if isinstance(cfg_value, str) and cfg_value.strip():
+        cleaned = cfg_value.strip().lower()
+        if cleaned in allowed:
+            return cleaned
+        _logger.warning("ignoring invalid %s value %r", context, cfg_value)
+    elif cfg_value is not None:
+        _logger.warning("ignoring invalid %s value %r", context, cfg_value)
+    return fallback
+
+
 def _parse_cloud_provider(
     provider_id: str,
     raw: Mapping[str, Any] | None,
@@ -591,6 +638,8 @@ def _parse_cloud_provider(
     default_live_models: tuple[str, ...] = (),
     live_transcription_model_env: str | None = None,
     default_live_transcription_model: str | None = None,
+    live_turn_detection_env: str | None = None,
+    live_vad_eagerness_env: str | None = None,
 ) -> CloudProviderConfig:
     cfg = raw if isinstance(raw, Mapping) else {}
     enabled = _enabled(cfg.get("enabled", True))
@@ -692,6 +741,42 @@ def _parse_cloud_provider(
         else:
             live_transcription_model = candidate_live_stt
 
+    live_turn_detection = _resolve_valid_choice_override(
+        live_turn_detection_env,
+        cfg.get("live_turn_detection"),
+        allowed=VALID_LIVE_TURN_DETECTION_MODES,
+        fallback=DEFAULT_LIVE_TURN_DETECTION,
+        context=f"{provider_id}.live_turn_detection",
+    )
+    live_vad_eagerness = _resolve_valid_choice_override(
+        live_vad_eagerness_env,
+        cfg.get("live_vad_eagerness"),
+        allowed=VALID_LIVE_VAD_EAGERNESS_MODES,
+        fallback=DEFAULT_LIVE_VAD_EAGERNESS,
+        context=f"{provider_id}.live_vad_eagerness",
+    )
+    live_truncation_retention_ratio: float | None = DEFAULT_LIVE_TRUNCATION_RETENTION_RATIO
+    if "live_truncation_retention_ratio" in cfg:
+        ratio_raw = cfg.get("live_truncation_retention_ratio")
+        if ratio_raw is None:
+            live_truncation_retention_ratio = None
+        elif (
+            isinstance(ratio_raw, (int, float))
+            and not isinstance(ratio_raw, bool)
+            and math.isfinite(float(ratio_raw))
+            and MIN_LIVE_TRUNCATION_RETENTION_RATIO
+            <= float(ratio_raw)
+            <= MAX_LIVE_TRUNCATION_RETENTION_RATIO
+        ):
+            live_truncation_retention_ratio = float(ratio_raw)
+        else:
+            _logger.warning(
+                "ignoring invalid %s.live_truncation_retention_ratio %r; using %.1f",
+                provider_id,
+                ratio_raw,
+                DEFAULT_LIVE_TRUNCATION_RETENTION_RATIO,
+            )
+
     timeout_raw = cfg.get("timeout_s", 15.0)
     timeout_s = (
         float(timeout_raw)
@@ -717,6 +802,9 @@ def _parse_cloud_provider(
         live_models=live_models,
         default_live_model=default_live_model,
         live_transcription_model=live_transcription_model,
+        live_turn_detection=live_turn_detection,
+        live_vad_eagerness=live_vad_eagerness,
+        live_truncation_retention_ratio=live_truncation_retention_ratio,
         stt_models_pinned=stt_models_pinned,
         tts_models_pinned=tts_models_pinned,
         live_models_pinned=live_models_pinned,
@@ -753,6 +841,14 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
     else:
         allow_live_auto_dispatch = None
 
+    live_context_mode = _resolve_valid_choice_override(
+        LIVE_CONTEXT_MODE_ENV,
+        voice_cfg.get("live_context_mode"),
+        allowed=VALID_LIVE_CONTEXT_MODES,
+        fallback=DEFAULT_LIVE_CONTEXT_MODE,
+        context="voice.live_context_mode",
+    )
+
     raw_providers = voice_cfg.get("providers")
     providers_cfg = raw_providers if isinstance(raw_providers, Mapping) else {}
 
@@ -772,6 +868,8 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
         default_live_models=DEFAULT_OPENAI_LIVE_MODELS,
         live_transcription_model_env=OPENAI_LIVE_TRANSCRIPTION_MODEL_ENV,
         default_live_transcription_model=DEFAULT_OPENAI_LIVE_TRANSCRIPTION_MODEL,
+        live_turn_detection_env=OPENAI_LIVE_TURN_DETECTION_ENV,
+        live_vad_eagerness_env=OPENAI_LIVE_VAD_EAGERNESS_ENV,
     )
     elevenlabs_cfg = _parse_cloud_provider(
         PROVIDER_ELEVENLABS,
@@ -860,6 +958,7 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
         allow_cloud=allow_cloud,
         allow_custom_cloud=allow_custom_cloud,
         allow_live_auto_dispatch=allow_live_auto_dispatch,
+        live_context_mode=live_context_mode,
         default_profile=default_profile,
         profiles=profiles,
         openai=openai_cfg,
