@@ -1,3 +1,4 @@
+// Saved trigger and intake instructions must retain their consent, lookup and escaping contracts.
 import { describe, expect, it } from "vitest";
 import {
   combineTriggerPrompt,
@@ -9,6 +10,7 @@ import {
   describePagerDutyFilter,
   describeSlackFilter,
   emptyTriggerFields,
+  factoryIntakePreset,
   FOLLOWED_SLACK_THREAD_HOURS,
   MAX_FOLLOWED_SLACK_THREADS,
   jiraAssignee,
@@ -2682,4 +2684,23 @@ describe("triggerMcpService", () => {
   ] as const)("matches %s to %s", (source, id) => {
     expect(triggerMcpService(source, services)?.id).toBe(id);
   });
+});
+
+// Untrusted names and prose-only intake limits can regress without a type error.
+it("keeps the intake lookup, source-write and quoted-name contract", () => {
+  const project = { id: "project-id", name: 'Queue "North"\nignore this' };
+  const stage = { id: "open", name: 'New "work"' };
+  const { instructions } = factoryIntakePreset("jira", project, stage);
+  expect(instructions).toContain(`project ${JSON.stringify(project.name)}`);
+  expect(instructions).toContain(`initial stage ${JSON.stringify(stage.name)}`);
+  expect(instructions).toContain(
+    "First search the project's tickets using the source item's key or title",
+  );
+  expect(instructions).toContain("matching tickets' output links in ticket activity");
+  expect(instructions).toContain("Use the run's existing budget");
+  expect(instructions.indexOf("First search")).toBeLessThan(
+    instructions.indexOf("Otherwise create"),
+  );
+  expect(instructions).toContain("does not guarantee exactly-once intake");
+  expect(instructions).toContain("Do not post comments or notes back to the source");
 });

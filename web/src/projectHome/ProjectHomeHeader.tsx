@@ -185,7 +185,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
           projectName={projectName}
           owner={owner}
           betaAvailable={betaAvailable === true}
-          initialStage={initialStage!}
+          initialStage={initialStage}
           compact={isMobile}
         />
       )}
@@ -207,7 +207,7 @@ function FactoryHeaderConnections({
   projectName: string;
   owner: boolean;
   betaAvailable: boolean;
-  initialStage: FactoryStage;
+  initialStage: FactoryStage | undefined;
   compact: boolean;
 }) {
   const [settingsOpen, setSettingsOpen] = useState(false);

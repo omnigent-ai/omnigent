@@ -64,7 +64,11 @@ async def server(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterat
 
 async def _project(client: httpx.AsyncClient, db_uri: str, *, opted_in: bool = True) -> str:
     name = f"Board {uuid.uuid4().hex[:8]}"
-    created = await client.post("/v1/projects", json={"name": name}, headers=AS_ALICE)
+    created = await client.post(
+        "/v1/projects",
+        json={"name": name, "config": {"host_type": "managed"}},
+        headers=AS_ALICE,
+    )
     assert created.status_code == 200, created.text
     project_id = created.json()["id"]
     if opted_in:
@@ -581,6 +585,32 @@ async def test_only_the_owner_turns_factory_on_in_person(server: Any, db_uri: st
     assert turned_off.status_code == 200 and turned_off.json()["enabled"] is False
     assert (await client.get(url, headers=AS_ALICE)).status_code == 404
     assert (await client.put(url, json={"enabled": "yes"}, headers=AS_ALICE)).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_factory_enable_requires_runtime_defaults_but_disable_recovers(
+    server: Any,
+    db_uri: str,
+) -> None:
+    """Enable rejects an incomplete runtime while disable remains a recovery path."""
+    client, _provider, app = await server("factory")
+    created = await client.post(
+        "/v1/projects",
+        json={"name": "Incomplete runtime", "config": {"host_id": "host_abc"}},
+        headers=AS_ALICE,
+    )
+    assert created.status_code == 200, created.text
+    project_id = created.json()["id"]
+    url = f"/v1/projects/{project_id}/factory"
+
+    refused = await client.put(url, json={"enabled": True}, headers=AS_ALICE)
+    assert refused.status_code == 400, refused.text
+    assert "working directory" in refused.json()["error"]["message"]
+
+    app.state.factory.settings.update(project_id, actor_user_id=ALICE, changes={"enabled": True})
+    disabled = await client.put(url, json={"enabled": False}, headers=AS_ALICE)
+    assert disabled.status_code == 200, disabled.text
+    assert disabled.json()["enabled"] is False
 
 
 @pytest.mark.asyncio
