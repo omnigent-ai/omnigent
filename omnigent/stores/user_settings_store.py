@@ -7,6 +7,7 @@ Account deletion already removes a user's ``preferences`` rows.
 
 from __future__ import annotations
 
+import json
 import logging
 import threading
 from collections.abc import Callable
@@ -19,7 +20,7 @@ from sqlalchemy.orm import Session
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.compression import decode
 from omnigent.db.db_models import SqlPreference, current_workspace_id
-from omnigent.db.preference_rows import upsert_preference_row
+from omnigent.db.preference_rows import lock_preference_value, upsert_preference_row
 from omnigent.db.utils import (
     get_or_create_engine,
     make_named_managed_session_maker,
@@ -30,12 +31,20 @@ from omnigent.server.server_config import (
     SESSION_TITLE_INSTRUCTIONS_MAX_CHARS,
     normalize_session_title_instructions,
 )
+from omnigent.server.voice import (
+    VoiceServerConfig,
+    default_voice_settings,
+    load_voice_config,
+    normalize_voice_settings,
+)
 
 _logger = logging.getLogger(__name__)
 
 SESSION_TITLE_INSTRUCTIONS_PREFERENCE_KEY = "session_title_instructions"
+VOICE_SETTINGS_PREFERENCE_KEY = "voice_settings"
 # UTF-8 needs at most four bytes per character.
 _MAX_DECODED_BYTES = SESSION_TITLE_INSTRUCTIONS_MAX_CHARS * 4
+_MAX_VOICE_SETTINGS_BYTES = 16_000
 
 
 class UserSettingsStore:
@@ -117,6 +126,89 @@ class UserSettingsStore:
 
         run_write_transaction(self._session_immediate, "save_session_title_instructions", write)
         return value or None
+
+    def get_voice_settings(
+        self, *, user_id: str | None, config: VoiceServerConfig | None = None
+    ) -> dict[str, Any]:
+        """Return the user's saved non-secret voice settings, or defaults when unset."""
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+        with self._session("read_voice_settings") as session:
+            raw = session.scalar(
+                select(type_coerce(SqlPreference.value, LargeBinary)).where(
+                    SqlPreference.workspace_id == current_workspace_id(),
+                    SqlPreference.user_id == preference_user_id,
+                    SqlPreference.key == VOICE_SETTINGS_PREFERENCE_KEY,
+                )
+            )
+        return _decode_voice_settings(raw, config)
+
+    def save_voice_settings(
+        self,
+        settings: dict[str, Any],
+        *,
+        user_id: str | None,
+        config: VoiceServerConfig | None = None,
+    ) -> dict[str, Any]:
+        """Merge the edited fields into the caller's current settings."""
+        preference_user_id = RESERVED_USER_LOCAL if user_id is None else user_id
+        if config is None:
+            config = load_voice_config()
+        initial = "{}"
+
+        def write(session: Session) -> dict[str, Any]:
+            require_active_account(session, user_id)
+            raw = lock_preference_value(
+                session,
+                user_id=preference_user_id,
+                key=VOICE_SETTINGS_PREFERENCE_KEY,
+                initial=initial,
+            )
+            merged = _decode_voice_settings(raw, config) | settings
+            for role_key, role_attr in (("stt", "transcription"), ("tts", "synthesis")):
+                profile_key = f"{role_key}_profile"
+                if profile_key not in settings:
+                    continue
+                profile_id = settings[profile_key]
+                if isinstance(profile_id, str):
+                    profile_id = profile_id.strip()
+                if profile_id == "custom":
+                    continue
+                profile = config.profiles.get(profile_id) if isinstance(profile_id, str) else None
+                role = getattr(profile, role_attr, None)
+                if role is None:
+                    raise ValueError(f"Unknown {role_attr} profile.")
+                provider_key = f"{role_key}_provider"
+                if (
+                    provider_key in settings
+                    and settings[provider_key].strip().lower() != role.provider
+                ):
+                    raise ValueError(f"The selected {role_attr} profile uses another provider.")
+                merged[provider_key] = role.provider
+            normalized = normalize_voice_settings(merged)
+            encoded = json.dumps(normalized, sort_keys=True)
+            if len(encoded.encode("utf-8")) > _MAX_VOICE_SETTINGS_BYTES:
+                raise ValueError("Voice settings payload exceeds size limit")
+            upsert_preference_row(
+                session,
+                user_id=preference_user_id,
+                key=VOICE_SETTINGS_PREFERENCE_KEY,
+                value=encoded,
+            )
+            return normalized
+
+        return run_write_transaction(self._session_immediate, "save_voice_settings", write)
+
+
+def _decode_voice_settings(raw: bytes | None, config: VoiceServerConfig | None) -> dict[str, Any]:
+    try:
+        decoded = decode(raw, max_decoded_bytes=_MAX_VOICE_SETTINGS_BYTES)
+        if decoded is not None:
+            parsed = json.loads(decoded)
+            if isinstance(parsed, dict) and parsed:
+                return normalize_voice_settings(parsed)
+    except (ValueError, zstandard.ZstdError):
+        _logger.warning("stored voice settings are unreadable")
+    return default_voice_settings(config)
 
 
 # custom-lint: disable-next=workspace-scoped-cache -- keyed by database URL; queries scope rows

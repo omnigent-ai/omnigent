@@ -16,10 +16,9 @@ Two backends, picked transparently:
   :data:`_KEYRING_SERVICE`.
 - **A ``0600`` JSON file** at ``<config_home>/secrets.json`` (a flat
   ``{name: secret}`` mapping). Used when the user forces it via
-  ``OMNIGENT_DISABLE_KEYRING`` or a keyring call raises
-  :class:`keyring.errors.KeyringError` (e.g. a headless box with no
-  unlocked keyring backend). The file is created with — and re-chmod'd
-  to — mode ``0600`` so other users on a shared host cannot read it.
+  ``OMNIGENT_DISABLE_KEYRING`` or the operation permits file fallback.
+  Updates replace the file atomically with
+  mode ``0600`` so other users on a shared host cannot read it.
 
 ``keyring`` is a dependency, but it has no usable backend on every host
 (headless Linux without a Secret Service, locked keyrings, CI); the file
@@ -35,11 +34,14 @@ from __future__ import annotations
 
 import json
 import os
+from pathlib import Path
 
 import keyring
 import keyring.errors
+from filelock import FileLock
 
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.util.private_file import write_private_file
 
 # The subset of keyring exceptions that mean "this backend can't serve the
 # request" (locked / headless / no backend) — we fall back to the file
@@ -78,10 +80,7 @@ def _use_keyring() -> bool:
     """Return whether the OS-keychain backend should be used.
 
     The keychain backend is used unless the user forces the file backend
-    via :data:`_DISABLE_KEYRING_ENV`. A failure *inside* a keyring call (a
-    :class:`keyring.errors.KeyringError`, e.g. a locked or headless
-    backend) is handled at the call site by falling back to the file
-    backend, not here.
+    via :data:`_DISABLE_KEYRING_ENV`. Each operation handles keyring failures.
 
     :returns: ``True`` unless ``OMNIGENT_DISABLE_KEYRING`` is truthy.
     """
@@ -92,10 +91,7 @@ def active_backend() -> str:
     """Return the secret backend currently in effect, for diagnostics.
 
     Used by the readout / setup command to tell the user where their
-    secrets are stored. This reflects the *configured* preference (keyring
-    when importable and not disabled), not whether a specific keyring call
-    would succeed — a transient keyring failure falls back to the file
-    backend at the call site.
+    secrets are stored. The result reflects the configured backend preference.
 
     :returns: :data:`KEYRING_BACKEND` (``"keyring"``) or
         :data:`FILE_BACKEND` (``"file"``).
@@ -144,53 +140,49 @@ def _read_secrets_file() -> dict[str, str]:
     return data
 
 
-def _write_secrets_file(secrets: dict[str, str]) -> None:
-    """Write the file-backend secrets mapping with ``0600`` permissions.
-
-    Creates the config home directory if absent, writes the JSON mapping,
-    and (re-)applies mode ``0600`` to the file so that on a shared host no
-    other user can read stored API keys.
-
-    :param secrets: The full ``{name: secret}`` mapping to persist, e.g.
-        ``{"anthropic": "sk-ant-...", "openrouter": "sk-or-..."}``.
-    """
-    path = _secrets_path()
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    # Create the file 0600 from the start via os.open(O_CREAT, 0o600) rather than
-    # a plain open()+chmod-after: the latter briefly leaves a freshly-created
-    # secrets file group/world-readable until the chmod lands. The trailing chmod
-    # still tightens an already-existing file a prior run may have created wider.
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w", encoding="utf-8") as f:
-        json.dump(secrets, f, indent=2)
-    os.chmod(path, 0o600)
+def _update_file_secret(name: str, value: str | None) -> None:
+    path = Path(_secrets_path())
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with FileLock(str(path) + ".lock", mode=0o600):
+        secrets = _read_secrets_file()
+        if value is None:
+            if name not in secrets:
+                return
+            del secrets[name]
+        else:
+            secrets[name] = value
+        write_private_file(path, json.dumps(secrets, indent=2).encode("utf-8"))
 
 
-def store_secret(name: str, value: str) -> None:
+def store_secret(name: str, value: str, *, require_keyring_confirmation: bool = False) -> None:
     """Store *value* under *name*, using the active backend.
 
-    Tries the OS keychain when enabled; on a :class:`keyring.errors.KeyringError`
-    (e.g. a locked or absent keyring) it transparently falls back to the
-    ``0600`` JSON file so the secret is never lost to a keyring hiccup.
+    By default, a keyring failure falls back to the ``0600`` JSON file.
 
     :param name: The stable secret name, matching the ``<name>`` in a
         ``keychain:<name>`` reference, e.g. ``"anthropic"``.
     :param value: The secret value to store, e.g. ``"sk-ant-..."``.
+    :param require_keyring_confirmation: Fail if an enabled keyring backend
+        rejects the write. A disabled or absent backend uses the file.
     """
     if _use_keyring():
         try:
             keyring.set_password(_KEYRING_SERVICE, name, value)
-            return
-        except _KEYRING_ERRORS:
-            # Keyring is importable but the backend can't store right now
-            # (locked, headless, no backend) — fall through to the file.
+        except keyring.errors.NoKeyringError:
             pass
-    secrets = _read_secrets_file()
-    secrets[name] = value
-    _write_secrets_file(secrets)
+        except _KEYRING_ERRORS:
+            if require_keyring_confirmation:
+                raise OmnigentError(
+                    "Could not update the OS keyring.", code=ErrorCode.INVALID_INPUT
+                ) from None
+        else:
+            if require_keyring_confirmation and os.path.exists(_secrets_path()):
+                _update_file_secret(name, None)
+            return
+    _update_file_secret(name, value)
 
 
-def load_secret(name: str) -> str | None:
+def load_secret(name: str, *, include_file_if_missing: bool = False) -> str | None:
     """Return the secret stored under *name*, or ``None`` if absent.
 
     Tries the OS keychain when enabled; on a :class:`keyring.errors.KeyringError`
@@ -198,6 +190,8 @@ def load_secret(name: str) -> str | None:
     the keyring access failure instead of treating the secret as absent.
 
     :param name: The stable secret name, e.g. ``"anthropic"``.
+    :param include_file_if_missing: Also check the file when a successful
+        keyring lookup finds no entry.
     :returns: The stored secret value, e.g. ``"sk-ant-..."``, or ``None``
         when the selected backend is accessible but has no secret under *name*.
     :raises OmnigentError: If the keyring is inaccessible and no file secret exists.
@@ -206,7 +200,10 @@ def load_secret(name: str) -> str | None:
     if _use_keyring():
         try:
             stored: str | None = keyring.get_password(_KEYRING_SERVICE, name)
-            return stored
+            if stored is not None or not include_file_if_missing:
+                return stored
+        except keyring.errors.NoKeyringError:
+            pass
         except _KEYRING_ERRORS as exc:
             keyring_error_name = type(exc).__name__
     stored = _read_secrets_file().get(name)
@@ -222,23 +219,26 @@ def load_secret(name: str) -> str | None:
     return stored
 
 
-def delete_secret(name: str) -> None:
-    """Delete the secret stored under *name*, if present.
-
-    Tries the OS keychain when enabled; on a :class:`keyring.errors.KeyringError`
-    (which includes ``PasswordDeleteError`` for an absent entry) it falls
-    back to the file backend. Deleting a name that does not exist is a
-    no-op in either backend.
-
-    :param name: The stable secret name to delete, e.g. ``"anthropic"``.
-    """
+def delete_secret(name: str, *, require_keyring_confirmation: bool = False) -> None:
+    """Delete from the active backend. Confirmed deletion also clears the file copy."""
     if _use_keyring():
         try:
-            keyring.delete_password(_KEYRING_SERVICE, name)
-            return
-        except _KEYRING_ERRORS:
+            try:
+                keyring.delete_password(_KEYRING_SERVICE, name)
+                if not require_keyring_confirmation:
+                    return
+            except keyring.errors.PasswordDeleteError:
+                if (
+                    require_keyring_confirmation
+                    and keyring.get_password(_KEYRING_SERVICE, name) is not None
+                ):
+                    raise
+        except keyring.errors.NoKeyringError:
             pass
-    secrets = _read_secrets_file()
-    if name in secrets:
-        del secrets[name]
-        _write_secrets_file(secrets)
+        except _KEYRING_ERRORS:
+            if require_keyring_confirmation:
+                _update_file_secret(name, None)
+                raise OmnigentError(
+                    "Could not confirm deletion from the OS keyring.", code=ErrorCode.INVALID_INPUT
+                ) from None
+    _update_file_secret(name, None)

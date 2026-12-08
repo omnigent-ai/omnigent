@@ -435,6 +435,7 @@ import {
   writeBackgroundSessionTitlesEnabled,
 } from "@/lib/backgroundSessionTitlesPreferences";
 import { SettingsHarnessesSection } from "./settings/SettingsHarnessesSection";
+import { SettingsVoiceSection } from "./settings/SettingsVoiceSection";
 import { SettingsCustomAgentsSection } from "./settings/SettingsCustomAgentsSection";
 import { SearchableShortcutsList } from "./settings/SearchableShortcutsList";
 import { PickerVisibilitySetting } from "./settings/PickerVisibilitySetting";
@@ -517,6 +518,7 @@ export function SettingsPage() {
       {section === "harnesses" && <SettingsHarnessesSection />}
       {section === "custom-agents" && <SettingsCustomAgentsSection />}
       {section === "git" && <GitSection />}
+      {section === "voice" && <SettingsVoiceSection />}
       {section === "integrations" && <IntegrationsSection />}
       {section === "mcp" && (
         <SettingsItem entry={MCP_SERVICES_ENTRY}>

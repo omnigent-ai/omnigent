@@ -604,6 +604,26 @@ disable them.
 
 </details>
 
+#### Dictate a message or listen to a reply
+
+In the web or desktop app, use the composer microphone to dictate a message.
+See the [composer controls](feature-map/composer.md#sub-features) for how to
+keep, send or discard a take. On a completed assistant reply, choose **Read
+aloud** to listen, then **Stop reading aloud** to stop playback. The speech
+filter skips recognized code blocks, tables and URLs and redacts common
+credential patterns.
+
+Open **Settings → Voice** to choose dictation and playback independently.
+The built-in profile uses automatic dictation and a local browser voice for
+playback when one is available for your language. Browser dictation may send
+audio to the browser's speech service.
+
+To use OpenAI or ElevenLabs, check the provider under **Server providers**,
+turn on **Allow cloud voice providers**, then choose a server profile or
+customize the provider for either role. Omnigent sends microphone audio for
+dictation or filtered reply text for playback to the selected provider.
+See [server profiles and credentials](designs/provider-neutral-voice.md#configuration-and-capability-discovery).
+
 ### 3. Choose & switch models
 
 ```bash

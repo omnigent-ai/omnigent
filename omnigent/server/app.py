@@ -198,6 +198,7 @@ from omnigent.server.routes.space_permissions import stores_space_grants
 from omnigent.server.routes.terminal_attach import create_terminal_attach_router
 from omnigent.server.routes.usage import create_usage_router
 from omnigent.server.routes.user_settings import create_user_settings_router
+from omnigent.server.routes.voice import create_voice_router
 from omnigent.server.routes.workflow_permissions import stores_workflow_grants
 from omnigent.server.runner_session_init import (
     TRANSIENT_REJECTION_STATUSES,
@@ -4679,10 +4680,7 @@ def create_app(
         installable_harnesses = (
             sorted(ui_installable_harnesses()) if current_harness_install_enabled else []
         )
-        # dictation_available gates the composer mic button's server
-        # speech-to-text fallback (designs/server-dictation.md). Checks
-        # config presence only (extra installed + models on disk) — no
-        # model is loaded here.
+        # Probe the default engine without loading its model during client startup.
         from omnigent.server.dictation import engine_availability
 
         dictation_available, _ = engine_availability()
@@ -5063,9 +5061,23 @@ def create_app(
     # (designs/server-dictation.md). Availability is probed lazily, so
     # registering unconditionally is free for servers without the extra.
     app.include_router(
-        create_dictation_router(auth_provider=auth_provider),
+        create_dictation_router(
+            auth_provider=auth_provider,
+            user_settings_store=user_settings_store,
+            server_config=resolved_server_config,
+        ),
         prefix="/v1",
         tags=["dictation"],
+    )
+    app.include_router(
+        create_voice_router(
+            auth_provider=auth_provider,
+            permission_store=permission_store,
+            server_config=resolved_server_config,
+            user_settings_store=user_settings_store,
+        ),
+        prefix="/v1",
+        tags=["voice"],
     )
     app.include_router(
         create_terminal_attach_router(

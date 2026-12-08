@@ -1,16 +1,14 @@
-"""Local streaming speech-to-text engine for composer dictation.
+"""Streaming speech-to-text engines for composer dictation.
 
 Backs the ``WS /v1/dictation/stream`` route
-(:mod:`omnigent.server.routes.dictation`) with an on-server recognizer
-so dictation works where the browser Web Speech API does not (Electron,
-Firefox/Chromium, self-hosted deployments) and audio never leaves the
-operator's infrastructure. See ``designs/server-dictation.md``.
+(:mod:`omnigent.server.routes.dictation`). For automatic routing and local
+engine setup, see ``designs/server-dictation.md``. For cloud adapters, see
+``designs/provider-neutral-voice.md``.
 
 Engine selection
 ----------------
 
-Engines are looked up by name in a small registry
-(:func:`register_engine`), selected via ``OMNIGENT_DICTATION_ENGINE``:
+The registry resolves the default synchronous engine via ``OMNIGENT_DICTATION_ENGINE``:
 
 - unset (default) — the sherpa-onnx engine. Requires the ``dictation``
   extra (``pip install omnigent[dictation]``) and a streaming transducer
@@ -25,7 +23,7 @@ Engines are looked up by name in a small registry
 - ``fake`` — a deterministic scripted engine used by tests and the
   Playwright e2e suite; no native dependency, no models, no microphone.
 
-Adding an engine (e.g. Whisper) is one :func:`register_engine` call with
+Adding a synchronous engine is one :func:`register_engine` call with
 a factory and an availability probe — no edits to :func:`get_engine` or
 :func:`engine_availability`. Third-party engines register themselves on
 import.
@@ -81,8 +79,13 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import TYPE_CHECKING, Any, Protocol
 
+from omnigent.debug_logging import debug_event
+
+if TYPE_CHECKING:
+    from omnigent.server.voice import CloudProviderConfig, VoiceServerConfig
+    from omnigent.server.voice_stt import AsyncDictationEngine
 _logger = logging.getLogger(__name__)
 
 ENGINE_ENV = "OMNIGENT_DICTATION_ENGINE"
@@ -184,14 +187,20 @@ AvailabilityProbe = Callable[[], "tuple[bool, str | None]"]
 EngineFactory = Callable[[], DictationEngine]
 
 
-@dataclass(frozen=True)
+@dataclass
 class _EngineEntry:
     factory: EngineFactory
     available: AvailabilityProbe
+    instance: DictationEngine | None = None
+
+
+@dataclass(frozen=True)
+class _CloudEngineEntry:
+    factory: Callable[[CloudProviderConfig], AsyncDictationEngine]
 
 
 # custom-lint: disable-next=workspace-scoped-cache -- static engine-name registry
-_ENGINE_REGISTRY: dict[str, _EngineEntry] = {}
+_ENGINE_REGISTRY: dict[str, _EngineEntry | _CloudEngineEntry] = {}
 
 
 def register_engine(
@@ -200,12 +209,9 @@ def register_engine(
     *,
     available: AvailabilityProbe | None = None,
 ) -> None:
-    """Register a dictation engine under *name*.
+    """Register a synchronous dictation engine under *name*.
 
-    Selected via ``OMNIGENT_DICTATION_ENGINE=<name>``. This is the whole
-    swap-in surface: a new engine (Whisper, Parakeet, …) is one call with
-    a factory and an optional availability probe — no edits to
-    :func:`get_engine` or :func:`engine_availability`.
+    Select the default engine with ``OMNIGENT_DICTATION_ENGINE=<name>``.
 
     :param name: Selector value, e.g. ``"whisper"``.
     :param factory: Builds the engine on first use (weights load here —
@@ -289,6 +295,16 @@ def _selected_engine_name() -> str:
     return os.environ.get(ENGINE_ENV, "").strip() or _DEFAULT_ENGINE
 
 
+def get_engine_availability_by_name(name: str) -> tuple[bool, str | None]:
+    """Report availability for a specific registered engine *name* without loading models."""
+    entry = _ENGINE_REGISTRY.get(name)
+    if entry is None:
+        return False, REASON_UNKNOWN_ENGINE
+    if isinstance(entry, _CloudEngineEntry):
+        return False, "explicit_cloud_selection_required"
+    return entry.available()
+
+
 def engine_availability() -> tuple[bool, str | None]:
     """Report whether dictation can serve, without loading any model.
 
@@ -298,41 +314,46 @@ def engine_availability() -> tuple[bool, str | None]:
     :returns: ``(available, reason)`` where *reason* is ``None`` when
         available, else a machine-readable ``REASON_*`` string.
     """
-    entry = _ENGINE_REGISTRY.get(_selected_engine_name())
-    if entry is None:
-        return False, REASON_UNKNOWN_ENGINE
-    return entry.available()
+    return get_engine_availability_by_name(_selected_engine_name())
+
+
+def get_cloud_engine(name: str, config: VoiceServerConfig) -> AsyncDictationEngine:
+    from omnigent.server.voice_stt import VoiceProviderError
+
+    entry = _ENGINE_REGISTRY.get(name)
+    provider = config.cloud_provider(name)
+    if not isinstance(entry, _CloudEngineEntry) or provider is None:
+        raise VoiceProviderError("unsupported_provider", "Unknown cloud dictation provider.")
+    reason = provider.disabled_reason(voice_enabled=config.enabled, allow_cloud=config.allow_cloud)
+    if reason:
+        raise VoiceProviderError(reason, f"Cloud transcription unavailable: {reason}")
+    return entry.factory(provider)
 
 
 _engine_lock = threading.Lock()
-_engine: DictationEngine | None = None
 
 
-def get_engine() -> DictationEngine:
-    """Return the process-wide engine, loading models on first use.
-
-    The configured engine name is resolved once, on the first successful
-    load — a failed load caches nothing, so a server that gains models
-    later serves the next take without a restart. Tests never hit this:
-    they inject an engine through the router's ``engine_provider``.
-
-    :raises RuntimeError: When the configured engine is unknown or
-        unavailable (check :func:`engine_availability` first), or the
-        model fails to load.
-    """
-    global _engine
+def get_engine(name: str | None = None) -> DictationEngine:
+    """Share each local recognizer across takes and retry failed loads."""
+    name = name or _selected_engine_name()
     with _engine_lock:
-        if _engine is not None:
-            return _engine
-        name = _selected_engine_name()
         entry = _ENGINE_REGISTRY.get(name)
-        if entry is None:
-            raise RuntimeError(f"unknown dictation engine: {name!r}")
-        available, reason = entry.available()
-        if not available:
-            raise RuntimeError(f"dictation unavailable: {reason}")
-        _engine = entry.factory()
-        return _engine
+        if not isinstance(entry, _EngineEntry):
+            raise RuntimeError(f"Not a configured local dictation engine: {name!r}")
+        if entry.instance is None:
+            available, reason = entry.available()
+            if not available:
+                raise RuntimeError(f"dictation unavailable: {reason}")
+            started = time.monotonic()
+            entry.instance = entry.factory()
+            load_s = time.monotonic() - started
+            _logger.info(
+                "dictation engine %r loaded in %.2fs",
+                name,
+                load_s,
+                extra=debug_event("dictation_engine_loaded", engine=name, load_s=round(load_s, 3)),
+            )
+        return entry.instance
 
 
 class SherpaDictationEngine:
@@ -647,8 +668,8 @@ def _build_remote_engine() -> RemoteDictationEngine:
     if not url:
         raise RuntimeError(f"dictation unavailable: {REASON_REMOTE_URL_MISSING}")
     fallback = (
-        (lambda: SherpaDictationEngine(_asr_dir(), _punct_dir()))
-        if _sherpa_available()[0]
+        (lambda: get_engine(ENGINE_SHERPA))
+        if get_engine_availability_by_name(ENGINE_SHERPA)[0]
         else None
     )
     return RemoteDictationEngine(url, fallback_factory=fallback)
@@ -713,6 +734,18 @@ class _FakeStream:
         self.closed = True
 
 
+def _build_openai_engine(config: CloudProviderConfig) -> AsyncDictationEngine:
+    from omnigent.server.voice_stt import OpenAIRealtimeSTTEngine
+
+    return OpenAIRealtimeSTTEngine(config)
+
+
+def _build_elevenlabs_engine(config: CloudProviderConfig) -> AsyncDictationEngine:
+    from omnigent.server.voice_stt import ElevenLabsScribeSTTEngine
+
+    return ElevenLabsScribeSTTEngine(config)
+
+
 # Built-in engines register themselves at import. The sherpa factory is
 # lazy (weights load on first take), so importing this module costs no
 # model RAM.
@@ -723,3 +756,5 @@ register_engine(
 )
 register_engine(ENGINE_REMOTE, _build_remote_engine, available=_remote_available)
 register_engine(ENGINE_FAKE, FakeDictationEngine)
+_ENGINE_REGISTRY["openai"] = _CloudEngineEntry(_build_openai_engine)
+_ENGINE_REGISTRY["elevenlabs"] = _CloudEngineEntry(_build_elevenlabs_engine)

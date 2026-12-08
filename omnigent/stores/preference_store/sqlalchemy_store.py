@@ -12,15 +12,13 @@ from typing import Annotated, TypeVar
 
 from pydantic import BaseModel, Field
 from sqlalchemy import LargeBinary, delete, select, type_coerce, union_all, update
-from sqlalchemy.dialects.mysql import insert as mysql_insert
-from sqlalchemy.dialects.postgresql import insert as pg_insert
-from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 
 from omnigent.configuration_profile import ConfigurationSave, ConfigurationSnapshot
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.compression import decode
 from omnigent.db.db_models import SqlPreference, current_workspace_id
+from omnigent.db.preference_rows import lock_preference_value
 from omnigent.db.utils import (
     SchemaPolicy,
     get_or_create_engine,
@@ -341,26 +339,9 @@ class SqlAlchemyPreferenceStore:
     def _lock_record(
         self, session: Session, user_id: str | None, key: str, initial: _Model
     ) -> _Model:
-        values = {
-            "workspace_id": current_workspace_id(),
-            "user_id": self.identity(user_id).user_id,
-            "key": key,
-            "value": _serialize(initial),
-        }
-        dialect = self._engine.dialect.name
-        if dialect == "mysql":
-            insert = mysql_insert(SqlPreference).values(**values).on_duplicate_key_update(key=key)
-        elif dialect == "sqlite":
-            insert = sqlite_insert(SqlPreference).values(**values).on_conflict_do_nothing()
-        else:
-            insert = pg_insert(SqlPreference).values(**values).on_conflict_do_nothing()
-        session.execute(insert)
-        raw = session.scalar(
-            select(type_coerce(SqlPreference.value, LargeBinary))
-            .where(*self._scope(user_id), SqlPreference.key == key)
-            .with_for_update()
+        raw = lock_preference_value(
+            session, user_id=self.identity(user_id).user_id, key=key, initial=_serialize(initial)
         )
-        assert raw is not None
         return _decode(raw, type(initial))
 
     def read_configuration(self, *, user_id: str | None) -> ConfigurationSnapshot:

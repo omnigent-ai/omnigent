@@ -1,0 +1,467 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type { VoiceCapabilities } from "./capabilities";
+import { buildDictationUrl } from "./dictation";
+import * as identity from "./identity";
+import * as host from "./host";
+import {
+  DEFAULT_VOICE_PREFERENCES,
+  resetVoicePreferencesCache,
+  resolveEffectiveStt,
+  resolveEffectiveTts,
+  sanitizeTextForSpeech,
+  fetchVoiceSettings,
+  normalizeVoicePreferences,
+  readVoicePreferences,
+  saveVoiceSettings,
+} from "./voicePreferences";
+
+const SAMPLE_CAPS: VoiceCapabilities = {
+  enabled: true,
+  allow_cloud: true,
+  custom_cloud_allowed: true,
+  default_profile: "local",
+  default_dictation_engine: "sherpa",
+  profiles: [
+    {
+      id: "local",
+      label: "Local / Browser (Default)",
+      transcription: { provider: "auto" },
+      synthesis: { provider: "browser" },
+    },
+  ],
+  transcription_providers: [
+    {
+      id: "browser",
+      label: "Browser Web Speech",
+      roles: ["transcription"],
+      available: true,
+      unavailable_reason: null,
+      external_data: true,
+      data_destination: "Browser speech service",
+      streaming: true,
+      models: [],
+      default_model: null,
+      voices: [],
+      default_voice: null,
+      supports_language: true,
+      supports_keyterms: false,
+      supports_speed: false,
+    },
+    {
+      id: "openai",
+      label: "OpenAI Realtime Transcription",
+      roles: ["transcription"],
+      available: true,
+      unavailable_reason: null,
+      external_data: true,
+      data_destination: "OpenAI API",
+      streaming: true,
+      models: ["gpt-live-transcribe", "gpt-4o-transcribe"],
+      default_model: "gpt-live-transcribe",
+      voices: [],
+      default_voice: null,
+      supports_language: true,
+      supports_keyterms: true,
+      supports_speed: false,
+    },
+    {
+      id: "elevenlabs",
+      label: "ElevenLabs Scribe Realtime",
+      roles: ["transcription"],
+      available: false,
+      unavailable_reason: "api_key_missing",
+      external_data: true,
+      data_destination: "ElevenLabs API",
+      streaming: true,
+      models: ["scribe_v3_live", "scribe_v2_realtime"],
+      default_model: "scribe_v3_live",
+      voices: [],
+      default_voice: null,
+      supports_language: true,
+      supports_keyterms: true,
+      supports_speed: false,
+    },
+  ],
+  synthesis_providers: [
+    {
+      id: "browser",
+      label: "Browser Speech Synthesis",
+      roles: ["synthesis"],
+      available: true,
+      unavailable_reason: null,
+      external_data: false,
+      data_destination: "Local browser",
+      streaming: false,
+      models: [],
+      default_model: null,
+      voices: [],
+      default_voice: null,
+      supports_language: true,
+      supports_keyterms: false,
+      supports_speed: true,
+    },
+    {
+      id: "openai",
+      label: "OpenAI Text-to-Speech",
+      roles: ["synthesis"],
+      available: true,
+      unavailable_reason: null,
+      external_data: true,
+      data_destination: "OpenAI API",
+      streaming: true,
+      models: ["gpt-realtime-2.1-mini"],
+      default_model: "gpt-realtime-2.1-mini",
+      voices: [
+        { id: "coral", label: "Coral" },
+        { id: "cedar", label: "Cedar" },
+      ],
+      default_voice: "coral",
+      supports_language: false,
+      supports_keyterms: false,
+      supports_speed: true,
+    },
+  ],
+};
+
+beforeEach(() => {
+  window.localStorage?.clear?.();
+  resetVoicePreferencesCache();
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+  window.localStorage?.clear?.();
+  resetVoicePreferencesCache();
+});
+
+describe("voicePreferences provider resolution", () => {
+  it("preserves local/browser defaults without cloud calls", () => {
+    const stt = resolveEffectiveStt(DEFAULT_VOICE_PREFERENCES, SAMPLE_CAPS);
+    expect(stt.provider).toBe("auto");
+    expect(stt.isCloud).toBe(false);
+    expect(stt.blockedReason).toBeNull();
+
+    const tts = resolveEffectiveTts(DEFAULT_VOICE_PREFERENCES, SAMPLE_CAPS);
+    expect(tts.provider).toBe("browser");
+    expect(tts.isCloud).toBe(false);
+    expect(tts.blockedReason).toBeNull();
+  });
+
+  it("blocks cloud STT and TTS until explicit cloud_opt_in is enabled", () => {
+    const prefs = normalizeVoicePreferences({
+      ...DEFAULT_VOICE_PREFERENCES,
+      stt_profile: "custom",
+      tts_profile: "custom",
+      stt_provider: "openai",
+      tts_provider: "openai",
+      cloud_opt_in: false,
+    });
+
+    const stt = resolveEffectiveStt(prefs, SAMPLE_CAPS);
+    expect(stt.isCloud).toBe(true);
+    expect(stt.blockedReason).toContain("cloud voice opt-in");
+
+    const tts = resolveEffectiveTts(prefs, SAMPLE_CAPS);
+    expect(tts.isCloud).toBe(true);
+    expect(tts.blockedReason).toContain("cloud voice opt-in");
+  });
+
+  it("resolves OpenAI STT/TTS cleanly once opted in and fails closed for missing ElevenLabs key", () => {
+    const openaiPrefs = normalizeVoicePreferences({
+      ...DEFAULT_VOICE_PREFERENCES,
+      stt_profile: "custom",
+      tts_profile: "custom",
+      stt_provider: "openai",
+      stt_model: "gpt-live-transcribe",
+      stt_keyterms: ["Omnigent", "Keel"],
+      tts_provider: "openai",
+      tts_voice: "cedar",
+      cloud_opt_in: true,
+    });
+    const stt = resolveEffectiveStt(openaiPrefs, SAMPLE_CAPS);
+    expect(stt.blockedReason).toBeNull();
+    expect(stt.provider).toBe("openai");
+    expect(stt.model).toBe("gpt-live-transcribe");
+
+    const tts = resolveEffectiveTts(openaiPrefs, SAMPLE_CAPS);
+    expect(tts.blockedReason).toBeNull();
+    expect(tts.voice).toBe("cedar");
+    expect(tts.model).toBe("gpt-realtime-2.1-mini");
+
+    const elPrefs = {
+      ...openaiPrefs,
+      stt_provider: "elevenlabs",
+    };
+    const elStt = resolveEffectiveStt(elPrefs, SAMPLE_CAPS);
+    expect(elStt.blockedReason).toContain("ELEVENLABS_API_KEY");
+  });
+});
+
+describe("voice policy and role bindings", () => {
+  it("honors a disabled voice capability for auto and browser selections", () => {
+    const caps = { ...SAMPLE_CAPS, enabled: false };
+    for (const provider of ["auto", "browser"]) {
+      expect(
+        resolveEffectiveStt({ ...DEFAULT_VOICE_PREFERENCES, stt_provider: provider }, caps)
+          .blockedReason,
+      ).toContain("disabled");
+    }
+    expect(resolveEffectiveTts(DEFAULT_VOICE_PREFERENCES, caps).blockedReason).toContain(
+      "disabled",
+    );
+    expect(resolveEffectiveTts(DEFAULT_VOICE_PREFERENCES, null).blockedReason).toBeNull();
+  });
+
+  it("requires reselection when either named destination changes or disappears", () => {
+    const prefs = { ...DEFAULT_VOICE_PREFERENCES, cloud_opt_in: true };
+    const caps = {
+      ...SAMPLE_CAPS,
+      profiles: [
+        {
+          id: "local",
+          label: "Reconfigured",
+          transcription: { provider: "elevenlabs" },
+          synthesis: { provider: "openai" },
+        },
+      ],
+    };
+    expect(resolveEffectiveStt(prefs, caps)).toMatchObject({
+      provider: "auto",
+      blockedReason: expect.stringContaining("Select"),
+    });
+    expect(resolveEffectiveTts(prefs, caps)).toMatchObject({
+      provider: "browser",
+      blockedReason: expect.stringContaining("Select"),
+    });
+    const cloud = { ...prefs, stt_provider: "openai", tts_provider: "elevenlabs" };
+    expect(resolveEffectiveStt(cloud, { ...caps, profiles: [] }).blockedReason).toContain("Select");
+    expect(resolveEffectiveTts(cloud, { ...caps, profiles: [] }).blockedReason).toContain("Select");
+  });
+  it("keeps a legacy named dictation role when the read-aloud role becomes custom", () => {
+    const prefs = normalizeVoicePreferences({
+      profile: "manual",
+      tts_profile: "custom",
+      stt_provider: "openai",
+      tts_provider: "openai",
+      cloud_opt_in: true,
+    });
+    const caps = {
+      ...SAMPLE_CAPS,
+      custom_cloud_allowed: false,
+      profiles: [
+        {
+          id: "manual",
+          label: "Manual",
+          transcription: { provider: "openai", turn_detection: "manual" },
+          synthesis: null,
+        },
+      ],
+    };
+    expect(prefs.stt_profile).toBe("manual");
+    expect(resolveEffectiveStt(prefs, caps).blockedReason).toBeNull();
+    expect(resolveEffectiveTts(prefs, caps).blockedReason).toContain("server-authorized");
+  });
+
+  it.each([
+    [2, 1.2],
+    [0.5, 0.7],
+    [1.1, 1.1],
+  ])("reports the effective ElevenLabs speed for %s", (speed, expected) => {
+    const prefs = {
+      ...DEFAULT_VOICE_PREFERENCES,
+      tts_profile: "custom",
+      tts_provider: "elevenlabs",
+      tts_speed: speed,
+    };
+    expect(resolveEffectiveTts(prefs, SAMPLE_CAPS).speed).toBe(expected);
+  });
+});
+
+describe("authenticated voice settings", () => {
+  it("loads the current account before applying cloud consent", async () => {
+    const previous = { ...DEFAULT_VOICE_PREFERENCES, cloud_opt_in: true, stt_provider: "openai" };
+    vi.stubGlobal("localStorage", {
+      getItem: (key: string) =>
+        key === "omnigent.voice.preferences.v1" ? JSON.stringify(previous) : null,
+    });
+    const get = vi.spyOn(identity, "authenticatedFetch").mockResolvedValue(Response.json(previous));
+    expect(readVoicePreferences().cloud_opt_in).toBe(false);
+    await fetchVoiceSettings();
+    expect(readVoicePreferences().cloud_opt_in).toBe(true);
+    resetVoicePreferencesCache();
+    get.mockResolvedValue(Response.json(DEFAULT_VOICE_PREFERENCES));
+    expect(readVoicePreferences().cloud_opt_in).toBe(false);
+    await fetchVoiceSettings();
+    expect(readVoicePreferences().stt_provider).toBe("auto");
+  });
+
+  it.each(["server", "viewer", "mount"])(
+    "isolates loaded consent and queued saves on a %s change",
+    async (change) => {
+      const server = vi.spyOn(host, "getOmnigentServerIdentity").mockReturnValue("server-a");
+      const viewer = vi.spyOn(identity, "getCurrentUserId").mockReturnValue("viewer-a");
+      const generation = vi.spyOn(host, "getOmnigentHostGeneration").mockReturnValue(1);
+      const optedIn = { ...DEFAULT_VOICE_PREFERENCES, cloud_opt_in: true };
+      let finish!: (res: Response) => void;
+      const fetch = vi
+        .spyOn(identity, "authenticatedFetch")
+        .mockResolvedValueOnce(Response.json(optedIn))
+        .mockImplementationOnce(
+          () =>
+            new Promise((resolve) => {
+              finish = resolve;
+            }),
+        );
+      await fetchVoiceSettings();
+      expect(readVoicePreferences().cloud_opt_in).toBe(true);
+      const first = saveVoiceSettings({ tts_speed: 1.15 });
+      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(2));
+      const queued = saveVoiceSettings({ stt_keyterms: ["private-repository"] });
+      if (change === "server") server.mockReturnValue("server-b");
+      else if (change === "viewer") viewer.mockReturnValue("viewer-b");
+      else generation.mockReturnValue(2);
+      finish(Response.json(optedIn));
+      await Promise.all([first, queued]);
+      expect(readVoicePreferences()).toEqual(DEFAULT_VOICE_PREFERENCES);
+      expect(fetch).toHaveBeenCalledTimes(2);
+      fetch.mockResolvedValueOnce(Response.json(DEFAULT_VOICE_PREFERENCES));
+      await fetchVoiceSettings();
+      expect(readVoicePreferences().stt_keyterms).toEqual([]);
+    },
+  );
+
+  it("preserves the latest opt-out across an initial read and overlapping writes", async () => {
+    const optedIn = { ...DEFAULT_VOICE_PREFERENCES, cloud_opt_in: true };
+    let finishRead!: (res: Response) => void;
+    let finishFirstWrite!: (res: Response) => void;
+    const request = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishRead = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishFirstWrite = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(Response.json(DEFAULT_VOICE_PREFERENCES));
+    const read = fetchVoiceSettings();
+    const first = saveVoiceSettings(optedIn);
+    await vi.waitFor(() => expect(request).toHaveBeenCalledTimes(2));
+    const second = saveVoiceSettings(DEFAULT_VOICE_PREFERENCES);
+    finishRead(Response.json(optedIn));
+    await read;
+    expect(readVoicePreferences().cloud_opt_in).toBe(false);
+    expect(request).toHaveBeenCalledTimes(2);
+    finishFirstWrite(Response.json(optedIn));
+    await Promise.all([first, second]);
+    expect(request).toHaveBeenCalledTimes(3);
+    expect(readVoicePreferences().cloud_opt_in).toBe(false);
+  });
+
+  it("keeps cloud actions disabled on a failed save and permits a retry", async () => {
+    const optedIn = { ...DEFAULT_VOICE_PREFERENCES, cloud_opt_in: true };
+    vi.spyOn(identity, "authenticatedFetch")
+      .mockResolvedValueOnce(
+        Response.json({ error: { message: "Store unavailable" } }, { status: 503 }),
+      )
+      .mockResolvedValueOnce(Response.json(optedIn));
+    await expect(saveVoiceSettings(optedIn)).rejects.toThrow("Store unavailable");
+    expect(readVoicePreferences().cloud_opt_in).toBe(false);
+    await saveVoiceSettings(optedIn);
+    expect(readVoicePreferences().cloud_opt_in).toBe(true);
+  });
+});
+
+describe("sanitizeTextForSpeech", () => {
+  it.each([
+    "Password: `river maple cedar`",
+    "Password: ``river `maple` cedar``",
+    "> > ~~~python\n> > river maple cedar\n> > ~~~",
+    "1. ~~~sql\n   SELECT 'river maple cedar'\n   ~~~",
+    "1.\t~~~sql\n\tSELECT 'river maple cedar'\n\t~~~",
+    "> - ```sql\n>   SELECT 'river maple cedar'\n>   ```",
+    "`docker login --password 'river maple cedar'`",
+    "postgresql+driver://river:maple@db.example.org/cedar",
+  ])("omits private Markdown and URLs from local and cloud speech", (privateText) => {
+    const speech = sanitizeTextForSpeech(privateText + "\nPublic summary");
+    for (const output of [speech.text, speech.requestText]) {
+      expect(output).not.toMatch(/river|maple|cedar|db\.example/);
+      expect(output).toContain("Public summary");
+    }
+  });
+  it("omits code blocks, tables, URLs and redacts secrets", () => {
+    const input = [
+      "### Build passed",
+      "Key sk-proj-secretvalue1234567890",
+      "Authorization: Basic dTpw",
+      "**Password:** example-private-value",
+      "__API key__: private-phrase",
+      "~~~~example\r\n```\r\nsensitive-code\r\n~~~\r\nprivate-source\r\n~~~~~",
+      "Access token dapi1234567890abc",
+      "",
+      "    command contains sensitive-code",
+      "",
+      "| Name |",
+      "| --- |",
+      "| private-column |",
+      "-----BEGIN PRIVATE KEY-----\nprivate-material\n-----END PRIVATE KEY-----",
+      'password="hidden phrase" and sk_samplecredential123456',
+      "```ts\nconsole.log('secret');\n```",
+      "| A | B |",
+      "| --- | --- |",
+      "| 1 | 2 |",
+      "Read [the guide](https://example.com/guide) and https://example.com/raw",
+    ].join("\n");
+
+    const { text: spoken } = sanitizeTextForSpeech(input);
+    expect(spoken).not.toMatch(
+      /private-material|hidden phrase|sk_samplecredential|dTpw|dapi123|sensitive-code|private-column|example-private-value|private-phrase|private-source/,
+    );
+    expect(spoken).not.toContain("sk-proj-secretvalue1234567890");
+    expect(spoken).toContain("redacted secret");
+    expect(spoken).toContain("Code block omitted.");
+    expect(spoken).not.toContain("console.log");
+    expect(spoken).toContain("Table omitted.");
+    expect(spoken).not.toContain("https://example.com");
+    expect(spoken).toContain("the guide");
+  });
+});
+
+describe("speech limits", () => {
+  it("counts Unicode code points and reserves space for a spoken truncation notice", () => {
+    const boundary = "🚀".repeat(4096);
+    expect(sanitizeTextForSpeech(boundary)).toEqual({
+      text: boundary,
+      requestText: boundary,
+      truncated: false,
+    });
+    const { text, requestText, truncated } = sanitizeTextForSpeech(boundary + "more");
+    expect(truncated).toBe(true);
+    expect(Array.from(text)).toHaveLength(4096);
+    expect(text.endsWith("reply truncated for read-aloud")).toBe(true);
+    expect(requestText).toBe(boundary + "m");
+  });
+});
+
+describe("buildDictationUrl", () => {
+  it("sends the profile and selected provider options without vocabulary", () => {
+    const url = buildDictationUrl({
+      provider: "openai",
+      model: "gpt-live-transcribe",
+      language: "en-GB",
+      profile: "manual",
+    });
+    expect(url).toContain("/v1/dictation/stream");
+    expect(url).toContain("provider=openai");
+    expect(url).toContain("model=gpt-live-transcribe");
+    expect(url).toContain("language=en-GB");
+    expect(url).toContain("profile=manual");
+    expect(new URL(url).searchParams.has("keyterms")).toBe(false);
+  });
+});
