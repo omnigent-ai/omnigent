@@ -16,6 +16,7 @@ describe("router ticket frames", () => {
   it("matches a saved question when framing expands it past the question limit", () => {
     const question = `${"a".repeat(490)}>>>abcdefg`;
     expect(ticketQuestionKey(question.replace(">>>", "> > >"))).toBe(ticketQuestionKey(question));
+    expect(ticketQuestionMatches("Which release? Please confirm.", "Which release?")).toBe(false);
   });
   it.each([
     ["a prose boundary", "word ".repeat(120), "word ".repeat(120)],

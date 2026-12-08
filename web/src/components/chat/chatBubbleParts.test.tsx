@@ -18,7 +18,7 @@ import { formatLocalReviewComments } from "@/lib/localReviewComments";
 import type { Comment } from "@/hooks/useComments";
 import { childSessionsQueryKey } from "@/hooks/useChildSessions";
 import { basenamedRouting, RoutingProvider } from "@/lib/routing";
-import { useChatStore, type ChatState } from "@/store/chatStore";
+import { handleSessionEvent, useChatStore, type ChatState } from "@/store/chatStore";
 import { trackPlanStop, usePlanStops } from "@/store/planStops";
 import { ForkDialogContextProvider } from "@/shell/ForkDialogContext";
 import { MemoryRouter, useLocation } from "react-router-dom";
@@ -48,6 +48,7 @@ async function ticketUpdateJourney() {
   const projectId = "a".repeat(32);
   const ticketIds = ["b", "c", "d"].map((letter) => letter.repeat(32));
   const viewer = "reader@example.com";
+  let ticketReadStatus = 200;
   fetchMock.mockImplementation(async (input) => {
     if (String(input).endsWith("/v1/me")) return jsonResponse({ user_id: viewer });
     if (String(input).includes("/v1/factory/shared-projects"))
@@ -55,6 +56,18 @@ async function ticketUpdateJourney() {
         data: [{ id: projectId, name: "Example project" }],
         next_cursor: null,
       });
+    if (String(input).includes("/v1/sessions/conv_retry/items?"))
+      return jsonResponse({
+        data: [{ id: "live-updates", type: "message", role: "user", created_at: 110 }],
+        has_more: false,
+      });
+    if (String(input).endsWith(`/tickets/${ticketIds[0]}`))
+      return jsonResponse(
+        ticketReadStatus === 200
+          ? { id: ticketIds[0], title: "Prepare release", stage_id: "building", ask: null }
+          : { detail: "No access" },
+        ticketReadStatus,
+      );
     throw new Error(`Unexpected request: ${String(input)}`);
   });
   await resolveIdentity();
@@ -111,12 +124,18 @@ async function ticketUpdateJourney() {
     content: [{ type: "input_text", text }],
     createdAtS,
   });
-  const renderMessages = (text = raw, createdAtS = 110, featureOn = true, createdBy?: string) => (
+  const renderMessages = (
+    text = raw,
+    createdAtS = 110,
+    featureOn = true,
+    createdBy?: string,
+    receipt?: Extract<Bubble, { kind: "user" }>,
+  ) => (
     <QueryClientProvider client={client}>
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, factory_available: featureOn }}>
         <MemoryRouter>
           <BubbleView
-            bubble={{ ...userBubble("updates", text, createdAtS), createdBy }}
+            bubble={{ ...(receipt ?? userBubble("updates", text, createdAtS)), createdBy }}
             isLastAssistant={false}
           />
           <BubbleView
@@ -150,7 +169,7 @@ async function ticketUpdateJourney() {
   expect(screen.getAllByText(/Needs your answer/)).toHaveLength(1);
   expect(screen.getByRole("link", { name: /Prepare release/ })).toHaveAttribute(
     "href",
-    `/projects/Example%20project?ticket=${ticketIds[0]}`,
+    `/projects/Example%20project?projectId=${projectId}&ticket=${ticketIds[0]}`,
   );
   fireEvent.click(screen.getByText("4 background updates · 3 tickets"));
   expect(screen.getAllByText("Making progress")).toHaveLength(3);
@@ -158,7 +177,7 @@ async function ticketUpdateJourney() {
   expect(screen.getByText("An ordinary question.")).toBeInTheDocument();
   expect(screen.getByText("Here is the ordinary answer.")).toBeInTheDocument();
   await act(async () => {
-    client.setQueryData(["projects"], []);
+    client.setQueryData(["projects"], [{ id: "e".repeat(32), name: "Example project" }]);
   });
   await waitFor(() =>
     expect(client.getQueryData(["factory", projectId, "ticket-update-project-name"])).toBe(
@@ -168,6 +187,10 @@ async function ticketUpdateJourney() {
   await waitFor(() =>
     expect(screen.getByText("4 background updates · 3 tickets")).toBeInTheDocument(),
   );
+  expect(screen.getByRole("link", { name: /Prepare release/ })).toHaveAttribute(
+    "href",
+    `/projects/Example%20project?projectId=${projectId}&ticket=${ticketIds[0]}`,
+  );
   fireEvent.click(screen.getByText("System details"));
   expect(screen.getByTestId("ticket-update-system-text").textContent).toBe(raw);
   expect(
@@ -175,8 +198,37 @@ async function ticketUpdateJourney() {
   ).toBeInTheDocument();
   view.rerender(renderMessages(raw, 90));
   expect(screen.queryByText(/Needs your answer/)).toBeNull();
+  act(() => {
+    handleSessionEvent({
+      type: "session_input_consumed",
+      itemId: "live-updates",
+      itemType: "message",
+      data: { role: "user", content: [{ type: "input_text", text: raw }] },
+    });
+  });
+  const liveReceipt = buildBubbles(useChatStore.getState().blocks, null).find(
+    (bubble): bubble is Extract<Bubble, { kind: "user" }> =>
+      bubble.kind === "user" && bubble.itemId === "live-updates",
+  );
+  expect(liveReceipt).toBeDefined();
+  expect(liveReceipt?.createdAtS).toBeUndefined();
+  view.rerender(renderMessages(raw, 110, true, undefined, liveReceipt));
+  await waitFor(() => expect(screen.getAllByText(/Needs your answer/)).toHaveLength(1));
+  act(() => {
+    client.setQueryData(factoryKeys.ticket(projectId, ticketIds[0]!), (ticket: object) => ({
+      ...ticket,
+      ask: { question: "Approve x >>> 1?", responders: [viewer], raised_at: 120 },
+    }));
+  });
+  await waitFor(() => expect(screen.queryByText(/Needs your answer/)).toBeNull());
+  act(() => {
+    client.setQueryData(factoryKeys.ticket(projectId, ticketIds[0]!), (ticket: object) => ({
+      ...ticket,
+      ask: { question: "Approve x >>> 1?", responders: [viewer], raised_at: 100 },
+    }));
+  });
   view.rerender(renderMessages());
-  expect(screen.getAllByText(/Needs your answer/)).toHaveLength(1);
+  await waitFor(() => expect(screen.getAllByText(/Needs your answer/)).toHaveLength(1));
   act(() => {
     client.setQueryData(factoryKeys.ticket(projectId, ticketIds[0]!), (ticket: object) => ({
       ...ticket,
@@ -184,6 +236,21 @@ async function ticketUpdateJourney() {
     }));
   });
   await waitFor(() => expect(screen.queryByText(/Needs your answer/)).toBeNull());
+  fireEvent.click(screen.getByText("4 background updates · 3 tickets"));
+  await act(() =>
+    client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketIds[0]!) }),
+  );
+  expect(screen.getByRole("link", { name: /Prepare release/ })).toBeInTheDocument();
+  ticketReadStatus = 403;
+  await act(() =>
+    client.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketIds[0]!) }),
+  );
+  expect(client.getQueryData(factoryKeys.ticket(projectId, ticketIds[0]!))).toMatchObject({
+    title: "Prepare release",
+  });
+  await waitFor(() => expect(screen.queryByRole("link", { name: /Prepare release/ })).toBeNull());
+  expect(screen.getAllByText("Making progress")).toHaveLength(2);
+  expect(screen.getByTestId("ticket-update-system-text").textContent).toBe(raw);
   view.rerender(renderMessages(raw, 110, false));
   expect(screen.queryByText("4 background updates · 3 tickets")).toBeNull();
   view.rerender(renderMessages(raw, 110, true, viewer));

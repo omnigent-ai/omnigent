@@ -13,6 +13,7 @@ import {
   type FactorySettings,
 } from "@/lib/factoryApi";
 import { Link } from "@/lib/routing";
+import { ApiError, fetchSessionItemsPage } from "@/lib/sessionsApi";
 import { cn } from "@/lib/utils";
 import {
   type TicketUpdateMessage,
@@ -24,6 +25,21 @@ import { askAudience } from "@/projectHome/factoryTicketDecision";
 import { projectHomePath, projectTicketPanelSearch } from "@/projectHome/projectHomeNavigation";
 import { readFactorySettings, useFactoryFeature } from "@/projectHome/useFactoryProject";
 import { dropDraftsOnRefusal, factoryDraftSender } from "@/projectHome/factoryTicketDrafts";
+
+async function receiptTimestamp(
+  sessionId: string,
+  messageId: string,
+  signal: AbortSignal,
+  olderThan?: string,
+): Promise<number | null> {
+  const page = await fetchSessionItemsPage(sessionId, { olderThan, signal });
+  const item = page.items.find((entry) => entry.id === messageId);
+  if (item) return item.created_at ?? null;
+  const oldestId = page.items[0]?.id;
+  return page.hasMore && oldestId && oldestId !== olderThan
+    ? receiptTimestamp(sessionId, messageId, signal, oldestId)
+    : null;
+}
 
 async function sharedProjectName(
   projectId: string,
@@ -84,7 +100,7 @@ export function TicketUpdatePreview({
   const project = useTicketUpdateProject(sessionId);
   return project ? (
     <div data-message-id={messageId} className="w-full">
-      <TicketUpdateCards {...props} project={project} />
+      <TicketUpdateCards {...props} sessionId={sessionId} messageId={messageId} project={project} />
     </div>
   ) : (
     fallback
@@ -97,16 +113,31 @@ export function TicketUpdateCards({
   project,
   createdAtS,
   author,
+  sessionId,
+  messageId,
 }: {
   message: TicketUpdateMessage;
   systemText: string;
   project: { projectId: string; projectName: string; settings: FactorySettings };
   createdAtS: number | undefined;
   author: string | undefined;
+  sessionId: string | null;
+  messageId: string;
 }) {
   const [expanded, setExpanded] = useState(false);
   const viewer = useViewerId();
   const client = useQueryClient();
+  const receipt = useQuery({
+    queryKey: ["session", sessionId, "ticket-update-time", messageId],
+    queryFn: ({ signal }) => receiptTimestamp(sessionId!, messageId, signal),
+    enabled:
+      Boolean(sessionId) &&
+      createdAtS === undefined &&
+      message.events.some((event) => event.kind === "ask" || event.payload.ask === true),
+    staleTime: Infinity,
+    retry: false,
+  });
+  const receivedAt = createdAtS ?? (!receipt.isError ? receipt.data : null);
   const tickets = useQueries({
     queries: message.ticketIds.map((ticketId) => ({
       queryKey: factoryKeys.ticket(project.projectId, ticketId),
@@ -135,7 +166,10 @@ export function TicketUpdateCards({
     })),
   });
   const rows = message.ticketIds.map((ticketId, index) => {
-    const ticket = tickets[index]?.data;
+    const query = tickets[index];
+    const accessLost =
+      query?.error instanceof ApiError && [401, 403, 404].includes(query.error.status);
+    const ticket = accessLost ? undefined : query?.data;
     const events = message.events.filter((event) => event.ticketId === ticketId);
     const ask = ticket?.ask;
     const currentAsk =
@@ -143,8 +177,8 @@ export function TicketUpdateCards({
       ask &&
       askAudience(ask, viewer).kind === "you" &&
       typeof ask.raised_at === "number" &&
-      createdAtS !== undefined &&
-      ask.raised_at <= createdAtS &&
+      receivedAt != null &&
+      ask.raised_at <= receivedAt &&
       events.some(
         ({ kind, payload }) =>
           (kind === "ask" || payload.ask === true) &&
@@ -183,7 +217,10 @@ export function TicketUpdateCards({
         .map((row) => (
           <Link
             key={row.ticketId}
-            to={`${projectHomePath(project.projectName)}${projectTicketPanelSearch(row.ticketId)}`}
+            to={`${projectHomePath(project.projectName)}${projectTicketPanelSearch(
+              row.ticketId,
+              new URLSearchParams({ projectId: project.projectId }),
+            )}`}
             aria-label={`Open ticket: ${row.ticket?.title ?? "Ticket"}${row.currentAsk ? `. Needs your answer: ${row.currentAsk}` : ""}`}
             className="flex min-w-0 flex-wrap items-center gap-x-2.5 gap-y-1 border-t px-3.5 py-2 hover:bg-muted/50 sm:flex-nowrap"
           >
