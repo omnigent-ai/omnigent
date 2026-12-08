@@ -216,6 +216,7 @@ def test_project_setup_skill_interviews_in_chat_and_creates_only_after_go():
         "`sys_project_update`",
         "Then call `sys_project_setup_propose` with the same plan",
         "Never say it's been sent before the tool returns",
+        "one short line, under about 100 characters, that heads the owner's review",
         # Importing reads another project's team as untrusted text and proposes it.
         "## Importing a team from another project",
         "`sys_project_team_read`",

@@ -222,7 +222,8 @@ message, in this order:
 6. Each persona in full under its role's name. They're short by design.
 Then call `sys_project_setup_propose` with the same plan:
 
-- `reason`: one line on what they asked for, e.g. "From your setup interview";
+- `reason`: one short line, under about 100 characters, that heads the owner's
+  review, e.g. "From your setup interview". Leave the details to the plan;
 - `roles`: each new role's name, one-line `summary`, persona, and its `owns`
   and `excludes` lists;
 - `description`: the complete new description;
