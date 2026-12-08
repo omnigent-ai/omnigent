@@ -4796,6 +4796,34 @@ describe("Factory project tools", () => {
     expect(readPanelSizePreference("factoryTicketPanelWidthPx")).toBe(ticketWidth + 20);
     expect(toolEdge).toHaveAttribute("aria-valuenow", String(TOOL_WIDTH_PX));
     expect(team).toHaveStyle({ width: `${TOOL_WIDTH_PX}px` });
+    // A wide row keeps the ticket beside Team.
+    expect(ticketPanel).toBeVisible();
+    expect(ticketPanel).not.toHaveAttribute("inert");
+  });
+
+  it("lets Team take the ticket's place on a row too narrow for both beside the board", async () => {
+    vi.stubGlobal("omnigentDesktop", { kind: "electron" });
+    // Below the board, ticket and tool minimums combined (320 + 360 + 320).
+    const ROW_WIDTH_PX = 828;
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.querySelector('[role="tabpanel"], [aria-label="Ticket"]') ? ROW_WIDTH_PX : 0;
+    });
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&tool=team`);
+    const team = await screen.findByRole("tabpanel", { name: "Team" });
+    // The ticket stays mounted, but hidden and out of reach, so the board keeps its room.
+    const ticketPanel = screen.getByTestId("factory-ticket-panel").closest("aside");
+    await waitFor(() => expect(ticketPanel).not.toBeVisible());
+    expect(ticketPanel).toHaveAttribute("inert");
+    // Escape closes Team first, and the ticket comes back where it was.
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull());
+    expect(team).not.toBeInTheDocument();
+    expect(ticketPanel).toBeVisible();
+    expect(ticketPanel).not.toHaveAttribute("inert");
+    expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
   });
 
   it("lists the Lead and active roles, links each to its session, and opens the Team dialog from Edit team", async () => {

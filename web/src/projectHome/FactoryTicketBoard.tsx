@@ -75,6 +75,7 @@ import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel } from "./FactoryTeamPanel";
 import {
+  FACTORY_PROJECT_TOOL_MIN_WIDTH_PX,
   FactoryProjectToolsRail,
   availableProjectTool,
   type FactoryProjectToolId,
@@ -245,16 +246,22 @@ function FactoryProjectHome({
   // The tool the page loads with leaves focus alone; one opened afterwards takes it.
   const [loadedTool, setLoadedTool] = useState(selectedTool);
   if (loadedTool !== null && selectedTool !== loadedTool) setLoadedTool(null);
-  // A phone's tool covers the ticket, which stays mounted but out of reach until it closes.
-  const ticketPanelRef = useInertRef<HTMLElement>(phone && selectedTool !== null, panelRef);
+  // Too narrow for the board, ticket and tool side by side, the tool takes the ticket's place,
+  // as it covers it on a phone. The ticket stays mounted but out of reach until the tool closes.
+  const rowWidth = useElementWidth(splitRef);
+  const narrowRow =
+    rowWidth > 0 &&
+    rowWidth < BOARD_MIN_WIDTH_PX + TICKET_MIN_WIDTH_PX + FACTORY_PROJECT_TOOL_MIN_WIDTH_PX;
+  const toolCoversTicket = ticketId !== null && selectedTool !== null && (phone || narrowRow);
+  const ticketPanelRef = useInertRef<HTMLElement>(toolCoversTicket, panelRef);
   const resize = useResizablePanel(
     ticketId !== null && !expanded && !phone,
     40,
-    360,
+    TICKET_MIN_WIDTH_PX,
     "factoryTicketPanelWidthPx",
     {
       containerRef: boardAndTicketRef,
-      minSiblingWidthPx: 320,
+      minSiblingWidthPx: BOARD_MIN_WIDTH_PX,
       maxWidthPx: 960,
       defaultWidthPx: 448,
       label: "Resize ticket panel",
@@ -414,8 +421,8 @@ function FactoryProjectHome({
     if (ticketId === null && selectedTool === null) return;
     function closeOnEscape(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented || isKeyOwningOverlayOpen()) return;
-      // A phone's tool covers the ticket and its chat, so Escape closes the tool first.
-      if (ticketId === null || (phone && selectedTool !== null)) {
+      // A tool covering the ticket and its chat closes first.
+      if (ticketId === null || toolCoversTicket) {
         if (!(event.target instanceof HTMLElement && isTextEntry(event.target))) {
           event.preventDefault();
           closeTool();
@@ -434,7 +441,17 @@ function FactoryProjectHome({
     }
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [ticketId, closePanel, closeChat, chatSessionId, expanded, phone, selectedTool, closeTool]);
+  }, [
+    ticketId,
+    closePanel,
+    closeChat,
+    chatSessionId,
+    expanded,
+    phone,
+    selectedTool,
+    toolCoversTicket,
+    closeTool,
+  ]);
 
   if (settings.isPending) {
     return (
@@ -467,7 +484,7 @@ function FactoryProjectHome({
       tabsRef={toolTabs}
       selectedTool={selectedTool}
       onSelectTool={selectTool}
-      ticketPanelWidthPx={resize.panelWidth}
+      ticketPanelWidthPx={toolCoversTicket ? undefined : resize.panelWidth}
       renderTool={(tool) =>
         tool === "files" ? (
           <ProjectFilesView
@@ -592,8 +609,11 @@ function FactoryProjectHome({
           tabIndex={-1}
           aria-label="Ticket"
           data-escape-owner=""
+          // On a narrow desktop row the tool stands where the ticket was; a phone's covers it.
+          hidden={toolCoversTicket && !phone}
           className={cn(
             "relative flex min-h-0 min-w-0 flex-col",
+            toolCoversTicket && !phone && "hidden",
             phone ? "w-full flex-1" : "pt-1 pr-4 pb-4 pl-4",
             !phone && (expanded ? "flex-1" : "shrink-0 pl-0"),
           )}
@@ -637,7 +657,7 @@ function FactoryProjectHome({
                 ownerHandoffsAvailable={settings.data.ticket_owner_handoffs === true}
                 permissionLevel={level}
                 // A chat, or a phone's full-screen tool, covers the ticket's activity.
-                activityPaused={chatSessionId !== null || (phone && selectedTool !== null)}
+                activityPaused={chatSessionId !== null || toolCoversTicket}
                 onClose={closePanel}
                 returnFocusSessionId={
                   chatReturn?.ticketId === ticketId ? chatReturn.sessionId : null
@@ -704,6 +724,10 @@ function FactoryProjectHome({
     </FactoryProjectToolsRail>
   );
 }
+
+/** The board's room beside the ticket panel, and the ticket panel's narrowest width. */
+const BOARD_MIN_WIDTH_PX = 320;
+const TICKET_MIN_WIDTH_PX = 360;
 
 /** How long after a drop a card's click is ignored, so the drop doesn't also open it. */
 const DRAG_CLICK_SUPPRESS_MS = 250;

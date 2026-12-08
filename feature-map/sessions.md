@@ -294,6 +294,8 @@ the header menu), and each place is a separate entry point.
   board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and
   folder navigation. Old `?view=files` links open it in place, keeping their
   folder. Files hides behind an open ticket and returns when the ticket closes.
+  Where a window is too narrow for the board, an open ticket and Team side by side,
+  Team takes the ticket's place until it closes.
   On phones, the project’s ⋯ menu opens Files or Team full-screen, keeping the
   board mounted; closing it restores the same board context. Ticket detail
   lists its attachment history, including unavailable deleted files. Viewers
