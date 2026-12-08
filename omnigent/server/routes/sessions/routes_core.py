@@ -402,6 +402,9 @@ ClearSessionIntoFreshSession = Callable[
 _SESSION_LIST_BATCH_SIZE = 1000
 # A project session's project, its role when it holds one, and the team for the Lead or a role.
 _ProjectContext = tuple[Project | None, ProjectIdentity | None, list[ProjectIdentity] | None]
+# A session read's project, whether the session is its Lead or an active role, and the
+# caller's permission level.
+_MemberSideChatInputs = tuple[Project | None, bool, int | None]
 
 
 def _require_attachment_compatible_history(
@@ -1479,8 +1482,16 @@ def register_core_routes(
             include_instructions=include_instructions,
         )
 
-    def _side_chat_allowed_sync(user_id: str | None, conversation: Conversation) -> bool:
-        """Synchronous :func:`side_chat_allowed` for an already-read *conversation*."""
+    def _side_chat_allowed_sync(
+        user_id: str | None,
+        conversation: Conversation,
+        *,
+        known: _MemberSideChatInputs | None = None,
+    ) -> bool:
+        """Synchronous :func:`side_chat_allowed` for an already-read *conversation*.
+
+        :param known: What a session read already holds, so the member check reads no more.
+        """
         return (
             _is_session_owner(
                 user_id,
@@ -1488,16 +1499,22 @@ def register_core_routes(
                 auth_provider=auth_provider,
                 permission_store=permission_store,
             )
-            or _member_side_chat_owner_sync(user_id, conversation) is not None
+            or _member_side_chat_owner_sync(user_id, conversation, known=known) is not None
         )
 
     def _member_side_chat_owner_sync(
-        user_id: str | None, conversation: Conversation
+        user_id: str | None,
+        conversation: Conversation,
+        *,
+        known: _MemberSideChatInputs | None = None,
     ) -> str | None:
         """Whose side chat a project member starts from the project's Lead or a role.
 
         A member with edit access may start one; it belongs to the project owner, who runs
         and pays for it like their own. ``None`` for anyone else or any other session.
+
+        :param known: The project from the kept team, whether the session is its Lead or an
+            active role, and the caller's level, from a session read that already has them.
         """
         from omnigent.server.role_side_chat import project_role_of_session
         from omnigent.stores.project_store.access import same_user_id
@@ -1510,20 +1527,31 @@ def register_core_routes(
             or not conversation.project_id
         ):
             return None
-        project = project_store.get(conversation.project_id, user_id=user_id)
+        if known is not None:
+            project, lead_or_role, level = known
+            if level is None or level < LEVEL_EDIT:
+                return None
+        else:
+            project = project_store.get(conversation.project_id, user_id=user_id)
+            lead_or_role = None
         if project is None or not project.user_id or same_user_id(project.user_id, user_id):
             return None
-        session_id = normalize_uuid(conversation.id) or conversation.id
-        if project_role_of_session(project, session_id, conversation_store, project_store) is None:
-            return None
-        if not check_session_access(
-            user_id,
-            conversation.id,
-            LEVEL_EDIT,
-            permission_store,
-            conversation_store,
-            conversation=conversation,
-        ):
+        if lead_or_role is None:
+            session_id = normalize_uuid(conversation.id) or conversation.id
+            lead_or_role = (
+                project_role_of_session(project, session_id, conversation_store, project_store)
+                is not None
+            )
+            if lead_or_role and not check_session_access(
+                user_id,
+                conversation.id,
+                LEVEL_EDIT,
+                permission_store,
+                conversation_store,
+                conversation=conversation,
+            ):
+                return None
+        if not lead_or_role:
             return None
         owner = conversation_store.get_session_owner(conversation.id, owner_only=True)
         return owner if owner is not None and same_user_id(owner, project.user_id) else None
@@ -2846,12 +2874,18 @@ def register_core_routes(
                     conversation_store,
                     agent_store,
                 )
-                side_chat_ok = _side_chat_allowed_sync(user_id, conv)
                 context = (
                     _read_project_context(conv)
                     if conv.project_id is not None and project_store is not None
                     else None
                 )
+                # The member check reuses the kept team and the caller's level read above.
+                known: _MemberSideChatInputs = (
+                    context[0] if context is not None else None,
+                    context is not None and context[2] is not None,
+                    access.level,
+                )
+                side_chat_ok = _side_chat_allowed_sync(user_id, conv, known=known)
                 return access, conv, agent, side_chat_ok, context
 
         # The project, and for the Lead or a role the team, which holds the session's
