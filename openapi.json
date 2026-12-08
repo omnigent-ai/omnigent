@@ -2654,6 +2654,12 @@
             "title": "Config",
             "type": "object"
           },
+          "factory_enabled": {
+            "default": false,
+            "description": "Whether the caller intends to turn on Factory after creation. This lets the server validate connected-host runtime defaults before the project row is written; Factory opt-in remains a separate route.",
+            "title": "Factory Enabled",
+            "type": "boolean"
+          },
           "name": {
             "description": "Human-readable project name. Trimmed; must be non-empty and at most 100 characters; unique among the caller's projects.",
             "title": "Name",
@@ -8662,6 +8668,11 @@
           "factory_available": {
             "default": false,
             "title": "Factory Available",
+            "type": "boolean"
+          },
+          "factory_project_runtime_validation": {
+            "default": true,
+            "title": "Factory Project Runtime Validation",
             "type": "boolean"
           },
           "factory_ticket_cleanup": {
@@ -32188,7 +32199,7 @@
         ]
       },
       "put": {
-        "description": "Share a space with a user or group at Can view, Can edit or Can manage.\n\nReplaces an existing grant, or keeps a higher one with `ensure_minimum`.\nAuto-creates the grantee user if they don't exist yet.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent, the sharing policy, a server that cannot share spaces or a caller who cannot manage it; 400 for an empty or over-long ID, the owner, `__public__` or the local user.",
+        "description": "Share a space with a user or group at Can view, Can edit or Can manage.\n\nReplaces an existing grant, or keeps a higher one with `ensure_minimum`.\nAuto-creates the grantee user if they don't exist yet.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent, the sharing policy, a server that cannot share spaces (including while the `space_sharing` feature is off) or a caller who cannot manage it; 400 for an empty or over-long ID, the owner, `__public__` or the local user.",
         "operationId": "grant_space_permission_v1_spaces__space_id__permissions_put",
         "parameters": [
           {

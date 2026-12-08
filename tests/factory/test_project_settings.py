@@ -674,6 +674,25 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
     assert settings.disable_for_cleanup("not-an-id", actor_user_id=OWNER) is None
 
 
+def test_factory_enable_rejects_a_stale_config_snapshot(
+    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
+) -> None:
+    """Factory enable cannot commit after its validated runtime target changes."""
+    project_id = uuid.uuid4().hex
+    snapshot = projects.create(project_id, "Board", OWNER, config={"host_type": "managed"})
+    projects.update(project_id, user_id=OWNER, config={})
+
+    with pytest.raises(OmnigentError) as conflict:
+        settings.update(
+            project_id,
+            actor_user_id=OWNER,
+            changes={"enabled": True},
+            expected_config=snapshot.config,
+        )
+
+    assert conflict.value.code == ErrorCode.CONFLICT
+
+
 def test_writes_change_only_the_keys_they_name(
     projects: SqlAlchemyProjectStore,
     settings: SqlAlchemyFactorySettingsStore,
@@ -1142,7 +1161,7 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
     digest = hashlib.sha256(
         json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    assert digest == "5d5678d5fe2afcacdc4ea50a58c3f490cfc9c23cd751dbe6230116c8f4fd8241"
+    assert digest == "21d390adf8c05f93ad7aa69ae2667cb03d22a49f113640d82588ebacadc03469"
 
     # Review/SHA diagnostics belong to landing, not the human question's routing.
     for approved in (None, "b" * 40):

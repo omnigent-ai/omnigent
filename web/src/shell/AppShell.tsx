@@ -4009,6 +4009,9 @@ function AppShellImpl() {
                         openTerminalTab={openTerminalTab}
                         maximized={rightPanelMaximized}
                         onToggleMaximized={toggleRightPanelMaximized}
+                        onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
+                        sidebarOpen={sidebarOpen}
+                        onOpenSidebar={handleSidebarOpen}
                         permissionLevel={permissionLevel}
                         filesPanelSort={filesPanelSort}
                         onSortChange={handleFilesSortChange}

@@ -22,7 +22,7 @@ from omnigent.db.db_models import (
     SqlProjectTicketSession,
     workspace_scope,
 )
-from omnigent.db.utils import _build_alembic_config, _run_migrations
+from omnigent.db.utils import _build_alembic_config
 from omnigent.factory import ticket_store
 from omnigent.factory.ticket_store import EventActor, SqlAlchemyProjectTicketStore
 
@@ -582,7 +582,7 @@ def test_autocommitting_downgrade_preserves_rows_across_interruption(
                 conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
                 == expected
             )
-        _run_migrations(engine, engine.url.render_as_string(hide_password=False))
+        _migrate(engine, "upgrade", _REVISION)
         assert _ticket_schema_and_rows(engine) == upgraded
         _migrate(engine, "downgrade", _PREVIOUS)
     finally:

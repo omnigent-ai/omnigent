@@ -2012,7 +2012,11 @@ describe("Factory routing and opt-in", () => {
     const recorded = serve({
       owned: true,
       optedIn: false,
-      projectConfig: { factory: { enabled: true } },
+      projectConfig: {
+        factory: { enabled: true },
+        host_id: "host-1",
+        workspace: "/work/repo",
+      },
     });
     renderHome(true, true);
     const toggle = await screen.findByRole("switch", { name: "Factory" });
@@ -2065,6 +2069,7 @@ describe("Factory routing and opt-in", () => {
       const recorded = serve({
         owned: true,
         optedIn: enabled,
+        projectConfig: { host_id: "host-1", workspace: "/work/repo" },
         override: (method, path) => {
           if (path !== `${PROJECT}/factory`) return undefined;
           if (method === "PUT") written = true;

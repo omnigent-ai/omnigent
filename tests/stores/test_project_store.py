@@ -15,6 +15,7 @@ from sqlalchemy.exc import IntegrityError
 
 from omnigent.db.db_models import SqlProject, SqlProjectShare
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
@@ -368,6 +369,51 @@ def test_update_same_config_is_noop(store: SqlAlchemyProjectStore) -> None:
     updated = store.update(_uid("p1"), user_id="alice@example.com", config={"host_id": "x"})
     assert updated is not None
     assert updated.updated_at is None
+
+
+def test_update_rejects_a_stale_config_snapshot(
+    store: SqlAlchemyProjectStore, db_uri: str
+) -> None:
+    """A config write cannot race a Factory enable based on its older snapshot."""
+    project_id = _uid("stale-config-update")
+    snapshot = store.create(project_id, "P", "alice@example.com", {"host_type": "managed"})
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id="alice@example.com", changes={"enabled": True}
+    )
+
+    with pytest.raises(OmnigentError) as conflict:
+        store.update(
+            project_id,
+            user_id="alice@example.com",
+            config={},
+            expected_runtime_config=snapshot.config,
+        )
+
+    assert conflict.value.code == ErrorCode.CONFLICT
+
+
+def test_update_runtime_guard_ignores_unrelated_factory_metadata(
+    store: SqlAlchemyProjectStore, db_uri: str
+) -> None:
+    """Concurrent Factory metadata does not block an unrelated project edit."""
+    project_id = _uid("runtime-guard-metadata")
+    store.create(project_id, "P", "alice@example.com", {"host_type": "managed"})
+    settings = SqlAlchemyFactorySettingsStore(db_uri)
+    settings.update(project_id, actor_user_id="alice@example.com", changes={"enabled": True})
+    snapshot = store.get(project_id, user_id="alice@example.com")
+    assert snapshot is not None
+    settings.update(project_id, actor_user_id="alice@example.com", changes={"mandate": "Ship"})
+
+    updated = store.update(
+        project_id,
+        user_id="alice@example.com",
+        config={"host_type": "managed", "icon": "folder"},
+        expected_runtime_config=snapshot.config,
+    )
+
+    assert updated is not None
+    assert updated.config["icon"] == "folder"
+    assert updated.config["factory"]["mandate"] == "Ship"
 
 
 def test_create_rejects_oversized_config(store: SqlAlchemyProjectStore) -> None:

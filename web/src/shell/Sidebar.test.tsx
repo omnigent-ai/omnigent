@@ -68,6 +68,8 @@ import {
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { ExtensionCatalogProvider } from "@/extensions/ExtensionProvider";
 import type { ExtensionCatalogItem } from "@/extensions/types";
+import { factoryKeys, listIdentities } from "@/lib/factoryApi";
+import { Transcript, type TranscriptProps } from "@/components/chat/Transcript";
 
 // Project mocks are declared via vi.hoisted so they exist before the hoisted
 // vi.mock factory runs. projectsMock is mutated per-test to drive project
@@ -512,6 +514,246 @@ describe("Sidebar scroll divider", () => {
 });
 
 describe("Sidebar session list", () => {
+  it("keeps role avatars consistent with the chat across renames, refusals and Factory off", async () => {
+    const projectId = "0123456789abcdef0123456789abcdef";
+    const roleId = "11111111111111111111111111111111";
+    const roleLabels = { "omnigent.project_identity_id": roleId };
+    const role = conv("review_session", "codex-native-ui", {
+      title: "Review work",
+      project_id: projectId,
+      labels: roleLabels,
+    });
+    const lead = conv("lead_session", "claude-native-ui", {
+      project_id: projectId,
+      labels: { "omnigent.project_identity_id": "00000000000000000000000000000001" },
+    });
+    const ordinary = conv("ordinary_session", "codex-native-ui", { project_id: projectId });
+    const personal = conv("personal_session", "codex-native-ui", { labels: roleLabels });
+    mockConversations([role, lead, ordinary, personal]);
+    let roleName = "Reviewer";
+    let projectEnabled = true;
+    let unavailable = false;
+    let refused: "factory" | "identities" | null = null;
+    const requests: string[] = [];
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(input instanceof Request ? input.url : String(input), location.origin)
+        .pathname;
+      if (path.startsWith(`/v1/projects/${projectId}/`)) {
+        requests.push(path);
+        if (refused && path.endsWith(`/${refused}`)) {
+          return Response.json({ detail: "Forbidden" }, { status: 403 });
+        }
+        if (unavailable) return Response.json({ detail: "Unavailable" }, { status: 500 });
+        if (path.endsWith("/factory")) {
+          return Response.json({ enabled: projectEnabled, permission_level: 4 });
+        }
+        if (path.endsWith("/identities")) {
+          return Response.json({
+            data: [
+              { id: roleId, name: roleName, active_session_id: "new_review_session" },
+              { id: "orchestrator", name: "Lead", active_session_id: lead.id },
+            ],
+            next_cursor: null,
+          });
+        }
+        throw new Error(`Unexpected project request: ${path}`);
+      }
+      return originalFetch(input, init);
+    });
+    onTestFinished(() => {
+      vi.stubGlobal("fetch", originalFetch);
+    });
+    const enabledInfo = { ...FALLBACK_SERVER_INFO, factory_available: true };
+    const sidebar = renderSidebar(true, "/", undefined, enabledInfo);
+    const row = (title: string) => screen.getByText(title).closest("li")!;
+    const rowAvatar = () => within(row("Review work")).getByTestId("factory-avatar");
+    await waitFor(() => expect(rowAvatar()).toHaveTextContent("R"));
+    expect(within(row(lead.id)).getByTestId("factory-avatar")).toHaveTextContent("L");
+    for (const session of [ordinary, personal]) {
+      expect(within(row(session.id)).queryByTestId("factory-avatar")).not.toBeInTheDocument();
+    }
+    sidebar.queryClient.setQueryData<Partial<Session>>(["session", role.id], {
+      id: role.id,
+      projectId,
+      labels: roleLabels,
+      agentName: "codex-native-ui",
+      harness: "codex-native",
+    });
+    const { conversationId, loadingConversation } = useChatStore.getState();
+    onTestFinished(() => useChatStore.setState({ conversationId, loadingConversation }));
+    useChatStore.setState({ conversationId: role.id, loadingConversation: true });
+    const transcriptProps: TranscriptProps = {
+      setConversationEl: vi.fn(),
+      containerEl: null,
+      scroller: null,
+      setScroller: vi.fn(),
+      sendScrollNonce: 0,
+      hasMoreHistory: false,
+      loadingMoreHistory: false,
+      isMobileViewport: false,
+      showsWorking: false,
+      agentsError: null,
+      sandboxLaunching: false,
+      spacerMeasureRef: { current: null },
+    };
+    const chatTree = (info: ServerInfo, hasMoreHistory = false) => (
+      <QueryClientProvider client={sidebar.queryClient}>
+        <CapabilitiesProvider info={info}>
+          <TooltipProvider>
+            <MemoryRouter>
+              <Transcript {...transcriptProps} hasMoreHistory={hasMoreHistory} />
+            </MemoryRouter>
+          </TooltipProvider>
+        </CapabilitiesProvider>
+      </QueryClientProvider>
+    );
+    const chat = render(chatTree(enabledInfo));
+    expect(screen.queryByRole("img", { name: "Reviewer agent" })).not.toBeInTheDocument();
+    chat.rerender(chatTree(enabledInfo, true));
+    act(() => useChatStore.setState({ loadingConversation: false }));
+    expect(screen.queryByRole("img", { name: "Reviewer agent" })).not.toBeInTheDocument();
+    chat.rerender(chatTree(enabledInfo));
+    const chatAvatar = within(screen.getByRole("img", { name: "Reviewer agent" })).getByTestId(
+      "factory-avatar",
+    );
+    const color = rowAvatar().querySelector("[data-slot=avatar-fallback]")!.getAttribute("style");
+    expect(chatAvatar.querySelector("[data-slot=avatar-fallback]")).toHaveAttribute("style", color);
+    expect(
+      screen.getByRole("img", { name: "Reviewer agent" }).querySelector("[data-harness-icon]"),
+    ).toHaveAttribute("data-harness-icon", "codex");
+    expect(requests.filter((path) => path.endsWith("/identities"))).toHaveLength(1);
+
+    roleName = "Code Reviewer";
+    await act(() =>
+      sidebar.queryClient.invalidateQueries({ queryKey: factoryKeys.identities(projectId) }),
+    );
+    await waitFor(() => expect(rowAvatar()).toHaveTextContent("CR"));
+    expect(rowAvatar().querySelector("[data-slot=avatar-fallback]")).toHaveAttribute(
+      "style",
+      color,
+    );
+    expect(screen.getByRole("img", { name: "Code Reviewer agent" })).toBeInTheDocument();
+
+    unavailable = true;
+    await act(() => sidebar.queryClient.invalidateQueries({ queryKey: ["factory", projectId] }));
+    expect(rowAvatar()).toHaveTextContent("CR");
+    expect(screen.getByRole("img", { name: "Code Reviewer agent" })).toBeInTheDocument();
+    unavailable = false;
+
+    projectEnabled = false;
+    await act(() =>
+      sidebar.queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) }),
+    );
+    await waitFor(() => expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0));
+    projectEnabled = true;
+    await act(() =>
+      sidebar.queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) }),
+    );
+    await waitFor(() => expect(rowAvatar()).toHaveTextContent("CR"));
+
+    chat.rerender(chatTree({ ...enabledInfo, factory_available: false }));
+    expect(screen.queryByRole("img", { name: "Code Reviewer agent" })).not.toBeInTheDocument();
+    chat.rerender(chatTree(enabledInfo));
+    async function assertRefusalRecovery(endpoint: "factory" | "identities") {
+      const queryKey =
+        endpoint === "factory"
+          ? factoryKeys.settings(projectId)
+          : factoryKeys.identities(projectId);
+      refused = endpoint;
+      await act(() => sidebar.queryClient.invalidateQueries({ queryKey, exact: true }));
+      await waitFor(() => expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0));
+      expect(screen.queryByRole("img", { name: "Code Reviewer agent" })).not.toBeInTheDocument();
+      refused = null;
+      unavailable = true;
+      await act(async () => {
+        await sidebar.queryClient.invalidateQueries({ queryKey, exact: true });
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+      expect(screen.queryByRole("img", { name: "Code Reviewer agent" })).not.toBeInTheDocument();
+      chat.rerender(<div />);
+      mockConversations([ordinary, personal]);
+      sidebar.refresh();
+      mockConversations([role, lead, ordinary, personal]);
+      sidebar.refresh();
+      chat.rerender(chatTree(enabledInfo));
+      await act(async () => {
+        await sidebar.queryClient.invalidateQueries({ queryKey, exact: true });
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+      expect(screen.queryByRole("img", { name: "Code Reviewer agent" })).not.toBeInTheDocument();
+      await act(async () => {
+        sidebar.queryClient.setQueryData(queryKey, (cached: unknown) => cached);
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+      unavailable = false;
+      await act(() => sidebar.queryClient.invalidateQueries({ queryKey, exact: true }));
+      await waitFor(() => expect(rowAvatar()).toHaveTextContent("CR"));
+      expect(screen.getByRole("img", { name: "Code Reviewer agent" })).toBeInTheDocument();
+    }
+    await assertRefusalRecovery("factory");
+    await assertRefusalRecovery("identities");
+
+    const rulesKey = [...factoryKeys.identities(projectId), "rules"] as const;
+    const readRulesIdentities = () =>
+      sidebar.queryClient.fetchInfiniteQuery({
+        queryKey: rulesKey,
+        queryFn: ({ pageParam, signal }) => listIdentities(projectId, { after: pageParam, signal }),
+        initialPageParam: null as string | null,
+        getNextPageParam: (page: Awaited<ReturnType<typeof listIdentities>>) => page.next_cursor,
+        retry: false,
+        staleTime: 0,
+      });
+    refused = "identities";
+    await act(async () => {
+      await expect(readRulesIdentities()).rejects.toMatchObject({ status: 403 });
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+    expect(screen.queryByRole("img", { name: "Code Reviewer agent" })).not.toBeInTheDocument();
+    refused = null;
+    unavailable = true;
+    await act(async () => {
+      await expect(readRulesIdentities()).rejects.toMatchObject({ status: 500 });
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+    unavailable = false;
+    await act(() => readRulesIdentities());
+    await waitFor(() => expect(rowAvatar()).toHaveTextContent("CR"));
+    expect(screen.getByRole("img", { name: "Code Reviewer agent" })).toBeInTheDocument();
+    sidebar.unmount();
+    chat.unmount();
+
+    mockConversations([ordinary, personal]);
+    requests.length = 0;
+    const ordinarySidebar = renderSidebar(true, "/", undefined, enabledInfo);
+    await act(async () => {});
+    expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+    expect(requests).toHaveLength(0);
+    ordinarySidebar.unmount();
+
+    mockConversations([role, lead, ordinary, personal]);
+    requests.length = 0;
+    renderSidebar(true, "/", undefined, { ...enabledInfo, factory_available: false });
+    await act(async () => {});
+    expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+    expect(requests).toHaveLength(0);
+  });
+
   it("does not mark sessions shared with the viewer, in the list or under Pinned", () => {
     mockConversations([
       conv("shared_running", "Claude Code", { owner: "other@example.com", status: "running" }),
@@ -1076,14 +1318,22 @@ describe("Sidebar session list", () => {
     expect(screen.queryByText("conv_live")).toBeNull();
   });
 
-  it("re-scopes the list across every filter, in both directions", () => {
-    // One fixture spanning all three states the filters slice on, cycled through
-    // each option (and back) so a filter that leaks rows — or strands them after
-    // a previous selection — fails here rather than only in one direction.
+  it("re-scopes the list across Owner and Archived combinations, in both directions", () => {
     mockConversations([
-      conv("conv_owned", "Claude Code"),
-      conv("conv_from_other", "Claude Code", { owner: "other@example.com" }),
-      conv("conv_archived", "Claude Code", { archived: true }),
+      conv("conv_owned", "Claude Code", { permission_level: 4 }),
+      conv("conv_from_other", "Claude Code", {
+        owner: "other@example.test",
+        permission_level: 1,
+      }),
+      conv("conv_archived", "Claude Code", {
+        permission_level: 4,
+        archived: true,
+      }),
+      conv("conv_archived_other", "Claude Code", {
+        owner: "other@example.test",
+        permission_level: 1,
+        archived: true,
+      }),
     ]);
     renderSidebar();
 
@@ -1091,27 +1341,52 @@ describe("Sidebar session list", () => {
       owned: screen.queryByText("conv_owned") !== null,
       shared: screen.queryByText("conv_from_other") !== null,
       archived: screen.queryByText("conv_archived") !== null,
+      sharedArchived: screen.queryByText("conv_archived_other") !== null,
     });
 
-    // Default: the viewer's own sessions only ("My sessions").
-    expect(visible()).toEqual({ owned: true, shared: false, archived: false });
+    expect(visible()).toEqual({
+      owned: true,
+      shared: false,
+      archived: false,
+      sharedArchived: false,
+    });
 
-    selectSessionFilter("all");
-    expect(visible()).toEqual({ owned: true, shared: true, archived: false });
-
-    selectSessionFilter("shared");
-    expect(visible()).toEqual({ owned: false, shared: true, archived: false });
-
-    selectSessionFilter("archived");
-    expect(visible()).toEqual({ owned: false, shared: false, archived: true });
-
-    // Back to My sessions: leaving Archived restores the viewer's own rows.
-    selectSessionFilter("mine");
-    expect(visible()).toEqual({ owned: true, shared: false, archived: false });
-
-    // And Archived is still reachable a second time (state isn't one-shot).
-    selectSessionFilter("archived");
-    expect(visible()).toEqual({ owned: false, shared: false, archived: true });
+    for (const owner of ["all", "shared", "none", "mine"] as const) {
+      fireEvent.pointerDown(screen.getByTestId("session-filter"), {
+        button: 0,
+        ctrlKey: false,
+      });
+      fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+      chooseSidebarOwners(owner);
+      const mine = owner === "all" || owner === "mine";
+      const shared = owner === "all" || owner === "shared";
+      for (const archived of [false, true, false]) {
+        fireEvent.pointerDown(screen.getByTestId("session-filter"), {
+          button: 0,
+          ctrlKey: false,
+        });
+        const archiveOption = screen.getByTestId("session-filter-archived");
+        if ((archiveOption.getAttribute("aria-checked") === "true") !== archived)
+          fireEvent.click(archiveOption);
+        fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+        expect(screen.getByTestId("session-owner-mine")).toHaveAttribute(
+          "aria-checked",
+          String(mine),
+        );
+        expect(screen.getByTestId("session-owner-shared")).toHaveAttribute(
+          "aria-checked",
+          String(shared),
+        );
+        fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+        fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+        expect(visible()).toEqual({
+          owned: mine && !archived,
+          shared: shared && !archived,
+          archived: mine && archived,
+          sharedArchived: shared && archived,
+        });
+      }
+    }
   });
 
   it("keeps the filter menu reachable when the chosen filter matches nothing", () => {
@@ -2873,21 +3148,58 @@ describe("Sidebar tabs", () => {
     expect(within(archivedPinned).getByText("conv_shared")).toBeInTheDocument();
   });
 
-  it("keeps the Projects section available for shared projects on Others", () => {
-    // Folders only hold the viewer's own sessions, so they have nothing to show
-    // among sessions shared with the viewer.
+  it("keeps shared projects reachable through paging failures and recovery on Others", async () => {
     projectsMock.push("Alpha");
     mockConversations([
       conv("conv_mine", "Claude Code", { labels: { omni_project: "Alpha" } }),
       conv("conv_shared", "Claude Code", { owner: "other@example.com" }),
     ]);
-    renderSidebar();
+    const first = { id: "a".repeat(32), name: "Shared planning" };
+    const second = { id: "b".repeat(32), name: "Shared delivery" };
+    let failedPage: string | null | undefined = null;
+    const originalFetch = globalThis.fetch;
+    vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+      const url = new URL(input instanceof Request ? input.url : String(input), location.origin);
+      if (url.pathname !== "/v1/factory/shared-projects") return originalFetch(input, init);
+      const cursor = url.searchParams.get("after");
+      if (cursor === failedPage) return Response.json({ detail: "Unavailable" }, { status: 503 });
+      return Response.json({
+        object: "list",
+        data: cursor === null ? [first] : [second],
+        next_cursor: cursor === null ? "next-projects" : null,
+      });
+    });
+    onTestFinished(() => {
+      vi.stubGlobal("fetch", originalFetch);
+    });
+    renderSidebar(true, "/", undefined, { ...FALLBACK_SERVER_INFO, factory_available: true });
     expect(screen.getByText("Projects")).toBeInTheDocument();
 
     showSharedTab();
     expect(screen.getByText("Projects")).toBeInTheDocument();
     expect(screen.queryByText("Alpha")).toBeNull();
     expect(screen.getByText("conv_shared")).toBeInTheDocument();
+    const initialRetry = await screen.findByRole("button", { name: "Retry shared projects" });
+    failedPage = undefined;
+    fireEvent.click(initialRetry);
+    const firstLink = await screen.findByTitle(`Shared project: ${first.name}`);
+    expect(firstLink).toHaveAttribute("href", `/projects/Shared%20planning?projectId=${first.id}`);
+    failedPage = "next-projects";
+    fireEvent.click(screen.getByRole("button", { name: "Show more projects" }));
+    const retry = await screen.findByRole("button", { name: "Retry shared projects" });
+    failedPage = undefined;
+    fireEvent.click(retry);
+    await screen.findByTitle(`Shared project: ${first.name}`);
+    fireEvent.click(screen.getByRole("button", { name: "Show more projects" }));
+    expect(await screen.findByTitle(`Shared project: ${second.name}`)).toHaveAttribute(
+      "href",
+      `/projects/Shared%20delivery?projectId=${second.id}`,
+    );
+    expect(screen.getByTitle(`Shared project: ${first.name}`)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Show more projects" })).toBeNull();
+    selectSessionFilter("mine");
+    expect(screen.getByRole("button", { name: "Alpha" })).toBeInTheDocument();
+    expect(screen.queryByTitle(`Shared project: ${second.name}`)).toBeNull();
   });
 
   it("keeps a shared session in the flat list on a project-name collision", () => {

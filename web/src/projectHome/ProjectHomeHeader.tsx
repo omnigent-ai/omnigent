@@ -47,7 +47,6 @@ import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
-import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { teamAccess } from "./FactoryTeamDialog";
 
 interface ProjectComposerState {
@@ -185,7 +184,7 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
           projectName={projectName}
           owner={owner}
           betaAvailable={betaAvailable === true}
-          initialStage={initialStage!}
+          initialStage={initialStage}
           compact={isMobile}
         />
       )}
@@ -207,31 +206,18 @@ function FactoryHeaderConnections({
   projectName: string;
   owner: boolean;
   betaAvailable: boolean;
-  initialStage: FactoryStage;
+  initialStage: FactoryStage | undefined;
   compact: boolean;
 }) {
-  const [settingsOpen, setSettingsOpen] = useState(false);
-  if (settingsOpen && (!owner || !betaAvailable)) setSettingsOpen(false);
   return (
-    <>
-      <FactoryConnectionsMenu
-        projectId={projectId}
-        projectName={projectName}
-        owner={owner}
-        initialStage={initialStage}
-        slackAvailable={betaAvailable}
-        compact={compact}
-        onOpenSlackSettings={() => setSettingsOpen(true)}
-      />
-      {settingsOpen && owner && betaAvailable && (
-        <ProjectSettingsDialog
-          open
-          projectId={projectId}
-          projectName={projectName}
-          onOpenChange={setSettingsOpen}
-        />
-      )}
-    </>
+    <FactoryConnectionsMenu
+      projectId={projectId}
+      projectName={projectName}
+      owner={owner}
+      initialStage={initialStage}
+      slackAvailable={betaAvailable}
+      compact={compact}
+    />
   );
 }
 

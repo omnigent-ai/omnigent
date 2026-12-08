@@ -388,6 +388,21 @@ def pytest_addoption(parser):
 
 
 @pytest.fixture(autouse=True)
+def _forget_cached_gh_accounts() -> Generator[None, None, None]:
+    """Start and end each test without the PR panel's cached ``gh`` accounts and sign-ins."""
+    _forget_gh_accounts_if_loaded()
+    yield
+    _forget_gh_accounts_if_loaded()
+
+
+def _forget_gh_accounts_if_loaded() -> None:
+    # Only once a test has loaded it: importing the PR panel here would slow every test.
+    github_resource = sys.modules.get("omnigent.runner.github_resource")
+    if github_resource is not None:
+        github_resource._forget_gh_accounts()
+
+
+@pytest.fixture(autouse=True)
 def _no_workspace_probe(monkeypatch: pytest.MonkeyPatch) -> None:
     """Keep tests off the network: the host's workspace probe answers "unknown".
 

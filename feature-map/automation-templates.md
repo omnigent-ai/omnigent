@@ -18,6 +18,16 @@ to customize.
   items; each option shows the service's logo (a clock for Schedule), as do the
   gallery items. Gallery items preselect their integration. Switching types preserves each
   draft until the dialog closes, including the schedule and any custom prompt edits.
+- `factory-intake`: a Factory project's Connections menu offers Jira, Linear,
+  GitHub and PagerDuty intake presets with the project and initial stage filled in.
+  The generated title follows the provider when starting a new provider draft;
+  each provider restores its own custom title when revisited. Instructions
+  ask for a bounded, best-effort search by source key/title and matching output
+  links before commenting on an existing ticket or creating one with `external_ref`.
+  They forbid source-status changes and source comments from the task session.
+  The automation posts its session link only after explicit opt-in; presets save
+  an explicit off in their trigger header on Factory servers, which support those
+  headers. Ordinary template defaults are unchanged.
 - `scope`: **equals** matches one project, channel, repository, team, service, or calendar.
   Choose **in** for a comma-separated list. Equals rejects lists without losing
   the entered values. PagerDuty also offers **contains**, matching every service
@@ -105,9 +115,12 @@ to customize.
   read shows Trigger type with the five integrations (not Schedule). Picking another one opens that integration's
   form with the instructions, Harness for matching sessions, worker placement, and
   the task-session choice carried over and empty conditions; a default name follows the source, a custom
-  name is kept. Each integration's draft
-  comes back unchanged when switching back and forth, and switching back to the
-  saved source restores its prompt. A note warns that saving replaces the old trigger, and the
+  name is kept. Each integration's scope, conditions and instructions draft comes
+  back when switching back and forth, and switching back to the saved source
+  restores its prompt. With a valid trigger header, an explicit source-comment off
+  carries across sources; an explicit on carries only to a source whose default is
+  on. Untouched settings and older unmarked offs take the destination default.
+  Headerless tasks retain their existing default behavior. A note warns that saving replaces the old trigger, and the
   save always starts a new polling session (the reset checkbox is locked on); a
   task-session trigger's first match after that starts a new task session.
 - `default-project`: new automations select Omnigent Automation. Saving reuses or

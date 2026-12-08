@@ -8,6 +8,7 @@ import { formatSessionCostUsd } from "./formatCost";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 import type { Comment } from "@/hooks/useComments";
+import { observeFactoryRoleResource } from "./factoryRoleAccess";
 
 /**
  * Whether the caller's `permission_level` may file, edit, comment on and move tickets:
@@ -604,13 +605,25 @@ function query(
 
 export { request as factoryRequest };
 
-async function request<T>(path: string, init?: RequestInit, managerSetup = false): Promise<T> {
-  const res =
-    managerSetup && init
-      ? await managerSetupFetch(path, init)
-      : await authenticatedFetch(path, init);
-  if (!res.ok) throw await apiErrorFromResponse(res);
-  return (await res.json()) as T;
+async function request<T>(
+  path: string,
+  init?: RequestInit,
+  managerSetup = false,
+  observer?: ReturnType<typeof observeFactoryRoleResource>,
+): Promise<T> {
+  try {
+    const res =
+      managerSetup && init
+        ? await managerSetupFetch(path, init)
+        : await authenticatedFetch(path, init);
+    if (!res.ok) throw await apiErrorFromResponse(res);
+    const value = (await res.json()) as T;
+    observer?.succeeded();
+    return value;
+  } catch (error) {
+    observer?.failed(error);
+    throw error;
+  }
 }
 
 function send<T>(path: string, method: string, body: unknown, managerSetup = false): Promise<T> {
@@ -650,7 +663,12 @@ export function listTicketOwnerCandidates(
 }
 
 export function getFactorySettings(projectId: string): Promise<FactorySettings> {
-  return request(projectPath(projectId, "/factory"));
+  return request(
+    projectPath(projectId, "/factory"),
+    undefined,
+    false,
+    observeFactoryRoleResource(projectId, "settings"),
+  );
 }
 
 export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
@@ -1233,11 +1251,19 @@ export async function listIdentities(
   projectId: string,
   { after = null, signal }: { after?: string | null; signal?: AbortSignal } = {},
 ): Promise<IdentityPage> {
-  const page = await request<IdentityPage>(
-    projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
-    { signal },
-  );
-  return { ...page, data: page.data.map(normalizeIdentity) };
+  const observer = observeFactoryRoleResource(projectId, "identities", signal);
+  try {
+    const page = await request<IdentityPage>(
+      projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
+      { signal },
+    );
+    const value = { ...page, data: page.data.map(normalizeIdentity) };
+    observer.succeeded();
+    return value;
+  } catch (error) {
+    observer.failed(error);
+    throw error;
+  }
 }
 
 function normalizeIdentity(identity: ProjectIdentity): ProjectIdentity {

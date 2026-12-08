@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
 import factorySlackManager from "@/components/scheduled/__fixtures__/factorySlackManager.json";
 import { SCHEDULED_TASKS_KEY, useScheduledTask } from "@/hooks/useScheduledTasks";
+import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { TaskDetailPage } from "@/pages/TaskDetailPage";
 import { TasksPage } from "@/pages/TasksPage";
@@ -44,7 +45,6 @@ import { listScheduledTasks } from "@/lib/scheduledTasksApi";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { FactoryOptInField } from "./FactoryOptInField";
 import { FactoryShareDialog } from "./FactoryShareDialog";
-import { FactorySlackLinksSettings } from "./FactorySlackLinksSettings";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
 import { FactoryProjectGate } from "./FactoryTicketBoard";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
@@ -149,6 +149,15 @@ function serve({
   links = [] as SlackLink[],
   repairFails = false,
   routingRefusals = 0,
+  config = { host_type: "managed" },
+}: {
+  enabled?: boolean;
+  betaAvailable?: boolean;
+  headerControls?: boolean;
+  links?: SlackLink[];
+  repairFails?: boolean;
+  routingRefusals?: number;
+  config?: Record<string, unknown>;
 } = {}) {
   let remainingRoutingRefusals = routingRefusals;
   const state = {
@@ -159,6 +168,8 @@ function serve({
     taskCreates: [] as Record<string, unknown>[],
     taskEdits: [] as Record<string, unknown>[],
     refuseTasks: false,
+    refuseLinks: false,
+    claimedChannel: false,
     repairFails,
     ticket: newTicket(),
     stages: structuredClone(STAGES),
@@ -250,7 +261,7 @@ function serve({
       return json({
         id: PROJECT_ID,
         name: "Payments",
-        config: { factory: { enabled: state.enabled } },
+        config: { ...config, factory: { enabled: state.enabled } },
       });
     if (path === `${PROJECT}/factory`) {
       if (state.settingsGate) await state.settingsGate;
@@ -384,7 +395,14 @@ function serve({
       return json(share);
     }
     if (path === `${PROJECT}/slack/links`) {
+      if (state.refuseLinks)
+        return json({ error: { message: "Linked channels unavailable" } }, 503);
       if (method === "POST") {
+        if (state.claimedChannel)
+          return json(
+            { error: { code: "conflict", message: "Channel belongs to another project" } },
+            409,
+          );
         const link: SlackLink = {
           id: "channel-link",
           channel_id: body.channel_id,
@@ -523,9 +541,76 @@ function SettingsView() {
     <>
       <ShareOpener />
       <FactoryOptInField projectId={PROJECT_ID} />
-      <FactorySlackLinksSettings projectId={PROJECT_ID} />
+      <ConnectionsView />
     </>
   );
+}
+
+it("requires connected-host runtime defaults before enabling Factory", async () => {
+  const server = serve({ enabled: false, config: { host_id: "host-1" } });
+  await resolveIdentity();
+  mount(<SettingsView />);
+  const toggle = await screen.findByRole("switch", { name: "Factory" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+
+  fireEvent.click(toggle);
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Choose and save a working directory on the selected host before turning on Factory.",
+  );
+  expect(server.enabled).toBe(false);
+  expect(server.requests.filter((request) => request === `PUT ${PROJECT}/factory`)).toEqual([]);
+});
+
+it("keeps disabling Factory available for an incomplete legacy project", async () => {
+  const server = serve({ enabled: true, config: { host_id: "host-1" } });
+  await resolveIdentity();
+  mount(<SettingsView />);
+  const toggle = await screen.findByRole("switch", { name: "Factory" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+
+  fireEvent.click(toggle);
+
+  await waitFor(() => expect(toggle).not.toBeChecked());
+  expect(server.enabled).toBe(false);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("clears settings state when the Factory control unmounts", async () => {
+  serve({ enabled: true, config: { host_id: "host-1", workspace: "/work/repo" } });
+  await resolveIdentity();
+  const onEnabledChange = vi.fn();
+  const onPendingChange = vi.fn();
+  const view = mount(
+    <FactoryOptInField
+      projectId={PROJECT_ID}
+      onEnabledChange={onEnabledChange}
+      onPendingChange={onPendingChange}
+    />,
+  );
+
+  await waitFor(() => expect(onEnabledChange).toHaveBeenCalledWith(true));
+  view.unmount();
+
+  expect(onEnabledChange).toHaveBeenLastCalledWith(false);
+  expect(onPendingChange).toHaveBeenLastCalledWith(false);
+});
+function ConnectionsView() {
+  return (
+    <FactoryConnectionsMenu
+      projectId={PROJECT_ID}
+      projectName="Payments"
+      initialStage={STAGES[0]}
+      owner
+      slackAvailable
+    />
+  );
+}
+
+async function openSlackConnections() {
+  fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Manage channel links" }));
+  return screen.findByRole("region", { name: /Slack channels/ });
 }
 
 beforeEach(() => {
@@ -554,66 +639,94 @@ const CONNECTIONS_INFO = {
 };
 
 // Permission and visibility boundaries must not become a background task inventory.
-it.each(["owner", "shared", "factory-off", "automations-off", "projects-off", "unavailable"])(
-  "gates Connections requests for %s and leaves a closed menu idle",
-  async (mode) => {
-    const server = serve();
-    server.refuseTasks = mode === "unavailable";
-    const info = {
-      ...CONNECTIONS_INFO,
-      features: { ...CONNECTIONS_INFO.features, factory: mode !== "factory-off" },
-      automations_enabled: mode !== "automations-off",
-      scheduled_task_projects: mode !== "projects-off",
-    };
-    const view = mount(
-      <FactoryConnectionsMenu
-        projectId={PROJECT_ID}
-        projectName="Payments"
-        initialStage={STAGES[0]}
-        owner={mode !== "shared"}
-        slackAvailable={false}
-        onOpenSlackSettings={() => undefined}
-      />,
-      undefined,
-      info,
-    );
-    const taskReads = () =>
-      server.requests.filter((request) => request.includes("scheduled-tasks"));
-    expect(taskReads()).toEqual([]);
-    if (mode.endsWith("off")) {
-      expect(screen.queryByRole("button", { name: "Connections" })).toBeNull();
-      return;
-    }
-    fireEvent.click(screen.getByRole("button", { name: "Connections" }));
-    if (mode === "shared") {
-      expect(screen.getByText(/Source automations are private/)).toBeVisible();
-      expect(screen.queryByText("Your automations", { exact: false })).toBeNull();
-      expect(taskReads()).toEqual([]);
-      return;
-    }
-    if (mode === "unavailable") {
-      await screen.findByText("Could not load your automations.");
-      expect(screen.queryByText("No automations configured.")).toBeNull();
-      expect(screen.queryByText("PRIVATE provider detail")).toBeNull();
-      return;
-    }
-    await screen.findAllByText("No automations configured.");
-    expect(taskReads()).toHaveLength(1);
-    expect(screen.getByRole("button", { name: "Manage channel links" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "Connections" }));
-    await act(() => view.client.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY }));
-    expect(taskReads()).toHaveLength(1);
-  },
-);
-
-// A successful task/run is not proof of provider access or confirmed ticket intake.
-it("opens board Connections, keeps stale rows and distinguishes task and run states", async () => {
+it.each([
+  "owner",
+  "shared",
+  "factory-off",
+  "automations-off",
+  "projects-off",
+  "orchestration-off",
+  "modes-off",
+  "shared-automations-off",
+  "shared-projects-off",
+  "shared-orchestration-off",
+  "shared-modes-off",
+  "unavailable",
+  "no-stages",
+])("gates Connections requests for %s and leaves a closed menu idle", async (mode) => {
   const server = serve();
+  server.refuseTasks = mode === "unavailable";
+  const info = {
+    ...CONNECTIONS_INFO,
+    features: {
+      ...CONNECTIONS_INFO.features,
+      factory: mode !== "factory-off",
+      session_orchestration: !mode.endsWith("orchestration-off"),
+    },
+    automations_enabled: !mode.endsWith("automations-off"),
+    scheduled_task_projects: !mode.endsWith("projects-off"),
+    scheduled_task_session_modes: !mode.endsWith("modes-off"),
+  };
+  const view = mount(
+    <FactoryConnectionsMenu
+      projectId={PROJECT_ID}
+      projectName="Payments"
+      initialStage={mode === "no-stages" ? undefined : STAGES[0]}
+      owner={!mode.startsWith("shared")}
+      slackAvailable={mode.endsWith("off") || mode === "shared"}
+    />,
+    undefined,
+    info,
+  );
+  const taskReads = () => server.requests.filter((request) => request.includes("scheduled-tasks"));
+  expect(taskReads()).toEqual([]);
+  if (mode === "factory-off" || (mode.startsWith("shared") && mode.endsWith("off"))) {
+    expect(screen.queryByRole("button", { name: "Connections" })).toBeNull();
+    expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
+    return;
+  }
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  if (mode.endsWith("off")) {
+    fireEvent.click(screen.getByRole("button", { name: "Manage channel links" }));
+    await screen.findByRole("region", { name: /Slack channels/ });
+    await screen.findByText("No Slack channels linked.");
+    expect(taskReads()).toEqual([]);
+    expect(screen.queryByText("Your automations", { exact: false })).toBeNull();
+    return;
+  }
+  if (mode === "shared") {
+    expect(screen.getByText(/Source automations are private/)).toBeVisible();
+    expect(screen.queryByText("Your automations", { exact: false })).toBeNull();
+    expect(taskReads()).toEqual([]);
+    expect(screen.queryByRole("button", { name: "Manage channel links" })).toBeNull();
+    expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
+    return;
+  }
+  if (mode === "unavailable") {
+    await screen.findByText("Could not load your automations.");
+    expect(screen.queryByText("No automations configured.")).toBeNull();
+    expect(screen.queryByText("PRIVATE provider detail")).toBeNull();
+    return;
+  }
+  await screen.findAllByText("No automations configured.");
+  expect(taskReads()).toHaveLength(1);
+  if (mode === "no-stages") {
+    for (const button of screen.getAllByRole("button", { name: "Set up automation" })) {
+      expect(button).toBeDisabled();
+    }
+  }
+  expect(screen.getByRole("button", { name: "Manage channel links" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  await act(() => view.client.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY }));
+  expect(taskReads()).toHaveLength(1);
+});
+
+function sourceAutomation(linkBack = false) {
   const prompt = encodeTriggerPrompt(
     {
       source: "jira",
       ...emptyTriggerFields("jira"),
-      linkBack: false,
+      linkBack,
       linkBackTouched: true,
       instructions: "Triage incoming work.",
       scope: "PAY",
@@ -621,7 +734,7 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
     },
     { sessionLink: "https://omni.example.test/c/example" },
   );
-  const base = {
+  return {
     prompt,
     project_id: PROJECT_ID,
     agent_id: "intake-agent",
@@ -632,6 +745,12 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
     last_run_status: null,
     state: "active",
   };
+}
+
+// A successful task/run is not proof of provider access or confirmed ticket intake.
+it("opens board Connections, keeps stale rows and distinguishes task and run states", async () => {
+  const server = serve();
+  const base = sourceAutomation();
   server.taskRows = [
     { ...base, id: "never", name: "New source" },
     { ...base, id: "paused", name: "Paused source", state: "paused" },
@@ -708,17 +827,41 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
   expect(server.requests.some((request) => request.startsWith("POST"))).toBe(false);
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
   await waitFor(() => expect(screen.getByRole("button", { name: "Connections" })).toHaveFocus());
-  // Follow the real board handoff so a wired callback alone cannot satisfy this journey.
+  // Follow the board entry so a callback alone cannot satisfy this journey.
   fireEvent.click(screen.getByRole("button", { name: "Connections" }));
   fireEvent.click(await screen.findByRole("button", { name: "Manage channel links" }));
-  const settings = await screen.findByRole("dialog", { name: "Project settings" });
-  expect(await within(settings).findByText("Slack channels")).toBeVisible();
+  const connections = await screen.findByRole("dialog", { name: "Connections · Slack channels" });
+  expect(await within(connections).findByText("Slack channels")).toBeVisible();
+  expect(screen.queryByRole("dialog", { name: "Project settings" })).toBeNull();
   await waitFor(() =>
     expect(screen.queryByRole("heading", { name: "Connections", hidden: true })).toBeNull(),
   );
-  // Saved explicit refusals must survive the real edit/save path.
-  const task = (await listScheduledTasks()).find((row) => row.id === "never")!;
+  fireEvent.keyDown(connections, { key: "Escape" });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Connections" })).toHaveFocus());
   view.unmount();
+  const { client: settingsClient, unmount: unmountSettings } = mount(
+    <SidebarDataProvider identityReady={false}>
+      <ProjectSettingsDialog
+        open
+        onOpenChange={() => undefined}
+        projectId={PROJECT_ID}
+        projectName="Payments"
+      />
+    </SidebarDataProvider>,
+  );
+  const settings = await screen.findByRole("dialog", { name: "Project settings" });
+  await within(settings).findByRole("switch", { name: "Factory" });
+  await waitFor(() => expect(settingsClient.isFetching()).toBe(0));
+  expect(within(settings).queryByText("Slack channels")).toBeNull();
+  unmountSettings();
+});
+
+// Source-comment consent crosses saved headers, legacy prompts and the real HTTP PATCH.
+it("keeps source-comment choices and untouched defaults through edit and save", async () => {
+  const server = serve();
+  await resolveIdentity();
+  server.taskRows = [{ ...sourceAutomation(), id: "consent", name: "Source consent" }];
+  const task = (await listScheduledTasks())[0];
   async function editAndSave({
     headers,
     savedHeader = headers,
@@ -779,6 +922,18 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
     editor.unmount();
   }
   await editAndSave({ headers: true });
+  await editAndSave({ headers: true, factory: false });
+  const explicitOn = {
+    ...task,
+    prompt: String(sourceAutomation(true).prompt),
+  };
+  await editAndSave({
+    headers: true,
+    editingTask: explicitOn,
+    factory: false,
+    next: "google_calendar",
+    linkBack: false,
+  });
   // Ordinary older tasks keep destination defaults regardless of Factory availability.
   const calendar = {
     ...task,
@@ -857,7 +1012,6 @@ it.each([
             projectName="Payments"
             initialStage={STAGES[0]}
             owner
-            onOpenSlackSettings={() => undefined}
           />
         )}
       </SidebarDataProvider>,
@@ -885,9 +1039,24 @@ it.each([
       ordinary ? "checked" : "unchecked",
     );
     if (optIn) fireEvent.click(screen.getByTestId("task-trigger-link-back"));
+    let savedName = ordinary
+      ? TRIGGER_TEMPLATES.jira.name
+      : `${triggerServiceName(provider)} intake for Payments`;
     if (switchProvider) {
       fireEvent.click(screen.getByTestId("task-trigger-type"));
       fireEvent.click(await screen.findByTestId(`task-trigger-type-${provider}`));
+      expect(screen.getByLabelText("Automation title")).toHaveValue(savedName);
+      if (switchProvider === true) {
+        savedName = "Triage the queue";
+        fireEvent.change(screen.getByLabelText("Automation title"), {
+          target: { value: savedName },
+        });
+        for (const next of ["pagerduty", provider]) {
+          fireEvent.click(screen.getByTestId("task-trigger-type"));
+          fireEvent.click(screen.getByTestId(`task-trigger-type-${next}`));
+          expect(screen.getByLabelText("Automation title")).toHaveValue(savedName);
+        }
+      }
     }
     fireEvent.change(screen.getByTestId("task-trigger-scope"), {
       target: { value: provider === "github" ? "example/repo" : "PAY" },
@@ -903,11 +1072,7 @@ it.each([
     fireEvent.click(save);
     await waitFor(() => expect(server.taskCreates).toHaveLength(1));
     const body = server.taskCreates[0];
-    expect(body.name).toBe(
-      ordinary
-        ? TRIGGER_TEMPLATES.jira.name
-        : `${triggerServiceName(initialProvider)} intake for Payments`,
-    );
+    expect(body.name).toBe(savedName);
     expect(body.project_id).toBe(ordinary ? undefined : PROJECT_ID);
     const saved = decodeTriggerPrompt(String(body.prompt));
     expect(saved?.source).toBe(provider);
@@ -1440,12 +1605,12 @@ it.each(["standalone", "host", "host with member"])(
   },
 );
 
-// Settings must own Pause and Resume as well as linking and unlinking.
+// Connections must retain Pause and Resume as well as linking and unlinking.
 it("parses Slack links and completes the channel lifecycle", async () => {
   const server = serve();
   await resolveIdentity();
-  mount(<SettingsView />);
-  const slack = await screen.findByRole("region", { name: /Slack channels/ });
+  const { client } = mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
+  const slack = await openSlackConnections();
   const channel = within(slack).getByRole("textbox", { name: "Channel link or ID" });
   const workspace = within(slack).getByRole("textbox", { name: "Workspace ID (optional)" });
   fireEvent.change(channel, { target: { value: "C0123ABCD" } });
@@ -1512,6 +1677,23 @@ it("parses Slack links and completes the channel lifecycle", async () => {
   fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
   expect(await within(slack).findByText("G0987MNOP")).toBeVisible();
   expect(server.links[0]).toMatchObject({ channel_id: "G0987MNOP", team_id: "T0789IJKL" });
+  server.refuseLinks = true;
+  await act(() => client.invalidateQueries({ queryKey: factoryKeys.slackLinks(PROJECT_ID) }));
+  expect(await within(slack).findByRole("alert")).toHaveTextContent(
+    "Couldn’t refresh linked channels",
+  );
+  expect(within(slack).getByText("G0987MNOP")).toBeVisible();
+  server.refuseLinks = false;
+  fireEvent.click(within(slack).getByRole("button", { name: "Try again" }));
+  await waitFor(() => expect(within(slack).queryByRole("alert")).toBeNull());
+  server.claimedChannel = true;
+  fireEvent.change(channel, { target: { value: "C0CLAIMED" } });
+  fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
+  expect(await within(slack).findByRole("alert")).toHaveTextContent(
+    "Channel belongs to another project",
+  );
+  expect(channel).toHaveValue("C0CLAIMED");
+  expect(server.links).toHaveLength(1);
 });
 
 it.each([
@@ -1521,20 +1703,28 @@ it.each([
   // Both project opt-in and beta availability must gate the section before its first Slack request.
   const server = serve(gates);
   await resolveIdentity();
-  const { client } = mount(<SettingsView />);
+  const { client } = mount(<SettingsView />, undefined, CONNECTIONS_INFO);
   const toggle = await screen.findByRole("switch", { name: "Factory" });
   await waitFor(() => expect(toggle).toBeEnabled());
+  fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Manage channel links" }));
+  expect(await screen.findByRole("dialog", { name: "Connections · Slack channels" })).toBeVisible();
   await waitFor(() => expect(client.isFetching()).toBe(0));
   expect(toggle).toHaveAttribute("aria-checked", String(gates.enabled));
   expect(screen.queryByRole("region", { name: /Slack channels/ })).toBeNull();
   expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
 
   if (!gates.betaAvailable) return;
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   fireEvent.click(toggle);
-  await screen.findByRole("region", { name: /Slack channels/ });
+  await waitFor(() => expect(toggle).toBeChecked());
+  await openSlackConnections();
   await screen.findByText("No Slack channels linked.");
   expect(toggle).toBeChecked();
-  fireEvent.click(toggle);
+  // Another browser can opt the project out while Connections remains open.
+  server.enabled = false;
+  await act(() => client.invalidateQueries({ queryKey: factoryKeys.optIn(PROJECT_ID) }));
   await waitFor(() => expect(toggle).not.toBeChecked());
   await waitFor(() => expect(client.isFetching()).toBe(0));
   expect(screen.queryByRole("region", { name: /Slack channels/ })).toBeNull();
@@ -1729,7 +1919,8 @@ it("repairs failed provisioning without losing Pause", async () => {
     manager_state: "needs_repair" as const,
   };
   const server = serve({ links: [current], repairFails: true });
-  mount(<FactorySlackLinksSettings projectId={PROJECT_ID} />);
+  mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
+  await openSlackConnections();
   await screen.findByText("#repair-failed");
   fireEvent.click(screen.getByRole("button", { name: "Repair #repair-failed" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Repair unavailable");
@@ -1757,7 +1948,8 @@ describe("Slack manager replica routing", () => {
           ? [{ ...slackLink("one", "C0FIRST", null), manager_state: "needs_repair" }]
           : [],
     }).calls;
-    mount(<FactorySlackLinksSettings projectId={PROJECT_ID} />);
+    mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
+    await openSlackConnections();
     if (action === "repair")
       fireEvent.click(await screen.findByRole("button", { name: "Repair C0FIRST" }));
     else {
@@ -1776,7 +1968,8 @@ describe("Slack manager replica routing", () => {
 
   it("shows a moved-host message after the second refusal without a loop", async () => {
     const recorded = serve({ routingRefusals: 3 }).calls;
-    mount(<FactorySlackLinksSettings projectId={PROJECT_ID} />);
+    mount(<ConnectionsView />, undefined, CONNECTIONS_INFO);
+    await openSlackConnections();
     fireEvent.change(await screen.findByRole("textbox", { name: "Channel link or ID" }), {
       target: { value: "C0FIRST" },
     });
