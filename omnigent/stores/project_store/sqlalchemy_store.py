@@ -24,6 +24,8 @@ from omnigent.db.db_models import (
     SqlProjectKpiRevision,
     SqlProjectOwnershipTransfer,
     SqlProjectRoleKpiRevision,
+    SqlProjectSetupProposal,
+    SqlProjectSetupRole,
     SqlProjectShare,
     SqlProjectTicket,
     SqlProjectTicketEvent,
@@ -67,11 +69,14 @@ from omnigent.entities.project import (
     ROLE_SCOPE_ITEM_MAX_CHARS,
     ROLE_SCOPE_KEYS,
     ROLE_SCOPE_MAX_ITEMS,
+    SETUP_ROLE_SUMMARY_MAX_CHARS,
     IdentityProposal,
     MandateProposal,
     OwnershipTransfer,
     ProjectIdentity,
     ProjectShare,
+    SetupProposal,
+    SetupRole,
     normalize_project_description,
 )
 from omnigent.entities.project_routing import LEAD_IDENTITY_ID, choose_router
@@ -396,6 +401,47 @@ def _with_lead_charter(raw_config: str | None, charter: str) -> str | None:
     if charter:
         config[LEAD_CHARTER_CONFIG_KEY] = charter
     return _encode_config(config)
+
+
+def _normalize_setup_role(role: SetupRole) -> SetupRole:
+    """A proposed role with its name, summary, persona and scope trimmed and checked."""
+    summary = " ".join(role.summary.split())
+    if not summary or len(summary) > SETUP_ROLE_SUMMARY_MAX_CHARS:
+        raise OmnigentError(
+            f"a role's summary must be 1-{SETUP_ROLE_SUMMARY_MAX_CHARS} characters",
+            code=ErrorCode.INVALID_INPUT,
+        )
+    return SetupRole(
+        name=_normalize_identity_name(role.name),
+        summary=summary,
+        instructions=_normalize_identity_instructions(role.instructions),
+        scope=_normalize_identity_scope(role.scope),
+    )
+
+
+def _setup_proposal_entity(
+    row: SqlProjectSetupProposal, roles: Sequence[SqlProjectSetupRole]
+) -> SetupProposal:
+    return SetupProposal(
+        id=row.id,
+        reason=row.reason,
+        roles=tuple(
+            SetupRole(
+                name=role.name,
+                summary=role.summary,
+                instructions=role.instructions,
+                scope=role.scope,
+            )
+            for role in roles
+        ),
+        description=row.description,
+        mandate=row.mandate,
+        stages=row.stages,
+        base_hashes=dict(row.base_hashes or {}),
+        created_at=row.created_at,
+        created_by=row.created_by_user_id,
+        session_id=row.created_by_session_id,
+    )
 
 
 def _normalize_identity_scope(
@@ -884,6 +930,8 @@ class SqlAlchemyProjectStore(ProjectStore):
                 SqlProjectKpiRevision,
                 SqlProjectRoleKpiRevision,
                 SqlProjectIdentityProposal,
+                SqlProjectSetupRole,
+                SqlProjectSetupProposal,
                 SqlProjectOwnershipTransfer,
             ):
                 session.execute(
@@ -1164,6 +1212,171 @@ class SqlAlchemyProjectStore(ProjectStore):
 
         operation = "accept_identity_proposal" if accept else "dismiss_identity_proposal"
         return run_write_transaction(self._session_immediate, operation, write)
+
+    # --- Setup proposals: the Lead's proposed team, mandate, stages and description ---
+
+    def propose_setup(
+        self,
+        project_id: str,
+        *,
+        user_id: str | None,
+        session_id: str | None,
+        reason: str,
+        roles: Sequence[SetupRole],
+        description: str | None,
+        mandate: str | None,
+        stages: dict[str, Any] | None,
+        base_hashes: dict[str, str],
+    ) -> SetupProposal | None:
+        """Queue a project setup for the owner, replacing any pending one; it changes nothing yet.
+
+        :returns: The stored proposal, or ``None`` when the project isn't the caller's.
+        :raises OmnigentError: 400 for an empty or invalid proposal, 409 for a role
+            name the project already has or a team that would exceed its size limit.
+        """
+        stored_reason = _normalize_proposal_reason(reason)
+        stored_roles = [_normalize_setup_role(role) for role in roles]
+        folded = [role.name.casefold() for role in stored_roles]
+        if len(set(folded)) != len(folded):
+            raise OmnigentError(
+                "Each proposed role needs its own name", code=ErrorCode.INVALID_INPUT
+            )
+        stored_description = (
+            None if description is None else normalize_project_description(description)
+        )
+        stored_mandate = None if mandate is None else (_normalize_mandate(mandate) or "")
+        if (
+            not stored_roles
+            and stored_description is None
+            and stored_mandate is None
+            and not stages
+        ):
+            raise OmnigentError(
+                "A setup proposal needs roles, a description, a mandate or stages",
+                code=ErrorCode.INVALID_INPUT,
+            )
+
+        def write(session: Session) -> SetupProposal | None:
+            require_active_account(session, user_id)
+            project = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
+            if project is None or project_role(session, project, user_id) is None:
+                return None
+            existing = self._identity_rows(session, project_id)
+            taken = {row.name.casefold() for row in existing}
+            clash = [role.name for role in stored_roles if role.name.casefold() in taken]
+            if clash:
+                raise OmnigentError(
+                    f"The team already has {', '.join(clash)}; propose only new roles",
+                    code=ErrorCode.CONFLICT,
+                )
+            if len(existing) + len(stored_roles) > PROJECT_IDENTITY_MAX_COUNT:
+                raise OmnigentError(
+                    f"A project holds at most {PROJECT_IDENTITY_MAX_COUNT} roles; it has "
+                    f"{len(existing)}",
+                    code=ErrorCode.CONFLICT,
+                )
+            self._drop_setup_proposal(session, project_id)
+            row = SqlProjectSetupProposal(
+                workspace_id=current_workspace_id(),
+                project_id=project_id,
+                id=uuid.uuid4().hex,
+                reason=stored_reason,
+                description=stored_description,
+                mandate=stored_mandate,
+                stages=stages,
+                base_hashes=dict(base_hashes),
+                created_by_user_id=user_id,
+                created_by_session_id=session_id,
+                created_at=now_epoch(),
+            )
+            session.add(row)
+            role_rows = [
+                SqlProjectSetupRole(
+                    workspace_id=current_workspace_id(),
+                    project_id=project_id,
+                    proposal_id=row.id,
+                    position=position,
+                    name=role.name,
+                    summary=role.summary,
+                    instructions=role.instructions,
+                    scope=role.scope,
+                )
+                for position, role in enumerate(stored_roles)
+            ]
+            session.add_all(role_rows)
+            session.flush()
+            return _setup_proposal_entity(row, role_rows)
+
+        return run_write_transaction(self._session_immediate, "propose_project_setup", write)
+
+    def get_setup_proposal(self, project_id: str, *, user_id: str | None) -> SetupProposal | None:
+        """The project's pending setup proposal, or ``None`` when it has none or isn't visible."""
+        with self._session("get_project_setup_proposal") as session:
+            project = session.get(SqlProject, (current_workspace_id(), project_id))
+            if project is None or project_role(session, project, user_id) is None:
+                return None
+            row = session.get(SqlProjectSetupProposal, (current_workspace_id(), project_id))
+            if row is None:
+                return None
+            return _setup_proposal_entity(row, self._setup_role_rows(session, project_id, row.id))
+
+    def take_setup_proposal(
+        self, project_id: str, proposal_id: str, *, user_id: str | None
+    ) -> SetupProposal:
+        """Remove the pending setup proposal and return it, so one apply or dismiss wins.
+
+        :raises OmnigentError: 403 for anyone but the owner, 404 when it isn't pending.
+        """
+
+        def write(session: Session) -> SetupProposal:
+            project = session.get(
+                SqlProject, (current_workspace_id(), project_id), with_for_update=True
+            )
+            role = None if project is None else project_role(session, project, user_id)
+            if project is None or role is None:
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+            if role != "owner":
+                raise OmnigentError(
+                    "Only the project owner can apply or dismiss a proposed setup",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            row = session.get(SqlProjectSetupProposal, (current_workspace_id(), project_id))
+            if row is None or row.id != proposal_id:
+                raise OmnigentError("Setup proposal not found", code=ErrorCode.NOT_FOUND)
+            proposal = _setup_proposal_entity(
+                row, self._setup_role_rows(session, project_id, row.id)
+            )
+            self._drop_setup_proposal(session, project_id)
+            return proposal
+
+        return run_write_transaction(self._session_immediate, "take_project_setup_proposal", write)
+
+    @staticmethod
+    def _setup_role_rows(
+        session: Session, project_id: str, proposal_id: str
+    ) -> builtins.list[SqlProjectSetupRole]:
+        stmt = (
+            select(SqlProjectSetupRole)
+            .where(
+                SqlProjectSetupRole.workspace_id == current_workspace_id(),
+                SqlProjectSetupRole.project_id == project_id,
+                SqlProjectSetupRole.proposal_id == proposal_id,
+            )
+            .order_by(asc(SqlProjectSetupRole.position))
+        )
+        return list(session.scalars(stmt))
+
+    @staticmethod
+    def _drop_setup_proposal(session: Session, project_id: str) -> None:
+        for model in (SqlProjectSetupRole, SqlProjectSetupProposal):
+            session.execute(
+                delete(model).where(
+                    model.workspace_id == current_workspace_id(),
+                    model.project_id == project_id,
+                )
+            )
 
     @staticmethod
     def _drop_identity_proposals(session: Session, project_id: str, identity_id: str) -> None:

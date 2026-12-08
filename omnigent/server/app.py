@@ -329,6 +329,8 @@ class ServerInfoResponse(BaseModel):
     project_description: bool = False
     # Agents propose role personas and Lead charters; the owner approves them on a card.
     project_identity_proposals: bool = False
+    # The Lead proposes a whole setup (roles, mandate, stages, description); the owner applies it.
+    project_setup_proposals: bool = False
     # Owners can hand a project to a member, who accepts it (``/v1/projects/{id}/transfer``).
     project_transfers: bool = False
     sandbox_provider: str | None
@@ -4676,6 +4678,7 @@ def create_app(
                 "project_mandate": project_store is not None,
                 "project_description": project_store is not None,
                 "project_identity_proposals": project_store is not None,
+                "project_setup_proposals": project_store is not None,
                 "project_transfers": project_store is not None,
                 "sandbox_provider": sandbox_provider,
                 "sandbox_providers": sandbox_providers,

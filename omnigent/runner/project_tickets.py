@@ -283,6 +283,8 @@ async def execute_ticket_tool(
             return await _update_identity(body, project_id, request)
         if name == "sys_project_identity_propose":
             return await _propose_identity_change(body, ticket_id, project_id, request)
+        if name == "sys_project_setup_propose":
+            return await _propose_setup(body, project_id, request)
         if name == "sys_project_identity_retire":
             return await _retire_identity(body, project_id, request)
         if name == "sys_project_identity_session":
@@ -671,6 +673,35 @@ async def _propose_identity_change(
             "Team dialog"
             + (" or on the ticket" if ticket_id is not None else "")
             + ". A sign-off label doesn't apply it.",
+        },
+        ensure_ascii=False,
+    )
+
+
+async def _propose_setup(body: dict[str, Any], project_id: str, request: Any) -> str:
+    """Queue the Lead's proposed setup for the owner; it changes nothing until they apply it."""
+    roles = []
+    for role in body.pop("roles", []):
+        owns, excludes = role.pop("owns", []), role.pop("excludes", [])
+        if owns or excludes:
+            role["scope"] = {"owns": owns, "excludes": excludes}
+        roles.append(role)
+    body["roles"] = roles
+    proposal = await request("POST", f"/v1/projects/{project_id}/setup/proposals", json=body)
+    return json.dumps(
+        {
+            "status": "pending_owner_approval",
+            "proposal": {
+                "id": proposal["id"],
+                "roles": [role["name"] for role in proposal["roles"]],
+                "parts": [
+                    part
+                    for part in ("description", "mandate", "stages")
+                    if proposal.get(part) is not None
+                ],
+            },
+            "note": "Nothing changes, and no role is hired, until the owner applies it from "
+            "the review in the Team panel. Tell them it's waiting for them.",
         },
         ensure_ascii=False,
     )

@@ -16,11 +16,12 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import logging
 import re
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from typing import TYPE_CHECKING, Any
 
 from fastapi import APIRouter, Query, Request
@@ -35,9 +36,11 @@ from omnigent.entities.project import (
     MandateProposal,
     ProjectIdentity,
     ProjectShare,
+    SetupProposal,
+    SetupRole,
     normalize_project_description,
 )
-from omnigent.entities.project_ticket import CommentOnTicket, TicketActor
+from omnigent.entities.project_ticket import CommentOnTicket, TicketActor, UpdateTicketStages
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
@@ -95,6 +98,7 @@ from omnigent.server.routes.scheduled_task_permissions import (
 )
 from omnigent.server.routes.sessions import announce_projects_changed
 from omnigent.server.schemas import (
+    ApplySetupRequest,
     CreateProjectRequest,
     ProjectIdentityBranchRequest,
     ProjectIdentityBranchResponse,
@@ -105,6 +109,7 @@ from omnigent.server.schemas import (
     ProjectRoutingRequest,
     ProposeIdentityChangeRequest,
     ProposeMandateRequest,
+    ProposeSetupRequest,
     RetireIdentityRequest,
     ShareProjectRequest,
     UpdateProjectRequest,
@@ -352,16 +357,23 @@ def _refuse_agent_mandate_write(request: Request, mandate: str | None) -> None:
 def _bound_lead_session(
     request: Request, project: Project, conversation_store: ConversationStore | None
 ) -> bool:
-    """Whether the calling agent is proven to run in the project's current Lead session.
+    """Whether the calling agent is proven to run in the project's current Lead session."""
+    return _bound_to_session(request, project.main_session_id, conversation_store)
+
+
+def _bound_to_session(
+    request: Request, target_session_id: str | None, conversation_store: ConversationStore | None
+) -> bool:
+    """Whether the calling agent is proven to run in *target_session_id*.
 
     The source header only names a session. The proof is the runner tunnel token,
     a per-runner secret the server issued: it must derive the runner bound to the
     named session, and that session (or the root it runs under) must be the
-    project's current Lead, as with an agent rolling itself over.
+    target, as with an agent rolling itself over.
     """
     source_id = normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
     token = (request.headers.get(RUNNER_TUNNEL_TOKEN_HEADER) or "").strip()
-    if not source_id or not token or conversation_store is None or not project.main_session_id:
+    if not source_id or not token or conversation_store is None or not target_session_id:
         return False
     session = conversation_store.get_conversation(source_id)
     if session is None or session.archived:
@@ -369,7 +381,7 @@ def _bound_lead_session(
     root = session
     if session.root_conversation_id and session.root_conversation_id != session.id:
         root = conversation_store.get_conversation(session.root_conversation_id)
-    if root is None or root.id != project.main_session_id or root.archived:
+    if root is None or root.id != target_session_id or root.archived:
         return False
     runner_id = token_bound_runner_id(token)
     return runner_id in {session.runner_id, root.runner_id}
@@ -1442,6 +1454,314 @@ def create_projects_router(
             return uuid_to_bytes(source).hex() if source else None
         except (InvalidUuidError, ValueError):
             return None
+
+    # --- Setup proposals: the Lead proposes a whole setup; the owner applies it in person ---
+
+    async def _setup_part_hashes(project: Project, user_id: str | None) -> dict[str, str]:
+        """SHA-256 of each part a setup replaces, as it stands now."""
+        hashes = {
+            "description": text_hash(project.description or ""),
+            "mandate": text_hash(project.mandate or ""),
+        }
+        if ticket_store is not None:
+            current = await asyncio.to_thread(ticket_store.stages, project.id, user_id=user_id)
+            hashes["stages"] = text_hash(json.dumps(current["stages"], sort_keys=True))
+        return hashes
+
+    def _setup_parts(proposal: SetupProposal) -> list[str]:
+        return [
+            part
+            for part, value in (
+                ("description", proposal.description),
+                ("mandate", proposal.mandate),
+                ("stages", proposal.stages),
+            )
+            if value is not None
+        ]
+
+    def _setup_body(proposal: SetupProposal, current: dict[str, str]) -> dict[str, Any]:
+        return {
+            "id": proposal.id,
+            "object": "project.setup_proposal",
+            "reason": proposal.reason,
+            "roles": [
+                {
+                    "name": role.name,
+                    "summary": role.summary,
+                    "instructions": role.instructions,
+                    "scope": role.scope,
+                }
+                for role in proposal.roles
+            ],
+            "description": proposal.description,
+            "mandate": proposal.mandate,
+            "stages": proposal.stages,
+            # Parts whose current text changed since; they can't be applied.
+            "stale": [
+                part
+                for part in _setup_parts(proposal)
+                if proposal.base_hashes.get(part) != current.get(part)
+            ],
+            "created_at": proposal.created_at,
+            "proposed_by": {"user_id": proposal.created_by, "session_id": proposal.session_id},
+        }
+
+    async def _require_setup_proposer(request: Request, project: Project) -> str:
+        """The calling Lead or router session; people and every other agent are refused."""
+        refused = OmnigentError(
+            "Only the project's Lead, or the persona routing its board, can propose a setup",
+            code=ErrorCode.FORBIDDEN,
+        )
+        if not is_agent_call(request):
+            raise refused
+        identities = await asyncio.to_thread(
+            project_store.list_identities, project.id, user_id=project.user_id
+        )
+        allowed = {choose_router(project, identities).session_id}
+        if lead_present(project, identities):
+            allowed.add(project.main_session_id)
+        if not any(_bound_to_session(request, target, conversation_store) for target in allowed):
+            raise refused
+        return normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER)) or ""
+
+    def _refuse_agent_setup_resolution(request: Request) -> None:
+        if is_agent_call(request):
+            raise OmnigentError(
+                "Agents can't apply or dismiss a proposed setup; the project owner must, "
+                "in person",
+                code=ErrorCode.FORBIDDEN,
+            )
+
+    @router.get("/projects/{project_id}/setup/proposals")
+    async def list_setup_proposals(request: Request, project_id: str) -> dict[str, Any]:
+        """The project's pending setup proposal, as a list of zero or one.
+
+        Each part it would replace is flagged in ``stale`` once that part changes.
+        """
+        user_id = require_user(request, auth_provider)
+        await _require_private_source(request, user_id)
+        project = await _owned_project(project_id, user_id)
+        proposal = await asyncio.to_thread(
+            project_store.get_setup_proposal, project.id, user_id=user_id
+        )
+        if proposal is None:
+            return {"object": "list", "data": []}
+        current = await _setup_part_hashes(project, user_id)
+        return {"object": "list", "data": [_setup_body(proposal, current)]}
+
+    @router.post("/projects/{project_id}/setup/proposals")
+    async def propose_setup(
+        request: Request, project_id: str, body: ProposeSetupRequest
+    ) -> dict[str, Any]:
+        """Queue a whole setup for the owner, replacing any pending one. Lead or router only.
+
+        Nothing changes until the owner applies it. Roles must be new to the project.
+        :raises OmnigentError: 403 for a person or any agent but the Lead or router, 409
+            for a role the project already has, 400 for an invalid or empty proposal.
+        """
+        user_id = require_user(request, auth_provider)
+        await _require_private_source(request, user_id)
+        project = await _owned_project(project_id, user_id)
+        session_id = await _require_setup_proposer(request, project)
+        if body.stages is not None and ticket_store is None:
+            raise OmnigentError(
+                "This server has no ticket board to set stages on", code=ErrorCode.INVALID_INPUT
+            )
+        current = await _setup_part_hashes(project, user_id)
+        stages = (
+            None
+            if body.stages is None
+            else body.stages.model_dump(mode="json", exclude_unset=True)
+        )
+        parts = {"description": body.description, "mandate": body.mandate, "stages": stages}
+        proposal = await asyncio.to_thread(
+            project_store.propose_setup,
+            project.id,
+            user_id=user_id,
+            session_id=session_id,
+            reason=body.reason,
+            roles=[
+                SetupRole(
+                    name=role.name,
+                    summary=role.summary,
+                    instructions=role.instructions,
+                    scope=role.scope.model_dump() if role.scope is not None else None,
+                )
+                for role in body.roles
+            ],
+            description=body.description,
+            mandate=body.mandate,
+            stages=stages,
+            base_hashes={
+                part: current[part] for part, value in parts.items() if value is not None
+            },
+        )
+        if proposal is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        announce_projects_changed(user_id)
+        return _setup_body(proposal, current)
+
+    @router.post("/projects/{project_id}/setup/proposals/{proposal_id}/apply")
+    async def apply_setup(
+        request: Request, project_id: str, proposal_id: str, body: ApplySetupRequest
+    ) -> dict[str, Any]:
+        """Apply the chosen parts of a pending setup. Owner only, in person.
+
+        A chosen part whose text changed since it was proposed refuses the whole apply
+        (409), leaving the proposal pending. Otherwise the proposal is consumed and
+        each part is applied in turn; one failing doesn't stop the rest, and every
+        part's outcome is reported (``applied``, ``skipped``, ``stale`` or ``failed``).
+        """
+        user_id = require_user(request, auth_provider)
+        _refuse_agent_setup_resolution(request)
+        normalized = normalize_uuid(proposal_id)
+        if normalized is None:
+            raise OmnigentError("Setup proposal not found", code=ErrorCode.NOT_FOUND)
+        project = await _owned_project(project_id, user_id)
+        if project.user_id != user_id:
+            raise OmnigentError(
+                "Only the project owner can apply a proposed setup", code=ErrorCode.FORBIDDEN
+            )
+        pending = await asyncio.to_thread(
+            project_store.get_setup_proposal, project.id, user_id=user_id
+        )
+        if pending is None or pending.id != normalized:
+            raise OmnigentError("Setup proposal not found", code=ErrorCode.NOT_FOUND)
+        proposed_names = {role.name.casefold() for role in pending.roles}
+        named = [*(body.roles or []), *body.instructions]
+        unknown = [name for name in named if name.casefold() not in proposed_names]
+        if unknown:
+            raise OmnigentError(
+                f"The proposal has no role named {unknown[0]!r}", code=ErrorCode.INVALID_INPUT
+            )
+        chosen_roles = (
+            proposed_names if body.roles is None else {name.casefold() for name in body.roles}
+        )
+        edits = {name.casefold(): text for name, text in body.instructions.items()}
+        chosen_parts = [part for part in _setup_parts(pending) if getattr(body, part)]
+        current = await _setup_part_hashes(project, user_id)
+        stale = [
+            part for part in chosen_parts if pending.base_hashes.get(part) != current.get(part)
+        ]
+        if stale:
+            raise OmnigentError(
+                f"The project's {' and '.join(stale)} changed since the Lead proposed this; "
+                "untick it, or ask the Lead for a new proposal",
+                code=ErrorCode.CONFLICT,
+            )
+        proposal = await asyncio.to_thread(
+            project_store.take_setup_proposal, project.id, normalized, user_id=user_id
+        )
+        results: list[dict[str, Any]] = []
+
+        async def apply_part(part: str, apply: Callable[[], Awaitable[None]]) -> None:
+            if part not in chosen_parts:
+                results.append({"item": part, "status": "skipped"})
+                return
+            latest = await asyncio.to_thread(project_store.get, project.id, user_id=user_id)
+            fresh = await _setup_part_hashes(latest or project, user_id)
+            if proposal.base_hashes.get(part) != fresh.get(part):
+                results.append({"item": part, "status": "stale"})
+                return
+            try:
+                await apply()
+            except OmnigentError as exc:
+                results.append({"item": part, "status": "failed", "detail": exc.message})
+                return
+            except Exception:
+                logger.exception("Applying a project setup's %s failed", part)
+                results.append({"item": part, "status": "failed", "detail": "Unexpected error"})
+                return
+            results.append({"item": part, "status": "applied"})
+
+        async def apply_description() -> None:
+            await asyncio.to_thread(
+                project_store.set_description,
+                project.id,
+                user_id=user_id,
+                description=proposal.description or "",
+            )
+
+        async def apply_mandate() -> None:
+            updated = await asyncio.to_thread(
+                project_store.update, project.id, user_id=user_id, mandate=proposal.mandate
+            )
+            if updated is not None:
+                refresh_stale_sessions(request, updated, TextChange())
+
+        async def apply_stages() -> None:
+            assert ticket_store is not None
+            await asyncio.to_thread(
+                ticket_store.update_stages,
+                project.id,
+                UpdateTicketStages.model_validate(proposal.stages),
+                TicketActor(user_id),
+            )
+
+        if proposal.description is not None:
+            await apply_part("description", apply_description)
+        if proposal.mandate is not None:
+            await apply_part("mandate", apply_mandate)
+        if proposal.stages is not None:
+            await apply_part("stages", apply_stages)
+        created: list[ProjectIdentity] = []
+        for role in proposal.roles:
+            outcome: dict[str, Any] = {"item": "role", "name": role.name}
+            if role.name.casefold() not in chosen_roles:
+                results.append({**outcome, "status": "skipped"})
+                continue
+            try:
+                # Hired on the owner's say-so, so the role is the owner's, like one they made.
+                identity = await asyncio.to_thread(
+                    project_store.create_identity,
+                    project.id,
+                    uuid.uuid4().hex,
+                    user_id=user_id,
+                    name=role.name,
+                    instructions=edits.get(role.name.casefold(), role.instructions),
+                    agent_id=None,
+                    model=None,
+                    effort=None,
+                    created_by_session_id=None,
+                    scope=role.scope,
+                )
+            except OmnigentError as exc:
+                results.append({**outcome, "status": "failed", "detail": exc.message})
+                continue
+            created.append(identity)
+            results.append({**outcome, "status": "applied", "identity_id": identity.id})
+            await record_usage_event(
+                request.app,
+                "role.created",
+                project_id=project.id,
+                user_id=user_id or RESERVED_USER_LOCAL,
+                session_id=None,
+                subject_id=identity.id,
+            )
+        if created:
+            # Each hired role starts its one session now; a failure retries on the next list.
+            await heal_identity_sessions(request, project, created)
+        announce_projects_changed(user_id)
+        return {
+            "id": proposal.id,
+            "results": results,
+            "applied": sum(result["status"] == "applied" for result in results),
+            "failed": sum(result["status"] in ("failed", "stale") for result in results),
+        }
+
+    @router.delete("/projects/{project_id}/setup/proposals/{proposal_id}")
+    async def dismiss_setup(request: Request, project_id: str, proposal_id: str) -> dict[str, Any]:
+        """Drop a pending setup without changing anything. Owner only, in person."""
+        user_id = require_user(request, auth_provider)
+        _refuse_agent_setup_resolution(request)
+        normalized = normalize_uuid(proposal_id)
+        if normalized is None:
+            raise OmnigentError("Setup proposal not found", code=ErrorCode.NOT_FOUND)
+        proposal = await asyncio.to_thread(
+            project_store.take_setup_proposal, project_id, normalized, user_id=user_id
+        )
+        announce_projects_changed(user_id)
+        return {"id": proposal.id, "dismissed": True}
 
     @router.post("/projects/{project_id}/identities")
     async def create_identity(

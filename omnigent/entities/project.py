@@ -181,6 +181,59 @@ ROLE_SCOPE_ITEM_MAX_CHARS = 200
 #: Stored size of a role's sealed scope; the caps above fit well inside it.
 PROJECT_IDENTITY_SCOPE_MAX_BYTES = 16383
 
+# Most characters in a setup proposal's reason, and in one proposed role's summary line.
+SETUP_PROPOSAL_REASON_MAX_CHARS = 1_000
+SETUP_ROLE_SUMMARY_MAX_CHARS = 200
+
+
+@dataclass(frozen=True)
+class SetupRole:
+    """One role a setup proposal would hire.
+
+    :param name: Its role name, e.g. ``"Backend Engineer"``.
+    :param summary: One line on what it owns, shown on the owner's review.
+    :param instructions: Its full persona.
+    :param scope: What it owns and doesn't (``owns`` / ``excludes`` lists), or ``None``.
+    """
+
+    name: str
+    summary: str
+    instructions: str
+    scope: dict[str, list[str]] | None = None
+
+
+@dataclass(frozen=True)
+class SetupProposal:
+    """A project setup the Lead proposed, waiting for the owner to apply it.
+
+    Nothing in it takes effect until the owner applies it in person. Each optional
+    part records a hash of the text it replaces, so a part whose current text changed
+    since is refused as stale rather than overwritten.
+
+    :param id: Proposal id (bare 32-char hex).
+    :param reason: Why, in plain language, e.g. ``"From your setup interview."``.
+    :param roles: The roles to hire, in the proposed order.
+    :param description: The new project description, or ``None`` to leave it.
+    :param mandate: The complete new mandate, or ``None`` to leave it.
+    :param stages: The new board stages (a stage-edit body), or ``None`` to leave them.
+    :param base_hashes: SHA-256 of each replaced part's text when proposed, keyed
+        ``description``, ``mandate`` and ``stages``.
+    :param created_at: Unix epoch seconds when it was proposed.
+    :param created_by: The signed-in person it was proposed as, or ``None``.
+    :param session_id: The Lead or router session that proposed it.
+    """
+
+    id: str
+    reason: str
+    roles: tuple[SetupRole, ...]
+    description: str | None
+    mandate: str | None
+    stages: dict[str, Any] | None
+    base_hashes: dict[str, str]
+    created_at: int
+    created_by: str | None = None
+    session_id: str | None = None
+
 
 @dataclass
 class ProjectIdentity:

@@ -505,7 +505,7 @@ async def test_read_only_tools_only_send_gets(name, args):
 
 
 def test_tool_schemas_have_no_project_override_delete_or_notification_switch():
-    assert len(TICKET_TOOLS) == 39
+    assert len(TICKET_TOOLS) == 40
     for tool in TICKET_TOOLS.values():
         properties = tool().get_schema()["function"]["parameters"]["properties"]
         assert (
@@ -629,6 +629,79 @@ async def test_persona_proposal_names_its_role_and_ticket_and_reports_it_pending
     assert "Not in effect" in result["note"] and "sign-off label" in result["note"]
     description = TICKET_TOOLS["sys_project_identity_propose"].description()
     assert "doesn't apply it" in description
+
+
+async def test_setup_propose_posts_the_whole_setup_and_reports_it_pending():
+    def handler(request):
+        assert request.headers[ORCHESTRATION_SOURCE_HEADER] == SOURCE
+        if request.url.path == f"/v1/sessions/{SOURCE}":
+            return httpx.Response(200, json={"project_id": PROJECT})
+        assert (request.method, request.url.path) == (
+            "POST",
+            f"/v1/projects/{PROJECT}/setup/proposals",
+        )
+        body = json.loads(request.content)
+        # The tool's owns and excludes lists become the role's scope.
+        assert body["roles"] == [
+            {
+                "name": "PM",
+                "summary": "Owns scope; not code",
+                "instructions": "You are the PM.",
+                "scope": {"owns": ["scope"], "excludes": ["code"]},
+            },
+            {"name": "QA", "summary": "Owns testing", "instructions": "You are QA."},
+        ]
+        assert body["mandate"] == "## Goal\nShip it." and "description" not in body
+        assert [stage["id"] for stage in body["stages"]["stages"]] == ["open", "done"]
+        return httpx.Response(
+            200,
+            json={
+                "id": "f" * 32,
+                "roles": body["roles"],
+                "description": None,
+                "mandate": body["mandate"],
+                "stages": body["stages"],
+            },
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://server.test"
+    ) as client:
+        result = json.loads(
+            await execute_ticket_tool(
+                "sys_project_setup_propose",
+                {
+                    "reason": "From the setup interview.",
+                    "roles": [
+                        {
+                            "name": "PM",
+                            "summary": "Owns scope; not code",
+                            "instructions": "You are the PM.",
+                            "owns": ["scope"],
+                            "excludes": ["code"],
+                        },
+                        {"name": "QA", "summary": "Owns testing", "instructions": "You are QA."},
+                    ],
+                    "mandate": "## Goal\nShip it.",
+                    "stages": {
+                        "stages": [
+                            {"id": "open", "name": "Open"},
+                            {"id": "done", "name": "Done", "is_complete": True, "outcome": "done"},
+                        ]
+                    },
+                },
+                client,
+                SOURCE,
+            )
+        )
+    assert result["status"] == "pending_owner_approval"
+    assert result["proposal"] == {
+        "id": "f" * 32,
+        "roles": ["PM", "QA"],
+        "parts": ["mandate", "stages"],
+    }
+    assert "Tell them it's waiting for them" in result["note"]
+    assert "applies it in person" in TICKET_TOOLS["sys_project_setup_propose"].description()
 
 
 async def test_identity_session_reuses_the_named_identitys_session_and_messages_it(

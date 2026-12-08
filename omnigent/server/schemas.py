@@ -42,6 +42,12 @@ from omnigent.entities import (
     TerminalCommandData,
 )
 from omnigent.entities.conversation import StartupInputOptions
+from omnigent.entities.project import (
+    PROJECT_IDENTITY_MAX_COUNT,
+    SETUP_PROPOSAL_REASON_MAX_CHARS,
+    SETUP_ROLE_SUMMARY_MAX_CHARS,
+)
+from omnigent.entities.project_ticket import UpdateTicketStages
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
 
@@ -6970,6 +6976,65 @@ class ProjectRoleScope(BaseModel):
 
     owns: list[str] = Field(default_factory=list, max_length=12)
     excludes: list[str] = Field(default_factory=list, max_length=12)
+
+
+class SetupRoleRequest(BaseModel):
+    """One role in a proposed project setup.
+
+    :param name: Its role name, unique in the project, e.g. ``"Backend Engineer"``.
+    :param summary: One line on what it owns, shown on the owner's review.
+    :param instructions: Its complete persona (at most 8,000 bytes).
+    :param scope: What it owns and doesn't, if known.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1, max_length=60)
+    summary: str = Field(min_length=1, max_length=SETUP_ROLE_SUMMARY_MAX_CHARS)
+    instructions: str = Field(min_length=1)
+    scope: ProjectRoleScope | None = None
+
+
+class ProposeSetupRequest(BaseModel):
+    """A whole project setup for the owner to apply: roles plus optional parts.
+
+    :param reason: Why, in plain language, e.g. ``"From your setup interview."``.
+    :param roles: New roles to hire, in order; the project mustn't have them yet.
+    :param description: The complete new description; omit to leave it.
+    :param mandate: The complete new mandate; omit to leave it.
+    :param stages: The complete new board stages, as for a stage edit; omit to leave them.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = Field(min_length=1, max_length=SETUP_PROPOSAL_REASON_MAX_CHARS)
+    roles: list[SetupRoleRequest] = Field(
+        default_factory=list, max_length=PROJECT_IDENTITY_MAX_COUNT
+    )
+    description: str | None = None
+    mandate: str | None = None
+    stages: UpdateTicketStages | None = None
+
+
+class ApplySetupRequest(BaseModel):
+    """Which parts of a pending setup the owner applies, with any persona edits.
+
+    :param description: Apply the proposed description.
+    :param mandate: Apply the proposed mandate.
+    :param stages: Apply the proposed stages.
+    :param roles: Names of the roles to hire; ``None`` hires every proposed role.
+    :param instructions: The owner's edited persona for a role, by role name.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    description: bool = True
+    mandate: bool = True
+    stages: bool = True
+    roles: list[str] | None = Field(default=None, max_length=PROJECT_IDENTITY_MAX_COUNT)
+    instructions: dict[str, str] = Field(
+        default_factory=dict, max_length=PROJECT_IDENTITY_MAX_COUNT
+    )
 
 
 class RetireIdentityRequest(BaseModel):

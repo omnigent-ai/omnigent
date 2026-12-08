@@ -38,6 +38,7 @@ from omnigent.db.envelope import EnvelopedJSON, EnvelopedText
 from omnigent.entities.comment import COMMENT_ANCHOR_MAX_STORED_BYTES
 from omnigent.entities.project import (
     MANDATE_PROPOSALS_MAX_STORED_BYTES,
+    PROJECT_DESCRIPTION_MAX_BYTES,
     PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES,
     PROJECT_IDENTITY_SCOPE_MAX_BYTES,
     PROJECT_MANDATE_MAX_BYTES,
@@ -1310,6 +1311,55 @@ class SqlProjectIdentityProposal(OmnigentBase):
             "created_at",
             "id",
         ),
+    )
+
+
+class SqlProjectSetupProposal(OmnigentBase):
+    """The Lead's proposed project setup, waiting for the owner to apply it.
+
+    At most one per project: a new proposal replaces it. Applying or dismissing it
+    deletes it and its roles; it is never part of any instructions.
+    """
+
+    __tablename__ = "project_setup_proposals"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    id: Mapped[str] = mapped_column(Uuid16(), nullable=False)
+    reason: Mapped[str] = mapped_column(EnvelopedText(8191), nullable=False)
+    # Each optional part is NULL when the proposal leaves it unchanged.
+    description: Mapped[str | None] = mapped_column(
+        EnvelopedText(16383, max_text_bytes=PROJECT_DESCRIPTION_MAX_BYTES), nullable=True
+    )
+    mandate: Mapped[str | None] = mapped_column(
+        EnvelopedText(PROJECT_MANDATE_MAX_STORED_BYTES, max_text_bytes=PROJECT_MANDATE_MAX_BYTES),
+        nullable=True,
+    )
+    stages: Mapped[dict[str, Any] | None] = mapped_column(EnvelopedJSON(16383), nullable=True)
+    # SHA-256 of each replaced part when proposed, so a changed part is refused as stale.
+    base_hashes: Mapped[dict[str, str]] = mapped_column(EnvelopedJSON(1023), nullable=False)
+    created_by_user_id: Mapped[str | None] = mapped_column(String(256), nullable=True)
+    created_by_session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
+    created_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
+class SqlProjectSetupRole(OmnigentBase):
+    """One role a pending setup proposal would hire, in its proposed order."""
+
+    __tablename__ = "project_setup_roles"
+
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    proposal_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    position: Mapped[int] = mapped_column(Integer, primary_key=True)
+    name: Mapped[str] = mapped_column(EnvelopedText(1023), nullable=False)
+    summary: Mapped[str] = mapped_column(EnvelopedText(2047), nullable=False)
+    instructions: Mapped[str] = mapped_column(
+        EnvelopedText(16383, max_text_bytes=PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES),
+        nullable=False,
+    )
+    scope: Mapped[dict[str, Any] | None] = mapped_column(
+        EnvelopedJSON(PROJECT_IDENTITY_SCOPE_MAX_BYTES), nullable=True
     )
 
 

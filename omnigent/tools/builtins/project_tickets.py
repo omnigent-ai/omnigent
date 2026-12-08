@@ -7,8 +7,12 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from omnigent.entities.project import (
     IDENTITY_PROPOSAL_REASON_MAX_CHARS,
     MANDATE_PROPOSAL_MAX_BYTES,
+    PROJECT_DESCRIPTION_MAX_BYTES,
     PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES,
+    PROJECT_IDENTITY_MAX_COUNT,
     PROJECT_MANDATE_MAX_BYTES,
+    SETUP_PROPOSAL_REASON_MAX_CHARS,
+    SETUP_ROLE_SUMMARY_MAX_CHARS,
 )
 from omnigent.entities.project_kpi import SetProjectKpis
 from omnigent.entities.project_ticket import (
@@ -682,6 +686,72 @@ class SysProjectIdentityProposeTool(_TicketTool):
     arguments = ProposeIdentityChange
 
 
+class ProposeSetupRole(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    name: str = _IDENTITY_NAME
+    summary: str = Field(
+        min_length=1,
+        max_length=SETUP_ROLE_SUMMARY_MAX_CHARS,
+        description="One line the owner reads on the review, e.g. 'Owns the export API and "
+        "jobs; not the web UI'.",
+    )
+    instructions: str = _IDENTITY_PERSONA
+    owns: list[str] = Field(
+        default_factory=list, max_length=12, description="Areas it owns, e.g. 'export API'."
+    )
+    excludes: list[str] = Field(
+        default_factory=list,
+        max_length=12,
+        description="Areas it doesn't own, e.g. 'web UI (Web Engineer)'.",
+    )
+
+
+class ProposeSetup(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    reason: str = Field(
+        min_length=1,
+        max_length=SETUP_PROPOSAL_REASON_MAX_CHARS,
+        description="Why, in plain language, e.g. what the owner told you in the setup "
+        "interview. The owner reads it on the review.",
+    )
+    roles: list[ProposeSetupRole] = Field(
+        default_factory=list,
+        max_length=PROJECT_IDENTITY_MAX_COUNT,
+        description="New roles to hire, in order; only roles the project doesn't have yet.",
+    )
+    description: str | None = Field(
+        default=None,
+        max_length=PROJECT_DESCRIPTION_MAX_BYTES,
+        description="The complete new project description; omit to leave it.",
+    )
+    mandate: str | None = Field(
+        default=None,
+        max_length=PROJECT_MANDATE_MAX_BYTES,
+        description="The complete new mandate; omit to leave it.",
+    )
+    stages: EditTicketStages | None = Field(
+        default=None,
+        description="The complete new board stages, as for sys_ticket_stages_update; omit "
+        "to leave them.",
+    )
+
+
+class SysProjectSetupProposeTool(_TicketTool):
+    tool_name = "sys_project_setup_propose"
+    help_text = (
+        "As the project's Lead, propose a whole project setup for the owner to apply: new "
+        "roles (each with a one-line summary, persona and scope), and optionally the complete "
+        "new description, mandate and board stages. Use it after the owner agreed the plan in "
+        "chat. Nothing changes, and no role is hired, until the owner applies it in person "
+        "from the review in the Team panel; they may untick or edit parts first. Tell them it "
+        "is waiting for them and never claim it is in effect. A new proposal replaces the "
+        "pending one. A part whose current text changes before it is applied goes stale and "
+        "can't be applied; propose again. Only the Lead, or the persona routing the board, "
+        "may call it."
+    )
+    arguments = ProposeSetup
+
+
 class RetireIdentity(BaseModel):
     model_config = ConfigDict(extra="forbid")
     identity: str = Field(
@@ -1349,6 +1419,7 @@ TICKET_TOOL_CLASSES = (
     SysTicketLinkTool,
     SysProjectMandateProposeTool,
     SysProjectIdentityProposeTool,
+    SysProjectSetupProposeTool,
     SysProjectIdentityListTool,
     SysProjectIdentityCreateTool,
     SysProjectIdentityUpdateTool,

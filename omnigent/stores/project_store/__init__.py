@@ -27,6 +27,8 @@ from omnigent.entities.project import (
     OwnershipTransfer,
     ProjectIdentity,
     ProjectShare,
+    SetupProposal,
+    SetupRole,
 )
 
 
@@ -272,6 +274,32 @@ class ProjectStore(ABC):
         raise NotImplementedError
 
     # -- Identity proposals: new personas or Lead charters waiting for the owner --
+
+    def propose_setup(
+        self,
+        project_id: str,
+        *,
+        user_id: str | None,
+        session_id: str | None,
+        reason: str,
+        roles: Sequence[SetupRole],
+        description: str | None,
+        mandate: str | None,
+        stages: dict[str, Any] | None,
+        base_hashes: dict[str, str],
+    ) -> SetupProposal | None:
+        """Queue a project setup for the owner, replacing any pending one."""
+        raise NotImplementedError
+
+    def get_setup_proposal(self, project_id: str, *, user_id: str | None) -> SetupProposal | None:
+        """The project's pending setup proposal, or ``None``."""
+        raise NotImplementedError
+
+    def take_setup_proposal(
+        self, project_id: str, proposal_id: str, *, user_id: str | None
+    ) -> SetupProposal:
+        """Remove and return the pending setup proposal; owner only."""
+        raise NotImplementedError
 
     def propose_identity_change(
         self,
