@@ -13,6 +13,8 @@ import contextlib
 import json
 import logging
 import os
+import re
+import subprocess
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -23,6 +25,7 @@ import httpx
 from omnigent.harnesses.prime_native.bridge import (
     discover_prime_session,
     read_prime_session_info,
+    read_tmux_info,
 )
 
 _logger = logging.getLogger(__name__)
@@ -33,6 +36,81 @@ _DISCOVERY_INTERVAL_S = 0.5
 _RETRY_BACKOFF_S = 2.0
 _MAX_SEEN_IDS = 4096
 _EXTERNAL_OUTPUT_REASONING_DELTA = "external_output_reasoning_delta"
+_OSC_7501_APP = "prime-agent"
+_DAEMON_CLIENT_MSG_RE = re.compile(
+    r"\[agent-message from daemon-client [^\]]+\]\s*\n\n(.+)",
+    re.DOTALL,
+)
+
+
+def _extract_daemon_client_user_text(entry: dict[str, Any]) -> str | None:
+    """Extract user message body from a ``prime-agent send`` inbox notice.
+
+    When Omnigent injects a web-UI turn via ``prime-agent send [--steer]``,
+    prime-agent records the delivered message in JSONL as a
+    ``custom_message`` with ``customType == "inbox_notice"`` wrapped in an
+    ``[agent-message from daemon-client <uuid>]`` envelope rather than a
+    ``role == "user"`` message. Unwrapping it here lets the Omnigent web UI
+    reconcile the optimistic user bubble and track the active turn.
+    """
+    if entry.get("type") != "custom_message" or entry.get("customType") != "inbox_notice":
+        return None
+    raw_content = _extract_text_parts(entry.get("content"))
+    if not raw_content:
+        return None
+    match = _DAEMON_CLIENT_MSG_RE.search(raw_content)
+    if not match:
+        return None
+    body = match.group(1).strip()
+    return body or None
+
+
+def _emit_osc_7501(bridge_dir: Path, status: str) -> None:
+    """Relay OSC 7501 program status to attached tmux client TTYs (e.g. herdr2).
+
+    Prime Agent's own OSC 7501 startup probe is swallowed by tmux, so it never
+    emits OSC 7501 inside ``omni prime``. Writing the standard sequence
+    directly to each attached tmux client TTY restores working/done indicators
+    in outer terminal managers that support OSC 7501 while terminals that do
+    not recognize OSC 7501 silently ignore it.
+    """
+    word = "working" if status == "running" else "done"
+    tmux_info = read_tmux_info(bridge_dir)
+    if not tmux_info:
+        return
+    socket_path = tmux_info.get("socket_path", "")
+    target = tmux_info.get("target", "")
+    if not socket_path or not target:
+        return
+    session_name = target.split(":", 1)[0]
+    try:
+        proc = subprocess.run(
+            [
+                "tmux",
+                "-S",
+                socket_path,
+                "list-clients",
+                "-t",
+                session_name,
+                "-F",
+                "#{client_tty}",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=2.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return
+    if proc.returncode != 0:
+        return
+    seq = f"\x1b]7501;state={word}:app={_OSC_7501_APP}\x1b\\".encode("ascii")
+    for raw_tty in proc.stdout.splitlines():
+        tty_path = raw_tty.strip()
+        if not tty_path:
+            continue
+        with contextlib.suppress(OSError), open(tty_path, "wb") as fh:
+            fh.write(seq)
 
 
 @dataclass
@@ -159,6 +237,20 @@ def _parse_jsonl_entry(
             return [], None, full, None
         return [], None, None, None
 
+    daemon_user_text = _extract_daemon_client_user_text(entry)
+    if daemon_user_text is not None:
+        turn_resp_id = f"prime_turn_{entry_id or time.monotonic_ns()}"
+        state.active_turn_response_id = turn_resp_id
+        item = _MirrorItem(
+            item_type="message",
+            item_data={
+                "role": "user",
+                "content": [{"type": "input_text", "text": daemon_user_text}],
+            },
+            response_id=turn_resp_id,
+        )
+        return [item], None, None, ("running", turn_resp_id)
+
     if etype != "message":
         return [], None, None, None
 
@@ -184,6 +276,12 @@ def _parse_jsonl_entry(
         return [item], None, None, ("running", turn_resp_id)
 
     if role == "assistant":
+        started_turn = False
+        if state.active_turn_response_id is None:
+            turn_resp_id = f"prime_turn_{entry_id or time.monotonic_ns()}"
+            state.active_turn_response_id = turn_resp_id
+            response_id = turn_resp_id
+            started_turn = True
         items: list[_MirrorItem] = []
         thinking_parts: list[str] = []
         text_parts: list[str] = []
@@ -290,6 +388,8 @@ def _parse_jsonl_entry(
         if not tool_calls and stop_reason not in ("toolUse", "tool_use"):
             status_edge = ("idle", response_id)
             state.active_turn_response_id = None
+        elif started_turn:
+            status_edge = ("running", response_id)
 
         return items, usage_event, model_event, status_edge
 
@@ -459,6 +559,7 @@ async def _run_forwarder_loop(
                 _write_state(bridge_dir, state)
 
         # Phase 2: tail the JSONL file and forward new entries.
+        last_osc_status: str | None = None
         while True:
             # Refresh session info if another process updated activeSessionId.
             if not state.external_id_persisted:
@@ -477,6 +578,7 @@ async def _run_forwarder_loop(
                 _read_new_lines, session_file, state.byte_offset
             )
             if entries:
+                batch_osc_status: str | None = None
                 for entry in entries:
                     eid = entry.get("id")
                     if isinstance(eid, str) and eid:
@@ -525,6 +627,8 @@ async def _run_forwarder_loop(
                                 data=usage_event,
                             )
 
+                    if status_edge is not None:
+                        batch_osc_status = status_edge[0]
                     if status_edge is not None and status_edge[0] == "idle":
                         with contextlib.suppress(httpx.HTTPError):
                             status_data = {"status": "idle"}
@@ -536,6 +640,10 @@ async def _run_forwarder_loop(
                                 event_type="external_session_status",
                                 data=status_data,
                             )
+
+                if batch_osc_status is not None and batch_osc_status != last_osc_status:
+                    last_osc_status = batch_osc_status
+                    await asyncio.to_thread(_emit_osc_7501, bridge_dir, batch_osc_status)
 
                 state.byte_offset = next_offset
                 _write_state(bridge_dir, state)

@@ -96,6 +96,7 @@ import {
   LaptopIcon,
   LayoutDashboardIcon,
   Loader2Icon,
+  TerminalIcon,
   MailIcon,
   MailOpenIcon,
   MessageCircleDashedIcon,
@@ -704,6 +705,7 @@ function useActiveNavItem(): {
   isWorkflowsPage: boolean;
   isSpacePage: boolean;
   isUsagePage: boolean;
+  isPrimeAgentsPage: boolean;
   activeExtensionPageId: string | null;
   newSessionProjectName: string | null;
   projectHomeName: string | null;
@@ -731,6 +733,7 @@ function useActiveNavItem(): {
   // /space (list), /space/new and /space/:spaceId.
   const isSpacePage = !isExtensionRoute && (leaf === "space" || segments.at(-2) === "space");
   const isUsagePage = !isExtensionRoute && leaf === "usage";
+  const isPrimeAgentsPage = !isExtensionRoute && leaf === "prime-agents";
   const activeExtensionPageId =
     resolveExtensionPageFromPath(extensions, location.pathname)?.page.id ?? null;
   const projectKanban = useProjectKanbanEnabled();
@@ -746,6 +749,7 @@ function useActiveNavItem(): {
     !isWorkflowsPage &&
     !isSpacePage &&
     !isUsagePage &&
+    !isPrimeAgentsPage &&
     !isExtensionRoute;
   const searchParams = new URLSearchParams(location.search);
   const requestedProject = isNewSessionRoute ? searchParams.get("project") : null;
@@ -764,6 +768,7 @@ function useActiveNavItem(): {
     isWorkflowsPage,
     isSpacePage,
     isUsagePage,
+    isPrimeAgentsPage,
     activeExtensionPageId,
     newSessionProjectName,
     projectHomeName,
@@ -1196,10 +1201,12 @@ function SidebarImpl({
     isWorkflowsPage,
     isSpacePage,
     isUsagePage,
+    isPrimeAgentsPage,
     activeExtensionPageId,
     newSessionProjectName,
     projectHomeName,
   } = useActiveNavItem();
+  const { data: sidebarHosts = [] } = useHosts();
   // A space filling the screen beside New session is what the sidebar marks, not New session.
   const fullScreenSpaceId = useFullScreenSpaceId();
   const isNewChatPage = isNewChatRoute && fullScreenSpaceId === null;
@@ -1845,6 +1852,23 @@ function SidebarImpl({
                   onClick={onNavClick}
                   componentId="sidebar.canvas"
                   testId="canvas-nav"
+                />
+              )}
+              {(isPrimeAgentsPage ||
+                sidebarHosts.some(
+                  (host) =>
+                    host.status === "online" &&
+                    (host.configured_harnesses?.["prime-native"] === true ||
+                      host.configured_harnesses?.["prime-native"] === "ready"),
+                )) && (
+                <PrimaryNavLink
+                  to="/prime-agents"
+                  label="Prime Agents"
+                  icon={TerminalIcon}
+                  active={isPrimeAgentsPage}
+                  onClick={onNavClick}
+                  componentId="sidebar.prime_agents"
+                  testId="prime-agents-nav"
                 />
               )}
               <ExtensionPrimaryNavigation

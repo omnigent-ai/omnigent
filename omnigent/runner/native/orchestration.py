@@ -11369,12 +11369,24 @@ async def _auto_create_prime_terminal(
     launch_epoch_s = time.time()
     prime_args = [*(launch_config.terminal_launch_args or [])]
 
-    explicit_session_id: str | None = None
-    has_session_flag = any(
+    explicit_session_id: str | None = launch_config.external_session_id
+    has_attach_subcommand = len(prime_args) >= 2 and prime_args[0] == "attach"
+    has_session_flag = has_attach_subcommand or any(
         a in ("-r", "--resume", "-c", "--continue", "--fork")
         or a.startswith(("--resume=", "--fork="))
         for a in prime_args
     )
+    if explicit_session_id is None:
+        if has_attach_subcommand:
+            explicit_session_id = prime_args[1]
+        else:
+            for idx, arg in enumerate(prime_args):
+                if arg in ("-r", "--resume") and idx + 1 < len(prime_args):
+                    explicit_session_id = prime_args[idx + 1]
+                    break
+                if arg.startswith("--resume=") and len(arg) > len("--resume="):
+                    explicit_session_id = arg.split("=", 1)[1]
+                    break
     if not has_session_flag:
         if launch_config.external_session_id:
             explicit_session_id = launch_config.external_session_id

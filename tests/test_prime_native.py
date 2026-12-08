@@ -216,3 +216,179 @@ async def test_prime_native_executor_injects_message(
     ok = await ex.enqueue_session_message("k", "steer me")
     assert ok is True
     assert calls[-1] == (tmp_path, "steer me", True)
+
+def test_list_prime_sessions_categorizes_filters_and_paginates(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from omnigent.harnesses.prime_native import sessions as prime_sessions
+
+    prime_sessions.clear_prime_sessions_cache()
+    sample_rows = [
+        {
+            "sessionId": "s-running",
+            "activeSessionId": "act-run",
+            "lifecycle": "live",
+            "activity": "working",
+            "workerState": "ready",
+            "workerPid": 1001,
+            "cwd": "/repo/alpha",
+            "firstMessage": "Fix the compiler bug",
+            "messageCount": 12,
+            "modified": "2026-12-07T12:00:00Z",
+            "model": {"id": "claude-opus-4-6"},
+            "rlmDepth": 0,
+        },
+        {
+            "sessionId": "s-idle",
+            "activeSessionId": "act-idle",
+            "lifecycle": "live",
+            "activity": "idle",
+            "workerState": "ready",
+            "workerPid": 1002,
+            "cwd": "/repo/beta",
+            "sessionName": "Release prep",
+            "firstMessage": "Cut release",
+            "messageCount": 5,
+            "modified": "2026-12-07T11:00:00Z",
+            "rlmDepth": 0,
+        },
+        {
+            "sessionId": "s-inactive-1",
+            "activeSessionId": "s-inactive-1",
+            "lifecycle": "live",
+            "activity": "idle",
+            "cwd": "/repo/alpha",
+            "firstMessage": "Older compiler note",
+            "messageCount": 3,
+            "modified": "2026-12-06T10:00:00Z",
+            "rlmDepth": 0,
+        },
+        {
+            "sessionId": "s-inactive-2",
+            "lifecycle": "archived",
+            "activity": "idle",
+            "cwd": "/repo/gamma",
+            "firstMessage": "Archived session",
+            "messageCount": 2,
+            "modified": "2026-12-05T10:00:00Z",
+            "rlmDepth": 0,
+        },
+        {
+            "sessionId": "s-draft",
+            "lifecycle": "draft",
+            "activity": "idle",
+            "cwd": "/repo/alpha",
+            "firstMessage": "(no messages)",
+            "rlmDepth": 0,
+        },
+        {
+            "sessionId": "s-subagent",
+            "lifecycle": "live",
+            "activity": "idle",
+            "workerState": "ready",
+            "cwd": "/repo/alpha",
+            "firstMessage": "Subagent task",
+            "rlmDepth": 1,
+        },
+    ]
+
+    monkeypatch.setattr(
+        prime_sessions, "_fetch_all_prime_sessions", lambda *, refresh=False: sample_rows
+    )
+
+    all_res = prime_sessions.list_prime_sessions(limit=2, offset=0)
+    assert all_res["counts"] == {"running": 1, "idle": 1, "inactive": 2, "total": 4}
+    assert all_res["total_filtered"] == 4
+    assert all_res["has_more"] is True
+    assert [s["session_id"] for s in all_res["sessions"]] == ["s-running", "s-idle"]
+    assert all_res["sessions"][0]["is_live"] is True
+    assert all_res["sessions"][0]["active_session_id"] == "act-run"
+    assert all_res["sessions"][0]["model"] == "claude-opus-4-6"
+
+    page2 = prime_sessions.list_prime_sessions(limit=2, offset=2)
+    assert page2["has_more"] is False
+    assert [s["session_id"] for s in page2["sessions"]] == ["s-inactive-1", "s-inactive-2"]
+    assert page2["sessions"][0]["active_session_id"] is None
+
+    q_res = prime_sessions.list_prime_sessions(query="compiler")
+    assert q_res["total_filtered"] == 2
+    assert [s["session_id"] for s in q_res["sessions"]] == ["s-running", "s-inactive-1"]
+
+    inactive_res = prime_sessions.list_prime_sessions(status="inactive")
+    assert [s["session_id"] for s in inactive_res["sessions"]] == ["s-inactive-1", "s-inactive-2"]
+
+
+def test_host_prime_sessions_frame_round_trip() -> None:
+    from omnigent.host.frames import (
+        HostPrimeSessionsFrame,
+        HostPrimeSessionsResultFrame,
+        decode_host_frame,
+        encode_host_frame,
+    )
+
+    req = HostPrimeSessionsFrame(
+        request_id="req_1", status="idle", query="polez", limit=25, offset=50, refresh=True
+    )
+    assert decode_host_frame(encode_host_frame(req)) == req
+
+    res = HostPrimeSessionsResultFrame(
+        request_id="req_1",
+        status="ok",
+        counts={"running": 1, "idle": 36, "inactive": 524, "total": 561},
+        sessions=[{"session_id": "s1", "status": "idle"}],
+        total_filtered=36,
+        has_more=True,
+    )
+    assert decode_host_frame(encode_host_frame(res)) == res
+
+
+
+def test_forwarder_unwraps_daemon_client_inbox_notice_and_keeps_turn_id() -> None:
+    from omnigent.harnesses.prime_native.forwarder import _ForwardState, _parse_jsonl_entry
+
+    state = _ForwardState()
+    inbox_entry = {
+        "type": "custom_message",
+        "id": "u1",
+        "customType": "inbox_notice",
+        "content": (
+            "[inbox 22:10 UTC] 1 new message (agent-message); shown below and marked read; "
+            "total waiting: 0.\n\n"
+            "[agent-message from daemon-client 554f3ffc-141e-4c3c-b455-42b1b6dff13d]\n\n"
+            "Can omnigent do fine-grained permissions?"
+        ),
+    }
+    items, _, _, status_edge = _parse_jsonl_entry(
+        inbox_entry, agent_name="prime-native-ui", state=state
+    )
+    assert len(items) == 1
+    assert items[0].item_type == "message"
+    assert items[0].item_data["role"] == "user"
+    assert items[0].item_data["content"][0]["text"] == "Can omnigent do fine-grained permissions?"
+    assert status_edge == ("running", "prime_turn_u1")
+    assert state.active_turn_response_id == "prime_turn_u1"
+
+    # Follow-up tool call + tool result inherit the same turn response_id
+    tool_entry = {
+        "type": "message",
+        "id": "a1",
+        "message": {
+            "role": "assistant",
+            "stopReason": "toolUse",
+            "content": [{"type": "toolCall", "id": "tc1", "name": "python_repl", "arguments": {}}],
+        },
+    }
+    t_items, _, _, t_status = _parse_jsonl_entry(
+        tool_entry, agent_name="prime-native-ui", state=state
+    )
+    assert t_items[0].response_id == "prime_turn_u1"
+    assert t_status is None
+
+    # Autonomous assistant turn (without preceding user entry) allocates a turn id + running edge
+    state2 = _ForwardState()
+    t2_items, _, _, t2_status = _parse_jsonl_entry(
+        tool_entry, agent_name="prime-native-ui", state=state2
+    )
+    assert t2_items[0].response_id == "prime_turn_a1"
+    assert t2_status == ("running", "prime_turn_a1")
+    assert state2.active_turn_response_id == "prime_turn_a1"

@@ -94,6 +94,12 @@ const UsagePage = withPageView(
   "usage",
   withPaneLoading(lazy(() => import("@/pages/UsagePage").then((m) => ({ default: m.UsagePage })))),
 );
+const PrimeSessionsPage = withPageView(
+  "prime_agents",
+  withPaneLoading(
+    lazy(() => import("@/pages/PrimeSessionsPage").then((m) => ({ default: m.PrimeSessionsPage }))),
+  ),
+);
 const TaskDetailPage = withPageView(
   "tasks.detail",
   withPaneLoading(
@@ -401,6 +407,7 @@ function AppRoutes({ basename }: AppProps) {
               </FeatureGatedPage>
             }
           />
+          <Route path={`${prefix}/prime-agents`} element={<PrimeSessionsPage />} />
           {/* Settings renders into the chat outlet so the conversations
               sidebar stays put — entering settings only swaps the card's
               content (the section nav) and the main area. The active section

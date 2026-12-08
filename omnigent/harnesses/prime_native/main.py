@@ -556,6 +556,48 @@ async def _attach_terminal_resource(prepared: PreparedPrimeTerminal) -> None:
     await _attach_direct_tmux(prepared.tmux_socket, prepared.tmux_target)
 
 
+async def _configure_prime_tmux_extended_keys(
+    socket_path: Path, env: Mapping[str, str]
+) -> None:
+    """Enable CSI-u extended keys for the attaching terminal on tmux < 3.5.
+
+    On tmux 3.4, ``extended-keys on`` alone does not negotiate extended keys
+    with terminals advertising ``TERM=xterm-256color`` (such as Ghostty/herdr2)
+    unless ``terminal-features`` includes ``extkeys``, and Prime Agent's Kitty
+    probe is swallowed by tmux so ``extended-keys always`` is required for
+    Shift+Enter to arrive as ``CSI 13;2 u``.
+    """
+    outer_term = env.get("TERM", "").strip()
+    args = [
+        "tmux",
+        "-S",
+        str(socket_path),
+        "set-option",
+        "-sq",
+        "extended-keys",
+        "always",
+        ";",
+        "set-option",
+        "-sq",
+        "extended-keys-format",
+        "csi-u",
+    ]
+    if outer_term and outer_term != "dumb":
+        args.extend(
+            [";", "set-option", "-asq", "terminal-features", f",{outer_term}:extkeys"]
+        )
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *args,
+            env=dict(env),
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.DEVNULL,
+        )
+        await proc.wait()
+    except OSError:
+        return
+
+
 async def _attach_direct_tmux(socket_path: Path, tmux_target: str) -> None:
     """Attach the current terminal directly to the runner-owned tmux pane."""
     # ``os.environ.copy()`` returns a plain-dict copy without tripping the
@@ -563,6 +605,7 @@ async def _attach_direct_tmux(socket_path: Path, tmux_target: str) -> None:
     # handing the env to the local tmux attach subprocess.
     env = os.environ.copy()
     env.pop("TMUX", None)
+    await _configure_prime_tmux_extended_keys(socket_path, env)
     process = await asyncio.create_subprocess_exec(
         "tmux",
         "-S",
