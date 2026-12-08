@@ -8,6 +8,8 @@ import {
   getFactorySettings,
   listSharedFactoryProjects,
 } from "@/lib/factoryApi";
+import { useSearchParams } from "@/lib/routing";
+import { PROJECT_ID_PARAM } from "./projectHomeNavigation";
 import { ApiError } from "@/lib/sessionsApi";
 import { dropDraftsOnRefusal, factoryDraftSender } from "./factoryTicketDrafts";
 
@@ -74,15 +76,20 @@ export function useFactoryProject(projectName: string): {
   error: Error | null;
   retry: () => void;
 } {
+  const [searchParams] = useSearchParams();
+  const requestedId = searchParams.get(PROJECT_ID_PARAM);
   const featureOn = useFactoryFeature();
   const serverInfo = useServerInfo();
   const ownerFeatureOn = isFeatureEnabled(serverInfo, "factory");
   const projects = useProjects({ enabled: featureOn });
   const ownProject = featureOn
-    ? projects.data?.find((project) => project.name === projectName)
+    ? projects.data?.find((project) =>
+        requestedId ? project.id === requestedId : project.name === projectName,
+      )
     : undefined;
   const ownId = ownerFeatureOn ? (ownProject?.id ?? null) : null;
-  const lookShared = featureOn && projects.data !== undefined && ownProject === undefined;
+  const lookShared =
+    featureOn && !requestedId && projects.data !== undefined && ownProject === undefined;
   const shared = useQuery({
     queryKey: [...FACTORY_SHARED_PROJECT_KEY, projectName],
     queryFn: () => findSharedProject(projectName),
@@ -95,7 +102,11 @@ export function useFactoryProject(projectName: string): {
     lookShared &&
     shared.isError &&
     (shared.data === undefined || shared.data === null || sharedAmbiguous);
-  const candidateId = ownId ?? (lookShared && !sharedAmbiguous ? shared.data : null) ?? null;
+  const candidateId =
+    (featureOn ? requestedId : null) ??
+    ownId ??
+    (lookShared && !sharedAmbiguous ? shared.data : null) ??
+    null;
   const settings = useQuery({
     queryKey: factoryKeys.settings(candidateId ?? ""),
     queryFn: () => readFactorySettings(candidateId!),
@@ -112,7 +123,7 @@ export function useFactoryProject(projectName: string): {
     // Session filing resolves personal project names, independently of ticket permissions.
     canCreateSession:
       serverInfo !== "loading" &&
-      (!featureOn ||
+      ((!featureOn && !requestedId) ||
         ownProject !== undefined ||
         (lookShared &&
           projects.isSuccess &&
@@ -132,11 +143,16 @@ export function useFactoryProject(projectName: string): {
         (projects.isPending ||
           (lookShared && shared.isPending) ||
           (candidateId !== null && settings.isPending))),
-    error: featureOn
-      ? ((projects.data === undefined ? projects.error : null) ??
-        (sharedLookupFailed ? shared.error : null) ??
-        (!unavailable && (settings.data === undefined || denied) ? settings.error : null))
-      : null,
+    error:
+      requestedId && !featureOn && serverInfo !== "loading"
+        ? new Error("This shared project is unavailable.")
+        : featureOn
+          ? ((projects.data === undefined ? projects.error : null) ??
+            (sharedLookupFailed ? shared.error : null) ??
+            ((!unavailable || requestedId !== null) && (settings.data === undefined || denied)
+              ? settings.error
+              : null))
+          : null,
     retry: () => {
       if (projects.data === undefined && projects.isError) void projects.refetch();
       else if (sharedLookupFailed) void shared.refetch();

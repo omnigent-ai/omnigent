@@ -38,7 +38,7 @@ import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
 import { MOBILE_GLASS_SURFACE } from "@/shell/mobileGlass";
 import { SessionMenuHeader } from "@/shell/SessionMenuHeader";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
-import { projectHomePath } from "./projectHomeNavigation";
+import { PROJECT_ID_PARAM, projectHomePath } from "./projectHomeNavigation";
 import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
 import { FactoryProjectActions } from "./FactoryProjectActions";
 import { FactoryPhoneSearch } from "./FactoryPhoneSearch";
@@ -82,11 +82,21 @@ export const useProjectBoardSearchStore = create<ProjectBoardSearchState>((set) 
   setQuery: (query) => set({ query }),
 }));
 
-function useProjectHomeConfig(projectName: string) {
-  const { data: projects, isLoading: projectsLoading } = useProjects();
-  const projectId = projects?.find((project) => project.name === projectName)?.id ?? null;
+export function useProjectHomeConfig(projectName: string, enabled = true) {
+  const { data: projects, isLoading: projectsLoading } = useProjects({
+    enabled,
+    subscribed: enabled,
+  });
+  const [searchParams] = useSearchParams();
+  const requestedId = searchParams.get(PROJECT_ID_PARAM);
+  const project = enabled
+    ? projects?.find((candidate) =>
+        requestedId ? candidate.id === requestedId : candidate.name === projectName,
+      )
+    : undefined;
+  const projectId = project?.id ?? null;
   const { data: config } = useProjectConfig(projectId);
-  return { projectId, config, projectsLoading };
+  return { projectId, projectName: project?.name ?? projectName, config, projectsLoading };
 }
 
 /**
@@ -94,13 +104,15 @@ function useProjectHomeConfig(projectName: string) {
  * project actions beside it. Phones have no room for it, so they keep the name
  * for screen readers only; their actions sit in the header's right-hand group.
  */
-export function ProjectHomeTitle({ projectName }: { projectName: string }) {
+export function ProjectHomeTitle({ projectName: routeName }: { projectName: string }) {
   const isMobile = useIsMobileViewport();
-  const { projectId, config, projectsLoading } = useProjectHomeConfig(projectName);
+  const { projectId, projectName, config, projectsLoading } = useProjectHomeConfig(routeName);
   const factoryFeature = useFactoryFeature();
   const serverInfo = useServerInfo();
   const { owner } = useFactoryProject(projectName);
-  const canEditIcon = (serverInfo !== "loading" && !factoryFeature) || owner;
+  const [searchParams] = useSearchParams();
+  const canEditIcon =
+    (serverInfo !== "loading" && !factoryFeature && !searchParams.has(PROJECT_ID_PARAM)) || owner;
   if (isMobile) return <h1 className="sr-only">{projectName}</h1>;
   return (
     <div className="flex min-w-0 items-center gap-3">
@@ -176,7 +188,8 @@ export function ProjectHomeHeaderActions({ projectName }: { projectName: string 
 function ProjectHomeActions({ projectName }: { projectName: string }) {
   const factoryFeature = useFactoryFeature();
   const serverInfo = useServerInfo();
-  return serverInfo === "loading" || factoryFeature ? (
+  const [searchParams] = useSearchParams();
+  return serverInfo === "loading" || factoryFeature || searchParams.has(PROJECT_ID_PARAM) ? (
     <FactoryProjectHomeActions projectName={projectName} />
   ) : (
     <ProjectHomeActionsMenu projectName={projectName} ownerActions />
@@ -214,7 +227,7 @@ function FactoryProjectHomeActions({ projectName }: { projectName: string }) {
 
 /** :param ownerActions: Whether to offer project settings, rename and delete. */
 function ProjectHomeActionsMenu({
-  projectName,
+  projectName: routeName,
   ownerActions,
 }: {
   projectName: string;
@@ -222,12 +235,17 @@ function ProjectHomeActionsMenu({
 }) {
   const isMobile = useIsMobileViewport();
   const navigate = useNavigate();
-  const { projectId, config } = useProjectHomeConfig(projectName);
+  const { projectId, projectName, config } = useProjectHomeConfig(routeName);
+  const [searchParams] = useSearchParams();
   const { actions, dialogs } = useProjectFolderMenu(
     projectName,
     projectId,
     config?.icon,
-    (_oldName, newName) => navigate(projectHomePath(newName), { replace: true }),
+    (_oldName, newName) =>
+      navigate(
+        { pathname: projectHomePath(newName), search: `?${searchParams}` },
+        { replace: true },
+      ),
     () => navigate("/", { replace: true }),
   );
   const factory = useFactoryProject(projectName);

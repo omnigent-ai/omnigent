@@ -531,16 +531,19 @@ the header menu), and each place is a separate entry point.
 - `canvas-session-health`: an opened Canvas session receives host health and
   live updates even before it appears in the loaded sidebar pages.
 - `view-options`: the one filter menu, on the Projects header, with Grouping
-  (Default / Status / Harness / Created / Updated), Display (All / My / Shared with me / Archived), Ordering
-  (Updated / Created / Custom) and Show (Harness / Project / Updated / Environment / Repo /
-  Branch) submenus, saved per device. Show → Project names a row's project (its emoji, else a
+  (Default / Status / Harness / Created / Updated), Owner (Me / Others checkboxes), Archived as a separate on/off row, Ordering
+  (Updated / Created / Custom) and Property visibility (Harness / Project / Updated / Environment / Repo /
+  Branch) submenus, saved per device. Property visibility → Project names a row's project (its emoji, else a
   folder glyph) under the title wherever the row isn't inside that project's folder: pins,
   Shared with me, and every grouping but Default. On phone layouts a submenu replaces the menu's list under a
   back row with its name, and reopening the menu starts at the main list.
   With `quick_pick_palette` on, ⌘K offers each submenu as a setting showing its
-  choice ("Session List: Group by", "Session List: Display", "Session List: Sort
-  by", and "Session List: Show …" for each field), running the menu's handlers;
-  without the grouping flag only Display is offered
+  choice ("Session List: Group by", "Sidebar: Owner", "Session List: Sort
+  by", "Session List: Archived", and "Session List: Property visibility: …" for each field), running the menu's handlers.
+  Shared projects have **Show more projects** for another page and **Retry shared
+  projects** after a failed request. Owner choices follow the backend's sharing
+  configuration, including when the frontend runs on localhost.
+  Without the grouping flag only Owner and Archived are offered
   (`web/src/shell/Sidebar.paletteCommands.test.tsx`,
   `tests/e2e_ui/sessions/test_quick_pick_palette.py::test_quick_pick_switches_the_session_lists_display`).
   Created ordering keeps sessions newest-created first as messages
@@ -570,8 +573,7 @@ the header menu), and each place is a separate entry point.
   Projects, Shared and Sessions with titled groups; the first group's header takes
   the Projects header's place. Select sessions sits beside the filter and selects every list below it at once. Behind
   the `sidebar_grouping_ui` release flag, on by default; with
-  `OMNIGENT_FEATURES=-sidebar_grouping_ui`, the Sessions header keeps a flat
-  Display filter and the tooltip keeps its plain layout.
+  `OMNIGENT_FEATURES=-sidebar_grouping_ui`, the Sessions header keeps Owner and Archived controls and the tooltip keeps its plain layout.
 - `mobile-drawer-swipe`: on phone layouts, swiping left on the open sidebar
   drawer or the dimmed chat strip beside it drags the drawer shut. Lifting past
   a third of its width, or after a quick flick, closes it; a shorter drag springs
@@ -696,8 +698,13 @@ the header menu), and each place is a separate entry point.
 
 - For an opted-in Factory project on a ticket-capable server, open
   `/projects/<project-name>`. An owned project takes precedence; otherwise the
-  name must identify exactly one shared project. Select a ticket card to open
-  `?ticket=<ticket-id>`, search tickets from the header, or choose **New ticket**.
+  name must identify exactly one shared project. Shared sidebar links include
+  `?projectId=<project-id>` so projects with the same name open the selected
+  shared project rather than an owned namesake. Ticket links preserve that id.
+  Shared boards remain accessible when personal session boards are disabled;
+  the server still checks access to the selected project on every request.
+  Select a ticket card to open `?ticket=<ticket-id>`, search tickets from the
+  header, or choose **New ticket**.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day
@@ -1094,23 +1101,20 @@ control from Settings search. Search by title or message text, optionally narrow
 by project, then choose Unarchive to open a restored session. A direct link to
 the search control focuses it. The page is also available in mobile browsers.
 
-**Archived view:** choose Display → Archived sessions in the sidebar filter
-menu to show archived sessions in the sidebar. This is separate from the
+**Archived view:** turn on Archived in the sidebar filter menu to show archived sessions in the sidebar. This is separate from the
 searchable list in Settings.
 
 **Sidebar filter menu:** with `sidebar_grouping_ui` on (the default), the funnel on the
-Projects header holds Grouping, Display, Ordering and Show. In
+Projects header holds Grouping, Owner, Ordering, Property visibility and a separate Archived switch. In
 Status, Harness, Created or Updated grouping, Projects is hidden and the funnel sits in the same spot on the
 first group's header. The Select sessions button sits beside it and selects
 project, Shared and Sessions rows together; the Sessions header keeps only New
-session. On Display → Shared with me, Projects is hidden (folders hold only the
-viewer's own sessions) and the Shared with me header carries the funnel, New
-session and Select sessions. Hovering a row opens
+session. Owner defaults to Me; Others shows shared projects and sessions, and selecting both lists all accessible work. Owned folders keep their own management actions; shared projects are read-only links. Hovering a row opens
 its tooltip; the repo and PR rows load from the session's GitHub info only once
 the tooltip opens, and fall back to the PR the server stored for the session
 when the live lookup has none, with its age once that state is over five
 minutes old. With the flag off, the funnel sits on the Sessions header and
-offers Display only.
+offers Owner and Archived only.
 
 **Offline pull requests:** link PRs to a session, then stop its host. Open the
 Pull Requests tab from the Workspace rail or composer (desktop and mobile).
