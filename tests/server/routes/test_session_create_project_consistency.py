@@ -149,6 +149,7 @@ async def test_full_session_family_reuses_archived_workers(
         return
 
     store.set_family_pin(source_id, "123", user_id=ALICE)
+    store.set_family_pin(source_id, "456", user_id=BOB)
     # Creation order differs from archive order; labels survive later session updates.
     newer, oldest = workers[:2]
     permissions = SqlAlchemyPermissionStore(db_uri)
@@ -179,6 +180,7 @@ async def test_full_session_family_reuses_archived_workers(
         assert store_row is not None and store_row.archived and store_row.family_id is None
         assert store_row.project_id == project_id
         assert family_pinned_label_key(ALICE) not in store_row.labels
+        assert store_row.labels[family_pinned_label_key(BOB)] == "456"
         for user in (ALICE, BOB):
             readable = await client.get(f"/v1/sessions/{worker_id}", headers=_headers(user))
             assert readable.status_code == 200, readable.text

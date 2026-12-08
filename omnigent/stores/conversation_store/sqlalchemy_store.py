@@ -794,10 +794,8 @@ def _oldest_archived(labels_session: Session, member_ids: list[str], count: int)
     return [row[0] for row in sorted(rows, key=archived_since)[:count]]
 
 
-def _leave_family(
-    session: Session, labels_session: Session, family_id: str, member_ids: list[str]
-) -> None:
-    """Detach archived members and clear pins that belonged to their old family."""
+def _leave_family(session: Session, family_id: str, member_ids: list[str]) -> None:
+    """Detach archived members from a full family."""
     session.execute(
         update(SqlConversationMetadata)
         .where(
@@ -807,13 +805,6 @@ def _leave_family(
         )
         .values(family_id=None)
         .execution_options(synchronize_session=False)
-    )
-    labels_session.execute(
-        delete(SqlConversationLabel).where(
-            SqlConversationLabel.workspace_id == current_workspace_id(),
-            SqlConversationLabel.conversation_id.in_(member_ids),
-            SqlConversationLabel.key.startswith(FAMILY_PIN_LABEL_PREFIX, autoescape=True),
-        )
     )
 
 
@@ -2236,6 +2227,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             labels_session: Session,
             member_ids: list[str],
             *,
+            leaving_ids: list[str],
             label_source_id: str,
             promote_pin: bool,
             project_id: str | None,
@@ -2245,6 +2237,14 @@ class SqlAlchemyConversationStore(ConversationStore):
                     delete(SqlConversationLabel).where(
                         SqlConversationLabel.workspace_id == current_workspace_id(),
                         SqlConversationLabel.conversation_id == session_id,
+                        SqlConversationLabel.key == family_pin_key,
+                    )
+                )
+            if leaving_ids:
+                labels_session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id.in_(leaving_ids),
                         SqlConversationLabel.key == family_pin_key,
                     )
                 )
@@ -2277,7 +2277,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 for member_id in member_ids:
                     _upsert_prepared_labels(labels_session, member_id, updates, now_epoch())
 
-        def write(session: Session) -> None:
+        def write(session: Session) -> list[str]:
+            leaving: list[str] = []
             lock_ids = {family_id}
             if move_existing:
                 lock_ids.update(
@@ -2340,7 +2341,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                     if len(leaving) < overflow:
                         raise OmnigentError(FAMILY_FULL_MESSAGE, code=ErrorCode.INVALID_INPUT)
-                    _leave_family(session, labels_session, family_id, leaving)
+                    _leave_family(session, family_id, leaving)
                     _logger.info(
                         "Session family %s: %d archived member(s) left it to admit %s",
                         family_id,
@@ -2351,6 +2352,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     copy_labels(
                         labels_session,
                         [source_id, session_id],
+                        leaving_ids=leaving,
                         label_source_id=source_id,
                         promote_pin=source_meta.family_id is None,
                         project_id=source_meta.project_id,
@@ -2360,8 +2362,11 @@ class SqlAlchemyConversationStore(ConversationStore):
             target_meta.project_id = source_meta.project_id
             source_meta.family_id = family_id
             target_meta.family_id = family_id
+            return leaving
 
-        run_write_transaction(self._session_immediate, "create_sibling_membership", write)
+        leaving = run_write_transaction(
+            self._session_immediate, "create_sibling_membership", write
+        )
         if self._conv_engine is not self._engine:
             # Commit membership before moving pins in a separate database.
             def finish_labels(session: Session) -> None:
@@ -2379,6 +2384,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     copy_labels(
                         labels_session,
                         members if initialize_labels else [session_id],
+                        leaving_ids=leaving,
                         label_source_id=family_id
                         if initialize_labels and family_id in members
                         else source_id,

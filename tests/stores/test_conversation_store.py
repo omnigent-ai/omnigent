@@ -10684,6 +10684,37 @@ async def test_live_family_limit_cleans_up_rejected_creation(
     assert {member.id for member in store.get_session_family(source.id)} == retained
 
 
+def test_full_family_keeps_its_archived_root(conversation_store):
+    # Guards the family anchor when an older archived root competes with an archived worker.
+    from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
+        MAX_SESSION_FAMILY_MEMBERS,
+    )
+
+    store = conversation_store
+    root = store.create_conversation()
+    workers = []
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+        worker = store.create_conversation()
+        store.add_new_sibling(root.id, worker.id, user_id="alice")
+        workers.append(worker.id)
+    live_source, archived_worker = workers[:2]
+    for session_id, stamp in ((root.id, "100"), (archived_worker, "200")):
+        store.update_conversation(session_id, archived=True)
+        store.set_labels(session_id, {ARCHIVED_AT_LABEL_KEY: stamp})
+
+    admitted = store.create_conversation()
+    store.add_new_sibling(live_source, admitted.id, user_id="alice")
+
+    members = {member.id for member in store.get_session_family(live_source)}
+    assert len(members) == MAX_SESSION_FAMILY_MEMBERS
+    assert root.id in members
+    assert admitted.id in members and archived_worker not in members
+    assert store.get_conversation(root.id).archived
+    departed = store.get_conversation(archived_worker)
+    assert departed.archived and departed.family_id is None
+
+
 @pytest.mark.parametrize(
     "split_database,retry_from_member", [(False, False), (True, False), (True, True)]
 )
