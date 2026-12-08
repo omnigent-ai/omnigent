@@ -268,7 +268,8 @@ describe("useWorkingCopyChanges", () => {
     {
       holds: "a nested repository",
       runnerFiles: ["a/x.ts"],
-      // A snapshot host answers as its live listing does; another lists the root's own.
+      // A snapshot host refuses with multiple_repositories; one without snapshots lists the
+      // root repository's own file.
       hostAnswers: (snapshots: boolean) =>
         snapshots ? answerProblem("multiple_repositories") : answerListing(["x.ts"]),
       note: "Branch point works for a single Git repository.",
@@ -331,6 +332,8 @@ describe("useWorkingCopyChanges", () => {
       await waitFor(() =>
         expect(result.current.data?.data.map((entry) => entry.path)).toEqual(["a/x.ts", "b/y.ts"]),
       );
+      // A host without snapshots is never asked for uncommitted changes.
+      expect(listings).toHaveLength(snapshots ? 1 : 0);
       expect(result.current.comparison.base).toBe("head");
       expect(workspace.runnerEnabled).toBe(true);
     },

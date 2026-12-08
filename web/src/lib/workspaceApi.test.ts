@@ -1540,7 +1540,8 @@ describe("Git comparisons through the workspace API", () => {
     ]);
     // This client reads a snapshot's head side from the snapshot, so it asks for one.
     expect(fromSnapshot).toEqual([true, true]);
-    // Otherwise a nested repository is listed as one entry, as before.
+    // By default a listing asks for a nested repository as one entry; a caller can ask for
+    // several repositories instead.
     expect(nestedRepositories).toEqual([
       NestedRepositoryHandling.AS_GITLINK,
       NestedRepositoryHandling.AS_MULTIPLE_REPOSITORIES,

@@ -755,6 +755,7 @@ export class WorkingCopyComparisonOwner {
     session.slow = false;
     session.connectTimedOut = false;
     session.headOverride = false;
+    // Also marks it dirty: a forgotten session lists again when next watched.
     this.resetWorkspaceOwnership(session);
     session.recoveryUsed.clear();
     this.settleRecoveries(session, Number.POSITIVE_INFINITY, false);
