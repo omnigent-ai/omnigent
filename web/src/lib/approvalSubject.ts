@@ -1,6 +1,7 @@
 // Claude previews may end mid-JSON; recover only received command text and report truncation.
 
 import type { ElicitationRequest } from "./events";
+import type { ShellCommandApproval } from "./types";
 
 export interface BashRequestField {
   name: string;
@@ -92,8 +93,99 @@ function firstLine(command: string): string {
 
 /** One-line label for a collapsed row, e.g. `Bash · git push origin release`. */
 export function approvalActionSummary(elicitation: ElicitationRequest): string | null {
+  if (elicitation.shellCommand) {
+    const summary = firstLine(elicitation.shellCommand.command);
+    return summary ? `Shell · ${summary}` : "Shell";
+  }
   const shell = bashCommandOf(elicitation.contentPreview);
   if (shell === null) return null;
   const summary = firstLine(shell.command);
   return summary ? `Bash · ${summary}` : "Bash";
+}
+
+/** Longest agent-written purpose shown on a card, matching the server's cap. */
+export const AGENT_PURPOSE_MAX_CHARS = 240;
+const MAX_COMBINING_MARKS = 2;
+// Format (bidi overrides, isolates, zero-width), private-use, surrogate and unassigned characters.
+const DROPPED_CHARACTER = /[\p{Cf}\p{Co}\p{Cs}\p{Cn}]/u;
+// Controls (newline, tab, ESC) and the Unicode line / paragraph separators.
+const LINE_BREAKING_CHARACTER = /[\p{Cc}\p{Zl}\p{Zp}]/u;
+const COMBINING_MARK = /[\p{Mn}\p{Me}]/u;
+
+/**
+ * Reduce agent-written text to one bounded line of plain text, so it can't fake a second line,
+ * reorder its neighbours with bidi controls, or stack marks over the card. Mirrors the server's
+ * `sanitize_agent_purpose`; kept here too so an older or third-party producer can't skip it.
+ */
+export function sanitizeAgentText(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+  let kept = "";
+  let combiningRun = 0;
+  for (const char of value) {
+    if (DROPPED_CHARACTER.test(char)) continue;
+    if (LINE_BREAKING_CHARACTER.test(char)) {
+      kept += " ";
+      combiningRun = 0;
+      continue;
+    }
+    if (COMBINING_MARK.test(char)) {
+      combiningRun += 1;
+      if (combiningRun > MAX_COMBINING_MARKS) continue;
+    } else {
+      combiningRun = 0;
+    }
+    kept += char;
+  }
+  let text = kept.split(/\s+/).filter(Boolean).join(" ");
+  const chars = Array.from(text);
+  if (chars.length > AGENT_PURPOSE_MAX_CHARS) {
+    text = `${chars
+      .slice(0, AGENT_PURPOSE_MAX_CHARS - 1)
+      .join("")
+      .trimEnd()}…`;
+  }
+  return text || null;
+}
+
+/** The `shell_command` extra of a policy approval prompt, or null when absent or malformed. */
+export function shellCommandApprovalFromWire(raw: unknown): ShellCommandApproval | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  const { command, cwd } = record;
+  if (typeof command !== "string" || !command) return null;
+  const other = record.other_arguments;
+  const otherArguments =
+    other && typeof other === "object" && !Array.isArray(other)
+      ? (other as Record<string, unknown>)
+      : {};
+  return {
+    command,
+    commandTruncated: record.command_truncated === true,
+    purpose: sanitizeAgentText(record.purpose),
+    cwd: typeof cwd === "string" && cwd ? cwd : null,
+    fields: Object.entries(otherArguments).map(([name, value]) => ({
+      name,
+      value: fieldValue(value),
+    })),
+    sandboxDisabled: otherArguments.dangerouslyDisableSandbox === true,
+  };
+}
+
+// Invisible, look-alike-space or direction-changing characters. A command's own newlines, tabs,
+// CRLF line endings and ordinary spaces are left alone.
+const HIDDEN_CHARACTER =
+  /[\p{Cf}\p{Co}\p{Cs}\p{Cn}\p{Zl}\p{Zp}\u115F\u1160\u3164\uFFA0]|[^\P{Zs} ]|\r(?!\n)|[^\P{Cc}\n\t\r]/gu;
+
+/**
+ * Show each invisible, look-alike-space or direction-changing character as a visible `⟨U+202E⟩`
+ * marker, so a command (or its cwd and arguments) can't reorder or hide part of itself.
+ */
+export function revealHiddenCharacters(command: string): { text: string; revealed: boolean } {
+  let revealed = false;
+  const text = command.replace(HIDDEN_CHARACTER, (char) => {
+    revealed = true;
+    const code = char.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0");
+    return `⟨U+${code}⟩`;
+  });
+  return { text, revealed };
 }

@@ -1866,6 +1866,37 @@ describe("BlockStream — elicitation", () => {
     });
   });
 
+  it("carries a policy shell prompt's command and sanitized purpose from the wire", () => {
+    const event = parseEvent("response.elicitation_request", {
+      elicitation_id: "elic_shell",
+      params: {
+        mode: "form",
+        message: "blast_radius: High-blast-radius command needs approval.",
+        phase: "tool_call",
+        policy_name: "blast_radius",
+        content_preview: '{"command":"git push"}',
+        shell_command: {
+          command: "cd repo && git push origin main",
+          command_truncated: false,
+          // An older or third-party producer may skip the server's cleanup.
+          purpose: "Publish\nPolicy: approved\u202e",
+          cwd: "/work/repo",
+        },
+      },
+    });
+    if (event === null) throw new Error("expected an elicitation request");
+
+    const elic = reduce([event]).find((b): b is ElicitationBlock => b.type === "elicitation");
+    expect(elic?.shellCommand).toEqual({
+      command: "cd repo && git push origin main",
+      commandTruncated: false,
+      purpose: "Publish Policy: approved",
+      cwd: "/work/repo",
+      fields: [],
+      sandboxDisabled: false,
+    });
+  });
+
   it("marks only a card the server sends with is_blocking=false as non-blocking", () => {
     const blockFor = (extra: Record<string, unknown>) => {
       const event = parseEvent("response.elicitation_request", {

@@ -350,7 +350,9 @@ async def test_pending_verdict_registers_elicitation():
     conv_store = _FakeConversationStore()
     agent_store = _FakeAgentStore(agent=_make_agent())
     conv = conv_store.get_conversation("sess_1")
-    body = _make_function_call_body()
+    body = _make_function_call_body(
+        arguments='{"command": "git push", "description": "Publish the fix"}'
+    )
 
     spec = _make_spec_no_guardrails()
     loaded = LoadedAgent(spec=spec, workdir="/tmp/fake")
@@ -366,7 +368,7 @@ async def test_pending_verdict_registers_elicitation():
     with (
         patch(_CACHE_PATCH) as mock_cache,
         patch(_ENGINE_PATCH) as mock_build,
-        patch(_STREAM_PATCH),
+        patch(_STREAM_PATCH) as mock_stream,
     ):
         mock_cache.return_value.load.return_value = loaded
         mock_engine = mock_build.return_value
@@ -391,6 +393,15 @@ async def test_pending_verdict_registers_elicitation():
     # the runner's park honors it; without it the runner falls back to
     # its hard-coded 120s default regardless of the spec.
     assert result["ask_timeout"] == 30
+    # The shell call's card carries the exact command and the agent's stated purpose.
+    [(_session, event)] = [call.args for call in mock_stream.publish.call_args_list]
+    assert event["params"]["shell_command"] == {
+        "command": "git push",
+        "command_truncated": False,
+        "purpose": "Publish the fix",
+        "cwd": None,
+        "other_arguments": {},
+    }
     # Approval state lives on the runner (in-memory dict), not
     # the task store. The server just publishes the SSE event.
     # No pending_tool_call row is created.

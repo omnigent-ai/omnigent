@@ -59,7 +59,10 @@ def test_approval_card_renders_and_approves(
 
     card = page.locator(f'{_APPROVAL_CARD}[data-state="pending"]').first
     expect(card).to_be_visible(timeout=_AGENT_TURN_TIMEOUT_MS)
-    expect(card.get_by_text("Approval required")).to_be_visible()
+    expect(card.get_by_text("Command approval")).to_be_visible()
+    # The policy names the operation, and the exact command shows as code.
+    expect(card.get_by_test_id("approval-card-reason")).to_contain_text("git push")
+    expect(card.get_by_test_id("approval-card-command")).to_contain_text("git push")
     assert _pending_elicitations(base_url, session_id), "server has no parked elicitation"
 
     card.get_by_role("button", name="Approve").click()

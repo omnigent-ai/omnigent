@@ -97,6 +97,7 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_wrapper_label,
 )
 from omnigent.planes.api import RoleSessionRequest
+from omnigent.policies.shell_approval import SHELL_APPROVAL_PARAM, shell_approval_details
 from omnigent.policies.types import (
     ElicitationRequest,
     EvaluationContext,
@@ -3196,6 +3197,7 @@ async def _hold_native_ask_gate_impl(
     result: PolicyResult,
     conversation_store: ConversationStore,
     elicitation_id: str | None = None,
+    cwd: str | None = None,
 ) -> bool:
     """
     Hold a server-side ASK gate until a human resolves it.
@@ -3245,6 +3247,8 @@ async def _hold_native_ask_gate_impl(
         used by ``POST /policies/evaluate`` retries so a hook retry after
         a transient 5xx / connect-drop does not prompt the human twice.
         ``None`` mints a fresh id (the default for non-retry callers).
+    :param cwd: Working directory the native hook reported for the gated
+        tool, e.g. ``"/work/repo"``; shown on a shell command's card.
     :returns: ``True`` iff a human accepted; ``False`` on cancel /
         timeout / disconnect (fail closed).
     :raises ElicitationDeclinedError: when the human explicitly
@@ -3253,6 +3257,10 @@ async def _hold_native_ask_gate_impl(
     """
     tool_name = data.get("name")
     tool_input = data.get("arguments")
+    # The native gate runs the arguments it was asked about, so the card shows those.
+    shell_details = shell_approval_details(tool_name, tool_input, cwd=cwd)
+    # Stamped only for shell calls so every other card serializes unchanged.
+    shell_extras: dict[str, Any] = {SHELL_APPROVAL_PARAM: shell_details} if shell_details else {}
     params = ElicitationRequestParams(
         mode="form",
         message=result.reason or "Approval required",
@@ -3260,6 +3268,7 @@ async def _hold_native_ask_gate_impl(
         phase=phase.value,
         policy_name=result.deciding_policy or "unknown",
         content_preview=json.dumps(data)[:1024],
+        **shell_extras,
     )
     # Per-policy ``ask_timeout`` override wins over the spec-level default.
     timeout_s = float(resolve_ask_timeout(engine, result))
@@ -11989,11 +11998,32 @@ async def _ensure_runner_relay_ready_impl(
     return handle
 
 
+def _transformed_tool_arguments(data: object, arguments: dict[str, Any]) -> object:
+    """
+    Return the arguments a policy transform leaves a tool call with.
+
+    :param data: The composed ``PolicyResult.data``: ``None`` (no transform),
+        the new arguments, or a whole call shaped like
+        ``{"name": "sys_os_shell", "arguments": {"command": "ls"}}``.
+    :param arguments: The arguments the agent sent, e.g. ``{"command": "ls"}``.
+    :returns: The transformed arguments, or *arguments* when nothing changed.
+    """
+    if not isinstance(data, dict):
+        return arguments
+    if "name" in data and isinstance(data.get("arguments"), dict):
+        return data["arguments"]
+    return data
+
+
 async def _register_policy_elicitation(
     session_id: str,
     result: PolicyResult,
     arguments_preview: str,
     conversation_store: ConversationStore,
+    *,
+    tool_name: str | None = None,
+    tool_arguments: object = None,
+    agent_arguments: object = None,
 ) -> str:
     """
     Publish an elicitation request event on the session stream.
@@ -12012,6 +12042,13 @@ async def _register_policy_elicitation(
         the elicitation UI preview (max ~1024 chars).
     :param conversation_store: Store used to mirror child-session
         prompts into ancestor streams.
+    :param tool_name: Gated tool, e.g. ``"sys_os_shell"``; with
+        *tool_arguments*, a shell call gets a structured ``shell_command``
+        extra so the card shows the command, reason, and stated purpose.
+    :param tool_arguments: Arguments that run once approved, e.g.
+        ``{"command": "git push", "description": "Publish the fix"}``.
+    :param agent_arguments: The arguments the agent sent, when a policy
+        rewrote them into *tool_arguments*; the card reads the purpose here.
     :returns: The generated elicitation id,
         e.g. ``"elicit_a1b2c3..."``.
     """
@@ -12032,6 +12069,11 @@ async def _register_policy_elicitation(
     _elicit_event = build_elicitation_request_event(
         elicitation_id, elicitation, session_id=session_id
     )
+    shell_details = shell_approval_details(
+        tool_name, tool_arguments, agent_arguments=agent_arguments
+    )
+    if shell_details is not None:
+        _elicit_event["params"][SHELL_APPROVAL_PARAM] = shell_details
     session_stream.publish(session_id, _elicit_event)
     await asyncio.to_thread(
         _publish_elicitation_request_to_ancestors,
@@ -12146,6 +12188,8 @@ async def _evaluate_tool_call_policy(
         result=result,
         arguments_preview=arguments_str,
         conversation_store=conversation_store,
+        tool_name=tool_name,
+        tool_arguments=args_payload,
     )
     # The deciding policy's writes (e.g. a cost-budget checkpoint via
     # ``state_updates``) must land ONLY on approve. This relay path returns
@@ -15254,6 +15298,10 @@ async def _handle_mcp_tools_call(
                 call_result,
                 json.dumps(arguments)[:1024],
                 conversation_store,
+                tool_name=namespaced_name,
+                # A policy transform replaces the arguments that run on approval.
+                tool_arguments=_transformed_tool_arguments(call_result.data, arguments),
+                agent_arguments=arguments,
             )
             # Keep the reviewed call and deferred writes together until approval.
             _pending_policy_ask_writes[elicitation_id] = _PendingPolicyAskWrites(

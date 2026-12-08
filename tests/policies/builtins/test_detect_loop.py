@@ -13,7 +13,16 @@ Covers:
 
 from __future__ import annotations
 
+from omnigent.policies import resolve_function_policy
 from omnigent.policies.builtins.safety import _LOOP_STATE_KEY, _args_hash, detect_loop
+from omnigent.policies.types import EvaluationContext
+from omnigent.spec.types import (
+    FunctionPolicySpec,
+    FunctionRef,
+    Phase,
+    PhaseSelector,
+    PolicyAction,
+)
 from tests.policies.builtins.helpers import tool_call_event as tc
 
 
@@ -224,3 +233,31 @@ def test_args_hash_different_args() -> None:
     h1 = _args_hash("tool", {"x": 1})
     h2 = _args_hash("tool", {"x": 2})
     assert h1 != h2
+
+
+async def test_detect_loop_ignores_a_changing_shell_description() -> None:
+    """Rewording ``description`` must not hide a repeated command from the loop check."""
+    policy = resolve_function_policy(
+        FunctionPolicySpec(
+            name="detect_loop",
+            on=[PhaseSelector(phase=Phase.TOOL_CALL)],
+            function=FunctionRef(
+                path="omnigent.policies.builtins.safety.detect_loop",
+                arguments={"window": 10, "threshold": 3},
+            ),
+        )
+    )
+    h = _args_hash("sys_os_shell", {"command": "ls"})
+    context = EvaluationContext(
+        phase=Phase.TOOL_CALL,
+        content={
+            "name": "sys_os_shell",
+            "arguments": {"command": "ls", "description": "A new reason this time"},
+        },
+        tool_name="sys_os_shell",
+        session_state=_state_with_hashes([h, h]),
+    )
+
+    result = await policy.evaluate(context, {})
+
+    assert result.action == PolicyAction.ASK

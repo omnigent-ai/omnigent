@@ -91,7 +91,8 @@ def test_approve_page_approves(
     elicitation_id = _park_elicitation(page, base_url, session_id)
 
     page.goto(f"{base_url}/approve/{session_id}/{elicitation_id}")
-    expect(page.get_by_text("Approval required")).to_be_visible(timeout=30_000)
+    expect(page.get_by_text("Command approval")).to_be_visible(timeout=30_000)
+    expect(page.get_by_test_id("approval-card-command")).to_contain_text("git push")
 
     page.get_by_role("button", name="Approve").click()
 
