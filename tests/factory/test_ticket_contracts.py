@@ -1238,7 +1238,7 @@ def test_notification_rollback_cleanup(store: Any, project: str, gate: str) -> N
                 assert ticket_store.notification_batch(store.notification_event(event)) == batch
 
 
-@pytest.mark.parametrize("operation", ["create", "update", "batch"])
+@pytest.mark.parametrize("operation", ["create", "update", "batch", "creation-comment"])
 def test_failed_seals_leave_no_partial_writes(
     store: Any, project: str, monkeypatch: pytest.MonkeyPatch, operation: str
 ) -> None:
@@ -1258,13 +1258,21 @@ def test_failed_seals_leave_no_partial_writes(
     cipher = FaultCipher()
     monkeypatch.setitem(envelope._ciphers, "factory", cipher)
     filed = _create(store, project)
-    events = sorted(
-        [_digest_event(store, project, filed) for _ in range(2)], key=lambda event: event.id
-    )
-    # Put the failure in the final member, so an incremental seal must roll back earlier ones.
+    if operation == "creation-comment":
+        events = [
+            store.first_event(project, filed.id, "created"),
+            store.append_event(
+                project, filed.id, kind="comment", actor=ACTOR, payload={"text": "@Lead triage"}
+            ),
+        ]
+    else:
+        events = [_digest_event(store, project, filed) for _ in range(2)]
+    # Put the failure in the final locked member, so earlier writes must roll back.
     with store._session_immediate("prepare_cipher_fault") as session:
         row = ticket_store.get_envelope_row(
-            session, SqlProjectTicketEvent, (0, project, filed.id, events[-1].id)
+            session,
+            SqlProjectTicketEvent,
+            (0, project, filed.id, max(events, key=lambda event: event.id).id),
         )
         row.payload = {"fail_seal": True}
         ticket_store.flush_envelope_rows(session)
@@ -1287,7 +1295,12 @@ def test_failed_seals_leave_no_partial_writes(
                 payload={"fail_seal": True},
             )
         else:
-            store.reserve_notification_batch(events, session_id="recipient", text="Frozen")
+            store.reserve_notification_batch(
+                events,
+                session_id="recipient",
+                text="Frozen",
+                creation_comment=operation == "creation-comment",
+            )
     cipher.armed = False
     assert store.get_ticket(project, filed.id) == before
     assert store.list_events(project, filed.id) == history
