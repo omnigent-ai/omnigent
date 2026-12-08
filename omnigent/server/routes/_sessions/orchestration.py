@@ -168,6 +168,7 @@ from omnigent.server.bundles import (
     validate_agent_bundle,
 )
 from omnigent.server.creation_logging import creation_metadata, creation_stage, session_created
+from omnigent.server.factory_turn_cap import enabled as _forwarded_caps_enabled
 from omnigent.server.failed_status_diagnostics import failed_status_intake_attributes
 from omnigent.server.host_registry import HostConnection, HostRegistry, RunnerExitReports
 from omnigent.server.managed_hosts import (
@@ -3528,6 +3529,7 @@ async def _persist_external_conversation_item(
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
+    on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3553,6 +3555,7 @@ async def _persist_external_conversation_item(
             background_title_coordinator=background_title_coordinator,
             enabled=enabled,
             on_direct_input=on_direct_input,
+            on_input_receipt=on_input_receipt,
         )
     )
     try:
@@ -3591,6 +3594,7 @@ async def _persist_external_conversation_item_serialized(
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
+    on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
     """
     Run :func:`_persist_external_conversation_item_unlocked` under the mirror lock.
@@ -3607,6 +3611,7 @@ async def _persist_external_conversation_item_serialized(
             background_title_coordinator=background_title_coordinator,
             enabled=enabled,
             on_direct_input=on_direct_input,
+            on_input_receipt=on_input_receipt,
         )
 
 
@@ -3619,6 +3624,7 @@ async def _persist_external_conversation_item_unlocked(
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
+    on_input_receipt: Callable[[str], Awaitable[None]] | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3704,6 +3710,7 @@ async def _persist_external_conversation_item_unlocked(
             text,
             hold=True,
             claude_commands=native_agent is not None and native_agent.harness == "claude-native",
+            **({"report_ambiguity": True} if on_input_receipt is not None else {}),
         )
         drained = matched.matched
         match_method = matched.match_method
@@ -3901,6 +3908,15 @@ async def _persist_external_conversation_item_unlocked(
             response_id=persisted.response_id,
             match_method=match_method,
         )
+        if (
+            on_input_receipt is not None
+            and drained.stable_id is not None
+            and match_method in {"normalized_text", "attachment_normalized_text"}
+        ):
+            try:
+                await on_input_receipt(drained.stable_id)
+            except Exception:  # noqa: BLE001 - a failed receipt must retain the cap.
+                _logger.exception("Could not attribute a native input receipt; retaining its cap")
     for uncertain in uncertain_pending:
         cause_class = (
             "interrupted_or_lifecycle" if uncertain.interrupted else "reconciliation_ambiguity"
@@ -7960,6 +7976,7 @@ async def _forward_native_terminal_message(
     input_delivery: Mapping[str, object] | None = None,
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
+    factory_capped_input: bool = False,
 ) -> None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
@@ -7998,6 +8015,8 @@ async def _forward_native_terminal_message(
         input_delivery=input_delivery,
         agent_revision=agent_revision,
     )
+    if factory_capped_input:
+        event["factory_capped_input"] = True
     log_input_event(
         _logger,
         "native_input_forward_started",
@@ -9920,6 +9939,11 @@ async def _dispatch_session_event_to_runner_impl(
                 input_delivery=input_delivery,
                 agent_revision=agent_revision,
                 native_shell_authorized=native_shell_authorized,
+                factory_capped_input=(
+                    startup_input is not None
+                    and startup_input.factory_level_cap is not None
+                    and _forwarded_caps_enabled(startup_input.app, startup_input.user_id)
+                ),
             )
             forwarded = True
             if pending_id is not None:
@@ -10037,6 +10061,15 @@ def set_relay_host_offline_probe(probe: Callable[[str, str], Awaitable[bool]] | 
     """
     global _relay_turn_held_for_host
     _relay_turn_held_for_host = probe
+
+
+_relay_input_terminal_hook: Callable[..., Awaitable[None]] | None = None
+
+
+def set_relay_input_terminal_hook(hook: Callable[..., Awaitable[None]] | None) -> None:
+    """Install the optional feature reaction to an identity-linked input end."""
+    global _relay_input_terminal_hook
+    _relay_input_terminal_hook = hook
 
 
 async def _host_row_offline(
@@ -10911,6 +10944,22 @@ async def _relay_runner_stream_once(
                         continue
 
                     _record_native_input_lifecycle(session_id, event)
+                    if _relay_input_terminal_hook is not None and evt_type in {
+                        "response.completed",
+                        "response.failed",
+                        "response.cancelled",
+                        "response.incomplete",
+                        "input.native_turn_ended",
+                        "input.native_turn_candidate",
+                    }:
+                        try:
+                            await _relay_input_terminal_hook(
+                                session_id, event, conversation_store, runner_id
+                            )
+                        except Exception:  # noqa: BLE001 - failed cleanup must retain the cap.
+                            _logger.exception("Could not clear a forwarded input's cap")
+                    if evt_type in {"input.native_turn_ended", "input.native_turn_candidate"}:
+                        continue
 
                     # A failure for one queued input under its own response id leaves the
                     # tracked turn (still parked on its prompt) untouched.
@@ -13422,6 +13471,13 @@ async def _create_session_from_existing_agent(
     if continuation is not None:
         # A continuation replaces its source, so it keeps the source's cap.
         level_cap = continuation_level_cap(continuation, level_cap)
+        from omnigent.server.factory_turn_cap import close_request_for_continuation, enabled
+
+        if enabled(request.app, user_id):
+            # Close the source's queue to capped inputs before its entries are read, so
+            # none is typed into the terminal this continuation takes over. The create's
+            # caller reopens it if the create fails.
+            await close_request_for_continuation(request, conversation_store, continuation.id)
         continuation_harness = await asyncio.to_thread(
             _resolve_harness, continuation, agent_store=agent_store, agent_cache=agent_cache
         )

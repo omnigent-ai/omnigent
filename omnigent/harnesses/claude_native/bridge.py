@@ -58,7 +58,7 @@ import unicodedata
 import urllib.parse
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
@@ -1027,6 +1027,9 @@ class ClaudeTranscriptItem:
     agent_message_candidate: bool = False
     failure_context: FailureContext | None = None
 
+    transcript_path: str | None = field(default=None, compare=False)
+    transcript_offset: int | None = field(default=None, compare=False)
+
 
 @dataclass(frozen=True)
 class TranscriptRecordItems:
@@ -1185,6 +1188,7 @@ class ClaudeHookRecord:
     failure_message: str | None = None
     failure_context: FailureContext | None = None
     completion_output: str | None = None
+    completion_anchor: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1945,6 +1949,9 @@ def prepare_bridge_dir(
     bridge_dir = bridge_dir_for_bridge_id(resolved_bridge_id)
     with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
         _ensure_secure_dir(bridge_dir)
+        from omnigent.native.input_completion import ARMED_MARKER
+
+        (bridge_dir / ARMED_MARKER).unlink(missing_ok=True)
         # A parked permission hook only touches files in this root, so the runner
         # owns creating and validating it before any hook can fire. Derived from the
         # bridge dir just validated rather than read from the module global, so it
@@ -4395,6 +4402,12 @@ def read_transcript_items_from_offset(
             pending_settled_at=pending_settled_at,
             include_sidechains=include_sidechains,
         )
+        parsed = [
+            replace(
+                item, transcript_path=str(transcript_path), transcript_offset=record.byte_offset
+            )
+            for item in parsed
+        ]
         _log_unmirrored_human_prompt(entry, parsed, line_number=record.line_number)
         if legacy_agent_messages and any(item.agent_message_candidate for item in parsed):
             active_response_id = previous_response_id
@@ -5018,6 +5031,15 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
         event_cursor=record.line_number,
         byte_offset=record.next_byte_offset,
         event_name=event_name,
+        completion_anchor=(
+            payload["omnigent_completion_anchor"]
+            if isinstance(payload, dict)
+            and type(payload.get("omnigent_completion_anchor")) is int
+            and payload["omnigent_completion_anchor"] >= 0
+            and not payload.get("stop_hook_active")
+            and payload.get("decision") != "block"
+            else None
+        ),
         recorded_at=raw_recorded_at
         if isinstance(raw_recorded_at, (int, float)) and not isinstance(raw_recorded_at, bool)
         else None,

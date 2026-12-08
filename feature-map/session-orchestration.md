@@ -223,8 +223,11 @@ MCP independent creation.
   live router on each delivery. Concrete session IDs are refused for associated
   managers, including the router's ID. Other sessions keep the existing
   unsupported-target result for these aliases. A starting or unavailable router
-  refuses the forward for retry on a later poll; forwarded text is never queued
-  as a startup input.
+  refuses the forward for retry on a later poll, and a forward is never saved
+  behind a router's startup. With the forwarded turn cap switch on, a forward
+  to a running router is saved in its input queue with an Editor cap and
+  delivered in order. The manager's association is checked when the forward is
+  accepted, not again when the saved forward is delivered.
 - In a native session's Chat or agent terminal, ask for the same operation;
   the native MCP relay supplies the tools.
 - In a session with creation tools enabled, ask for a worker with
