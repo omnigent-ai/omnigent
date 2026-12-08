@@ -188,7 +188,7 @@ import { useResizableInlinePanel } from "@/hooks/useResizableInlinePanel";
 import { useResizableSidebar } from "@/hooks/useResizableSidebar";
 import { ChatHeader } from "./ChatHeader";
 import { ProjectHomeHeaderActions, ProjectHomeTitle } from "@/projectHome/ProjectHomeHeader";
-import { projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
+import { PROJECT_ID_PARAM, projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
 import { MobileHeaderControlsProvider } from "./MobileHeaderControlsSlot";
 import type {
   FilePosition,
@@ -1151,7 +1151,10 @@ function AppShellImpl() {
   const forkHostConv = useLoadedConversation(forkHostSessionId) ?? null;
   const projectKanban = useProjectKanbanEnabled();
   const projectHomeName =
-    extensionId === undefined && projectKanban ? projectNameFromHomePath(location.pathname) : null;
+    extensionId === undefined &&
+    (projectKanban || new URLSearchParams(location.search).has(PROJECT_ID_PARAM))
+      ? projectNameFromHomePath(location.pathname)
+      : null;
   // Beside a docked tablet sidebar the header is empty on plain pages, so they skip its clearance.
   const headerClearanceHidden =
     sideBySideSidebar && sidebarOpen && !conversationId && projectHomeName === null && !canvasMode;
@@ -1383,6 +1386,7 @@ function AppShellImpl() {
         // WebContentsView. Plain web and older desktop builds hide the "+"
         // option entirely so they never surface a dead tab whose calls no-op.
         browser: supportsBrowser(),
+        "chrome-browser": isFeatureEnabled(serverInfo, "chrome_browser"),
         // Agents tab is unconditional: the panel always lists at least
         // the main agent (its "main" row), so there's never a dead end.
         subagents: true,
@@ -1859,6 +1863,7 @@ function AppShellImpl() {
       // A space tab is a dynamic mode too; the rail falls back itself when it goes away.
       if (tab === "sidechat" || tab === "space") return tab;
       if (tab === "content-search" && serverInfo === "loading") return tab;
+      if (tab === "chrome-browser" && serverInfo === "loading") return tab;
       if (railTabsAvailable[tab]) return tab;
       return fallbackTab;
     });
@@ -4034,6 +4039,8 @@ function AppShellImpl() {
                     showTasksTab={railTabsAvailable.tasks}
                     showContentSearch={railTabsAvailable["content-search"]}
                     showBrowserTab={railTabsAvailable.browser}
+                    showChromeBrowser={railTabsAvailable["chrome-browser"]}
+                    chromeBrowserPending={serverInfo === "loading"}
                     onReveal={revealRightPanel}
                     onHide={rightPanelOpen ? toggleRightPanel : undefined}
                     changedCount={changedCount}

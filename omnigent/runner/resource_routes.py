@@ -929,6 +929,96 @@ def register_resource_routes(
             return JSONResponse(status_code=404, content=TERMINAL_SHELL_NOT_FOUND)
         return JSONResponse(status_code=200, content=inspection.to_dict())
 
+    def _terminal_files_refused(status_code: int, code: str) -> JSONResponse:
+        return JSONResponse(
+            status_code=status_code,
+            content={"error": {"code": code, "message": "The file wasn't added to the terminal"}},
+        )
+
+    def _terminal_for_files(session_id: str, terminal_id: str) -> TerminalInstance | None:
+        # Looked up under this session only: another session's terminal is the same 404.
+        entry = resolve_terminal_entry_by_resource_id(session_id, terminal_id, terminal_registry)
+        return entry.instance if entry is not None and entry.instance.running else None
+
+    @app.get("/v1/sessions/{session_id}/resources/terminals/{terminal_id}/files")
+    async def get_session_terminal_files(session_id: str, terminal_id: str) -> JSONResponse:
+        """Whether this terminal takes staged files, asked before the server reads any body.
+
+        :param session_id: Owning session id.
+        :param terminal_id: Terminal resource id, e.g. ``"terminal_bash_s1"``.
+        :returns: ``{"max_bytes"}``, or a refusal code such as ``sandbox_unsupported``.
+        """
+        from omnigent.terminals.file_names import TERMINAL_FILE_MAX_BYTES
+        from omnigent.terminals.file_staging import StagingRefused, check_staging_anchor
+
+        instance = _terminal_for_files(session_id, terminal_id)
+        if instance is None:
+            return _terminal_files_refused(404, "not_found")
+        try:
+            # The anchor too, so an unusable one is refused before the file is sent.
+            check_staging_anchor(instance.staging_area())
+        except StagingRefused as refused:
+            return _terminal_files_refused(409, refused.code)
+        return JSONResponse(status_code=200, content={"max_bytes": TERMINAL_FILE_MAX_BYTES})
+
+    @app.post("/v1/sessions/{session_id}/resources/terminals/{terminal_id}/files")
+    async def stage_session_terminal_file(
+        session_id: str, terminal_id: str, request: Request
+    ) -> JSONResponse:
+        """Stage one file for this terminal on this host and answer its path; nothing is typed.
+
+        :param session_id: Owning session id.
+        :param terminal_id: Terminal resource id.
+        :param request: The file's bytes, its name percent-encoded in ``X-Omnigent-Filename``.
+        :returns: ``{"path"}``, or a refusal code; names and bytes are never logged.
+        """
+        from omnigent.terminals.file_names import TERMINAL_FILE_MAX_BYTES
+        from omnigent.terminals.file_staging import StagingRefused, terminal_file_staging
+
+        instance = _terminal_for_files(session_id, terminal_id)
+        if instance is None:
+            return _terminal_files_refused(404, "not_found")
+        try:
+            name = urllib.parse.unquote_to_bytes(
+                request.headers.get("x-omnigent-filename", "")
+            ).decode("utf-8")
+        except UnicodeDecodeError:
+            return _terminal_files_refused(400, "invalid_name")
+        declared = request.headers.get("content-length")
+        if declared is None:
+            return _terminal_files_refused(411, "length_required")
+        if not declared.isdigit() or int(declared) > TERMINAL_FILE_MAX_BYTES:
+            return _terminal_files_refused(413, "too_large")
+        length = int(declared)
+        chunks: list[bytes] = []
+        received = 0
+        async for chunk in request.stream():
+            received += len(chunk)
+            if received > length:
+                return _terminal_files_refused(413, "too_large")
+            chunks.append(chunk)
+        if received != length:
+            return _terminal_files_refused(400, "incomplete")
+        content = b"".join(chunks)
+        del chunks
+        # The body can take minutes: the terminal may have closed or moved meanwhile.
+        if _terminal_for_files(session_id, terminal_id) is not instance:
+            return _terminal_files_refused(404, "not_found")
+        staging = terminal_file_staging()
+        try:
+            area = instance.staging_area()
+            path = await asyncio.to_thread(staging.stage, area, name, content)
+        except StagingRefused as refused:
+            _logger.info("terminal file staging refused: %s", refused.code)
+            status_code = {"too_large": 413, "invalid_name": 400}.get(refused.code, 409)
+            return _terminal_files_refused(status_code, refused.code)
+        # Closed or moved during the write: this file goes, the terminal's earlier ones stay.
+        if _terminal_for_files(session_id, terminal_id) is not instance:
+            await asyncio.to_thread(staging.discard, area, path)
+            return _terminal_files_refused(404, "not_found")
+        _logger.info("terminal file staged (%d bytes)", len(content))
+        return JSONResponse(status_code=200, content={"path": str(path)})
+
     @app.get("/v1/sessions/{session_id}/sign-in-link")
     async def get_session_sign_in_link(session_id: str) -> JSONResponse:
         """

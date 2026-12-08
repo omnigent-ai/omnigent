@@ -91,6 +91,15 @@ together in Comments.
   follows `pull_requests_v2`. ⌘K's setting row is the same choice. Where the
   sidebar doesn't show PRs in tabs, the click opens the code host. Shift, ⌘/Ctrl
   or Alt clicks and middle clicks open the link as before.
+- `pr-page-link-click`: With `pull_requests_v2`, a plain click on a PR link in a
+  pull request's description or comments, or on its `#N`, follows the same
+  setting. In a sidebar that shows PRs in tabs, **Omnigent** opens the linked PR
+  in a tab of its own, or selects the tab already showing it. A link to a PR's
+  Files or Commits shows that section, in that PR's tab too. The link says so
+  in its title and accessible description. Its hover card offers the other place:
+  **Open on GitHub**, or **Open in sidebar** while GitHub is chosen. Elsewhere,
+  and with Shift, ⌘/Ctrl, Alt or middle clicks, the link opens its code host as
+  before.
 - `render-recovery`: A panel render failure shows **Try again** while chat,
   Workspace tabs and mobile Close remain usable.
 
@@ -231,12 +240,26 @@ and state.
 `chat-link-click`: `web/src/shell/pullRequestReferences/ChatPullRequestReferenceScope.test.tsx`
 covers the click before and after the PR's status arrives, side chats, tool output,
 modified and middle clicks, each choice against each policy, and a sidebar without PR
-tabs; `web/src/lib/pullRequestOpenDestination.test.ts` covers how the choice resolves, and
+tabs; `web/src/lib/pullRequestOpenDestination.test.ts` covers how the choice resolves,
+`web/src/shell/pullRequestLinks/pullRequestLinkOpening.test.ts` covers the command a click
+runs and the card's other place, and
 `tests/e2e_ui/github/test_new_pull_request_page.py::test_a_plain_click_on_a_chat_pull_request_link_shows_it_in_the_sidebar`
 clicks an agent's PR link, checks the PR opens in the sidebar without a new window,
 then chooses GitHub, checks the same click opens a new window, and opens the sidebar
 from the card instead. Manually, with `pull_requests_v2` on, click a PR link in an
 agent reply.
+
+`pr-page-link-click`: `web/src/shell/pullRequestLinks/usePullRequestPageLinkBehavior.test.tsx`
+covers description links and `#N`, the hint before and after the PR's status arrives,
+GitHub chosen with the card's sidebar action, Automatic's policy, modified and middle
+clicks, a sidebar without PR tabs and the flag off.
+`web/src/shell/pullRequestLinks/pullRequestLinkOpening.test.ts` covers how a click
+resolves, and `web/src/shell/workspaceTabs/workspaceTabsSessions.test.ts` covers a
+section link reaching a PR's tab that is already open, the selected one included. `tests/e2e_ui/github/test_new_pull_request_page.py::test_a_link_to_another_pr_in_a_description_opens_it_in_its_own_tab`
+opens a PR whose description links another, clicks the link and checks the other PR
+opens in a new tab with no new window. It then clicks the link again from the first
+PR's tab and checks the same tab is selected. Manually, with `pull_requests_v2` on, open a PR
+whose description links another PR and click that link.
 
 ## Gotchas
 

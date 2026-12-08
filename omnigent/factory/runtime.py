@@ -83,7 +83,7 @@ from omnigent.stores.project_store.access import (
     ProjectAccessProvider,
 )
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
-from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 if TYPE_CHECKING:
     from fastapi import FastAPI, Request
@@ -999,10 +999,21 @@ class FactoryRuntime:
         self, project: Project, identity: ProjectIdentity
     ) -> Conversation | None:
         """The identity's active session while it still works as the identity: not
-        deleted, archived or closed, and still in the project under its label."""
+        deleted, archived or closed, and still in the project under its label.
+
+        Only the labels these checks need are read, so the returned session carries no
+        others. A caller that needs other labels must read them separately.
+        """
         if identity.active_session_id is None or self._sessions is None:
             return None
-        session = self._sessions.get_conversation(identity.active_session_id)
+        session = self._sessions.get_conversation(
+            identity.active_session_id,
+            label_keys=(
+                PROJECT_IDENTITY_LABEL_KEY,
+                PROJECT_IDENTITY_PENDING_LABEL_KEY,
+                CLOSED_LABEL_KEY,
+            ),
+        )
         if session is None:
             return None
         pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)

@@ -113,6 +113,7 @@ def _pull_request_stack(
     remote: bool = True,
     head_owner: str | None = None,
     head_ref: str | None = None,
+    body: str | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
@@ -128,6 +129,7 @@ def _pull_request_stack(
     :param remote: Whether the checkout has its ``origin`` remote on github.com.
     :param head_owner: The owner of the fork the PR's head branch is in.
     :param head_ref: The head branch's name as GitHub reports it.
+    :param body: The PR's description, in place of the stand-in's own.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -163,6 +165,7 @@ def _pull_request_stack(
         other_logins=other_logins,
         head_owner=head_owner,
         head_ref=head_ref,
+        body=body,
     )
     write_fake_gh(binary, {**config, "revisions": revisions})
     server_env = {
@@ -679,6 +682,59 @@ def test_a_plain_click_on_a_chat_pull_request_link_shows_it_in_the_sidebar(
         timeout=60_000
     )
     _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_a_link_to_another_pr_in_a_description_opens_it_in_its_own_tab(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """A plain click on a description's link to another PR shows that PR in a sidebar tab of
+    its own, not on GitHub; clicking it again from the first PR selects that same tab, and a
+    link to its Files moves that tab to Changes."""
+    other = 12
+    others = {other: "Split words on any whitespace"}
+    other_url = f"https://github.com/{_REPO}/pull/{other}"
+    body = f"Follows up on [the split fix]({other_url}), see [its files]({other_url}/files)."
+    with _pull_request_stack(tmp_path, others=others, body=body) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        tabs = sidebar.locator("[data-workspace-tab-id]")
+        selected = sidebar.locator('[data-workspace-tab-id][aria-selected="true"]')
+        first_tab = selected.get_attribute("data-workspace-tab-id")
+        tab_count = tabs.count()
+        link = sidebar.get_by_role("link", name=re.compile("^the split fix"))
+        link = link.filter(visible=True)
+        expect(link).to_have_accessible_description(
+            "Opens in the workspace sidebar", timeout=60_000
+        )
+        pages_before = len(page.context.pages)
+
+        link.click()
+        other_header = sidebar.get_by_role("link", name=f"Open {_REPO} #{other} on GitHub")
+        expect(other_header.filter(visible=True)).to_have_count(1, timeout=60_000)
+        expect(tabs).to_have_count(tab_count + 1)
+        other_tab = selected.get_attribute("data-workspace-tab-id")
+        assert other_tab not in (None, first_tab)
+        # The link's hover card doesn't open over the new tab, which hides the link.
+        page.wait_for_timeout(600)
+        expect(page.get_by_test_id("pull-request-reference-card")).to_have_count(0)
+        page.screenshot(path=str(tmp_path / "description-link-own-tab.png"), animations="disabled")
+
+        sidebar.locator(f'[data-workspace-tab-id="{first_tab}"]').click()
+        expect(selected).to_have_attribute("data-workspace-tab-id", first_tab or "")
+        link.click()
+        expect(selected).to_have_attribute("data-workspace-tab-id", other_tab or "")
+        expect(tabs).to_have_count(tab_count + 1)
+
+        # Its tab is open on Overview; a link to its Files moves that same tab to Changes.
+        sidebar.locator(f'[data-workspace-tab-id="{first_tab}"]').click()
+        sidebar.get_by_role("link", name=re.compile("^its files")).filter(visible=True).click()
+        expect(selected).to_have_attribute("data-workspace-tab-id", other_tab or "")
+        expect(tabs).to_have_count(tab_count + 1)
+        # The header may fold its sections into a picker, so this checks the section shown.
+        changes = sidebar.get_by_role("tabpanel", name=re.compile(r"^Changes"))
+        expect(changes.filter(visible=True)).to_have_count(1, timeout=30_000)
+        assert len(page.context.pages) == pages_before
+        _assert_no_gh_call_failed(session.gh_binary)
 
 
 def test_all_pull_requests_from_a_linked_pr_tab_stays_in_that_tab(

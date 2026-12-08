@@ -16,6 +16,7 @@
  */
 
 import { hostFetch } from "./host";
+import { observeServerResponse } from "./serverRestart";
 import {
   effectiveQuickPickEnabled,
   followedUiFeatureOverride,
@@ -86,6 +87,7 @@ export type FeatureKey =
   | "floating_composer"
   | "workspace_sidebar_v2"
   | "sidebar_saved_views"
+  | "chrome_browser"
   | "floating_panes"
   | "spaces"
   | "pull_requests_v2"
@@ -791,7 +793,9 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
       // Route through the host transport (`hostFetch`) so the embed hits the
       // proxied omnigent API; standalone `hostFetch` falls back to plain
       // `fetch("/v1/info")`, preserving the original behavior.
-      const res = await hostFetch("/v1/info", undefined, { hostless: true });
+      const res = await observeServerResponse(() =>
+        hostFetch("/v1/info", undefined, { hostless: true }),
+      );
       if (res.ok) {
         const data = (await res.json()) as Partial<ServerInfo>;
         const smartRoutingEnabled = data.smart_routing_enabled === true;
