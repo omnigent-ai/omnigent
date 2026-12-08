@@ -1418,6 +1418,44 @@ describe("space tabs", () => {
     expectInvariant(store);
   });
 
+  it("forgets the closed tab of a space no longer shown, so nothing brings it back", async () => {
+    const { store } = makeStore({ initial: initial([files, board], "S") });
+    await store.close("S");
+    expect(store.snapshot().canReopen).toBe(true);
+    store.removeSpaceTabs(["board"]);
+    expect(store.snapshot().canReopen).toBe(false);
+    expect(store.reopenClosed()).toBeNull();
+    expect(store.recentPlaces("F").map((recent) => recent.place.kind)).not.toContain("space");
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+  });
+
+  it("doesn't put a closed space tab back when the space has a tab again", async () => {
+    const { store } = makeStore({ initial: initial([files, board], "S") });
+    await store.close("S");
+    await store.open(
+      { place: { kind: "space", id: "board" } },
+      { opener: "restore", disposition: "background", position: "end" },
+    );
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+    expect(store.tabs().filter((tab) => "place" in tab && tab.place.kind === "space")).toHaveLength(
+      1,
+    );
+  });
+
+  it("doesn't put a closed space tab back past the tab cap", async () => {
+    const many = Array.from({ length: MAX_WORKSPACE_TABS - 1 }, (_, index) => ({
+      id: `t${index}`,
+      place: file(`f${index}.ts`),
+      openedBy: "restore" as const,
+    }));
+    const { store } = makeStore({ initial: initial([...many, board], "S") });
+    await store.close("S");
+    await store.open({ place: file("last.ts") }, { opener: "user", disposition: "background" });
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+  });
+
   it("doesn't reopen a closed space tab whose space has a tab again", async () => {
     const { store } = makeStore({ initial: initial([files, board], "S") });
     await store.close("S");

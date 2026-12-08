@@ -132,17 +132,18 @@ interface PageState {
 
 const FRESH_PAGE: PageState = { query: "", activeId: null };
 
+function iconIdOf(id: string): string {
+  if (id.startsWith("shell:")) return "terminal";
+  if (id.startsWith("space:")) return "space";
+  return id;
+}
+
 function toItem(
   entry: NewTabEntry,
   grouped = false,
   sandbox: SandboxResumeStatus = "none",
 ): QuickPickItem<PageAction> {
-  const iconId = entry.id.startsWith("shell:")
-    ? "terminal"
-    : entry.id.startsWith("space:")
-      ? "space"
-      : entry.id;
-  const Icon = ICONS[iconId] ?? SquareTerminalIcon;
+  const Icon = ICONS[iconIdOf(entry.id)] ?? SquareTerminalIcon;
   const shortcut = entry.shortcut ? shortcutKeys(entry.shortcut) : undefined;
   return {
     id: entry.id,

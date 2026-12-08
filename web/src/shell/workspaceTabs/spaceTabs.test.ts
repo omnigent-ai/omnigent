@@ -5,11 +5,11 @@ import { SPACE_DRAFT_KEY } from "@/spaces/ui/SpaceRailTabs";
 
 import {
   newTabSpaces,
-  planRefusedRepair,
   planSpaceTabsSync,
   spaceKeyOfTab,
   spaceTabKey,
   spaceTabPlace,
+  withRequested,
 } from "./spaceTabs";
 
 const BOARD = "space:board";
@@ -100,19 +100,19 @@ describe("planSpaceTabsSync", () => {
   });
 });
 
-describe("planRefusedRepair", () => {
-  it("brings back a still shown space's tab and takes away a still hidden one's", () => {
-    expect(planRefusedRepair([BOARD, REPORT], [BOARD], [REPORT])).toEqual({
-      restore: [BOARD],
-      remove: [REPORT],
-    });
+describe("withRequested", () => {
+  it("lays each space's latest requested visibility over the server's list", () => {
+    const requested = new Map([
+      [BOARD, false],
+      [REPORT, true],
+    ]);
+    expect(withRequested([BOARD, "space:other"], requested)).toEqual(["space:other", REPORT]);
   });
 
-  it("leaves tabs that already match the list, and refusals named twice once", () => {
-    expect(planRefusedRepair([BOARD, BOARD, REPORT], [BOARD], [BOARD])).toEqual({
-      restore: [],
-      remove: [],
-    });
+  it("is the server's list when nothing is pending, or a request already landed", () => {
+    expect(withRequested([BOARD], new Map())).toEqual([BOARD]);
+    expect(withRequested([BOARD], new Map([[BOARD, true]]))).toEqual([BOARD]);
+    expect(withRequested([], new Map([[BOARD, false]]))).toEqual([]);
   });
 });
 

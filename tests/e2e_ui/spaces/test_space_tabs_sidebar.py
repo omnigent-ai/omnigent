@@ -1,11 +1,6 @@
-"""E2E: with ``workspace_sidebar_v2`` and spaces both on, spaces are tabs of the tabs sidebar.
+"""E2E: spaces are tabs of the tabs sidebar when ``workspace_sidebar_v2`` and spaces are on.
 
-A space shown beside a session is a tab of the session's tabs sidebar, not of the classic one.
-Its tab shows the space; Full screen fills the window with it alone, its controls and Open
-session in the strip, and the session's URL naming it, so a reload opens it full screen again.
-Closing the tab hides the space from the session, and the New tab page's Space row starts a new
-one. Runs on a dedicated server with both features on; a space's page is a static one, so no LLM
-or host runs.
+A space's page is a static one, so no LLM or host runs.
 """
 
 from __future__ import annotations
@@ -97,8 +92,17 @@ def test_a_space_is_a_tab_of_the_tabs_sidebar_and_fills_the_window(
     expect(page).to_have_url(f"{base}/c/{session_id}", timeout=_UI_MS)
     expect(_space_tab(page, name)).to_be_visible(timeout=_UI_MS)
 
-    # Closing the tab hides the space from this session only.
-    _strip(page).get_by_role("button", name=f"Close {name}").click()
+    # Closing the tab hides the space from this session only. The tab goes before the hide
+    # request answers, so the server is read once it has.
+    with page.expect_response(
+        lambda response: (
+            response.request.method == "PUT"
+            and response.url.endswith(f"/{space_id}/sessions/{session_id}")
+        ),
+        timeout=_UI_MS,
+    ) as hide:
+        _strip(page).get_by_role("button", name=f"Close {name}").click()
+    assert hide.value.ok
     expect(_space_tab(page, name)).to_have_count(0, timeout=_UI_MS)
     assert shown_in(base, session_id) == []
 

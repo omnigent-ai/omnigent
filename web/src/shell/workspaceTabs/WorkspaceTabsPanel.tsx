@@ -170,6 +170,7 @@ import { useFloatingPanesShown } from "../useFloatingPanes";
 import { WorkspaceRailEdgeHandle, WorkspaceRailGutterHandle } from "../WorkspaceRailResizeHandle";
 import { WorkspaceTabTooltip } from "../WorkspacePanel";
 import { NewTabPage, type NewTabRecent } from "./NewTabPage";
+import type { NewTabSpace } from "./newTabEntries";
 import { useMountedShellKeys } from "./shellTabBudget";
 import {
   knownPullRequestStatus,
@@ -328,6 +329,7 @@ const NEW_TAB_BUTTON_ROOM = 28 + NEW_TAB_DIVIDER_ROOM;
 /** File names longer than this keep their start and extension around an ellipsis. */
 const MIDDLE_TRUNCATE_LENGTH = 32;
 const NO_HISTORY_COMMANDS: readonly WorkspaceHistoryCommand[] = [];
+const NO_SPACES: readonly NewTabSpace[] = [];
 
 /** A session's tab store and editor guards, live. */
 function useWorkspaceTabs(conversationId: string): {
@@ -1485,12 +1487,16 @@ function WorkspaceTabsPanelImpl({
             commands={openCommands}
             textSearch={textSearchAvailable}
             onTextSearch={() => requestTextSearch(conversationId)}
-            spaces={spaceTabs.newTabSpaces}
+            // A space shows only in the sidebar, so a New tab page in a pane offers none.
+            spaces={inPane ? NO_SPACES : spaceTabs.newTabSpaces}
             onOpenPlace={(next) => {
               store.fillNewTab(tab.id, next);
             }}
             onRunCommand={(command) => runCommand(command, tab.id)}
-            recents={store.recentPlaces(tab.id).map(recentOf)}
+            recents={store
+              .recentPlaces(tab.id)
+              .filter((recent) => !inPane || recent.place.kind !== "space")
+              .map(recentOf)}
             onOpenRecent={(identity) => {
               const result = store.openRecent(tab.id, identity);
               if (!result.ok) toast.error(result.reason);

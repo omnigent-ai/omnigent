@@ -75,17 +75,19 @@ export function planSpaceTabsSync(
   };
 }
 
-/** A refused hide or show leaves the space as the server has it: its tab comes back, or goes. */
-export function planRefusedRepair(
-  refused: Iterable<string>,
+/**
+ * The shown spaces as the session will have them once its pending hides and shows land: the
+ * server's list with each space's latest requested visibility (`requested`) over it.
+ */
+export function withRequested(
   listed: readonly string[],
-  tabs: readonly string[],
-): { restore: string[]; remove: string[] } {
-  const keys = [...new Set(refused)];
-  return {
-    restore: keys.filter((key) => listed.includes(key) && !tabs.includes(key)),
-    remove: keys.filter((key) => !listed.includes(key) && tabs.includes(key)),
-  };
+  requested: ReadonlyMap<string, boolean>,
+): string[] {
+  const kept = listed.filter((key) => requested.get(key) !== false);
+  const added = [...requested].flatMap(([key, shown]) =>
+    shown && !kept.includes(key) ? [key] : [],
+  );
+  return [...kept, ...added];
 }
 
 const NEW_SPACE_ITEM = "new-space";

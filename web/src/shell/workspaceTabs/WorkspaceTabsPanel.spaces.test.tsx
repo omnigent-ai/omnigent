@@ -25,8 +25,11 @@ import { resetSpaceTabOrders } from "@/spaces/ui/SpaceRailTabs";
 import { resetSpaceDrafts } from "@/spaces/ui/spaceDrafts";
 import { renderWithSpaces, spaceFixture } from "@/spaces/ui/testUtils";
 import type * as UseTerminalsModule from "@/hooks/useTerminals";
+import type * as PanesViewGateModule from "../panesViewGate";
+import { openTabAsPane, resetAppPanes, setAppPaneHost } from "../appPanes";
 
 import { WorkspaceTabsPanel, type WorkspaceTabsPanelProps } from "./WorkspaceTabsPanel";
+import { MAX_WORKSPACE_TABS } from "./workspaceTabsPersistence";
 import { resetWorkspaceTabsSessionsForTests, workspaceTabsSession } from "./workspaceTabsSessions";
 
 vi.mock("sonner", () => ({
@@ -65,6 +68,12 @@ vi.mock("@/hooks/useTerminals", async (importOriginal) => ({
   useTerminals: vi.fn(() => ({ terminals: [], isLoading: false, error: null })),
 }));
 vi.mock("@/components/BrowserPane/BrowserPane", () => ({ BrowserPane: () => null }));
+const panesGate = vi.hoisted(() => ({ shown: false }));
+vi.mock("../panesViewGate", async (importOriginal) => ({
+  ...(await importOriginal<typeof PanesViewGateModule>()),
+  usePanesView: () => panesGate.shown,
+  usePanesSplitsAllowed: (readOnly: boolean) => panesGate.shown && !readOnly,
+}));
 
 const SESSION = "conv_spaces";
 const OTHER = "conv_other";
@@ -72,6 +81,33 @@ const BOARD = spaceFixture({ id: "board", name: "Board" });
 const REPORT = spaceFixture({ id: "report", name: "Report" });
 
 let shown: SpaceApiModule.Space[] = [];
+
+/** What the server does with a show or hide: the session's spaces after it. */
+function applyLink(spaceId: string, show: boolean): SpaceApiModule.Space[] {
+  shown = show
+    ? [
+        ...shown.filter((space) => space.id !== spaceId),
+        [BOARD, REPORT].find((space) => space.id === spaceId)!,
+      ]
+    : shown.filter((space) => space.id !== spaceId);
+  return shown;
+}
+
+/** Holds each show or hide until the test answers it, in the order they reach the server. */
+function holdLinks() {
+  const held: { show: boolean; answer: () => void; refuse: () => void }[] = [];
+  vi.mocked(linkSpaceToSession).mockImplementation(
+    (spaceId, _sessionId, show) =>
+      new Promise((resolve, reject) => {
+        held.push({
+          show,
+          answer: () => resolve(applyLink(spaceId, show)),
+          refuse: () => reject(new Error("Request failed (500)")),
+        });
+      }),
+  );
+  return held;
+}
 
 function panelProps(overrides: Partial<WorkspaceTabsPanelProps> = {}): WorkspaceTabsPanelProps {
   return {
@@ -139,15 +175,9 @@ beforeEach(() => {
     })),
   );
   vi.mocked(getSpaceShelf).mockResolvedValue({ pinned: [] } as never);
-  vi.mocked(linkSpaceToSession).mockImplementation(async (spaceId, _sessionId, show) => {
-    shown = show
-      ? [
-          ...shown.filter((space) => space.id !== spaceId),
-          [BOARD, REPORT].find((space) => space.id === spaceId)!,
-        ]
-      : shown.filter((space) => space.id !== spaceId);
-    return shown;
-  });
+  vi.mocked(linkSpaceToSession).mockImplementation(async (spaceId, _sessionId, show) =>
+    applyLink(spaceId, show),
+  );
 });
 
 afterEach(() => {
@@ -157,6 +187,8 @@ afterEach(() => {
   resetSpaceRailRequests();
   resetSpaceTabOrders();
   resetSpaceDrafts();
+  resetAppPanes();
+  panesGate.shown = false;
   window.localStorage.clear();
 });
 
@@ -196,6 +228,22 @@ describe("space tabs in the tabs sidebar", () => {
     expect(props.onToggleMaximized).toHaveBeenCalled();
   });
 
+  it("shows a requested space docked in a narrow window's drawer, which can't fill the window", async () => {
+    const onToggleMaximized = vi.fn();
+    const onMaximizeKeepingSidebar = vi.fn();
+    renderPanel({ placement: "drawer", onToggleMaximized, onMaximizeKeepingSidebar });
+    await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
+    act(() => requestSpaceRailTab(SESSION, "space:board", { maximize: true, keepSidebar: true }));
+    expect(await screen.findByText("shows Board")).toBeInTheDocument();
+    expect(within(workspaceTabs()).getByRole("tab", { name: /Board/ })).toHaveAttribute(
+      "aria-selected",
+      "true",
+    );
+    expect(onToggleMaximized).not.toHaveBeenCalled();
+    expect(onMaximizeKeepingSidebar).not.toHaveBeenCalled();
+    expect(screen.queryByTestId("space-toolbar-slot")).toBeNull();
+  });
+
   it("opens a space named in the URL full screen, as a link or reload does", async () => {
     const onToggleMaximized = vi.fn();
     const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -219,6 +267,26 @@ describe("space tabs in the tabs sidebar", () => {
     fireEvent.click(screen.getByRole("button", { name: "Close Board" }));
     await waitFor(() =>
       expect(linkSpaceToSession).toHaveBeenCalledWith("board", SESSION, false, expect.anything()),
+    );
+    expect(spaceTabsInStore()).toHaveLength(0);
+  });
+
+  it("says so when a full strip has no room for a shown space's tab", async () => {
+    const { store } = workspaceTabsSession(SESSION);
+    for (let index = 0; index < MAX_WORKSPACE_TABS; index += 1) {
+      // oxlint-disable-next-line no-await-in-loop -- each tab opens after the one before
+      const result = await store.open(
+        { place: { kind: "files", path: `f${index}.ts` } },
+        { opener: "user", disposition: "background", position: "end" },
+      );
+      if (!result.ok) break;
+    }
+    expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
+    renderPanel();
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        "Couldn't open a tab for Board. Close some workspace tabs to open more.",
+      ),
     );
     expect(spaceTabsInStore()).toHaveLength(0);
   });
@@ -249,7 +317,7 @@ describe("space tabs in the tabs sidebar", () => {
   it("offers New space and the session's spaces on the New tab page", async () => {
     shown = [];
     renderPanel();
-    const newSpace = await screen.findByRole("option", { name: /^Space/ });
+    expect(await screen.findByRole("option", { name: /^Space/ })).toBeInTheDocument();
     // Hidden spaces show again from their row.
     fireEvent.click(await screen.findByRole("option", { name: /^Report/ }));
     await waitFor(() =>
@@ -258,25 +326,101 @@ describe("space tabs in the tabs sidebar", () => {
       }),
     );
     expect(within(workspaceTabs()).getByRole("tab", { name: /Report/ })).toBeInTheDocument();
-    expect(newSpace).toBeDefined();
   });
 
   it("opens New space as its own tab from the New tab page, after another space showed", async () => {
-    renderPanel();
+    const { queryClient } = renderPanel();
     fireEvent.click(await within(workspaceTabs()).findByRole("tab", { name: /Board/ }));
     expect(await screen.findByText("shows Board")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "New tab" }));
     fireEvent.click(await screen.findByRole("option", { name: /^Space/ }));
     const draft = await within(workspaceTabs()).findByRole("tab", { name: /New space/ });
     await waitFor(() => expect(draft).toHaveAttribute("aria-selected", "true"));
-    // Still selected once the draft is listed and its show request has settled.
-    await act(async () => {
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, 50);
-      });
-    });
+    // Still selected once the draft is listed and the spaces queries have settled.
+    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(2));
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
     expect(draft).toHaveAttribute("aria-selected", "true");
     expect(linkSpaceToSession).not.toHaveBeenCalled();
+  });
+
+  it("keeps a tab reopened while its space's hide is pending", async () => {
+    renderPanel();
+    fireEvent.click(await within(workspaceTabs()).findByRole("tab", { name: /Board/ }));
+    const held = holdLinks();
+    fireEvent.click(screen.getByRole("button", { name: "Close Board" }));
+    await waitFor(() => expect(held).toHaveLength(1));
+    act(() => {
+      workspaceTabsSession(SESSION).store.reopenClosed();
+    });
+    expect(spaceTabsInStore()).toHaveLength(1);
+    // The hide lands, then the show the reopen asked for.
+    await act(async () => held[0].answer());
+    await waitFor(() => expect(held).toHaveLength(2));
+    expect(held[1].show).toBe(true);
+    expect(spaceTabsInStore()).toHaveLength(1);
+    await act(async () => held[1].answer());
+    await waitFor(() => expect(shown.map((space) => space.id)).toEqual(["board"]));
+    expect(spaceTabsInStore()).toHaveLength(1);
+  });
+
+  it("doesn't bring back a tab closed while its space's show is pending", async () => {
+    shown = [];
+    renderPanel();
+    const held = holdLinks();
+    fireEvent.click(await screen.findByRole("option", { name: /^Report/ }));
+    await waitFor(() => expect(held).toHaveLength(1));
+    fireEvent.click(screen.getByRole("button", { name: "Close Report" }));
+    await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
+    // The show lands, then the hide the close asked for.
+    await act(async () => held[0].answer());
+    await waitFor(() => expect(held).toHaveLength(2));
+    expect(held[1].show).toBe(false);
+    expect(spaceTabsInStore()).toHaveLength(0);
+    await act(async () => held[1].answer());
+    await waitFor(() => expect(shown).toEqual([]));
+    expect(spaceTabsInStore()).toHaveLength(0);
+  });
+
+  it("keeps a saved pinned, selected space tab through a failed first fetch", async () => {
+    const { store } = workspaceTabsSession(SESSION);
+    await store.open({ place: { kind: "files" } }, { opener: "user", disposition: "new" });
+    const opened = await store.open({ place: { kind: "space", id: "board" } }, { opener: "user" });
+    if (!opened.ok) throw new Error("no space tab");
+    store.setPinned([opened.tabId], true);
+    const before = store.tabs().map((tab) => tab.id);
+    vi.mocked(getSessionSpaces).mockRejectedValueOnce(new Error("Request failed (503)"));
+    const { queryClient } = renderPanel();
+    await waitFor(() => expect(getSessionSpaces).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(queryClient.isFetching()).toBe(0));
+    expect(store.tabs().map((tab) => tab.id)).toEqual(before);
+
+    await act(() => queryClient.invalidateQueries());
+    expect(await screen.findByText("shows Board")).toBeInTheDocument();
+    expect(store.tabs().map((tab) => tab.id)).toEqual(before);
+    expect(store.findTab(opened.tabId)).toMatchObject({ pinned: true });
+    expect(store.selectedTabId()).toBe(opened.tabId);
+  });
+
+  it("offers no spaces on a New tab page shown as a pane, as a space shows only in the sidebar", async () => {
+    panesGate.shown = true;
+    renderPanel({ appPaneAgentKey: "terminal:agent" });
+    await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
+    const { store } = workspaceTabsSession(SESSION);
+    const page = await store.open(
+      { place: { kind: "new" } },
+      { opener: "user", disposition: "new" },
+    );
+    if (!page.ok) throw new Error("no New tab");
+    const host = document.body.appendChild(document.createElement("div"));
+    act(() => {
+      openTabAsPane(SESSION, page.tabId, { agentKey: "terminal:agent" });
+      setAppPaneHost(SESSION, page.tabId, host);
+    });
+    await waitFor(() => expect(within(host).getAllByRole("option").length).toBeGreaterThan(0));
+    expect(within(host).queryByRole("option", { name: /^Space/ })).toBeNull();
+    expect(within(host).queryByRole("option", { name: /^Board/ })).toBeNull();
+    expect(within(host).queryByRole("option", { name: /^Report/ })).toBeNull();
+    host.remove();
   });
 
   describe("when the server refuses", () => {
@@ -300,6 +444,22 @@ describe("space tabs in the tabs sidebar", () => {
         expect(workspaceTabsSession(SESSION).store.reopenClosed()).toBeNull();
       });
       expect(spaceTabsInStore()).toHaveLength(1);
+    });
+
+    it("says nothing of a refused hide the viewer already took back by reopening", async () => {
+      renderPanel();
+      fireEvent.click(await within(workspaceTabs()).findByRole("tab", { name: /Board/ }));
+      const held = holdLinks();
+      fireEvent.click(screen.getByRole("button", { name: "Close Board" }));
+      await waitFor(() => expect(held).toHaveLength(1));
+      act(() => {
+        workspaceTabsSession(SESSION).store.reopenClosed();
+      });
+      await act(async () => held[0].refuse());
+      await waitFor(() => expect(held).toHaveLength(2));
+      await act(async () => held[1].answer());
+      await waitFor(() => expect(spaceTabsInStore()).toHaveLength(1));
+      expect(toast.error).not.toHaveBeenCalled();
     });
 
     it("repairs the session whose hide was refused after the viewer moved to another", async () => {

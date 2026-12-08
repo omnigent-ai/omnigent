@@ -1,7 +1,5 @@
-// The spaces shown beside a session, as tabs of its tabs sidebar. The spaces code's own panel
-// state (`useSpaceRailTabState`) still decides which space shows and when it fills the screen,
-// so space links, requests and the URL's full screen space work as they do in the classic
-// sidebar; this hook keeps that state and the sidebar's tabs in step.
+// Keeps the spaces code's panel state (`useSpaceRailTabState`), which still decides which space
+// shows and when it fills the screen, in step with the tabs sidebar's space tabs.
 
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
@@ -16,11 +14,11 @@ import type { NewTabSpace } from "./newTabEntries";
 import {
   type SpaceTabsSeen,
   newTabSpaces,
-  planRefusedRepair,
   planSpaceTabsSync,
   spaceKeyOfTab,
   spaceTabKey,
   spaceTabPlace,
+  withRequested,
 } from "./spaceTabs";
 import type { TabId, WorkspacePlace } from "./workspacePlace";
 import type { WorkspaceTab } from "./workspaceTab";
@@ -112,80 +110,100 @@ export function useWorkspaceSpaceTabs({
     panelOpen: open,
   });
 
-  // The session's shown spaces and its space tabs follow each other's changes.
+  // The session's shown spaces and its space tabs follow each other's changes. Until a list
+  // arrives (still loading, or the first fetch failed) saved space tabs are left alone.
   const seenRef = useRef<{ conversationId: string; seen: SpaceTabsSeen } | null>(null);
-  const listedSignature = spaceRail.loading
-    ? null
-    : spaceRail.tabs.map((tab) => tab.key).join("\n");
+  const listedSignature =
+    spaceRail.loading || !spaceRail.listKnown
+      ? null
+      : spaceRail.tabs.map((tab) => tab.key).join("\n");
   const tabsSignature = tabs.flatMap((tab) => spaceKeyOfTab(tab) ?? []).join("\n");
-  const closeSpace = spaceRail.close;
+  const closeSpaceRef = useRef(spaceRail.close);
+  closeSpaceRef.current = spaceRail.close;
   const newItems = spaceRail.newItems;
   const spaceRows = useMemo(() => newTabSpaces(newItems), [newItems]);
   // Hidden spaces are named only among the New tab page's rows.
-  const namesRef = useRef(new Map<string, string>());
-  namesRef.current = new Map([
+  const names = new Map([
     ...spaceRows.flatMap((row) =>
       row.id === undefined ? [] : [[spaceRailKey(row.id), row.label] as const],
     ),
     ...spaceRail.tabs.map((tab) => [tab.key, tab.label] as const),
   ]);
-  // Spaces whose hide or show the server refused, by session, until that session's tabs are
-  // repaired from its list; a refusal can arrive after the viewer moved to another session.
-  const refusedRef = useRef(new Map<string, Set<string>>());
-  const [refusals, setRefusals] = useState(0);
+  const namesRef = useRef(names);
+  namesRef.current = names;
+
+  // Each space's latest requested visibility, by session, while its hides or shows are pending:
+  // the tabs follow the list as it will be, so a pending request can't undo a newer choice. Once
+  // they settle the server's list stands, and a refused one's tab comes back or goes.
+  const requestsRef = useRef(new Map<string, Map<string, { shown: boolean; pending: number }>>());
+  const [settled, setSettled] = useState(0);
   const queryClient = useQueryClient();
-  const refused = useCallback(
-    (sessionId: string, key: string, message: string) => {
-      toast.error(message);
-      const keys = refusedRef.current.get(sessionId) ?? new Set<string>();
-      refusedRef.current.set(sessionId, keys.add(key));
-      setRefusals((count) => count + 1);
-      invalidateSpaces(queryClient);
+  const track = useCallback(
+    (sessionId: string, key: string, shown: boolean, refusal: string) => {
+      const requests = requestsRef.current.get(sessionId) ?? new Map();
+      requestsRef.current.set(sessionId, requests);
+      const request = requests.get(key) ?? { shown, pending: 0 };
+      requests.set(key, { shown, pending: request.pending + 1 });
+      return (ok: boolean) => {
+        const current = requests.get(key);
+        if (current === undefined) return;
+        // A refusal matters only if nothing newer was asked for since.
+        if (!ok && current.pending === 1) toast.error(refusal);
+        if (current.pending > 1) requests.set(key, { ...current, pending: current.pending - 1 });
+        else requests.delete(key);
+        if (!ok) invalidateSpaces(queryClient);
+        setSettled((count) => count + 1);
+      };
     },
     [queryClient],
+  );
+  // A space shown beside the session gets a tab, its closed one if kept; a full strip says so.
+  const openSpaceTab = useCallback(
+    (key: string) => {
+      const place = spaceTabPlace(key);
+      if (place === null) return;
+      if (place.id !== undefined && store.restoreClosedSpaceTab(place.id)) return;
+      const name = namesRef.current.get(key) ?? "the space";
+      void store
+        .open({ place }, { opener: "restore", disposition: "background", position: "end" })
+        .then((result) => {
+          if (!result.ok && "reason" in result)
+            toast.error(`Couldn't open a tab for ${name}. ${result.reason}`);
+        });
+    },
+    [store],
   );
   useEffect(() => {
     if (pending || listedSignature === null) return;
     const split = (signature: string) => (signature === "" ? [] : signature.split("\n"));
-    const listed = split(listedSignature);
+    const serverListed = split(listedSignature);
+    const expected = () =>
+      withRequested(
+        serverListed,
+        new Map(
+          [...(requestsRef.current.get(conversationId) ?? [])].map(([key, { shown }]) => [
+            key,
+            shown,
+          ]),
+        ),
+      );
+    const listed = expected();
     const tabKeys = split(tabsSignature);
-    const refusedKeys = refusedRef.current.get(conversationId);
-    if (refusedKeys !== undefined) {
-      refusedRef.current.delete(conversationId);
-      const repair = planRefusedRepair(refusedKeys, listed, tabKeys);
-      for (const key of repair.restore) {
-        const place = spaceTabPlace(key);
-        if (place === null || place.id === undefined) continue;
-        if (!store.restoreClosedSpaceTab(place.id))
-          void store.open(
-            { place },
-            { opener: "restore", disposition: "background", position: "end" },
-          );
-      }
-      const gone = repair.remove.flatMap((key) => spaceTabPlace(key)?.id ?? []);
-      if (gone.length > 0) store.removeSpaceTabs(gone);
-      // The repaired tabs are compared with the list on the next run, as the viewer's own would be.
-      if (repair.restore.length > 0 || gone.length > 0) return;
-    }
     const previous =
       seenRef.current?.conversationId === conversationId ? seenRef.current.seen : null;
     seenRef.current = { conversationId, seen: { listed, tabs: tabKeys } };
     const plan = planSpaceTabsSync(previous, listed, tabKeys);
-    for (const key of plan.open) {
-      const place = spaceTabPlace(key);
-      if (place === null) continue;
-      void store.open({ place }, { opener: "restore", disposition: "background", position: "end" });
-    }
-    const removed = plan.remove.flatMap((key) => {
-      const place = spaceTabPlace(key);
-      return place === null ? [] : [place.id];
-    });
+    for (const key of plan.open) openSpaceTab(key);
+    const removed = plan.remove.flatMap((key) => spaceTabPlace(key)?.id ?? []);
     if (removed.length > 0) store.removeSpaceTabs(removed);
-    // Closing a tab hides its space here, or cancels the New space draft's build.
     const nameOf = (key: string) => namesRef.current.get(key) ?? "the space";
+    // Closing a tab hides its space here, or cancels the New space draft's build.
     for (const key of plan.hide) {
-      const message = `Couldn't hide ${nameOf(key)} from this session`;
-      closeSpace(key, { onHideFailed: () => refused(conversationId, key, message) });
+      const settle =
+        spaceIdFromRailKey(key) === null
+          ? undefined
+          : track(conversationId, key, false, `Couldn't hide ${nameOf(key)} from this session`);
+      closeSpaceRef.current(key, { onHideSettled: settle });
     }
     for (const key of plan.show) {
       const spaceId = spaceIdFromRailKey(key);
@@ -193,37 +211,48 @@ export function useWorkspaceSpaceTabs({
         setSpaceDraft(conversationId, true);
         continue;
       }
-      const message = `Couldn't show ${nameOf(key)} in this session`;
+      const settle = track(
+        conversationId,
+        key,
+        true,
+        `Couldn't show ${nameOf(key)} in this session`,
+      );
       showSpaceInSession({
         spaceId,
         sessionId: conversationId,
         shown: true,
         handlesActions: false,
-      }).catch(() => refused(conversationId, key, message));
+      }).then(
+        () => settle(true),
+        () => settle(false),
+      );
     }
+    // What was just asked for counts as seen, so a refusal landing next is a change.
+    seenRef.current = { conversationId, seen: { listed: expected(), tabs: tabKeys } };
   }, [
     pending,
     listedSignature,
     tabsSignature,
     conversationId,
     store,
-    closeSpace,
     showSpaceInSession,
-    refused,
-    refusals,
+    track,
+    settled,
+    openSpaceTab,
   ]);
 
   // The viewer's own choice of a space tab is the spaces code's choice too.
   const syncedRef = useRef<string | null>(null);
-  const selectSpace = spaceRail.select;
+  const selectSpaceRef = useRef(spaceRail.select);
+  selectSpaceRef.current = spaceRail.select;
   const railSelected = spaceRail.selected;
   useEffect(() => {
     const marker = selectedSpaceKey === null ? null : `${conversationId}\n${selectedSpaceKey}`;
     if (marker === syncedRef.current) return;
     syncedRef.current = marker;
     if (selectedSpaceKey !== null && selectedSpaceKey !== railSelected)
-      selectSpace(selectedSpaceKey);
-  }, [conversationId, selectedSpaceKey, railSelected, selectSpace]);
+      selectSpaceRef.current(selectedSpaceKey);
+  }, [conversationId, selectedSpaceKey, railSelected]);
 
   // And the spaces code's choice, from a request or a link, selects its tab.
   useEffect(() => {
@@ -244,7 +273,6 @@ export function useWorkspaceSpaceTabs({
   }, [renderedRequest, railSelected, tabs, store, conversationId]);
 
   const fullScreen = canFullScreen && maximized && selectedSpaceKey !== null;
-  const names = new Map(spaceRail.tabs.map((tab) => [tab.key, tab.label]));
   const renderSpace = spaceRail.render;
   return {
     render: (tab, selected, toolbar) => {

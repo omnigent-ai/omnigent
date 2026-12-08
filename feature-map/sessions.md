@@ -158,7 +158,7 @@ the header menu), and each place is a separate entry point.
   workspace tab** for the selected tab. It closes the tab as Close does and shows
   a New tab in its spot; **Reopen closed tab** brings the tab back at its old
   index, as after any close, with the New tab beside it. Pinned tabs, tabs bound
-  to a shell, web page, side chat or agent, New tabs, and every tab of a sidebar
+  to a shell, web page, side chat, agent or space, New tabs, and every tab of a sidebar
   that holds as many tabs as it can have no menu row; ⌘K shows them disabled with
   why (`web/src/shell/workspaceCommands/model.test.ts`,
   `web/src/shell/workspaceTabs/workspaceTabsStore.test.ts`,
@@ -2135,7 +2135,10 @@ its discoverability.
   full screen, and `web/src/spaces/ui/SpaceOpenSessionButton.test.tsx` the menu.
   By hand: start a local server with `OMNIGENT_FEATURES=spaces`, create a space
   from the Spaces page, open it from the sidebar pin (sidebar stays) and from its
-  copied link in a new tab (sidebar collapses). The templates' own buttons send
+  copied link in a new tab (sidebar collapses). With
+  `OMNIGENT_FEATURES=spaces,workspace_sidebar_v2` the same steps show the space as a
+  tab of the tabs sidebar (`WorkspaceTabsPanel.spaces.test.tsx`,
+  `tests/e2e_ui/spaces/test_space_tabs_sidebar.py`). The templates' own buttons send
   actions to the space's session the same way: Data story's **Find stories in my
   work** (before a story exists) and **Refresh data**; `web/src/spaces/templates/*.test.ts`
   drive them. Hill climber's preview shows an example with controls off; **Use
