@@ -161,8 +161,14 @@ class CaptureHandle:
                         subscription.queue.get(), min(HEARTBEAT_S, left)
                     )
                 except TimeoutError:
-                    if subscription.last is not None and time.monotonic() < ends:
-                        yield subscription.last  # a heartbeat: nothing changed
+                    # A heartbeat only while nothing is queued: an update that arrived as the
+                    # wait ran out is delivered once, from the queue.
+                    if (
+                        subscription.queue.empty()
+                        and subscription.last is not None
+                        and time.monotonic() < ends
+                    ):
+                        yield subscription.last
                     continue
                 yield update
                 if update.final:

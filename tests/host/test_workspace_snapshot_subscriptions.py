@@ -207,6 +207,31 @@ async def test_a_final_update_queued_at_the_stream_limit_arrives_unchanged(
     ]
 
 
+@pytest.mark.parametrize("final", [CapturePhase.DONE, CapturePhase.FAILED])
+async def test_a_capture_ending_as_a_heartbeat_wait_runs_out_ends_the_stream_once(
+    monkeypatch: pytest.MonkeyPatch, final: CapturePhase
+) -> None:
+    """The wait for a message ran out, then the capture ended before the reader went on."""
+    subscription = Subscription(None, None, joined=False)
+    handle = CaptureHandle(subscription)
+    subscription.put(CaptureUpdate("1", CapturePhase.QUEUED))
+    real_wait_for = asyncio.wait_for
+    waits = []
+
+    async def runs_out_as_the_capture_ends(waiting: Any, timeout: float) -> Any:
+        waits.append(timeout)
+        if len(waits) != 2:
+            return await real_wait_for(waiting, timeout)
+        waiting.close()
+        subscription.put(CaptureUpdate("1", final))
+        raise TimeoutError
+
+    monkeypatch.setattr(snapshot_subscriptions.asyncio, "wait_for", runs_out_as_the_capture_ends)
+    phases = [update.phase async for update in handle.updates()]
+
+    assert phases == [CapturePhase.QUEUED, final]
+
+
 async def test_a_caller_who_leaves_never_stops_the_capture(
     stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

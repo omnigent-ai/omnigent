@@ -550,7 +550,8 @@ class WorkingCopySnapshots:
         The running capture answers when it started from this request's index state and
         HEAD; otherwise one follow-up runs after it, which the handle follows too. With no
         capture running, one that finished under :data:`REUSE_WITHIN_S` ago answers instead,
-        and the wait after a failure is kept: after a timeout always, otherwise skipped at
+        even if its store was removed since; a listing then reads it as pending and captures
+        again. The wait after a failure is kept: after a timeout always, otherwise skipped at
         most once per :data:`RETRY_BYPASS_INTERVAL_S`. A checkout still changing after the
         rerun cap answers with its last snapshot until its wait ends.
         """
