@@ -23,6 +23,7 @@ import { factoryUpdatesSocket, type SessionUpdatesFrame } from "@/lib/sessionUpd
 import { watchTicketActivity } from "@/lib/ticketActivityUpdates";
 import { saveScrollTop } from "@/shell/useScrollRestore";
 import { LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
+import { CardStatusProvider, TicketCardStatusLine, useCardStatus } from "./FactoryTicketCardStatus";
 import { TicketLabelChips } from "./FactoryTicketLabelControls";
 import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
 import { ProjectHomePage } from "@/pages/ProjectHomePage";
@@ -920,13 +921,12 @@ describe("Factory project home gate", () => {
   ])(
     "keeps the sessions board and makes no Factory request while the flag is off: %s",
     async (entry) => {
+      vi.useFakeTimers({ shouldAdvanceTime: true });
       const recorded = serve({ owned: true, level: LEVEL_MANAGE, betaAvailable: true });
       renderHome(false, entry);
       expect(screen.getByTestId("sessions-board")).toBeVisible();
       await act(async () => {
-        await new Promise((resolve) => {
-          setTimeout(resolve, 20);
-        });
+        await vi.advanceTimersByTimeAsync(31_000);
       });
       expect(factoryRequests(recorded)).toEqual([]);
       expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
@@ -7805,6 +7805,49 @@ describe("Factory ticket inline media", () => {
   );
 });
 
+// A real provider must age status without waking stable card consumers; render cost is invisible in DOM assertions.
+it("ticks status leaves without rerendering stable card configuration", async () => {
+  vi.useFakeTimers();
+  const now = Date.now();
+  let renders = 0;
+  function CardConfiguration() {
+    const { enabled } = useCardStatus();
+    renders += 1;
+    return <span>{enabled ? "Enabled" : "Disabled"}</span>;
+  }
+  const client = new QueryClient();
+  render(
+    <QueryClientProvider client={client}>
+      <CardStatusProvider projectId={PROJECT_ID} enabled visible>
+        <CardConfiguration />
+        <TicketCardStatusLine
+          status={{
+            observed_at: now / 1000,
+            receivedAt: now,
+            wait: {
+              kind: "until",
+              until: now / 1000 + 2,
+              reason: null,
+              responders: [],
+              raised_at: null,
+            },
+            agents: [],
+            agents_total: 0,
+            agents_total_capped: false,
+          }}
+        />
+      </CardStatusProvider>
+    </QueryClientProvider>,
+  );
+  const initial = renders;
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(2000);
+  });
+  expect(screen.getByTestId("factory-card-status-text")).toHaveTextContent("Wait time reached");
+  expect(renders).toBe(initial);
+  client.clear();
+});
+
 // Crosses list hydration, status priority, shared refresh and feature gates; pure mapping checks miss stale live claims.
 it("keeps card status truthful across waits, shared refresh, outages and hidden pages", async () => {
   vi.useFakeTimers({ shouldAdvanceTime: true });
@@ -7898,6 +7941,21 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
     level: LEVEL_READ,
     betaAvailable: true,
     override: (method, path, _body, url) => {
+      if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/search`) {
+        return [
+          200,
+          {
+            data: [
+              {
+                ...ticket(),
+                title: "Search result",
+                match: { field: "title", snippet: "Search result" },
+              },
+            ],
+            next_cursor: null,
+          },
+        ];
+      }
       if (method !== "GET" || path !== `/v1/projects/${PROJECT_ID}/tickets`) return;
       if (unavailable) return [503, {}];
       if (url.searchParams.get("after") === "status-more") {
@@ -7960,7 +8018,8 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   fireEvent.click(screen.getByRole("button", { name: "Load more" }));
   await waitFor(() => expect(releasePage).toBeDefined());
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(31_000);
+    vi.advanceTimersByTime(31_000);
+    await vi.advanceTimersByTimeAsync(10);
   });
   await act(async () => {
     releasePage!();
@@ -7970,7 +8029,8 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
   const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
   fireEvent(document, new Event("visibilitychange"));
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(31_000);
+    vi.advanceTimersByTime(31_000);
+    await vi.advanceTimersByTimeAsync(10);
   });
   expect(lists()).toBe(initial);
   visibility.mockReturnValue("visible");
@@ -7978,18 +8038,67 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
     fireEvent(document, new Event("visibilitychange"));
   });
   await waitFor(() => expect(lists()).toBeGreaterThan(initial));
+  await waitFor(() => expect(client.isFetching()).toBe(0));
+  const perList = () =>
+    Object.fromEntries(
+      [
+        ...new Set(
+          recorded
+            .filter(({ path }) => path.split("?")[0] === `/v1/projects/${PROJECT_ID}/tickets`)
+            .map(({ path }) => path),
+        ),
+      ].map((path) => [path, recorded.filter((request) => request.path === path).length]),
+    );
+  const beforeBatch = perList();
+  expect(Object.keys(beforeBatch).length).toBeGreaterThan(1);
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(61_000);
+    vi.advanceTimersByTime(29_000);
   });
+  expect(perList()).toEqual(beforeBatch);
+  await act(async () => {
+    // Visibility can resume between ticks; allow the clock's one-second granularity.
+    vi.advanceTimersByTime(2000);
+    await vi.advanceTimersByTimeAsync(10);
+  });
+  await waitFor(() =>
+    expect(perList()).toEqual(
+      Object.fromEntries(Object.entries(beforeBatch).map(([path, count]) => [path, count + 1])),
+    ),
+  );
+  fireEvent.click(screen.getByRole("link", { name: "Summary" }));
+  const beforeCovered = lists();
+  await act(async () => {
+    vi.advanceTimersByTime(31_000);
+    await vi.advanceTimersByTimeAsync(10);
+  });
+  expect(lists()).toBe(beforeCovered);
+  fireEvent.click(screen.getByRole("link", { name: "Board" }));
+  await waitFor(() => expect(lists()).toBeGreaterThan(beforeCovered));
   expect(card("Running").getByTestId("factory-card-status-text")).toHaveTextContent(
     "Linked session running",
   );
   fireEvent.click(screen.getByRole("button", { name: "Files" }));
   await screen.findByRole("complementary", { name: "Files" });
   expect(screen.getByText("Running", { exact: true })).toBeVisible();
+  const beforeFiles = perList();
+  // Observe successful reads between batches, without rendering every simulated second.
+  await act(async () => {
+    vi.advanceTimersByTime(31_000);
+    await vi.advanceTimersByTimeAsync(10);
+  });
+  await act(async () => {
+    vi.advanceTimersByTime(31_000);
+    await vi.advanceTimersByTimeAsync(10);
+  });
+  for (const [path, count] of Object.entries(beforeFiles)) {
+    expect(perList()[path]).toBeGreaterThan(count);
+  }
+  expect(card("Running").getByTestId("factory-card-status-text")).toHaveTextContent(
+    "Linked session running",
+  );
   unavailable = true;
   await act(async () => {
-    await vi.advanceTimersByTimeAsync(61_000);
+    vi.advanceTimersByTime(61_000);
   });
   expect(card("Running").getByTestId("factory-card-status-text")).toHaveTextContent(
     "Session activity unknown",
@@ -8006,9 +8115,19 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
       .toHaveTextContent("Wait time reached");
   }
   expect(recorded.some(({ path }) => path.includes("/sessions/linked"))).toBe(false);
+  unavailable = false;
+  act(() => useProjectBoardSearchStore.getState().setQuery("login"));
+  await screen.findByText("Search result");
+  const searches = () => recorded.filter(({ path }) => path.includes("/tickets/search?")).length;
+  const beforeSearchTick = searches();
+  await act(async () => {
+    vi.advanceTimersByTime(31_000);
+    await vi.advanceTimersByTimeAsync(10);
+  });
+  expect(searches()).toBe(beforeSearchTick);
   cleanup();
   client.clear();
-  async function checkGate(factory: boolean) {
+  async function checkBetaGate() {
     const gated = serve({
       owned: true,
       level: LEVEL_READ,
@@ -8043,24 +8162,21 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
         ];
       },
     });
-    const gatedClient = renderHome(factory);
-    if (factory) {
-      await screen.findByText("Gated running");
-      expect(screen.getByRole("img", { name: "Needs a person" })).toBeInTheDocument();
-      expect(screen.queryByRole("img", { name: "Needs you" })).toBeNull();
-    } else await screen.findByTestId("sessions-board");
+    const gatedClient = renderHome(true);
+    await screen.findByText("Gated running");
+    expect(screen.getByRole("img", { name: "Needs a person" })).toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: "Needs you" })).toBeNull();
     expect(screen.queryByTestId("factory-card-status")).toBeNull();
     const before = factoryRequests(gated).length;
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(31_000);
+      vi.advanceTimersByTime(31_000);
+      await vi.advanceTimersByTimeAsync(10);
     });
     expect(factoryRequests(gated)).toHaveLength(before);
-    if (!factory) expect(factoryRequests(gated)).toEqual([]);
     cleanup();
     gatedClient.clear();
   }
-  await checkGate(true);
-  await checkGate(false);
+  await checkBetaGate();
 });
 
 describe("Rules contents", () => {
