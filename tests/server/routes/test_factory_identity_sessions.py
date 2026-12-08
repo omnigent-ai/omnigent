@@ -4037,6 +4037,7 @@ async def test_role_handoff_is_only_executable_after_binding(
         "native-dead-sender",
         "native-forward-failed",
         "native-writers-off",
+        "closed-drain-flags-off",
         "archive-deadline",
         "archive-flag",
     ],
@@ -4066,6 +4067,95 @@ async def test_lead_rollover_crash_and_delivery_contract(
     app = client._transport.app
     factory = app.state.factory
     store = factory.conversation_store
+    if phase == "closed-drain-flags-off":
+        # A handoff's jitter must not change ordinary closed-queue timing or off-path reads.
+        import time
+        from types import SimpleNamespace
+
+        from starlette.datastructures import Headers
+
+        from omnigent.server import startup_inputs
+        from omnigent.server.auth import LEVEL_EDIT
+        from omnigent.server.schemas import SessionEventInput
+        from omnigent.session_level_cap import (
+            FORWARDED_INPUT_CAP_LABEL,
+            FORWARDED_INPUTS_CLOSED_LABEL,
+        )
+
+        session = store.create_conversation(
+            project_id=project_id,
+            agent_id=NATIVE_AGENT_ID,
+            labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+        )
+        rollover = app.state.factory_rollover
+        assert rollover is not None
+        for flags in ("factory_lead_rollover_writes", "factory"):
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": flags})
+            with recorded_statements(engines=[sa.engine.Engine]) as statements:
+                assert not await rollover.needs_native_admission(session)
+            assert statements == []
+        all_flags = "factory,factory_forwarded_turn_caps,factory_lead_rollover_writes"
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": all_flags})
+        projected = store.get_conversation(session.id, label_keys=())
+        with recorded_statements(engines=[sa.engine.Engine]) as statements:
+            assert not await rollover.needs_native_admission(projected)
+        assert statements == []
+        monkeypatch.setattr(
+            startup_inputs, "time", SimpleNamespace(**{**vars(time), "monotonic": lambda: 1000.0})
+        )
+        for mode in ("no-rollover", "writes-off", "no-identity", "rollover"):
+            app.state.factory_rollover = None if mode == "no-rollover" else rollover
+            app.state.feature_flags = resolve_feature_flags(
+                {
+                    "OMNIGENT_FEATURES": all_flags.replace(",factory_lead_rollover_writes", "")
+                    if mode == "writes-off"
+                    else all_flags
+                }
+            )
+            inputs = startup_inputs.ManagedStartupInputs(store, None)
+            saved = await inputs.enqueue(
+                session.id,
+                SessionEventInput(**_message("Wait for the continuation")),
+                user_id=ALICE,
+                headers=Headers(),
+                first=False,
+                factory_level_cap=LEVEL_EDIT,
+            )
+            store.set_labels(
+                session.id,
+                {
+                    FORWARDED_INPUT_CAP_LABEL: json.dumps({saved.id: LEVEL_EDIT}),
+                    FORWARDED_INPUTS_CLOSED_LABEL: "a" * 32,
+                },
+            )
+
+            async def claim(context, session_id, body):
+                assert not await context.claim(store, session_id)
+                return {"queued": True, "item_id": context.input_id}
+
+            inputs.dispatch = claim
+            delays = []
+            for _ in range(8):
+                await inputs._deliver(
+                    app,
+                    session.id,
+                    store.get_item(session.id, saved.id),
+                    label_keys=() if mode == "no-identity" else None,
+                )
+                delays.append(inputs._closed_retry_wait((current_workspace_id(), session.id)))
+            expected = [1, 2, 4, 8, 16, 32, 60, 60]
+            if mode == "rollover":
+                assert delays[0] == 1
+                assert all(
+                    0.8 * cap <= delay <= cap for delay, cap in zip(delays, expected, strict=True)
+                )
+            else:
+                assert delays == expected, mode
+            assert store.get_item(session.id, saved.id).status == "in_progress"
+            await inputs.shutdown()
+            store.set_labels(session.id, {FORWARDED_INPUTS_CLOSED_LABEL: ""})
+        app.state.factory_rollover = rollover
+        return
     placement_host = None
     launched = []
     if phase not in {

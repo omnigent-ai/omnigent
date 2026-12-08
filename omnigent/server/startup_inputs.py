@@ -413,7 +413,8 @@ class ManagedStartupInputs:
         self.session_access: ProjectSessionAccess | None = None
         # Sessions whose capped input waited on a continuation's closure: when to try
         # again and the current back-off, doubling up to a minute.
-        self._closed_retries: dict[tuple[int, str], tuple[float, int]] = {}
+        self._closed_retries: dict[tuple[int, str], tuple[float, float]] = {}
+        self._rollover_closed_attempts: dict[tuple[int, str], int] = {}
 
     async def enqueue(
         self,
@@ -1266,6 +1267,7 @@ class ManagedStartupInputs:
             return
         self._deliveries[key] = task
         context: StartupInputContext | None = None
+        conv: Conversation | None = None
         sent = False
         dispatch_id = uuid4().hex
         try:
@@ -1416,12 +1418,24 @@ class ManagedStartupInputs:
         finally:
             self._deliveries.pop(key, None)
             if context is not None and context.deferred:
-                _, previous = self._closed_retries.get(key, (0.0, 0))
-                attempts = previous + 1
-                backoff = retry_delay(attempts, base_seconds=1.0, max_seconds=60.0)
-                self._closed_retries[key] = (time.monotonic() + backoff, attempts)
+                _, previous = self._closed_retries.get(key, (0.0, 0.0))
+                backoff = min(max(previous * 2, 1.0), 60.0)
+                delay = backoff
+                rollover = getattr(app.state, "factory_rollover", None)
+                if (
+                    rollover is not None
+                    and conv is not None
+                    and await rollover.needs_native_admission(conv)
+                ):
+                    attempts = self._rollover_closed_attempts.get(key, 0) + 1
+                    self._rollover_closed_attempts[key] = attempts
+                    delay = retry_delay(attempts, base_seconds=1.0, max_seconds=60.0)
+                else:
+                    self._rollover_closed_attempts.pop(key, None)
+                self._closed_retries[key] = (time.monotonic() + delay, backoff)
             else:
                 self._closed_retries.pop(key, None)
+                self._rollover_closed_attempts.pop(key, None)
 
     def _closed_retry_wait(self, key: tuple[int, str]) -> float:
         """Seconds before retrying a queue closed by a continuation or Lead handoff."""
