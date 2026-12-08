@@ -246,7 +246,9 @@ export function SetupProposalDialog({
               })}
             </ul>
             <p className="text-xs text-muted-foreground">
-              The Lead has been told what was applied. New roles appear in the Team panel.
+              {proposal.proposed_by.session_id !== null &&
+                "The Lead has been told what was applied. "}
+              New roles appear in the Team panel.
             </p>
           </section>
         ) : (

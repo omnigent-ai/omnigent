@@ -129,6 +129,8 @@ describe("the Lead's proposed setup", () => {
     const results = await within(dialog).findByTestId("setup-apply-results");
     expect(results).toHaveTextContent("Backend EngineerDone");
     expect(results).toHaveTextContent("ReviewerFailed: An identity named Reviewer already exists");
+    // The Lead proposed it, so it hears the outcome.
+    expect(dialog).toHaveTextContent("The Lead has been told what was applied.");
     expect(within(dialog).queryByRole("button", { name: "Apply" })).toBeNull();
   });
 

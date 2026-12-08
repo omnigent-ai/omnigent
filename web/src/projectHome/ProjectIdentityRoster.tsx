@@ -28,7 +28,7 @@ import { personaPanelPath, withoutProjectTool } from "./projectHomeNavigation";
 import { usePendingIdentityProposals } from "./IdentityProposalCards";
 import { ProjectTeamDialog } from "./ProjectTeamDialog";
 import { SetupProposalBanner, useOwnersPendingSetup } from "./SetupProposalReview";
-import { TeamSetupCard } from "./TeamSetupPrompt";
+import { TeamImportDialog, TeamSetupCard, useTeamImport } from "./TeamSetupPrompt";
 import { projectIdentitiesKey, useProjectIdentities } from "./useProjectIdentities";
 
 /** Personas shown in the header; the rest open from a "+N" menu so the bar never overflows. */
@@ -76,6 +76,7 @@ export function ProjectIdentityRoster({
   const [editing, setEditing] = useState(false);
   const identities = useProjectIdentities(projectId);
   const pendingSetup = useOwnersPendingSetup(projectId);
+  const teamImport = useTeamImport();
   // Persona proposals and a pending setup both wait on the owner.
   const proposed = usePendingIdentityProposals(projectId) + (pendingSetup ? 1 : 0);
   const open = useMutation({
@@ -185,11 +186,12 @@ export function ProjectIdentityRoster({
           (leadPath === undefined ? (
             <ProjectPanelMessage>No agents yet. Use Edit team to add one.</ProjectPanelMessage>
           ) : (
-            !pendingSetup && <TeamSetupCard projectId={projectId} />
+            !pendingSetup && <TeamSetupCard projectId={projectId} onImport={teamImport.open} />
           ))}
         {open.error && (
           <ProjectPanelMessage error>Could not open: {open.error.message}</ProjectPanelMessage>
         )}
+        <TeamImportDialog projectId={projectId} teamImport={teamImport} />
         {editing && (
           <ProjectTeamDialog
             projectId={projectId}

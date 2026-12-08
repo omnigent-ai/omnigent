@@ -5,8 +5,10 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
+import type * as Conversations from "@/hooks/useConversations";
 import type * as ProjectsApi from "@/lib/projectsApi";
-import type { ProjectIdentity } from "@/lib/projectsApi";
+import type { ProjectIdentity, SetupProposal } from "@/lib/projectsApi";
+import type * as TicketsApi from "@/lib/projectTicketsApi";
 import type * as SessionsApi from "@/lib/sessionsApi";
 import { sendUserMessage } from "@/lib/sessionsApi";
 import { ProjectIdentityRoster, VISIBLE_ROSTER_LIMIT } from "./ProjectIdentityRoster";
@@ -28,6 +30,21 @@ const identities: ProjectIdentity[] = names.map((name, index) => ({
 
 const project = vi.hoisted(() => ({
   record: { id: "p1", name: "P", main_session_id: "lead-session" } as Record<string, unknown>,
+  setup: null as SetupProposal | null,
+}));
+const copied = vi.hoisted(() => ({
+  name: "Backend Engineer",
+  summary: "You own the export API.",
+  instructions: "You own the export API.",
+  scope: null,
+}));
+vi.mock("@/hooks/useConversations", async (importOriginal) => ({
+  ...(await importOriginal<typeof Conversations>()),
+  useProjects: () => ({ data: [{ id: "src", name: "Billing" }] }),
+}));
+vi.mock("@/lib/projectTicketsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof TicketsApi>()),
+  getTicketStages: vi.fn(async () => ({ stages: [], occupied_stage_ids: [] })),
 }));
 vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () => ({ project_setup_proposals: true }),
@@ -37,6 +54,41 @@ vi.mock("@/lib/projectsApi", async (importOriginal) => ({
   openProjectIdentitySession: vi.fn(async () => ({ session_id: "s-reviewer" })),
   getProject: vi.fn(async () => project.record),
   listIdentityProposals: vi.fn(async () => []),
+  getSetupProposal: vi.fn(async () => project.setup),
+  getTeamPack: vi.fn(async () => ({
+    source: { project_id: "src", name: "Billing" },
+    roles: [copied],
+    stages: null,
+    mandate: null,
+    description: null,
+  })),
+  listProjectShares: vi.fn(async () => ({ owner_user_id: "owner", data: [] })),
+  importSetupProposal: vi.fn(async () => {
+    project.setup = {
+      id: "setup-1",
+      reason: "Copied from Billing",
+      roles: [copied],
+      description: null,
+      mandate: null,
+      stages: null,
+      stale: [],
+      created_at: 0,
+      // The owner made it, so no session proposed it.
+      proposed_by: { user_id: "owner", session_id: null },
+    };
+    return { ...project.setup, skipped_roles: [] };
+  }),
+  applySetupProposal: vi.fn(async () => {
+    // Applying consumes the proposal and hires the role, as the real route does.
+    project.setup = null;
+    roster.only = [...(roster.only ?? []), { ...identities[0], id: "be", name: copied.name }];
+    return {
+      id: "setup-1",
+      applied: 1,
+      failed: 0,
+      results: [{ item: "role", name: copied.name, status: "applied" }],
+    };
+  }),
 }));
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsApi>()),
@@ -159,12 +211,13 @@ describe("ProjectIdentityRoster with only the Lead", () => {
   afterEach(() => {
     roster.only = null;
     project.record = { id: "p1", name: "P", main_session_id: "lead-session" };
+    project.setup = null;
   });
 
-  function renderPanel() {
+  function renderPanel(entry = "/projects/p1?tickets=a&panel=team") {
     render(
       <QueryClientProvider client={new QueryClient()}>
-        <MemoryRouter initialEntries={["/projects/p1?tickets=a&panel=team"]}>
+        <MemoryRouter initialEntries={[entry]}>
           <TooltipProvider>
             <ProjectPanelLayout title="Agent team" onClose={() => {}}>
               <ProjectIdentityRoster
@@ -218,6 +271,33 @@ describe("ProjectIdentityRoster with only the Lead", () => {
     await waitFor(() =>
       expect(screen.getByTestId("location").textContent).toBe("/projects/p1?panel=team"),
     );
+  });
+
+  it("keeps a copy's review open while it replaces the setup card and hires its roles", async () => {
+    roster.only = [lead];
+    renderPanel("/projects/p1?panel=team&importTeam=1");
+    fireEvent.change(await screen.findByRole("combobox", { name: "Project" }), {
+      target: { value: "src" },
+    });
+    fireEvent.click(await screen.findByRole("radio", { name: /Copy as is/ }));
+    fireEvent.click(screen.getByRole("button", { name: "Review the copy" }));
+    // The pending copy swaps the setup card for the banner; its review stays open.
+    await screen.findByTestId("setup-proposal-banner");
+    expect(screen.queryByTestId("team-setup-card")).toBeNull();
+    const review = screen.getByTestId("setup-proposal-dialog");
+    expect(review).toHaveTextContent("Copied from Billing");
+    fireEvent.click(within(review).getByRole("button", { name: "Apply" }));
+    // Hiring the role leaves the card's branch too; the results stay, and no one was told.
+    const results = await screen.findByTestId("setup-apply-results");
+    expect(results).toHaveTextContent("Backend EngineerDone");
+    // The open dialog hides the panel behind it from role queries.
+    expect(
+      await screen.findByRole("button", { name: "Talk to Backend Engineer", hidden: true }),
+    ).toBeInTheDocument();
+    expect(screen.getByTestId("setup-proposal-dialog")).toHaveTextContent(
+      "New roles appear in the Team panel.",
+    );
+    expect(screen.getByTestId("setup-proposal-dialog")).not.toHaveTextContent("has been told");
   });
 
   it("leaves the setup to the owner", async () => {
