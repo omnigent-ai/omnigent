@@ -1310,10 +1310,32 @@ def _mcp_tool_server(tool_name: str, server_names: Collection[str]) -> str | Non
     return max(owners, key=lambda name: len(_mcp_tool_prefix(name)), default=None)
 
 
+def _tool_result_text(content: object) -> str:
+    """A tool result's text as the CLI reported it, with no JSON in it decoded.
+
+    The refusal check reads this, as the CLI's failure hook does: a tool's JSON quoting
+    an HTTP 403 is the tool's own error, not the MCP client's.
+    """
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        return "\n".join(
+            block["text"]
+            for block in content
+            if isinstance(block, dict)
+            and block.get("type") == "text"
+            and isinstance(block.get("text"), str)
+        )
+    return ""
+
+
 def _note_mcp_tool_outcome(
     state: _ClaudeClientState | None, tool_name: str, is_error: bool, error: str
 ) -> None:
-    """Record a CLI MCP server's 403 refusal or clear it on success; ignore other failures."""
+    """Record a CLI MCP server's 403 refusal or clear it on success; ignore other failures.
+
+    *error* is the result's original text (:func:`_tool_result_text`).
+    """
     if state is None:
         return
     server = _mcp_tool_server(tool_name, state.mcp_server_names)
@@ -5033,7 +5055,10 @@ class ClaudeSDKExecutor(Executor):
                                         status = ToolCallStatus.ERROR
                                         error = "tool error"
                                     _note_mcp_tool_outcome(
-                                        client_state, tool_name, bool(result_block.is_error), error
+                                        client_state,
+                                        tool_name,
+                                        bool(result_block.is_error),
+                                        _tool_result_text(result_block.content),
                                     )
                                     yield ToolCallComplete(
                                         name=tool_name,

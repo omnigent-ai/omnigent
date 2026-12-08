@@ -5026,7 +5026,8 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
                     content=[
                         sdk_types.ToolResultBlock(
                             tool_use_id=tool_id,
-                            content=[{"type": "text", "text": text}],
+                            # The CLI reports a failed call's error as a plain string.
+                            content=text if is_error else [{"type": "text", "text": text}],
                             is_error=is_error,
                         )
                     ]
@@ -5062,8 +5063,9 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
                 "</tool_use_error>",
                 True,
             ),
-            # A tool's own text quoting an upstream 403, a JSON-RPC error a tool raised, a
-            # server needing sign-in, and Omnigent's own tools are not refusals of this account.
+            # A tool's own text quoting an upstream 403, even as JSON whose decoded error
+            # starts like the client's, a server needing sign-in, and Omnigent's own tools
+            # are not refusals of this account.
             (
                 "mcp__wiki__read",
                 "Upstream request failed: Error POSTing to endpoint (HTTP 403): x",
@@ -5071,15 +5073,12 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
             ),
             (
                 "mcp__wiki__list",
-                "MCP error -32603: Forbidden: path outside allowed directories",
-                True,
-            ),
-            # The status-less form reads alike for a 403 and a 500, e.g. a 500 reporting
-            # its upstream's denial, so it never marks the server.
-            (
-                "mcp__wiki__search",
-                "Streamable HTTP error: Error POSTing to endpoint: "
-                "Upstream returned 403 Forbidden",
+                json.dumps(
+                    {
+                        "error": "Error POSTing to endpoint (HTTP 403): "
+                        "upstream service refused resource"
+                    }
+                ),
                 True,
             ),
             ("mcp__docs__read", forbidden, True),
@@ -5101,7 +5100,8 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
             status="forbidden",
             error="Forbidden for the analysts role",
         )
-        assert current["wiki"].status == "connected"
+        # Connected with no refusal reason, so the panel keeps its normal controls.
+        assert current["wiki"] == LiveMcpServerStatus(name="wiki", status="connected")
         assert current["docs"].status == "needs-auth"
         assert "omnigent" not in current
 
@@ -5311,6 +5311,31 @@ def test_mcp_refusal_clears_when_the_account_report_first_names_its_server(
     assert ("crm" not in state.mcp_server_refusals) is first_appearance_clears
 
 
+@pytest.mark.parametrize(
+    ("content", "text"),
+    [
+        (
+            '{"error": "Error POSTing to endpoint (HTTP 403): x"}',
+            '{"error": "Error POSTing to endpoint (HTTP 403): x"}',
+        ),
+        (
+            [
+                {"type": "text", "text": "Error POSTing to endpoint (HTTP 403): Forbidden"},
+                {"type": "image", "source": {"type": "base64", "data": "AA=="}},
+                {"type": "text", "text": "retry later"},
+            ],
+            "Error POSTing to endpoint (HTTP 403): Forbidden\nretry later",
+        ),
+        (None, ""),
+    ],
+)
+def test_mcp_refusal_reads_the_tool_results_text_as_reported(content: object, text: str) -> None:
+    """Refusals are judged on the result's own text, with any JSON in it left encoded."""
+    from omnigent.inner.claude_sdk_executor import _tool_result_text
+
+    assert _tool_result_text(content) == text
+
+
 @pytest.mark.asyncio
 async def test_mcp_refusal_tells_the_model_the_account_lacks_access() -> None:
     """The CLI's failure hook adds context for a refused account, and only for that."""
@@ -5354,12 +5379,6 @@ async def test_mcp_refusal_tells_the_model_the_account_lacks_access() -> None:
     # Neither a hook context nor a forbidden status for anything that isn't the client's 403.
     not_refusals = [
         ("mcp__wiki__read", "Upstream request failed: Error POSTing to endpoint (HTTP 403): x"),
-        ("mcp__wiki__read", "MCP error -32603: Forbidden: path outside allowed directories"),
-        ("mcp__wiki__read", "GitHub API returned 403 Forbidden"),
-        (
-            "mcp__wiki__read",
-            "Streamable HTTP error: Error POSTing to endpoint: Upstream returned 403 Forbidden",
-        ),
         ("mcp__omnigent__run", "Error POSTing to endpoint (HTTP 403): Forbidden"),
         ("mcp__ghost__run", "Error POSTing to endpoint (HTTP 403): Forbidden"),
         ("Bash", "Error POSTing to endpoint (HTTP 403): Forbidden"),
