@@ -347,7 +347,8 @@ def public_event_payload(event: TicketEvent) -> dict[str, Any]:
     return {
         key: value
         for key, value in event.payload.items()
-        if key not in (
+        if key
+        not in (
             HANDOFF_PAYLOAD_KEY,
             BATCH_PAYLOAD_KEY,
             EXTERNAL_CREATE_KEY,
