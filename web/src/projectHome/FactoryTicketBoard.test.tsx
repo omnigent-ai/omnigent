@@ -4730,6 +4730,45 @@ describe("Factory project tools", () => {
     expect(readPanelSizePreference("factoryProjectToolPanelWidthPx")).toBe(320);
   });
 
+  it("drags the ticket's edge beside Team without a jump, and saves the width it tracks", async () => {
+    vi.stubGlobal("omnigentDesktop", { kind: "electron" });
+    // The row ends at the rail, and Team fills its right edge. The board and ticket end where
+    // Team begins, so only the ticket's own container leaves Team out.
+    const ROW_WIDTH_PX = 1600;
+    const TOOL_WIDTH_PX = 448;
+    const rightEdge = (element: HTMLElement) => {
+      if (element.querySelector('[role="tabpanel"][aria-label="Team"]')) return ROW_WIDTH_PX;
+      return element.querySelector('[aria-label="Ticket"]') ? ROW_WIDTH_PX - TOOL_WIDTH_PX : 0;
+    };
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return rightEdge(this);
+    });
+    vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return { left: 0, right: rightEdge(this) } as DOMRect;
+    });
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&tool=team`);
+    const ticketPanel = await screen.findByRole("complementary", { name: "Ticket" });
+    const team = await screen.findByRole("tabpanel", { name: "Team" });
+    const ticketEdge = screen.getByRole("separator", { name: "Resize ticket panel" });
+    const toolEdge = screen.getByRole("separator", { name: "Resize project tools panel" });
+    expect(toolEdge).toHaveAttribute("aria-valuenow", String(TOOL_WIDTH_PX));
+    const ticketWidth = Number(ticketEdge.getAttribute("aria-valuenow"));
+    const ticketLeft = ROW_WIDTH_PX - TOOL_WIDTH_PX - ticketWidth;
+    fireEvent.pointerDown(ticketEdge, { button: 0, pointerId: 1, clientX: ticketLeft });
+    fireEvent.pointerMove(document, { pointerId: 1, buttons: 1, clientX: ticketLeft - 20 });
+    expect(ticketEdge).toHaveAttribute("aria-valuenow", String(ticketWidth + 20));
+    expect(ticketPanel).toHaveStyle({ width: `${ticketWidth + 20}px` });
+    fireEvent.pointerUp(document, { pointerId: 1, clientX: ticketLeft - 20 });
+    expect(readPanelSizePreference("factoryTicketPanelWidthPx")).toBe(ticketWidth + 20);
+    expect(toolEdge).toHaveAttribute("aria-valuenow", String(TOOL_WIDTH_PX));
+    expect(team).toHaveStyle({ width: `${TOOL_WIDTH_PX}px` });
+  });
+
   it("lists the Lead and active roles, links each to its session, and opens the Team dialog from Edit team", async () => {
     serve({
       owned: true,
@@ -4802,9 +4841,40 @@ describe("Factory project tools", () => {
     try {
       // A Manager also has Share in the menu, which opening a tool must not open.
       serve({ owned: true, level: LEVEL_MANAGE, override: serveRoster() });
-      renderHome(true, undefined, { factoryAvailable: true });
+      renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&chat=lead-1`, {
+        factoryAvailable: true,
+      });
       const board = await screen.findByTestId("factory-ticket-board");
+      expect(await screen.findByTestId("project-session-panel")).toHaveTextContent(
+        "Chat with lead-1",
+      );
       expect(screen.queryByRole("tablist", { name: "Project tools" })).toBeNull();
+
+      // Team covers the ticket and its chat, so Escape closes Team and leaves both open.
+      openProjectMenu();
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Team" }));
+      const coveringTeam = await screen.findByRole("tabpanel", { name: "Team" });
+      const teamHeading = within(coveringTeam).getByRole("heading", { name: "Team" });
+      await waitFor(() => expect(teamHeading).toHaveFocus());
+      fireEvent.keyDown(teamHeading, { key: "Escape" });
+      expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Project actions for Payments" })).toHaveFocus();
+      expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+      expect(screen.getByTestId("location")).toHaveTextContent("chat=lead-1");
+      expect(screen.getByTestId("project-session-panel")).toHaveTextContent("Chat with lead-1");
+
+      // Closing the chat, then going back to the board, returns the board for the tools below.
+      fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
+      fireEvent.click(screen.getByRole("link", { name: "Back to board" }));
+      await waitFor(() => expect(screen.queryByTestId("factory-ticket-panel")).toBeNull());
+      expect(board.closest("[hidden]")).toBeNull();
+
+      board.scrollLeft = 96;
+      await within(board).findByRole("link", { name: /Fix the login redirect/ });
+      const laneScroller = screen.getByTestId("factory-lane-open").lastElementChild!;
+      fireEvent.pointerDown(laneScroller);
+      laneScroller.scrollTop = 148;
+      fireEvent.scroll(laneScroller);
 
       openProjectMenu();
       fireEvent.click(await screen.findByRole("menuitem", { name: "Files" }));
@@ -4813,9 +4883,15 @@ describe("Factory project tools", () => {
       expect(screen.getByTestId("location")).toHaveTextContent("tool=files");
       expect(screen.getByTestId("factory-ticket-board")).toBe(board);
       expect(board.closest("[hidden]")).not.toBeNull();
+      // A hidden board loses its scroll position, as it does in a browser.
+      laneScroller.scrollTop = 0;
+      fireEvent.scroll(laneScroller);
       fireEvent.click(within(files).getByRole("button", { name: "Close files" }));
       expect(screen.queryByRole("tabpanel", { name: "Files" })).toBeNull();
       expect(board.closest("[hidden]")).toBeNull();
+      expect(board.scrollLeft).toBe(96);
+      expect(screen.getByTestId("factory-lane-open").lastElementChild).toBe(laneScroller);
+      expect(laneScroller.scrollTop).toBe(148);
       // With no rail tab, focus returns to the project menu.
       expect(screen.getByRole("button", { name: "Project actions for Payments" })).toHaveFocus();
 

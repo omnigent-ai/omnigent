@@ -38,11 +38,12 @@ export function availableProjectTool(value: string | null): FactoryProjectToolId
 }
 
 /**
- * The board, its ticket panel and the open tool's panel in one row, with the tab rail at the
- * right edge. The rail's width sits outside the row the ticket panel measures.
+ * The board and ticket panel, with the open tool's panel beside them and the tab rail at the
+ * right edge. Each panel's width is bounded by the container it measures.
  */
 export function FactoryProjectToolsRail({
   children,
+  boardAndTicketRef,
   innerRef,
   tabsRef,
   selectedTool,
@@ -51,7 +52,9 @@ export function FactoryProjectToolsRail({
   renderTool,
 }: {
   children: ReactNode;
-  /** The row the board, ticket and tool panel share; a panel's width is bounded by it. */
+  /** The wrapper around the board and ticket panel, which bounds the ticket's width. */
+  boardAndTicketRef: RefObject<HTMLDivElement | null>;
+  /** The row holding the board, ticket and tool panel, which bounds the tool's width. */
   innerRef: RefObject<HTMLDivElement | null>;
   tabsRef: RefObject<HTMLDivElement | null>;
   /** The tool whose panel shows, or null. */
@@ -169,7 +172,9 @@ export function FactoryProjectToolsRail({
   return (
     <div className="flex min-h-0 min-w-0 flex-1">
       <div ref={innerRef} className="flex min-h-0 min-w-0 flex-1">
-        {children}
+        <div ref={boardAndTicketRef} className="flex min-h-0 min-w-0 flex-1">
+          {children}
+        </div>
         {panel}
       </div>
       {tabs}

@@ -75,7 +75,6 @@ import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel } from "./FactoryTeamPanel";
 import {
-  FACTORY_PROJECT_TOOL_MIN_WIDTH_PX,
   FactoryProjectToolsRail,
   availableProjectTool,
   type FactoryProjectToolId,
@@ -228,6 +227,7 @@ function FactoryProjectHome({
   if (expansion.ticketId !== ticketId) setExpansion({ ticketId, expanded: false });
   const expanded = expansion.ticketId === ticketId && expansion.expanded;
   const splitRef = useRef<HTMLDivElement>(null);
+  const boardAndTicketRef = useRef<HTMLDivElement>(null);
   const composerOpen = Boolean(composer);
   // Files hides behind an open ticket or the composer. Its tool stays in the URL, so it
   // returns once they close.
@@ -246,10 +246,8 @@ function FactoryProjectHome({
     360,
     "factoryTicketPanelWidthPx",
     {
-      containerRef: splitRef,
-      // A Team panel beside the ticket takes its minimum width from the board's room.
-      minSiblingWidthPx:
-        320 + (selectedTool !== null && !phone ? FACTORY_PROJECT_TOOL_MIN_WIDTH_PX : 0),
+      containerRef: boardAndTicketRef,
+      minSiblingWidthPx: 320,
       maxWidthPx: 960,
       defaultWidthPx: 448,
       label: "Resize ticket panel",
@@ -409,7 +407,8 @@ function FactoryProjectHome({
     if (ticketId === null && selectedTool === null) return;
     function closeOnEscape(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented || isKeyOwningOverlayOpen()) return;
-      if (ticketId === null) {
+      // A phone's tool covers the ticket and its chat, so Escape closes the tool first.
+      if (ticketId === null || (phone && selectedTool !== null)) {
         if (!(event.target instanceof HTMLElement && isTextEntry(event.target))) {
           event.preventDefault();
           closeTool();
@@ -456,6 +455,7 @@ function FactoryProjectHome({
   const level = settings.data.permission_level;
   return (
     <FactoryProjectToolsRail
+      boardAndTicketRef={boardAndTicketRef}
       innerRef={splitRef}
       tabsRef={toolTabs}
       selectedTool={selectedTool}
