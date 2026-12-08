@@ -36,7 +36,6 @@ import logging
 import os
 import platform
 import re
-import shutil
 import sys
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
@@ -51,6 +50,7 @@ from omnigent.host.chrome_browser_host import (
     ChromeBrowserMode,
     find_chrome_binary,
     terminate_process_tree,
+    wipe_profile,
 )
 from omnigent.runner.chrome_browser import (
     CdpConnection,
@@ -900,18 +900,7 @@ class ChromeProfileSetup:
                 _logger.warning("Could not report Chrome browser setup %s", setup_id)
 
     def _wipe_profile(self) -> None:
-        profile_dir = self._chrome.profile_dir
-        if profile_dir.exists():
-            shutil.rmtree(profile_dir)
-        profile_dir.mkdir(parents=True, exist_ok=True)
-        os.chmod(profile_dir, 0o700)
-
-        def change(state: ChromeBrowserState) -> None:
-            port = state.port
-            for field_name, value in ChromeBrowserState(port=port):
-                setattr(state, field_name, value)
-
-        update_state(self._chrome.state_file, change)
+        wipe_profile(self._chrome.profile_dir, self._chrome.state_file)
 
 
 _TIMED_OUT: Final[object] = object()

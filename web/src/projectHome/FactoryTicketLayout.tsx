@@ -34,7 +34,7 @@ export function FactoryTicketLayout({
   expanded: boolean;
   onExpandedChange: (expanded: boolean) => void;
   onClose: () => void;
-  properties?: ReactNode;
+  properties?: ReactNode | ((twoColumns: boolean) => ReactNode);
   /** Stable ticket identity for restoring its reading position after closing. */
   scrollKey?: string;
   /** Explicit activity navigation takes precedence over a saved reading position. */
@@ -165,7 +165,7 @@ export function FactoryTicketLayout({
                   : "",
               )}
             >
-              {properties}
+              {typeof properties === "function" ? properties(twoColumns) : properties}
             </div>
             <div
               className={cn(

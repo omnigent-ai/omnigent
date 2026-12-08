@@ -34,6 +34,8 @@ import {
   useProjectFolderPageSize,
 } from "@/lib/projectFolderPaginationPreferences";
 import { useSessionRowQuickActions } from "@/lib/sessionRowQuickActionsPreferences";
+import { FactoryAvatar } from "@/projectHome/FactoryAvatar";
+import { useFactorySessionRole } from "@/projectHome/useFactorySessionRole";
 import { offersAnyHarness, useCuratedOutHarnesses } from "@/hooks/useCuratedOutHarnesses";
 import { useInertRef } from "@/hooks/useInertRef";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
@@ -7040,6 +7042,11 @@ function ConversationRowImpl({
   const trailingLayout =
     TRAILING_SLOT_LAYOUT[trailingSlotKind(sessionState, hasSessionIndicator, showUpdated)];
   const showHarness = show.includes("harness");
+  const factoryRole = useFactorySessionRole({
+    sessionId: conversation.id,
+    projectId: conversation.project_id,
+    labels: conversation.labels,
+  });
   // A row in its own project's folder already sits under that name; pins, other
   // groupings and runs placed in the automation folder don't.
   const enclosingFolder = useContext(EnclosingProjectFolderContext);
@@ -7305,7 +7312,7 @@ function ConversationRowImpl({
           "relative flex text-left text-foreground transition-colors",
           // With the harness icon the row takes a project row's shape: a leading
           // icon centered against the title and meta column.
-          showHarness ? "items-center" : "flex-col justify-center",
+          showHarness || factoryRole ? "items-center" : "flex-col justify-center",
           SIDEBAR_HOVER_HIGHLIGHT,
           // Full width (not 100%+1rem) so the highlight stays inset from the
           // right edge, aligning with the project/folder rows above.
@@ -7367,14 +7374,22 @@ function ConversationRowImpl({
         }}
         title={isMobile ? (conversation.title ?? conversation.id) : undefined}
       >
-        {showHarness ? (
+        {showHarness || factoryRole ? (
           <>
             <span className="flex size-4 shrink-0 items-center justify-center">
-              <SessionHarnessIcon
-                conversation={conversation}
-                testId="session-row-harness"
-                withFallback
-              />
+              {factoryRole ? (
+                <FactoryAvatar
+                  name={factoryRole.name}
+                  colorKey={factoryRole.id}
+                  className="data-[size=sm]:size-4 [&_[data-slot=avatar-fallback]]:text-[0.5625rem]"
+                />
+              ) : (
+                <SessionHarnessIcon
+                  conversation={conversation}
+                  testId="session-row-harness"
+                  withFallback
+                />
+              )}
             </span>
             <div className="flex min-w-0 flex-1 flex-col justify-center gap-2">{rowText}</div>
           </>

@@ -10424,6 +10424,28 @@ def _host_stop_command(explicit_server: str | None) -> str:
     return f"{cli_invocation()} host stop --server {stop_target}"
 
 
+def _reset_chrome_browser_command() -> None:
+    """Delete the host-owned Chrome's profile for ``omnigent host --reset-chrome-browser``."""
+    from omnigent.cli_diagnostics import SUPPRESS_RECOVERY_HINT_ATTR
+    from omnigent.host.chrome_browser_host import (
+        ChromeBrowserInUseError,
+        reset_chrome_browser_profile,
+    )
+    from omnigent.process_logging import data_dir
+
+    try:
+        reset = reset_chrome_browser_profile(data_dir())
+    except ChromeBrowserInUseError as exc:
+        # The refusal names its own fix; the stale-host hint would mislead.
+        refusal = click.ClickException(str(exc))
+        setattr(refusal, SUPPRESS_RECOVERY_HINT_ATTR, True)
+        raise refusal from exc
+    if reset:
+        click.echo("Signed the Chrome browser out: its profile was deleted.")
+    else:
+        click.echo("This host has no Chrome browser profile to reset.")
+
+
 @cli.group("host", cls=_HostGroup, invoke_without_command=True)
 @click.option("--server", default=None, help="Remote omnigent server URL.")
 @click.option(
@@ -10474,6 +10496,16 @@ def _host_stop_command(explicit_server: str | None) -> str:
         "which also covers background and desktop-started hosts."
     ),
 )
+@click.option(
+    "--reset-chrome-browser",
+    "reset_chrome_browser",
+    is_flag=True,
+    default=False,
+    help=(
+        "Sign the host-owned Chrome out by deleting its profile, then exit. Stop the "
+        "host first; a running host resets from the Chrome browser tab's menu."
+    ),
+)
 @click.pass_context
 def host(
     ctx: click.Context,
@@ -10483,6 +10515,7 @@ def host(
     open_in_desktop: bool,
     non_interactive: bool,
     chrome_browser: bool,
+    reset_chrome_browser: bool,
 ) -> None:
     """
     Register this machine as a host with a server.
@@ -10525,10 +10558,26 @@ def host(
         hint instead.
     :param chrome_browser: When ``True``, this foreground host runs its own
         Chrome for the Chrome browser tab.
+    :param reset_chrome_browser: When ``True``, delete the host-owned Chrome's
+        profile and exit without starting a host.
     """
     ctx.ensure_object(dict)
     ctx.obj["server"] = server
     ctx.obj["non_interactive"] = non_interactive
+    if reset_chrome_browser:
+        other_options = [
+            name
+            for name in ctx.params
+            if name != "reset_chrome_browser"
+            and ctx.get_parameter_source(name) is click.core.ParameterSource.COMMANDLINE
+        ]
+        if other_options or ctx.invoked_subcommand is not None:
+            raise click.UsageError(
+                "--reset-chrome-browser only resets this machine's Chrome browser profile; "
+                "run it on its own, without other options or a subcommand."
+            )
+        _reset_chrome_browser_command()
+        return
     if ctx.invoked_subcommand is not None:
         return
     # Kept before the config fallback below: `--background` echoes a `host

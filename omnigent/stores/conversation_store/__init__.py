@@ -1815,7 +1815,7 @@ class ConversationStore(ABC):
     def add_new_sibling(
         self, source_id: str, session_id: str, *, user_id: str | None, move_existing: bool = False
     ) -> None:
-        """Assign a freshly created session to its source's family before launch."""
+        """Join the source's family, detaching its oldest archived workers if full."""
         raise NotImplementedError
 
     def set_session_nest(

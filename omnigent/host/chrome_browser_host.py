@@ -230,6 +230,91 @@ def _log_tail(log_file: Path) -> str:
     return f"\n{tail}" if tail else ""
 
 
+def wipe_profile(profile_dir: Path, state_file: Path) -> None:
+    """Delete the profile and every recorded state except the port.
+
+    Call only while no Chrome runs on *profile_dir*.
+    """
+    if profile_dir.exists():
+        shutil.rmtree(profile_dir)
+    profile_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(profile_dir, 0o700)
+
+    def keep_port(state: ChromeBrowserState) -> None:
+        port = state.port
+        for field_name, value in ChromeBrowserState(port=port):
+            setattr(state, field_name, value)
+
+    update_state(state_file, keep_port)
+
+
+class ChromeBrowserInUseError(RuntimeError):
+    """A host or its Chrome is running on this data folder, so it can't be reset offline."""
+
+
+def _live_host_pid(data_dir: Path) -> int | None:
+    """The pid of a live host using *data_dir*, from its daemon records."""
+    from omnigent.host.daemon_lifecycle import read_daemon_records, record_owner_is_live
+
+    for record in read_daemon_records(data_dir):
+        if record_owner_is_live(record, base_dir=data_dir):
+            return record.pid
+    return None
+
+
+def reset_chrome_browser_profile(data_dir: Path) -> bool:
+    """
+    Sign host-owned Chrome out by deleting its profile, while the host is stopped.
+
+    A running host resets from the Chrome browser tab instead, because it must
+    stop and relaunch its Chrome around the reset.
+
+    :param data_dir: The host's data folder, e.g. ``~/.omnigent``.
+    :returns: ``False`` when there is no profile or state to reset.
+    :raises ChromeBrowserInUseError: A host, or a Chrome on the profile, is running.
+    """
+    # Resolved like the host's, so a leftover Chrome's --user-data-dir matches.
+    data_dir = data_dir.expanduser().resolve()
+    root = chrome_browser_dir(data_dir)
+    profile_dir = root / "profile"
+    state_file = state_file_path(data_dir)
+    if not profile_dir.exists() and not state_file.exists():
+        return False
+    host_pid = _live_host_pid(data_dir)
+    if host_pid is not None:
+        raise ChromeBrowserInUseError(
+            f"A host is running (pid {host_pid}). Stop it first, or use Reset browser in "
+            "the Chrome browser tab."
+        )
+    for pid in {_read_pid(root / "chrome.pid"), _lock_pid(profile_dir)}:
+        if pid is None:
+            continue
+        try:
+            running = _owns_profile(psutil.Process(pid), profile_dir)
+        except psutil.Error:
+            running = False
+        if running:
+            raise ChromeBrowserInUseError(
+                f"The host's Chrome is running (pid {pid}). Stop the host first, or use "
+                "Reset browser in the Chrome browser tab."
+            )
+    # Hold the host's profile claim, so a host can't start on the profile mid-reset.
+    claim = FileLock(str(root / "host.lock"), timeout=0, thread_local=False)
+    try:
+        claim.acquire()
+    except Timeout:
+        raise ChromeBrowserInUseError(
+            "A host on this machine owns the Chrome browser profile. Stop it first, or use "
+            "Reset browser in the Chrome browser tab."
+        ) from None
+    try:
+        wipe_profile(profile_dir, state_file)
+        (root / "chrome.pid").unlink(missing_ok=True)
+    finally:
+        claim.release(force=True)
+    return True
+
+
 def configure_chrome_browser_host(
     data_dir: Path,
     *,

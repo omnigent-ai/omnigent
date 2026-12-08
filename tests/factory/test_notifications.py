@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import random
 import time
 import uuid
 from collections.abc import Iterator
@@ -69,6 +70,9 @@ from tests.db.test_envelope import _XorCipher
 
 OWNER = "owner@example.com"
 EDITOR = "editor@example.com"
+
+# This bounds event arrival, not delivery speed.
+_RECOVERY_EVENT_TIMEOUT_SECONDS = 15.0
 
 
 @dataclass(frozen=True)
@@ -222,6 +226,78 @@ def board(db_uri: str) -> Iterator[_Board]:
         yield board
     finally:
         board.factory.close()
+
+
+@pytest.mark.parametrize(
+    "base_seconds,max_seconds", [(0.25, 30.0), (0.5, 30.0), (5.0, 30.0), (30.0, 300.0)]
+)
+def test_delivery_retry_delay_grid(base_seconds: float, max_seconds: float) -> None:
+    # This grid guards against synchronized retries and overflow after long outages.
+    samples: dict[int, set[float]] = {attempt: set() for attempt in range(1, 20)}
+    for seed in range(32):
+        rng = random.Random(seed)
+        previous = 0.0
+        for attempts in [*range(1, 20), 10**9]:
+            delay = notifications.retry_delay(
+                attempts, base_seconds=base_seconds, max_seconds=max_seconds, rng=rng
+            )
+            assert 0 < delay <= max_seconds
+            if attempts == 1:
+                assert delay == base_seconds
+            elif base_seconds * 2 ** min(attempts - 1, 20) < max_seconds:
+                assert delay >= previous
+            else:
+                assert delay >= 0.8 * max_seconds
+            if attempts in samples:
+                samples[attempts].add(delay)
+            previous = delay
+    assert all(len(values) == 32 for attempts, values in samples.items() if attempts > 1)
+
+
+@pytest.mark.asyncio
+async def test_unavailable_digest_recipient_backs_off_until_original_expiry(
+    board: _Board, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A real outbox journey catches retries that bypass the delay or accidentally extend expiry.
+    clock = [1_800_000_001.0]
+    monkeypatch.setattr(ticket_store, "now_epoch", lambda: int(clock[0]))
+    monkeypatch.setattr(board.worker, "_clock", lambda: clock[0])
+    project = board.project()
+    ticket = board.ticket(project)
+    events = [
+        board.factory.tickets.append_event(
+            project.id,
+            ticket,
+            kind="updated",
+            actor=ticket_store.EventActor(OWNER),
+            payload={"title": title},
+            notification_state=NOTIFICATION_DIGEST_PENDING,
+        )
+        for title in ("First update", "Second update")
+    ]
+    batch = board.factory.tickets.reserve_notification_batch(
+        events, session_id=uuid.uuid4().hex, text=ticket_batch_turn(events)
+    )
+    assert batch is not None
+    started_at = clock[0]
+    attempts = 0
+    for elapsed in range(0, 3601, 30):
+        clock[0] = started_at + elapsed
+        before = board.worker._retry_at.get(batch.input_id)
+        await board.worker.run_pass()
+        attempts += board.worker._retry_at.get(batch.input_id) != before
+    old_attempts = 3600 // 30 + 1
+    assert 2 < attempts < old_attempts // 3
+    assert all(
+        board.factory.tickets.notification_event(event).notification_state
+        == ticket_store.NOTIFICATION_BATCH_PENDING
+        for event in events
+    )
+    assert board.sent.turns == []
+    clock[0] = started_at + notifications.NO_ROUTER_MAX_AGE_SECONDS
+    await board.worker.run_pass()
+    assert board.states(project, ticket, "updated") == [NOTIFICATION_SKIPPED] * 2
+    assert not board.worker._retry_at
 
 
 @pytest.mark.parametrize("count, escaped", [(1, True)], ids=["escaped-boundary"])
@@ -1269,13 +1345,15 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
                 monkeypatch.setattr(notifications, "DELIVERY_TIMEOUT_SECONDS", 0.01)
             board.comment(project, ticket, "Please continue")
             writer_task = asyncio.create_task(writer.run_pass())
-            await asyncio.wait_for(claimed.wait(), 2)
+            await asyncio.wait_for(claimed.wait(), _RECOVERY_EVENT_TIMEOUT_SECONDS)
             pending = board.factory.tickets.first_event(project.id, ticket, "comment")
             assert pending is not None
             assert pending.notification_state == NOTIFICATION_HANDOFF_PENDING
             assert other.conversations.list_pending_inputs(responder) == []
             if recovery == "worker-dead-claim":
-                finished, _ = await asyncio.wait({writer_task}, timeout=2)
+                finished, _ = await asyncio.wait(
+                    {writer_task}, timeout=_RECOVERY_EVENT_TIMEOUT_SECONDS
+                )
                 assert writer_task in finished
             receiver._clock = lambda: pending.created_at + notifications.PENDING_MAX_AGE_SECONDS
             await original_pass()
@@ -1302,7 +1380,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
                 return
             writer._clock = receiver._clock
             allow_recovery.set()
-            await asyncio.wait_for(writer_task, 2)
+            await asyncio.wait_for(writer_task, _RECOVERY_EVENT_TIMEOUT_SECONDS)
             [saved] = other.conversations.list_pending_inputs(responder)
             assert saved.id == notifications.delivery_id(pending, responder)
             reply = other.comment(project, ticket, "The work is complete.", by=responder)
@@ -1345,7 +1423,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
                         worker_session_ids=[responder, extra_worker],
                     )
                 writer_task = asyncio.create_task(writer.run_pass())
-                await asyncio.wait_for(claimed.wait(), 2)
+                await asyncio.wait_for(claimed.wait(), _RECOVERY_EVENT_TIMEOUT_SECONDS)
             else:
                 with monkeypatch.context() as fault:
                     fault.setattr(
@@ -1370,7 +1448,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
                     writer._clock = receiver._clock
                     allow_recovery.set()
                     assert writer_task is not None
-                    await asyncio.wait_for(writer_task, 2)
+                    await asyncio.wait_for(writer_task, _RECOVERY_EVENT_TIMEOUT_SECONDS)
                     assert other.states(project, ticket) == [NOTIFICATION_HANDOFF_PENDING]
                 await original_pass()
                 assert other.sent.to() == []
@@ -1395,7 +1473,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
             if recovery == "worker-expired-inflight":
                 allow_recovery.set()
                 assert writer_task is not None
-                await asyncio.wait_for(writer_task, 2)
+                await asyncio.wait_for(writer_task, _RECOVERY_EVENT_TIMEOUT_SECONDS)
                 assert extra_worker is not None
                 assert other.factory.tickets.awaiting_worker(
                     project.id, ticket, session_id=extra_worker
@@ -1423,7 +1501,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
             return
         if recovery not in ("startup", "router-legacy-inflight"):
             receiver.start(turn_end_enabled=lambda: True)
-            await asyncio.wait_for(scanned.wait(), 2)
+            await asyncio.wait_for(scanned.wait(), _RECOVERY_EVENT_TIMEOUT_SECONDS)
         board.comment(
             project, ticket, "@Lead please continue" if router_inflight else "Please continue"
         )
@@ -1450,7 +1528,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
                 )
             else:
                 writer_task = asyncio.create_task(writer.run_pass())
-            await asyncio.wait_for(claimed.wait(), 2)
+            await asyncio.wait_for(claimed.wait(), _RECOVERY_EVENT_TIMEOUT_SECONDS)
         else:
             assert await writer.run_pass()
         assert board.states(project, ticket) == [
@@ -1494,8 +1572,8 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
         allow_recovery.set()
         if recovery in ("startup", "router-legacy-inflight"):
             receiver.start(turn_end_enabled=lambda: True)
-        await asyncio.wait_for(delivered.wait(), 2)
-        await asyncio.wait_for(scanned.wait(), 2)
+        await asyncio.wait_for(delivered.wait(), _RECOVERY_EVENT_TIMEOUT_SECONDS)
+        await asyncio.wait_for(scanned.wait(), _RECOVERY_EVENT_TIMEOUT_SECONDS)
         assert other.sent.to() == [responder]
         if router_inflight:
             assert writer_task is not None and not writer_task.done()
@@ -2035,11 +2113,11 @@ async def test_digest_does_not_send_the_router_its_own_edits(
         ticket_store.NOTIFICATION_BATCH_PENDING,
     ]
     (input_id,) = board.worker._retry_at
-    assert board.worker._retry_at[input_id] == clock[0] + notifications.RETRY_SECONDS
+    assert board.worker._retry_at[input_id] == (1, clock[0] + notifications.RETRY_SECONDS)
     board.sent.refused.clear()
     await board.worker.run_pass()
     assert board.sent.turns == []
-    assert board.worker._retry_at[input_id] == clock[0] + notifications.RETRY_SECONDS
+    assert board.worker._retry_at[input_id] == (1, clock[0] + notifications.RETRY_SECONDS)
     clock[0] += notifications.RETRY_SECONDS
     await board.worker.run_pass()
     assert board.sent.to() == [router]

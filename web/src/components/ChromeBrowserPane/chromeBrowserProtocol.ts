@@ -12,6 +12,8 @@ const WS_CLOSE_POLICY_VIOLATION = 1008;
 export const WS_CLOSE_WRONG_REPLICA = 4400;
 /** A normal close; before `ready` it means the runner has no Chrome browser route. */
 const WS_CLOSE_NORMAL = 1000;
+/** The host is signing its Chrome profile in; attach again once setup ends. */
+const WS_CLOSE_SETTING_UP = 4409;
 
 export interface ChromeBrowserFrame {
   seq: number;
@@ -174,6 +176,11 @@ export function parseServerMessage(text: string): ChromeBrowserServerMessage | n
     };
   }
   return null;
+}
+
+/** Whether a close means the host's browser setup is running, not that the stream failed. */
+export function isSettingUpClose(code: number): boolean {
+  return code === WS_CLOSE_SETTING_UP;
 }
 
 /** Why a connection closed for good; the pane stops dialing. */

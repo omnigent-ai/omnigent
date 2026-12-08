@@ -13,7 +13,7 @@ import {
   type KeyboardEvent,
   type RefObject,
 } from "react";
-import { flushSync } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import {
   useIsMutating,
   useMutation,
@@ -145,6 +145,21 @@ export function FactoryTicketPanel({
   permissionLevel?: number;
 } & TicketPanelLayoutProps) {
   const client = useQueryClient();
+  const [attachmentContainer] = useState(() => document.createElement("div"));
+  const attachmentFocus = useRef<HTMLElement | null>(null);
+  const placeAttachments = useCallback(
+    (target: HTMLDivElement | null) => {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && attachmentContainer.contains(active))
+        attachmentFocus.current = active;
+      if (!target) return;
+      // React owns the portal's children; only its otherwise-empty host moves between columns.
+      target.appendChild(attachmentContainer);
+      attachmentFocus.current?.focus({ preventScroll: true });
+      attachmentFocus.current = null;
+    },
+    [attachmentContainer],
+  );
   const [search] = useSearchParams();
   // A role chat can change data while ticket activity is paused.
   // Refresh the ticket, attachments, linked pull requests and statuses on return.
@@ -317,7 +332,15 @@ export function FactoryTicketPanel({
   ]
     .filter(Boolean)
     .join(" · ");
-  const properties = (
+  const attachments = (
+    <FactoryTicketAttachments
+      projectId={projectId}
+      ticketId={ticketId}
+      canEdit={canEdit}
+      level={permissionLevel}
+    />
+  );
+  const properties = (twoColumns: boolean) => (
     <>
       <section aria-label="Ticket details" className="w-full">
         <dl className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm group-data-[columns=2]/ticket:grid group-data-[columns=2]/ticket:grid-cols-[auto_minmax(0,1fr)] group-data-[columns=2]/ticket:gap-y-3">
@@ -471,6 +494,7 @@ export function FactoryTicketPanel({
           }
         />
       </div>
+      {twoColumns && <div ref={placeAttachments} className="w-full has-[>div:empty]:hidden" />}
       <div className="w-full empty:hidden">
         <FactoryRelatedTickets
           projectId={projectId}
@@ -544,8 +568,9 @@ export function FactoryTicketPanel({
       actions={<CopyTicketLinkButton ticketId={ticketId} />}
       {...layout}
     >
-      {() => (
+      {(twoColumns) => (
         <div className="flex w-full min-w-0 flex-col gap-5">
+          {createPortal(attachments, attachmentContainer)}
           <FactoryTicketDescription
             description={ticket.description}
             value={ticketMediaEditorText(description, projectId)}
@@ -603,12 +628,7 @@ export function FactoryTicketPanel({
             />
           )}
           {changeStage.isError && <WriteError error={changeStage.error} />}
-          <FactoryTicketAttachments
-            projectId={projectId}
-            ticketId={ticketId}
-            canEdit={canEdit}
-            level={permissionLevel}
-          />
+          {!twoColumns && <div ref={placeAttachments} className="w-full has-[>div:empty]:hidden" />}
           <TicketActivity
             projectId={projectId}
             ticketId={ticketId}
