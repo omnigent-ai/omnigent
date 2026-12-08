@@ -161,6 +161,7 @@ class SessionLink(BaseModel):
 
 
 TicketId = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
+TicketNumberReference = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
 SessionId = Annotated[str, Path(max_length=_ID_MAX_CHARS)]
 Cursor = Annotated[str | None, Query(max_length=_CURSOR_MAX_CHARS)]
 StageFilter = Annotated[str | None, Query(max_length=_ID_MAX_CHARS)]
@@ -423,6 +424,13 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         caller: manager,
     ) -> dict[str, Any]:
         return await run(request, caller, tickets.reassign_owner, ticket_id, **body.model_dump())
+
+    @router.get(tickets_path + "/numbers/{ticket_ref}")
+    async def get_ticket_by_number(
+        request: Request, ticket_ref: TicketNumberReference, caller: reader
+    ) -> dict[str, Any]:
+        """Resolve a T-number only inside the already-authorized project."""
+        return await run(request, caller, tickets.get_ticket_by_number, ticket_ref)
 
     @router.get(ticket_path)
     async def get_ticket(request: Request, ticket_id: TicketId, caller: reader) -> dict[str, Any]:

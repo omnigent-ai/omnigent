@@ -102,12 +102,15 @@ from omnigent.factory.ticket_store import (
     FILTER_NULL,
     RELATED_IDS_MAX,
     TICKET_EVENT_CAP,
+    TICKET_NUMBER_MAX,
     TICKET_PAGE_MAX,
     Ticket,
     TicketChange,
     TicketEvent,
     TicketEventCapError,
     TicketFilter,
+    TicketNumberConflictError,
+    TicketNumberExhaustedError,
     TicketSession,
     TicketStoreError,
     parse_id,
@@ -197,6 +200,8 @@ def _store_errors(cap_hint: str = "") -> Iterator[None]:
         yield
     except TicketEventCapError as exc:
         raise OmnigentError(f"{exc}{cap_hint}", code=ErrorCode.CONFLICT) from exc
+    except (TicketNumberConflictError, TicketNumberExhaustedError) as exc:
+        raise OmnigentError(str(exc), code=ErrorCode.CONFLICT) from exc
     except TicketStoreError as exc:
         raise _invalid(str(exc)) from exc
 
@@ -480,6 +485,7 @@ def ticket_view(ticket: Ticket, roles: Roles) -> dict[str, Any]:
     return {
         "id": ticket.id,
         "project_id": ticket.project_id,
+        "number": ticket.number,
         "title": ticket.title,
         "description": ticket.description,
         "stage_id": ticket.stage_id,
@@ -1373,6 +1379,26 @@ def get_ticket(factory: FactoryRuntime, caller: FactoryCaller, ticket_id: str) -
         "ask": ask.view() if ask is not None else None,
         "completed_at": completed_at(factory, ticket, _stages(caller.project)),
     }
+
+
+_TICKET_NUMBER_REFERENCE = re.compile(r"T-([1-9][0-9]{0,14})", re.IGNORECASE)
+
+
+def get_ticket_by_number(
+    factory: FactoryRuntime, caller: FactoryCaller, reference: str
+) -> dict[str, Any]:
+    """Resolve a project-qualified short reference without exposing other projects."""
+    require_level(caller, LEVEL_READ)
+    matched = _TICKET_NUMBER_REFERENCE.fullmatch(reference)
+    if matched is None:
+        raise _ticket_not_found()
+    number = int(matched.group(1))
+    if number > TICKET_NUMBER_MAX:
+        raise _ticket_not_found()
+    ticket = factory.tickets.get_ticket_by_number(caller.project.id, number)
+    if ticket is None:
+        raise _ticket_not_found()
+    return {"id": ticket.id, "project_id": ticket.project_id, "number": ticket.number}
 
 
 def _require_exact(factory: FactoryRuntime, field: str) -> None:

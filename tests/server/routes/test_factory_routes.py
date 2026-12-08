@@ -379,6 +379,40 @@ async def test_shares_flag_a_grantee_without_factory_and_they_still_use_it(
 
 
 @pytest.mark.asyncio
+async def test_ticket_number_lookup_is_project_scoped_and_permission_safe(
+    server: Any, db_uri: str
+) -> None:
+    """Guards equal per-project numbers without turning them into a discovery path."""
+    client, _, _ = await server("factory")
+    first_project = await _project(client, db_uri)
+    second_project = await _project(client, db_uri)
+    first_url = f"/v1/projects/{first_project}/tickets"
+    second_url = f"/v1/projects/{second_project}/tickets"
+    first = (await client.post(first_url, json={"title": "First"}, headers=AS_ALICE)).json()
+    second = (await client.post(second_url, json={"title": "Second"}, headers=AS_ALICE)).json()
+    assert first["number"] == second["number"] == 1
+
+    resolved = await client.get(f"{first_url}/numbers/T-1", headers=AS_ALICE)
+    assert resolved.status_code == 200
+    assert resolved.json() == {
+        "id": first["id"],
+        "project_id": first_project,
+        "number": 1,
+    }
+    hidden = await client.get(f"{first_url}/numbers/T-1", headers=AS_BOB)
+    assert hidden.status_code == 404
+
+    _share(db_uri, second_project, LEVEL_READ)
+    visible = await client.get(f"{second_url}/numbers/t-1", headers=AS_BOB)
+    assert visible.status_code == 200 and visible.json()["id"] == second["id"]
+    missing = await client.get(f"{second_url}/numbers/T-99", headers=AS_BOB)
+    invalid = await client.get(f"{second_url}/numbers/T-0", headers=AS_BOB)
+    oversized = await client.get(f"{second_url}/numbers/T-1000000000000000", headers=AS_BOB)
+    assert missing.status_code == invalid.status_code == oversized.status_code == 404
+    assert missing.json() == invalid.json() == oversized.json()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("ending", ["complete", "overflow", "writer", "stalled"])
 async def test_agent_write_guard_bounds_grant_pages_and_fails_closed(
     server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, ending: str

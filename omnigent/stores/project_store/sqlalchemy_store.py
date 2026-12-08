@@ -5,18 +5,35 @@ from __future__ import annotations
 import builtins
 import json
 import re
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from typing import Any
 
 import zstandard
-from sqlalchemy import LargeBinary, asc, delete, select, tuple_, type_coerce, update
+from sqlalchemy import (
+    LargeBinary,
+    asc,
+    delete,
+    select,
+    text,
+    tuple_,
+    type_coerce,
+    update,
+)
+from sqlalchemy import inspect as sa_inspect
+from sqlalchemy.engine import Engine
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from omnigent.db.account_authority import require_active_account
 from omnigent.db.compression import decode, encode
-from omnigent.db.db_models import SqlPreference, SqlProject, current_workspace_id
+from omnigent.db.db_models import (
+    SqlPreference,
+    SqlProject,
+    SqlProjectTicketCounter,
+    current_workspace_id,
+)
 from omnigent.db.preference_rows import upsert_preference_row
 from omnigent.db.utils import (
     SchemaPolicy,
@@ -40,6 +57,170 @@ from omnigent.stores.project_store.access import MAX_LEVELS_BATCH, ProjectAccess
 _CONFIG_MAX_SERIALIZED_LEN = 64 * 1024
 _PROJECT_ORDER_KEY = "project_order"
 _PREFERENCE_MAX_STORED_BYTES = 65535
+_TICKET_NUMBER_INDEX = "uq_project_tickets_number"
+_TICKET_NUMBER_INDEX_COLUMNS = ["workspace_id", "project_id", "number"]
+_TICKET_COUNTER_COLUMNS = ["workspace_id", "project_id", "last_number"]
+_TICKET_COUNTER_PRIMARY_KEY = ["workspace_id", "project_id"]
+
+
+def _column_type_sql(engine: Engine, column: Mapping[str, Any]) -> str:
+    return column["type"].compile(dialect=engine.dialect).upper()
+
+
+def _is_default_index_option(name: str, value: Any, *, dialect_name: str) -> bool:
+    if value is None or value is False:
+        return True
+    if isinstance(value, (dict, list, tuple)) and not value:
+        return True
+    if dialect_name == "cockroachdb" and name == "postgresql_using" and value == "prefix":
+        return True
+    if dialect_name == "cockroachdb" and name == "postgresql_ops":
+        return value == dict.fromkeys(_TICKET_NUMBER_INDEX_COLUMNS)
+    return name.endswith("_using") and value == "btree"
+
+
+def _postgres_number_index_ready(engine: Engine) -> bool:
+    server_version = engine.dialect.server_version_info
+    nulls_not_distinct = "i.indnullsnotdistinct" if (server_version or ()) >= (15,) else "false"
+    nulls_not_distinct_group = ", i.indnullsnotdistinct" if (server_version or ()) >= (15,) else ""
+    with engine.connect() as connection:
+        row = (
+            connection.execute(
+                text(
+                    "SELECT i.indisvalid, i.indisready, i.indislive, i.indisunique, "
+                    f"{nulls_not_distinct} AS indnullsnotdistinct, "
+                    "am.amname AS access_method, "
+                    "i.indpred IS NULL AS covers_all_rows, "
+                    "i.indexprs IS NULL AS uses_plain_columns, "
+                    "i.indnkeyatts = i.indnatts AS has_only_key_columns, "
+                    "array_agg(a.attname ORDER BY k.ordinality) AS columns "
+                    "FROM pg_index i "
+                    "JOIN pg_class c ON c.oid = i.indexrelid "
+                    "JOIN pg_am am ON am.oid = c.relam "
+                    "JOIN LATERAL unnest(i.indkey) WITH ORDINALITY k(attnum, ordinality) "
+                    "ON k.ordinality <= i.indnkeyatts "
+                    "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
+                    "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name "
+                    "GROUP BY i.indisvalid, i.indisready, i.indislive, i.indisunique"
+                    f"{nulls_not_distinct_group}, am.amname, i.indpred IS NULL, "
+                    "i.indexprs IS NULL, i.indnkeyatts, i.indnatts"
+                ),
+                {"table": "project_tickets", "name": _TICKET_NUMBER_INDEX},
+            )
+            .mappings()
+            .one_or_none()
+        )
+    if row is None:
+        return False
+    actual = (
+        bool(row["indisvalid"]),
+        bool(row["indisready"]),
+        bool(row["indislive"]),
+        bool(row["indisunique"]),
+        bool(row["indnullsnotdistinct"]),
+        row["access_method"],
+        bool(row["covers_all_rows"]),
+        bool(row["uses_plain_columns"]),
+        bool(row["has_only_key_columns"]),
+        list(row["columns"]),
+    )
+    expected = (
+        True,
+        True,
+        True,
+        True,
+        False,
+        "btree",
+        True,
+        True,
+        True,
+        _TICKET_NUMBER_INDEX_COLUMNS,
+    )
+    return actual == expected
+
+
+def _ticket_number_schema_ready(engine: Engine) -> bool:
+    """Return whether every additive ticket-number object is usable."""
+    try:
+        inspector = sa_inspect(engine)
+        ticket_columns = {
+            column["name"]: column for column in inspector.get_columns("project_tickets")
+        }
+        number = ticket_columns.get("number")
+        expected_bigint = "INTEGER" if engine.dialect.name == "cockroachdb" else "BIGINT"
+        if number is None or (
+            _column_type_sql(engine, number),
+            bool(number["nullable"]),
+            number["default"],
+            number.get("computed"),
+            number.get("identity"),
+        ) != (expected_bigint, True, None, None, None):
+            return False
+
+        indexes = [
+            index
+            for index in inspector.get_indexes("project_tickets")
+            if index["name"] == _TICKET_NUMBER_INDEX
+        ]
+        if len(indexes) != 1:
+            return False
+        index = indexes[0]
+        has_nondefault_options = any(
+            not _is_default_index_option(name, value, dialect_name=engine.dialect.name)
+            for name, value in (index.get("dialect_options") or {}).items()
+        )
+        column_sorting = index.get("column_sorting") or {}
+        if engine.dialect.name == "cockroachdb":
+            default_sorting = dict.fromkeys(_TICKET_NUMBER_INDEX_COLUMNS, ("nulls_first",))
+            has_nondefault_options = has_nondefault_options or column_sorting not in (
+                {},
+                default_sorting,
+            )
+        else:
+            has_nondefault_options = has_nondefault_options or bool(column_sorting)
+        if (
+            list(index["column_names"]),
+            bool(index["unique"]),
+            has_nondefault_options,
+            bool(index.get("include_columns")),
+        ) != (_TICKET_NUMBER_INDEX_COLUMNS, True, False, False):
+            return False
+        if engine.dialect.name == "postgresql" and not _postgres_number_index_ready(engine):
+            return False
+
+        counter_columns = inspector.get_columns("project_ticket_counters")
+        if [column["name"] for column in counter_columns] != _TICKET_COUNTER_COLUMNS:
+            return False
+        expected_types = {
+            "workspace_id": _column_type_sql(engine, ticket_columns["workspace_id"]),
+            "project_id": _column_type_sql(engine, ticket_columns["project_id"]),
+            "last_number": expected_bigint,
+        }
+        for column in counter_columns:
+            if (
+                _column_type_sql(engine, column),
+                bool(column["nullable"]),
+                column["default"],
+                column.get("computed"),
+                column.get("identity"),
+            ) != (expected_types[column["name"]], False, None, None, None):
+                return False
+        if (
+            inspector.get_pk_constraint("project_ticket_counters")["constrained_columns"]
+            != _TICKET_COUNTER_PRIMARY_KEY
+        ):
+            return False
+        return not any(
+            checks
+            for checks in (
+                inspector.get_indexes("project_ticket_counters"),
+                inspector.get_unique_constraints("project_ticket_counters"),
+                inspector.get_foreign_keys("project_ticket_counters"),
+                inspector.get_check_constraints("project_ticket_counters"),
+            )
+        )
+    except (KeyError, SQLAlchemyError, TypeError, ValueError):
+        return False
 
 
 def encode_config(config: dict[str, Any] | None) -> str | None:
@@ -167,6 +348,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         access_provider: ProjectAccessProvider | None = None,
         factory_tables_ready: Callable[[], bool] | None = None,
         sql_grants_ready: Callable[[], bool] | None = None,
+        ticket_numbers_ready: Callable[[], bool] | None = None,
     ) -> None:
         """
         Initialize the SQLAlchemy project store.
@@ -183,15 +365,21 @@ class SqlAlchemyProjectStore(ProjectStore):
         :param sql_grants_ready: Whether historical SQL grants and member markers
             may be cleaned up. None follows factory_tables_ready. A deployment
             without SQL share tables must supply a predicate that returns False.
+        :param ticket_numbers_ready: Whether the additive ticket-number column,
+            unique index and counter table are ready. None detects them once.
         """
         super().__init__(storage_location)
         self._access_provider = access_provider
         self._factory_tables_ready = factory_tables_ready or (lambda: True)
         self._sql_grants_ready = sql_grants_ready
-        self._deletion_readiness: ContextVar[tuple[bool, bool] | None] = ContextVar(
+        self._ticket_numbers_ready = ticket_numbers_ready
+        self._ticket_numbers_ready_cache: bool | None = None
+        self._deletion_readiness: ContextVar[tuple[bool, bool, bool] | None] = ContextVar(
             "project_deletion_readiness", default=None
         )
         self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
+        if self._ticket_numbers_ready is None:
+            self._ticket_numbers_ready_cache = self._detect_ticket_numbers_ready()
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.project_store",
@@ -221,12 +409,26 @@ class SqlAlchemyProjectStore(ProjectStore):
             else self._sql_grants_ready()
         )
 
+    def ticket_numbers_ready(self) -> bool:
+        """Return explicit readiness or one cached validation of the additive schema."""
+        ready = self._deletion_readiness.get()
+        if ready is not None:
+            return ready[2]
+        if self._ticket_numbers_ready is not None:
+            return self._ticket_numbers_ready()
+        return bool(self._ticket_numbers_ready_cache)
+
+    def _detect_ticket_numbers_ready(self) -> bool:
+        """Validate the additive ticket-number schema outside project deletion."""
+        return _ticket_number_schema_ready(self._engine)
+
     @contextmanager
     def project_deletion_scope(self) -> Iterator[None]:
         """Share both readiness decisions across the route and its worker-thread calls."""
         tables_ready = self.factory_tables_ready()
         grants_ready = tables_ready if self._sql_grants_ready is None else self.sql_grants_ready()
-        token = self._deletion_readiness.set((tables_ready, grants_ready))
+        numbers_ready = tables_ready and self.ticket_numbers_ready()
+        token = self._deletion_readiness.set((tables_ready, grants_ready, numbers_ready))
         try:
             yield
         finally:
@@ -431,7 +633,8 @@ class SqlAlchemyProjectStore(ProjectStore):
             )
             if row is None or row.user_id != user_id:
                 return False
-            if FACTORY_CONFIG_KEY in decode_config(row.config) and self.factory_tables_ready():
+            factory_enabled = FACTORY_CONFIG_KEY in decode_config(row.config)
+            if factory_enabled and self.factory_tables_ready():
                 from omnigent.factory.identity_store import delete_project_identities_batch
                 from omnigent.factory.seen import seen_key
                 from omnigent.factory.share_provider import (
@@ -467,6 +670,13 @@ class SqlAlchemyProjectStore(ProjectStore):
                         SqlPreference.workspace_id == current_workspace_id(),
                         SqlPreference.user_id == (user_id or RESERVED_USER_LOCAL),
                         SqlPreference.key == seen_key(project_id),
+                    )
+                )
+            if factory_enabled and self.ticket_numbers_ready():
+                session.execute(
+                    delete(SqlProjectTicketCounter).where(
+                        SqlProjectTicketCounter.workspace_id == current_workspace_id(),
+                        SqlProjectTicketCounter.project_id == project_id,
                     )
                 )
             session.delete(row)

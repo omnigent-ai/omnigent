@@ -14,6 +14,7 @@ import sqlalchemy as sa
 from omnigent.db.db_models import (
     PROJECT_TICKET_EVENT_PAYLOAD_MAX_STORED_BYTES,
     SqlProjectTicket,
+    SqlProjectTicketCounter,
     SqlProjectTicketEvent,
     workspace_scope,
 )
@@ -474,6 +475,12 @@ def _create(store: Any, project: str, title: str = "Contract", **fields: Any) ->
     )
 
 
+def _create_project(store: Any, project: str) -> None:
+    SqlAlchemyProjectStore(store._engine.url.render_as_string(hide_password=False)).create(
+        project, f"Project {project[:8]}", ALICE
+    )
+
+
 def _digest_event(store: Any, project: str, ticket: Any, **fields: Any) -> Any:
     return store.append_event(
         project,
@@ -723,6 +730,7 @@ def test_outbox_pages_and_state_guards(
     pending, queued = ticket_store.NOTIFICATION_PENDING, ticket_store.NOTIFICATION_QUEUED
     event = store.list_events(project, ticket.id).items[0]
     with workspace_scope(99):
+        _create_project(store, project)
         foreign = _create(store, project)
         foreign_event = store.list_events(project, foreign.id).items[0]
     with recorded_statements(engines=[store._engine]) as statements:
@@ -753,7 +761,9 @@ def test_bulk_reads_keep_their_project_scope(store: Any, project: str, operation
     """Guards critical project and workspace predicates as a bulk-operation security grid."""
     for _ in range(3):
         _create(store, project)
-    outside = _create(store, uuid.uuid4().hex)
+    outside_project = uuid.uuid4().hex
+    _create_project(store, outside_project)
+    outside = _create(store, outside_project)
     with queries(store) as captured:
         if operation == "manifests":
             store.cleanup_notification_batches(project, writers_fenced=True, dry_run=True, limit=1)
@@ -910,6 +920,132 @@ def test_creation_retries_the_whole_transaction(
     assert [(row.kind, row.position) for row in store.list_events(project, ticket.id).items] == [
         ("created", 0)
     ]
+
+
+def test_ticket_numbers_are_atomic_project_local_and_never_reused(
+    store: Any, db_uri: str, project: str
+) -> None:
+    """Guards the allocation scope and permanent high-water mark across deletion."""
+    other = uuid.uuid4().hex
+    SqlAlchemyProjectStore(db_uri).create(other, "Other numbering project", ALICE)
+
+    with ThreadPoolExecutor(max_workers=4) as workers:
+        created = list(workers.map(lambda index: _create(store, project, str(index)), range(8)))
+    assert sorted(ticket.number for ticket in created) == list(range(1, 9))
+    assert _create(store, other).number == 1
+
+    highest = max(created, key=lambda ticket: ticket.number)
+    assert store.delete_ticket(project, highest.id)
+    replacement = _create(store, project)
+    assert replacement.number == 9
+    assert store.get_ticket_by_number(project, highest.number) is None
+    assert store.get_ticket_by_number(project, replacement.number) == replacement
+    assert store.get_ticket_by_number(other, replacement.number) is None
+
+    while store.delete_project_ticket_batch(project)["remaining"]:
+        pass
+    assert _create(store, project).number == 10
+
+
+def test_runtime_honors_ticket_number_schema_readiness(db_uri: str, project: str) -> None:
+    """Guards the production wiring that keeps compatibility writers off new storage."""
+    with workspace_scope(0):
+        SqlAlchemyProjectStore(db_uri).create(project, "Compatibility project", ALICE)
+        factory = FactoryRuntime(
+            db_uri,
+            enabled_for=lambda _owner: True,
+            access_provider=DefaultProjectAccessProvider(),
+            conversation_store=SqlAlchemyConversationStore(db_uri),
+            ticket_numbers_ready=lambda: False,
+        )
+        try:
+            ticket = _create(factory.tickets, project)
+            assert ticket.number is None
+            assert factory.tickets.get_ticket(project, ticket.id) == ticket
+            with factory.tickets._session("check_number_readiness") as session:
+                assert (
+                    session.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicketCounter))
+                    == 0
+                )
+            with pytest.raises(ticket_store.TicketStoreError, match="schema is not ready"):
+                factory.tickets.backfill_ticket_numbers(project)
+        finally:
+            factory.close()
+
+
+def test_ticket_number_range_fails_before_ticket_or_event_write(store: Any, project: str) -> None:
+    """Guards the no-CHECK contract with a fail-first store boundary."""
+    first = _create(store, project)
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicketCounter)
+            .where(SqlProjectTicketCounter.project_id == project)
+            .values(last_number=ticket_store.TICKET_NUMBER_MAX)
+        )
+        before = {
+            "tickets": connection.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicket)),
+            "events": connection.scalar(
+                sa.select(sa.func.count()).select_from(SqlProjectTicketEvent)
+            ),
+        }
+    with pytest.raises(ticket_store.TicketNumberExhaustedError):
+        _create(store, project)
+    with store._engine.begin() as connection:
+        assert (
+            connection.scalar(
+                sa.select(SqlProjectTicketCounter.last_number).where(
+                    SqlProjectTicketCounter.project_id == project
+                )
+            )
+            == ticket_store.TICKET_NUMBER_MAX
+        )
+        assert {
+            "tickets": connection.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicket)),
+            "events": connection.scalar(
+                sa.select(sa.func.count()).select_from(SqlProjectTicketEvent)
+            ),
+        } == before
+    assert store.get_ticket(project, first.id).number == first.number
+
+
+def test_ticket_number_backfill_is_bounded_ordered_and_resumable(store: Any, project: str) -> None:
+    """Guards restart-safe legacy assignment without an unbounded NULL scan."""
+    created = [_create(store, project, str(index)) for index in range(5)]
+    with store._engine.begin() as connection:
+        connection.execute(
+            sa.update(SqlProjectTicket)
+            .where(SqlProjectTicket.project_id == project)
+            .values(number=None)
+        )
+        connection.execute(
+            sa.delete(SqlProjectTicketCounter).where(SqlProjectTicketCounter.project_id == project)
+        )
+
+    # Let selection finish, then cross the deadline between per-row writes.
+    clock = iter((0.0, 0.0, 0.0, 0.0, 0.0, 2.0))
+    store._monotonic = lambda: next(clock)
+    first = store.backfill_ticket_numbers(project, limit=5)
+    assert (first.scanned, first.assigned) == (1, 1)
+    assert first.next_cursor is not None
+
+    store._monotonic = lambda: 0.0
+    cursor = first.next_cursor
+    pages = [first]
+    while True:
+        progress = store.backfill_ticket_numbers(project, after=cursor, limit=2)
+        pages.append(progress)
+        if progress.next_cursor is None:
+            break
+        cursor = progress.next_cursor
+    assert [(page.scanned, page.assigned) for page in pages] == [
+        (1, 1),
+        (2, 2),
+        (2, 2),
+        (0, 0),
+    ]
+    ordered = sorted(created, key=lambda ticket: (ticket.created_at, ticket.id))
+    assert [store.get_ticket(project, ticket.id).number for ticket in ordered] == list(range(1, 6))
+    assert store.backfill_ticket_numbers(project).assigned == 0
 
 
 @pytest.mark.parametrize("field", ["title", "description"])
@@ -1213,6 +1349,8 @@ def test_notification_rollback_cleanup(store: Any, project: str, gate: str) -> N
     reserved = []
     for workspace, scope in ((0, project), (0, uuid.uuid4().hex), (99, project)):
         with workspace_scope(workspace):
+            if workspace != 0 or scope != project:
+                _create_project(store, scope)
             filed = _create(store, scope)
             event = _digest_event(store, scope, filed)
             batch = store.reserve_notification_batch(

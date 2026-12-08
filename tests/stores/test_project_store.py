@@ -8,16 +8,20 @@ from __future__ import annotations
 
 import re
 import uuid
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
 from sqlalchemy.exc import IntegrityError
 
-from omnigent.db.db_models import SqlProject, SqlProjectShare
+from omnigent.db.db_models import SqlProject, SqlProjectShare, SqlProjectTicketCounter
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.stores.project_store.access import DefaultProjectAccessProvider
-from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from omnigent.stores.project_store.sqlalchemy_store import (
+    SqlAlchemyProjectStore,
+    _ticket_number_schema_ready,
+)
 from tests._helpers.statements import recorded_statements
 
 
@@ -63,6 +67,11 @@ def test_delete_factory_project_keeps_default_sql(store: SqlAlchemyProjectStore)
                 created_at=1,
             )
         )
+        connection.execute(
+            sa.insert(SqlProjectTicketCounter).values(
+                workspace_id=0, project_id=project_id, last_number=41
+            )
+        )
     commits: list[sa.Connection] = []
     record_commit = commits.append
     sa.event.listen(store._engine, "commit", record_commit)
@@ -105,6 +114,8 @@ def test_delete_factory_project_keeps_default_sql(store: SqlAlchemyProjectStore)
         "AND project_shares.project_id = ? AND project_shares.user_id IN (?)",
         "DELETE FROM preferences WHERE preferences.workspace_id = ? AND preferences.user_id = ? "
         f"AND preferences.{preference_key} = ?",
+        "DELETE FROM project_ticket_counters WHERE project_ticket_counters.workspace_id = ? "
+        "AND project_ticket_counters.project_id = ?",
         "DELETE FROM projects WHERE projects.workspace_id = ? AND projects.id = ?",
     ]
     # Normalize driver bind syntax and casts; preserve the SQL, hints and order.
@@ -114,6 +125,10 @@ def test_delete_factory_project_keeps_default_sql(store: SqlAlchemyProjectStore)
         )
         for sql in statements
     ] == expected
+    with store._engine.begin() as connection:
+        assert (
+            connection.scalar(sa.select(sa.func.count()).select_from(SqlProjectTicketCounter)) == 0
+        )
 
 
 def test_delete_factory_project_skips_unavailable_sql_grants(db_uri: str) -> None:
@@ -152,6 +167,72 @@ def test_delete_skips_factory_tables_until_they_are_ready(db_uri: str) -> None:
     assert any("project_tickets" in sql for sql in available)
     assert any("project_identities" in sql for sql in available)
     assert any("project_shares" in sql for sql in available)
+
+
+def test_delete_skips_ticket_counter_until_number_schema_is_ready(db_uri: str) -> None:
+    store = SqlAlchemyProjectStore(db_uri, ticket_numbers_ready=lambda: False)
+    project_id = _factory_project(store, "number-schema-not-ready")
+    with recorded_statements(engines=[store._engine]) as statements:
+        assert store.delete(project_id, user_id="owner@example.test")
+    assert not any("project_ticket_counters" in sql for sql in statements)
+
+
+@pytest.mark.parametrize(
+    ("last_number_type", "primary_key"),
+    [(sa.Integer(), ("workspace_id", "project_id")), (sa.BigInteger(), ("workspace_id",))],
+    ids=["wrong-type", "wrong-primary-key"],
+)
+def test_ticket_number_readiness_rejects_incompatible_counter_shape(
+    store: SqlAlchemyProjectStore,
+    last_number_type: sa.types.TypeEngine[Any],
+    primary_key: tuple[str, ...],
+) -> None:
+    assert _ticket_number_schema_ready(store._engine)
+    metadata = sa.MetaData()
+    tickets = sa.Table("project_tickets", metadata, autoload_with=store._engine)
+    incompatible = sa.Table(
+        "project_ticket_counters",
+        metadata,
+        sa.Column("workspace_id", tickets.c.workspace_id.type, nullable=False),
+        sa.Column("project_id", tickets.c.project_id.type, nullable=False),
+        sa.Column("last_number", last_number_type, nullable=False),
+        sa.PrimaryKeyConstraint(*primary_key),
+    )
+    try:
+        with store._engine.begin() as connection:
+            SqlProjectTicketCounter.__table__.drop(connection)
+            incompatible.create(connection)
+        assert not _ticket_number_schema_ready(store._engine)
+    finally:
+        with store._engine.begin() as connection:
+            incompatible.drop(connection, checkfirst=True)
+            SqlProjectTicketCounter.__table__.create(connection, checkfirst=True)
+
+
+def test_ticket_number_readiness_rejects_nonunique_number_index(
+    store: SqlAlchemyProjectStore,
+) -> None:
+    assert _ticket_number_schema_ready(store._engine)
+    metadata = sa.MetaData()
+    tickets = sa.Table("project_tickets", metadata, autoload_with=store._engine)
+    number_index = next(
+        index for index in tickets.indexes if index.name == "uq_project_tickets_number"
+    )
+    incompatible = sa.Index(
+        "uq_project_tickets_number",
+        tickets.c.workspace_id,
+        tickets.c.project_id,
+        tickets.c.number,
+    )
+    try:
+        with store._engine.begin() as connection:
+            number_index.drop(connection)
+            incompatible.create(connection)
+        assert not _ticket_number_schema_ready(store._engine)
+    finally:
+        with store._engine.begin() as connection:
+            incompatible.drop(connection, checkfirst=True)
+            number_index.create(connection, checkfirst=True)
 
 
 # ── create / get ──────────────────────────────────────────────────────────
