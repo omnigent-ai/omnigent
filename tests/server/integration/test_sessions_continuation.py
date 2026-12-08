@@ -1157,6 +1157,29 @@ async def test_a_capped_native_continuation_transfers_its_terminal_and_replays_a
     # which drops it because the input is no longer saved.
     assert store.transition_pending_input(old_id, waiting_id, expected="incomplete", status=None)
     assert forwarded_caps(old_id) == {waiting_id: LEVEL_EDIT}
+    # A move refused after it closed the queue, here on a copied internal label, reopens
+    # the queue: a capped input then claims normally, and the next valid move goes ahead.
+    from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL
+
+    refused_move = await client.post(
+        "/v1/sessions",
+        json=clear_replacement_create_body(
+            capped_snapshot,
+            agent_id=capped_snapshot["agent_id"],
+            labels={**capped_snapshot["labels"], _TURN_ACTOR_LABEL: "copied"},
+        ),
+        headers=headers,
+    )
+    assert refused_move.status_code == 400, refused_move.text
+    assert "server-internal" in refused_move.text
+    assert all_session_ids(db_uri) == before_native
+    assert not store.get_labels(old_id, (FORWARDED_INPUTS_CLOSED_LABEL,))
+    reopened_id = await slack_request(old_id)
+    reopened = StartupInputContext(
+        _app, Headers(), _OWNER, reopened_id, factory_level_cap=LEVEL_EDIT
+    )
+    assert await reopened.claim(store, old_id)
+    assert store.transition_pending_input(old_id, reopened_id, expected="incomplete", status=None)
     from omnigent.harnesses.claude_native import forwarder
     from omnigent.harnesses.claude_native.bridge import (
         BRIDGE_ID_LABEL_KEY,
