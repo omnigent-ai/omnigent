@@ -304,6 +304,24 @@ def test_color_palette_composes_with_dark_mode(
     assert _html_has_dark(page), "dark class missing — the palette should compose with dark mode"
 
 
+def test_saved_light_mode_replaces_the_dark_boot_canvas(
+    page: Page, chat_session_contract: ChatSessionContract
+) -> None:
+    """A dark OS paints the boot canvas dark only until the saved Light mode applies."""
+    page.emulate_media(color_scheme="dark")
+    page.add_init_script("localStorage.setItem('web-theme', 'light')")
+    _open_appearance(page, chat_session_contract.base_url)
+
+    canvas = page.evaluate(
+        """() => ({
+          light: document.documentElement.classList.contains('light'),
+          html: getComputedStyle(document.documentElement).backgroundColor,
+          body: getComputedStyle(document.body).backgroundColor,
+        })"""
+    )
+    assert canvas == {"light": True, "html": "rgba(0, 0, 0, 0)", "body": "rgb(255, 255, 255)"}
+
+
 def test_solarized_dark_uses_canonical_canvas(
     page: Page, chat_session_contract: ChatSessionContract
 ) -> None:
