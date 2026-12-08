@@ -11,6 +11,17 @@ from omnigent.spec.types import AgentSpec, MCPServerConfig
 
 MCP_SELECTION_PREFIX = "omnigent.mcp_service."
 MCP_SELECTION_HEADER = "X-Omnigent-MCP-Selection"
+#: The server-run service that serves Factory tools. Only the server selects it, for a
+#: session whose Factory gate is open, so no agent server, registry catalog entry or
+#: stored session selection may use the name.
+FACTORY_MCP_SERVICE = "_omnigent_factory"
+FACTORY_MCP_SELECTION = MCP_SELECTION_PREFIX + FACTORY_MCP_SERVICE
+FACTORY_MCP_PATH = "/v1/factory/mcp"
+
+
+def mcp_service_path(service: str) -> str:
+    """Keep Factory's tool namespace while routing it to its own endpoint."""
+    return FACTORY_MCP_PATH if service == FACTORY_MCP_SERVICE else f"/v1/mcp/{service}"
 
 
 def mcp_selection_revision(bundle_location: str, labels: dict[str, str]) -> str:

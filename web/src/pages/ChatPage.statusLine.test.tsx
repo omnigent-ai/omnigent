@@ -1,3 +1,4 @@
+import { renderWithQueryClient as render } from "@/test/renderWithQueryClient";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useSkills", () => ({
@@ -11,9 +12,10 @@ import type * as AgentLabelsModule from "@/lib/agentLabels";
 import type * as FileViewerContextModule from "@/shell/FileViewerContext";
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
 import type * as UseHarnessInventoryModule from "@/hooks/useHarnessInventory";
+import type * as UseSessionLiveMcpServersModule from "@/hooks/useSessionLiveMcpServers";
 import type * as UseAgentsModule from "@/hooks/useAgents";
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, screen } from "@testing-library/react";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { MobileHeaderButton, MobileHeaderButtonGroup } from "@/shell/MobileHeaderButton";
 import {
@@ -24,7 +26,7 @@ import { useChatStore } from "@/store/chatStore";
 
 // Composer reads workspace files via a TanStack query hook (for "@"-file
 // mentions); these status-line tests don't exercise it, so stub the hook to
-// avoid wrapping every render in a QueryClientProvider.
+// keep these tests focused on status-line behavior.
 vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => {
   const actual = await importOriginal<typeof UseWorkspaceChangedFilesModule>();
   return {
@@ -42,8 +44,11 @@ vi.mock("@/hooks/useSessionMentionEntries", () => ({
 }));
 
 // ComposerStatusLine's PR link reads GitHub info via a TanStack query; stub it
-// (default: no PR) so these tests don't need a QueryClientProvider, matching
-// the workspace-files stub above.
+// (default: no PR) so these tests stay focused on status-line behavior.
+// Run a workflow lists saved workflows from a TanStack query; none here.
+vi.mock("@/hooks/useSavedWorkflows", () => ({
+  useSavedWorkflows: () => ({ workflows: [], refresh: () => {} }),
+}));
 vi.mock("@/hooks/usePullRequests", () => ({
   usePullRequestInfo: () => usePullRequestInfoMock(),
 }));
@@ -85,8 +90,18 @@ vi.mock("@/hooks/useHarnessInventory", async (importOriginal) => ({
   ...(await importOriginal<typeof UseHarnessInventoryModule>()),
   useHostMcpServers: () => ({ data: [], isLoading: false, isError: false }),
 }));
+vi.mock("@/hooks/useSessionLiveMcpServers", async (importOriginal) => ({
+  ...(await importOriginal<typeof UseSessionLiveMcpServersModule>()),
+  useSessionLiveMcpServers: () => ({ data: undefined, isError: false }),
+  useReconnectLiveMcpServer: () => ({
+    reconnect: () => {},
+    reconnectingName: null,
+    error: null,
+    clearError: () => {},
+  }),
+}));
 // /mcp reads the session's agent via a TanStack query; stub it (no agent loaded)
-// so these renders don't need a QueryClientProvider either.
+// so agent loading stays outside the scenario.
 vi.mock("@/hooks/useAgents", async (importOriginal) => ({
   ...(await importOriginal<typeof UseAgentsModule>()),
   useSessionAgent: () => ({ data: undefined, isError: false }),
@@ -94,7 +109,7 @@ vi.mock("@/hooks/useAgents", async (importOriginal) => ({
 
 // HostBadge now lives in the status-line tray (left of the worktree branch).
 // It reads the session's host binding via these hooks; stub them so the badge
-// renders deterministically without a QueryClient / RunnerHealth provider. The
+// renders deterministically without a RunnerHealth provider. The
 // default is "not host-bound", so the badge self-hides and the existing branch/
 // ring/harness assertions are unchanged; host-aware tests override per case.
 const {
@@ -132,6 +147,7 @@ vi.mock("@/lib/agentLabels", async (importOriginal) => ({
     antigravity: "Antigravity",
     copilot: "Copilot",
   }),
+  useFileMentionHarnesses: () => new Set<string>(),
 }));
 
 import { BRAIN_HARNESS_LABELS } from "@/lib/agentLabels";
@@ -403,11 +419,11 @@ describe("Composer status line (branch + context ring)", () => {
   it.each([true, false])(
     "places host and model controls beside overflow only on mobile (%s)",
     (mobile) => {
-      const mediaQuery = window.matchMedia("(max-width: 767.98px)");
+      const mediaQuery = window.matchMedia("(max-width: 1180.98px)");
       vi.spyOn(window, "matchMedia").mockImplementation((query) => ({
         ...mediaQuery,
         media: query,
-        matches: mobile && query === "(max-width: 767.98px)",
+        matches: mobile && query === "(max-width: 1180.98px)",
       }));
       bindHost("mac-laptop");
       useSessionHostOnlineMock.mockReturnValue(false);

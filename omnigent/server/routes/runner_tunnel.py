@@ -603,6 +603,9 @@ def create_runner_tunnel_router(
             ):
                 await ws.close(code=4004, reason="runner binding was replaced")
                 return
+            # Durable before the tunnel takes work, so another replica cannot settle
+            # this runner's running sessions as orphaned once it is accepted here.
+            await session_live_state.stamp_runner_liveness(runner_id)
             session = registry.register(runner_id, ws, frame, owner=tunnel_owner)
             session.diagnostics.settings.update(
                 tunnel_side="server",
@@ -843,8 +846,12 @@ async def _sender_loop(ws: WebSocket, session: RunnerSession) -> None:
         if frame is None:
             return
         session.diagnostics.dequeued(frame)
+        data = frame.data
+        if not data:
+            # Its request closed before it was written, as an abandoned upload's does.
+            continue
         try:
-            await session.diagnostics.send(ws.send_text, frame.data, app_ping_ts=frame.app_ping_ts)
+            await session.diagnostics.send(ws.send_text, data, app_ping_ts=frame.app_ping_ts)
         except RuntimeError:
             if WebSocketState.DISCONNECTED in (ws.application_state, ws.client_state):
                 # A local close (ping timeout, retire) or the peer's close won the

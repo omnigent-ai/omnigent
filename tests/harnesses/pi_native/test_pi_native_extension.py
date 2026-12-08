@@ -1187,6 +1187,75 @@ def test_assistant_delivery_failure_is_reported_and_400_is_not_retried(
     assert result.returncode == 0, result.stdout + result.stderr
 
 
+@pytest.mark.parametrize(
+    "path", ["interactive", "extension", "queued-without-input", "expanded-template"]
+)
+def test_terminal_prompts_appear_in_chat_exactly_once(tmp_path: Path, path: str) -> None:
+    """A prompt appears once whether Pi fired ``input``, skipped it, or expanded the text."""
+    script = (
+        _ASSISTANT_DURABILITY_HARNESS
+        + r"""
+(async () => {
+  const path = process.argv[3];
+  const typed = path === 'expanded-template' ? '/review same prompt' : 'same prompt';
+  const consumed = 'same prompt';
+  const hasInputEvent = path !== 'queued-without-input';
+  const source = path === 'extension' ? 'extension' : 'interactive';
+  for (let timestamp = 1; timestamp <= 2; timestamp++) {
+    if (hasInputEvent) await handlers.input({text: typed, source}, ctx);
+    const message = {role: 'user', timestamp, content: [{type: 'text', text: consumed}]};
+    await handlers.message_start({message}, ctx);
+    await handlers.message_end({message}, ctx);
+  }
+  // Assistant starts never create user bubbles.
+  await handlers.message_start({message: {role: 'assistant',
+    content: [{type: 'text', text: 'answer'}]}}, ctx);
+  await handlers.session_shutdown();
+  const users = posted.filter(event => event.type === 'external_conversation_item' &&
+    event.data.item_data.role === 'user');
+  assert.equal(users.length, 2, 'every prompt must appear exactly once');
+  assert.deepEqual(users.map(event => event.data.item_data.content), [
+    [{type: 'input_text', text: typed}],
+    [{type: 'input_text', text: typed}],
+  ]);
+  assert.notEqual(users[0].data.source_id, users[1].data.source_id);
+})().catch(error => { process.stderr.write(String(error)); process.exit(1); });
+"""
+    )
+    result = _run_node(script, str(_extension_path()), str(tmp_path), path)
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
+def test_unconsumed_prompts_reset_when_pi_goes_idle(tmp_path: Path) -> None:
+    """A prompt Pi accepted but never consumed must not hide a later prompt."""
+    script = (
+        _ASSISTANT_DURABILITY_HARNESS
+        + r"""
+(async () => {
+  // Accepted, then discarded from Pi's queue (or handled as an extension command).
+  await handlers.input({text: 'discarded prompt', source: 'interactive'}, ctx);
+  await handlers.agent_start({}, ctx);
+  await handlers.agent_end({}, ctx);
+  await handlers.message_start({message: {role: 'user',
+    content: [{type: 'text', text: 'later prompt'}]}}, ctx);
+  // A queued follow-up at agent_end is still pending, so it is not forgotten.
+  await handlers.input({text: 'queued follow-up', source: 'interactive'}, ctx);
+  await handlers.agent_start({}, ctx);
+  ctx.hasPendingMessages = () => true;
+  await handlers.agent_end({}, ctx);
+  await handlers.message_start({message: {role: 'user',
+    content: [{type: 'text', text: 'queued follow-up'}]}}, ctx);
+  await handlers.session_shutdown();
+  const users = posted.filter(event => event.type === 'external_conversation_item' &&
+    event.data.item_data.role === 'user').map(event => event.data.item_data.content[0].text);
+  assert.deepEqual(users, ['discarded prompt', 'later prompt', 'queued follow-up']);
+})().catch(error => { process.stderr.write(String(error)); process.exit(1); });
+"""
+    )
+    result = _run_node(script, str(_extension_path()), str(tmp_path))
+    assert result.returncode == 0, result.stdout + result.stderr
+
+
 @pytest.mark.parametrize("kind", ["tool_call", "tool_result", "reasoning", "user", "compaction"])
 def test_history_items_retry_without_losing_identity(tmp_path: Path, kind: str) -> None:
     script = (
@@ -1365,6 +1434,35 @@ def test_compaction_snapshot_orders_history_and_tolerates_receipts(
   assert.deepEqual(retryDelays, []);
   assert.deepEqual(diagnostics, []);
   assert.deepEqual(notices, []);
+  // After compaction Pi flushes the prompts it held back. The accepted prompt
+  // is consumed first and must not be persisted twice. The first flushed
+  // prompt arrives through ``input``; older Pi delivers the rest with
+  // steer()/followUp(), which never fire ``input``. Each must appear once,
+  // after the checkpoint, in consumption order.
+  const consume = (text) => handlers.message_start(
+    {message: {role: "user", content: [{type: "text", text}]}}, ctx,
+  );
+  await consume("covered input");
+  await settleHistory();
+  assert.equal(posted.length, 2, "an accepted prompt is not persisted again when consumed");
+  const items = () => posted.filter((event) => event.type === "external_conversation_item");
+  const releaseOnce = async (count) => {
+    while (items().length < count) await settleHistory();
+    release();
+  };
+  await handlers.input({text: "flushed via prompt", source: "interactive"}, ctx);
+  await releaseOnce(3);
+  await consume("flushed via prompt");
+  await consume("flushed via steer");
+  await releaseOnce(4);
+  await settleHistory();
+  const flushed = items().slice(2);
+  assert.deepEqual(
+    flushed.map((event) => [event.data.item_type, event.data.item_data.content[0].text]),
+    [["message", "flushed via prompt"], ["message", "flushed via steer"]],
+    JSON.stringify(posted.map((event) => [event.type, event.data && event.data.item_type])),
+  );
+  assert.notEqual(flushed[0].data.source_id, flushed[1].data.source_id);
 })().catch((error) => { process.stderr.write(String(error)); process.exit(1); });
 """
     )
@@ -3354,6 +3452,7 @@ fs.writeFileSync(
     serverUrl: "http://omnigent.test",
     sessionId: "session-1",
     authHeaders: { authorization: "Bearer test" },
+    ...(fs.existsSync(configPath) ? JSON.parse(fs.readFileSync(configPath, "utf8")) : {}),
   }),
 );
 process.env.OMNIGENT_PI_NATIVE_CONFIG = configPath;
@@ -3667,34 +3766,91 @@ def test_policy_transient_budget_refreshes_after_park(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_policy_transport_error_fails_closed(tmp_path: Path) -> None:
-    """A persistent transport error fails CLOSED (finding #1).
+@pytest.mark.parametrize(
+    ("failure", "recovery_ms"),
+    [(fault, recovery) for fault in ["transport", "503"] for recovery in [60_000, 200_000]]
+    + [
+        ("connect-timeout", 200_000),
+        ("relay-connect-timeout", 200_000),
+        ("held-then-outage", 260_000),
+        # Slow gateway errors must exhaust the budget rather than look like healthy holds.
+        ("slow-504", 240_000),
+    ],
+)
+def test_policy_transport_error_fails_closed(
+    tmp_path: Path, failure: str, recovery_ms: int
+) -> None:
+    # The generated config must carry the shared outage budget through the JavaScript helper.
+    from omnigent.harnesses.pi_native.bridge import write_extension_files
 
-    PHASE_TOOL_CALL is the sole enforcement point for a native connector tool,
-    so an unevaluable policy must BLOCK, not proceed. Every evaluate POST
-    throws a non-abort transport error; after the transient retry budget
-    elapses the extension returns a deny verdict (fail closed) rather than
-    null, matching omnigent.policies.types.FAIL_CLOSED_PHASES and the Python
-    native hook's fail_closed_hook_output(PreToolUse) → deny.
-    """
-    body = r"""
+    extension, _ = write_extension_files(
+        tmp_path,
+        session_id="session-1",
+        server_url="http://omnigent.test",
+        conversation_url="http://omnigent.test/c/session-1",
+    )
+    body = (
+        "const failure = "
+        + json.dumps(failure)
+        + "; const recoveryMs = "
+        + str(recovery_ms)
+        + r""";
 (async () => {
-  // Always throw a transport error; with fake timers collapsing the backoff
-  // the transient budget elapses quickly and the loop must fail CLOSED.
-  responders = new Array(64).fill("THROW");
+  const started = fakeNow;
+  let held = false;
+  let heldEndedAt = null;
+  const attemptStarts = [];
+  const failUntilRecovery = () => {
+    attemptStarts.push(fakeNow);
+    if (failure === "held-then-outage" && !held) {
+      if (attemptStarts.length === 1) return makeJsonResponse({}, 503);
+      held = true;
+      fakeNow += 200000;
+      heldEndedAt = fakeNow;
+      throw new TypeError("fetch failed", {cause: {code: "UND_ERR_SOCKET"}});
+    }
+    if (fakeNow - started >= recoveryMs) {
+      return makeJsonResponse({result: "POLICY_ACTION_DENY", reason: "server decision"});
+    }
+    if (failure === "slow-504") {
+      fakeNow += 20000;
+      return makeJsonResponse({}, 504);
+    }
+    if (failure.includes("connect-timeout")) {
+      fakeNow += 10000;
+      if (failure === "relay-connect-timeout") return makeJsonResponse({}, 502);
+      throw new TypeError("fetch failed", {cause: {code: "UND_ERR_CONNECT_TIMEOUT"}});
+    }
+    if (failure === "transport") throw new Error("ECONNREFUSED");
+    return makeJsonResponse({}, 503);
+  };
+  responders = new Array(64).fill(failUntilRecovery);
   const verdict = await runToolCall();
-  // Fail closed → a block verdict with the unreachable-server reason.
   assert.equal(verdict && verdict.block, true, JSON.stringify(verdict));
-  assert.match(verdict.reason, /unreachable/);
-  assert.match(verdict.reason, /failing closed/);
-  // It must have actually retried a few times before giving up (not one-shot).
-  assert.ok(evalBodies.length >= 2, "expected retries, got " + evalBodies.length);
+  if (recoveryMs < 180000 || failure === "held-then-outage") {
+    assert.equal(verdict.reason, "server decision");
+    assert.ok(fakeNow - started >= recoveryMs);
+  } else {
+    assert.match(verdict.reason, /failing closed/);
+    assert.ok(fakeNow - started >= 170000 && fakeNow - started <= 200000);
+  }
+  if (failure === "slow-504") {
+    assert.ok(fakeNow - started <= 180000, "the first slow failure must spend the budget");
+    assert.deepEqual(attemptStarts.slice(0, 3), [
+      attemptStarts[0], attemptStarts[0] + 21000, attemptStarts[0] + 43000,
+    ]);
+  }
+  if (failure === "held-then-outage") {
+    assert.equal(attemptStarts[2], heldEndedAt, "a genuine held cut reattaches immediately");
+  }
+  assert.equal(new Set(evalBodies.map(body => body._omnigent_elicitation_id)).size, 1);
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
   process.exit(1);
 });
 """
-    _run_policy_node_script(_extension_path(), tmp_path, body)
+    )
+    _run_policy_node_script(extension, tmp_path, body)
 
 
 @pytest.mark.parametrize("status", [403, 404, 405, 503])
@@ -3744,16 +3900,22 @@ def test_policy_4xx_fails_closed(tmp_path: Path) -> None:
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
-def test_policy_malformed_body_fails_closed(tmp_path: Path) -> None:
+@pytest.mark.parametrize("response_body", ["not json", "{}", '{"result":"unknown"}'])
+def test_policy_malformed_body_fails_closed(tmp_path: Path, response_body: str) -> None:
     """A 200 response with an unparseable body fails CLOSED.
 
     A malformed JSON body yields no verdict and is not retryable, so an
     unevaluable PHASE_TOOL_CALL blocks rather than proceeds.
     """
-    body = r"""
+    # Only an explicit allow verdict can release a tool; malformed objects must block.
+    body = (
+        "const responseBody = "
+        + json.dumps(response_body)
+        + ";"
+        + r"""
 (async () => {
   responders = [
-    (_b) => ({ ok: true, status: 200, text: async () => "not json" }),
+    (_b) => ({ ok: true, status: 200, text: async () => responseBody }),
   ];
   const verdict = await runToolCall();
   assert.equal(verdict && verdict.block, true, JSON.stringify(verdict));
@@ -3764,6 +3926,7 @@ def test_policy_malformed_body_fails_closed(tmp_path: Path) -> None:
   process.exit(1);
 });
 """
+    )
     _run_policy_node_script(_extension_path(), tmp_path, body)
 
 
@@ -4260,6 +4423,46 @@ def test_tui_prompt_route_turn_failure_fails_open(tmp_path: Path) -> None:
       (e) => e.type === "external_conversation_item" && e.data.item_data.role === "user",
     ),
   );
+  finish();
+})().catch((error) => {
+  finish();
+  console.error(error && error.stack ? error.stack : error);
+  process.exit(1);
+});
+"""
+    )
+    _run_extension_script(node, _extension_path(), script)
+
+
+def test_tui_prompt_is_mirrored_before_route_turn_settles(tmp_path: Path) -> None:
+    """Chat shows the prompt while turn routing is still in flight or hung."""
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is required for the pi-native extension e2e test")
+
+    script = (
+        _MODEL_SWITCH_HARNESS
+        + r"""
+(async () => {
+  let routeCalls = 0;
+  global.fetch = async (url, request) => {
+    if (url.endsWith("/hooks/route-turn")) {
+      routeCalls += 1;
+      return new Promise(() => {});
+    }
+    posted.push(JSON.parse(request.body));
+    return { ok: true };
+  };
+  await handlers.session_start({}, ctx);
+  const pending = handlers.input({ text: "one", source: "interactive" }, ctx);
+  await new Promise(setImmediate);
+  assert.equal(routeCalls, 1);
+  const users = posted.filter(
+    (e) => e.type === "external_conversation_item" && e.data.item_data.role === "user",
+  );
+  assert.equal(users.length, 1, "the prompt must be mirrored before routing settles");
+  assert.deepEqual(users[0].data.item_data.content, [{ type: "input_text", text: "one" }]);
+  void pending;
   finish();
 })().catch((error) => {
   finish();

@@ -1,13 +1,4 @@
-// Persisted, per-device preference for which slice the sidebar's session list
-// shows ("All sessions" / "My sessions" / "Shared with me" / "Archived
-// sessions").
-//
-// The sidebar keeps its live React state as the source of truth; these helpers
-// only seed that state on mount and snapshot it when the visible tab changes,
-// so a reload lands on the slice the viewer was last looking at instead of
-// snapping back to the default. It's a device-local view preference — no
-// account or session state is changed — so it lives in localStorage like the
-// other `*Preferences` helpers.
+// Device-local owner and archived preferences seed the sidebar on mount.
 
 const STORAGE_KEY = "omnigent:session-filter";
 
@@ -16,13 +7,12 @@ const STORAGE_KEY = "omnigent:session-filter";
  * vocabulary; kept here so validation and the stored format live together.
  */
 export type SessionFilter = "all" | "mine" | "shared" | "archived";
+/** Owner selection is independent of whether archived sessions are shown. */
+export type SidebarOwnerFilter = Exclude<SessionFilter, "archived"> | "none";
+// One default for new viewers; changing it leaves saved owner choices intact.
+export const DEFAULT_SIDEBAR_OWNER = "mine" as const satisfies SidebarOwnerFilter;
 
-// A first-time viewer lands on their own sessions ("My sessions") rather than
-// the full list: on a shared server the account's own work is what they almost
-// always want first, and on a single-user server "mine" and "all" show the same
-// set, so this is a safe default there too. It's a device-local view
-// preference, so anyone can switch to "All sessions" and the pick persists.
-export const DEFAULT_SESSION_FILTER: SessionFilter = "mine";
+export const DEFAULT_SESSION_FILTER: SessionFilter = DEFAULT_SIDEBAR_OWNER;
 
 const SESSION_FILTERS = new Set<string>(["all", "mine", "shared", "archived"]);
 
@@ -33,10 +23,9 @@ const SESSION_FILTERS = new Set<string>(["all", "mine", "shared", "archived"]);
  * never throws, so a corrupt or stale entry can't strand the viewer on a slice
  * the menu can't show.
  *
- * `multiUser` mirrors the sidebar's own gate: a loopback-only server has one
- * user, so "Shared with me" is dropped from the menu there. A "shared" value
- * stored against a multi-user server therefore falls back to the default
- * rather than scoping the list to a slice with no menu entry to leave it by.
+ * `multiUser` mirrors the sidebar's backend sharing configuration. When sharing
+ * is unavailable, a saved "shared" value falls back to the default rather than
+ * scoping the list to a slice with no menu entry to leave it by.
  */
 export function readSessionFilter(multiUser: boolean): SessionFilter {
   if (typeof window === "undefined") return DEFAULT_SESSION_FILTER;
@@ -61,5 +50,30 @@ export function writeSessionFilter(value: SessionFilter): void {
     window.localStorage.setItem(STORAGE_KEY, value);
   } catch {
     // The filter is a local view preference; losing it is harmless.
+  }
+}
+
+const OWNER_STORAGE_KEY = "omnigent:sidebar-owner";
+
+export function readSidebarOwnerFilter(multiUser: boolean): SidebarOwnerFilter {
+  try {
+    const value = window.localStorage.getItem(OWNER_STORAGE_KEY);
+    if (["all", "mine", "shared", "none"].includes(value ?? ""))
+      return value === "shared" && !multiUser
+        ? DEFAULT_SIDEBAR_OWNER
+        : (value as SidebarOwnerFilter);
+  } catch {
+    return DEFAULT_SIDEBAR_OWNER;
+  }
+  const previous = readSessionFilter(multiUser);
+  // The former Archived view included accessible sessions from every owner.
+  return previous === "archived" ? "all" : previous;
+}
+
+export function writeSidebarOwnerFilter(value: SidebarOwnerFilter): void {
+  try {
+    window.localStorage.setItem(OWNER_STORAGE_KEY, value);
+  } catch {
+    /* Local preference only. */
   }
 }
