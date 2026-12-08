@@ -130,6 +130,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     PROJECT_LABEL_KEY,
+    RETENTION_ARCHIVED_AT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -5246,6 +5247,13 @@ class SqlAlchemyConversationStore(ConversationStore):
                 row.session_overrides = _encode_session_overrides(overrides)
                 ap_changed = True
             if archived is not None:
+                ap_sess.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key == RETENTION_ARCHIVED_AT_LABEL_KEY,
+                    )
+                )
                 # archived lives on the AP conversations row; a visible state change.
                 # Record the archive time as a label on the false->true transition
                 # only, so a redundant re-archive PATCH can't reset the retention
@@ -5333,6 +5341,63 @@ class SqlAlchemyConversationStore(ConversationStore):
             model_override_changed=model_override_changed,
         )
 
+    def _has_pins(self, session: Session, conversation_id: str) -> bool:
+        query = select(SqlConversationLabel.key).where(
+            SqlConversationLabel.workspace_id == current_workspace_id(),
+            SqlConversationLabel.conversation_id == conversation_id,
+        )
+        if session.scalar(query.where(SqlConversationLabel.key == PINNED_LABEL_KEY).limit(1)):
+            return True
+        for prefix in (PINNED_LABEL_KEY + ".", FAMILY_PIN_LABEL_PREFIX):
+            if session.scalar(
+                query.where(
+                    SqlConversationLabel.key >= prefix,
+                    SqlConversationLabel.key < prefix[:-1] + "/",
+                ).limit(1)
+            ):
+                return True
+        return False
+
+    def has_pins(self, conversation_id: str) -> bool:
+        """Probe each pin namespace using the label primary key."""
+        with self._conv_session("check_session_pins") as session:
+            return self._has_pins(session, conversation_id)
+
+    def restore_retention_archive(self, conversation_id: str) -> bool:
+        """Undo only retention's archive, without overriding a person's later archive."""
+
+        def write(session: Session) -> bool:
+            self._lock_conversation(session, conversation_id)
+            row = session.get(SqlConversation, (current_workspace_id(), conversation_id))
+            labels = _fetch_labels(
+                session,
+                conversation_id,
+                keys=(ARCHIVED_AT_LABEL_KEY, RETENTION_ARCHIVED_AT_LABEL_KEY),
+            )
+            if (
+                row is None
+                or not row.archived
+                or not labels.get(RETENTION_ARCHIVED_AT_LABEL_KEY)
+                or labels.get(ARCHIVED_AT_LABEL_KEY) != labels[RETENTION_ARCHIVED_AT_LABEL_KEY]
+            ):
+                return False
+            row.archived = False
+            row.updated_at = now_epoch()
+            session.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key.in_(
+                        (ARCHIVED_AT_LABEL_KEY, RETENTION_ARCHIVED_AT_LABEL_KEY)
+                    ),
+                )
+            )
+            return True
+
+        return run_write_transaction(
+            self._conv_session_immediate, "restore_retained_session", write
+        )
+
     def archive_if_unchanged(self, expected: Conversation) -> bool:
         """Archive under the activity, pin and live-state locks without removing any pins."""
         workspace_id = current_workspace_id()
@@ -5356,28 +5421,18 @@ class SqlAlchemyConversationStore(ConversationStore):
                 or meta.background_work_running
             ):
                 return False
-            pin_query = select(SqlConversationLabel.key).where(
-                SqlConversationLabel.workspace_id == workspace_id,
-                SqlConversationLabel.conversation_id == expected.id,
-            )
-            if (
-                ap_session.scalar(
-                    pin_query.where(SqlConversationLabel.key == PINNED_LABEL_KEY).limit(1)
-                )
-                is not None
-            ):
+            if self._has_pins(ap_session, expected.id):
                 return False
-            for prefix in (PINNED_LABEL_KEY + ".", FAMILY_PIN_LABEL_PREFIX):
-                pin = ap_session.scalar(
-                    pin_query.where(
-                        SqlConversationLabel.key >= prefix,
-                        SqlConversationLabel.key < prefix[:-1] + "/",
-                    ).limit(1)
-                )
-                if pin is not None:
-                    return False
             now = now_epoch()
-            _upsert_labels(ap_session, expected.id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now)
+            _upsert_labels(
+                ap_session,
+                expected.id,
+                {
+                    ARCHIVED_AT_LABEL_KEY: str(now),
+                    RETENTION_ARCHIVED_AT_LABEL_KEY: str(now),
+                },
+                now,
+            )
             recovery = _read_session_recovery(ap_session, expected.id)
             if recovery is not None:
                 _write_session_recovery(

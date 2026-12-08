@@ -14,11 +14,7 @@ from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.server.host_registry import host_owner_scope
-from omnigent.stores.conversation_store import (
-    FAMILY_PIN_LABEL_PREFIX,
-    PINNED_LABEL_KEY,
-    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
-)
+from omnigent.stores.conversation_store import SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, ScheduledTask
@@ -49,22 +45,12 @@ class _RunCursor:
     kept: set[str] = field(default_factory=set)
 
 
-def pinned(conv: Conversation) -> bool:
-    """Whether anyone pinned the session."""
-    return any(
-        key == PINNED_LABEL_KEY
-        or key.startswith((PINNED_LABEL_KEY + ".", FAMILY_PIN_LABEL_PREFIX))
-        for key in (conv.labels or {})
-    )
-
-
 def archivable(conv: Conversation | None, now: float) -> bool:
-    """Whether a scheduler-created session is idle, unpinned and quiet enough to archive."""
+    """Whether a scheduler-created session is idle and quiet enough for a pin check."""
     return (
         conv is not None
         and SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY in (conv.labels or {})
         and not conv.archived
-        and not pinned(conv)
         and conv.live_status not in ("running", "waiting")
         and not conv.pending_elicitation_count
         and not conv.background_work_running
@@ -156,25 +142,47 @@ class SessionRetention:
                     protected.add(session_id)
                 if session_id in protected:
                     continue
-                conv = await asyncio.to_thread(self._conversations.get_conversation, session_id)
-                if not archivable(conv, now) or await self._run_open(session_id):
-                    continue
-                if (
-                    conv is not None
-                    and conv.project_id
-                    and self._keep_project is not None
-                    and await asyncio.to_thread(self._keep_project, conv.project_id)
-                ):
-                    continue
-                assert conv is not None
-                if await self._archive(task, conv):
-                    result.archived.append(session_id)
+                try:
+                    if await self._archive_candidate(task, session_id, now):
+                        result.archived.append(session_id)
+                except Exception:
+                    _logger.exception("Session retention deferred for session %s", session_id)
                 if len(result.archived) >= ARCHIVE_MAX:
                     return
             cursor.after = after
             if after is None:
                 self._runs.pop(task.id, None)
                 break
+
+    async def _archive_candidate(self, task: ScheduledTask, session_id: str, now: float) -> bool:
+        conv = await asyncio.to_thread(
+            self._conversations.get_conversation,
+            session_id,
+            label_keys=(SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,),
+        )
+        if (
+            not archivable(conv, now)
+            or await asyncio.to_thread(self._conversations.has_pins, session_id)
+            or await self._run_open(session_id)
+        ):
+            return False
+        assert conv is not None
+        if (
+            conv.project_id
+            and self._keep_project is not None
+            and await asyncio.to_thread(self._keep_project, conv.project_id)
+        ):
+            return False
+        current = await asyncio.to_thread(self._scheduled_tasks.get, task.id)
+        if current is None or current.session_id == session_id:
+            return False
+        if not await self._archive(task, conv):
+            return False
+        current = await asyncio.to_thread(self._scheduled_tasks.get, task.id)
+        if current is not None and current.session_id == session_id:
+            await asyncio.to_thread(self._conversations.restore_retention_archive, session_id)
+            return False
+        return True
 
     async def _run_open(self, session_id: str) -> bool:
         store = self._scheduled_tasks

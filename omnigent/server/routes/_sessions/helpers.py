@@ -357,6 +357,7 @@ from omnigent.stores.conversation_store import (
     FORK_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
+    RETENTION_ARCHIVED_AT_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
     muted_label_key,
@@ -12078,9 +12079,12 @@ def _reject_server_reserved_label_seed(
     # The archive timestamp is stamped by the server on the archive transition
     # only; a client write would forge the retention clock, including on shared
     # sessions the caller does not own.
-    if ARCHIVED_AT_LABEL_KEY in labels:
+    if internal := next(
+        (key for key in (ARCHIVED_AT_LABEL_KEY, RETENTION_ARCHIVED_AT_LABEL_KEY) if key in labels),
+        None,
+    ):
         raise OmnigentError(
-            f"label {ARCHIVED_AT_LABEL_KEY!r} is server-internal and cannot be set by clients",
+            f"label {internal!r} is server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
     # Pins are per-user: the client may only write the bare canonical

@@ -4393,9 +4393,15 @@ def register_core_routes(
     ) -> bool:
         """Archive a session for a verified owner through the normal lifecycle path."""
         await _require_access(
-            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+            user_id,
+            session_id,
+            LEVEL_OWNER,
+            permission_store,
+            conversation_store,
+            label_keys=() if expected is not None else None,
         )
-        await _require_archive_teardown_replica(request, session_id, conversation_store)
+        if expected is None:
+            await _require_archive_teardown_replica(request, session_id, conversation_store)
         archived = await _set_session_archived(request, session_id, True, expected=expected)
         if archived and expected is None:
             await asyncio.to_thread(

@@ -9,12 +9,17 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 
 import httpx
 import pytest
 from sqlalchemy import event, insert
 
-from omnigent.db.db_models import SqlScheduledTaskRun, current_workspace_id, workspace_scope
+from omnigent.db.db_models import (
+    SqlScheduledTaskRun,
+    current_workspace_id,
+    workspace_scope,
+)
 from omnigent.db.enum_codecs import encode_scheduled_task_run_status
 from omnigent.host.frames import (
     HostHelloFrame,
@@ -35,7 +40,9 @@ from omnigent.runner.transports.ws_tunnel.frames import (
 from omnigent.runtime import init as init_runtime
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
+from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.host_registry import HostRegistry
 from omnigent.server.routes import sessions
 from omnigent.server.routes._sessions import orchestration
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
@@ -50,6 +57,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
 from tests.server.helpers import build_agent_bundle
@@ -96,6 +104,16 @@ def setup(db_uri: str, tmp_path: Path):
         project_store=SqlAlchemyProjectStore(db_uri),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "-factory,-automations_v2"}),
     )
+    app.state.retention_test_stores = {
+        "agent_store": agents,
+        "conversation_store": conversations,
+        "file_store": files,
+        "artifact_store": artifacts,
+        "agent_cache": cache,
+        "host_store": hosts,
+        "project_store": SqlAlchemyProjectStore(db_uri),
+        "feature_flags": resolve_feature_flags({"OMNIGENT_FEATURES": "-factory,-automations_v2"}),
+    }
     yield app, conversations, tasks, agent_id
     app.state.factory.close()
     for session_id in list(orchestration._pending_archive_stops):
@@ -271,6 +289,9 @@ async def test_archiving_only_stops_a_runner_when_a_person_requests_it(
         "recent",
         "interactive",
         "continued",
+        "continued_interleaved",
+        "continued_after_check",
+        "candidate_failure",
         "busy",
         "pages",
         "factory",
@@ -375,29 +396,59 @@ async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
     clock.value = now
     retention = session_retention.for_app(app, conversations)
     interleaved = False
+    continuation_saved = False
 
     def change_candidate(connection, cursor, statement, parameters, context, executemany):
         nonlocal interleaved
-        if (
-            not interleaved
-            and scenario.endswith("_interleaved")
-            and "FROM scheduled_task_runs" in statement
-            and "conversation_id =" in statement
-            and uuid.UUID(ids[1]).bytes in parameters
+        if not interleaved and (
+            (
+                scenario.endswith("_interleaved")
+                and "FROM scheduled_task_runs" in statement
+                and "conversation_id =" in statement
+                and uuid.UUID(ids[1]).bytes in parameters
+            )
+            or (
+                scenario == "continued_after_check"
+                and "UPDATE conversations SET" in statement
+                and uuid.UUID(ids[1]).bytes in parameters
+            )
+            or (
+                scenario == "candidate_failure"
+                and "FROM conversations" in statement
+                and uuid.UUID(ids[1]).bytes in parameters
+            )
         ):
             interleaved = True
             if scenario == "pin_interleaved":
                 conversations.set_labels(ids[1], {PINNED_LABEL_KEY + ".owner": "true"})
             elif scenario == "family_pin_interleaved":
                 conversations.set_family_pin(ids[1], "true", user_id="owner")
+            elif scenario == "continued_interleaved":
+                tasks.update(task.id, session_id=ids[1], session_mode="continue")
+            elif scenario == "candidate_failure":
+                raise RuntimeError("one candidate is temporarily unavailable")
+            elif scenario == "continued_after_check":
+                pass
             else:
                 conversations.set_session_live_status(ids[1], "running")
 
+    def after_archive_commit(connection, record):
+        nonlocal continuation_saved
+        if scenario == "continued_after_check" and interleaved and not continuation_saved:
+            continuation_saved = True
+            tasks.update(task.id, session_id=ids[1], session_mode="continue")
+
     event.listen(tasks._engine, "before_cursor_execute", change_candidate)
+    event.listen(conversations._conv_engine, "checkin", after_archive_commit)
+    if conversations._conv_engine is not tasks._engine:
+        event.listen(conversations._conv_engine, "before_cursor_execute", change_candidate)
     try:
         result = await retention.sweep(now=now)
     finally:
         event.remove(tasks._engine, "before_cursor_execute", change_candidate)
+        event.remove(conversations._conv_engine, "checkin", after_archive_commit)
+        if conversations._conv_engine is not tasks._engine:
+            event.remove(conversations._conv_engine, "before_cursor_execute", change_candidate)
     expected = set(ids[:-5])
     if scenario not in ("keep", "pages"):
         expected.remove(ids[1])
@@ -409,7 +460,7 @@ async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
     assert {
         session_id for session_id in ids if conversations.get_conversation(session_id).archived
     } == expected
-    if scenario.endswith("_interleaved"):
+    if scenario.endswith("_interleaved") or scenario == "continued_after_check":
         assert interleaved
     if scenario == "pin_interleaved":
         assert conversations.get_conversation(ids[1]).labels[PINNED_LABEL_KEY + ".owner"] == "true"
@@ -432,7 +483,7 @@ async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
 
 
 # A cross-workspace inventory must remain bounded even when automations outnumber one page.
-async def test_retention_task_pages_have_an_indexed_query_budget(setup):
+async def test_retention_task_pages_have_an_indexed_query_budget(setup, db_uri):
     from omnigent.server import session_retention
 
     app, conversations, tasks, agent_id = setup
@@ -493,3 +544,172 @@ async def test_retention_task_pages_have_an_indexed_query_budget(setup):
                 assert any("SEARCH scheduled_tasks" in row[-1] for row in plan)
                 assert any("sqlite_autoindex_scheduled_tasks_1" in row[-1] for row in plan)
     assert current_workspace_id() == 0
+    if conversations._conv_engine.dialect.name != "sqlite":
+        return
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    authorized = create_app(
+        **app.state.retention_test_stores,
+        scheduled_task_store=tasks,
+        permission_store=permissions,
+        auth_provider=UnifiedAuthProvider(source="header"),
+    )
+    counts = []
+    try:
+        for label_count in (0, 4000):
+            task = tasks.create(
+                uuid.uuid4().hex, "labels", "Work", "FREQ=HOURLY", None, agent_id, "UTC"
+            )
+            candidate = conversations.create_conversation(
+                agent_id=agent_id, labels={SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "run"}
+            )
+            permissions.grant("local", candidate.id, 4)
+            for offset in range(6):
+                tasks.create_run(
+                    uuid.uuid4().hex,
+                    task.id,
+                    "succeeded",
+                    time.time() - 20000 + offset,
+                    conversation_id=candidate.id if offset == 0 else uuid.uuid4().hex,
+                )
+            conversations.set_labels(
+                candidate.id, {f"a.unrelated.{offset:05}": "true" for offset in range(label_count)}
+            )
+            work = 0
+
+            def count_step():
+                nonlocal work
+                work += 1
+                return 0
+
+            def count_labels(connection, cursor, statement, parameters, context, executemany):
+                handler = count_step if "FROM conversation_labels" in statement else None
+                connection.connection.driver_connection.set_progress_handler(handler, 1)
+
+            engine = conversations._conv_engine
+            event.listen(engine, "before_cursor_execute", count_labels)
+            try:
+                result = await session_retention.for_app(authorized, conversations).sweep(
+                    now=time.time() + 7200
+                )
+                assert candidate.id in result.archived
+            finally:
+                event.remove(engine, "before_cursor_execute", count_labels)
+                with engine.connect() as connection:
+                    connection.connection.driver_connection.set_progress_handler(None, 0)
+            counts.append(work)
+        assert counts[1] <= counts[0] * 3, counts
+    finally:
+        authorized.state.factory.close()
+
+
+# A saved continuation must win whether retention archives before validation or during the save.
+@pytest.mark.parametrize("timing", ["already_archived", "during_save", "manual"])
+async def test_task_update_preserves_a_retention_archived_target(setup, timing, tmp_path):
+    app, conversations, tasks, agent_id = setup
+    tasks = SqlAlchemyScheduledTaskStore(f"sqlite:///{tmp_path / 'separate-tasks.db'}")
+    app = create_app(
+        **app.state.retention_test_stores,
+        scheduled_task_store=tasks,
+    )
+    task = tasks.create(uuid.uuid4().hex, "hourly", "Work", "FREQ=HOURLY", None, agent_id, "UTC")
+    target = conversations.create_conversation(agent_id=agent_id)
+    if timing == "already_archived":
+        assert conversations.archive_if_unchanged(target)
+    elif timing == "manual":
+        conversations.update_conversation(target.id, archived=True)
+    interleaved = False
+
+    def archive_before_save(connection, cursor, statement, parameters, context, executemany):
+        nonlocal interleaved
+        if (
+            timing == "during_save"
+            and not interleaved
+            and "UPDATE scheduled_tasks SET" in statement
+        ):
+            interleaved = True
+            assert conversations.archive_if_unchanged(target)
+
+    event.listen(tasks._engine, "before_cursor_execute", archive_before_save)
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.patch(
+                f"/v1/scheduled-tasks/{task.id}",
+                json={"session_id": target.id, "session_mode": "continue"},
+            )
+    finally:
+        event.remove(tasks._engine, "before_cursor_execute", archive_before_save)
+        app.state.factory.close()
+    assert response.status_code == (400 if timing == "manual" else 200), response.text
+    assert conversations.get_conversation(target.id).archived is (timing == "manual")
+    if timing != "manual":
+        assert tasks.get(task.id).session_id == target.id
+    if timing == "during_save":
+        assert interleaved
+
+
+# A live foreign host must not strand either replica's run-page cursor.
+async def test_retention_replicas_reach_staggered_candidates(setup, monkeypatch):
+    from omnigent.server import session_retention
+    from omnigent.server.routes import _host_launch
+
+    app, conversations, tasks, agent_id = setup
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
+    monkeypatch.setattr(session_retention, "KEEP", 1)
+    monkeypatch.setattr(session_retention, "RUN_PAGE", 1)
+    monkeypatch.setattr(session_retention, "RUN_PAGES_MAX", 1)
+    now = int(time.time())
+    clock = _Clock(now - 10000)
+    monkeypatch.setattr(time, "time", clock.now)
+    task = tasks.create(uuid.uuid4().hex, "hourly", "Work", "FREQ=HOURLY", None, agent_id, "UTC")
+    registries = [HostRegistry(), HostRegistry()]
+    host_ids = [uuid.uuid4().hex for _ in registries]
+    for registry, host_id in zip(registries, host_ids, strict=True):
+        app.state.host_store.upsert_on_connect(host_id, "retention-host", "local")
+        registry.register(
+            host_id,
+            FakeWebSocket(),
+            HostHelloFrame(name="retention-host", version="test", frame_protocol_version=1),
+            owner=None,
+        )
+    candidates = []
+    run_ids = []
+    for offset in range(6):
+        conv = conversations.create_conversation(
+            agent_id=agent_id,
+            host_id=host_ids[1 if offset in (1, 4) else 0],
+            workspace="/repo",
+            labels={SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "run"},
+            runner_id=uuid.uuid4().hex,
+        )
+        candidates.append(conv.id)
+        run_id = uuid.uuid4().hex
+        run_ids.append(run_id)
+        tasks.create_run(
+            run_id, task.id, "succeeded", now - 10000 - offset, conversation_id=conv.id
+        )
+    conversations.set_session_live_status(candidates[2], "running")
+    replicas = []
+    for registry, after in zip(registries, (run_ids[0], run_ids[2]), strict=True):
+        replica = SimpleNamespace(
+            state=SimpleNamespace(
+                session_archive=app.state.session_archive,
+                scheduled_task_store=tasks,
+                host_registry=registry,
+                host_store=app.state.host_store,
+            )
+        )
+        retention = session_retention.for_app(replica, conversations)
+        retention._runs[task.id] = session_retention._RunCursor(after=after, kept={candidates[0]})
+        replicas.append(retention)
+    clock.value = now
+    for host_id in host_ids:
+        app.state.host_store.upsert_on_connect(host_id, "retention-host", "local")
+    for retention in replicas:
+        await retention.sweep(now=now)
+    conversations.set_session_live_status(candidates[2], "idle")
+    for retention in replicas:
+        await retention.sweep(now=now)
+    assert conversations.get_conversation(candidates[2]).archived
+    assert conversations.get_conversation(candidates[4]).archived

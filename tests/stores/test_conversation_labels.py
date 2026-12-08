@@ -552,7 +552,6 @@ def test_conditional_archive_pin_probes_have_bounded_work(conversation_store, pi
                         for offset in range(label_count)
                     ],
                 )
-        expected = conversation_store.get_conversation(conv.id)
         work = 0
 
         def count_step():
@@ -565,6 +564,8 @@ def test_conditional_archive_pin_probes_have_bounded_work(conversation_store, pi
 
         event.listen(engine, "before_cursor_execute", start_count)
         try:
+            expected = conversation_store.get_conversation(conv.id, label_keys=())
+            assert conversation_store.has_pins(conv.id) is (pin_kind != "none")
             assert conversation_store.archive_if_unchanged(expected) is (pin_kind == "none")
         finally:
             event.remove(engine, "before_cursor_execute", start_count)

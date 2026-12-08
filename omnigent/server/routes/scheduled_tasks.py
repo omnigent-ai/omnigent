@@ -1100,6 +1100,19 @@ def create_scheduled_tasks_router(
         assert task.session_id is not None
         await require_session_scope(request, task.session_id)
         conv = await asyncio.to_thread(conversation_store.get_conversation, task.session_id)
+        from omnigent.stores.conversation_store import (
+            ARCHIVED_AT_LABEL_KEY,
+            RETENTION_ARCHIVED_AT_LABEL_KEY,
+        )
+
+        if (
+            conv is not None
+            and conv.archived
+            and conv.labels.get(RETENTION_ARCHIVED_AT_LABEL_KEY)
+            and conv.labels.get(RETENTION_ARCHIVED_AT_LABEL_KEY)
+            == conv.labels.get(ARCHIVED_AT_LABEL_KEY)
+        ):
+            conv = replace(conv, archived=False)
         problem = await continued_session_problem(
             task,
             conv,
@@ -1850,6 +1863,10 @@ def create_scheduled_tasks_router(
                         code=ErrorCode.INVALID_INPUT,
                     ) from exc
                 raise
+        if task.session_id is not None:
+            await asyncio.shield(
+                asyncio.to_thread(conversation_store.restore_retention_archive, task.session_id)
+            )
         if source_copy is not None:
             from omnigent.server.routes._sessions.helpers import _announce_session_added
 
@@ -2786,6 +2803,10 @@ def create_scheduled_tasks_router(
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
             raise
+        if updated.session_id is not None:
+            await asyncio.shield(
+                asyncio.to_thread(conversation_store.restore_retention_archive, updated.session_id)
+            )
         scheduler = _scheduler(request)
         if scheduler is not None and not getattr(
             request.app.state, "scheduled_task_dispatch_enabled", False
