@@ -267,9 +267,11 @@ the header menu), and each place is a separate entry point.
   role's **Remove** button to keep an ordered list of up to five reviewers.
   Any selected reviewer can approve changes; tickets entering review go to the
   first listed role. Additional reviewers must be roles created by a person.
-  Removing one preserves the remaining order; removing all leaves review to the
-  project owner. Shared callers can read the selection but cannot change it.
-  Older servers offer a single-reviewer selector instead.
+  Removing one preserves the remaining order. With an automatic review stage,
+  removing all shows **No reviewer set** because automatic handoffs need an
+  explicit role; a project without that stage shows **Project owner only**.
+  Shared callers can read the selection but cannot change it. Older servers
+  show the same empty states beside their single-reviewer selector.
   A beta-enabled project also offers **Summary → Insights**: a read-only view of
   recorded ticket, session, message, role and board activity over seven UTC days.
   It identifies incomplete collections and read limits. Opening it loads the
@@ -280,6 +282,13 @@ the header menu), and each place is a separate entry point.
   default. The owner can also enable or disable the board in Project settings
   (`web/src/shell/NewProjectButton.test.tsx`,
   `web/src/projectHome/FactoryTeamDialog.test.tsx`).
+  For every automatic review project, the Board shows a separate **Agent review**
+  status. Before another surface loads role details (for example Team, Project
+  settings or an open ticket), it points to **Reviewer details in Team** without
+  adding a role read to Board opening; once loaded, it shows the configured
+  reviewers or **No reviewer set**. When one is missing, Project settings offers
+  **Choose an existing role**; selecting one writes immediately and updates the
+  Board and Team through the existing reviewer setting.
   When Factory and beta storage are available, the owner also gets **Slack
   channels · Beta** in Connections to link or unlink a channel immediately.
   Paste a Slack channel link or enter its ID; client links also fill the workspace
