@@ -18,6 +18,8 @@ from dataclasses import dataclass
 
 import pytest
 
+from omnigent.entities import Conversation
+from omnigent.entities.pagination import PagedList
 from omnigent.errors import OmnigentError
 from omnigent.llms.context_window import ModelPricing
 from omnigent.runtime.policies.builder import load_session_usage
@@ -25,6 +27,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _agent_costs,
     _persist_native_cumulative_usage,
 )
+from omnigent.stores.conversation_store import SpawnTreeUsage
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -859,3 +862,104 @@ async def test_flush_telemetry_reports_the_callers_installation_id(db_uri: str) 
         )
 
     assert [e.host_installation_id for e in events] == ["inst-host-9", None]
+
+
+class _UsagePageStore(SqlAlchemyConversationStore):
+    """Serves the usage roll-up from ``list_spawn_tree_usage``; counts full-row tree listings."""
+
+    def __init__(self, db_uri: str) -> None:
+        super().__init__(db_uri)
+        self.full_tree_listings = 0
+
+    def list_spawn_tree_usage_page(
+        self, root_conversation_id: str, *, limit: int, after: str | None = None
+    ) -> PagedList[SpawnTreeUsage] | None:
+        # The seeded tree fits one page.
+        assert after is None
+        return self.list_spawn_tree_usage(root_conversation_id, limit=limit)
+
+    def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:
+        if kwargs.get("root_conversation_id") is not None:
+            self.full_tree_listings += 1
+        return super().list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("caller_row", ["fresh", "absent", "stale-top-level"])
+async def test_child_flush_publishes_every_ancestor_from_the_stores_usage_read(
+    db_uri: str,
+    usage_events: list[dict],
+    caller_row: str,
+) -> None:
+    """With a store's usage read, a sub-agent's flush publishes the same ancestor totals."""
+    from omnigent.server.routes._sessions.orchestration import (
+        _persist_external_session_usage,
+    )
+    from omnigent.server.schemas import SessionEventInput
+
+    store = _UsagePageStore(db_uri)
+    tree = _seed_usage_tree(store)
+    row = store.get_conversation(tree.leaf)
+    assert row is not None
+    conv_arg = {
+        "fresh": row,
+        "absent": None,
+        "stale-top-level": dataclasses.replace(
+            row, root_conversation_id=row.id, parent_conversation_id=None
+        ),
+    }[caller_row]
+
+    await _persist_external_session_usage(
+        tree.leaf,
+        SessionEventInput(
+            type="external_session_usage",
+            data={"context_tokens": 1234, "cumulative_cost_usd": 4.5, "model": "m1"},
+        ),
+        store,
+        conv_arg,
+    )
+
+    assert store.full_tree_listings == 0
+    assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [
+        (tree.leaf, 20.5),
+        (tree.mid, 22.5),
+        (tree.root, 31.5),
+    ]
+    assert [e["usage_by_model"]["m1"]["input_tokens"] for e in usage_events] == [200, 220, 310]
+
+
+@pytest.mark.asyncio
+async def test_relay_turn_completion_publishes_every_ancestor_from_the_stores_usage_read(
+    db_uri: str,
+    usage_events: list[dict],
+) -> None:
+    """With a store's usage read, a relayed turn's usage reaches every ancestor."""
+    import httpx
+
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    store = _UsagePageStore(db_uri)
+    tree = _seed_usage_tree(store)
+    events = [
+        {"type": "response.in_progress", "response": {"id": "turn-1", "model": "m1"}},
+        {
+            "type": "response.completed",
+            "response": {
+                "id": "turn-1",
+                "usage": {"input_tokens": 100, "output_tokens": 0, "cost_usd": 0.5, "model": "m1"},
+            },
+        },
+    ]
+    body = "".join(f"data: {json.dumps(event)}\n\n" for event in events) + "data: [DONE]\n\n"
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, text=body))
+
+    async with httpx.AsyncClient(base_url="http://runner.example", transport=transport) as runner:
+        await _relay_runner_stream_once(tree.leaf, runner, store)
+
+    assert store.full_tree_listings == 0
+    assert [(e["conversation_id"], e["total_cost_usd"]) for e in usage_events] == [
+        (tree.leaf, 20.5),
+        (tree.mid, 22.5),
+        (tree.root, 31.5),
+    ]
+    assert [e["usage_by_model"]["m1"]["input_tokens"] for e in usage_events] == [300, 320, 410]
