@@ -18,15 +18,20 @@ async function routingRefusal(
   }
 }
 
+/** Tells Link this layer resends a routing refusal; other clients get the saved link. */
+const MANAGER_SETUP_REPLAY_HEADER = "X-Omnigent-Manager-Setup-Replay";
+
 /** Retry only an explicit refusal made before manager setup wrote anything. */
 export async function managerSetupFetch(path: string, init: RequestInit): Promise<Response> {
+  const replayHeaders = new Headers(init.headers);
+  replayHeaders.set(MANAGER_SETUP_REPLAY_HEADER, "1");
   // Keep initial host affinity, but let this layer alone decide whether to replay.
-  const request = { ...init, retryRouting: false };
+  const request = { ...init, headers: replayHeaders, retryRouting: false };
   const response = await authenticatedFetch(path, request);
   const refusal = await routingRefusal(response, init.method === "PATCH");
   if (refusal === null) return response;
   init.signal?.throwIfAborted();
-  const headers = new Headers(init.headers);
+  const headers = new Headers(replayHeaders);
   // An explicit empty key prevents modal-host affinity from overriding a keyless retry.
   headers.set(SLICE_KEY_HEADER, refusal.slice_key ?? "");
   let retried = await authenticatedFetch(path, { ...request, headers });

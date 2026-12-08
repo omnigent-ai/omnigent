@@ -7,6 +7,10 @@ from collections.abc import Awaitable, Callable
 
 import httpx
 
+#: Marks a setup request whose client resends a routing refusal; Link answers others
+#: with the saved link instead of refusing it.
+MANAGER_SETUP_REPLAY_HEADER = "X-Omnigent-Manager-Setup-Replay"
+
 
 async def route_manager_setup(
     request: httpx.Request, send: Callable[[httpx.Request], Awaitable[httpx.Response]]
@@ -28,6 +32,7 @@ async def route_manager_setup(
         _ = request.content
     except httpx.RequestNotRead:
         return await send(request)
+    request.headers[MANAGER_SETUP_REPLAY_HEADER] = "1"
     response = await send(request)
     refusal = await _wrong_replica_refusal(response)
     if refusal is None or "slice_key" not in refusal:

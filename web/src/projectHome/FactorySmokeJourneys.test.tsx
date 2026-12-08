@@ -160,7 +160,13 @@ function serve({
     shareGate: null as Promise<void> | null,
     refuseShare: false,
     requests: [] as string[],
-    calls: [] as { method: string; path: string; body: unknown; sliceKey: string | null }[],
+    calls: [] as {
+      method: string;
+      path: string;
+      body: unknown;
+      sliceKey: string | null;
+      replay: string | null;
+    }[],
   };
   const settings = () => ({
     enabled: state.enabled,
@@ -187,6 +193,7 @@ function serve({
       path,
       body,
       sliceKey: new Headers(init?.headers).get("x-databricks-omnigent-slice-key"),
+      replay: new Headers(init?.headers).get("x-omnigent-manager-setup-replay"),
     });
     if (method === "POST" && path.startsWith(LINKS) && remainingRoutingRefusals-- > 0)
       return json({ error: { code: "wrong_replica", slice_key: "owner-host" } }, 400);
@@ -1327,8 +1334,8 @@ it("repairs failed provisioning without losing Pause", async () => {
   expect(server.calls.filter((request) => /^(PATCH|DELETE)$/.test(request.method))).toEqual([]);
 });
 
-// Link retry cases cover defensive transport behavior. The real Link handler returns
-// 200 with Needs repair for a remote Lead. Repair retries exercise endpoint behavior.
+// Link refuses a remote Lead only for clients that send the replay header; others get the
+// saved link with Needs repair. Repair refuses every client.
 describe("Slack manager replica routing", () => {
   it.each(["link", "repair"])("retries %s once on its owner's host", async (action) => {
     const recorded = serve({
@@ -1351,6 +1358,7 @@ describe("Slack manager replica routing", () => {
     const posts = recorded.filter((call) => call.method === "POST");
     expect(posts[1].sliceKey).toBe("owner-host");
     expect(posts[1].body).toEqual(posts[0].body);
+    expect(posts.map((call) => call.replay)).toEqual(["1", "1"]);
     await waitFor(() => expect(screen.queryByRole("alert")).toBeNull());
   });
 

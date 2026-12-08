@@ -825,6 +825,72 @@ async def test_provisioning_failure_and_interrupted_repair_recover(make: Any) ->
 
 
 @pytest.mark.asyncio
+async def test_link_resends_to_the_lead_replica_without_repair(
+    make: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A Lead on another replica gets one watcher from the client's resend; a client that
+    doesn't resend, and an offline Lead, still get the saved link."""
+    from omnigent.cli_auth import OMNIGENT_SLICE_KEY_HEADER
+    from omnigent.server.routes import _host_launch
+    from omnigent.session_host import SessionRoutingTransport
+    from tests.server.scheduled.test_fire import FakeHostRegistry
+
+    app, _, project, _ = await make("factory", opted_in=True, people=True)
+    monkeypatch.setattr(_host_launch, "_host_sharded", True)
+    factory, tasks = app.state.factory, app.state.scheduled_task_store
+    host_id = factory.live_router_session(factory.project(project)).host_id
+    holder = app.state.host_registry
+    elsewhere = FakeHostRegistry(holder.online - {host_id})
+    replicas: list[str] = []
+
+    async def ingress(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        # Host-sharded ingress: only the host's key reaches replica B, which holds its tunnel.
+        keyed = (OMNIGENT_SLICE_KEY_HEADER.lower().encode(), host_id.encode()) in scope["headers"]
+        if keyed and replicas == ["A"]:
+            assert _claim(app) is None
+        registry = holder if keyed else elsewhere
+        app.state.host_registry = app.state.runner_router._host_registry = registry
+        replicas.append("B" if keyed else "A")
+        await app(scope, receive, send)
+
+    def client(transport: httpx.AsyncBaseTransport) -> httpx.AsyncClient:
+        return httpx.AsyncClient(
+            transport=transport, base_url="http://test", headers={"X-Forwarded-Email": ALICE}
+        )
+
+    async with (
+        client(SessionRoutingTransport(transport=httpx.ASGITransport(app=ingress))) as routed,
+        client(httpx.ASGITransport(app=ingress)) as legacy,
+    ):
+        linked = await _link(routed, project)
+        assert linked.status_code == 200, linked.text
+        assert replicas == ["A", "B"] and linked.json()["manager_state"] == "active"
+        watcher = linked.json()["manager_task_id"]
+        # A repeated Link lands anywhere and keeps the one link and its watcher.
+        assert (await _link(routed, project)).json() == linked.json()
+        assert replicas == ["A", "B", "A"]
+        bindings = factory.beta.list_docs(project, slack_link.BINDING_KIND).items
+        assert [doc.key for doc in bindings] == [linked.json()["id"]]
+        assert [task.id for task in tasks.list(owner_user_id=ALICE)] == [watcher]
+
+        old = await _link(legacy, project, "C0LEGACY")
+        app.state.host_store.set_offline(host_id)
+        offline = await _link(routed, project, "C0OFFLINE")
+    for saved, channel, reason in (
+        (old, "C0LEGACY", "The Lead's host is connected to another replica"),
+        (offline, "C0OFFLINE", "The Lead's host is offline; reconnect it and try again"),
+    ):
+        assert saved.status_code == 200, saved.text
+        assert (saved.json()["manager_state"], saved.json()["manager_reason"]) == (
+            "needs_repair",
+            reason,
+        )
+        assert _claim(app, channel) is not None
+    assert replicas == ["A", "B", "A", "A", "A"]
+    assert [task.id for task in tasks.list(owner_user_id=ALICE)] == [watcher]
+
+
+@pytest.mark.asyncio
 async def test_failed_unlink_holds_its_claim_until_retry(make: Any) -> None:
     """Cleanup failure must retain the claim and polling hold until a retry retires the watcher."""
     app, client, project, binding, task = await _manager(make)

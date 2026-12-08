@@ -31,7 +31,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import ScheduledTask
-from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.errors import ErrorCode, OmnigentError, WrongReplicaError
 from omnigent.factory.beta.routes import BetaCaller, BetaGate
 from omnigent.factory.beta.store import (
     CLAIM_HOLDER_KEY,
@@ -45,6 +45,7 @@ from omnigent.factory.beta.store import (
     SqlAlchemyBetaFactoryStore,
     day_of,
 )
+from omnigent.factory.slack_manager_routing import MANAGER_SETUP_REPLAY_HEADER
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.factory.ticket_store import parse_id
 from omnigent.server.routes.scheduled_task_permissions import (
@@ -207,7 +208,7 @@ def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **de
         )
 
 
-def link(
+def _claim_link(
     store: SqlAlchemyBetaFactoryStore,
     project_id: str,
     channel_id: str,
@@ -222,9 +223,6 @@ def link(
     :raises OmnigentError: ``CONFLICT`` when another project holds the channel, or
         ``NOT_FOUND`` when Factory turned off for the project meanwhile.
     """
-    existing = _link_for(store, project_id, channel_id)
-    if existing is not None:
-        return existing
     binding_id = uuid.uuid4().hex
     payload = {
         "v": 1,
@@ -541,7 +539,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         request: Request, body: SlackLinkBody, caller: BetaCaller = owner
     ) -> dict[str, Any]:
         """Link the project to a Slack channel. A channel another project holds is refused
-        with 409, unless that project is gone."""
+        with 409, unless that project is gone. A client that resends routing refusals gets
+        400 ``wrong_replica`` while the Lead's host is connected to another replica."""
         channel_id, team_id, channel_name = _cleaned(body)
         default_name = request.app.state.picker_curation.default_agent_name
         if (
@@ -552,25 +551,39 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             raise _invalid("The configured default agent is unavailable; choose another default")
         from omnigent.factory.beta.slack_manager import ensure_manager, manager_state
 
-        found = await asyncio.to_thread(
-            link,
-            beta(request),
+        store = beta(request)
+        existing = await asyncio.to_thread(_link_for, store, caller.project.id, channel_id)
+        placement = None
+        placement_error = None
+        saved_task = None
+        try:
+            tasks = request.app.state.factory.slack_manager_tasks()
+            if tasks is not None and existing and existing.get("manager_task_id"):
+                saved_task = await asyncio.to_thread(tasks.get, existing["manager_task_id"])
+            if saved_task is None:
+                placement = await check_manager_host(request, caller, existing)
+        except Exception as error:
+            if (
+                isinstance(error, WrongReplicaError)
+                and request.headers.get(MANAGER_SETUP_REPLAY_HEADER) == "1"
+            ):
+                # The routed retry must precede the channel claim so it cannot undo an Unlink.
+                raise
+            placement_error = error
+
+        found = existing or await asyncio.to_thread(
+            _claim_link,
+            store,
             caller.project.id,
             channel_id,
             team_id=team_id,
             channel_name=channel_name,
             actor=caller.user_id,
         )
-        # Saving the authorized link does not depend on manager placement or a new client.
         try:
-            tasks = request.app.state.factory.slack_manager_tasks()
-            saved_task = (
-                await asyncio.to_thread(tasks.get, found["manager_task_id"])
-                if tasks is not None and found.get("manager_task_id")
-                else None
-            )
-            if saved_task is None:
-                placement = await check_manager_host(request, caller, found)
+            if placement_error is not None:
+                raise placement_error
+            if saved_task is None and (existing is not None or not found.get("manager_task_id")):
                 if placement is None:
                     found["manager_state"] = "lead_not_started"
                     found["manager_reason"] = (
