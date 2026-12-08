@@ -533,7 +533,7 @@ describe("Sidebar session list", () => {
     let roleName = "Reviewer";
     let projectEnabled = true;
     let unavailable = false;
-    let refused = false;
+    let refused: "factory" | "identities" | null = null;
     const requests: string[] = [];
     const originalFetch = globalThis.fetch;
     vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -541,7 +541,9 @@ describe("Sidebar session list", () => {
         .pathname;
       if (path.startsWith(`/v1/projects/${projectId}/`)) {
         requests.push(path);
-        if (refused) return Response.json({ detail: "Forbidden" }, { status: 403 });
+        if (refused && path.endsWith(`/${refused}`)) {
+          return Response.json({ detail: "Forbidden" }, { status: 403 });
+        }
         if (unavailable) return Response.json({ detail: "Unavailable" }, { status: 500 });
         if (path.endsWith("/factory")) {
           return Response.json({ enabled: projectEnabled, permission_level: 4 });
@@ -627,11 +629,53 @@ describe("Sidebar session list", () => {
     chat.rerender(chatTree({ ...enabledInfo, factory_available: false }));
     expect(screen.queryByRole("img", { name: "Code Reviewer agent" })).not.toBeInTheDocument();
     chat.rerender(chatTree(enabledInfo));
-    refused = true;
-    await act(() =>
-      sidebar.queryClient.invalidateQueries({ queryKey: factoryKeys.settings(projectId) }),
-    );
-    await waitFor(() => expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0));
+    async function assertRefusalRecovery(endpoint: "factory" | "identities") {
+      const queryKey =
+        endpoint === "factory"
+          ? factoryKeys.settings(projectId)
+          : factoryKeys.identities(projectId);
+      refused = endpoint;
+      await act(() => sidebar.queryClient.invalidateQueries({ queryKey, exact: true }));
+      await waitFor(() => expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0));
+      expect(screen.queryByRole("img", { name: "Code Reviewer agent" })).not.toBeInTheDocument();
+      refused = null;
+      unavailable = true;
+      await act(async () => {
+        await sidebar.queryClient.invalidateQueries({ queryKey, exact: true });
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+      expect(screen.queryByRole("img", { name: "Code Reviewer agent" })).not.toBeInTheDocument();
+      chat.rerender(<div />);
+      mockConversations([ordinary, personal]);
+      sidebar.refresh();
+      mockConversations([role, lead, ordinary, personal]);
+      sidebar.refresh();
+      chat.rerender(chatTree(enabledInfo));
+      await act(async () => {
+        await sidebar.queryClient.invalidateQueries({ queryKey, exact: true });
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+      expect(screen.queryByRole("img", { name: "Code Reviewer agent" })).not.toBeInTheDocument();
+      await act(async () => {
+        sidebar.queryClient.setQueryData(queryKey, (cached: unknown) => cached);
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 0);
+        });
+      });
+      expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+      unavailable = false;
+      await act(() => sidebar.queryClient.invalidateQueries({ queryKey, exact: true }));
+      await waitFor(() => expect(rowAvatar()).toHaveTextContent("CR"));
+      expect(screen.getByRole("img", { name: "Code Reviewer agent" })).toBeInTheDocument();
+    }
+    await assertRefusalRecovery("factory");
+    await assertRefusalRecovery("identities");
     sidebar.unmount();
     chat.unmount();
 

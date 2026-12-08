@@ -1,12 +1,9 @@
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect } from "react";
 import { factoryKeys, listIdentities } from "@/lib/factoryApi";
-import { ApiError } from "@/lib/sessionsApi";
+import { factoryRoleAccessRefused, watchFactoryRoleAccess } from "./factoryRoleAccess";
 import { apiRoleId } from "./factoryTicketLabels";
 import { readFactorySettings, useFactoryFeature } from "./useFactoryProject";
-
-function accessRefused(error: unknown): boolean {
-  return error instanceof ApiError && [401, 403, 404].includes(error.status);
-}
 
 export function useFactorySessionRole({
   sessionId,
@@ -17,6 +14,8 @@ export function useFactorySessionRole({
   projectId: string | null | undefined;
   labels?: Record<string, string> | null;
 }) {
+  const client = useQueryClient();
+  useEffect(() => watchFactoryRoleAccess(client), [client]);
   const featureOn = useFactoryFeature();
   const identityId = labels?.["omnigent.project_identity_id"];
   const enabled = featureOn && !!projectId && !!sessionId && !!identityId;
@@ -26,16 +25,25 @@ export function useFactorySessionRole({
     enabled,
     staleTime: 30_000,
     retry: false,
+    notifyOnChangeProps: ["data", "error", "fetchStatus", "failureCount"],
   });
   const projectEnabled =
-    enabled && !accessRefused(settings.error) && settings.data?.enabled === true;
+    enabled &&
+    !factoryRoleAccessRefused(client, factoryKeys.settings(projectId ?? "")) &&
+    settings.data?.enabled === true;
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId ?? ""),
     queryFn: ({ signal }) => listIdentities(projectId!, { signal }),
     enabled: projectEnabled,
     staleTime: 30_000,
     retry: false,
+    notifyOnChangeProps: ["data", "error", "fetchStatus", "failureCount"],
   });
-  if (!projectEnabled || !identityId || accessRefused(identities.error)) return null;
+  if (
+    !projectEnabled ||
+    !identityId ||
+    factoryRoleAccessRefused(client, factoryKeys.identities(projectId ?? ""))
+  )
+    return null;
   return identities.data?.data.find((identity) => identity.id === apiRoleId(identityId)) ?? null;
 }
