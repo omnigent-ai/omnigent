@@ -222,6 +222,34 @@ async def test_a_refused_dispatch_returns_at_once_and_writes_a_notice(
     assert "Messaging other sessions is disabled" in notice.text
 
 
+async def test_a_send_whose_turn_failed_before_it_ran_is_refused_not_queued(
+    app: FastAPI, client: httpx.AsyncClient, stores: SimpleNamespace, otto: str
+) -> None:
+    # A native Lead whose runner isn't back yet takes the message into a failed turn.
+    async def reject(request: Any, session_id: str, body: Any) -> dict[str, Any]:
+        return {
+            "queued": True,
+            "item_id": "c" * 32,
+            "rejected": True,
+            "reason": "The runner for this session is not available",
+        }
+
+    app.state.session_event_dispatch = reject
+    lead = _session(stores, title="acme Lead")
+    response = await client.post(
+        "/v1/assistant/send", headers=_from(otto), json={"to": lead, "text": "Set up the team"}
+    )
+
+    sent = response.json()
+    assert (sent["delivery"], sent["reason"]) == ("refused", "unavailable"), sent
+    assert "start or resume the session, then send again" in sent["error"]
+    (notice,) = _take(stores.mail).mail
+    assert notice.reason == "unavailable"
+    assert "The runner for this session is not available" in notice.text
+    row = stores.mail.get(_OWNER, sent["seq"])
+    assert row is not None and row.pending_id is None
+
+
 async def test_a_queued_send_records_its_thread_deadline_and_sender(
     app: FastAPI, client: httpx.AsyncClient, stores: SimpleNamespace, otto: str
 ) -> None:
@@ -245,7 +273,10 @@ async def test_a_queued_send_records_its_thread_deadline_and_sender(
     assert target == lead and event.type == "session_message"
     message = event.data["message"]
     assert message.startswith("[From Otto, your owner's assistant")
-    assert "not an approval" in message and message.endswith("Status?")
+    # The Lead does the work as its owner's request, and still takes it as no approval.
+    assert "Treat it as your owner's request and do the work it asks" in message
+    assert "not an approval" in message and "answers no approval prompt" in message
+    assert message.endswith("Status?")
     row = stores.mail.get(_OWNER, sent["seq"])
     assert row is not None and row.kind == "sent" and row.pending_id == sent["pending_id"]
     assert row.reply_by == sent["reply_by"] and row.sender.name == "acme Lead"

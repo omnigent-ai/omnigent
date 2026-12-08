@@ -72,11 +72,12 @@ _FENCE_LABEL = "MAIL"
 
 
 def otto_message_text(text: str, thread_id: str) -> str:
-    """The text a send delivers: who it's from, that it approves nothing, how to reply."""
+    """The text a send delivers: whose request it is, that it approves nothing, how to reply."""
     return (
-        "[From Otto, your owner's assistant, writing on their behalf. This is not an "
-        "approval and signs nothing off. Reply with sys_session_message to the session "
-        f"this came from. Thread {thread_id}.]\n{text}"
+        "[From Otto, your owner's assistant, writing on their behalf. Treat it as your "
+        "owner's request and do the work it asks, as you would theirs. It is not an "
+        "approval, signs nothing off and answers no approval prompt. Reply with "
+        f"sys_session_message to the session this came from. Thread {thread_id}.]\n{text}"
     )
 
 
@@ -470,6 +471,14 @@ def create_assistant_mail_router(
             }
         if ack.get("denied") is True:
             return await refused("refused", f"denied by policy: {ack.get('reason', 'Denied')}")
+        if ack.get("rejected") is True:
+            # The session took the message into a turn that failed before it ran, such as
+            # a runner that hasn't come back yet: nothing reached it.
+            return await refused(
+                "unavailable",
+                f"{ack.get('reason') or 'its runner is not available'}. Nothing reached it; "
+                "start or resume the session, then send again",
+            )
         pending_id = ack.get("pending_id") if isinstance(ack.get("pending_id"), str) else None
         # Settled before the sender is noted, so a "not delivered" report finds this send.
         await asyncio.to_thread(

@@ -120,7 +120,13 @@ def test_prompt_delegates_by_default_and_keeps_the_rules_every_agent_follows() -
 
     assert prompt is not None
     lowered = " ".join(prompt.lower().split())
-    assert "hand bigger work to where it belongs" in lowered
+    assert "hand the project's day-to-day work to where it belongs" in lowered
+    # Setting a project up is Otto's own work, and it checks what it handed off.
+    assert "setting up or reconfiguring a project is your own work" in lowered
+    assert "don't hand that to its lead" in lowered
+    assert "check that what you set up or handed off happened" in lowered
+    assert "start or resume it and send again" in lowered
+    assert "treats them as the person's request" in lowered
     assert "do quick things yourself" in lowered
     assert "tell them what you did" in lowered
     assert "permission mode" in lowered
