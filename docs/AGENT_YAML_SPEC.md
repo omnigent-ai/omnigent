@@ -1423,7 +1423,8 @@ session viewers to open a workspace-relative file without switching sessions.
 `sys_session_compact()` queues compaction of the calling session after its turn
 ends. Save essential working state first, call it directly, then finish the turn.
 Pending requests coalesce; a queued result confirms acceptance, not completion.
-A request expires if the turn does not settle within one hour.
+A pending request has no time limit; stopping, clearing or deleting the
+session, or restarting the runner, drops it.
 It uses the existing compaction support in Claude SDK and native Claude, Codex,
 OpenCode, Cursor, Pi, Hermes, Qwen and Devin. Other harnesses return an error.
 

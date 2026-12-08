@@ -265,10 +265,6 @@ class _HandleClaudeNativeCostPopupFn(Protocol):
     ) -> Response: ...
 
 
-class _HandleClaudeSdkCompactFn(Protocol):
-    async def __call__(self, conv_id: str, *, defer_if_busy: bool = False) -> Response: ...
-
-
 class _HandleCodexNativeCostPopupFn(Protocol):
     async def __call__(
         self, conv_id: str, elicitation_id: str, message: str, policy_name: str | None = None
@@ -317,7 +313,7 @@ class NativeControls:
         [str, str | None], Coroutine[Any, Any, Response]
     ]
     handle_claude_sdk_clear: Callable[[str], Coroutine[Any, Any, Response]]
-    handle_claude_sdk_compact: _HandleClaudeSdkCompactFn
+    handle_claude_sdk_compact: Callable[[str], Coroutine[Any, Any, Response]]
     handle_codex_native_approval_mode_change: Callable[[str, str], Coroutine[Any, Any, Response]]
     handle_codex_native_clear: Callable[[str], Coroutine[Any, Any, Response]]
     handle_codex_native_compact: Callable[[str], Coroutine[Any, Any, Response]]
@@ -2351,7 +2347,7 @@ def build_native_controls(
             and part.get("text") == "/compact"
         )
 
-    async def _handle_claude_sdk_compact(conv_id: str, *, defer_if_busy: bool = False) -> Response:
+    async def _handle_claude_sdk_compact(conv_id: str) -> Response:
         """Compact a claude-sdk session by sending it the ``/compact`` command.
 
         The Claude SDK owns its own context window in the harness subprocess,
@@ -2384,17 +2380,9 @@ def build_native_controls(
         if _cond is None:
             _cond = asyncio.Condition()
             _ingest_cond[conv_id] = _cond
-        try:
-            async with _cond:
-                while _ingest_now_serving.get(conv_id, 0) != _seq:
-                    if _ingest_cond.get(conv_id) is not _cond:
-                        return Response(status_code=410)
-                    await _cond.wait()
-                if _ingest_cond.get(conv_id) is not _cond:
-                    return Response(status_code=410)
-        except asyncio.CancelledError:
-            _retire_ingest_ticket(conv_id, _seq, _cond)
-            raise
+        async with _cond:
+            while _ingest_now_serving.get(conv_id, 0) != _seq:
+                await _cond.wait()
         try:
             # A turn is already running: buffer so /compact runs as the next turn
             # rather than racing the live one; the buffer drains via
@@ -2403,10 +2391,6 @@ def build_native_controls(
             # — publishing an up-front spinner here would show "Compacting…" while
             # the prior turn is still working, so only the idle path does that.
             if conv_id in _active_turns:
-                if defer_if_busy:
-                    from omnigent.runner.session_compaction import SessionCompactionBusy
-
-                    raise SessionCompactionBusy
                 _session_message_buffers.setdefault(conv_id, []).append(compact_body)
                 return Response(status_code=200)
 
@@ -2442,7 +2426,7 @@ def build_native_controls(
                 _active_turns[conv_id] = _turn_task
                 _turn_task.add_done_callback(_background_tasks.discard)
                 _background_tasks.add(_turn_task)
-            except (Exception, asyncio.CancelledError):
+            except Exception:
                 # Never strand the spinner if the turn fails to start.
                 _sdk_compact_inprogress.discard(conv_id)
                 _publish_event(conv_id, {"type": "response.compaction.failed", "task_id": conv_id})
@@ -2450,9 +2434,8 @@ def build_native_controls(
             return Response(status_code=200)
         finally:
             async with _cond:
-                if _ingest_cond.get(conv_id) is _cond:
-                    _ingest_now_serving[conv_id] = _seq + 1
-                    _cond.notify_all()
+                _ingest_now_serving[conv_id] = _seq + 1
+                _cond.notify_all()
 
     def _retire_ingest_ticket(conv_id: str, seq: int, cond: asyncio.Condition) -> None:
         """Advance the ingest gate past an abandoned ticket once its turn comes."""
@@ -2463,10 +2446,7 @@ def build_native_controls(
                     if _ingest_cond.get(conv_id) is not cond:
                         return  # The session's gate was torn down meanwhile.
                     await cond.wait()
-                if (
-                    _ingest_cond.get(conv_id) is cond
-                    and _ingest_now_serving.get(conv_id, 0) == seq
-                ):
+                if _ingest_now_serving.get(conv_id, 0) == seq:
                     _ingest_now_serving[conv_id] = seq + 1
                     cond.notify_all()
 

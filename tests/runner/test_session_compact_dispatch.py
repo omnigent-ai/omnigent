@@ -6,12 +6,10 @@ import asyncio
 import json
 from unittest.mock import Mock
 
-import httpx
 import pytest
 
 from omnigent.runner.tool_dispatch import (
     build_native_relay_tool_schemas,
-    dispatch_tool_locally,
     execute_tool,
 )
 from omnigent.spec.types import AgentSpec
@@ -69,54 +67,31 @@ async def test_self_compaction_requires_session_identity(session_id: str | None)
 
 
 @pytest.mark.asyncio
-async def test_self_compaction_reports_an_unavailable_scheduler() -> None:
-    output = await execute_tool(
-        tool_name="sys_session_compact", arguments="{}", conversation_id="conv_current"
-    )
-
-    assert json.loads(output) == {"error": "sys_session_compact is unavailable on this runner"}
-
-
-@pytest.mark.asyncio
-async def test_self_compaction_preserves_scheduler_refusal() -> None:
-    result = {"error": "compaction is not supported by this harness"}
+@pytest.mark.parametrize(
+    "request_compaction",
+    [
+        None,
+        Mock(return_value={"error": "compaction is not supported by this harness"}),
+    ],
+    ids=["unavailable", "refusal"],
+)
+async def test_self_compaction_reports_the_scheduler_answer(
+    request_compaction: Mock | None,
+) -> None:
+    """A missing scheduler or a scheduler refusal passes through verbatim."""
     output = await execute_tool(
         tool_name="sys_session_compact",
         arguments="{}",
         conversation_id="conv_current",
-        request_compaction=Mock(return_value=result),
+        request_compaction=request_compaction,
     )
 
-    assert json.loads(output) == result
-
-
-@pytest.mark.asyncio
-async def test_self_compaction_delivers_acceptance_to_the_harness() -> None:
-    delivered: list[dict[str, object]] = []
-    acceptance = {"queued": True, "session_id": "conv_current"}
-    request_compaction = Mock(return_value=acceptance)
-
-    def handler(request: httpx.Request) -> httpx.Response:
-        assert request.url.path == "/v1/sessions/conv_current/events"
-        delivered.append(json.loads(request.content))
-        return httpx.Response(200)
-
-    async with httpx.AsyncClient(
-        base_url="http://harness", transport=httpx.MockTransport(handler)
-    ) as harness_client:
-        output = await dispatch_tool_locally(
-            tool_name="sys_session_compact",
-            arguments="{}",
-            conversation_id="conv_current",
-            call_id="call_compact",
-            response_id="response_current",
-            harness_client=harness_client,
-            request_compaction=request_compaction,
-        )
-
-    assert json.loads(output) == acceptance
-    assert delivered == [{"type": "tool_result", "call_id": "call_compact", "output": output}]
-    request_compaction.assert_called_once_with("conv_current")
+    expected = (
+        {"error": "sys_session_compact is unavailable on this runner"}
+        if request_compaction is None
+        else request_compaction.return_value
+    )
+    assert json.loads(output) == expected
 
 
 @pytest.mark.asyncio

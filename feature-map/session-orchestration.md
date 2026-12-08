@@ -13,8 +13,8 @@ MCP independent creation.
 - `self-compact`: an agent requests compaction of its own session with
   `sys_session_compact()`. It queues until the current turn ends, combines
   duplicate pending requests, and refuses unsupported harnesses. Stop, Clear,
-  deletion, or terminal exit cancels pending compaction. Waiting for idle or
-  retrying busy admission expires after an hour; dispatched controls are not timed out.
+  deletion, or terminal exit cancels pending compaction. A pending request
+  has no time limit and does not survive a runner restart.
 - `message`: sender without edit-level sharing, same owner and workspace; shared destinations are
   allowed and their readers see the message. Normal queue/steering applies.
 - `sender-attribution`: a delivered message starts with `[Message from session <id>]`.
@@ -317,7 +317,7 @@ server's sandbox configuration (for example, Modal or Daytona). Other deployment
 can supply their own provider through the existing launcher interface.
 
 - `self-compact` component coverage: `uv run --no-sync pytest
-  tests/runner/test_session_compact_dispatch.py tests/runner/test_session_compaction.py
+  tests/runner/test_session_compact_dispatch.py
   tests/runner/test_app_sessions_native_events_options.py -k 'compact' --reruns 0`.
   These non-browser checks cover self-only dispatch, native turn settlement,
   SDK continuation, duplicate requests, unsupported harnesses, and teardown.

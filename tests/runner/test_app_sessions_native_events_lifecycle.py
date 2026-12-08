@@ -4740,7 +4740,7 @@ async def test_terminal_exit_release_preserves_a_replacement(
     resources = app.state.session_resource_registry
     resources.note_external_session_status(session_id, "idle")
     app.state.native_pane_status[session_id] = "idle"
-    assert app.state.session_compaction.request(session_id)["status"] == "queued"
+    assert app.state.request_session_compaction(session_id)["status"] == "queued"
     publish_exit = resources._terminal_exit_publisher
     assert publish_exit is not None
     publish_exit(
@@ -4776,13 +4776,15 @@ async def test_terminal_exit_release_preserves_a_replacement(
         if replacement is None:
             await poll_until_async(lambda: teardown.await_count == 1, timeout_s=2)
             teardown.assert_awaited_once_with(session_id)
-            assert not app.state.session_compaction.has_pending
+            assert session_id not in app.state.session_compact_pending
             assert not app.state.has_active_work()
         else:
             teardown.assert_not_awaited()
-            assert app.state.session_compaction.has_pending
+            assert session_id in app.state.session_compact_pending
     finally:
-        await app.state.session_compaction.cancel_all()
+        # A replacement keeps the request pending; withdraw it so the test's
+        # settle loop ends with the app.
+        app.state.session_compact_pending.discard(session_id)
         _session_event_queues_ref.pop(session_id, None)
 
 

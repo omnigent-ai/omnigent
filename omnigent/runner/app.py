@@ -253,6 +253,10 @@ _SESSION_INIT_CANCEL_TIMEOUT_S = 20.0
 
 # Pending questions outlive prompt delivery; poll outside the turn watchdog.
 _CLAUDE_PENDING_PROMPT_POLL_S = 0.5
+# How often a pending agent-requested compaction rechecks settlement.
+_SESSION_COMPACT_POLL_INTERVAL_S = 0.25
+# How long graceful shutdown waits for compaction controls being dispatched.
+_SESSION_COMPACT_WITHDRAW_TIMEOUT_S = 5.0
 
 # How long a message refused by a launcher sign-in may wait, including the time the server
 # already had it queued. Must stay inside the server's pending-input lifetime, so a refusal
@@ -1706,6 +1710,13 @@ def create_runner_app(
     _compaction_stopped_turns: set[str] = set()
     _compaction_controls_inflight: dict[str, int] = {}
     _compaction_cancel_epochs: dict[str, int] = {}
+    # Agent-requested compactions waiting for their session to settle; the
+    # settle loop consumes each entry.
+    _session_compact_pending: set[str] = set()
+    app.state.session_compact_pending = _session_compact_pending
+    # Sessions whose compaction control is being dispatched right now.
+    _session_compact_dispatching: dict[str, asyncio.Task[None]] = {}
+    app.state.session_compact_dispatching = _session_compact_dispatching
     _native_pane_status: dict[str, str] = {}
     app.state.native_pane_status = _native_pane_status
     # Detached watchers answering a /model confirm dialog that pops after
@@ -1858,6 +1869,13 @@ def create_runner_app(
         record as it was.
         """
         _native_pane_status[session_id] = status
+        if status in ("idle", "failed") and session_id in _compaction_stopped_turns:
+            # Watcher-only idles (Claude sends no Stop hook on interrupt) must
+            # reopen too; run after the caller's adjacent registry update.
+            with contextlib.suppress(RuntimeError):
+                asyncio.get_running_loop().call_soon(
+                    _resume_native_compaction_if_settled, session_id
+                )
         if inferred is True and status == "running":
             return
         reason = (
@@ -1984,7 +2002,7 @@ def create_runner_app(
         return held
 
     def _has_active_work(*, include_pane_activity: bool = True) -> bool:
-        if _session_compaction.has_pending:
+        if _session_compact_dispatching:
             return True
         if _active_turns:
             return True
@@ -5163,7 +5181,7 @@ def create_runner_app(
             _invalidate_compaction_origin(conv_id)
             await _forward_harness_interrupt(conv_id, turn_epoch=turn_epoch)
             if _turn_bind_epoch.get(conv_id, 0) == turn_epoch:
-                await _session_compaction.cancel(conv_id)
+                await _cancel_session_compaction(conv_id)
             # Floor: force-cancel the runner Task when we own one. In stream mode
             # there is no Task here — ``_resync_turn_state`` owns the sentinel pop,
             # and direct interrupt/stop callers rely on the forwarded interrupt
@@ -7871,7 +7889,6 @@ def create_runner_app(
                                                     filesystem_registry=filesystem_registry,
                                                     effective_harness=harness_name,
                                                     wake_on_async_result=_wake_on_async_result,
-                                                    request_compaction=_request_session_compaction,
                                                     caller_user_id=(
                                                         _caller_user_id
                                                         if isinstance(_caller_user_id, str)
@@ -9415,11 +9432,6 @@ def create_runner_app(
     _opencode_native_model_options = _native_controls.opencode_native_model_options
     _teardown_session_terminals = _native_controls.teardown_session_terminals
 
-    from omnigent.runner.session_compaction import (
-        SessionCompactionBusy,
-        SessionCompactionQueue,
-    )
-
     _compact_handlers: dict[str, Callable[[str], Coroutine[Any, Any, Response]]] = {
         "claude-native": _handle_claude_native_compact,
         "codex-native": _handle_codex_native_compact,
@@ -9448,43 +9460,6 @@ def create_runner_app(
             )
         return False
 
-    async def _compact_settled_session(session_id: str) -> Response:
-        if _session_harness_name(session_id) == "claude-sdk":
-            return await _handle_claude_sdk_compact(session_id, defer_if_busy=True)
-        cond = _ingest_cond.setdefault(session_id, asyncio.Condition())
-        async with cond:
-            while _ingest_next_seq.get(session_id, 0) != _ingest_now_serving.get(session_id, 0):
-                await cond.wait()
-            seq = _ingest_next_seq.get(session_id, 0)
-            _ingest_next_seq[session_id] = seq + 1
-        try:
-            harness = _session_harness_name(session_id)
-            if _compaction_is_busy(session_id) or harness == "claude-sdk":
-                raise SessionCompactionBusy
-            handler = _compact_handlers.get(harness or "")
-            if handler is None:
-                return Response(status_code=204)
-            dispatch = asyncio.create_task(handler(session_id))
-            try:
-                return await asyncio.shield(dispatch)
-            except asyncio.CancelledError:
-                # Native handlers may still be typing from a worker thread.
-                with contextlib.suppress(Exception):
-                    await dispatch
-                raise
-        finally:
-
-            async def release_ingest() -> None:
-                async with cond:
-                    if _ingest_cond.get(session_id) is cond:
-                        _ingest_now_serving[session_id] = seq + 1
-                        cond.notify_all()
-
-            release = asyncio.create_task(release_ingest(), name=f"compact-release-{session_id}")
-            _background_tasks.add(release)
-            release.add_done_callback(_background_tasks.discard)
-            await asyncio.shield(release)
-
     def _compaction_request_failed(session_id: str, failure: Response | Exception) -> None:
         _logger.warning(
             "Queued compaction failed for session=%s: %s",
@@ -9492,22 +9467,55 @@ def create_runner_app(
             failure.status_code if isinstance(failure, Response) else type(failure).__name__,
             extra={"session_id": session_id},
         )
-        # These controls publish their own failure before returning a response.
-        if isinstance(failure, Response) and _session_harness_name(session_id) in {
-            "cursor-native",
-            "qwen-native",
-        }:
+        # These controls publish their own failure for the exceptions they
+        # catch; anything else still needs the generic event.
+        harness = _session_harness_name(session_id)
+        if (isinstance(failure, Response) and harness in {"cursor-native", "qwen-native"}) or (
+            isinstance(failure, Exception) and harness == "claude-sdk"
+        ):
             return
         _publish_event(session_id, {"type": "response.compaction.failed"})
 
-    _session_compaction = SessionCompactionQueue(
-        supported_harnesses=_compact_handlers,
-        compact=_compact_settled_session,
-        busy=_compaction_is_busy,
-        harness=_session_harness_name,
-        on_error=_compaction_request_failed,
-    )
-    app.state.session_compaction = _session_compaction
+    async def _compact_session_when_settled(session_id: str) -> None:
+        """Run a pending compaction control once the turn and the ingest gate settle.
+
+        Withdrawing the request ends the wait, so this task is never cancelled.
+        """
+        while session_id in _session_compact_pending and not _shutting_down.is_set():
+            if (
+                session_id in _compaction_stopped_turns
+                or _ingest_next_seq.get(session_id, 0) != _ingest_now_serving.get(session_id, 0)
+                or _compaction_is_busy(session_id)
+            ):
+                await asyncio.sleep(_SESSION_COMPACT_POLL_INTERVAL_S)
+                continue
+            # No await from these checks to the control's first step, so the
+            # gate is still quiet.
+            _session_compact_pending.discard(session_id)
+            _session_compact_dispatching[session_id] = cast(
+                "asyncio.Task[None]", asyncio.current_task()
+            )
+            # The claude-sdk control takes its own ingest ticket; native
+            # controls type under this one.
+            holds_gate = _session_harness_name(session_id) != "claude-sdk"
+            seq = _ingest_next_seq.get(session_id, 0)
+            cond = _ingest_cond.setdefault(session_id, asyncio.Condition())
+            if holds_gate:
+                _ingest_next_seq[session_id] = seq + 1
+            try:
+                response = await _compact_session(session_id)
+                if response.status_code != 200:
+                    _compaction_request_failed(session_id, response)
+            except Exception as error:  # noqa: BLE001 - report deferred control failures.
+                _compaction_request_failed(session_id, error)
+            finally:
+                _session_compact_dispatching.pop(session_id, None)
+                if holds_gate:
+                    async with cond:
+                        if _ingest_cond.get(session_id) is cond:
+                            _ingest_now_serving[session_id] = seq + 1
+                            cond.notify_all()
+            return
 
     def _resume_native_compaction_if_settled(session_id: str) -> None:
         if (
@@ -9539,8 +9547,24 @@ def create_runner_app(
         _compaction_cancel_epochs[session_id] = _compaction_cancel_epochs.get(session_id, 0) + 1
 
     async def _cancel_session_compaction(session_id: str) -> None:
+        """Withdraw a pending request and wait out a control being dispatched."""
         _invalidate_compaction_origin(session_id)
-        await _session_compaction.cancel(session_id)
+        _session_compact_pending.discard(session_id)
+        dispatching = _session_compact_dispatching.get(session_id)
+        if dispatching is not None and dispatching is not asyncio.current_task():
+            # Shielded so a cancelled caller cannot abandon a control mid-flight.
+            await asyncio.shield(dispatching)
+
+    async def _withdraw_session_compactions() -> None:
+        """Withdraw every pending request and wait out dispatching controls."""
+        _session_compact_pending.clear()
+        dispatching = [
+            asyncio.shield(task)
+            for task in _session_compact_dispatching.values()
+            if not task.done()
+        ]
+        if dispatching:
+            await asyncio.wait(dispatching, timeout=_SESSION_COMPACT_WITHDRAW_TIMEOUT_S)
 
     def _compaction_origin_guard(
         session_id: str, owns_turn: Callable[[], bool] | None = None
@@ -9561,12 +9585,35 @@ def create_runner_app(
         _resume_native_compaction_if_settled(session_id)
         if session_id in _compaction_stopped_turns:
             return {"session_id": session_id, "error": "The current turn is being interrupted."}
-        result = _session_compaction.request(session_id)
-        if "error" not in result and is_native_harness(_session_harness_name(session_id)):
+        if _session_harness_name(session_id) not in _compact_handlers:
+            return {
+                "session_id": session_id,
+                "error": "Compaction is unavailable for this harness.",
+            }
+        if is_native_harness(_session_harness_name(session_id)):
             # A calling tool proves the turn is active even if its start edge is delayed.
             _record_native_pane_status(session_id, "running")
             resource_registry.note_external_session_status(session_id, "running")
-        return result
+        already_queued = (
+            session_id in _session_compact_pending or session_id in _session_compact_dispatching
+        )
+        if not already_queued:
+            _session_compact_pending.add(session_id)
+            settle = asyncio.create_task(
+                _compact_session_when_settled(session_id),
+                name=f"session-compact-{session_id}",
+            )
+            settle.add_done_callback(_background_tasks.discard)
+            _background_tasks.add(settle)
+        return {
+            "session_id": session_id,
+            "status": "queued",
+            "already_queued": already_queued,
+            "message": "Compaction runs after this turn ends. Finish the current turn now.",
+        }
+
+    app.state.request_session_compaction = _request_session_compaction
+    app.state.withdraw_session_compactions = _withdraw_session_compactions
 
     register_live_mcp_routes(app, process_manager=process_manager)
     register_model_option_routes(
