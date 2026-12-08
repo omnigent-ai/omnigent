@@ -95,6 +95,33 @@ omnigent host --server https://omnigent.example.com
 Add `--headless=new` to run Chrome without a window. The address may be the
 `http://` debugging address or Chrome's `ws://` browser endpoint.
 
+## Make it the default browser
+
+With the feature on, **Settings** > **General** > **Links** has **Default
+browser** in place of the "Open links in the in-app browser" switch. It is one
+choice, kept on this device, for where Omnigent opens a page for you:
+
+- **System browser** opens chat links in your usual browser.
+- **In-app browser** (desktop app only) opens them in the session's Browser
+  tabs, as the switch did.
+- **Chrome browser** opens them in the session's Chrome browser tab, opening
+  the tab if it isn't open. In the desktop app, the workspace's new browser tab
+  (⌘T) opens the Chrome browser tab too.
+
+The switch's setting carries over: on becomes **In-app browser** and off
+becomes **System browser**. In a plain browser, which has no in-app browser,
+only **System browser** and **Chrome browser** are offered. Cmd/Ctrl+click
+opens the link in the chosen browser too, and Shift+click always opens your
+system browser.
+
+If the Chrome browser tab can't open the link, the link goes to the in-app
+browser, or else your system browser. That happens when you aren't the
+session's owner, the session isn't running, browser setup is running, the page
+needs a signed-in profile (the tab keeps its **Set up browser** card), or the
+tab doesn't connect within 10 seconds. In a plain browser, the tab offers the
+link to open in a new tab instead. With the feature off, the switch and links
+work as they did before.
+
 ## Signing the browser in
 
 Some sites admit a sign-in only from a managed browser: the identity provider
@@ -107,29 +134,81 @@ account, accept the managed-profile prompt, then restart Chrome with the
 profile it moved the account into (`--profile-directory`). These manual steps
 have not been verified end to end with Omnigent yet.
 
-Host-owned Chrome on a host with a screen can run that sign-in for you when the
-deployment has a profile setup setting (below). The host closes its headless
-Chrome and opens a visible Chrome window on the same profile at
-`setup_start_url`; you sign in there and accept the managed-profile prompt.
-The window is visible because headless Chrome can't show security-key or passkey
-prompts, and only the host can control it: while it is open, the tab and agents
-can't reach Chrome. Setup finishes when a tab in the new work profile reaches
-`setup_done_pattern`, or, without one, when you close the window; either way
-Chrome must show a signed-in account, or setup fails. The host then
-relaunches headless Chrome on that profile and the same port, and reopens each
-session's pages. A window with no page change for 10 minutes, or closed without
-an account, ends setup and Chrome comes back as it was. One setup runs per host,
-at most 3 start in 10 minutes, and a reset deletes the profile and signs it
-out. The tab's button for this comes in a later release; the server routes are
-`POST /v1/sessions/{session_id}/resources/chrome_browser/setup` (and
-`.../setup/cancel`, `.../reset`, and `GET .../setup` for the host's current
-setup state), for the session's owner, who must also own the host.
+Host-owned Chrome on a host with a screen can run that sign-in for you. It is
+opt-in twice over: the host must own its Chrome (above), and the deployment
+must have a profile setup setting (below) that says where sign-in starts and
+which pages need it.
 
-A signed-in profile is shared with everything on the host. Every agent in every
-session on the host can reach this Chrome over the DevTools protocol and act as
-whoever it is signed in as: read their mail and documents, and send or edit as
-them. Nothing stops an agent from doing so. Only sign it in on a host whose
-sessions you trust with that account.
+### Set up the browser from the tab
+
+When a page needs a signed-in profile, the tab says "This browser needs to be
+signed in to open this page." with **Set up browser** and **Not now**. **Not
+now** puts the card away for that page so you can use it as it is.
+
+**Set up browser** closes the host's headless Chrome and opens a visible Chrome
+window on the host, on the same profile, at `setup_start_url`. In that window:
+
+1. Sign in to your work account.
+2. Accept when Chrome asks to make this a work profile. Chrome may move the
+   sign-in to a new window; keep going there.
+3. Finish any further sign-in until the deployment's done page loads.
+
+The tab says "Finish signing in in the Chrome window on <host>." while this
+runs, and **Cancel** closes the window and brings Chrome back as it was. The
+window is visible because headless Chrome can't show security-key or passkey
+prompts, and only the host can control it: while it is open, the tab and agents
+can't reach Chrome.
+
+Setup finishes when a tab in the new work profile reaches `setup_done_pattern`,
+or, without one, when you close the window; either way Chrome must show a
+signed-in account, or setup fails. The host then relaunches
+headless Chrome on that profile and the same port, reopens each session's
+pages. If you typed an address that bounced to the sign-in page, the tab opens
+it again. A window with no
+page change for 10 minutes, or closed without an account, ends setup: Chrome
+comes back as it was, and the tab shows why with **Try again**.
+
+One setup runs per host, and at most 3 start in 10 minutes, because each one
+restarts the Chrome every session uses. While it runs, the Chrome browser tab
+of every other session on the host says "Browser setup is running (started
+from <session>)." and comes back on its own page when it ends. A host whose
+Omnigent predates setup says it is too old to set the browser up; update
+Omnigent on the host.
+
+### What a signed-in browser shares
+
+The host has one Chrome and one profile for all its sessions. Each session
+keeps its own tabs, but cookies, sign-ins, site storage, permissions,
+downloads and extensions are shared: signing in once signs every session in,
+and signing out of a site in one session signs every session out.
+
+**Agents can act as you.** Every agent in every session on the host can reach
+this Chrome over the DevTools protocol and act as whoever it is signed in as:
+read their mail and documents, and send or edit as them. Nothing stops an
+agent from doing so, and agents keeping to their own session's tabs is a
+convention, not enforced. Only sign it in on a host whose sessions you trust
+with that account. The tab itself stays owner-only: people a session is shared
+with never see the browser.
+
+### Reset the browser
+
+To sign the browser out, choose **⋯** > **Reset browser…** in the tab's
+toolbar and confirm "Sign this browser out and delete its profile?". The host
+stops Chrome, deletes its profile and setup state (it keeps the port), and
+relaunches it signed out; every session's pages close. This is also the way
+back after turning the profile setup setting off.
+
+With the host stopped, the same reset runs from the command line:
+
+```bash
+omnigent host --reset-chrome-browser
+```
+
+It refuses while a host on this machine, or its Chrome, is running. The tab
+calls these server routes, which other clients can call too:
+`POST /v1/sessions/{session_id}/resources/chrome_browser/setup` (and
+`GET .../setup` for the host's current setup state, `.../setup/cancel`,
+`.../reset`). They are for the session's owner, who must also own the host.
 
 ### Telling the tab which pages need a signed-in profile
 
