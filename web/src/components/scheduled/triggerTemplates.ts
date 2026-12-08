@@ -563,6 +563,10 @@ export type FactoryIntakeSource = Extract<
   "jira" | "linear" | "github" | "pagerduty"
 >;
 
+export function factoryIntakeName(source: TriggerSource, projectName: string): string {
+  return `${triggerServiceName(source)} intake for ${projectName}`;
+}
+
 /** Owner-created intake instructions, reusing normal ticket links and automation execution. */
 export function factoryIntakePreset(
   source: FactoryIntakeSource,
@@ -570,7 +574,7 @@ export function factoryIntakePreset(
   stage: { id: string; name: string },
 ) {
   return {
-    name: `${triggerServiceName(source)} intake for ${project.name}`,
+    name: factoryIntakeName(source, project.name),
     instructions: [
       `Turn each matching source item into a Factory ticket in project ${JSON.stringify(project.name)} (project_id ${JSON.stringify(project.id)}).`,
       `For a new ticket, use initial stage ${JSON.stringify(stage.name)} (stage_id ${JSON.stringify(stage.id)}).`,

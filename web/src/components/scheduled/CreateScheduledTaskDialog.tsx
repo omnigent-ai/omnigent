@@ -79,6 +79,7 @@ import {
   combineTriggerPrompt,
   decodeTriggerPrompt,
   emptyTriggerFields,
+  factoryIntakeName,
   isTaskSessionTriggerPrompt,
   encodeTriggerPrompt,
   hasTriggerHeader,
@@ -1723,10 +1724,14 @@ function ScheduledTaskDialogContent({
       timezone,
       sessionMode: pickedSessionMode,
     };
-    const previousDefaultName =
-      triggerType === "schedule" ? (initialName ?? "") : TRIGGER_TEMPLATES[triggerType].name;
-    const nextDefaultName =
-      next === "schedule" ? (initialName ?? "") : TRIGGER_TEMPLATES[next].name;
+    const defaultName = (source: AutomationTriggerType) =>
+      source === "schedule"
+        ? (initialName ?? "")
+        : factoryIntakePreset && initialProject
+          ? factoryIntakeName(source, initialProject.name)
+          : TRIGGER_TEMPLATES[source].name;
+    const previousDefaultName = defaultName(triggerType);
+    const nextDefaultName = defaultName(next);
     const customName = name.trim() !== "" && name !== previousDefaultName;
     const draft = typeDrafts.current[next];
     const nextPrompt = trigger !== null ? triggerFields.instructions : prompt;

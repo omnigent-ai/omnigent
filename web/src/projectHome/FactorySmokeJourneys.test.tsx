@@ -613,66 +613,73 @@ const CONNECTIONS_INFO = {
 };
 
 // Permission and visibility boundaries must not become a background task inventory.
-it.each(["owner", "shared", "factory-off", "automations-off", "projects-off", "unavailable"])(
-  "gates Connections requests for %s and leaves a closed menu idle",
-  async (mode) => {
-    const server = serve();
-    server.refuseTasks = mode === "unavailable";
-    const info = {
-      ...CONNECTIONS_INFO,
-      features: { ...CONNECTIONS_INFO.features, factory: mode !== "factory-off" },
-      automations_enabled: mode !== "automations-off",
-      scheduled_task_projects: mode !== "projects-off",
-    };
-    const view = mount(
-      <FactoryConnectionsMenu
-        projectId={PROJECT_ID}
-        projectName="Payments"
-        initialStage={STAGES[0]}
-        owner={mode !== "shared"}
-        slackAvailable={false}
-        onOpenSlackSettings={() => undefined}
-      />,
-      undefined,
-      info,
-    );
-    const taskReads = () =>
-      server.requests.filter((request) => request.includes("scheduled-tasks"));
-    expect(taskReads()).toEqual([]);
-    if (mode.endsWith("off")) {
-      expect(screen.queryByRole("button", { name: "Connections" })).toBeNull();
-      return;
-    }
-    fireEvent.click(screen.getByRole("button", { name: "Connections" }));
-    if (mode === "shared") {
-      expect(screen.getByText(/Source automations are private/)).toBeVisible();
-      expect(screen.queryByText("Your automations", { exact: false })).toBeNull();
-      expect(taskReads()).toEqual([]);
-      return;
-    }
-    if (mode === "unavailable") {
-      await screen.findByText("Could not load your automations.");
-      expect(screen.queryByText("No automations configured.")).toBeNull();
-      expect(screen.queryByText("PRIVATE provider detail")).toBeNull();
-      return;
-    }
-    await screen.findAllByText("No automations configured.");
-    expect(taskReads()).toHaveLength(1);
-    expect(screen.getByRole("button", { name: "Manage channel links" })).toBeDisabled();
-    fireEvent.click(screen.getByRole("button", { name: "Connections" }));
-    await act(() => view.client.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY }));
-    expect(taskReads()).toHaveLength(1);
-  },
-);
-
-// A successful task/run is not proof of provider access or confirmed ticket intake.
-it("opens board Connections, keeps stale rows and distinguishes task and run states", async () => {
+it.each([
+  "owner",
+  "shared",
+  "factory-off",
+  "automations-off",
+  "projects-off",
+  "unavailable",
+  "no-stages",
+])("gates Connections requests for %s and leaves a closed menu idle", async (mode) => {
   const server = serve();
+  server.refuseTasks = mode === "unavailable";
+  const info = {
+    ...CONNECTIONS_INFO,
+    features: { ...CONNECTIONS_INFO.features, factory: mode !== "factory-off" },
+    automations_enabled: mode !== "automations-off",
+    scheduled_task_projects: mode !== "projects-off",
+  };
+  const view = mount(
+    <FactoryConnectionsMenu
+      projectId={PROJECT_ID}
+      projectName="Payments"
+      initialStage={mode === "no-stages" ? undefined : STAGES[0]}
+      owner={mode !== "shared"}
+      slackAvailable={false}
+      onOpenSlackSettings={() => undefined}
+    />,
+    undefined,
+    info,
+  );
+  const taskReads = () => server.requests.filter((request) => request.includes("scheduled-tasks"));
+  expect(taskReads()).toEqual([]);
+  if (mode.endsWith("off")) {
+    expect(screen.queryByRole("button", { name: "Connections" })).toBeNull();
+    return;
+  }
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  if (mode === "shared") {
+    expect(screen.getByText(/Source automations are private/)).toBeVisible();
+    expect(screen.queryByText("Your automations", { exact: false })).toBeNull();
+    expect(taskReads()).toEqual([]);
+    return;
+  }
+  if (mode === "unavailable") {
+    await screen.findByText("Could not load your automations.");
+    expect(screen.queryByText("No automations configured.")).toBeNull();
+    expect(screen.queryByText("PRIVATE provider detail")).toBeNull();
+    return;
+  }
+  await screen.findAllByText("No automations configured.");
+  expect(taskReads()).toHaveLength(1);
+  if (mode === "no-stages") {
+    for (const button of screen.getAllByRole("button", { name: "Set up automation" })) {
+      expect(button).toBeDisabled();
+    }
+  }
+  expect(screen.getByRole("button", { name: "Manage channel links" })).toBeDisabled();
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  await act(() => view.client.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY }));
+  expect(taskReads()).toHaveLength(1);
+});
+
+function sourceAutomation(linkBack = false) {
   const prompt = encodeTriggerPrompt(
     {
       source: "jira",
       ...emptyTriggerFields("jira"),
-      linkBack: false,
+      linkBack,
       linkBackTouched: true,
       instructions: "Triage incoming work.",
       scope: "PAY",
@@ -680,7 +687,7 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
     },
     { sessionLink: "https://omni.example.test/c/example" },
   );
-  const base = {
+  return {
     prompt,
     project_id: PROJECT_ID,
     agent_id: "intake-agent",
@@ -691,6 +698,12 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
     last_run_status: null,
     state: "active",
   };
+}
+
+// A successful task/run is not proof of provider access or confirmed ticket intake.
+it("opens board Connections, keeps stale rows and distinguishes task and run states", async () => {
+  const server = serve();
+  const base = sourceAutomation();
   server.taskRows = [
     { ...base, id: "never", name: "New source" },
     { ...base, id: "paused", name: "Paused source", state: "paused" },
@@ -775,9 +788,14 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
   await waitFor(() =>
     expect(screen.queryByRole("heading", { name: "Connections", hidden: true })).toBeNull(),
   );
-  // Saved explicit refusals must survive the real edit/save path.
-  const task = (await listScheduledTasks()).find((row) => row.id === "never")!;
-  view.unmount();
+});
+
+// Source-comment consent crosses saved headers, legacy prompts and the real HTTP PATCH.
+it("keeps source-comment choices and untouched defaults through edit and save", async () => {
+  const server = serve();
+  await resolveIdentity();
+  server.taskRows = [{ ...sourceAutomation(), id: "consent", name: "Source consent" }];
+  const task = (await listScheduledTasks())[0];
   async function editAndSave({
     headers,
     savedHeader = headers,
@@ -838,6 +856,18 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
     editor.unmount();
   }
   await editAndSave({ headers: true });
+  await editAndSave({ headers: true, factory: false });
+  const explicitOn = {
+    ...task,
+    prompt: String(sourceAutomation(true).prompt),
+  };
+  await editAndSave({
+    headers: true,
+    editingTask: explicitOn,
+    factory: false,
+    next: "google_calendar",
+    linkBack: false,
+  });
   // Ordinary older tasks keep destination defaults regardless of Factory availability.
   const calendar = {
     ...task,
@@ -944,9 +974,24 @@ it.each([
       ordinary ? "checked" : "unchecked",
     );
     if (optIn) fireEvent.click(screen.getByTestId("task-trigger-link-back"));
+    let savedName = ordinary
+      ? TRIGGER_TEMPLATES.jira.name
+      : `${triggerServiceName(provider)} intake for Payments`;
     if (switchProvider) {
       fireEvent.click(screen.getByTestId("task-trigger-type"));
       fireEvent.click(await screen.findByTestId(`task-trigger-type-${provider}`));
+      expect(screen.getByLabelText("Automation title")).toHaveValue(savedName);
+      if (switchProvider === true) {
+        savedName = "Triage the queue";
+        fireEvent.change(screen.getByLabelText("Automation title"), {
+          target: { value: savedName },
+        });
+        for (const next of ["pagerduty", provider]) {
+          fireEvent.click(screen.getByTestId("task-trigger-type"));
+          fireEvent.click(screen.getByTestId(`task-trigger-type-${next}`));
+          expect(screen.getByLabelText("Automation title")).toHaveValue(savedName);
+        }
+      }
     }
     fireEvent.change(screen.getByTestId("task-trigger-scope"), {
       target: { value: provider === "github" ? "example/repo" : "PAY" },
@@ -962,11 +1007,7 @@ it.each([
     fireEvent.click(save);
     await waitFor(() => expect(server.taskCreates).toHaveLength(1));
     const body = server.taskCreates[0];
-    expect(body.name).toBe(
-      ordinary
-        ? TRIGGER_TEMPLATES.jira.name
-        : `${triggerServiceName(initialProvider)} intake for Payments`,
-    );
+    expect(body.name).toBe(savedName);
     expect(body.project_id).toBe(ordinary ? undefined : PROJECT_ID);
     const saved = decodeTriggerPrompt(String(body.prompt));
     expect(saved?.source).toBe(provider);

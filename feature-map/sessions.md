@@ -240,8 +240,11 @@ the header menu), and each place is a separate entry point.
   **Connections** opens a menu over the owner's Jira, Linear, GitHub and PagerDuty
   automations for this project. It reads the existing automation list only while
   open, keeps cached rows after a failed refresh, and shows task state separately
-  from the last run. Setup opens the existing template with this project selected;
-  existing rows open settings and runs. Shared project members see an explanation
+  from the last run. Setup opens an intake preset with this project, its initial
+  stage, a provider-specific title and best-effort ticket lookup/create instructions.
+  Source status is unchanged and source comments start off until explicitly enabled.
+  A project without stages cannot start an intake preset; existing rows still open
+  settings and runs. Shared project members see an explanation
   rather than private automation rows. Account links open existing personal settings,
   and verified access and confirmed ticket intake read **Not available yet**.
   Slack opens the existing channel settings; no lifecycle controls are duplicated.
