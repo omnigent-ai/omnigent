@@ -2624,12 +2624,16 @@ def _apply_label_edit(
     return {"object": PR_LABELS_OBJECT, "labels": _shape_labels(labels)}
 
 
-def _merge_options(root: str, reference: PullRequestRef) -> dict[str, Any]:
+def _merge_options(
+    root: str, reference: PullRequestRef, *, commit_messages: bool = False
+) -> dict[str, Any]:
     """Return the merge methods the PR's repository allows and the one to preselect.
 
     The default is the viewer's last-used method, or the repository default,
     when it is allowed; otherwise the first allowed method.
 
+    :param commit_messages: Also return GitHub's default commit messages under
+        ``commit_messages``; see :func:`_merge_commit_messages`.
     :raises ValueError: When ``gh`` cannot read the repository's merge settings.
     """
     fields = ",".join(["viewerDefaultMergeMethod", *(field for _, field in _MERGE_METHODS)])
@@ -2654,7 +2658,55 @@ def _merge_options(root: str, reference: PullRequestRef) -> dict[str, Any]:
     preferred = data.get("viewerDefaultMergeMethod")
     preferred = preferred.lower() if isinstance(preferred, str) else None
     default = preferred if preferred in methods else next(iter(methods), None)
-    return {"object": MERGE_OPTIONS_OBJECT, "methods": methods, "default": default}
+    options: dict[str, Any] = {
+        "object": MERGE_OPTIONS_OBJECT,
+        "methods": methods,
+        "default": default,
+    }
+    if commit_messages:
+        options["commit_messages"] = _merge_commit_messages(root, reference)
+    return options
+
+
+# The commit messages GitHub's merge box starts from, as the PR's account sees them.
+_MERGE_COMMIT_MESSAGES_QUERY = """
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      mergeTitle: viewerMergeHeadlineText(mergeType: MERGE)
+      mergeBody: viewerMergeBodyText(mergeType: MERGE)
+      squashTitle: viewerMergeHeadlineText(mergeType: SQUASH)
+      squashBody: viewerMergeBodyText(mergeType: SQUASH)
+    }
+  }
+}
+"""
+
+
+def _merge_commit_messages(root: str, reference: PullRequestRef) -> dict[str, dict[str, str]]:
+    """GitHub's default ``{title, body}`` for a merge and a squash commit, by method.
+
+    Empty when GitHub can't say: the dialog then starts blank and an unedited
+    message still leaves GitHub's default.
+    """
+    owner, name = reference.repository.split("/", 1)
+    args = ["api", "graphql", *_host_args(root, reference)]
+    args += ["-f", f"query={_MERGE_COMMIT_MESSAGES_QUERY}", "-f", f"owner={owner}"]
+    args += ["-f", f"name={name}", "-F", f"number={reference.number}"]
+    with _gh_deadline_scope(time.monotonic() + _PR_EDIT_REQUEST_SECONDS):
+        rc, out, _ = _gh(args, cwd=root, token=_pr_token(root, reference))
+    try:
+        node = json.loads(out)["data"]["repository"]["pullRequest"] if rc == 0 else None
+    except (ValueError, KeyError, TypeError):
+        node = None
+    if not isinstance(node, dict):
+        return {}
+    messages: dict[str, dict[str, str]] = {}
+    for method in ("merge", "squash"):
+        title, body = node.get(f"{method}Title"), node.get(f"{method}Body")
+        if isinstance(title, str) and isinstance(body, str):
+            messages[method] = {"title": title, "body": body}
+    return messages
 
 
 def _merge_error(stderr: str, *, action: str) -> str:
@@ -2759,6 +2811,8 @@ def _merge_pr(
     merge_method: str,
     expected_head: str,
     account: str | None = None,
+    commit_title: str | None = None,
+    commit_body: str | None = None,
 ) -> dict[str, Any]:
     """Merge the PR with ``gh pr merge``, only while its head is ``expected_head``.
 
@@ -2766,12 +2820,19 @@ def _merge_pr(
     since the panel showed it.
 
     :param account: Run as this account instead of the PR's saved one.
+    :param commit_title: The merge or squash commit's title; None keeps GitHub's.
+    :param commit_body: The commit's body, possibly empty; None keeps GitHub's.
     :raises ValueError: With a user-facing message when GitHub refuses the merge.
     """
+    flags = [f"--{merge_method}", "--match-head-commit", expected_head]
+    if commit_title is not None:
+        flags += ["--subject", commit_title]
+    if commit_body is not None:
+        flags += ["--body", commit_body]
     _run_pr_merge(
         root,
         reference,
-        [f"--{merge_method}", "--match-head-commit", expected_head],
+        flags,
         action="merge this pull request",
         timed_out=_MERGE_TIMED_OUT,
         account=account,

@@ -8,8 +8,9 @@ REST ``pulls?head=`` lookup) and, with none on the branch, the commit's PRs and 
 stand-in answers those from ``config.json`` beside it: the
 branch's PR, and any others the session links, read by URL or number. The list's batched
 stats read answers each PR's diff size and update time from ``config["stats"]``.
-Its one write, ``gh pr ready``, changes whether the PR is a draft in ``pending.json``, which
-every read answers from. A test pushes to the PR with :func:`push`, which moves its head in
+Its writes go to ``pending.json``, which every read answers from: ``gh pr ready`` changes
+whether the PR is a draft, and ``gh pr merge`` keeps each merge's flags under ``merges``.
+A test pushes to the PR with :func:`push`, which moves its head in
 ``pending.json`` too; the PR's files and patch at each head come from ``config["revisions"]``.
 
 It's built on ``_gh_shim.py``'s prelude, installer and call log, so every call lands in
@@ -136,6 +137,14 @@ if args == ["repo", "view", "--json", "nameWithOwner,url"] and not on_branch():
     answer({"nameWithOwner": repo, "url": f"https://github.com/{repo}"})
 if args[:2] == ["pr", "diff"] and number in args:
     finish(0, text=revision["patch"])
+# The merge dialog's methods, and the merge, which keeps its flags for the test to read.
+if args[:2] == ["repo", "view"] and "viewerDefaultMergeMethod" in args[-1]:
+    answer({"viewerDefaultMergeMethod": "SQUASH", "mergeCommitAllowed": True,
+            "squashMergeAllowed": True, "rebaseMergeAllowed": True})
+if args[:2] == ["pr", "merge"] and number in args:
+    state.setdefault("merges", []).append(args[args.index(number) + 1:])
+    state_file.write_text(json.dumps(state))
+    finish(0, text="")
 if args[:2] == ["pr", "ready"]:
     state["draft"] = "--undo" in args
     state.setdefault("draft_changes", []).append(state["draft"])
@@ -181,6 +190,23 @@ if args[:1] == ["api"] and "graphql" in args:
     # The list's stats read; it also names isDraft, so it's matched before the draft read.
     if "changedFiles" in query and "viewer { login }" in query:
         answer(list_stats(graphql_body().get("variables", {})))
+    # The PR is in no GitHub stack, so it merges here rather than on GitHub.
+    if "stackEntry" in query:
+        answer({"data": {"viewer": {"login": config["login"]}, "repository": {"pullRequest": {
+            "number": int(number), "stackEntry": None, "stack": None}}}})
+    # The base has no merge queue, so its Merge button merges.
+    if "isMergeQueueEnabled" in query:
+        answer({"data": {"repository": {"pullRequest": {
+            "id": "PR_kwDOAAAA", "headRefOid": head, "isMergeQueueEnabled": False,
+            "isInMergeQueue": False, "mergeQueueEntry": None}}}})
+    # GitHub's default merge and squash commit messages, as its merge box starts from.
+    if "viewerMergeHeadlineText" in query:
+        title, branch = config["pr"]["title"], config["pr"]["headRefName"]
+        answer({"data": {"repository": {"pullRequest": {
+            "mergeTitle": f"Merge pull request #{number} from {owner}/{branch}",
+            "mergeBody": title,
+            "squashTitle": f"{title} (#{number})",
+            "squashBody": "* " + title}}}})
     # No review conversations, and no pending review of the viewer's.
     if "reviewThreads(" in query:
         answer({"data": {"repository": {"pullRequest": {**heads, "reviewThreads": {

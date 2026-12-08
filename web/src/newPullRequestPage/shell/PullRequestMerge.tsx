@@ -1,5 +1,5 @@
-// The Summary tab's Merge button: its state follows GitHub's mergeStateStatus and
-// auto-merge, and a click opens a confirmation where the merge method can change. Where the
+// The Summary tab's Merge button: its state follows GitHub's mergeStateStatus and auto-merge,
+// and a click opens a confirmation where the merge method and commit message can change. Where the
 // base merges through a queue and the session's host serves it, the button asks to add it to the queue.
 
 import { useEffect, useRef, useState, type ReactNode } from "react";
@@ -26,6 +26,7 @@ import { cn } from "@/lib/utils";
 import {
   useDisablePullRequestAutoMerge,
   useMergePullRequest,
+  usePullRequestMergeCommitMessages,
   usePullRequestMergeOptions,
   type PullRequest,
   type PullRequestMergeMethod,
@@ -47,6 +48,13 @@ import {
   type NativeStackMergeHandoff,
 } from "@/pullRequestPage/nativeStackMerge";
 import { usePullRequestLifecycleActions } from "@/pullRequestPage/usePullRequestLifecycleActions";
+import {
+  commitMessageProblem,
+  editedCommitMessage,
+  MergeCommitMessageFields,
+  takesCommitMessage,
+  type CommitMessageEdits,
+} from "./PullRequestMergeCommitMessage";
 
 /** Picker entries, as GitHub's merge menu names them. */
 export const MERGE_METHOD_LABELS: Record<PullRequestMergeMethod, string> = {
@@ -278,7 +286,7 @@ function MergeAccountPicker({
   );
 }
 
-/** The merge confirmation: the method, the account, and the head the dialog opened with. */
+/** The merge confirmation: the method, the commit message, the account, and the head. */
 function DirectMergeDialog({
   conversationId,
   prUrl,
@@ -329,6 +337,19 @@ function DirectMergeDialog({
   const [chosen, setChosen] = useState<PullRequestMergeMethod | null>(null);
   const methods = options.data?.methods ?? [];
   const method = chosen && methods.includes(chosen) ? chosen : (options.data?.default ?? null);
+  // GitHub's default differs by method, so each method keeps its own edits.
+  const commitMessages = usePullRequestMergeCommitMessages(conversationId, prUrl, headSha);
+  const [messageEdits, setMessageEdits] = useState<
+    Partial<Record<PullRequestMergeMethod, CommitMessageEdits>>
+  >({});
+  const methodEdits = (method && messageEdits[method]) || {};
+  // Sent only where the host returned messages, so it can send a chosen one.
+  const messageEditable = takesCommitMessage(method) && !!commitMessages.data;
+  const commitMessage =
+    method && messageEditable
+      ? editedCommitMessage(commitMessages.data?.[method], methodEdits)
+      : {};
+  const messageProblem = messageEditable ? commitMessageProblem(methodEdits) : null;
 
   const methodLabel = method ? MERGE_BUTTON_LABELS[method] : "Merge pull request";
   // A saving account switch disables the button but doesn't merge, so it keeps the method's name.
@@ -339,11 +360,18 @@ function DirectMergeDialog({
   const submitting = useRef<number | null>(null);
   const confirm = () => {
     // Held only for the workspace user who clicked: a switch retires the request and this.
-    if (!method || unavailable || busy || accountUnknown || mergeUnconfirmed) return;
+    if (!method || unavailable || busy || accountUnknown || mergeUnconfirmed || messageProblem)
+      return;
     if (submitting.current === currentWorkspaceAuthGeneration()) return;
     submitting.current = currentWorkspaceAuthGeneration();
     merge.mutate(
-      { prUrl, mergeMethod: method, expectedHead: headSha, account: mergeAccount },
+      {
+        prUrl,
+        mergeMethod: method,
+        expectedHead: headSha,
+        account: mergeAccount,
+        ...commitMessage,
+      },
       {
         onSuccess: () => {
           submitting.current = null;
@@ -382,6 +410,15 @@ function DirectMergeDialog({
           </p>
         )}
         <MergeMethodPicker options={options} method={method} disabled={busy} onChange={setChosen} />
+        <MergeCommitMessageFields
+          messages={commitMessages}
+          method={method}
+          edits={methodEdits}
+          disabled={busy || unavailable}
+          onChange={(edits) => {
+            if (method) setMessageEdits((current) => ({ ...current, [method]: edits }));
+          }}
+        />
         {accountBound && (
           <MergeAccountPicker
             options={accountOptions}
@@ -405,7 +442,14 @@ function DirectMergeDialog({
           </Button>
           <Button
             className={MERGE_BUTTON_CLASS}
-            disabled={!method || unavailable || busy || accountUnknown || mergeUnconfirmed}
+            disabled={
+              !method ||
+              unavailable ||
+              busy ||
+              accountUnknown ||
+              mergeUnconfirmed ||
+              !!messageProblem
+            }
             onClick={confirm}
           >
             {merging && <Spinner aria-hidden />}

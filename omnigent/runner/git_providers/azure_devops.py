@@ -1258,6 +1258,8 @@ class AzureDevOpsPullRequests:
         self,
         root: str,  # noqa: ARG002 - merging is unsupported
         reference: PullRequestRef,  # noqa: ARG002 - merging is unsupported
+        *,
+        commit_messages: bool = False,  # noqa: ARG002 - merging is unsupported
     ) -> dict[str, Any]:
         """Reject the request: merging Azure DevOps pull requests is not supported.
 
@@ -1272,6 +1274,8 @@ class AzureDevOpsPullRequests:
         *,
         merge_method: str,  # noqa: ARG002 - merging is unsupported
         expected_head: str,  # noqa: ARG002 - merging is unsupported
+        commit_title: str | None = None,  # noqa: ARG002 - merging is unsupported
+        commit_body: str | None = None,  # noqa: ARG002 - merging is unsupported
     ) -> dict[str, Any]:
         """Reject the request: merging Azure DevOps pull requests is not supported.
 

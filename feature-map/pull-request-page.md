@@ -68,6 +68,14 @@ answer, how a pending review is finished or discarded, and the commit history.
   is on. ⌘K's **Filter changed files** opens it. With the flag off, the narrow toolbar
   keeps its filter button and **More view options** menu.
 
+- `merge-commit-message`: The merge dialog, for **Create a merge commit** or
+  **Squash and merge**, shows **Commit title** and **Commit description**,
+  filled with GitHub's own default for that method. Each method keeps its own
+  edits. Only a field changed from GitHub's default is sent; an emptied
+  description is sent empty. A blank title says **Enter a commit title.** and
+  holds Merge. **Rebase and merge** shows no message. A host too old to send a
+  chosen message shows neither field, and the merge uses GitHub's default.
+
 - `chat-link-menu`: A pull request link in chat opens a menu that links it to
   the session, opens it in a tab of the workspace sidebar or on GitHub, or copies
   its link or number; ⌘K offers the same while the link has focus. See
@@ -136,6 +144,12 @@ manual steps after them check the labels.
   account tests in `web/src/newPullRequestPage/shell/PullRequestPanel.test.tsx`.
   Manually, open a pull request and confirm the top-right **@login** matches the
   account `gh` uses for that repository on the session's host.
+- `merge-commit-message`: `web/src/newPullRequestPage/shell/PullRequestMerge.test.tsx`
+  (“the merge commit message”), `tests/runner/test_github_merge.py` and
+  `tests/host/test_workspace_pull_requests.py`. Manually, on a disposable pull
+  request that is ready to merge, open the merge dialog with **Squash and merge**.
+  Confirm the title reads like GitHub's (**<title> (#N)**). Change it, merge, and
+  confirm the commit on the base branch has the new title.
 - `chat-link-menu`: see [Pull request conversations](./pull-request-conversations.md).
 
 The flag's default is covered by

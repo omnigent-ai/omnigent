@@ -474,6 +474,41 @@ def test_the_overview_names_base_then_head_and_copies_the_head_branch(
         _assert_no_gh_call_failed(session.gh_binary)
 
 
+def test_a_squash_merge_sends_the_commit_title_written_over_githubs_default(
+    page: Page, built_spa: None, tmp_path: Path
+) -> None:
+    """The dialog starts from GitHub's squash message; the edited title reaches ``gh pr merge``."""
+    with _pull_request_stack(tmp_path) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        sidebar.get_by_role("button", name="Squash and merge").filter(visible=True).click()
+
+        dialog = page.get_by_role("dialog", name=f"Merge pull request #{_NUMBER}?")
+        title = dialog.get_by_role("textbox", name="Commit title")
+        expect(title).to_have_value(f"{_TITLE} (#{_NUMBER})", timeout=30_000)
+        expect(dialog.get_by_role("textbox", name="Commit description")).to_have_value(
+            f"* {_TITLE}"
+        )
+        title.fill(f"Strip parser input before splitting (#{_NUMBER})")
+        dialog.get_by_role("button", name="Squash and merge").click()
+
+        poll_until(lambda: fake_state(session.gh_binary).get("merges"))
+        merges = fake_state(session.gh_binary)["merges"]
+        # Only the edited title is sent: the untouched description stays GitHub's default.
+        assert merges == [
+            [
+                "-R",
+                f"github.com/{_REPO}",
+                "--squash",
+                "--match-head-commit",
+                HEAD,
+                "--subject",
+                f"Strip parser input before splitting (#{_NUMBER})",
+            ]
+        ]
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
 def _open_listed_pull_request(
     sidebar: Locator, number: int, list_root: Locator | None = None
 ) -> None:

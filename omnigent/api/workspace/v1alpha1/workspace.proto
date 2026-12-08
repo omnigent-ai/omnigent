@@ -1180,6 +1180,9 @@ message ListReviewerCandidatesResponse {
 
 message GetMergeOptionsRequest {
   string pr_url = 1;
+  // Also return GitHub's default merge and squash commit messages, under
+  // `commit_messages`; a host that can't send a chosen message leaves the key out.
+  bool include_commit_messages = 2;
 }
 
 message GetMergeOptionsResponse {
@@ -1285,6 +1288,9 @@ message MergePullRequestRequest {
   string merge_method = 2;
   // The full head commit SHA the user reviewed.
   string expected_head_oid = 3;
+  // The merge or squash commit's title and body; unset keeps GitHub's default.
+  optional string commit_title = 4;
+  optional string commit_body = 5;
 }
 
 message MergePullRequestResponse {
@@ -1297,6 +1303,9 @@ message MergePullRequestAsAccountRequest {
   string expected_head_oid = 3;
   // The account login the user confirmed; required.
   string account = 4;
+  // As in MergePullRequestRequest.
+  optional string commit_title = 5;
+  optional string commit_body = 6;
 }
 
 message MergePullRequestAsAccountResponse {

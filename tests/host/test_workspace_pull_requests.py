@@ -354,7 +354,11 @@ _OWNER_CALLS: dict[str, tuple[Any, str, dict[str, Any]]] = {
         "pr_review_candidates",
         _pr_target(),
     ),
-    "GetMergeOptions": (pb.GetMergeOptionsRequest(pr_url=_PR), "pr_merge_options", _pr_target()),
+    "GetMergeOptions": (
+        pb.GetMergeOptionsRequest(pr_url=_PR, include_commit_messages=True),
+        "pr_merge_options",
+        _pr_target(commit_messages=True),
+    ),
     "CreateComment": (
         pb.CreateCommentRequest(pr_url=_PR, body="Looks good"),
         "create_pr_comment",
@@ -418,16 +422,38 @@ _OWNER_CALLS: dict[str, tuple[Any, str, dict[str, Any]]] = {
         _pr_target(account="octocat", remote=None, account_rights=False),
     ),
     "MergePullRequest": (
-        pb.MergePullRequestRequest(pr_url=_PR, merge_method="squash", expected_head_oid=_HEAD),
+        pb.MergePullRequestRequest(
+            pr_url=_PR,
+            merge_method="squash",
+            expected_head_oid=_HEAD,
+            commit_title="Add widgets (#7)",
+            commit_body="Adds the widgets.",
+        ),
         "merge_pr",
-        _pr_target(merge_method="squash", expected_head=_HEAD),
+        _pr_target(
+            merge_method="squash",
+            expected_head=_HEAD,
+            commit_title="Add widgets (#7)",
+            commit_body="Adds the widgets.",
+        ),
     ),
     "MergePullRequestAsAccount": (
         pb.MergePullRequestAsAccountRequest(
-            pr_url=_PR, merge_method="squash", expected_head_oid=_HEAD, account="octocat"
+            pr_url=_PR,
+            merge_method="squash",
+            expected_head_oid=_HEAD,
+            account="octocat",
+            commit_title="Add widgets (#7)",
+            commit_body="Adds the widgets.",
         ),
         "merge_pr_as",
-        _pr_target(merge_method="squash", expected_head=_HEAD, account="octocat"),
+        _pr_target(
+            merge_method="squash",
+            expected_head=_HEAD,
+            account="octocat",
+            commit_title="Add widgets (#7)",
+            commit_body="Adds the widgets.",
+        ),
     ),
     "DisableAutoMerge": (
         pb.DisableAutoMergeRequest(pr_url=_PR),
@@ -781,8 +807,38 @@ async def test_an_owner_method_runs_its_rest_function_with_the_requests_fields(
             pb.CreateReviewThreadRequest(pr_url=_PR, body="Why this?"),
             _pr_target(body="Why this?", anchor=None),
         ),
+        (
+            "MergePullRequest",
+            pb.MergePullRequestRequest(
+                pr_url=_PR, merge_method="merge", expected_head_oid=_HEAD, commit_body=""
+            ),
+            _pr_target(
+                merge_method="merge", expected_head=_HEAD, commit_title=None, commit_body=""
+            ),
+        ),
+        (
+            "MergePullRequest",
+            pb.MergePullRequestRequest(pr_url=_PR, merge_method="merge", expected_head_oid=_HEAD),
+            _pr_target(
+                merge_method="merge", expected_head=_HEAD, commit_title=None, commit_body=None
+            ),
+        ),
+        (
+            "GetMergeOptions",
+            pb.GetMergeOptionsRequest(pr_url=_PR),
+            _pr_target(commit_messages=False),
+        ),
     ],
-    ids=["empty-body", "empty-title", "neither", "one-line", "no-anchor"],
+    ids=[
+        "empty-body",
+        "empty-title",
+        "neither",
+        "one-line",
+        "no-anchor",
+        "empty-commit-body",
+        "default-commit-message",
+        "no-commit-messages",
+    ],
 )
 async def test_an_unset_field_stays_unset_and_an_empty_one_is_passed_on(
     tmp_path: Path,

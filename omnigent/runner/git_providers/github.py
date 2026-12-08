@@ -305,20 +305,34 @@ class GitHubPullRequests:
 
         return github_resource._edit_labels(root, reference, add=add, remove=remove)
 
-    def merge_options(self, root: str, reference: PullRequestRef) -> dict[str, Any]:
+    def merge_options(
+        self, root: str, reference: PullRequestRef, *, commit_messages: bool = False
+    ) -> dict[str, Any]:
         """Read the repository's allowed merge methods with ``gh repo view``."""
         from omnigent.runner import github_resource
 
-        return github_resource._merge_options(root, reference)
+        return github_resource._merge_options(root, reference, commit_messages=commit_messages)
 
     def merge(
-        self, root: str, reference: PullRequestRef, *, merge_method: str, expected_head: str
+        self,
+        root: str,
+        reference: PullRequestRef,
+        *,
+        merge_method: str,
+        expected_head: str,
+        commit_title: str | None = None,
+        commit_body: str | None = None,
     ) -> dict[str, Any]:
         """Merge the PR with ``gh pr merge --match-head-commit``."""
         from omnigent.runner import github_resource
 
         return github_resource._merge_pr(
-            root, reference, merge_method=merge_method, expected_head=expected_head
+            root,
+            reference,
+            merge_method=merge_method,
+            expected_head=expected_head,
+            commit_title=commit_title,
+            commit_body=commit_body,
         )
 
     def merge_as(
@@ -329,6 +343,8 @@ class GitHubPullRequests:
         merge_method: str,
         expected_head: str,
         account: str,
+        commit_title: str | None = None,
+        commit_body: str | None = None,
     ) -> dict[str, Any]:
         """Merge with ``gh pr merge --match-head-commit`` as ``account``."""
         from omnigent.runner import github_resource
@@ -339,6 +355,8 @@ class GitHubPullRequests:
             merge_method=merge_method,
             expected_head=expected_head,
             account=account,
+            commit_title=commit_title,
+            commit_body=commit_body,
         )
 
     def disable_auto_merge(self, root: str, reference: PullRequestRef) -> dict[str, Any]:

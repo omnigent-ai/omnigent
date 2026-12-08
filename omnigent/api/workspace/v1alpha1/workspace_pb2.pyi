@@ -851,10 +851,12 @@ class ListReviewerCandidatesResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class GetMergeOptionsRequest(_message.Message):
-    __slots__ = ("pr_url",)
+    __slots__ = ("pr_url", "include_commit_messages")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
+    INCLUDE_COMMIT_MESSAGES_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
-    def __init__(self, pr_url: _Optional[str] = ...) -> None: ...
+    include_commit_messages: bool
+    def __init__(self, pr_url: _Optional[str] = ..., include_commit_messages: _Optional[bool] = ...) -> None: ...
 
 class GetMergeOptionsResponse(_message.Message):
     __slots__ = ("payload",)
@@ -997,14 +999,18 @@ class SetPullRequestAccountResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class MergePullRequestRequest(_message.Message):
-    __slots__ = ("pr_url", "merge_method", "expected_head_oid")
+    __slots__ = ("pr_url", "merge_method", "expected_head_oid", "commit_title", "commit_body")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     MERGE_METHOD_FIELD_NUMBER: _ClassVar[int]
     EXPECTED_HEAD_OID_FIELD_NUMBER: _ClassVar[int]
+    COMMIT_TITLE_FIELD_NUMBER: _ClassVar[int]
+    COMMIT_BODY_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     merge_method: str
     expected_head_oid: str
-    def __init__(self, pr_url: _Optional[str] = ..., merge_method: _Optional[str] = ..., expected_head_oid: _Optional[str] = ...) -> None: ...
+    commit_title: str
+    commit_body: str
+    def __init__(self, pr_url: _Optional[str] = ..., merge_method: _Optional[str] = ..., expected_head_oid: _Optional[str] = ..., commit_title: _Optional[str] = ..., commit_body: _Optional[str] = ...) -> None: ...
 
 class MergePullRequestResponse(_message.Message):
     __slots__ = ("payload",)
@@ -1013,16 +1019,20 @@ class MergePullRequestResponse(_message.Message):
     def __init__(self, payload: _Optional[_Union[_struct_pb2.Struct, _Mapping]] = ...) -> None: ...
 
 class MergePullRequestAsAccountRequest(_message.Message):
-    __slots__ = ("pr_url", "merge_method", "expected_head_oid", "account")
+    __slots__ = ("pr_url", "merge_method", "expected_head_oid", "account", "commit_title", "commit_body")
     PR_URL_FIELD_NUMBER: _ClassVar[int]
     MERGE_METHOD_FIELD_NUMBER: _ClassVar[int]
     EXPECTED_HEAD_OID_FIELD_NUMBER: _ClassVar[int]
     ACCOUNT_FIELD_NUMBER: _ClassVar[int]
+    COMMIT_TITLE_FIELD_NUMBER: _ClassVar[int]
+    COMMIT_BODY_FIELD_NUMBER: _ClassVar[int]
     pr_url: str
     merge_method: str
     expected_head_oid: str
     account: str
-    def __init__(self, pr_url: _Optional[str] = ..., merge_method: _Optional[str] = ..., expected_head_oid: _Optional[str] = ..., account: _Optional[str] = ...) -> None: ...
+    commit_title: str
+    commit_body: str
+    def __init__(self, pr_url: _Optional[str] = ..., merge_method: _Optional[str] = ..., expected_head_oid: _Optional[str] = ..., account: _Optional[str] = ..., commit_title: _Optional[str] = ..., commit_body: _Optional[str] = ...) -> None: ...
 
 class MergePullRequestAsAccountResponse(_message.Message):
     __slots__ = ("payload",)
