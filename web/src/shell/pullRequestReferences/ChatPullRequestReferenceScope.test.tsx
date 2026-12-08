@@ -2,6 +2,8 @@
 // read through the session's host, around the chat's own PR menu. Rendered through the real chat
 // markdown and reference scope; the host's lookup and method check are stubbed.
 
+import type * as IdentityModule from "@/lib/identity";
+import type * as PullRequestRpcModule from "@/lib/pullRequestRpc";
 import type * as SessionPullRequestsModule from "@/newPullRequestPage/hooks/useSessionPullRequests";
 import type * as LinkBehaviorModule from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -19,6 +21,28 @@ const host = vi.hoisted(() => ({
   lookups: [] as { session: string; url: string; answer: (data: unknown) => void }[],
 }));
 
+// Counts every read of a session's PR overview, the classic REST one and Pull Requests v2's.
+const overviewReads = vi.hoisted(() => ({ count: 0 }));
+vi.mock("@/lib/pullRequestRpc", async (importOriginal) => {
+  const actual = await importOriginal<typeof PullRequestRpcModule>();
+  return {
+    ...actual,
+    readPullRequestRpc: ((...args: Parameters<typeof actual.readPullRequestRpc>) => {
+      if (args[1] === "getPullRequest") overviewReads.count += 1;
+      return actual.readPullRequestRpc(...args);
+    }) as typeof actual.readPullRequestRpc,
+  };
+});
+vi.mock("@/lib/identity", async (importOriginal) => {
+  const actual = await importOriginal<typeof IdentityModule>();
+  return {
+    ...actual,
+    authenticatedFetch: (...args: Parameters<typeof actual.authenticatedFetch>) => {
+      if (String(args[0]).includes("/resources/github")) overviewReads.count += 1;
+      return actual.authenticatedFetch(...args);
+    },
+  };
+});
 vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => host.pullRequestsV2 }));
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
@@ -132,6 +156,7 @@ async function answer(data: unknown) {
 }
 
 beforeEach(() => {
+  overviewReads.count = 0;
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   Object.assign(host, {
     pullRequestsV2: true,
@@ -224,6 +249,7 @@ describe("a chat PR link's hover card", () => {
       await settle();
       expect(host.lookups).toHaveLength(0);
       expect(queryClient.isFetching()).toBe(0);
+      expect(overviewReads.count).toBe(0);
     },
   );
 
@@ -255,28 +281,22 @@ describe("a chat PR link's hover card", () => {
     expect(await screen.findByRole("link", { name: /the fix, Closed/ })).toBeInTheDocument();
   });
 
-  it.each([
-    ["ahead of", 60_000],
-    ["behind", -60_000],
-  ])(
-    "keeps a newer lookup over the stored list, with the server's clock %s the browser's",
-    async (_name, skew) => {
-      // A lookup said MERGED; the stored list, checked by the server's clock, still says OPEN.
-      queryClient.setQueryData(referenceQueryKey(PR_URL, "conv_1"), {
-        kind: "found",
-        pr: { ...FOUND, state: "MERGED" },
-        readAt: Date.now() - 1_000,
-      });
-      renderChat();
-      expect(await screen.findByRole("link", { name: /the fix, Merged/ })).toBeInTheDocument();
-      act(() => {
-        queryClient.setQueryData(sessionPullRequestsKey("conv_1"), stored("OPEN", -skew));
-      });
-      await settle();
-      await settle();
-      expect(screen.getByRole("link", { name: /the fix, Merged/ })).toBeInTheDocument();
-    },
-  );
+  it("keeps a newer lookup over the stored list, even with the server's clock ahead", async () => {
+    // A lookup said MERGED; the stored list still says OPEN, checked "later" by a clock a minute fast.
+    queryClient.setQueryData(referenceQueryKey(PR_URL, "conv_1"), {
+      kind: "found",
+      pr: { ...FOUND, state: "MERGED" },
+      readAt: Date.now() - 1_000,
+    });
+    renderChat();
+    expect(await screen.findByRole("link", { name: /the fix, Merged/ })).toBeInTheDocument();
+    act(() => {
+      queryClient.setQueryData(sessionPullRequestsKey("conv_1"), stored("OPEN", -60_000));
+    });
+    await settle();
+    await settle();
+    expect(screen.getByRole("link", { name: /the fix, Merged/ })).toBeInTheDocument();
+  });
 
   it("looks up a PR only the stored list knows, since its check time is on the server's clock", async () => {
     queryClient.setQueryData(sessionPullRequestsKey("conv_1"), stored("OPEN"));

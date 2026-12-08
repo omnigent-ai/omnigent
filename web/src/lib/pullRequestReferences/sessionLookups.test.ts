@@ -221,6 +221,28 @@ describe("sessionPullRequestSeeds", () => {
 });
 
 describe("seedSessionReferences", () => {
+  it("answers a link that spells the seeded PR's URL in another case, so no lookup goes out", () => {
+    const queryClient = new QueryClient();
+    const lookups = createSessionReferenceLookups(1);
+    const selected = {
+      url: "https://github.com/Example/Repo/pull/12",
+      number: 12,
+      title: "Split words",
+      state: "MERGED",
+      is_draft: false,
+    };
+    const seeds = sessionPullRequestSeeds({ linked: [], selected, selectedReadAt: 1_000 }, 2_000);
+    seedSessionReferences(queryClient, lookups.record, "s1", seeds);
+    const linkUrl = "https://github.com/example/repo/pull/12";
+    const key = referenceQueryKey(linkUrl, "s1");
+    expect(lookUp(lookups, JSON.stringify(key), linkUrl, 2_000, FOUND)).toBe(
+      "answered by the record",
+    );
+    expect(queryClient.getQueryData(key)).toMatchObject({ pr: { state: "MERGED" } });
+    // Both spellings take the one place the cap has for that PR.
+    expect(lookups.budget.admit("other", "https://github.com/Example/Repo/pull/12")).toBe(true);
+  });
+
   it("answers a seeded PR from the record, so no lookup goes out, and keeps a newer read", () => {
     const queryClient = new QueryClient();
     const lookups = createSessionReferenceLookups();

@@ -5,6 +5,7 @@
 import type { QueryClient } from "@tanstack/react-query";
 
 import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
+import { pullRequestKey } from "@/lib/pullRequestReference";
 
 import { MAX_LOOKUPS_PER_PAGE, type PageLookupBudget } from "./lookupQueue";
 import { sessionPullRequestTarget } from "./reference";
@@ -54,9 +55,11 @@ export function createSessionReferenceLookups(cap = MAX_LOOKUPS_PER_PAGE): Sessi
   return {
     budget: {
       admit(_key, url) {
-        if (urls.has(url)) return true;
+        // One PR takes one place however its links spell it.
+        const pullRequest = pullRequestKey(url);
+        if (urls.has(pullRequest)) return true;
         if (urls.size >= cap) return false;
-        urls.add(url);
+        urls.add(pullRequest);
         return true;
       },
     },

@@ -2,6 +2,8 @@
 // its context menu and from ⌘K while it has focus. Rendered through the real chat
 // markdown, menu, link host and attach store; the link mutation is stubbed.
 
+import type * as IdentityModule from "@/lib/identity";
+import type * as PullRequestRpcModule from "@/lib/pullRequestRpc";
 import type * as AttachHooksModule from "@/hooks/useAttachSessionPullRequest";
 import type * as SessionPullRequestsModule from "@/newPullRequestPage/hooks/useSessionPullRequests";
 import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
@@ -32,6 +34,28 @@ const state = vi.hoisted(() => ({
   pullRequestsV2: true,
 }));
 
+// Counts every read of a session's PR overview, the classic REST one and Pull Requests v2's.
+const overviewReads = vi.hoisted(() => ({ count: 0 }));
+vi.mock("@/lib/pullRequestRpc", async (importOriginal) => {
+  const actual = await importOriginal<typeof PullRequestRpcModule>();
+  return {
+    ...actual,
+    readPullRequestRpc: ((...args: Parameters<typeof actual.readPullRequestRpc>) => {
+      if (args[1] === "getPullRequest") overviewReads.count += 1;
+      return actual.readPullRequestRpc(...args);
+    }) as typeof actual.readPullRequestRpc,
+  };
+});
+vi.mock("@/lib/identity", async (importOriginal) => {
+  const actual = await importOriginal<typeof IdentityModule>();
+  return {
+    ...actual,
+    authenticatedFetch: (...args: Parameters<typeof actual.authenticatedFetch>) => {
+      if (String(args[0]).includes("/resources/github")) overviewReads.count += 1;
+      return actual.authenticatedFetch(...args);
+    },
+  };
+});
 vi.mock("@/hooks/useAttachSessionPullRequest", async (importOriginal) => ({
   ...(await importOriginal<typeof AttachHooksModule>()),
   // One stable mutation per session, so a test can tell which session a link went through.
@@ -178,6 +202,7 @@ function deferred<Value>() {
 }
 
 beforeEach(() => {
+  overviewReads.count = 0;
   resetPullRequestIntentsForTests();
   state.attach.mockReset().mockImplementation(async (url) => url);
   state.attachedThrough = [];
@@ -487,11 +512,22 @@ describe("a chat PR link's menu", () => {
     const writeText = vi.fn().mockResolvedValue(undefined);
     Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
     await openMenu(githubLink());
-    expect(menuItem("Copy branch name")).toBeVisible();
     fireEvent.click(menuItem("Copy title"));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith("Teach the parser to strip input"));
+    await openMenu(githubLink());
+    fireEvent.click(menuItem("Copy branch name"));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("strip-input"));
+    // ⌘K names the focused link's PR by its title too.
+    act(() => githubLink().focus());
+    expect(registeredPaletteCommands().map((command) => command.label)).toEqual(
+      expect.arrayContaining([
+        "Open #12 Teach the parser to strip input on GitHub",
+        "Copy branch name of #12 Teach the parser to strip input",
+      ]),
+    );
     // Nothing went out to read the session's PR data for it.
     expect(client.isFetching()).toBe(0);
+    expect(overviewReads.count).toBe(0);
   });
 
   it("offers the title the session's stored list has", async () => {
