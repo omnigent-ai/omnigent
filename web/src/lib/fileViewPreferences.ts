@@ -43,6 +43,10 @@ export const DEFAULT_FILE_VIEW_PREFERENCES: FileViewPreferences = {
   stickyScroll: true,
 };
 
+// The choices a write couldn't store, such as in private browsing or over quota; they apply
+// until the app reloads, or until another window stores its own.
+let unsaved: FileViewPreferences | null = null;
+
 /**
  * Read the persisted file-view preferences. Returns the defaults when
  * nothing is stored, on a server render (no `window`), or when the stored
@@ -52,6 +56,7 @@ export const DEFAULT_FILE_VIEW_PREFERENCES: FileViewPreferences = {
  */
 export function readFileViewPreferences(): FileViewPreferences {
   if (typeof window === "undefined") return DEFAULT_FILE_VIEW_PREFERENCES;
+  if (unsaved) return unsaved;
   try {
     const raw = window.localStorage.getItem(STORAGE_KEY);
     if (!raw) return DEFAULT_FILE_VIEW_PREFERENCES;
@@ -85,22 +90,31 @@ export function readFileViewPreferences(): FileViewPreferences {
 }
 
 /**
- * Persist the file-view preferences. Swallows quota/access errors so a
- * failed write can't break the viewer.
+ * Persist the file-view preferences. A write storage refuses (quota or access errors) still
+ * applies for this app's lifetime, so the choice shows without breaking the viewer.
  */
 export function writeFileViewPreferences(prefs: FileViewPreferences): void {
   if (typeof window === "undefined") return;
   try {
     window.localStorage.setItem(STORAGE_KEY, JSON.stringify(prefs));
+    unsaved = null;
   } catch {
-    // localStorage quota or access errors shouldn't break the app.
+    unsaved = prefs;
   }
   window.dispatchEvent(new Event(CHANGE_EVENT));
 }
 
+/** Forget choices storage refused; for tests. */
+export function resetUnsavedFileViewPreferences(): void {
+  unsaved = null;
+}
+
 function subscribe(listener: () => void): () => void {
+  // Another window's stored choice, or its clearing storage, wins over one kept unsaved here.
   const onStorage = (event: StorageEvent) => {
-    if (isStorageEventFor(event, STORAGE_KEY)) listener();
+    if (!isStorageEventFor(event, STORAGE_KEY)) return;
+    unsaved = null;
+    listener();
   };
   window.addEventListener(CHANGE_EVENT, listener);
   window.addEventListener("storage", onStorage);
