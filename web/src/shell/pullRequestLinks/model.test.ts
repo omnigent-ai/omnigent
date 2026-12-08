@@ -7,6 +7,7 @@ import {
   type LinkToSessionFacts,
   linkToSessionAvailability,
   chatPullRequestTarget,
+  knownPullRequestDetails,
   LINK_PENDING_REASON,
 } from "./model";
 import { EXAMPLE_DEVICE_HOST, withPullRequestIntegrations } from "@/test/pullRequestIntegrations";
@@ -74,5 +75,57 @@ describe("linkToSessionAvailability", () => {
     ],
   ])("when the session %s", (_label, facts, expected) => {
     expect(linkToSessionAvailability({ ...ready, ...facts })).toEqual(expected);
+  });
+});
+
+describe("knownPullRequestDetails", () => {
+  const URL = "https://github.com/acme/app/pull/12";
+  const found = (title: string) =>
+    ({
+      kind: "found",
+      pr: {
+        url: URL,
+        number: 12,
+        title,
+        state: "OPEN",
+        is_draft: false,
+        repository: "acme/app",
+        updated_at: null,
+      },
+      readAt: 1,
+    }) as const;
+  const selected = { url: `${URL}/`, title: "Selected title", head_ref: "topic" } as never;
+  const linked = { url: URL, title: "Linked title" } as never;
+
+  it("takes the selected PR's title and branch first, matching its URL however written", () => {
+    expect(
+      knownPullRequestDetails(URL, { pr: selected, prs: [linked] }, found("Read title")),
+    ).toEqual({
+      title: "Selected title",
+      headRef: "topic",
+    });
+  });
+
+  it("takes the card's read title, then a linked PR's, and knows no branch for either", () => {
+    expect(knownPullRequestDetails(URL, { prs: [linked] }, found("Read title"))).toEqual({
+      title: "Read title",
+      headRef: null,
+    });
+    expect(knownPullRequestDetails(URL, { prs: [linked] }, undefined)).toEqual({
+      title: "Linked title",
+      headRef: null,
+    });
+  });
+
+  it("knows nothing of another PR", () => {
+    const other = {
+      url: "https://github.com/acme/app/pull/99",
+      title: "Other",
+      head_ref: "x",
+    } as never;
+    expect(knownPullRequestDetails(URL, { pr: other }, { kind: "missing", readAt: 1 })).toEqual({
+      title: null,
+      headRef: null,
+    });
   });
 });

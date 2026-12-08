@@ -7,6 +7,9 @@ import {
   parseCodeHostPullRequestUrl,
   isDeviceReadProvider,
 } from "@/lib/codeHosts";
+import type { PullRequestInfo } from "@/hooks/usePullRequests";
+import { pullRequestKey } from "@/lib/pullRequestReference";
+import type { ReferenceLookup } from "@/lib/pullRequestReferences/useReferencedPullRequest";
 import { SESSION_PULL_REQUEST_LIMIT_REASON } from "@/lib/sessionPullRequestMembership";
 import {
   AVAILABLE,
@@ -16,6 +19,31 @@ import {
 } from "@/store/paletteCommands";
 
 import type { PullRequestTarget } from "../pullRequestCommands/model";
+
+/** What's known of a chat link's PR beyond its URL: the title and head branch its menu can copy. */
+export interface KnownPullRequestDetails {
+  title: string | null;
+  headRef: string | null;
+}
+
+/**
+ * A chat link's PR's title and branch, from what the session already has: its own PR info (the
+ * selected PR's branch, any linked PR's title) and the link's card read, whichever says.
+ */
+export function knownPullRequestDetails(
+  url: string,
+  info: Pick<PullRequestInfo, "prs" | "pr"> | undefined,
+  lookup: ReferenceLookup | undefined,
+): KnownPullRequestDetails {
+  const key = pullRequestKey(url);
+  const selected = info?.pr && pullRequestKey(info.pr.url) === key ? info.pr : null;
+  const linked = info?.prs?.find((pr) => pullRequestKey(pr.url) === key);
+  const read = lookup?.kind === "found" ? lookup.pr.title : null;
+  return {
+    title: selected?.title || read || linked?.title || null,
+    headRef: selected?.head_ref || null,
+  };
+}
 
 export const ALREADY_LINKED_REASON = "Already linked to this session.";
 export const LINK_PENDING_REASON = "Wait for the pull request being linked.";
@@ -31,7 +59,7 @@ export function chatPullRequestTarget(
   return {
     url: pullRequest.url,
     number: pullRequest.number,
-    // A chat link knows no title; ⌘K names it by number.
+    // The link alone knows no title; ⌘K names it by number until something has read it.
     title: null,
     provider: isDeviceReadProvider(pullRequest.provider) ? pullRequest.provider : "github",
   };

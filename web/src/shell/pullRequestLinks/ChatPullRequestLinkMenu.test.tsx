@@ -81,6 +81,7 @@ import { toast } from "sonner";
 
 import { pullRequestPanelViewKey } from "../pullRequestPanelView";
 import { SESSION_PULL_REQUEST_LIMIT_REASON } from "@/lib/sessionPullRequestMembership";
+import { referenceQueryKey } from "@/lib/pullRequestReferences/useReferencedPullRequest";
 import { focusedPullRequestLinkStore } from "./linkRequests";
 import { ALREADY_LINKED_REASON, LINK_PENDING_REASON } from "./model";
 import { PullRequestLinkHost } from "./PullRequestLinkHost";
@@ -457,6 +458,59 @@ describe("a chat PR link's menu", () => {
       await openMenu(githubLink());
       expect(menuItem("Link to this session")).toHaveAccessibleDescription(reason);
     });
+  });
+
+  it("offers the PR's title and branch to copy where the session's PR info has them", async () => {
+    const { client } = renderChat();
+    act(() => {
+      client.setQueryData(pullRequestInfoQueryKey("conv_1"), {
+        object: "session.github.info",
+        available: true,
+        pr: {
+          url: GITHUB_PR,
+          number: 12,
+          title: "Teach the parser to strip input",
+          state: "OPEN",
+          is_draft: false,
+          head_ref: "strip-input",
+        },
+      });
+    });
+    const writeText = vi.fn().mockResolvedValue(undefined);
+    Object.defineProperty(navigator, "clipboard", { value: { writeText }, configurable: true });
+    await openMenu(githubLink());
+    expect(menuItem("Copy branch name")).toBeVisible();
+    fireEvent.click(menuItem("Copy title"));
+    await waitFor(() => expect(writeText).toHaveBeenCalledWith("Teach the parser to strip input"));
+  });
+
+  it("offers the title its card read, and no branch, for a PR the session doesn't have", async () => {
+    const { client } = renderChat();
+    act(() => {
+      client.setQueryData(referenceQueryKey(GITHUB_PR, "conv_1"), {
+        kind: "found",
+        pr: {
+          url: GITHUB_PR,
+          number: 12,
+          title: "Split words",
+          state: "OPEN",
+          is_draft: false,
+          repository: "acme/app",
+          updated_at: null,
+        },
+        readAt: 1,
+      });
+    });
+    await openMenu(githubLink());
+    expect(menuItem("Copy title")).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: /Copy branch name/ })).toBeNull();
+  });
+
+  it("offers neither while nothing has read the PR", async () => {
+    renderChat();
+    await openMenu(githubLink());
+    expect(screen.queryByRole("menuitem", { name: /Copy title/ })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: /Copy branch name/ })).toBeNull();
   });
 
   it("offers Open in workspace sidebar beside Open on GitHub where the sidebar shows pull request tabs", async () => {
