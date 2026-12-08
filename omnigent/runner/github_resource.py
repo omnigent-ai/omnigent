@@ -362,13 +362,60 @@ def _owner_repo_from_pr_url(url: str | None) -> str | None:
     return f"{match.group(1)}/{match.group(2)}" if match else None
 
 
+# Every PR row asks for the host's accounts on each poll, and ``gh auth status`` checks each
+# signed-in host over the network. One listing serves every read for this long.
+_ACCOUNTS_FRESH_SECONDS = 30.0
+# A check that gave no answer (timed out, or a rate-limited ``gh``) keeps the last listing or
+# sign-in gh confirmed for this long, rather than reading as signed out.
+_ACCOUNTS_LAST_GOOD_SECONDS = 600.0
+# The caches' own clock, so a test stepping ``time.monotonic`` for a deadline doesn't age them.
+_accounts_clock = time.monotonic
+_accounts_lock = threading.Lock()
+# One listing runs at a time; the reads waiting on it take its answer.
+_accounts_refresh_lock = threading.Lock()
+# ``(listed_at, authenticated, accounts)``: logins, hosts and states only, never a token.
+_accounts_listed: tuple[float, bool, list[dict[str, Any]]] | None = None
+# When ``gh`` last confirmed a login on each host that its listing leaves out.
+_hosts_confirmed_at: dict[str, float] = {}
+
+
+def _forget_gh_accounts() -> None:
+    """Drop the cached listing and host sign-ins, so the next read asks ``gh``; for tests."""
+    global _accounts_listed
+    with _accounts_lock:
+        _accounts_listed = None
+        _hosts_confirmed_at.clear()
+
+
+def _cached_accounts(max_age: float) -> tuple[bool, list[dict[str, Any]]] | None:
+    with _accounts_lock:
+        listed = _accounts_listed
+    if listed is None or _accounts_clock() - listed[0] > max_age:
+        return None
+    return listed[1], [dict(account) for account in listed[2]]
+
+
 def _list_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
     """Return ``(authenticated, accounts)`` from ``gh auth status --json hosts``.
 
     ``accounts`` is ``[{login, active, state, host}]``; ``authenticated`` is true
     when at least one account validates (``state == "success"``). Falls back to a
     plain ``gh auth status`` for the boolean on an older ``gh`` without ``--json``.
+
+    A listing serves every read for :data:`_ACCOUNTS_FRESH_SECONDS`. A listing ``gh`` answers
+    always replaces it, even with no accounts; one that gives no answer keeps the last for
+    :data:`_ACCOUNTS_LAST_GOOD_SECONDS`.
     """
+    if (fresh := _cached_accounts(_ACCOUNTS_FRESH_SECONDS)) is not None:
+        return fresh
+    with _accounts_refresh_lock:
+        if (fresh := _cached_accounts(_ACCOUNTS_FRESH_SECONDS)) is not None:
+            return fresh
+        return _read_accounts(root)
+
+
+def _read_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
+    global _accounts_listed
     _, out, _ = _gh(["auth", "status", "--json", "hosts"], cwd=root)
     try:
         data = json.loads(out)
@@ -391,7 +438,12 @@ def _list_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
                         "host": entry.get("host") or host,
                     }
                 )
-        return any(a.get("state") == "success" for a in accounts), accounts
+        authenticated = any(a.get("state") == "success" for a in accounts)
+        with _accounts_lock:
+            _accounts_listed = (_accounts_clock(), authenticated, [dict(a) for a in accounts])
+        return authenticated, accounts
+    if (last_good := _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS)) is not None:
+        return last_good
     # Older gh (no --json hosts): fall back to the plain status exit code.
     rc, _, _ = _gh(["auth", "status"], cwd=root)
     return rc == 0, []
