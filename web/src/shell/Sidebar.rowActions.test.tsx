@@ -11,7 +11,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 //      `onDoubleClick`), gated on edit permission.
 // See ConversationRow / ConversationEditRow in Sidebar.tsx.
 
-import { useSyncExternalStore, type ReactElement } from "react";
+import { useState, useSyncExternalStore, type ReactElement } from "react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -150,10 +150,18 @@ vi.mock("./AgentTypeFilter", () => ({ AgentTypeFilter: () => null }));
 vi.mock("./ReportIssueButton", () => ({ ReportIssueButton: () => null }));
 vi.mock("@/components/PermissionsModal", () => ({ PermissionsModal: () => null }));
 vi.mock("./ForkSessionDialog", () => ({
-  ForkSessionDialog: ({ open, sourceSessionId }: { open: boolean; sourceSessionId: string }) =>
-    open ? (
-      <div data-testid="fork-session-dialog" data-source-session-id={sourceSessionId} />
-    ) : null,
+  ForkSessionDialog: ({ open, sourceSessionId }: { open: boolean; sourceSessionId: string }) => {
+    const [name, setName] = useState("");
+    return open ? (
+      <div data-testid="fork-session-dialog" data-source-session-id={sourceSessionId}>
+        <input
+          aria-label="Fork name"
+          value={name}
+          onChange={(event) => setName(event.target.value)}
+        />
+      </div>
+    ) : null;
+  },
 }));
 // Force a multi-user (non-local) server so the "Shared with me" tab renders —
 // jsdom's default loopback origin would otherwise read as single-user and hide
@@ -1037,144 +1045,220 @@ describe("quick-archive owner gate", () => {
 describe("session row hover flyout", () => {
   it.each(["regular", "pinned"] as const)(
     "stays open over actions and across the gap on a %s row",
-    async (surface) => {
+    (surface) => {
       const pinned = surface === "pinned";
       if (pinned) {
         mocks.pinnedStore.set(["conv_1"]);
         mockConversations([{ ...CONV, labels: { omni_project: "Moonshot" } }]);
       }
-      const user = userEvent.setup();
       renderSidebar();
+      vi.useFakeTimers();
+      try {
+        const link = screen.getByRole("link", { name: /My Session/ });
+        fireEvent.pointerEnter(link, { pointerType: "mouse" });
+        act(() => vi.advanceTimersByTime(pinned ? 150 : 1000));
+        const flyoutId = pinned ? "pinned-project-flyout" : "session-tooltip-content";
+        const flyout = screen.getByTestId(flyoutId);
+        const trigger = link.closest('[data-slot="hover-card-trigger"]')!;
+        const pin = screen.getByTestId("quick-pin-conversation");
+        const archive = screen.getByTestId("quick-archive-conversation");
+        const more = screen.getByTestId("conversation-actions");
+        expect(trigger).toContainElement(pin);
+        expect(trigger).toContainElement(archive);
+        expect(trigger).toContainElement(more);
+        fireEvent.pointerMove(pin, { pointerType: "mouse" });
+        act(() => vi.advanceTimersByTime(1000));
+        expect(screen.getByRole("tooltip", { name: pinned ? "Unpin" : "Pin" })).toBeInTheDocument();
+        expect(screen.getByTestId(flyoutId)).toBe(flyout);
+        fireEvent.pointerLeave(pin, { pointerType: "mouse", relatedTarget: archive });
+        fireEvent.pointerMove(archive, { pointerType: "mouse" });
+        act(() => vi.advanceTimersByTime(1000));
+        expect(screen.getByRole("tooltip", { name: "Archive" })).toBeInTheDocument();
+        expect(screen.getByTestId(flyoutId)).toBe(flyout);
+        fireEvent.pointerLeave(archive, { pointerType: "mouse", relatedTarget: more });
+        fireEvent.pointerMove(more, { pointerType: "mouse" });
+        expect(screen.getByTestId(flyoutId)).toBe(flyout);
 
-      const link = screen.getByRole("link", { name: /My Session/ });
-      await user.hover(link);
-      const flyoutId = pinned ? "pinned-project-flyout" : "session-tooltip-content";
-      const flyout = await screen.findByTestId(flyoutId, {}, { timeout: 2000 });
-      const trigger = link.closest('[data-slot="hover-card-trigger"]')!;
-      const pin = screen.getByTestId("quick-pin-conversation");
-      const archive = screen.getByTestId("quick-archive-conversation");
-      const more = screen.getByTestId("conversation-actions");
-      expect(trigger).toContainElement(pin);
-      expect(trigger).toContainElement(archive);
-      expect(trigger).toContainElement(more);
-      await user.hover(pin);
-      await screen.findByRole("tooltip", { name: pinned ? "Unpin" : "Pin" }, { timeout: 2000 });
-      expect(screen.getByTestId(flyoutId)).toBe(flyout);
-      await user.hover(archive);
-      await screen.findByRole("tooltip", { name: "Archive" }, { timeout: 2000 });
-      expect(screen.getByTestId(flyoutId)).toBe(flyout);
-      await user.hover(more);
-      expect(screen.getByTestId(flyoutId)).toBe(flyout);
-
-      vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue(
-        DOMRect.fromRect({ x: 0, y: 0, width: 100, height: 40 }),
-      );
-      vi.spyOn(flyout, "getBoundingClientRect").mockReturnValue(
-        DOMRect.fromRect({ x: 108, y: 0, width: 100, height: 40 }),
-      );
-      await user.pointer({ target: document.body, coords: { clientX: 104, clientY: 20 } });
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, 75);
-      });
-      expect(screen.getByTestId(flyoutId)).toBe(flyout);
-      await user.pointer({ target: flyout, coords: { clientX: 110, clientY: 20 } });
-      await new Promise<void>((resolve) => {
-        setTimeout(resolve, 200);
-      });
-      expect(screen.getByTestId(flyoutId)).toBe(flyout);
-      await user.pointer({ target: document.body, coords: { clientX: 250, clientY: 100 } });
-      await waitFor(() => expect(screen.queryByTestId(flyoutId)).toBeNull());
+        fireEvent.pointerLeave(trigger, { pointerType: "mouse", relatedTarget: document.body });
+        act(() => vi.advanceTimersByTime(75));
+        expect(screen.getByTestId(flyoutId)).toBe(flyout);
+        fireEvent.pointerEnter(flyout, { pointerType: "mouse" });
+        act(() => vi.advanceTimersByTime(200));
+        expect(screen.getByTestId(flyoutId)).toBe(flyout);
+        fireEvent.pointerLeave(flyout, { pointerType: "mouse", relatedTarget: document.body });
+        act(() => vi.advanceTimersByTime(150));
+        expect(screen.queryByTestId(flyoutId)).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
     },
   );
 
-  it("describes the focused link and closes for Escape or the actions menu", async () => {
-    renderSidebar();
-    const link = screen.getByRole("link", { name: "My Session" });
-    fireEvent.focus(link);
-    const flyout = await screen.findByTestId("session-tooltip-content");
-    expect(link).toHaveAttribute("aria-describedby", flyout.id);
-    expect(flyout).toHaveAttribute("role", "tooltip");
-    fireEvent.keyDown(document, { key: "Escape" });
-    await waitFor(() => expect(screen.queryByTestId("session-tooltip-content")).toBeNull());
-
-    fireEvent.blur(link);
-    fireEvent.focus(link);
-    await screen.findByTestId("session-tooltip-content");
-    fireEvent.pointerDown(screen.getByTestId("conversation-actions"), { button: 0 });
-    const menu = screen.getByRole("menu");
-    fireEvent.pointerEnter(menu, { pointerType: "mouse" });
-    await new Promise<void>((resolve) => {
-      setTimeout(resolve, 1100);
-    });
-    expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
-  });
-
-  it("keeps the flyout closed when pointer presses focus the link", () => {
-    renderSidebar();
-    const link = screen.getByRole("link", { name: "My Session" });
-
-    fireEvent.pointerEnter(link, { pointerType: "mouse" });
-    fireEvent.pointerDown(link, { pointerType: "mouse", button: 0 });
-    fireEvent.focus(link);
-    expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
-    fireEvent.pointerUp(link, { pointerType: "mouse", button: 0 });
-    fireEvent.click(link);
-
-    fireEvent.blur(link);
-    fireEvent.focus(link);
-    expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
-    fireEvent.keyDown(document, { key: "Escape" });
-    expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
-    fireEvent.blur(link);
-    fireEvent.focus(link);
-    expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
-
-    fireEvent.pointerDown(link, { pointerType: "mouse", button: 0 });
-    fireEvent.focus(link);
-    expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
-  });
-
-  it("does not reopen after Escape or navigation while an open is pending", () => {
+  it("describes the focused link and closes for Escape or the actions menu", () => {
     renderSidebar();
     const link = screen.getByRole("link", { name: "My Session" });
     vi.useFakeTimers();
     try {
-      fireEvent.pointerEnter(link, { pointerType: "mouse" });
       fireEvent.focus(link);
-      expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+      const flyout = screen.getByTestId("session-tooltip-content");
+      expect(link).toHaveAttribute("aria-describedby", flyout.id);
+      expect(flyout).toHaveAttribute("role", "tooltip");
       fireEvent.keyDown(document, { key: "Escape" });
-      act(() => vi.advanceTimersByTime(1000));
       expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
 
-      fireEvent.pointerLeave(link, { pointerType: "mouse" });
+      fireEvent.blur(link);
       fireEvent.pointerEnter(link, { pointerType: "mouse" });
-      fireEvent.focus(link);
-      fireEvent.click(link);
       act(() => vi.advanceTimersByTime(1000));
+      expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+      fireEvent.pointerLeave(link, { pointerType: "mouse" });
+      act(() => vi.advanceTimersByTime(150));
       expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
 
-      fireEvent.pointerLeave(link, { pointerType: "mouse" });
       fireEvent.pointerEnter(link, { pointerType: "mouse" });
-      fireEvent.pointerDown(link, { pointerType: "mouse", button: 2 });
-      fireEvent.contextMenu(link);
-      act(() => vi.advanceTimersByTime(1000));
-      expect(screen.getByRole("menu")).toBeInTheDocument();
+      fireEvent.pointerDown(screen.getByTestId("conversation-actions"), { button: 0 });
+      const menu = screen.getByRole("menu");
+      fireEvent.pointerEnter(menu, { pointerType: "mouse" });
+      act(() => vi.advanceTimersByTime(1100));
       expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
     } finally {
       vi.useRealTimers();
     }
   });
 
-  it("does not cancel touch starts on the row or its action buttons", () => {
+  it("reopens after focus leaves and cancels a pending close on refocus", () => {
+    const view = renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    vi.useFakeTimers();
+    try {
+      fireEvent.focus(link);
+      expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+      fireEvent.blur(link);
+      act(() => vi.advanceTimersByTime(75));
+      fireEvent.focus(link);
+      act(() => vi.advanceTimersByTime(150));
+      expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+
+      fireEvent.blur(link);
+      act(() => vi.advanceTimersByTime(150));
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+      fireEvent.focus(link);
+      expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+      act(() => vi.advanceTimersByTime(1000));
+      mocks.isMobile = true;
+      view.rerenderSidebar();
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+      mocks.isMobile = false;
+      view.rerenderSidebar();
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("keeps the flyout closed when pointer presses focus the link", () => {
     renderSidebar();
-    for (const target of [
-      screen.getByRole("link", { name: "My Session" }),
-      screen.getByTestId("quick-pin-conversation"),
-    ]) {
-      expect(
-        fireEvent.touchStart(target, { touches: [{ identifier: 1, clientX: 10, clientY: 10 }] }),
-      ).toBe(true);
-      fireEvent.touchEnd(target, { touches: [], changedTouches: [{ identifier: 1 }] });
+    const link = screen.getByRole("link", { name: "My Session" });
+    vi.useFakeTimers();
+    try {
+      fireEvent.pointerEnter(link, { pointerType: "mouse" });
+      fireEvent.pointerDown(link, { pointerType: "mouse", button: 0 });
+      fireEvent.focus(link);
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+      act(() => vi.advanceTimersByTime(1000));
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+      fireEvent.pointerUp(link, { pointerType: "mouse", button: 0 });
+      fireEvent.click(link);
+
+      fireEvent.blur(link);
+      fireEvent.focus(link);
+      expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+      fireEvent.blur(link);
+      fireEvent.focus(link);
+      expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+
+      fireEvent.pointerDown(link, { pointerType: "mouse", button: 0 });
+      fireEvent.focus(link);
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+      act(() => vi.advanceTimersByTime(1000));
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each(["regular", "pinned"] as const)(
+    "does not reopen the %s flyout after Escape or navigation while an open is pending",
+    (surface) => {
+      const pinned = surface === "pinned";
+      if (pinned) {
+        mocks.pinnedStore.set(["conv_1"]);
+        mockConversations([{ ...CONV, labels: { omni_project: "Moonshot" } }]);
+      }
+      renderSidebar();
+      const link = screen.getByRole("link", { name: "My Session" });
+      const flyoutId = pinned ? "pinned-project-flyout" : "session-tooltip-content";
+      vi.useFakeTimers();
+      try {
+        fireEvent.pointerEnter(link, { pointerType: "mouse" });
+        fireEvent.focus(link);
+        expect(screen.getByTestId(flyoutId)).toBeInTheDocument();
+        fireEvent.keyDown(document, { key: "Escape" });
+        act(() => vi.advanceTimersByTime(1000));
+        expect(screen.queryByTestId(flyoutId)).toBeNull();
+
+        fireEvent.pointerLeave(link, { pointerType: "mouse" });
+        fireEvent.pointerEnter(link, { pointerType: "mouse" });
+        fireEvent.focus(link);
+        fireEvent.click(link);
+        act(() => vi.advanceTimersByTime(1000));
+        expect(screen.queryByTestId(flyoutId)).toBeNull();
+
+        fireEvent.pointerLeave(link, { pointerType: "mouse" });
+        fireEvent.pointerEnter(link, { pointerType: "mouse" });
+        fireEvent.pointerDown(link, { pointerType: "mouse", button: 2 });
+        fireEvent.contextMenu(link);
+        act(() => vi.advanceTimersByTime(1000));
+        expect(screen.getByRole("menu")).toBeInTheDocument();
+        expect(screen.queryByTestId(flyoutId)).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    "does not cancel touch starts on the row or actions (mobile=%s)",
+    (mobile) => {
+      mocks.isMobile = mobile;
+      renderSidebar();
+      for (const target of [
+        screen.getByRole("link", { name: "My Session" }),
+        screen.getByTestId("quick-pin-conversation"),
+      ]) {
+        expect(
+          fireEvent.touchStart(target, { touches: [{ identifier: 1, clientX: 10, clientY: 10 }] }),
+        ).toBe(true);
+        fireEvent.touchEnd(target, { touches: [], changedTouches: [{ identifier: 1 }] });
+      }
+    },
+  );
+
+  it.each([false, true])("starts one touch drag on the row (mobile=%s)", async (mobile) => {
+    mocks.isMobile = mobile;
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    const touch = { identifier: 1, clientX: 10, clientY: 10 };
+    vi.useFakeTimers();
+    try {
+      fireEvent.touchStart(link, { touches: [touch], changedTouches: [touch] });
+      await act(() => vi.advanceTimersByTimeAsync(300));
+      expect(document.body.querySelectorAll('[class*="max-w-[16rem]"]')).toHaveLength(1);
+    } finally {
+      fireEvent.touchEnd(link, { touches: [], changedTouches: [touch] });
+      await act(() => vi.advanceTimersByTimeAsync(50));
+      vi.useRealTimers();
     }
   });
 });
@@ -1257,24 +1341,20 @@ describe("pinned row project flyout", () => {
   });
 
   it("renders no project flyout for a pinned row with no project", () => {
-    // No project label → nothing to surface, so the row keeps its plain native
-    // title tooltip and never mounts a hover-card trigger.
+    // Without a project, the pinned row uses the ordinary session details card.
     mocks.pinnedStore.set(["conv_1"]);
     mockConversations([{ ...CONV, labels: {} }]);
     renderSidebar();
     expect(screen.getByText("Pinned")).toBeInTheDocument();
 
     const row = screen.getByRole("link", { name: /My Session/ });
-    expect(row).not.toHaveAttribute("data-slot", "hover-card-trigger");
     fireEvent.focus(row);
+    expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
     expect(screen.queryByTestId("pinned-project-flyout")).toBeNull();
   });
 
   it("disables the flyout on a mobile viewport, keeping the native title", () => {
-    // Mobile has no real hover, so the flyout is gated off there: a tap that
-    // navigates must not also open (and strand) a HoverCard over the chat. The
-    // row falls back to the plain link path — no hover-card trigger, native
-    // title restored — even though it IS pinned + project-owned.
+    // Mobile keeps the same row tree but never opens the hover card.
     mocks.isMobile = true;
     mocks.pinnedStore.set(["conv_1"]);
     mockConversations([{ ...CONV, labels: { omni_project: "Moonshot" } }]);
@@ -1282,12 +1362,18 @@ describe("pinned row project flyout", () => {
     expect(screen.getByText("Pinned")).toBeInTheDocument();
 
     const row = screen.getByRole("link", { name: /My Session/ });
-    // No hover-card trigger is mounted, and the native title tooltip is kept.
-    expect(row).not.toHaveAttribute("data-slot", "hover-card-trigger");
+    expect(row.closest('[data-slot="hover-card-trigger"]')).not.toBeNull();
     expect(row).toHaveAttribute("title", "My Session");
-    // Focusing the row opens nothing — the flyout never mounts on mobile.
-    fireEvent.focus(row);
-    expect(screen.queryByTestId("pinned-project-flyout")).toBeNull();
+    vi.useFakeTimers();
+    try {
+      fireEvent.focus(row);
+      fireEvent.pointerEnter(row, { pointerType: "mouse" });
+      act(() => vi.advanceTimersByTime(1000));
+      expect(screen.queryByTestId("pinned-project-flyout")).toBeNull();
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 
@@ -1646,6 +1732,27 @@ describe("right-click context menu", () => {
       "data-source-session-id",
       "conv_1",
     );
+  });
+
+  it("keeps the row and fork draft when the viewport crosses the mobile breakpoint", () => {
+    const view = renderSidebar();
+    const link = screen.getByRole("link", { name: /My Session/ });
+    fireEvent.contextMenu(link);
+    fireEvent.click(screen.getByRole("menuitem", { name: "Fork" }));
+    const name = screen.getByRole("textbox", { name: "Fork name" });
+    fireEvent.change(name, { target: { value: "Draft name" } });
+
+    mocks.isMobile = true;
+    view.rerenderSidebar();
+    expect(screen.getByRole("link", { name: /My Session/ })).toBe(link);
+    expect(screen.getByRole("textbox", { name: "Fork name" })).toBe(name);
+    expect(name).toHaveValue("Draft name");
+
+    mocks.isMobile = false;
+    view.rerenderSidebar();
+    expect(screen.getByRole("link", { name: /My Session/ })).toBe(link);
+    expect(screen.getByRole("textbox", { name: "Fork name" })).toBe(name);
+    expect(name).toHaveValue("Draft name");
   });
 
   it("opens the fork dialog for the selected session", () => {

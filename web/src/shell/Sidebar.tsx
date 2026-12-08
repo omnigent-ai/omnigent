@@ -6655,6 +6655,7 @@ function LegacySessionTooltipContent({
   shared,
   familyDetail,
   id,
+  onEscapeKeyDown,
 }: {
   conversation: Conversation;
   hostsById: ReadonlyMap<string, Host>;
@@ -6662,10 +6663,12 @@ function LegacySessionTooltipContent({
   shared: SessionSharing | null;
   familyDetail?: ReactNode;
   id: string;
+  onEscapeKeyDown: () => void;
 }) {
   return (
     <HoverCardContent
       id={id}
+      onEscapeKeyDown={onEscapeKeyDown}
       role="tooltip"
       side="right"
       align="start"
@@ -6713,6 +6716,7 @@ function SessionTooltipContent({
   familyDetail,
   familyParentId,
   id,
+  onEscapeKeyDown,
 }: {
   conversation: Conversation;
   hostsById: ReadonlyMap<string, Host>;
@@ -6721,6 +6725,7 @@ function SessionTooltipContent({
   familyDetail?: ReactNode;
   familyParentId?: string;
   id: string;
+  onEscapeKeyDown: () => void;
 }) {
   const serverInfo = useContext(ServerInfoContext);
   if (!isFeatureEnabled(serverInfo, "sidebar_grouping_ui")) {
@@ -6732,12 +6737,14 @@ function SessionTooltipContent({
         shared={shared}
         familyDetail={familyDetail}
         id={id}
+        onEscapeKeyDown={onEscapeKeyDown}
       />
     );
   }
   return (
     <HoverCardContent
       id={id}
+      onEscapeKeyDown={onEscapeKeyDown}
       role="tooltip"
       side="right"
       align="start"
@@ -6887,6 +6894,9 @@ function ConversationRowImpl({
   // Ignore a pending hover-open timer after Escape, navigation, or a menu opens.
   const flyoutDismissed = useRef(false);
   const flyoutId = useId();
+  useEffect(() => {
+    if (isMobile) setFlyoutOpen(false);
+  }, [isMobile]);
   const gitBranch = conversation.git_branch ?? null;
   // Every row action gates on ownership alone — the sidebar carries no
   // effective-permission level, so rename/share/move/drag are owner-only and
@@ -6934,10 +6944,7 @@ function ConversationRowImpl({
   // "Pinned" section, so the row no longer shows which project it belongs to.
   // For those rows only, surface the project in a hover flyout. Non-pinned
   // rows already sit inside their project folder, so they don't need it.
-  // Disabled on mobile: there's no hover, so a tap would open the HoverCard
-  // and leave it overlaying the chat after navigation. Forcing null there
-  // routes the row through the plain ContextMenu/link path and restores the
-  // native `title` tooltip.
+  // Mobile has no hover flyout; the native `title` is used instead.
   const projectFlyoutName = !isMobile && isPinned ? currentProject : null;
   // First-class projects can carry a chosen emoji; label-only projects have
   // none, so the flyout falls back to the folder glyph for those.
@@ -7333,12 +7340,9 @@ function ConversationRowImpl({
           !selectionMode && gridSelected && SIDEBAR_GRID_SELECTED_RING,
           selectionMode && isSelected && SIDEBAR_ACTIVE_HIGHLIGHT,
         )}
-        onFocus={(event) => {
-          if (!isMobile && !isProvisionalRow) {
-            // Focus needs the description immediately, not after the hover delay.
-            event.preventDefault();
-            if (!flyoutDismissed.current) setFlyoutOpen(true);
-          }
+        onFocus={() => {
+          // Provisional rows have no hover card to describe the link.
+          if (!isMobile && !isProvisionalRow && !flyoutDismissed.current) setFlyoutOpen(true);
         }}
         onBlur={() => {
           flyoutDismissed.current = false;
@@ -7434,14 +7438,20 @@ function ConversationRowImpl({
     );
   }
 
+  const dismissFlyoutOnEscape = () => {
+    flyoutDismissed.current = true;
+  };
   const rowContents = (
     <div
       onPointerEnter={(event) => {
-        if (menuOpen || !event.currentTarget.contains(event.target as Node)) event.preventDefault();
-        else flyoutDismissed.current = false;
+        if (isMobile || menuOpen || !event.currentTarget.contains(event.target as Node)) {
+          event.preventDefault();
+        } else flyoutDismissed.current = false;
       }}
       onFocus={(event) => {
-        if (menuOpen || !event.currentTarget.contains(event.target as Node)) event.preventDefault();
+        if (isMobile || menuOpen || !event.currentTarget.contains(event.target as Node)) {
+          event.preventDefault();
+        }
       }}
       onPointerDown={(event) => {
         if (!isMobile && event.currentTarget.contains(event.target as Node)) {
@@ -7453,11 +7463,9 @@ function ConversationRowImpl({
       <div
         onTouchStart={(event) => {
           // Keep the hover trigger from preventing touch scrolling and dragging.
-          if (!isMobile) {
-            event.stopPropagation();
-            if (event.currentTarget.contains(event.target as Node)) {
-              dragListeners?.onTouchStart?.(event);
-            }
+          event.stopPropagation();
+          if (event.currentTarget.contains(event.target as Node)) {
+            dragListeners?.onTouchStart?.(event);
           }
         }}
       >
@@ -7719,7 +7727,6 @@ function ConversationRowImpl({
         {shortcutSlot !== undefined && (
           <SessionShortcutHint slot={shortcutSlot} overlayTop={overlayTop} />
         )}
-        {actionDialogs}
       </div>
     </div>
   );
@@ -7749,47 +7756,43 @@ function ConversationRowImpl({
       )}
       data-sibling-session={familyIndented || undefined}
     >
-      {isMobile ? (
-        rowContents
-      ) : (
-        <HoverCard
-          open={flyoutOpen}
-          onOpenChange={(open) => {
-            if (!open) {
-              flyoutDismissed.current = true;
-              setFlyoutOpen(false);
-            } else if (!menuOpen && !flyoutDismissed.current) {
-              setFlyoutOpen(true);
-            }
-          }}
-          openDelay={projectFlyoutName ? 150 : 1000}
-          closeDelay={150}
-        >
-          <HoverCardTrigger asChild>{rowContents}</HoverCardTrigger>
-          {projectFlyoutName ? (
-            <PinnedProjectFlyoutContent
-              id={flyoutId}
-              title={conversation.title ?? conversation.id}
-              projectName={projectFlyoutName}
-              projectIcon={projectFlyoutIcon}
-              gitBranch={gitBranch}
-              hasError={sessionState?.kind === "error"}
-              shared={sharing}
-              familyDetail={familyDetail}
-            />
-          ) : (
-            <SessionTooltipContent
-              id={flyoutId}
-              conversation={conversation}
-              hostsById={hostsById}
-              hasError={sessionState?.kind === "error"}
-              shared={sharing}
-              familyDetail={familyDetail}
-              familyParentId={familyParentId}
-            />
-          )}
-        </HoverCard>
-      )}
+      <HoverCard
+        open={!isMobile && flyoutOpen}
+        onOpenChange={(open) => {
+          if (!open || (!isMobile && !menuOpen && !flyoutDismissed.current)) {
+            setFlyoutOpen(open);
+          }
+        }}
+        openDelay={projectFlyoutName ? 150 : 1000}
+        closeDelay={150}
+      >
+        <HoverCardTrigger asChild>{rowContents}</HoverCardTrigger>
+        {projectFlyoutName ? (
+          <PinnedProjectFlyoutContent
+            id={flyoutId}
+            onEscapeKeyDown={dismissFlyoutOnEscape}
+            title={conversation.title ?? conversation.id}
+            projectName={projectFlyoutName}
+            projectIcon={projectFlyoutIcon}
+            gitBranch={gitBranch}
+            hasError={sessionState?.kind === "error"}
+            shared={sharing}
+            familyDetail={familyDetail}
+          />
+        ) : (
+          <SessionTooltipContent
+            id={flyoutId}
+            onEscapeKeyDown={dismissFlyoutOnEscape}
+            conversation={conversation}
+            hostsById={hostsById}
+            hasError={sessionState?.kind === "error"}
+            shared={sharing}
+            familyDetail={familyDetail}
+            familyParentId={familyParentId}
+          />
+        )}
+      </HoverCard>
+      {actionDialogs}
     </li>
   );
 }
@@ -7915,6 +7918,7 @@ function PinnedProjectFlyoutContent({
   hasError,
   shared,
   familyDetail,
+  onEscapeKeyDown,
 }: {
   id: string;
   title: string;
@@ -7924,10 +7928,12 @@ function PinnedProjectFlyoutContent({
   hasError: boolean;
   shared: SessionSharing | null;
   familyDetail?: ReactNode;
+  onEscapeKeyDown: () => void;
 }) {
   return (
     <HoverCardContent
       id={id}
+      onEscapeKeyDown={onEscapeKeyDown}
       role="tooltip"
       side="right"
       align="start"
