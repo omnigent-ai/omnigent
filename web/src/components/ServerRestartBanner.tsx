@@ -56,7 +56,10 @@ export function ServerRestartBanner() {
       if (cancelled) return;
       if (back) {
         setRestarting(false);
-        void queryClient.invalidateQueries();
+        // Reads that succeeded or recovered on their own need no extra request.
+        void queryClient.invalidateQueries({
+          predicate: (query) => query.state.status === "error" || query.state.fetchFailureCount > 0,
+        });
       } else {
         attempts += 1;
         schedule();

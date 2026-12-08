@@ -1,15 +1,22 @@
 // Guards restart detection and recovery through the real fetch layer and query cache.
-import { act, cleanup, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
 import { authenticatedFetch } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
+import { queryRetryDelay } from "@/lib/queryRetry";
 import { ServerRestartBanner } from "./ServerRestartBanner";
+
+async function readText(path: string) {
+  const response = await authenticatedFetch(path);
+  if (!response.ok) throw await apiErrorFromResponse(response);
+  return response.text();
+}
 
 function CurrentData() {
   const { data } = useQuery({
     queryKey: ["restart-journey"],
-    queryFn: async () => (await authenticatedFetch("/v1/example")).text(),
+    queryFn: () => readText("/v1/example"),
   });
   return <p>{data}</p>;
 }
@@ -88,11 +95,96 @@ it("shows sustained restart failures and refreshes cached data after recovery", 
   });
   expect(screen.getByRole("status")).toHaveTextContent("Omnigent is restarting");
 
+  await act(async () => {
+    await client.refetchQueries();
+  });
   await act(() => vi.advanceTimersByTimeAsync(2_000));
   expect(screen.getByRole("status")).toBeVisible();
   response = "after";
   await act(() => vi.advanceTimersByTimeAsync(4_010));
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
   expect(screen.getByText("After restart")).toBeVisible();
+  client.clear();
+});
+
+function SidebarReads() {
+  const project = useQuery({
+    queryKey: ["loaded-project"],
+    queryFn: () => readText("/v1/sessions?project=Stable"),
+    staleTime: Infinity,
+  });
+  const shared = useQuery({
+    queryKey: ["shared-list"],
+    queryFn: () => readText("/v1/sessions?visibility=shared"),
+    retry: 3,
+    retryDelay: queryRetryDelay,
+  });
+  return (
+    <aside aria-label="Sessions">
+      <p>{project.data}</p>
+      <p>{shared.data}</p>
+      {shared.isError ? (
+        <button type="button" onClick={() => void shared.refetch()}>
+          Retry
+        </button>
+      ) : shared.isPending ? (
+        <span role="status">Loading…</span>
+      ) : null}
+    </aside>
+  );
+}
+
+// Recovery must not spend another project request after a different read retries itself.
+it("keeps loaded project data when a held shared read fails and retries", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValue(0.5);
+  let projectReads = 0;
+  let holdShared = true;
+  let failShared = true;
+  let releaseShared: (response: Response) => void = () => {
+    throw new Error("The shared read has not started");
+  };
+  vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
+    const url = String(input);
+    if (url.includes("project=Stable")) {
+      return new Response(`Project request ${++projectReads}`);
+    }
+    if (url === "/health") return new Response("Healthy");
+    if (holdShared) {
+      holdShared = false;
+      return new Promise<Response>((resolve) => {
+        releaseShared = resolve;
+      });
+    }
+    return failShared
+      ? new Response("Shared unavailable", { status: 503 })
+      : new Response("Shared data");
+  });
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(
+    <QueryClientProvider client={client}>
+      <ServerRestartBanner />
+      <SidebarReads />
+    </QueryClientProvider>,
+  );
+  await act(() => vi.advanceTimersByTimeAsync(10));
+  expect(screen.getByText("Project request 1")).toBeVisible();
+  await act(async () => releaseShared(new Response("Shared unavailable", { status: 503 })));
+  expect(screen.queryByText(/Omnigent is restarting/)).not.toBeInTheDocument();
+
+  await act(() => vi.advanceTimersByTimeAsync(7_010));
+  expect(screen.getByRole("button", { name: "Retry" })).toBeVisible();
+  expect(screen.getByRole("status")).toHaveTextContent("Omnigent is restarting");
+  failShared = false;
+  await act(async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    await vi.advanceTimersByTimeAsync(10);
+  });
+  expect(screen.getByText("Shared data")).toBeVisible();
+  expect(within(screen.getByRole("complementary")).queryByRole("status")).not.toBeInTheDocument();
+  await act(() => vi.advanceTimersByTimeAsync(2_010));
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  expect(projectReads).toBe(1);
+  expect(screen.getByText("Project request 1")).toBeVisible();
   client.clear();
 });
