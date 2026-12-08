@@ -9611,16 +9611,20 @@ async def _execute_os_env_tool(
         elif tool_name == SysOsShellTool.name():
             if isolated_shell:
                 assert tool_lease is not None and tool_lease.shell_launcher is not None
-                result = await os_env.isolated_shell(
+                shell_call = os_env.isolated_shell(
                     command=cast("str", args.get("command", "")),
                     timeout=cast("int | None", args.get("timeout")),
                     launcher=tool_lease.shell_launcher,
                 )
             else:
-                result = await os_env.shell(
+                shell_call = os_env.shell(
                     command=cast("str", args.get("command", "")),
                     timeout=cast("int | None", args.get("timeout")),
                 )
+            if resource_registry is not None and conversation_id is not None:
+                result = await resource_registry.run_cancellable_shell(conversation_id, shell_call)
+            else:
+                result = await shell_call
         else:
             return f"Error: {tool_name} not implemented"
         # Isolated requests publish an exit status only after their owned lifetimes retire.

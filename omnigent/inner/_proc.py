@@ -29,7 +29,7 @@ import subprocess
 import sys
 import time
 import weakref
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from contextlib import suppress
 from pathlib import Path
 from typing import Any, Protocol, TypedDict
@@ -492,6 +492,27 @@ def kill_tree(process: _ProcessLike | None) -> None:
             process.kill()
 
 
+def stop_tree(process: _ProcessLike | None, *, grace: float) -> None:
+    """
+    Stop ``process`` and its descendants: ``SIGTERM`` first, ``SIGKILL`` after ``grace``.
+
+    The leader is polled without being reaped, so a thread waiting on the same
+    ``Popen`` still observes its exit status.
+
+    :param process: A ``Popen``/``asyncio`` process handle, or ``None``.
+    :param grace: Seconds the tree gets to exit after ``SIGTERM``, e.g. ``2.0``.
+    """
+    if process is None:
+        return
+    terminate_tree(process)
+    pid = process.pid
+    deadline = time.monotonic() + grace
+    while pid is not None and process_alive(pid) and time.monotonic() < deadline:
+        time.sleep(0.02)
+    # Also reaches remembered descendants that ignored SIGTERM after the leader exited.
+    kill_tree(process)
+
+
 def _kill_surviving_leader(process: subprocess.Popen[Any]) -> None:
     # If the leader outlived group teardown (a denied killpg, or a kill still
     # pending), end it directly so Popen.__exit__'s unbounded wait() can't hang.
@@ -505,6 +526,7 @@ def run_isolated(
     *,
     timeout: float | None = None,
     capture_output: bool = False,
+    on_spawn: Callable[[subprocess.Popen[Any]], None] | None = None,
     **popen_kwargs: Any,
 ) -> subprocess.CompletedProcess[Any]:
     """
@@ -520,6 +542,8 @@ def run_isolated(
     :param args: The argv to execute, e.g. ``["claude", "--version"]``.
     :param timeout: Seconds to wait before killing the tree; ``None`` waits forever.
     :param capture_output: Capture stdout and stderr, as in :func:`subprocess.run`.
+    :param on_spawn: Called with the started process before waiting on it, so
+        another thread can stop the tree early, e.g. on cancellation.
     :param popen_kwargs: Remaining :class:`subprocess.Popen` keyword arguments
         (``stdin``, ``text``, ``env``, ...).
     :returns: The completed process; a non-zero exit is returned, not raised.
@@ -539,6 +563,8 @@ def run_isolated(
     with subprocess.Popen(args, **popen_kwargs, **isolation) as process:
         remember_process_group(process)
         try:
+            if on_spawn is not None:
+                on_spawn(process)
             stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired as exc:
             try:

@@ -22,6 +22,7 @@ from unittest.mock import Mock
 
 import pytest
 
+from omnigent.inner import os_env as os_env_module
 from omnigent.inner._proc import kill_tree, process_alive, spawn_kwargs
 from omnigent.inner.datamodel import CredentialProxySpec, OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.os_env import (
@@ -281,6 +282,124 @@ def test_shell_impl_child_lifetime(tmp_path: Path, command_kind: str, timed_out:
             if process_alive(pid):
                 with suppress(ProcessLookupError):
                     os.kill(pid, signal.SIGKILL)
+
+
+async def _wait_for_pids(*pid_files: Path) -> list[int]:
+    deadline = time.monotonic() + 20
+    while not all(path.exists() and path.read_text().strip() for path in pid_files):
+        assert time.monotonic() < deadline, "shell command did not start"
+        await asyncio.sleep(0.05)
+    return [int(path.read_text()) for path in pid_files]
+
+
+def _kill_recorded(*pid_files: Path) -> None:
+    for path in pid_files:
+        if path.exists() and path.read_text().strip():
+            with suppress(ProcessLookupError):
+                os.kill(int(path.read_text()), signal.SIGKILL)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX shell commands and signals")
+@pytest.mark.parametrize("disposable", [False, True], ids=["helper", "standalone"])
+@pytest.mark.parametrize("ignores_term", [False, True], ids=["terminates", "ignores-sigterm"])
+def test_cancelling_shell_stops_its_process_tree(
+    tmp_path: Path, disposable: bool, ignores_term: bool
+) -> None:
+    shell_pid, child_pid = tmp_path / "shell.pid", tmp_path / "child.pid"
+    trap = "trap '' TERM; " if ignores_term else ""
+    command = (
+        f"{trap}echo $$ > {shlex.quote(str(shell_pid))}; "
+        f"sh -c {shlex.quote(trap + 'sleep 120')} & "
+        f"echo $! > {shlex.quote(str(child_pid))}; wait"
+    )
+    os_env = create_os_environment(
+        OSEnvSpec(cwd=str(tmp_path), sandbox=OSEnvSandboxSpec(type="none")),
+        disposable_shell=disposable,
+    )
+    assert isinstance(os_env, CallerProcessOSEnvironment)
+
+    async def scenario() -> None:
+        call = asyncio.create_task(os_env.shell(command, timeout=300))
+        pids = await _wait_for_pids(shell_pid, child_pid)
+        helper = os_env._helper._proc
+        started = time.monotonic()
+        call.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await call
+        assert time.monotonic() - started < 8
+        assert not any(process_alive(pid) for pid in pids)
+        assert (await os_env.shell("echo reusable", timeout=10))["stdout"] == "reusable\n"
+        if not disposable:
+            assert os_env._helper._proc is helper
+            # A cancellation frame that arrives after its reply leaves later requests in sync.
+            assert helper is not None and helper.stdin is not None
+            helper.stdin.write('{"op": "cancel_shell"}\n')
+            helper.stdin.flush()
+            assert (await os_env.shell("echo in-sync", timeout=10))["stdout"] == "in-sync\n"
+            assert os_env._helper._proc is helper
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        os_env.close()
+        _kill_recorded(shell_pid, child_pid)
+
+
+@pytest.mark.parametrize("command_state", ["running", "exited", "answered"])
+def test_helper_cancellation_reaches_only_the_running_command(
+    monkeypatch: pytest.MonkeyPatch, command_state: str
+) -> None:
+    stopped: list[object] = []
+    monkeypatch.setattr(os_env_module, "stop_tree", lambda process, grace: stopped.append(process))
+    control = os_env_module._HelperShellControl()
+    command = Mock(spec=subprocess.Popen)
+    control.received()
+    control.started(command)
+    if command_state != "running":
+        control.exited()
+    if command_state == "answered":
+        control.finished()
+
+    control.cancel_latest()
+
+    assert stopped == ([command] if command_state == "running" else [])
+    assert control.cancelled() is (command_state != "answered")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Requires POSIX shell commands and signals")
+def test_cancelling_a_queued_helper_shell_never_runs_it(tmp_path: Path) -> None:
+    running_pid, queued_marker = tmp_path / "running.pid", tmp_path / "queued-ran"
+    os_env = create_os_environment(
+        OSEnvSpec(cwd=str(tmp_path), sandbox=OSEnvSandboxSpec(type="none"))
+    )
+    assert isinstance(os_env, CallerProcessOSEnvironment)
+
+    async def scenario() -> None:
+        running = asyncio.create_task(
+            os_env.shell(f"echo $$ > {shlex.quote(str(running_pid))}; sleep 120", timeout=300)
+        )
+        [pid] = await _wait_for_pids(running_pid)
+        queued = asyncio.create_task(
+            os_env.shell(f"touch {shlex.quote(str(queued_marker))}", timeout=10)
+        )
+        await asyncio.sleep(0.2)
+        started = time.monotonic()
+        queued.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await queued
+        assert time.monotonic() - started < 5
+        assert process_alive(pid)
+        running.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await running
+        assert not process_alive(pid)
+        assert not queued_marker.exists()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        os_env.close()
+        _kill_recorded(running_pid)
 
 
 # ---------------------------------------------------------------------------
@@ -1075,7 +1194,6 @@ def test_read_is_answered_by_a_new_helper_when_the_first_dies_before_replying(
     config_file_transport: bool,
 ) -> None:
     """Read retries and helper cleanup work with either config transport."""
-    import omnigent.inner.os_env as os_env_module
 
     created_scratch_dirs: list[Path] = []
     create_tmpdir = os_env_module.create_private_tmpdir

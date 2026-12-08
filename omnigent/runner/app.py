@@ -4394,6 +4394,7 @@ def create_runner_app(
     async def delete_session(session_id: str) -> JSONResponse:
         await _cancel_session_compaction(session_id)
         resource_registry.note_terminal_control_request(session_id, "delete_session")
+        resource_registry.cancel_shell_calls(session_id)
         _cancel_claude_prompt_waiter(session_id)
         _session_message_buffers.pop(session_id, None)
         _undelivered_input_reports.pop(session_id, None)
@@ -8862,6 +8863,7 @@ def create_runner_app(
                 _cancel_claude_prompt_waiter(conversation_id)
                 _harness = _session_harness_name(conversation_id)
                 resource_registry.note_terminal_control_request(conversation_id, "interrupt")
+                resource_registry.cancel_shell_calls(conversation_id)
                 _interrupt_resp = await _native_interrupt_runner.interrupt(
                     _harness, conversation_id
                 )
@@ -9076,6 +9078,7 @@ def create_runner_app(
                 await _cancel_session_compaction(conversation_id)
                 _recovery_blocked_sessions.add(conversation_id)
                 resource_registry.note_terminal_control_request(conversation_id, "stop_session")
+                resource_registry.cancel_shell_calls(conversation_id)
                 _cancel_claude_prompt_waiter(conversation_id)
                 _harness = _session_harness_name(conversation_id)
                 # Killing Claude's pane fails a turn still waiting to deliver into it;
