@@ -1,3 +1,4 @@
+import { chooseSidebarOwners } from "@/test/sidebarMockHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
@@ -308,7 +309,8 @@ function openSharedTab() {
     ctrlKey: false,
     pointerType: "mouse",
   });
-  fireEvent.click(screen.getByTestId("session-filter-shared"));
+  fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+  chooseSidebarOwners("shared");
 }
 
 beforeEach(() => {
@@ -655,7 +657,8 @@ describe("rename shortcut", () => {
       ctrlKey: false,
       pointerType: "mouse",
     });
-    fireEvent.click(screen.getByTestId("session-filter-shared"));
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    chooseSidebarOwners("shared");
     expect(screen.getByRole("link", { name: /My Session/ })).toBeTruthy();
 
     pressRenameShortcut();
@@ -821,7 +824,8 @@ describe("double-click to rename", () => {
       ctrlKey: false,
       pointerType: "mouse",
     });
-    fireEvent.click(screen.getByTestId("session-filter-shared"));
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    chooseSidebarOwners("shared");
 
     fireEvent.dblClick(screen.getByRole("link", { name: /My Session/ }));
 
@@ -986,17 +990,8 @@ describe("leave a shared session", () => {
     // Single-user mode has one identity and no sharing, so an unowned-looking
     // row must not offer Leave — it falls back to Delete.
     mockConversations([{ ...CONV, owner: "other@example.com" }]);
+    localStorage.setItem("omnigent:sidebar-owner", "all");
     renderSidebar(undefined, serverInfo({ single_user: true }));
-
-    // The default filter is "My sessions", which scopes out this owner:other
-    // row; the single-user menu still offers "All sessions", so switch to it to
-    // surface the row this test is about.
-    fireEvent.pointerDown(screen.getByTestId("session-filter"), {
-      button: 0,
-      ctrlKey: false,
-      pointerType: "mouse",
-    });
-    fireEvent.click(screen.getByTestId("session-filter-all"));
 
     fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
 
@@ -1019,7 +1014,8 @@ describe("quick-archive owner gate", () => {
       ctrlKey: false,
       pointerType: "mouse",
     });
-    fireEvent.click(screen.getByTestId("session-filter-shared"));
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    chooseSidebarOwners("shared");
 
     expect(screen.getByRole("link", { name: /My Session/ })).toBeInTheDocument();
     expect(screen.queryByTestId("quick-archive-conversation")).toBeNull();

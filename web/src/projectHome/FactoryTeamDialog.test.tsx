@@ -1685,7 +1685,9 @@ describe("Factory routing and opt-in", () => {
         <CapabilitiesProvider
           info={{ ...FALLBACK_SERVER_INFO, factory_available: true, features: { factory: true } }}
         >
-          <OwnershipProbe />
+          <MemoryRouter initialEntries={["/projects/Payments"]}>
+            <OwnershipProbe />
+          </MemoryRouter>
         </CapabilitiesProvider>
       </QueryClientProvider>,
     );
@@ -1710,7 +1712,9 @@ describe("Factory routing and opt-in", () => {
         <CapabilitiesProvider
           info={{ ...FALLBACK_SERVER_INFO, factory_available: true, features: { factory: true } }}
         >
-          <OwnershipProbe />
+          <MemoryRouter initialEntries={["/projects/Payments"]}>
+            <OwnershipProbe />
+          </MemoryRouter>
         </CapabilitiesProvider>
       </QueryClientProvider>,
     );

@@ -71,6 +71,7 @@ export function FactoryProjectToolsRail({
   selectedTool,
   onSelectTool,
   ticketPanelWidthPx,
+  coversTicket = false,
   renderTool,
   unavailableTools = NO_UNAVAILABLE_TOOLS,
 }: {
@@ -85,6 +86,8 @@ export function FactoryProjectToolsRail({
   onSelectTool: (tool: FactoryProjectToolId | null) => void;
   /** The ticket panel's width when one is open, which the tool panel keeps clear of. */
   ticketPanelWidthPx: number | undefined;
+  /** Whether the open tool covers the ticket, which is then inert and can't take Escape. */
+  coversTicket?: boolean;
   renderTool: (tool: FactoryProjectToolId) => ReactNode;
   /** Tools this board can't offer right now, which leave the rail. */
   unavailableTools?: ReadonlySet<FactoryProjectToolId>;
@@ -172,7 +175,7 @@ export function FactoryProjectToolsRail({
       id={panelId}
       role="tabpanel"
       aria-label={activeTool.label}
-      data-escape-owner={activeTool.ownsEscape ? "" : undefined}
+      data-escape-owner={activeTool.ownsEscape || coversTicket ? "" : undefined}
       className={cn(
         "flex min-h-0 min-w-0 flex-col bg-background",
         phone ? "fixed inset-0 z-50" : "relative shrink-0 border-l",

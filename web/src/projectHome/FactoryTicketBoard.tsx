@@ -64,7 +64,6 @@ import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
 import { FactoryShareDialog } from "./FactoryShareDialog";
-import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
@@ -77,6 +76,7 @@ import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel } from "./FactoryTeamPanel";
 import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
 import {
+  FACTORY_PROJECT_TOOL_MIN_WIDTH_PX,
   FactoryProjectToolsRail,
   availableProjectTool,
   type FactoryProjectToolId,
@@ -88,7 +88,12 @@ import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
 import { ProjectFilesView } from "./ProjectFilesView";
-import { useProjectComposerStore } from "./ProjectHomeHeader";
+import {
+  FactoryEditStagesButton,
+  ProjectBoardSearch,
+  useProjectTicketSearchNavigation,
+  useProjectComposerStore,
+} from "./ProjectHomeHeader";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
 import {
   BOARD_PADDING_PX,
@@ -244,16 +249,27 @@ function FactoryProjectHome({
   // The tool the page loads with leaves focus alone; one opened afterwards takes it.
   const [loadedTool, setLoadedTool] = useState(selectedTool);
   if (loadedTool !== null && selectedTool !== loadedTool) setLoadedTool(null);
-  // A phone's tool covers the ticket, which stays mounted but out of reach until it closes.
-  const ticketPanelRef = useInertRef<HTMLElement>(phone && selectedTool !== null, panelRef);
+  // Too narrow for the board, ticket and tool side by side, the tool takes the ticket's place,
+  // as it covers it on a phone. The ticket stays mounted but out of reach until the tool closes.
+  const rowWidth = useElementWidth(splitRef);
+  const narrowRow =
+    rowWidth > 0 &&
+    rowWidth < BOARD_MIN_WIDTH_PX + TICKET_MIN_WIDTH_PX + FACTORY_PROJECT_TOOL_MIN_WIDTH_PX;
+  // An expanded ticket already stands in the board's place, so it fits beside the tool.
+  const toolCoversTicket =
+    ticketId !== null && selectedTool !== null && (phone || (narrowRow && !expanded));
+  // Before the row is measured the tool may yet cover the ticket, so its activity waits.
+  const toolMayCoverTicket =
+    toolCoversTicket || (ticketId !== null && selectedTool !== null && !expanded && rowWidth === 0);
+  const ticketPanelRef = useInertRef<HTMLElement>(toolCoversTicket, panelRef);
   const resize = useResizablePanel(
     ticketId !== null && !expanded && !phone,
     40,
-    360,
+    TICKET_MIN_WIDTH_PX,
     "factoryTicketPanelWidthPx",
     {
       containerRef: boardAndTicketRef,
-      minSiblingWidthPx: 320,
+      minSiblingWidthPx: BOARD_MIN_WIDTH_PX,
       maxWidthPx: 960,
       defaultWidthPx: 448,
       label: "Resize ticket panel",
@@ -413,8 +429,8 @@ function FactoryProjectHome({
     if (ticketId === null && selectedTool === null) return;
     function closeOnEscape(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented || isKeyOwningOverlayOpen()) return;
-      // A phone's tool covers the ticket and its chat, so Escape closes the tool first.
-      if (ticketId === null || (phone && selectedTool !== null)) {
+      // A tool covering the ticket and its chat closes first.
+      if (ticketId === null || toolCoversTicket) {
         if (!(event.target instanceof HTMLElement && isTextEntry(event.target))) {
           event.preventDefault();
           closeTool();
@@ -433,7 +449,17 @@ function FactoryProjectHome({
     }
     window.addEventListener("keydown", closeOnEscape);
     return () => window.removeEventListener("keydown", closeOnEscape);
-  }, [ticketId, closePanel, closeChat, chatSessionId, expanded, phone, selectedTool, closeTool]);
+  }, [
+    ticketId,
+    closePanel,
+    closeChat,
+    chatSessionId,
+    expanded,
+    phone,
+    selectedTool,
+    toolCoversTicket,
+    closeTool,
+  ]);
 
   if (settings.isPending) {
     return (
@@ -466,7 +492,9 @@ function FactoryProjectHome({
       tabsRef={toolTabs}
       selectedTool={selectedTool}
       onSelectTool={selectTool}
-      ticketPanelWidthPx={resize.panelWidth}
+      ticketPanelWidthPx={toolCoversTicket ? undefined : resize.panelWidth}
+      // Covering the ticket, the tool takes Escape before a covered chat's approval can.
+      coversTicket={toolCoversTicket}
       unavailableTools={unavailableTools}
       renderTool={(tool) =>
         tool === "files" ? (
@@ -526,7 +554,7 @@ function FactoryProjectHome({
               selectedTicketId={ticketId}
               scrollPaused={boardHidden}
               betaViews={
-                settings.data.beta_available === true ? (
+                phone && settings.data.beta_available === true ? (
                   <FactoryProjectSpend projectId={projectId} />
                 ) : null
               }
@@ -587,16 +615,7 @@ function FactoryProjectHome({
                   />
                 ) : null
               }
-              connectionsButton={
-                <FactoryConnectionsMenu
-                  key={projectId}
-                  projectId={projectId}
-                  projectName={projectName}
-                  owner={owner}
-                  slackAvailable={settings.data.beta_available === true}
-                  onOpenSlackSettings={() => setRulesDialog("settings")}
-                />
-              }
+              connectionsButton={null}
               overlayClearance={overlayClearance}
             />
           </TicketCardRelationsProvider>
@@ -609,8 +628,11 @@ function FactoryProjectHome({
           tabIndex={-1}
           aria-label="Ticket"
           data-escape-owner=""
+          // On a narrow desktop row the tool stands where the ticket was; a phone's covers it.
+          hidden={toolCoversTicket && !phone}
           className={cn(
             "relative flex min-h-0 min-w-0 flex-col",
+            toolCoversTicket && !phone && "hidden",
             phone ? "w-full flex-1" : "pt-1 pr-4 pb-4 pl-4",
             !phone && (expanded ? "flex-1" : "shrink-0 pl-0"),
           )}
@@ -654,7 +676,7 @@ function FactoryProjectHome({
                 ownerHandoffsAvailable={settings.data.ticket_owner_handoffs === true}
                 permissionLevel={level}
                 // A chat, or a phone's full-screen tool, covers the ticket's activity.
-                activityPaused={chatSessionId !== null || (phone && selectedTool !== null)}
+                activityPaused={chatSessionId !== null || toolMayCoverTicket}
                 onClose={closePanel}
                 returnFocusSessionId={
                   chatReturn?.ticketId === ticketId ? chatReturn.sessionId : null
@@ -722,6 +744,10 @@ function FactoryProjectHome({
   );
 }
 
+/** The board's room beside the ticket panel, and the ticket panel's narrowest width. */
+const BOARD_MIN_WIDTH_PX = 320;
+const TICKET_MIN_WIDTH_PX = 360;
+
 /** How long after a drop a card's click is ignored, so the drop doesn't also open it. */
 const DRAG_CLICK_SUPPRESS_MS = 250;
 
@@ -772,6 +798,7 @@ export function FactoryTicketBoard({
   overlayClearance?: string;
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
+  const onSearchChange = useProjectTicketSearchNavigation();
   const [chosenActions, setChosenActions] = useState<TicketActions>({});
   const [yours, setYours] = useState(false);
   const ownerSupported = groupings.includes("owner");
@@ -886,14 +913,38 @@ export function FactoryTicketBoard({
     />
   ) : undefined;
   const toolbar = (
-    <div className="flex shrink-0 flex-wrap items-center gap-3 px-4 pb-3">
+    <div
+      role="region"
+      aria-label="Board controls"
+      className="flex shrink-0 flex-wrap items-center gap-2 px-4 pb-3"
+    >
       {viewNavigation}
+      <ProjectBoardSearch
+        compact
+        factory
+        label="Search tickets"
+        mobileProjectId={projectId}
+        onQueryChange={onSearchChange}
+      />
       {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
       {!summaryOpen && !rulesOpen && actionsAvailable && (
         <div role="group" aria-label="Filter tickets" className="flex flex-wrap gap-1">
+          <Button
+            size="sm"
+            className="rounded-full"
+            variant={!actions.needs && !yoursActive ? "secondary" : "ghost"}
+            aria-pressed={!actions.needs && !yoursActive}
+            onClick={() => {
+              setChosenActions({});
+              setYours(false);
+            }}
+          >
+            All tickets
+          </Button>
           {(["you", "input"] as const).map((needs) => (
             <Button
               key={needs}
+              className="rounded-full"
               size="sm"
               variant={actions.needs === needs ? "secondary" : "ghost"}
               aria-pressed={actions.needs === needs}
@@ -911,8 +962,9 @@ export function FactoryTicketBoard({
           {ownerSupported && (
             <Button
               size="sm"
-              variant={yours ? "secondary" : "ghost"}
-              aria-pressed={yours}
+              className="rounded-full"
+              variant={yoursActive ? "secondary" : "ghost"}
+              aria-pressed={yoursActive}
               disabled={viewerId === null}
               onClick={() => setYours((current) => !current)}
             >
@@ -921,8 +973,13 @@ export function FactoryTicketBoard({
           )}
         </div>
       )}
-      {!summaryOpen && !rulesOpen && searchTerm === "" && groupings.length > 0 && (
-        <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
+      {!summaryOpen && !rulesOpen && (
+        <div className="order-last ml-auto flex items-center gap-2">
+          {canEdit && <FactoryEditStagesButton projectName={projectName} />}
+          {searchTerm === "" && groupings.length > 0 && (
+            <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
+          )}
+        </div>
       )}
       {connectionsButton}
       {betaViews}

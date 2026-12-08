@@ -165,7 +165,6 @@ export function FactoryTicketPanel({
   }, [activityPaused, client, projectId, ticketId]);
   const editor = useTicketEditor(projectId, ticketId, canEdit && !activityPaused);
   const viewerId = useViewerId();
-  const phone = useIsMobileViewport();
   const identities = useFactoryIdentities(projectId);
   const assigneeLabelId = useId();
   const ownerReloadKey = factoryKeys.ticketOwnerReload(projectId, ticketId);
@@ -312,180 +311,230 @@ export function FactoryTicketPanel({
     if (canEdit && ticket && !descriptionMedia.isBlocked() && description.length <= 3000)
       editor.save(ticket);
   }
+  const barPrefix = [
+    ticket.number != null ? `T-${ticket.number}` : null,
+    stage?.name ?? ticket.stage_id,
+  ]
+    .filter(Boolean)
+    .join(" · ");
   const properties = (
-    <div className="space-y-5">
-      <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-3 text-sm">
-        <dt className="text-muted-foreground">Stage</dt>
-        <dd data-testid="factory-ticket-stage" className="flex min-w-0 items-center gap-2">
-          {canEdit ? (
-            <Select
-              value={ticket.stage_id}
-              disabled={writePending}
-              onValueChange={(value) => changeStage.mutate(value)}
-            >
-              <SelectTrigger aria-label="Stage" size="sm" className="min-w-0 flex-1">
-                <SelectValue>
-                  <span className="flex min-w-0 items-center gap-1.5">
-                    <StageIcon stage={stage} />
-                    <span className="truncate">{stage?.name ?? ticket.stage_id}</span>
-                  </span>
-                </SelectValue>
-              </SelectTrigger>
-              <SelectContent position="popper" side="bottom" align="start">
-                {activeStages(stages).length > 0 && (
-                  <SelectGroup>
-                    {activeStages(stages).map((candidate) => (
-                      <SelectItem key={candidate.id} value={candidate.id}>
-                        <StageIcon stage={candidate} />
-                        {candidate.name}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                )}
-                {endStages(stages).length > 0 && (
-                  <SelectGroup>
-                    <SelectLabel>Finish as</SelectLabel>
-                    {endStages(stages).map((candidate) => (
-                      <SelectItem key={candidate.id} value={candidate.id}>
-                        <StageIcon stage={candidate} />
-                        {candidate.name}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                )}
-              </SelectContent>
-            </Select>
-          ) : (
-            <Badge variant="outline">
-              <StageIcon stage={stage} />
-              {stage?.name ?? ticket.stage_id}
-            </Badge>
+    <>
+      <section aria-label="Ticket details" className="w-full">
+        <dl className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm group-data-[columns=2]/ticket:grid group-data-[columns=2]/ticket:grid-cols-[auto_minmax(0,1fr)] group-data-[columns=2]/ticket:gap-y-3">
+          <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
+            <dt className="sr-only group-data-[columns=2]/ticket:not-sr-only group-data-[columns=2]/ticket:text-muted-foreground">
+              Stage
+            </dt>
+            <dd data-testid="factory-ticket-stage" className="flex min-w-0 items-center gap-2">
+              {canEdit ? (
+                <Select
+                  value={ticket.stage_id}
+                  disabled={writePending}
+                  onValueChange={(value) => changeStage.mutate(value)}
+                >
+                  <SelectTrigger aria-label="Stage" size="sm" className="min-w-0 flex-1">
+                    <SelectValue>
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <StageIcon stage={stage} />
+                        <span className="truncate">{stage?.name ?? ticket.stage_id}</span>
+                      </span>
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent position="popper" side="bottom" align="start">
+                    {activeStages(stages).length > 0 && (
+                      <SelectGroup>
+                        {activeStages(stages).map((candidate) => (
+                          <SelectItem key={candidate.id} value={candidate.id}>
+                            <StageIcon stage={candidate} />
+                            {candidate.name}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    )}
+                    {endStages(stages).length > 0 && (
+                      <SelectGroup>
+                        <SelectLabel>Finish as</SelectLabel>
+                        {endStages(stages).map((candidate) => (
+                          <SelectItem key={candidate.id} value={candidate.id}>
+                            <StageIcon stage={candidate} />
+                            {candidate.name}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    )}
+                  </SelectContent>
+                </Select>
+              ) : (
+                <Badge variant="outline">
+                  <StageIcon stage={stage} />
+                  {stage?.name ?? ticket.stage_id}
+                </Badge>
+              )}
+              {canEdit && reopenTo !== undefined && isEndStage(stages, stage) && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="shrink-0"
+                  disabled={writePending}
+                  title={`Move back to ${reopenTo.name}`}
+                  onClick={() => changeStage.mutate(reopenTo.id)}
+                >
+                  <RotateCcwIcon aria-hidden /> Reopen
+                </Button>
+              )}
+            </dd>
+          </div>
+          <div className="flex min-w-0 items-center gap-2 empty:hidden group-data-[columns=2]/ticket:contents">
+            <FactoryTicketSpend projectId={projectId} ticketId={ticketId} />
+          </div>
+          {typeof ticket.completed_at === "number" && (
+            <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
+              <dt className="text-muted-foreground">Finished</dt>
+              <dd data-testid="factory-ticket-finished">
+                <SessionUpdatedLabel updatedAt={ticket.completed_at} />
+              </dd>
+            </div>
           )}
-          {canEdit && reopenTo !== undefined && isEndStage(stages, stage) && (
-            <Button
-              size="sm"
-              variant="outline"
-              className="shrink-0"
-              disabled={writePending}
-              title={`Move back to ${reopenTo.name}`}
-              onClick={() => changeStage.mutate(reopenTo.id)}
-            >
-              <RotateCcwIcon aria-hidden /> Reopen
-            </Button>
+          <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
+            <dt id={assigneeLabelId} className="self-start text-muted-foreground">
+              Assignee
+            </dt>
+            <dd data-testid="factory-ticket-assignee" className="min-w-0">
+              <TicketAssigneePicker
+                labels={ticket.labels}
+                identities={identities.data}
+                canEdit={canEdit}
+                write={assigneeWrite}
+                labelId={assigneeLabelId}
+              />
+            </dd>
+          </div>
+          <div className="flex w-full min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
+            <FactoryTicketOwner
+              projectId={projectId}
+              ticket={ticket}
+              canManage={canManageShares(permissionLevel ?? 0) && ownerHandoffsAvailable}
+              write={ownerWrite}
+            />
+          </div>
+          {ticket.requested_by && (
+            <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
+              <dt className="text-muted-foreground">Requested by</dt>
+              <dd className="min-w-0 break-words">{ticket.requested_by}</dd>
+            </div>
           )}
-        </dd>
-        <FactoryTicketOwner
+          <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
+            <dt className="text-muted-foreground">Updated</dt>
+            <dd>
+              <SessionUpdatedLabel updatedAt={ticket.updated_at} />
+            </dd>
+          </div>
+          {(ticket.labels.length > 0 || canEdit) && (
+            <div className="flex w-full min-w-0 items-start gap-2 group-data-[columns=2]/ticket:contents">
+              <dt className="sr-only group-data-[columns=2]/ticket:not-sr-only group-data-[columns=2]/ticket:text-muted-foreground">
+                Labels
+              </dt>
+              <dd data-testid="factory-ticket-labels" className="flex min-w-0 items-start gap-1">
+                <TicketLabelChips labels={ticket.labels} ask={ticket.ask} viewerId={viewerId} />
+                {canEdit && <TicketLabelEditor labels={ticket.labels} write={labelWrite} />}
+              </dd>
+            </div>
+          )}
+        </dl>
+      </section>
+      <div className="w-full empty:hidden">
+        <FactoryTicketRoles
           projectId={projectId}
-          ticket={ticket}
-          canManage={canManageShares(permissionLevel ?? 0) && ownerHandoffsAvailable}
-          write={ownerWrite}
+          ticketId={ticketId}
+          labels={ticket.labels}
+          ask={ticket.ask}
+          returnFocusSessionId={returnFocusSessionId}
+          onFocusReturned={onFocusReturned}
         />
-        {ticket.requested_by && (
-          <>
-            <dt className="text-muted-foreground">Requested by</dt>
-            <dd className="min-w-0 break-words">{ticket.requested_by}</dd>
-          </>
-        )}
-        <FactoryTicketSpend projectId={projectId} ticketId={ticketId} />
-        <dt className="text-muted-foreground">Updated</dt>
-        <dd>
-          <SessionUpdatedLabel updatedAt={ticket.updated_at} />
-        </dd>
-        {typeof ticket.completed_at === "number" && (
-          <>
-            <dt className="text-muted-foreground">Finished</dt>
-            <dd data-testid="factory-ticket-finished">
-              <SessionUpdatedLabel updatedAt={ticket.completed_at} />
-            </dd>
-          </>
-        )}
-        <dt id={assigneeLabelId} className="self-start text-muted-foreground">
-          Assignee
-        </dt>
-        <dd data-testid="factory-ticket-assignee" className="min-w-0">
-          <TicketAssigneePicker
-            labels={ticket.labels}
-            identities={identities.data}
-            canEdit={canEdit}
-            write={assigneeWrite}
-            labelId={assigneeLabelId}
-          />
-        </dd>
-        {(ticket.labels.length > 0 || canEdit) && (
-          <>
-            <dt className="self-start text-muted-foreground">Labels</dt>
-            <dd data-testid="factory-ticket-labels" className="flex min-w-0 items-start gap-1">
-              <TicketLabelChips labels={ticket.labels} ask={ticket.ask} viewerId={viewerId} />
-              {canEdit && <TicketLabelEditor labels={ticket.labels} write={labelWrite} />}
-            </dd>
-          </>
-        )}
-      </dl>
-      <FactoryTicketPullRequests
-        projectId={projectId}
-        ticketId={ticketId}
-        attachment={
-          canEdit
-            ? {
-                pending: attaching,
-                error:
-                  attachmentResult?.variables?.sender.owner === factoryDraftSender().owner
-                    ? attachmentResult.error
-                    : undefined,
-                failedUrl: attachmentResult?.variables?.url,
-                submit: attachPullRequest,
-              }
-            : undefined
-        }
-      />
-      <FactoryTicketRoles
-        projectId={projectId}
-        ticketId={ticketId}
-        labels={ticket.labels}
-        ask={ticket.ask}
-        returnFocusSessionId={returnFocusSessionId}
-        onFocusReturned={onFocusReturned}
-      />
-      <FactoryRelatedTickets
-        projectId={projectId}
-        ticketId={ticketId}
-        relatedIds={ticket.related_ids ?? NO_RELATED}
-        stages={stages}
-      />
-    </div>
+      </div>
+      <div className="w-full empty:hidden">
+        <FactoryTicketPullRequests
+          projectId={projectId}
+          ticketId={ticketId}
+          attachment={
+            canEdit
+              ? {
+                  pending: attaching,
+                  error:
+                    attachmentResult?.variables?.sender.owner === factoryDraftSender().owner
+                      ? attachmentResult.error
+                      : undefined,
+                  failedUrl: attachmentResult?.variables?.url,
+                  submit: attachPullRequest,
+                }
+              : undefined
+          }
+        />
+      </div>
+      <div className="w-full empty:hidden">
+        <FactoryRelatedTickets
+          projectId={projectId}
+          ticketId={ticketId}
+          relatedIds={ticket.related_ids ?? NO_RELATED}
+          stages={stages}
+        />
+      </div>
+    </>
   );
   return (
     <FactoryTicketLayout
       title={ticket.title}
       titleContent={
-        <FactoryTicketTitle
-          title={ticket.title}
-          barPrefix={
-            phone
-              ? undefined
-              : [
-                  ticket.number != null ? `T-${ticket.number}` : null,
-                  stage?.name ?? ticket.stage_id,
-                ]
-                  .filter(Boolean)
-                  .join(" · ")
-          }
-          value={title}
-          formId={formId}
-          inputRef={editor.titleInputRef}
-          triggerRef={editor.titleTriggerRef}
-          canEdit={canEdit}
-          editing={editing}
-          busy={writePending || descriptionMedia.pending}
-          onChange={(value) => editor.change(ticket, "title", value)}
-          onStart={(field) => editor.start(ticket, field)}
-          onCancel={() => {
-            if (!descriptionMedia.pending) {
-              descriptionMedia.discard();
-              editor.cancel();
-            }
-          }}
-        />
+        <div
+          className="flex min-w-0 items-baseline gap-1.5 text-sm text-muted-foreground"
+          title={`${barPrefix} · ${ticket.title}`}
+        >
+          <span className="min-w-0 max-w-[60%] shrink truncate tabular-nums">{barPrefix} · </span>
+          <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+            {ticket.title}
+          </span>
+        </div>
+      }
+      heading={
+        <div className="flex w-full min-w-0 flex-col gap-2">
+          {ticket.number != null && (
+            <p className="text-sm text-muted-foreground tabular-nums">T-{ticket.number}</p>
+          )}
+          <FactoryTicketTitle
+            title={ticket.title}
+            value={title}
+            formId={formId}
+            inputRef={editor.titleInputRef}
+            triggerRef={editor.titleTriggerRef}
+            canEdit={canEdit}
+            editing={editing}
+            busy={writePending || descriptionMedia.pending}
+            onChange={(value) => editor.change(ticket, "title", value)}
+            onStart={(field) => editor.start(ticket, field)}
+            onCancel={() => {
+              if (!descriptionMedia.pending) {
+                descriptionMedia.discard();
+                editor.cancel();
+              }
+            }}
+          />
+          <div className="w-full empty:hidden">
+            {ticket.ask && (
+              <FactoryTicketDecision
+                ask={ticket.ask}
+                viewerId={viewerId}
+                requestedBy={ticket.requested_by}
+                identities={identities.data}
+                canAnswer={canEdit}
+                answer={answer}
+                onReply={() => {
+                  commentBox.current?.scrollIntoView({ block: "center" });
+                  commentBox.current?.focus();
+                }}
+              />
+            )}
+          </div>
+        </div>
       }
       properties={properties}
       scrollKey={
@@ -496,7 +545,7 @@ export function FactoryTicketPanel({
       {...layout}
     >
       {() => (
-        <>
+        <div className="flex w-full min-w-0 flex-col gap-5">
           <FactoryTicketDescription
             description={ticket.description}
             value={ticketMediaEditorText(description, projectId)}
@@ -560,20 +609,6 @@ export function FactoryTicketPanel({
             canEdit={canEdit}
             level={permissionLevel}
           />
-          {ticket.ask && (
-            <FactoryTicketDecision
-              ask={ticket.ask}
-              viewerId={viewerId}
-              requestedBy={ticket.requested_by}
-              identities={identities.data}
-              canAnswer={canEdit}
-              answer={answer}
-              onReply={() => {
-                commentBox.current?.scrollIntoView({ block: "center" });
-                commentBox.current?.focus();
-              }}
-            />
-          )}
           <TicketActivity
             projectId={projectId}
             ticketId={ticketId}
@@ -585,7 +620,7 @@ export function FactoryTicketPanel({
             roles={identities.data?.data ?? NO_ROLES}
             commentBox={commentBox}
           />
-        </>
+        </div>
       )}
     </FactoryTicketLayout>
   );

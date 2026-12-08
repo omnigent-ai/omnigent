@@ -31,6 +31,7 @@ import { FactoryTicketBoard } from "./FactoryTicketBoard";
 import { resetSharedWidthStoreForTesting } from "@/hooks/useResizablePanel";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { readPanelSizePreference } from "@/lib/panelSizePreferences";
+import { projectTicketChatSearch } from "./projectHomeNavigation";
 import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
 import { dropFactoryDrafts } from "./factoryTicketDrafts";
 import {
@@ -295,14 +296,19 @@ function serveLead(_method: string, path: string): Reply | undefined {
   return [200, { object: "list", data: [lead], next_cursor: null, router_identity_id: null }];
 }
 
-function LocationProbe() {
+function LocationProbe({ sideChat = false }: { sideChat?: boolean }) {
   const location = useLocation();
   const navigate = useNavigate();
+  const search = new URLSearchParams(location.search);
+  const ticketId = search.get("ticket");
   return (
     <>
       <output data-testid="location">{`${location.pathname}${location.search}`}</output>
       <Link to="/elsewhere">Leave project</Link>
       <Link to="/projects/Payments">Back to project</Link>
+      {sideChat && ticketId && (
+        <Link to={projectTicketChatSearch(ticketId, "lead-1", search)}>Open ticket side chat</Link>
+      )}
       <span data-testid="history-controls">
         <button type="button" onClick={() => navigate(-1)}>
           Back once
@@ -331,6 +337,8 @@ function renderHome(
     title?: boolean;
     /** Server capabilities that replace the fallback's for this render. */
     serverInfo?: Partial<ServerInfo>;
+    basename?: string;
+    sideChat?: boolean;
   } = {},
 ) {
   const client =
@@ -367,7 +375,7 @@ function renderHome(
         }}
       >
         <TooltipProvider>
-          <MemoryRouter initialEntries={[entry]}>
+          <MemoryRouter basename={options.basename} initialEntries={[entry]}>
             <Routes>
               <Route
                 path="/projects/:projectName"
@@ -380,8 +388,9 @@ function renderHome(
                 }
               />
               <Route path="/elsewhere" element={<p>Elsewhere</p>} />
+              <Route path="/c/:sessionId" element={<p>Full session page</p>} />
             </Routes>
-            <LocationProbe />
+            <LocationProbe sideChat={options.sideChat} />
           </MemoryRouter>
         </TooltipProvider>
       </CapabilitiesProvider>
@@ -462,6 +471,118 @@ afterEach(() => {
 });
 
 describe("Expanded Factory ticket", () => {
+  it.each([
+    { phone: false, basename: "/" },
+    { phone: true, basename: "/" },
+    { phone: false, basename: "/preview" },
+    { phone: true, basename: "/preview" },
+  ])(
+    "opens ticket roles in full sessions and returns Back (phone=$phone, base=$basename)",
+    async ({ phone, basename }) => {
+      viewport.phone = phone;
+      const sessionIds = ["lead-1", "engineer-1", "reviewer-1", "worker-1", "archived-1"];
+      const names = ["Lead", "Engineer", "Reviewer", "Worker", "Previous worker"];
+      serve({
+        owned: true,
+        level: LEVEL_EDIT,
+        override: (method, path) => {
+          if (path.endsWith("/identities")) {
+            const lead = (serveLead(method, path)![1] as { data: object[] }).data[0];
+            return [
+              200,
+              {
+                data: sessionIds.slice(0, 3).map((sessionId, index) => ({
+                  ...lead,
+                  id: index === 0 ? "orchestrator" : names[index].toLowerCase(),
+                  name: names[index],
+                  is_lead: index === 0,
+                  active_session_id: sessionId,
+                })),
+                next_cursor: null,
+              },
+            ];
+          }
+          if (path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}/sessions`)
+            return [
+              200,
+              {
+                data: sessionIds.map((sessionId) => ({
+                  session_id: sessionId,
+                  involvement: "Worked on this ticket",
+                })),
+                next_cursor: null,
+              },
+            ];
+          if (path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`)
+            return [
+              200,
+              ticket({
+                ask: {
+                  reason: "question",
+                  question: "Continue?",
+                  raised_by_session_id: "engineer-1",
+                },
+              }),
+            ];
+          const sessionIndex = sessionIds.findIndex(
+            (sessionId) => path === `/v1/sessions/${sessionId}`,
+          );
+          if (sessionIndex >= 0)
+            return [
+              200,
+              {
+                id: sessionIds[sessionIndex],
+                title: names[sessionIndex],
+                status: "idle",
+                archived: sessionIndex === 4,
+                created_at: 1_700_000_000,
+              },
+            ];
+          return undefined;
+        },
+      });
+      const prefix = basename === "/" ? "" : basename;
+      const origin = `/projects/Payments?ticket=${TICKET_ID}`;
+      renderHome(true, `${prefix}${origin}`, { basename, title: true });
+      const initialPanel = await screen.findByTestId("factory-ticket-panel");
+      fireEvent.change(await within(initialPanel).findByRole("textbox", { name: "Comment" }), {
+        target: { value: "Keep this ticket comment while opening chats" },
+      });
+      const openSessionAndReturn = async (index: number) => {
+        const sessionId = sessionIds[index];
+        const panel = await screen.findByTestId("factory-ticket-panel");
+        const roles = await within(panel).findByRole("region", { name: "Roles and sessions" });
+        const card = await within(roles).findByRole("link", {
+          name: new RegExp(`${names[index]}.*${index === 1 ? "Respond" : "Open chat"}`),
+        });
+        await waitFor(() =>
+          expect(within(roles).getAllByRole("link")).toHaveLength(sessionIds.length),
+        );
+        expect(card).toHaveAttribute("href", `${prefix}/c/${sessionId}`);
+        if (index === 4)
+          expect(within(card).getByTestId("factory-role-status")).toHaveTextContent(/^Archived$/);
+        expect(fireEvent.click(card, { ctrlKey: true })).toBe(true);
+        expect(screen.getByTestId("location").textContent).toBe(origin);
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
+        fireEvent.click(card);
+        expect(await screen.findByText("Full session page")).toBeVisible();
+        expect(screen.getByTestId("location").textContent).toBe(`/c/${sessionId}`);
+        expect(screen.queryByTestId("project-session-panel")).toBeNull();
+        fireEvent.click(screen.getByRole("button", { name: "Back once" }));
+        const returnedPanel = await screen.findByTestId("factory-ticket-panel");
+        expect(await within(returnedPanel).findByRole("textbox", { name: "Comment" })).toHaveValue(
+          "Keep this ticket comment while opening chats",
+        );
+        expect(screen.getByTestId("location").textContent).toBe(origin);
+      };
+      await openSessionAndReturn(0);
+      await openSessionAndReturn(1);
+      await openSessionAndReturn(2);
+      await openSessionAndReturn(3);
+      await openSessionAndReturn(4);
+    },
+  );
+
   it("closes with Escape on a phone after expanding on desktop", async () => {
     serve({ owned: true, level: LEVEL_READ });
     const client = renderHome(true);
@@ -697,6 +818,7 @@ describe("Expanded Factory ticket", () => {
     expect(comment).toHaveValue("Keep ticket draft");
   });
 
+  // The same editors must survive regrouping; remounts can silently discard drafts and focus.
   it("preserves description and comment drafts and keeps property errors in the main column", async () => {
     vi.stubGlobal("omnigentDesktop", { kind: "electron" });
     let panelWidth = 899;
@@ -706,6 +828,9 @@ describe("Expanded Factory ticket", () => {
       owned: true,
       level: LEVEL_EDIT,
       override: (method, path) => {
+        if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`) {
+          return [200, ticket({ number: 1495 })];
+        }
         if (method === "GET" && path === pullRequestsPath) {
           return [200, { object: "list", data: [], next_cursor: null }];
         }
@@ -716,10 +841,17 @@ describe("Expanded Factory ticket", () => {
     });
     const client = renderHome(true);
     const panel = await openTicketCard();
-    fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
+    const editDescription = await within(panel).findByRole("button", { name: "Edit description" });
+    const content = within(panel).getByTestId("factory-ticket-content");
+    expect(within(content).getByRole("heading", { name: "Fix the login redirect" })).toBeVisible();
+    expect(within(content).getByText("T-1495")).toBeVisible();
+    const details = within(panel).getByRole("region", { name: "Ticket details" });
+    expect(within(details).getByRole("combobox", { name: "Stage" })).toBeVisible();
+    expect(within(details).getByTestId("factory-ticket-assignee")).toBeVisible();
+    fireEvent.click(editDescription);
     const title = within(panel).getByRole("textbox", { name: "Title" });
     const description = within(panel).getByRole("textbox", { name: "Description" });
-    expect(title.closest("header")).not.toBeNull();
+    expect(content).toContainElement(title);
     expect((title as HTMLInputElement).form).toBe(description.closest("form"));
     fireEvent.change(title, { target: { value: "Unsaved title" } });
     const comment = within(panel).getByRole("textbox", { name: "Comment" });
@@ -777,6 +909,10 @@ describe("Expanded Factory ticket", () => {
     const properties = await within(panel).findByRole("complementary", {
       name: "Ticket properties",
     });
+    expect(within(panel).getByTestId("factory-ticket-content")).toBe(content);
+    expect(content).toContainElement(title);
+    expect(properties).toContainElement(details);
+    expect(within(content).getByText("T-1495")).toBeVisible();
     expectPullRequestDraft();
     expect(within(properties).getByText("Requested by")).toBeInTheDocument();
     expect(within(properties).getByText("Owner")).toBeVisible();
@@ -808,7 +944,8 @@ describe("Expanded Factory ticket", () => {
     expect(description).toHaveValue("Unsaved description");
     expect(within(panel).getByRole("textbox", { name: "Title" })).toBe(title);
     expect(title).toHaveValue("Unsaved title");
-    expect(title.closest("header")).not.toBeNull();
+    expect(content).toContainElement(title);
+    expect(within(content).getByText("T-1495")).toBeVisible();
     expect(within(panel).getByRole("textbox", { name: "Comment" })).toBe(comment);
     expect(comment).toHaveValue("Unsaved comment");
     expect(within(panel).getByRole("alert")).toHaveTextContent("Stage update refused");
@@ -835,7 +972,9 @@ describe("Expanded Factory ticket", () => {
         within(panel).getByRole("heading", { name: "Fix the login redirect" }),
       ).toBeInTheDocument();
       expect(
-        within(bar).getByRole("button", { name: "Edit title: Fix the login redirect" }),
+        within(within(panel).getByTestId("factory-ticket-content")).getByRole("button", {
+          name: "Edit title: Fix the login redirect",
+        }),
       ).toBeInTheDocument();
       fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
       expect(within(panel).getByTitle(fullLabel)).toBe(bar);
@@ -1315,7 +1454,7 @@ describe("Factory project spend", () => {
     async ({ betaAvailable, view }) => {
       // Direct Summary and Rules links must not bypass beta gating.
       const recorded = serve({ owned: true, level: LEVEL_MANAGE, betaAvailable });
-      renderHome(true, `/projects/Payments?tab=${view}`);
+      renderHome(true, `/projects/Payments?tab=${view}`, { title: true });
       expect(await screen.findByTestId("factory-ticket-board")).toBeVisible();
       expect(recorded.some(({ path }) => path.includes("/factory/beta/"))).toBe(false);
       expect(screen.queryByText(/spend/i, { ignore: '[data-testid="location"]' })).toBeNull();
@@ -1340,7 +1479,7 @@ describe("Factory project spend", () => {
       betaAvailable: true,
       override: (_method, path) => (path === spendPath ? [200, spend] : undefined),
     });
-    const client = renderHome(false, undefined, { factoryAvailable: true });
+    const client = renderHome(false, undefined, { factoryAvailable: true, title: true });
     fireEvent.click(
       await screen.findByRole("button", { name: "Approximate spend: $2.35 · 7 days · Beta" }),
     );
@@ -1395,7 +1534,7 @@ describe("Factory project spend", () => {
               ]
             : undefined,
       });
-      renderHome(true);
+      renderHome(true, undefined, { title: true });
       fireEvent.click(
         await screen.findByRole("button", { name: "Approximate spend: $0.00 · 7 days · Beta" }),
       );
@@ -1422,7 +1561,7 @@ describe("Factory project spend", () => {
               : [200, spend]
             : undefined,
       });
-      const client = renderHome(true);
+      const client = renderHome(true, undefined, { title: true });
       await screen.findByRole("button", { name: /Approximate spend/ });
       failed = true;
       await act(async () => {
@@ -1452,7 +1591,7 @@ describe("Factory project spend", () => {
             : [200, spend]
           : undefined,
     });
-    renderHome(true);
+    renderHome(true, undefined, { title: true });
     await screen.findByRole("button", { name: /Approximate spend/ });
     const reads = () => recorded.filter(({ path }) => path.startsWith(spendPath)).length;
     await act(async () => {
@@ -2690,7 +2829,7 @@ describe("Factory Summary navigation", () => {
   it("keeps ticket drafts and scroll through Rules navigation", async () => {
     // The Summary window must survive the Rules and history round trip.
     const recorded = serveNavigation(true);
-    renderHome(true, "/projects/Payments?tab=summary", { factoryAvailable: true });
+    renderHome(true, "/projects/Payments?tab=summary", { factoryAvailable: true, sideChat: true });
     await screen.findByRole("navigation", { name: "Project views" });
     const projectViews = () => within(screen.getByRole("navigation", { name: "Project views" }));
     const summaryContent = () => within(screen.getByTestId("factory-project-summary"));
@@ -2732,7 +2871,7 @@ describe("Factory Summary navigation", () => {
         new URL(related.getAttribute("href")!, "https://example.test").searchParams,
       ),
     ).toMatchObject({ tab: "rules", rules_section: "advanced", ticket: NEW_TICKET_ID });
-    fireEvent.click(await within(panel).findByRole("link", { name: /Lead.*Open chat/ }));
+    fireEvent.click(screen.getByRole("link", { name: "Open ticket side chat" }));
     expect(await screen.findByTestId("project-session-panel")).toBeVisible();
     expect(screen.getByTestId("location")).toHaveTextContent("rules_section=advanced");
     expect(projectViews().getByRole("link", { name: "Rules" })).toHaveAttribute(
@@ -4337,7 +4476,9 @@ describe("Factory board cursor and draft handling", () => {
     renderHome(true);
     const panel = await openTicketCard();
     fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
-    expect(within(panel).getByRole("textbox", { name: "Title" }).closest("header")).not.toBeNull();
+    expect(within(panel).getByTestId("factory-ticket-content")).toContainElement(
+      within(panel).getByRole("textbox", { name: "Title" }),
+    );
     fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
       target: { value: "Keep my title draft" },
     });
@@ -4406,10 +4547,9 @@ describe("Factory board cursor and draft handling", () => {
     );
     unavailable = false;
     fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
-    // Each linked session is a role card that opens its chat over the ticket.
     expect(await within(panel).findByRole("link", { name: /First session/ })).toHaveAttribute(
       "href",
-      `/projects/Payments?ticket=${TICKET_ID}&chat=first-session`,
+      "/c/first-session",
     );
     fireEvent.click(within(panel).getByRole("button", { name: "Load more linked sessions" }));
     expect(await within(panel).findByRole("alert")).toHaveTextContent(
@@ -4420,7 +4560,7 @@ describe("Factory board cursor and draft handling", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
     expect(await within(panel).findByRole("link", { name: /Second session/ })).toHaveAttribute(
       "href",
-      `/projects/Payments?ticket=${TICKET_ID}&chat=second-session`,
+      "/c/second-session",
     );
     expect(within(panel).getByRole("link", { name: /First session/ })).toBeInTheDocument();
     expect(recorded.map((request) => request.path)).toContain(
@@ -4779,6 +4919,64 @@ describe("Factory project tools", () => {
     expect(readPanelSizePreference("factoryTicketPanelWidthPx")).toBe(ticketWidth + 20);
     expect(toolEdge).toHaveAttribute("aria-valuenow", String(TOOL_WIDTH_PX));
     expect(team).toHaveStyle({ width: `${TOOL_WIDTH_PX}px` });
+    // A wide row keeps the ticket beside Team, and leaves Escape to the ticket and its chat.
+    expect(ticketPanel).toBeVisible();
+    expect(ticketPanel).not.toHaveAttribute("inert");
+    expect(team).not.toHaveAttribute("data-escape-owner");
+  });
+
+  it("lets Team take the ticket's place on a row too narrow for both beside the board", async () => {
+    vi.stubGlobal("omnigentDesktop", { kind: "electron" });
+    // Below the board, ticket and tool minimums combined (320 + 360 + 320).
+    const ROW_WIDTH_PX = 828;
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(function (
+      this: HTMLElement,
+    ) {
+      return this.querySelector('[role="tabpanel"], [aria-label="Ticket"]') ? ROW_WIDTH_PX : 0;
+    });
+    const recorded = serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    // Warm caches render the ticket and its activity before the row is first measured.
+    const client = renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
+    const warmTicket = await screen.findByTestId("factory-ticket-panel");
+    expect(await within(warmTicket).findByText("It loops after sign-in.")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
+    );
+    cleanup();
+    const reopened = recorded.length;
+    const activity = () =>
+      recorded
+        .slice(reopened)
+        .filter((request) => request.path.includes("/events") || request.path.endsWith("/seen"));
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&tool=team`, { client });
+    const team = await screen.findByRole("tabpanel", { name: "Team" });
+    // The ticket stays mounted, but hidden and out of reach, so the board keeps its room.
+    const ticketPanel = screen.getByTestId("factory-ticket-panel").closest("aside");
+    await waitFor(() => expect(ticketPanel).not.toBeVisible());
+    expect(ticketPanel).toHaveAttribute("inert");
+    // Nor is its activity read or marked seen, even before the row is measured.
+    expect(within(ticketPanel!).getByText("It loops after sign-in.")).toBeInTheDocument();
+    expect(activity()).toEqual([]);
+    // Covering the inert ticket, Team owns Escape, so a covered chat's approval can't take it.
+    expect(team).toHaveAttribute("data-escape-owner");
+    // Escape closes Team first, and the ticket comes back where it was.
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull());
+    expect(team).not.toBeInTheDocument();
+    expect(ticketPanel).toBeVisible();
+    expect(ticketPanel).not.toHaveAttribute("inert");
+    expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+    await waitFor(() => expect(activity()).not.toEqual([]));
+    // An expanded ticket already hides the board, so it stays beside Team on the same row.
+    fireEvent.click(
+      within(screen.getByTestId("factory-ticket-panel")).getByRole("button", {
+        name: "Expand ticket",
+      }),
+    );
+    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeVisible();
+    expect(ticketPanel).toBeVisible();
+    expect(ticketPanel).not.toHaveAttribute("inert");
   });
 
   it("lists the Lead and active roles, links each to its session, and opens the Team dialog from Edit team", async () => {
@@ -6689,7 +6887,7 @@ describe("Factory board retained state", () => {
             : serveLead(method, path);
         },
       });
-      const client = renderHome(true);
+      const client = renderHome(true, "/projects/Payments", { sideChat: true });
       expect(await screen.findByRole("link", { name: /Fix the login redirect/ })).toHaveTextContent(
         "Unread",
       );
@@ -6763,7 +6961,7 @@ describe("Factory board retained state", () => {
         target: { value: "Half-typed" },
       });
       const openChat = async () => {
-        fireEvent.click(await within(panel).findByRole("link", { name: /Lead.*Open chat/ }));
+        fireEvent.click(screen.getByRole("link", { name: "Open ticket side chat" }));
         expect(await screen.findByTestId("project-session-panel")).toHaveTextContent("lead-1");
         expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}&chat=lead-1`);
         expect(panel).not.toBeVisible();
