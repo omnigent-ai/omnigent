@@ -4868,6 +4868,153 @@ async def test_factory_role_keepalive_gates(
             await keeper.run_pass()
             original = factory.identities.get_identity(pid, _role).active_session_id
             assert original
+            # Real tunnel telemetry cannot clear a crash pause; readiness and reconnect can.
+            from asgiref.testing import ApplicationCommunicator
+
+            from omnigent.host.frames import (
+                HostDiskStatusFrame,
+                HostDiskVolume,
+                HostHarnessLoginCompletedFrame,
+                HostHarnessReadinessFrame,
+                HostHelloFrame,
+                HostProbeAccountsResultFrame,
+                encode_host_frame,
+            )
+            from tests.server.helpers import websocket_scope
+            from tests.server.integration.test_sessions_permissions import _register_online_host
+
+            async def connect_host():
+                previous = app.state.host_registry.get(host_id)
+                scope = websocket_scope(f"/v1/hosts/{host_id}/tunnel")
+                scope["headers"] = [(b"x-forwarded-email", ALICE.encode())]
+                tunnel = ApplicationCommunicator(app, scope)
+                await tunnel.send_input({"type": "websocket.connect"})
+                accepted = await tunnel.receive_output(timeout=5)
+                assert accepted["type"] == "websocket.accept", accepted
+                hello = HostHelloFrame(
+                    version="0.1.0",
+                    frame_protocol_version=1,
+                    name=app.state.host_store.get_host(host_id).name,
+                    configured_harnesses={"claude-native": False},
+                )
+                await tunnel.send_input(
+                    {"type": "websocket.receive", "text": encode_host_frame(hello)}
+                )
+                async with asyncio.timeout(5):
+                    while (
+                        connected := app.state.host_registry.get(host_id)
+                    ) is None or connected is previous:
+                        await asyncio.sleep(0.01)
+                return tunnel, connected
+
+            tunnel, connected = await connect_host()
+            try:
+                for _ in range(3):
+                    await keeper.run_pass()
+                factory.role_session_ended(
+                    factory.conversation_store.get_conversation(original), crashed=True
+                )
+                retry = next(state for key, state in keeper._retry.items() if key[2] == _role)
+                before = replace(retry)
+                assert before.failures and before.not_before > clock[0]
+                disk = HostDiskStatusFrame([HostDiskVolume("/work", 30 * 1024**3, 100 * 1024**3)])
+                await tunnel.send_input(
+                    {"type": "websocket.receive", "text": encode_host_frame(disk)}
+                )
+                async with asyncio.timeout(5):
+                    while connected.disk_status is None:
+                        await asyncio.sleep(0.01)
+                assert retry == before
+                unchanged = HostHarnessReadinessFrame(
+                    configured_harnesses={"claude-native": False}
+                )
+                await tunnel.send_input(
+                    {"type": "websocket.receive", "text": encode_host_frame(unchanged)}
+                )
+                previous_disk = connected.disk_status
+                await tunnel.send_input(
+                    {"type": "websocket.receive", "text": encode_host_frame(disk)}
+                )
+                async with asyncio.timeout(5):
+                    while connected.disk_status is previous_disk:
+                        await asyncio.sleep(0.01)
+                assert retry == before
+                ready = HostHarnessReadinessFrame(configured_harnesses={"claude-native": True})
+                await tunnel.send_input(
+                    {"type": "websocket.receive", "text": encode_host_frame(ready)}
+                )
+                async with asyncio.timeout(5):
+                    while connected.hello.configured_harnesses != {"claude-native": True}:
+                        await asyncio.sleep(0.01)
+                assert retry.failures == 0 and retry.not_before == 0
+                from omnigent.server.host_registry import HarnessLoginState
+
+                for kind in ("subscription", "api_key"):
+                    observed = factory.conversation_store.get_conversation(original)
+                    assert factory.conversation_store.replace_runner_id(
+                        original, uuid.uuid4().hex, expected_runner_id=observed.runner_id
+                    )
+                    factory.role_session_ended(
+                        factory.conversation_store.get_conversation(original), crashed=True
+                    )
+                    assert retry.failures and retry.not_before > clock[0]
+                    accounts = {"claude-native": {"kind": kind}}
+                    if kind == "subscription":
+                        login_id = uuid.uuid4().hex
+                        connected.harness_logins[login_id] = HarnessLoginState(
+                            harness="claude-native",
+                            status="pending",
+                            expires_at=int(time.time()) + 60,
+                        )
+                        changed = HostHarnessLoginCompletedFrame(
+                            login_id,
+                            True,
+                            configured_harnesses={"claude-native": True},
+                            harness_accounts=accounts,
+                        )
+                    else:
+                        changed = HostProbeAccountsResultFrame(uuid.uuid4().hex, "ok", accounts)
+                    await tunnel.send_input(
+                        {"type": "websocket.receive", "text": encode_host_frame(changed)}
+                    )
+                    async with asyncio.timeout(5):
+                        while connected.hello.harness_accounts != accounts:
+                            await asyncio.sleep(0.01)
+                    assert retry.failures == 0 and retry.not_before == 0
+                observed = factory.conversation_store.get_conversation(original)
+                assert factory.conversation_store.replace_runner_id(
+                    original, uuid.uuid4().hex, expected_runner_id=observed.runner_id
+                )
+                factory.role_session_ended(
+                    factory.conversation_store.get_conversation(original), crashed=True
+                )
+                assert retry.failures and retry.not_before > clock[0]
+                before_probe = replace(retry)
+                await tunnel.send_input(
+                    {"type": "websocket.receive", "text": encode_host_frame(changed)}
+                )
+                previous_disk = connected.disk_status
+                await tunnel.send_input(
+                    {"type": "websocket.receive", "text": encode_host_frame(disk)}
+                )
+                async with asyncio.timeout(5):
+                    while connected.disk_status is previous_disk:
+                        await asyncio.sleep(0.01)
+                assert retry == before_probe
+                await tunnel.send_input({"type": "websocket.disconnect", "code": 1000})
+                await tunnel.wait(timeout=5)
+                tunnel, connected = await connect_host()
+                assert retry.failures == 0 and retry.not_before == 0
+            finally:
+                await tunnel.send_input({"type": "websocket.disconnect", "code": 1000})
+                await tunnel.wait(timeout=5)
+                _register_online_host(app, host_id, ALICE)
+            observed = factory.conversation_store.get_conversation(original)
+            assert factory.conversation_store.replace_runner_id(
+                original, uuid.uuid4().hex, expected_runner_id=observed.runner_id
+            )
+            for _ in range(3):
+                await keeper.run_pass()
             conversation = factory.conversation_store.get_conversation(original)
             # An ordinary failed turn isn't a dead session.
             factory.conversation_store.set_labels(
@@ -4911,7 +5058,6 @@ async def test_factory_role_keepalive_gates(
             # Old and replacement tunnels on different replicas must not deadlock recovery.
             from omnigent.db.db_models import SqlConversation
             from omnigent.db.utils import get_or_create_engine
-            from omnigent.host.frames import HostHelloFrame
             from omnigent.server.routes import _host_launch
 
             monkeypatch.setattr(_host_launch, "_host_sharded", False)

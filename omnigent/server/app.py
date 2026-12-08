@@ -6414,12 +6414,15 @@ def create_app(
 
         async def _on_hosts_changed(_host_id: str, owner: str | None) -> None:
             announce_hosts_changed(owner)
-            if app.state.factory is not None and host_registry.get(_host_id) is not None:
-                app.state.factory.role_owner_available(owner)
             if factory_inputs is not None:
                 factory_inputs.host_changed(app, _host_id)
 
+        async def _on_host_readiness_changed(_host_id: str, owner: str | None) -> None:
+            if app.state.factory is not None:
+                app.state.factory.role_owner_available(owner)
+
         async def _on_host_connected(host_id: str, owner: str | None) -> None:
+            await _on_host_readiness_changed(host_id, owner)
             await _on_hosts_changed(host_id, owner)
             connection = host_registry.get(host_id)
             if connection is not None and host_session_recoverer is not None:
@@ -6438,6 +6441,7 @@ def create_app(
                 on_host_connect=_on_host_connected,
                 on_host_disconnect=_on_hosts_changed,
                 on_host_update=_on_hosts_changed,
+                on_host_readiness_change=_on_host_readiness_changed,
                 harness_install=app.state.harness_install,
                 sandbox_config=sandbox_config,
                 chrome_profile_setup=(
