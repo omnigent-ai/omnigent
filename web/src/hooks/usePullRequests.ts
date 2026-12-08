@@ -1248,26 +1248,35 @@ export function useUpdateSessionPr(conversationId: string) {
     mutationFn: (body: { url: string; action: "attach" | "remove" }) =>
       updateSessionPr(conversationId, body),
     onSuccess: async (info, body) => {
-      await queryClient.cancelQueries({ queryKey: ["github-info", conversationId] });
-      if (isAssociationReply(info)) {
+      const infoKey = ["github-info", conversationId];
+      const keepsRemovedEntry = (query: Query) =>
+        body.action !== "remove" || query.queryKey[2] !== body.url;
+      // Reads the cancel below interrupts; a short answer redoes only these.
+      const interrupted = new Set(
+        queryClient
+          .getQueryCache()
+          .findAll({ queryKey: infoKey, fetchStatus: "fetching" })
+          .map((query) => query.queryHash),
+      );
+      await queryClient.cancelQueries({ queryKey: infoKey });
+      if (isAssociationReply(info) && info.prs) {
         // Only the list changed, so no PR's details are read again; a new PR's own query reads
         // its details, and the removed PR's entry stays until the panel switches selection.
         const prs = info.prs;
-        if (!prs) return;
         queryClient.setQueriesData<PullRequestInfo>(
-          {
-            queryKey: ["github-info", conversationId],
-            predicate: (query) => body.action !== "remove" || query.queryKey[2] !== body.url,
-          },
+          { queryKey: infoKey, predicate: keepsRemovedEntry },
           (previous) => (previous ? withListedPullRequests(previous, prs) : previous),
         );
+        if (interrupted.size > 0) {
+          void queryClient.invalidateQueries({
+            queryKey: infoKey,
+            predicate: (query) => interrupted.has(query.queryHash) && keepsRemovedEntry(query),
+          });
+        }
         return;
       }
-      writeFullUpdateReply(queryClient, conversationId, info, body);
-      queryClient.invalidateQueries({
-        queryKey: ["github-info", conversationId],
-        predicate: (query) => body.action !== "remove" || query.queryKey[2] !== body.url,
-      });
+      if (!isAssociationReply(info)) writeFullUpdateReply(queryClient, conversationId, info, body);
+      void queryClient.invalidateQueries({ queryKey: infoKey, predicate: keepsRemovedEntry });
     },
   });
 }

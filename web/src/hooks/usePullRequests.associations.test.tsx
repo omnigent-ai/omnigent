@@ -373,3 +373,84 @@ describe("a link or unlink answered with only the session's PRs", () => {
     });
   });
 });
+
+describe("a short link answer and the panel's own reads", () => {
+  const first = "https://github.com/example/one/pull/42";
+  const second = "https://github.com/example/two/pull/7";
+  const details = (title: string) => ({
+    object: "session.github.info",
+    available: true,
+    tracking_available: true,
+    selected_pr_url: first,
+    prs: [{ url: first }],
+    pr: { url: first, number: 42, title },
+  });
+  const short = {
+    object: "session.github.info",
+    reply: "association",
+    tracking_available: true,
+    selected_pr_url: second,
+    prs: [{ url: first }, { url: second }],
+  };
+
+  it("redoes a read the link interrupted", async () => {
+    let reads = 0;
+    let releaseFirstRead: () => void = () => {};
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === "POST") return new Response(JSON.stringify(short), { status: 200 });
+        reads += 1;
+        if (reads === 2) {
+          // The read in flight when the link answers; the link's cancel interrupts it.
+          await new Promise<void>((resolve) => {
+            releaseFirstRead = resolve;
+            init?.signal?.addEventListener("abort", () => resolve());
+          });
+        }
+        return new Response(JSON.stringify(details(`Read ${reads}`)), { status: 200 });
+      }),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(
+      () => ({ info: usePullRequestInfo("conv"), update: useUpdateSessionPr("conv") }),
+      {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      },
+    );
+    await waitFor(() => expect(result.current.info.data?.pr?.title).toBe("Read 1"));
+    void result.current.info.refetch();
+    await waitFor(() => expect(reads).toBe(2));
+
+    await act(() => result.current.update.mutateAsync({ url: second, action: "attach" }));
+    releaseFirstRead();
+    // The interrupted read runs again and brings fresh details, not the cached ones.
+    await waitFor(() =>
+      expect(
+        client.getQueryData<{ pr: { title: string } }>(["github-info", "conv"])?.pr.title,
+      ).toBe("Read 3"),
+    );
+    expect(reads).toBe(3);
+  });
+
+  it("reads the panel again when a short answer lists no PRs", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (_input: RequestInfo | URL, init?: RequestInit) => {
+        const answer = init?.method === "POST" ? { ...short, prs: undefined } : details("Read");
+        return new Response(JSON.stringify(answer), { status: 200 });
+      }),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    client.setQueryData(["github-info", "conv"], details("Cached"));
+    const { result } = renderHook(() => useUpdateSessionPr("conv"), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    await act(() => result.current.mutateAsync({ url: second, action: "attach" }));
+    expect(client.getQueryState(["github-info", "conv"])?.isInvalidated).toBe(true);
+  });
+});
