@@ -772,6 +772,9 @@ export function CreateScheduledTaskDialog({
         setScheduleUnsupported(
           !(initialTrigger && !sourceSession) && Boolean(initialSchedule) && prefilled === null,
         );
+        // A schedule the draft opens with keeps its minute, even one this form can't show.
+        draftMinuteChosenRef.current =
+          !(initialTrigger && !sourceSession) && Boolean(initialSchedule);
         setHostId("");
         setWorkspace("");
         setBaseBranch(null);

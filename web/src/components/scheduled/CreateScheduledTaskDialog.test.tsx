@@ -8998,12 +8998,29 @@ describe("a new automation's random minute", () => {
     expect(await submittedRule()).toBe(rule);
   });
 
-  it("keeps a schedule the new automation was opened with", async () => {
-    vi.spyOn(Math, "random").mockReturnValue(0.5);
-    renderCreate({ initialSchedule: "FREQ=DAILY;BYHOUR=8;BYMINUTE=0" });
-    expect(timeField()).toHaveValue("08:00 AM");
-    expect(await submittedRule()).toBe("FREQ=DAILY;BYHOUR=8;BYMINUTE=0");
-  });
+  it.each([
+    {
+      initialSchedule: "FREQ=DAILY;BYHOUR=8;BYMINUTE=0",
+      replaceWith: null,
+      shown: "08:00 AM",
+      rule: "FREQ=DAILY;BYHOUR=8;BYMINUTE=0",
+    },
+    {
+      initialSchedule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0;COUNT=1",
+      replaceWith: "Every day",
+      shown: "09:00 AM",
+      rule: "FREQ=DAILY;BYHOUR=9;BYMINUTE=0",
+    },
+  ])(
+    "keeps the minute of a schedule the new automation opens with ($initialSchedule)",
+    async ({ initialSchedule, replaceWith, shown, rule }) => {
+      vi.spyOn(Math, "random").mockReturnValue(0.5);
+      renderCreate({ initialSchedule });
+      if (replaceWith !== null) selectSchedulePreset(replaceWith);
+      expect(timeField()).toHaveValue(shown);
+      expect(await submittedRule()).toBe(rule);
+    },
+  );
 
   it("leaves an automation's saved schedule as it is", async () => {
     vi.spyOn(Math, "random").mockReturnValue(0.5);
@@ -9040,7 +9057,7 @@ describe("a new automation's random minute", () => {
     { pending: "loading" as const, focused: false, typed: null, time: [9, 30] },
     { pending: SERVER_INFO_OFFLINE_FALLBACK, focused: false, typed: null, time: [9, 30] },
     { pending: "loading" as const, focused: true, typed: null, time: [9, 30] },
-    { pending: "loading" as const, focused: true, typed: "7:45 AM", time: [7, 45] },
+    { pending: "loading" as const, focused: true, typed: "7:45 am", time: [7, 45] },
   ])(
     "picks the minute once /v1/info settles, keeping a time typed before (focused: $focused, typed: $typed)",
     async ({ pending, focused, typed, time: [hour, minute] }) => {
@@ -9057,8 +9074,10 @@ describe("a new automation's random minute", () => {
       if (typed !== null) fireEvent.change(timeField(), { target: { value: typed } });
       rerender(dialog({ ...SERVER_INFO_OFFLINE_FALLBACK, ...AUTOMATION_INFO }));
       openAutomationSection("Schedule");
-      fireEvent.blur(timeField());
       const clock = `${hour}:${String(minute).padStart(2, "0")}`;
+      // Typed text stays as typed until blur; an untouched field already shows the drawn minute.
+      expect(timeField()).toHaveValue(typed ?? `${clock.padStart(5, "0")} AM`);
+      fireEvent.blur(timeField());
       expect(timeField()).toHaveValue(`${clock.padStart(5, "0")} AM`);
       expect(screen.getByTestId("task-schedule-trigger")).toHaveTextContent(
         `Every day at ${clock} AM`,
