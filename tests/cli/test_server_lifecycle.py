@@ -112,8 +112,24 @@ def test_server_plane_rejects_invalid_input(monkeypatch, tmp_path, args):
     spawn.assert_not_called()
 
 
-@pytest.mark.parametrize("plane", [None, "all", "project", "session"])
-def test_foreground_plane_is_explicit_and_not_advertised(monkeypatch, tmp_path, db_uri, plane):
+@pytest.mark.parametrize(
+    "plane,enabled",
+    [
+        (None, False),
+        ("all", False),
+        (None, True),
+        ("all", True),
+        ("project", True),
+        ("session", True),
+    ],
+)
+def test_foreground_plane_is_explicit_and_not_advertised(
+    monkeypatch, tmp_path, db_uri, plane, enabled
+):
+    import os
+
+    if not enabled:
+        monkeypatch.setenv("OMNIGENT_FEATURES", "")
     import uvicorn.server
 
     from omnigent.host import local_server
@@ -144,6 +160,15 @@ def test_foreground_plane_is_explicit_and_not_advertised(monkeypatch, tmp_path, 
     original = app_module.create_app
 
     def build(**kwargs):
+        # Private supervisor values must not reach later runner or agent descendants.
+        assert all(
+            key not in os.environ
+            for key in (
+                "OMNIGENT_PLANE_TOKEN",
+                "OMNIGENT_PLANE_INTERNAL_SOCKET",
+                "OMNIGENT_PLANE_PROJECT_SOCKET",
+            )
+        )
         assert kwargs["plane"] == (plane or "all")
         app = original(**kwargs)
         apps.append(app)

@@ -423,6 +423,27 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
         )
 
 
+async def test_live_disable_keeps_role_creation_off_the_project_plane(
+    client_for: Any, db_uri: str
+):
+    # A flag can close between the middleware check and the role transport selection.
+    from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.identity_sessions import start_identity_session
+
+    public = client_for("factory")
+    project_id, identity_id = await _project_with_identity(public, db_uri, factory_on=True)
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    app = client_for("factory", plane="project")._transport.app
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    caller = FactoryCaller(ALICE, project, LEVEL_MANAGE)
+    request = Request({"type": "http", "app": app, "headers": []})
+    with recorded_statements(db_uri) as statements, pytest.raises(OmnigentError) as refusal:
+        await start_identity_session(request, app.state.factory, caller, identity_id)
+    assert refusal.value.code == ErrorCode.RUNNER_UNAVAILABLE
+    assert statements == []
+
+
 async def test_two_plane_off_keeps_role_creation_local(client_for: Any, db_uri: str) -> None:
     # A remote client injected into all mode must not change the legacy local start.
     public = client_for("factory")

@@ -9,6 +9,10 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 from omnigent.server.feature_flags import FeatureFlags, two_plane_enabled
 
 
+class _PlaneDisabled(Exception):
+    """Stop an in-flight response when its plane gate closes."""
+
+
 class TwoPlaneMiddleware:
     """Close split listeners before request work and activate senders on enabled traffic."""
 
@@ -61,6 +65,45 @@ class TwoPlaneMiddleware:
 
                 await self.app(scope, gated_receive, gated_send)
                 return
+            started = False
+            finished = False
+
+            async def end_http() -> None:
+                nonlocal finished
+                if finished or started:
+                    return
+                await JSONResponse({"detail": "Separate planes are disabled"}, status_code=503)(
+                    scope, receive, send
+                )
+                finished = True
+
+            async def http_receive() -> Any:
+                if not two_plane_enabled(self._feature_flags()):
+                    await end_http()
+                    raise _PlaneDisabled
+                message = await receive()
+                if not two_plane_enabled(self._feature_flags()):
+                    await end_http()
+                    raise _PlaneDisabled
+                return message
+
+            async def http_send(message: Any) -> None:
+                nonlocal started, finished
+                if not two_plane_enabled(self._feature_flags()):
+                    await end_http()
+                    raise _PlaneDisabled
+                if message["type"] == "http.response.start":
+                    started = True
+                await send(message)
+                if message["type"] == "http.response.body" and not message.get("more_body", False):
+                    finished = True
+
+            try:
+                await self.app(scope, http_receive, http_send)
+            except* _PlaneDisabled:
+                if started and not finished:
+                    raise
+            return
         await self.app(scope, receive, send)
 
 

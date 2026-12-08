@@ -162,6 +162,81 @@ async def test_live_plane_request_gate_is_inert(
         assert incoming == [{"type": "websocket.receive", "text": "blocked"}]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["stream", "fixed"])
+@pytest.mark.parametrize("forwarded", [False, True])
+async def test_live_disable_aborts_http_bodies_without_truncating_a_declared_length(
+    plane_app, kind, forwarded
+):
+    # Aborting a stream must not turn a started fixed-length response into an empty success.
+    from starlette.responses import Response, StreamingResponse
+
+    from omnigent.planes.guards import _PlaneDisabled
+    from omnigent.server.feature_flags import resolve_feature_flags
+
+    app = plane_app("session")
+    closed = []
+
+    async def content(request):
+        try:
+            for value in (b"allowed", b"blocked"):
+                if await request.is_disconnected():
+                    return
+                yield value
+        finally:
+            closed.append(True)
+
+    @app.get("/gate-http-body")
+    async def body(request: Request):
+        if kind == "fixed":
+            return Response(b"blocked")
+        return StreamingResponse(content(request))
+
+    if forwarded:
+        from omnigent.planes.listeners import install_forwarding
+        from omnigent.planes.supervisor import ChildTransport
+
+        install_forwarding(
+            app,
+            "session",
+            ChildTransport(
+                "plane-test-token", "unused-session.sock", "unused-project.sock", -1, None
+            ),
+        )
+    messages = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        messages.append(message)
+        if (kind == "fixed" and message["type"] == "http.response.start") or message.get(
+            "body"
+        ) == b"allowed":
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+
+    with pytest.raises((_PlaneDisabled, ExceptionGroup)):
+        await app(
+            {
+                "type": "http",
+                "asgi": {"spec_version": "2.4"},
+                "path": "/gate-http-body",
+                "method": "GET",
+                "headers": [],
+                "query_string": b"",
+            },
+            receive,
+            send,
+        )
+    assert not any(message.get("body") == b"blocked" for message in messages)
+    assert not any(
+        message["type"] == "http.response.body" and not message.get("more_body")
+        for message in messages
+    )
+    if kind == "stream":
+        assert closed == [True]
+
+
 def test_default_and_all_mount_the_same_routes(plane_app, monkeypatch) -> None:
     # Plane selection is CLI-only; no module may read an environment override.
     monkeypatch.setenv("OMNIGENT_PLANE", "project")

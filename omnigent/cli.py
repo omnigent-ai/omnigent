@@ -4997,9 +4997,7 @@ def server(
 
     from omnigent.planes import supervisor
 
-    child_transport = (
-        supervisor.consume_child_transport(supervised=plane_child) if split_enabled else None
-    )
+    child_transport = supervisor.consume_child_transport(supervised=plane_child)
     if child_transport is not None:
         supervisor.watch_parent(child_transport.parent_fd)
         database_uri = child_transport.database_uri or database_uri

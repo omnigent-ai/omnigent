@@ -195,7 +195,9 @@ async def start_identity_session(
 
     def selected_role_sessions() -> RoleSessions | None:
         if not two_plane_enabled(request.app.state.feature_flags):
-            return request.app.state.role_session_create
+            return (
+                request.app.state.role_session_create if request.app.state.plane == "all" else None
+            )
         selected = request.app.state.role_sessions
         if isinstance(selected, HttpRoleSessions):
             selected.deployment_enabled = lambda: two_plane_enabled(

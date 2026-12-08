@@ -3142,6 +3142,7 @@ def create_app(
     app.state.branding_snapshot = branding_snapshot
     app.state.picker_curation = picker_curation
     app.state.feature_flags = resolved_feature_flags
+    app.state.plane = plane
     if project_access_provider is None:
         # Only consulted under the Factory gate, which also needs a project store.
         project_access_provider = (
