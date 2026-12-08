@@ -56,6 +56,7 @@ from omnigent.server.schemas import (
     SandboxStatus,
     ServerStreamEvent,
 )
+from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL as _TURN_LEVEL_CAP_LABEL
 from omnigent.spec.types import (
     StateUpdate,
 )
@@ -1297,6 +1298,7 @@ __all__ = [
     "_SUBAGENT_STATUS_TYPE",
     "_TERMINAL_RESPONSE_EVENT_TYPES",
     "_TURN_ACTOR_LABEL",
+    "_TURN_LEVEL_CAP_LABEL",
     "_UI_ADDED_AGENT_TITLE_PREFIX",
     "_UPLOAD_READ_CHUNK_BYTES",
     "_WATCHER_TASKS",

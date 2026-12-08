@@ -33,7 +33,7 @@ import hashlib
 import logging
 import time
 from collections import OrderedDict, deque
-from collections.abc import Callable, Iterable, Iterator, Sequence
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import AbstractContextManager
 from dataclasses import dataclass, field
 from itertools import chain, groupby
@@ -48,6 +48,7 @@ from omnigent.db.envelope import (
     EnvelopeDecodeError,
     EnvelopeWorkspaceError,
 )
+from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.asks import ASK_EVENT, needs_human
 from omnigent.factory.assignees import ASSIGNEE_LABEL, assigned_identity
 from omnigent.factory.background import BackgroundScopeUnavailableError, background_scope
@@ -91,6 +92,7 @@ from omnigent.factory.ticket_store import (
     notification_batch,
     notification_singleton_recipient,
 )
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
 if TYPE_CHECKING:
@@ -132,14 +134,23 @@ CANDIDATES_PER_PASS = 100
 CANDIDATE_CURSORS_MAX = 1000
 
 
+#: The levels a session or a turn can be capped to. There is no Manager cap: some owner
+#: rules compare user ids, so a session capped at Manager on the owner's behalf would
+#: still pass them.
+LEVEL_CAPS = (LEVEL_READ, LEVEL_EDIT)
+#: The key under which a tool call's actor carries its session's cap, as a level number.
+LEVEL_CAP_ACTOR_KEY = "level_cap"
+
+
 @dataclass(frozen=True)
 class TurnActor:
     """Whom a delivered turn acts as.
 
     :param user_id: The person who wrote the event, or the user the agent that wrote
         it runs as; ``None`` on a single-user server.
-    :param level_cap: The most the turn may do in the project, such as ``LEVEL_EDIT``
-        for a message from someone outside it; ``None`` leaves the user's own level.
+    :param level_cap: The most the turn may do in the project, one of :data:`LEVEL_CAPS`,
+        such as ``LEVEL_EDIT`` for a message from someone outside it; ``None`` leaves the
+        user's own level.
     """
 
     user_id: str | None
@@ -153,6 +164,31 @@ def turn_level(runtime: FactoryRuntime, project: Project, actor: TurnActor) -> i
     if level is None or actor.level_cap is None or actor.level_cap >= level:
         return level
     return actor.level_cap
+
+
+def read_level_cap(written: str) -> int:
+    """The level cap that *written*, a level number as text, names.
+
+    :raises OmnigentError: ``FORBIDDEN`` unless it names one of :data:`LEVEL_CAPS`, so a
+        damaged cap never lets a session act at its user's own level instead.
+    """
+    cap = next((level for level in LEVEL_CAPS if written == str(level)), None)
+    if cap is None:
+        raise OmnigentError(
+            "This session's access level can't be read, so it can't use the project's tools",
+            code=ErrorCode.FORBIDDEN,
+        )
+    return cap
+
+
+def tool_turn(user_id: str | None, actor: Mapping[str, str] | None) -> TurnActor:
+    """The turn a tool call acts for: *user_id*, capped at the level that the call's
+    *actor* carries under :data:`LEVEL_CAP_ACTOR_KEY`, which is its session's cap.
+
+    :raises OmnigentError: ``FORBIDDEN`` for a cap :func:`read_level_cap` can't read.
+    """
+    written = (actor or {}).get(LEVEL_CAP_ACTOR_KEY)
+    return TurnActor(user_id, level_cap=None if written is None else read_level_cap(written))
 
 
 class DeliverTurn(Protocol):
