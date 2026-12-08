@@ -68,7 +68,7 @@ import {
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { ExtensionCatalogProvider } from "@/extensions/ExtensionProvider";
 import type { ExtensionCatalogItem } from "@/extensions/types";
-import { factoryKeys } from "@/lib/factoryApi";
+import { factoryKeys, listIdentities } from "@/lib/factoryApi";
 import { FactorySessionIdentity } from "@/projectHome/FactorySessionIdentity";
 
 // Project mocks are declared via vi.hoisted so they exist before the hoisted
@@ -676,6 +676,39 @@ describe("Sidebar session list", () => {
     }
     await assertRefusalRecovery("factory");
     await assertRefusalRecovery("identities");
+
+    const rulesKey = [...factoryKeys.identities(projectId), "rules"] as const;
+    const readRulesIdentities = () =>
+      sidebar.queryClient.fetchInfiniteQuery({
+        queryKey: rulesKey,
+        queryFn: ({ pageParam, signal }) => listIdentities(projectId, { after: pageParam, signal }),
+        initialPageParam: null as string | null,
+        getNextPageParam: (page: Awaited<ReturnType<typeof listIdentities>>) => page.next_cursor,
+        retry: false,
+        staleTime: 0,
+      });
+    refused = "identities";
+    await act(async () => {
+      await expect(readRulesIdentities()).rejects.toMatchObject({ status: 403 });
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+    expect(screen.queryByRole("img", { name: "Code Reviewer agent" })).not.toBeInTheDocument();
+    refused = null;
+    unavailable = true;
+    await act(async () => {
+      await expect(readRulesIdentities()).rejects.toMatchObject({ status: 500 });
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 0);
+      });
+    });
+    expect(screen.queryAllByTestId("factory-avatar")).toHaveLength(0);
+    unavailable = false;
+    await act(() => readRulesIdentities());
+    await waitFor(() => expect(rowAvatar()).toHaveTextContent("CR"));
+    expect(screen.getByRole("img", { name: "Code Reviewer agent" })).toBeInTheDocument();
     sidebar.unmount();
     chat.unmount();
 

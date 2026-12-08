@@ -5,6 +5,52 @@ import { ApiError } from "@/lib/sessionsApi";
 import { factoryRoleAccessRefused, watchFactoryRoleAccess } from "./factoryRoleAccess";
 
 describe.each(["settings", "identities"] as const)("Factory %s role access", (resource) => {
+  it("shares refusal across variants and retains it through eviction without crossing projects or clients", async () => {
+    const client = new QueryClient();
+    const otherClient = new QueryClient();
+    onTestFinished(() => {
+      client.clear();
+      otherClient.clear();
+    });
+    watchFactoryRoleAccess(client);
+    watchFactoryRoleAccess(otherClient);
+    const queryKey = factoryKeys[resource]("project-one");
+    const variantKey = [...queryKey, "rules"];
+    client.setQueryData(queryKey, { name: "Reviewer" });
+    await expect(
+      client.fetchQuery({
+        queryKey: variantKey,
+        queryFn: () => Promise.reject(new ApiError("Refused", 403, null)),
+        retry: false,
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+    expect(factoryRoleAccessRefused(client, queryKey)).toBe(true);
+    expect(factoryRoleAccessRefused(client, factoryKeys[resource]("project-two"))).toBe(false);
+    expect(factoryRoleAccessRefused(otherClient, queryKey)).toBe(false);
+    await otherClient.fetchQuery({ queryKey, queryFn: async () => ({}) });
+    await client.fetchQuery({
+      queryKey: factoryKeys[resource]("project-two"),
+      queryFn: async () => ({}),
+    });
+    expect(factoryRoleAccessRefused(client, queryKey)).toBe(true);
+    client.removeQueries({ queryKey });
+    client.setQueryData(queryKey, { name: "Reviewer" });
+    expect(factoryRoleAccessRefused(client, queryKey)).toBe(true);
+    await client.fetchQuery({ queryKey, queryFn: async () => ({ name: "Reviewer" }) });
+    expect(factoryRoleAccessRefused(client, queryKey)).toBe(false);
+    await expect(
+      client.fetchQuery({
+        queryKey,
+        queryFn: () => Promise.reject(new ApiError("Refused", 403, null)),
+        retry: false,
+      }),
+    ).rejects.toMatchObject({ status: 403 });
+    expect(factoryRoleAccessRefused(client, variantKey)).toBe(true);
+    await client.fetchQuery({ queryKey: variantKey, queryFn: async () => ({ pages: [] }) });
+    expect(factoryRoleAccessRefused(client, queryKey)).toBe(false);
+    expect(client.getQueryData(queryKey)).toEqual({ name: "Reviewer" });
+  });
+
   it.each([401, 403, 404])("retains a retried %s until that resource succeeds", async (status) => {
     const client = new QueryClient();
     onTestFinished(() => client.clear());

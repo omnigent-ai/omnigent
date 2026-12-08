@@ -1,5 +1,5 @@
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { useEffect } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 import { factoryKeys, listIdentities } from "@/lib/factoryApi";
 import { factoryRoleAccessRefused, watchFactoryRoleAccess } from "./factoryRoleAccess";
 import { apiRoleId } from "./factoryTicketLabels";
@@ -15,10 +15,26 @@ export function useFactorySessionRole({
   labels?: Record<string, string> | null;
 }) {
   const client = useQueryClient();
-  useEffect(() => watchFactoryRoleAccess(client), [client]);
   const featureOn = useFactoryFeature();
   const identityId = labels?.["omnigent.project_identity_id"];
   const enabled = featureOn && !!projectId && !!sessionId && !!identityId;
+  const subscribeAccess = useCallback(
+    (changed: () => void) => {
+      watchFactoryRoleAccess(client);
+      return client.getQueryCache().subscribe(changed);
+    },
+    [client],
+  );
+  const settingsRefused = useSyncExternalStore(
+    subscribeAccess,
+    () => enabled && factoryRoleAccessRefused(client, factoryKeys.settings(projectId)),
+    () => false,
+  );
+  const identitiesRefused = useSyncExternalStore(
+    subscribeAccess,
+    () => enabled && factoryRoleAccessRefused(client, factoryKeys.identities(projectId)),
+    () => false,
+  );
   const settings = useQuery({
     queryKey: factoryKeys.settings(projectId ?? ""),
     queryFn: () => readFactorySettings(projectId!),
@@ -27,10 +43,7 @@ export function useFactorySessionRole({
     retry: false,
     notifyOnChangeProps: ["data", "error", "fetchStatus", "failureCount"],
   });
-  const projectEnabled =
-    enabled &&
-    !factoryRoleAccessRefused(client, factoryKeys.settings(projectId ?? "")) &&
-    settings.data?.enabled === true;
+  const projectEnabled = enabled && !settingsRefused && settings.data?.enabled === true;
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId ?? ""),
     queryFn: ({ signal }) => listIdentities(projectId!, { signal }),
@@ -39,11 +52,6 @@ export function useFactorySessionRole({
     retry: false,
     notifyOnChangeProps: ["data", "error", "fetchStatus", "failureCount"],
   });
-  if (
-    !projectEnabled ||
-    !identityId ||
-    factoryRoleAccessRefused(client, factoryKeys.identities(projectId ?? ""))
-  )
-    return null;
+  if (!projectEnabled || !identityId || identitiesRefused) return null;
   return identities.data?.data.find((identity) => identity.id === apiRoleId(identityId)) ?? null;
 }
