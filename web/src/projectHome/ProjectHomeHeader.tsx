@@ -79,13 +79,18 @@ export const useProjectBoardSearchStore = create<ProjectBoardSearchState>((set) 
   setQuery: (query) => set({ query }),
 }));
 
-function useProjectHomeConfig(projectName: string) {
-  const { data: projects, isLoading: projectsLoading } = useProjects();
+export function useProjectHomeConfig(projectName: string, enabled = true) {
+  const { data: projects, isLoading: projectsLoading } = useProjects({
+    enabled,
+    subscribed: enabled,
+  });
   const [searchParams] = useSearchParams();
   const requestedId = searchParams.get(PROJECT_ID_PARAM);
-  const project = projects?.find((candidate) =>
-    requestedId ? candidate.id === requestedId : candidate.name === projectName,
-  );
+  const project = enabled
+    ? projects?.find((candidate) =>
+        requestedId ? candidate.id === requestedId : candidate.name === projectName,
+      )
+    : undefined;
   const projectId = project?.id ?? null;
   const { data: config } = useProjectConfig(projectId);
   return { projectId, projectName: project?.name ?? projectName, config, projectsLoading };

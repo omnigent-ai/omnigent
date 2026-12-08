@@ -4,13 +4,15 @@ import { chooseSidebarOwners } from "@/test/sidebarMockHelpers";
 import { afterEach, expect, it, vi } from "vitest";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter, useLocation } from "react-router-dom";
+import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { sidebarConfig } from "@/lib/sidebarConfig";
-import { ProjectHomeTitle } from "@/projectHome/ProjectHomeHeader";
+import { ProjectHomeTitle, ProjectNewSessionButton } from "@/projectHome/ProjectHomeHeader";
+import { ProjectHomePage } from "@/pages/ProjectHomePage";
+import { resetLandingDraft } from "./NewChatDialog";
 import { useFactoryProject } from "@/projectHome/useFactoryProject";
 import { Sidebar } from "./Sidebar";
 
@@ -19,7 +21,9 @@ function OpenProject() {
   const project = useFactoryProject("Shared launch plan");
   return (
     <>
-      <output data-testid="opened-location">{location.pathname + location.search}</output>
+      <output data-testid="opened-location">
+        {location.pathname + location.search + location.hash}
+      </output>
       <output data-testid="opened-project">
         {location.pathname.startsWith("/projects/")
           ? `${project.projectId}:${project.owner}:${project.canCreateSession}`
@@ -33,6 +37,7 @@ let client: QueryClient;
 afterEach(() => {
   cleanup();
   client?.clear();
+  resetLandingDraft();
   localStorage.clear();
   vi.unstubAllGlobals();
 });
@@ -106,9 +111,10 @@ it("lists the server's shared projects only in the selected owner scope and remo
       else if (url.pathname === `/v1/projects/${other.id}/factory`) {
         status = shared ? 200 : 404;
         body = shared
-          ? { enabled: true, permission_level: 1 }
+          ? { enabled: true, permission_level: 1, stages: { stages: [] } }
           : { error: { message: "Project not found" } };
       } else if (url.pathname === "/v1/user/settings") body = {};
+      else if (url.pathname.endsWith("/tickets/summary")) body = { stages: [] };
       else if (url.pathname === "/v1/hosts") body = { hosts: [] };
       return new Response(JSON.stringify(body), {
         status,
@@ -131,6 +137,9 @@ it("lists the server's shared projects only in the selected owner scope and remo
             <MemoryRouter>
               <Sidebar open onClose={() => {}} />
               <OpenProject />
+              <Routes>
+                <Route path="/projects/:projectName" element={<ProjectHomePage />} />
+              </Routes>
             </MemoryRouter>
           </TooltipProvider>
         </SidebarDataProvider>
@@ -180,6 +189,8 @@ it("lists the server's shared projects only in the selected owner scope and remo
     expect(screen.getByTestId("opened-project")).toHaveTextContent(`${other.id}:false:false`),
   );
   expect(sharedLink).toHaveAttribute("aria-current", "page");
+  expect(await screen.findByTestId("factory-ticket-board")).toBeInTheDocument();
+  expect(screen.queryByTestId("project-floating-composer")).toBeNull();
   openOwners();
   fireEvent.click(screen.getByTestId("session-owner-mine"));
   fireEvent.keyDown(document.activeElement!, { key: "Escape" });
@@ -206,12 +217,30 @@ it("lists the server's shared projects only in the selected owner scope and remo
   );
 });
 
-// A stale name plus an explicit owned ID must never sweep the namesake's sessions.
-it.each(["rename", "delete"] as const)(
+// A stale name plus an owned ID must keep mutations and session defaults away from a namesake.
+it.each(["rename", "delete", "create"] as const)(
   "keeps %s scoped to the owned ID in a stale project URL",
   async (action) => {
-    const current = { id: "a".repeat(32), name: "Current", config: {} };
-    const namesake = { id: "b".repeat(32), name: "Old", config: {} };
+    const current = {
+      id: "a".repeat(32),
+      name: "Current",
+      config: {
+        host_id: "host_current",
+        workspace: "/workspaces/current",
+        agent_id: "agent_current",
+      },
+    };
+    const namesake = {
+      id: "b".repeat(32),
+      name: "Old",
+      config: { host_id: "host_wrong", workspace: "/workspaces/wrong", agent_id: "agent_wrong" },
+    };
+    const info = {
+      ...FALLBACK_SERVER_INFO,
+      factory_available: true,
+      features: { factory: true, quick_pick_palette: true },
+    };
+    let created: Record<string, unknown> | undefined;
     const projects = [current, namesake];
     const sessions = projects.map((project, index) => ({
       id: `session_${index}`,
@@ -234,7 +263,28 @@ it.each(["rename", "delete"] as const)(
         const project = projects.find((p) => url.pathname === `/v1/projects/${p.id}`);
         const session = sessions.find((s) => url.pathname === `/v1/sessions/${s.id}`);
         let body: unknown = { data: [], has_more: false };
-        if (url.pathname === "/v1/sessions/projects") body = projects;
+        if (url.pathname === "/v1/info") body = info;
+        else if (url.pathname === "/v1/hosts")
+          body = {
+            hosts: projects.map((p) => ({
+              host_id: p.config.host_id,
+              name: p.name + " machine",
+              owner: "member@example.test",
+              status: "online",
+            })),
+          };
+        else if (url.pathname === "/v1/agents")
+          body = {
+            data: projects.map((p) => ({
+              id: p.config.agent_id,
+              name: p.name.toLowerCase() + "_helper",
+              harness: null,
+              builtin: true,
+            })),
+            has_more: false,
+          };
+        else if (url.pathname.endsWith("/skills")) body = { skills: [] };
+        else if (url.pathname === "/v1/sessions/projects") body = projects;
         else if (url.pathname === "/v1/me") body = { user_id: "member@example.test" };
         else if (project) {
           if (init?.method === "PATCH") Object.assign(project, JSON.parse(String(init.body)));
@@ -247,9 +297,19 @@ it.each(["rename", "delete"] as const)(
           Object.assign(session, patch, { labels });
           body = session;
         } else if (url.pathname === "/v1/sessions") {
-          const name = url.searchParams.get("project");
-          body = { data: sessions.filter((s) => s.labels.omni_project === name), has_more: false };
-        } else if (url.pathname.endsWith("/factory")) body = { enabled: true, permission_level: 4 };
+          if (init?.method === "POST") {
+            created = JSON.parse(String(init.body));
+            body = { id: "created_session" };
+          } else {
+            const name = url.searchParams.get("project");
+            body = {
+              data: sessions.filter((s) => s.labels.omni_project === name),
+              has_more: false,
+            };
+          }
+        } else if (url.pathname.endsWith("/factory"))
+          body = { enabled: true, permission_level: 4, stages: { stages: [] } };
+        else if (url.pathname.endsWith("/tickets/summary")) body = { stages: [] };
         else if (url.pathname.endsWith("/tickets:delete-all"))
           body = { deleted: 0, removed_rows: 0, remaining: 0 };
         else if (url.pathname === "/v1/user/settings") body = {};
@@ -262,17 +322,80 @@ it.each(["rename", "delete"] as const)(
     client = new QueryClient({ defaultOptions: { queries: { retry: false, gcTime: 0 } } });
     render(
       <QueryClientProvider client={client}>
-        <CapabilitiesProvider
-          info={{ ...FALLBACK_SERVER_INFO, factory_available: true, features: { factory: true } }}
-        >
-          <TooltipProvider>
-            <MemoryRouter initialEntries={[`/projects/Old?projectId=${current.id}`]}>
-              <ProjectHomeTitle projectName="Old" />
-            </MemoryRouter>
-          </TooltipProvider>
+        <CapabilitiesProvider info={info}>
+          <SidebarDataProvider config={sidebarConfig}>
+            <TooltipProvider>
+              <MemoryRouter
+                initialEntries={[`/projects/Old?projectId=${current.id}&filter=open#draft`]}
+              >
+                <Routes>
+                  <Route
+                    path="/projects/:projectName"
+                    element={
+                      <>
+                        <ProjectHomeTitle projectName="Old" />
+                        {action === "create" && (
+                          <>
+                            <Link to="/projects/Current">Name-only project link</Link>
+                            <Link
+                              to={`/projects/Current?projectId=${current.id}&filter=open#draft`}
+                            >
+                              Owned-ID project link
+                            </Link>
+                            <ProjectNewSessionButton projectName="Old" canCreateSession />
+                            <ProjectHomePage />
+                          </>
+                        )}
+                      </>
+                    }
+                  />
+                </Routes>
+                <OpenProject />
+              </MemoryRouter>
+            </TooltipProvider>
+          </SidebarDataProvider>
         </CapabilitiesProvider>
       </QueryClientProvider>,
     );
+    if (action === "create") {
+      await screen.findByTestId("factory-ticket-board");
+      fireEvent.click(await screen.findByRole("button", { name: "New session" }));
+      const composer = await screen.findByTestId("project-floating-composer");
+      expect(
+        await within(composer).findByRole("textbox", { name: "Start a new session in Current" }),
+      ).toBeVisible();
+      await waitFor(() =>
+        expect(within(composer).getByTestId("new-chat-landing-host-chip")).toHaveAccessibleName(
+          /Current machine/,
+        ),
+      );
+      expect(
+        await within(composer).findByTestId("new-chat-landing-workspace-chip"),
+      ).toHaveTextContent("current");
+      expect(
+        await within(composer).findByTestId("new-chat-landing-agent-select"),
+      ).toHaveTextContent("Current_helper");
+      expect(screen.getByTestId("opened-location")).toHaveTextContent(
+        `/projects/Current?projectId=${current.id}&filter=open#draft`,
+      );
+      fireEvent.change(within(composer).getByTestId("new-chat-landing-input"), {
+        target: { value: "Use the selected project's defaults" },
+      });
+      for (const name of ["Name-only project link", "Owned-ID project link"]) {
+        fireEvent.click(screen.getByRole("link", { name }));
+        expect(screen.getByTestId("project-floating-composer")).toBe(composer);
+        expect(within(composer).getByTestId("new-chat-landing-input")).toHaveValue(
+          "Use the selected project's defaults",
+        );
+      }
+      fireEvent.click(within(composer).getByTestId("new-chat-landing-submit"));
+      await waitFor(() =>
+        expect(created).toMatchObject({ project_id: current.id, host_id: current.config.host_id }),
+      );
+      expect(created).not.toHaveProperty("agent_id");
+      expect(created).not.toHaveProperty("workspace");
+      return;
+    }
     fireEvent.pointerDown(await screen.findByTestId("project-home-actions"), {
       button: 0,
       ctrlKey: false,

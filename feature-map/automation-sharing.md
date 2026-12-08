@@ -91,8 +91,9 @@ runs' sessions in their own Omnigent Automation folder.
   details, approvals, unread dots, tasks or pull requests. The owner's host
   reads The owner's host, the Project field is hidden, and Starts from names no
   session.
-- `sidebar-folder`: with Owner → Me selected (alone or with Others), or with
-  Archived enabled, another user's run session shared with the viewer, or a session
+- `sidebar-folder`: with Archived off and Owner → Me selected (alone or with
+  Others), or with Archived on and both owners selected, another user's run
+  session shared with the viewer, or a session
   launched from a run's session tree, sits in the viewer's Omnigent Automation
   folder instead of Shared with me, wherever its owner filed it. Its row stays
   on one line with the people icon owners see on a shared session; hovering it
