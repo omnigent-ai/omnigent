@@ -6,13 +6,9 @@ import { Button } from "@/components/ui/button";
 import { showToast } from "@/components/ui/toast";
 import { useVoiceDictationHotkey, VOICE_DICTATION_KEYS } from "@/hooks/useVoiceDictationHotkey";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { DictationBusyError, DictationProviderError, DictationSession } from "@/lib/dictation";
 import {
-  DictationBusyError,
-  DictationProviderError,
-  DictationSession,
-  type DictationStartOptions,
-} from "@/lib/dictation";
-import {
+  buildDictationStartOptions,
   resolveEffectiveStt,
   useLiveVoiceCapabilities,
   useVoiceInputReady,
@@ -128,7 +124,7 @@ const isPermissionError = (error: unknown): boolean =>
   error instanceof DOMException &&
   (error.name === "NotAllowedError" || error.name === "SecurityError");
 
-const ComposerMicButtonInner = memo(function ComposerMicButton({
+const ComposerMicButtonInner = memo(function ComposerMicButtonContent({
   onTranscript,
   className,
   onInterim,
@@ -174,9 +170,10 @@ const ComposerMicButtonInner = memo(function ComposerMicButton({
     !browserUnavailable &&
     (serverAvailable || explicitServerProvider || (Ctor !== null && !electron) || systemDictation);
   const effectiveLang = effectiveStt.language ?? lang;
-  const selectedProfile = voicePrefs.stt_profile !== "custom" ? voicePrefs.stt_profile : undefined;
-  const effectiveSttRef = useRef({ ...effectiveStt, profile: selectedProfile });
-  effectiveSttRef.current = { ...effectiveStt, profile: selectedProfile };
+  const voicePrefsRef = useRef(voicePrefs);
+  voicePrefsRef.current = voicePrefs;
+  const effectiveSttRef = useRef(effectiveStt);
+  effectiveSttRef.current = effectiveStt;
   // Mirrored into a ref so the mount-time recognition handlers (closed
   // over [Ctor, lang]) see the current probe result.
   const serverAvailableRef = useRef(serverAvailable);
@@ -189,6 +186,9 @@ const ComposerMicButtonInner = memo(function ComposerMicButton({
   const [error, setError] = useState<string | null>(null);
   const recognitionRef = useRef<SpeechRecognitionLike | null>(null);
   const sessionRef = useRef<DictationSession | null>(null);
+  const startAbortRef = useRef<AbortController | null>(null);
+  const mountedRef = useRef(true);
+  const serverErrorReportedRef = useRef(false);
   // Refs so handlers aren't re-attached on every parent re-render.
   const onTranscriptRef = useRef(onTranscript);
   onTranscriptRef.current = onTranscript;
@@ -382,13 +382,19 @@ const ComposerMicButtonInner = memo(function ComposerMicButton({
     };
   }, [Ctor, electron, effectiveLang, reportError]);
 
-  // Auto-stop if the composer goes disabled mid-dictation. Stops the
-  // recognizer; the disabledRef guard in handleResult catches any final
-  // events still queued before the end event fires. A server session is
-  // cancelled outright (no tail flush) — the take is moot once the
-  // composer can't accept text.
+  // Auto-stop if the composer goes disabled mid-dictation or mid-handshake.
+  // Stops the recognizer; the disabledRef guard in handleResult catches any
+  // final events still queued before the end event fires. A server session is
+  // cancelled outright (no tail flush) — the take is moot once the composer
+  // can't accept text.
   useEffect(() => {
-    if (!(disabled && isListening)) return;
+    if (!disabled) return;
+    if (startAbortRef.current) {
+      startAbortRef.current.abort();
+      startAbortRef.current = null;
+      setConnecting(false);
+    }
+    if (!isListening) return;
     if (sessionRef.current) {
       sessionRef.current.cancel();
       sessionRef.current = null;
@@ -405,15 +411,18 @@ const ComposerMicButtonInner = memo(function ComposerMicButton({
     }
   }, [disabled, isListening]);
 
-  // Release the mic if the component unmounts mid-take (e.g. the
-  // new-chat dialog closes while dictating).
-  useEffect(
-    () => () => {
+  // Release the mic and abort any in-flight handshake if the component
+  // unmounts mid-take (including host/account switches via the scope key).
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => {
+      mountedRef.current = false;
+      startAbortRef.current?.abort();
+      startAbortRef.current = null;
       sessionRef.current?.cancel();
       sessionRef.current = null;
-    },
-    [],
-  );
+    };
+  }, []);
 
   // Second getUserMedia stream just for visualization — Web Speech API
   // hides its audio buffer. Chrome batches the permission to one prompt.
@@ -491,43 +500,59 @@ const ComposerMicButtonInner = memo(function ComposerMicButton({
     const session = sessionRef.current;
     if (session) {
       sessionRef.current = null;
-      const tail = (await session.stop()).trim();
-      if (!disabledRef.current) {
-        // A non-empty tail supersedes the pending interim via
-        // onTranscript; an empty one just clears the interim region.
-        if (tail) onTranscriptRef.current(tail);
-        else onInterimRef.current?.("");
+      try {
+        const tail = (await session.stop()).trim();
+        if (!disabledRef.current) {
+          // A non-empty tail supersedes the pending interim via
+          // onTranscript; an empty one just clears the interim region.
+          if (tail) onTranscriptRef.current(tail);
+          else onInterimRef.current?.("");
+        }
+      } catch (stopError) {
+        const pending = interimRef.current.trim();
+        interimRef.current = "";
+        if (pending && !disabledRef.current && !discardingRef.current) {
+          onTranscriptRef.current(pending);
+        } else {
+          onInterimRef.current?.("");
+        }
+        if (
+          !serverErrorReportedRef.current &&
+          !discardingRef.current &&
+          !disabledRef.current &&
+          mountedRef.current
+        ) {
+          const message = stopError instanceof Error ? stopError.message : "";
+          const useDetailedMessage =
+            effectiveSttRef.current.isCloud &&
+            message &&
+            message !== "Dictation connection closed" &&
+            message !== "Dictation cancelled";
+          reportError(useDetailedMessage ? message : "Voice input failed. Please try again.");
+        }
+      } finally {
+        if (mountedRef.current) setIsListening(false);
+        serverBusyRef.current = false;
       }
-      setIsListening(false);
-      serverBusyRef.current = false;
       return;
     }
+    const startController = new AbortController();
+    startAbortRef.current = startController;
     try {
       if (disabledRef.current || voiceScopeKey() !== scope) {
-        serverBusyRef.current = false;
         return;
       }
       const sttSelection = effectiveSttRef.current;
       if (sttSelection.provider !== "auto" && sttSelection.provider !== "browser") {
         if (sttSelection.blockedReason) {
-          serverBusyRef.current = false;
           reportError(sttSelection.blockedReason);
           return;
         }
       }
-      const startOptions: DictationStartOptions | undefined =
-        sttSelection.provider !== "auto" && sttSelection.provider !== "browser"
-          ? {
-              provider: sttSelection.provider,
-              model: sttSelection.model,
-              language: sttSelection.language,
-              profile: sttSelection.profile,
-            }
-          : sttSelection.profile && sttSelection.profile !== "local"
-            ? { profile: sttSelection.profile, provider: sttSelection.provider }
-            : undefined;
+      const startOptions = buildDictationStartOptions(voicePrefsRef.current, sttSelection);
       // Snapshot point: let the parent record the text so Esc can revert to it.
       discardingRef.current = false;
+      serverErrorReportedRef.current = false;
       interimRef.current = "";
       setConnecting(true);
       onVoiceStartRef.current?.();
@@ -549,6 +574,7 @@ const ComposerMicButtonInner = memo(function ComposerMicButton({
             }
           },
           onError: (message) => {
+            serverErrorReportedRef.current = true;
             sessionRef.current = null;
             // Preserve anything spoken but not yet finalized: pin the pending
             // partial as a final rather than blanking it, so a crash mid-take
@@ -568,28 +594,45 @@ const ComposerMicButtonInner = memo(function ComposerMicButton({
             setIsListening(false);
           },
         },
-        undefined,
+        startController.signal,
         startOptions,
       );
+      if (
+        startController.signal.aborted ||
+        !mountedRef.current ||
+        disabledRef.current ||
+        voiceScopeKey() !== scope
+      ) {
+        next.cancel();
+        return;
+      }
       sessionRef.current = next;
       setError(null);
       setIsListening(true);
     } catch (startError) {
-      reportError(
-        startError instanceof DictationBusyError
-          ? "Voice input is busy. Please try again shortly."
-          : isPermissionError(startError)
-            ? "Microphone access denied. Allow access and try again."
-            : startError instanceof DictationProviderError
-              ? startError.message
-              : "Voice input isn't available on this device.",
-      );
-      setIsListening(false);
+      if (
+        startController.signal.aborted ||
+        (startError instanceof DOMException && startError.name === "AbortError")
+      ) {
+        return;
+      }
+      if (mountedRef.current) {
+        reportError(
+          startError instanceof DictationBusyError
+            ? "Voice input is busy. Please try again shortly."
+            : isPermissionError(startError)
+              ? "Microphone access denied. Allow access and try again."
+              : startError instanceof DictationProviderError
+                ? startError.message
+                : "Voice input isn't available on this device.",
+        );
+        setIsListening(false);
+      }
+    } finally {
+      if (startAbortRef.current === startController) startAbortRef.current = null;
+      if (mountedRef.current) setConnecting(false);
+      serverBusyRef.current = false;
     }
-    // Reached only by the start path (the stop branch returns earlier), so this
-    // clears the handshake spinner on both success and failure.
-    setConnecting(false);
-    serverBusyRef.current = false;
   }, [reportError, scope]);
   toggleServerRef.current = toggleServer;
 

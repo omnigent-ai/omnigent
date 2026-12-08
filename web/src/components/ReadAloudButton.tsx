@@ -9,7 +9,7 @@ import {
   startReadAloud,
   stopReadAloud,
   supportsBrowserSpeechSynthesis,
-  useReadAloudState,
+  useMessageReadAloudPhase,
 } from "@/lib/readAloud";
 import {
   resolveEffectiveTts,
@@ -34,18 +34,19 @@ export interface ReadAloudButtonProps {
  */
 export function ReadAloudButton({ messageId, text }: ReadAloudButtonProps) {
   const voicePrefs = useVoicePreferences();
-  const readAloud = useReadAloudState();
+  const phase = useMessageReadAloudPhase(messageId);
   const voiceCaps = useLiveVoiceCapabilities();
   const voiceScope = useVoiceScope();
   useEffect(() => () => stopReadAloud(messageId), [messageId, voiceScope]);
   const selection = resolveEffectiveTts(voicePrefs, voiceCaps);
 
-  const isActive = readAloud.activeId === messageId;
-  const isLoading = isActive && readAloud.phase === "loading";
-  const isReady = isActive && readAloud.phase === "ready";
-  const isPlaying = isActive && readAloud.phase === "playing";
+  const isActive = phase !== "idle";
+  const isLoading = phase === "loading";
+  const isReady = phase === "ready";
+  const isPlaying = phase === "playing";
 
   const canRender =
+    voiceCaps?.enabled !== false &&
     text.trim().length > 0 &&
     (selection.provider !== "browser" || supportsBrowserSpeechSynthesis());
 
@@ -75,12 +76,13 @@ export function ReadAloudButton({ messageId, text }: ReadAloudButtonProps) {
   return (
     <MessageAction
       tooltip={tooltip}
-      label={tooltip}
+      label="Read aloud"
       size="icon-xxs"
       className="[@media(pointer:coarse)]:size-8"
       aria-pressed={isPlaying || isLoading}
+      aria-busy={isLoading}
       data-testid="read-aloud-message"
-      data-read-aloud-state={isActive ? readAloud.phase : "idle"}
+      data-read-aloud-state={phase}
       onClick={() => void handleClick()}
       componentId="chat.message.read_aloud"
     >

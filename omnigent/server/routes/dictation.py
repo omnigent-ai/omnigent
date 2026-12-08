@@ -5,6 +5,10 @@ composer mic button (``designs/server-dictation.md``):
 
 - ``WS /v1/dictation/stream`` — one connection per dictation take.
 
+Availability is advertised as ``dictation_available`` on ``GET /v1/info``
+(the web UI's boot-time capability probe); cloud voice capabilities are
+advertised on ``GET /v1/voice/capabilities``.
+
 Wire protocol on the WebSocket
 ------------------------------
 
@@ -31,10 +35,13 @@ Wire protocol on the WebSocket
 Auth
 ----
 
-The new-chat composer can dictate before a session exists. When an auth
-provider is configured, the caller must authenticate at the WebSocket
-handshake. In single-user/dev mode the handshake can be open. Cloud takes
-also require the caller's saved consent and a server-authorized provider or profile.
+Dictation is not session-scoped — the new-chat composer dictates before
+any session exists — so the check is identity-level only, matching
+``GET /v1/harnesses``: when an auth provider is configured the caller
+must be authenticated (the WebSocket handshake carries identity via the
+ingress/dev proxy exactly like the terminal-attach socket); in
+single-user/dev mode the route is open. Cloud takes also require the
+caller's saved opt-in and a server-authorized provider or profile.
 
 Capacity
 --------
@@ -43,17 +50,6 @@ Decoding is CPU-bound, so concurrent takes are capped (default 2,
 ``OMNIGENT_DICTATION_MAX_STREAMS``). Over-cap connections are accepted
 and immediately closed with code 1013 (try again later) so the client
 can distinguish "busy" from "broken".
-
-Timing
-------
-
-Each take logs one ``dictation_take`` summary: ready latency, audio
-seconds received versus decode seconds (real-time factor), how far
-decode trailed real time when ``stop`` arrived, and the tail flush time.
-The ``relay`` field identifies streams forwarded to a remote worker. For
-relayed takes, decode timings measure relay operations; the worker's own
-``dictation_take`` log carries the actual decode time and real-time factor.
-For startup-preload configuration, see ``designs/server-dictation.md``.
 """
 
 from __future__ import annotations
@@ -64,7 +60,6 @@ import json
 import logging
 import time
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from typing import Any, Final
 
 import anyio
@@ -76,29 +71,30 @@ from omnigent.server.auth import AuthProvider
 from omnigent.server.dictation import (
     ENGINE_REMOTE,
     ENGINE_SHERPA,
-    SAMPLE_RATE,
     DictationEngine,
     DictationStreamHandle,
-    _RemoteStream,
     _selected_engine_name,
-    get_cloud_engine,
     get_engine,
     max_streams,
 )
-from omnigent.server.routes._voice_policy import authorized_cloud_settings, is_single_voice_user
+from omnigent.server.routes._voice_policy import (
+    authorized_cloud_settings,
+    is_single_voice_user,
+    resolve_voice_user_id,
+)
 from omnigent.server.voice import (
     PROVIDER_AUTO,
-    PROVIDER_ELEVENLABS,
-    PROVIDER_OPENAI,
     load_voice_config,
     normalize_keyterms,
     normalize_language,
 )
 from omnigent.server.voice_stt import (
+    MAX_STT_FRAME_BYTES,
     AsyncDictationEngine,
     AsyncDictationStreamHandle,
     STTStreamOptions,
     VoiceProviderError,
+    get_cloud_engine,
 )
 from omnigent.stores.user_settings_store import UserSettingsStore
 
@@ -111,67 +107,6 @@ _WS_CLOSE_INTERNAL_ERROR: Final[int] = 1011
 #: chatty enough for live text without a frame per audio chunk.
 _PARTIAL_INTERVAL_S: Final[float] = 0.15
 _CLOUD_IDLE_TIMEOUT_S: Final[float] = 30.0
-_PCM_BYTES_PER_SECOND: Final[int] = SAMPLE_RATE * 2
-
-
-@dataclass
-class _TakeTiming:
-    """Per-take latency counters, logged once when the take ends."""
-
-    accepted_at: float
-    relay: bool = False
-    provider: str | None = None
-    ready_s: float | None = None
-    first_partial_s: float | None = None
-    audio_bytes: int = 0
-    decode_s: float = 0.0
-    first_audio_at: float | None = None
-    stop_lag_s: float | None = None
-    finish_s: float | None = None
-
-    @property
-    def audio_s(self) -> float:
-        return self.audio_bytes / _PCM_BYTES_PER_SECOND
-
-    def note_stop(self, now: float) -> None:
-        """Record how far decode trailed real-time audio when stop arrived.
-
-        Frames arrive in order, so by the time ``stop`` is read every frame
-        has decoded; positive lag means decode fell behind the speaker.
-        """
-        if self.first_audio_at is not None:
-            self.stop_lag_s = max(0.0, now - self.first_audio_at - self.audio_s)
-
-    def note_first_partial(self, now: float) -> None:
-        """Record latency from first audio to first partial transcript."""
-        if self.first_partial_s is None and self.first_audio_at is not None:
-            self.first_partial_s = max(0.0, now - self.first_audio_at)
-
-    def log(self) -> None:
-        audio_s = self.audio_s
-        rtf = self.decode_s / audio_s if audio_s else None
-        fields: dict[str, Any] = {
-            "relay": self.relay,
-            "ready_s": _round(self.ready_s),
-            "audio_s": round(audio_s, 3),
-            "decode_s": round(self.decode_s, 3),
-            "rtf": _round(rtf),
-            "stop_lag_s": _round(self.stop_lag_s),
-            "finish_s": _round(self.finish_s),
-        }
-        if self.provider:
-            fields["provider"] = self.provider
-        if self.first_partial_s is not None:
-            fields["first_partial_s"] = _round(self.first_partial_s)
-        _logger.info(
-            "dictation take: %s",
-            " ".join(f"{key}={value}" for key, value in fields.items()),
-            extra=debug_event("dictation_take", **fields),
-        )
-
-
-def _round(value: float | None) -> float | None:
-    return None if value is None else round(value, 3)
 
 
 def _resolve_stream_request(
@@ -184,7 +119,7 @@ def _resolve_stream_request(
     worker: bool,
     server_config: Mapping[str, Any] | None,
     cloud_engine_resolver: Callable[[str], AsyncDictationEngine] | None,
-) -> tuple[DictationEngine | AsyncDictationEngine, STTStreamOptions | None, str]:
+) -> tuple[DictationEngine | AsyncDictationEngine, STTStreamOptions | None]:
     """Resolve explicit cloud selections and preserve the configured legacy engine."""
     qp = websocket.query_params
     profile_id = (qp.get("profile") or "").strip()
@@ -211,13 +146,13 @@ def _resolve_stream_request(
 
     if not provider or provider == PROVIDER_AUTO:
         name = _selected_engine_name()
-        if name in {PROVIDER_OPENAI, PROVIDER_ELEVENLABS}:
+        if cfg.is_cloud_provider(name):
             raise VoiceProviderError(
                 "cloud_selection_required", "Select a cloud dictation provider explicitly."
             )
-        return default_resolver(), None, name
+        return default_resolver(), None
 
-    if provider in {PROVIDER_OPENAI, PROVIDER_ELEVENLABS}:
+    if cfg.is_cloud_provider(provider):
         settings = authorized_cloud_settings(
             cfg,
             provider,
@@ -242,13 +177,12 @@ def _resolve_stream_request(
                 enable_logging=role.enable_logging if role else None,
                 turn_detection=role.turn_detection if role else qp.get("turn_detection"),
             ),
-            provider,
         )
 
     if provider == _selected_engine_name():
-        return default_resolver(), None, provider
+        return default_resolver(), None
     if provider in {ENGINE_SHERPA, ENGINE_REMOTE}:
-        return get_engine(provider), None, provider
+        return get_engine(provider), None
 
     raise VoiceProviderError(
         "unsupported_provider", f"Unsupported dictation provider: {provider!r}"
@@ -289,14 +223,15 @@ def create_dictation_router(
     @router.websocket("/dictation/stream")
     async def dictation_stream(websocket: WebSocket) -> None:
         """Transcribe one dictation take (see module docstring)."""
-        user_id = auth_provider.get_user_id(websocket) if auth_provider else None
-        if auth_provider is not None and user_id is None:
+        raw_user_id = auth_provider.get_user_id(websocket) if auth_provider else None
+        if auth_provider is not None and raw_user_id is None:
             raise WebSocketException(
                 code=status.WS_1008_POLICY_VIOLATION,
                 reason="authentication required",
             )
+        user_id = resolve_voice_user_id(auth_provider, raw_user_id)
+        single_user = is_single_voice_user(auth_provider, user_id)
         await websocket.accept()
-        timing = _TakeTiming(accepted_at=time.monotonic())
         _logger.info(
             "dictation stream connected",
             extra=debug_event("dictation_stream", phase="connected"),
@@ -315,18 +250,17 @@ def create_dictation_router(
             sync_handle: DictationStreamHandle | None = None
             async_handle: AsyncDictationStreamHandle | None = None
             try:
-                engine, stream_options, provider_name = await asyncio.to_thread(
+                engine, stream_options = await asyncio.to_thread(
                     _resolve_stream_request,
                     websocket,
                     default_resolver=resolve_engine,
                     worker=worker,
                     user_id=user_id,
-                    single_user=is_single_voice_user(auth_provider, user_id),
+                    single_user=single_user,
                     user_settings_store=user_settings_store,
                     server_config=server_config,
                     cloud_engine_resolver=cloud_engine_resolver,
                 )
-                timing.provider = provider_name
                 if isinstance(engine, AsyncDictationEngine):
                     async_handle = await asyncio.to_thread(
                         engine.create_async_stream, stream_options
@@ -339,7 +273,6 @@ def create_dictation_router(
                         raise
                 else:
                     sync_handle = await asyncio.to_thread(engine.create_stream)
-                    timing.relay = isinstance(sync_handle, _RemoteStream)
             except VoiceProviderError as exc:
                 _logger.warning(
                     "dictation provider unavailable: code=%s",
@@ -372,13 +305,11 @@ def create_dictation_router(
             # disconnect, or a crash mid-send.
             try:
                 await websocket.send_text(json.dumps({"type": "ready"}))
-                timing.ready_s = time.monotonic() - timing.accepted_at
                 if async_handle is not None:
-                    await _pump_async_dictation(websocket, async_handle, timing)
+                    await _pump_async_dictation(websocket, async_handle)
                 elif sync_handle is not None:
-                    await _pump_dictation(websocket, sync_handle, timing)
+                    await _pump_dictation(websocket, sync_handle)
             finally:
-                timing.log()
                 _logger.info(
                     "dictation stream disconnected",
                     extra=debug_event("dictation_stream", phase="disconnected"),
@@ -401,7 +332,6 @@ def create_dictation_router(
 async def _pump_async_dictation(
     websocket: WebSocket,
     handle: AsyncDictationStreamHandle,
-    timing: _TakeTiming,
 ) -> None:
     """Shuttle audio in and asynchronous cloud transcript events out."""
     send_lock = asyncio.Lock()
@@ -426,7 +356,6 @@ async def _pump_async_dictation(
                     last_partial_at = 0.0
                 elif event.kind == "partial":
                     now = time.monotonic()
-                    timing.note_first_partial(now)
                     if event.text != last_partial_sent and (
                         now - last_partial_at >= _PARTIAL_INTERVAL_S or not last_partial_sent
                     ):
@@ -474,14 +403,13 @@ async def _pump_async_dictation(
 
             data = message.get("bytes")
             if data is not None:
-                started = time.monotonic()
-                if timing.first_audio_at is None:
-                    timing.first_audio_at = started - len(data) / _PCM_BYTES_PER_SECOND
+                if len(data) > MAX_STT_FRAME_BYTES:
+                    raise VoiceProviderError(
+                        "frame_too_large", "Audio frame exceeds maximum allowed size."
+                    )
                 if data:
                     deadline = time.monotonic() + _CLOUD_IDLE_TIMEOUT_S
                 await handle.feed_pcm16(data)
-                timing.decode_s += time.monotonic() - started
-                timing.audio_bytes += len(data)
                 continue
 
             text_frame = message.get("text")
@@ -492,8 +420,6 @@ async def _pump_async_dictation(
             except ValueError:
                 continue
             if isinstance(control, dict) and control.get("type") == "stop":
-                started = time.monotonic()
-                timing.note_stop(started)
                 try:
                     tail = await handle.finish()
                 except Exception:
@@ -501,7 +427,6 @@ async def _pump_async_dictation(
                     await emitter
                     raise
                 await emitter
-                timing.finish_s = time.monotonic() - started
                 if not fatal_error and not done_event.is_set():
                     await _send_json({"type": "stopped", "text": tail})
                     await websocket.close()
@@ -530,14 +455,11 @@ async def _pump_async_dictation(
                 await emitter
 
 
-async def _pump_dictation(
-    websocket: WebSocket, handle: DictationStreamHandle, timing: _TakeTiming
-) -> None:
+async def _pump_dictation(websocket: WebSocket, handle: DictationStreamHandle) -> None:
     """Shuttle audio in and transcript events out until stop/disconnect.
 
     :param websocket: The accepted browser-facing WebSocket.
     :param handle: The per-connection recognizer stream.
-    :param timing: The take's latency counters, updated in place.
     """
     last_partial_sent = ""
     last_partial_at = 0.0
@@ -549,12 +471,7 @@ async def _pump_dictation(
 
             data = message.get("bytes")
             if data is not None:
-                started = time.monotonic()
-                if timing.first_audio_at is None:
-                    timing.first_audio_at = started - len(data) / _PCM_BYTES_PER_SECOND
                 update = await asyncio.to_thread(handle.feed_pcm16, data)
-                timing.decode_s += time.monotonic() - started
-                timing.audio_bytes += len(data)
                 if update.finalized:
                     await websocket.send_text(
                         json.dumps({"type": "final", "text": update.finalized})
@@ -581,10 +498,7 @@ async def _pump_dictation(
             except ValueError:
                 continue
             if isinstance(control, dict) and control.get("type") == "stop":
-                started = time.monotonic()
-                timing.note_stop(started)
                 tail = await asyncio.to_thread(handle.finish)
-                timing.finish_s = time.monotonic() - started
                 await websocket.send_text(json.dumps({"type": "stopped", "text": tail}))
                 await websocket.close()
                 return

@@ -18,6 +18,7 @@ import base64
 import contextlib
 import json
 import struct
+import time
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
@@ -53,6 +54,7 @@ from omnigent.server.voice_stt import (
 )
 
 _TTS_READ_TIMEOUT_S = 45.0
+_TTS_TOTAL_TIMEOUT_S = 180.0
 _TTS_CHUNK_BYTES = 16_384
 _MAX_TTS_RESPONSE_BYTES = 20 * 1024 * 1024  # 20 MiB safety ceiling per read-aloud clip
 
@@ -169,17 +171,22 @@ class OpenAITTSEngine:
                 *classify_provider_error(provider=PROVIDER_OPENAI, status_code=status)
             ) from None
 
+        deadline = time.monotonic() + _TTS_TOTAL_TIMEOUT_S
+
         async def receive() -> dict[str, Any]:
             event = json.loads(await ws.recv())
             if not isinstance(event, dict):
                 raise VoiceProviderError("provider_error", "Invalid OpenAI speech event.")
             if event.get("type") == "error":
-                error = event.get("error") or {}
+                raw_error = event.get("error")
+                error = raw_error if isinstance(raw_error, Mapping) else {}
+                raw_code = error.get("code")
+                raw_type = error.get("type")
                 raise VoiceProviderError(
                     *classify_provider_error(
                         provider=PROVIDER_OPENAI,
-                        vendor_code=error.get("code"),
-                        vendor_type=error.get("type"),
+                        vendor_code=str(raw_code) if raw_code is not None else None,
+                        vendor_type=str(raw_type) if raw_type is not None else None,
                     )
                 )
             return event
@@ -187,8 +194,16 @@ class OpenAITTSEngine:
         async def audio_chunks() -> AsyncIterator[bytes]:
             total = 0
             while True:
-                async with asyncio.timeout(_TTS_READ_TIMEOUT_S):
-                    event = await receive()
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise VoiceProviderError(
+                        "timeout", "OpenAI speech synthesis exceeded the total time limit."
+                    )
+                try:
+                    async with asyncio.timeout(min(_TTS_READ_TIMEOUT_S, remaining)):
+                        event = await receive()
+                except TimeoutError:
+                    raise VoiceProviderError("timeout", "OpenAI speech timed out.") from None
                 kind = event.get("type")
                 if kind == "response.output_audio.delta":
                     delta_raw = event.get("delta")
@@ -217,7 +232,7 @@ class OpenAITTSEngine:
             nonlocal closed
             if not closed:
                 closed = True
-                with anyio.CancelScope(shield=True):
+                with anyio.CancelScope(shield=True), contextlib.suppress(Exception):
                     await ws.close()
 
         try:
@@ -389,16 +404,16 @@ async def _open_streaming_http_tts(
         with anyio.CancelScope(shield=True):
             await client.aclose()
         raise
-    except httpx.TimeoutException as exc:
+    except httpx.TimeoutException:
         await client.aclose()
         raise VoiceProviderError(
             "timeout", f"Timed out contacting {provider_id} speech service."
-        ) from exc
-    except Exception as exc:
+        ) from None
+    except Exception:  # noqa: BLE001 - sanitize transport error
         await client.aclose()
         raise VoiceProviderError(
             "connection_failed", f"Could not reach {provider_id} speech service."
-        ) from exc
+        ) from None
 
     if response.status_code >= 400:
         status_code = response.status_code
@@ -453,10 +468,27 @@ async def _open_streaming_http_tts(
         with contextlib.suppress(Exception):
             await client.aclose()
 
+    deadline = time.monotonic() + _TTS_TOTAL_TIMEOUT_S
+
     async def _iter_chunks() -> AsyncIterator[bytes]:
         total = 0
+        chunk_iter = response.aiter_bytes(chunk_size=_TTS_CHUNK_BYTES).__aiter__()
         try:
-            async for chunk in response.aiter_bytes(chunk_size=_TTS_CHUNK_BYTES):
+            while True:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise VoiceProviderError(
+                        "timeout", f"{provider_id} speech synthesis exceeded the total time limit."
+                    )
+                try:
+                    async with asyncio.timeout(min(_TTS_READ_TIMEOUT_S, remaining)):
+                        chunk = await anext(chunk_iter)
+                except StopAsyncIteration:
+                    break
+                except TimeoutError:
+                    raise VoiceProviderError(
+                        "timeout", f"Timed out streaming {provider_id} speech audio."
+                    ) from None
                 if not chunk:
                     continue
                 total += len(chunk)
@@ -540,7 +572,8 @@ def resolve_tts_provider(
         raise VoiceProviderError("voice_disabled", "Voice synthesis is disabled on this server.")
     normalized = provider.strip().lower()
     if normalized == PROVIDER_OPENAI:
-        assert cfg.openai is not None
+        if cfg.openai is None:
+            raise VoiceProviderError("provider_disabled", "OpenAI speech is not configured.")
         reason = cfg.openai.disabled_reason(voice_enabled=cfg.enabled, allow_cloud=cfg.allow_cloud)
         if reason:
             raise VoiceProviderError(
@@ -548,7 +581,8 @@ def resolve_tts_provider(
             )
         return OpenAITTSEngine(cfg.openai)
     if normalized == PROVIDER_ELEVENLABS:
-        assert cfg.elevenlabs is not None
+        if cfg.elevenlabs is None:
+            raise VoiceProviderError("provider_disabled", "ElevenLabs speech is not configured.")
         reason = cfg.elevenlabs.disabled_reason(
             voice_enabled=cfg.enabled, allow_cloud=cfg.allow_cloud
         )

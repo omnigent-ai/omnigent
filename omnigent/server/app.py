@@ -5301,8 +5301,12 @@ def create_app(
         installable_harnesses = (
             sorted(ui_installable_harnesses()) if current_harness_install_enabled else []
         )
-        # Probe the default engine without loading its model during client startup.
-        # The probe stats model files, so a worker thread keeps slow disks off the loop.
+        # dictation_available gates the composer mic button's server
+        # speech-to-text fallback (designs/server-dictation.md). Checks
+        # config presence only (extra installed + models on disk) — no
+        # model is loaded here. The probe looks up the extra's module and
+        # stats the model files on every call, so it runs in a worker thread:
+        # a slow disk must not stall the event loop.
         from omnigent.server.dictation import engine_availability
 
         dictation_available, _ = await asyncio.to_thread(engine_availability)
@@ -5727,7 +5731,6 @@ def create_app(
     app.include_router(
         create_voice_router(
             auth_provider=auth_provider,
-            permission_store=permission_store,
             server_config=resolved_server_config,
             user_settings_store=user_settings_store,
         ),

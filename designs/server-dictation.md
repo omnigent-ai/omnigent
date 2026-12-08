@@ -1,28 +1,41 @@
 # Server-side streaming dictation
 
+> For opt-in cloud transcription providers, read-aloud synthesis, and voice
+> profiles built on this WebSocket protocol, see
+> [Provider-neutral voice interfaces](provider-neutral-voice.md).
+
 ## Problem
 
-Some clients, including Electron, have no working Web Speech recognizer.
-Omnigent can capture audio on the client and transcribe it with
-[sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx) on the server or an
-operator's remote worker. This document covers those engines and automatic
-microphone routing. For opt-in cloud adapters, see
-[provider-neutral voice](provider-neutral-voice.md#existing-seams-and-compatibility).
+The composer mic button (`web/src/components/ComposerMicButton.tsx`) relies on
+the browser Web Speech API. That API is only backed by a real recognizer in
+official Chrome/Safari builds (Google/Apple cloud speech); it is unavailable
+in Electron, Firefox, Chromium, and most self-hosted contexts. Today the
+button renders nothing (or "Dictation unavailable") in those environments —
+`web/electron/README.md` documents the gap and prescribes the fix: capture
+audio in the client and transcribe it on the Omnigent server.
+
+This design adds that path: a streaming speech-to-text WebSocket on the
+server, backed by a local [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx)
+model (CPU, no cloud, no per-request cost), with the mic button falling back
+to it whenever Web Speech is unavailable.
 
 ## Goals
 
 - Dictation works in Electron, Firefox/Chromium, and the iOS/Android wrappers
   (mic permissions are already wired in all three).
-- The Sherpa and remote worker paths keep audio on the operator's infrastructure.
+- Audio never leaves the operator's infrastructure.
 - Live partial transcripts stream into the composer while the user speaks
   (the Web Speech path today only inserts final utterances).
-- Sherpa ships as an optional extra (`omnigent[dictation]`) and loads
-  lazily. If the extra or models are missing, Sherpa is unavailable.
+- Zero new required dependencies: the STT engine ships as an optional extra
+  (`omnigent[dictation]`), imported lazily, mirroring the `s3`/`modal`/
+  `daytona` extras' posture. Servers without the extra (or without models)
+  report `available: false` and the web UI silently keeps its current
+  behavior.
 
 ## Non-goals
 
-- Live voice conversations, wake words and hands-free turn taking.
-- Changing the default on desktop browsers with a working speech backend.
+- Voice *conversations* (TTS replies, wake words, hands-free turn taking).
+- Replacing the Web Speech path where it works today.
 - Terminal REPL dictation (possible follow-up; shares the engine).
 - Speaker diarization, translation, non-English models beyond whatever
   sherpa-onnx model the operator installs.
@@ -38,14 +51,13 @@ transcription API) don't need the native dependency:
 ```python
 class DictationStreamHandle(Protocol):
     def feed_pcm16(self, data: bytes) -> DictationUpdate: ...  # decode a chunk
-    def finish(self) -> str: ...  # flush tail, final text
-    def close(self) -> None: ...  # release (client vanished)
-
+    def finish(self) -> str: ...                              # flush tail, final text
+    def close(self) -> None: ...                              # release (client vanished)
 
 @dataclass(frozen=True)
 class DictationUpdate:
-    partial: str  # current in-progress utterance, display-ready (revisable)
-    finalized: str | None  # utterance completed by endpointing, if any
+    partial: str          # current in-progress utterance, display-ready (revisable)
+    finalized: str | None # utterance completed by endpointing, if any
 ```
 
 Emitted text is **display-ready** — an engine that needs punctuation/casing
@@ -53,7 +65,7 @@ applies it internally before returning, so the route and protocol stay
 engine-agnostic. Most modern models (Whisper, Parakeet) punctuate
 themselves; sherpa is the exception (see below).
 
-**Engine registry.** The server selects its default synchronous engine via
+**Engine registry.** Engines are registered by name and selected via
 `OMNIGENT_DICTATION_ENGINE`:
 
 ```python
@@ -61,7 +73,7 @@ register_engine("sherpa", lambda: SherpaDictationEngine(...), available=_sherpa_
 register_engine("fake", FakeDictationEngine)
 ```
 
-Adding a synchronous engine is one `register_engine`
+Adding an engine (Whisper, Parakeet, a hosted API) is one `register_engine`
 call with a factory and an optional availability probe — no edits to
 `get_engine` or `engine_availability`. Third-party engines register
 themselves on import. The default (unset env var) is `sherpa`.
@@ -72,7 +84,7 @@ shared across connections — the ~650 MB weights load once — plus one
 recognizer *stream* per WebSocket. Endpointing folds completed utterances
 into `finalized` and resets the stream, exactly the loop proven in pi-voice.
 An optional `OnlinePunctuation` model re-punctuates partials/finals
-(lowercase + strip punctuation before re-adding) so the live
+(lowercase + strip punctuation before re-adding, throttled) so the live
 preview reads like a sentence. This punctuation is **internal** to the
 sherpa engine — the raw transducer emits lowercase, unpunctuated text, so
 the streams beautify before returning; it is not part of the protocol.
@@ -89,17 +101,8 @@ connections (default 2, `OMNIGENT_DICTATION_MAX_STREAMS`).
 | `OMNIGENT_DICTATION_MODEL_DIR` | `~/.omnigent/models/dictation/asr` | dir containing `encoder*.onnx`, `decoder*.onnx`, `joiner*.onnx`, `tokens.txt` |
 | `OMNIGENT_DICTATION_PUNCT_DIR` | `~/.omnigent/models/dictation/punct` | optional online-punctuation model dir (`model*.onnx` + `bpe.vocab`) |
 | `OMNIGENT_DICTATION_MAX_STREAMS` | `2` | concurrent dictation WebSockets |
-| `OMNIGENT_DICTATION_THREADS` | `4` | Positive integer ASR decode-thread count for the sherpa engine; invalid or non-positive values use the default |
-| `OMNIGENT_DICTATION_PRELOAD` | unset | Only `1` enables background engine loading when the server or worker builds its router; other values leave loading until the first take |
 | `OMNIGENT_DICTATION_ENGINE` | unset (`sherpa`) | engine to use by registered name (`sherpa`, `remote`, `fake`) |
 | `OMNIGENT_DICTATION_REMOTE_URL` | unset | worker stream URL for the `remote` engine, e.g. `ws://venus:8100/v1/dictation/stream` |
-
-Preloading avoids first-take model loading only if it finishes before the take
-starts. A take waits for a load still in progress. Unavailable engines skip
-preloading; a failed preload logs a warning and the first take retries loading.
-
-For model-load and per-take timing logs, see the engine implementation and the
-Timing section in the [route module](../omnigent/server/routes/dictation.py).
 
 `scripts/fetch-dictation-models.sh` downloads a known-good pair (streaming
 Nemotron 0.6 B int8 + English online punctuation, both Apache-2.0 upstream)
@@ -165,9 +168,6 @@ omnigent server ...
 to the route, protocol, or selection logic). `_RemoteStream` bridges the
 worker's async push events into the synchronous handle interface via a daemon
 reader thread, and `close()` releases the worker's capacity slot promptly.
-On stop, `finish()` returns any completed utterances not yet delivered by
-`feed_pcm16()`, followed by the worker's tail, and clears that text. The route
-forwards the remaining text in its `stopped` event.
 Fallback is per take: if the worker is unreachable and local models are
 installed, a lazily-built local sherpa engine serves the take instead (its
 weights cost no RAM until the worker actually goes down); each new take
@@ -180,11 +180,35 @@ as the worker finishes loading its model.
 
 ### Routes — `omnigent/server/routes/dictation.py`
 
-`WS /v1/dictation/stream` serves one take per connection, including takes
-from a new-chat composer before a session exists. The
-[route module](../omnigent/server/routes/dictation.py) defines the wire
-protocol and handshake. The standalone worker serves only its configured
-engine. The main server also accepts explicit provider and profile selections.
+`create_dictation_router(*, auth_provider=None, engine_provider=None)`,
+registered in `create_app` under `/v1` like every other router. Dictation is
+not session-scoped (the new-chat composer has no session yet), so auth is
+identity-level only: authenticated user required when an auth provider is
+configured, open in single-user/dev mode — the same posture as
+`GET /v1/harnesses`.
+
+Availability rides the existing boot-time capability probe —
+`dictation_available` on **`GET /v1/info`** — rather than a dedicated
+endpoint; the UI needs one boolean, once per page load.
+
+- **`WS /v1/dictation/stream`** — wire protocol (documented in the module
+  docstring, mirroring `terminal_attach.py`):
+  - **Client → server, binary frames**: raw 16 kHz mono s16le PCM.
+  - **Client → server, text frames**: JSON control messages.
+    `{"type": "stop"}` requests a flush; unknown shapes are ignored for
+    forward compatibility.
+  - **Server → client, text frames**: JSON events.
+    - `{"type": "ready"}` — sent once after accept; the client may start
+      streaming audio.
+    - `{"type": "partial", "text": ...}` — revisable in-progress utterance,
+      throttled to ~6 Hz.
+    - `{"type": "final", "text": ...}` — an utterance completed by
+      endpointing; the client appends it and clears the partial region.
+    - `{"type": "stopped", "text": ...}` — response to `stop`: the flushed
+      tail utterance (possibly empty). The server closes after sending it.
+    - `{"type": "error", "message": ...}` — fatal; server closes.
+
+The route holds no session state; a connection is one dictation take.
 
 ## Web
 
@@ -199,53 +223,31 @@ terminal-attach and session-updates sockets ride, so embed hosts and the
 Vite dev proxy keep working). Callbacks: `onPartial`, `onFinal`, `onError`;
 `stop()` sends `{"type":"stop"}`, resolves with the flushed tail, and
 releases the mic tracks and audio context.
-`start(events, signal, options)` accepts an optional `AbortSignal` for pending
-startup and options for the selected server provider or profile.
-Aborting releases acquired capture resources; a pending microphone permission
-request is cleaned up when it resolves. After startup resolves, use `stop()`
-or `cancel()` on the session.
+
+Availability comes from the existing `/v1/info` capability context
+(`useServerInfo().dictation_available`) — no extra request.
 
 ### Mic button — `ComposerMicButton.tsx`
 
-With automatic dictation, `dictation_available` on `GET /v1/info` reports
-whether the default server engine is available. When it is, Electron, iOS and
-touch-primary devices (`(pointer: coarse)`) skip Web Speech and go to the
-server directly. Electron's constructor has no backend, and the mobile
-engines can return final phrases without partials or punctuation. When the
-default server engine is unavailable, the mobile client can use Web Speech.
-Electron on a Mac can start macOS Dictation in the focused composer. Other
-Electron platforms hide the automatic mic when the server cannot transcribe.
-
-Other desktop browsers try Web Speech when its constructor exists. If the
-speech backend fails with `network` or `service-not-allowed`, the button
-retries with server dictation for that take. Microphone permission denial
-does not trigger fallback. The next take tries Web Speech again. Browsers
-without a speech constructor use the server directly when available.
-
-An explicit dictation selection bypasses automatic routing. Browser requires
-a working browser recognizer. A selected server provider must be available
-in the voice capabilities. If the selection is blocked, the client reports
-the problem before requesting microphone access.
+Mode selection: **Web Speech when the browser has a working one, server
+dictation otherwise** — no behavior change for Chrome/Safari users;
+Electron, Firefox, and Chromium gain a working button. "Working" cannot be
+detected statically: Electron and plain Chromium expose the
+`SpeechRecognition` constructor but its cloud backend rejects them at
+runtime with a `network` error. So Web Speech stays primary whenever the
+constructor exists, and a take that dies with `network` falls back to the
+server **for that take** (retried immediately, so the user's click still
+lands); the next take tries Web Speech again, so a transient blip in real
+Chrome never permanently downgrades the page. With no constructor at all
+(Firefox), takes go to the server directly.
 
 New optional prop `onInterim?: (text: string) => void`. In server mode the
 button emits `onInterim` for partial frames and the existing
-`onTranscript` for finals. The composers (`ChatPage`, `NewChatDialog`,
-`SideChatPane`) share a small hook, `useDictationInsert`, that appends
-finals and maintains a replaceable interim region in the textarea value, so
-text forms live while speaking. `readDraft()` returns that text in the same
-turn, before React re-renders, so a send can include the tail.
-
-The user controls are documented in the [composer feature map](../feature-map/composer.md#sub-features).
-`ChatPage`, `NewChatDialog`, and `SideChatPane` call `sendTake()` before direct
-submission. A true return value transfers submission to `onVoiceSend` after
-the tail is inserted. A send requested during a pending keep-text stop uses
-that same stop; repeated requests do not create another send. A take still
-starting returns false so the caller submits directly.
-If a server stop returns no tail, the button finalizes the pending partial.
-Other accepted sends end the take through `endTake()` without flushing a
-trailing utterance. Late recognizer results after send are dropped.
-Send, disabling the mic, or unmounting cancels pending server startup.
-Unmounting also suppresses delivery from an in-flight stop.
+`onTranscript` for finals. Both composers (`ChatPage`, `NewChatDialog`)
+share a small hook, `useDictationInsert(setValue)`, that appends finals and
+maintains a replaceable trailing interim region in the textarea value, so
+text forms live while speaking. When `onInterim` is absent (Web Speech
+mode), behavior is exactly today's.
 
 ## Testing
 
@@ -268,7 +270,10 @@ Unmounting also suppresses delivery from an in-flight stop.
 
 ## Rollout / compatibility
 
-Clients that omit provider and profile use the configured synchronous engine.
-When an older server returns 404 for both voice settings and capabilities,
-the new client uses automatic dictation. A failed request on initial load
-keeps dictation unavailable until the client can confirm the settings.
+- No schema changes, no migrations, no new required deps.
+- Servers without the extra: `/v1/info` reports `dictation_available: false`;
+  the web UI behaves exactly as today.
+- Old web clients against new servers: unaffected (new route + one new
+  `/v1/info` field only).
+- New web clients against old servers: `/v1/info` lacks the field → treated
+  as unavailable → today's behavior.

@@ -1,5 +1,6 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as HostModule from "@/lib/host";
 import { SettingsVoiceSection } from "./SettingsVoiceSection";
@@ -389,5 +390,158 @@ describe("SettingsVoiceSection", () => {
         "Unavailable",
       );
     });
+  });
+
+  it("distinguishes unsupported 404 servers from local-only policy", async () => {
+    mocks.hostFetch.mockResolvedValue({ ok: false, status: 404 });
+
+    render(
+      <MemoryRouter initialEntries={["/settings/voice"]}>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+
+    expect(await screen.findByTestId("voice-config-unsupported")).toHaveTextContent(
+      "does not support server-managed voice settings",
+    );
+    expect(screen.queryByTestId("voice-local-only-policy-notice")).toBeNull();
+    expect(screen.queryByTestId("voice-config-error")).toBeNull();
+  });
+
+  it("shows a retryable error banner on transient 5xx load failures and recovers on Retry", async () => {
+    let fail = true;
+    mocks.hostFetch.mockImplementation(async (path: string) => {
+      if (fail) return { ok: false, status: 503 };
+      if (path === "/v1/voice/capabilities") {
+        return { ok: true, json: async () => mocks.serverInfo.voice };
+      }
+      return { ok: true, json: async () => DEFAULT_VOICE_PREFERENCES };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/settings/voice"]}>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+
+    const errorBanner = await screen.findByTestId("voice-config-error");
+    expect(errorBanner).toHaveAttribute("role", "alert");
+    expect(screen.queryByTestId("voice-local-only-policy-notice")).toBeNull();
+
+    fail = false;
+    fireEvent.click(screen.getByTestId("voice-config-retry"));
+
+    expect(await screen.findByTestId("voice-provider-status-openai")).toHaveTextContent("Ready");
+    expect(screen.queryByTestId("voice-config-error")).toBeNull();
+  });
+
+  it("renders accessible labels, partial role unavailability reasons, and invalid custom ID feedback", async () => {
+    const caps = {
+      ...mocks.serverInfo.voice,
+      profiles: [
+        ...mocks.serverInfo.voice.profiles,
+        {
+          id: "studio",
+          label: "Studio Cloud",
+          transcription: { provider: "openai" },
+          synthesis: { provider: "openai" },
+        },
+      ],
+      transcription_providers: mocks.serverInfo.voice.transcription_providers.map((p) =>
+        p.id === "openai"
+          ? {
+              ...p,
+              available: false,
+              unavailable_reason: "provider_disabled",
+              allows_custom_models: true,
+            }
+          : p,
+      ),
+      synthesis_providers: mocks.serverInfo.voice.synthesis_providers.map((p) =>
+        p.id === "openai" ? { ...p, allows_custom_models: true, allows_custom_voices: true } : p,
+      ),
+    };
+    const settings = {
+      ...DEFAULT_VOICE_PREFERENCES,
+      stt_profile: "custom",
+      stt_provider: "openai",
+      stt_model: "custom-model-1",
+    };
+    mocks.hostFetch.mockImplementation(async (path: string) => {
+      if (path === "/v1/voice/capabilities") return Response.json(caps);
+      return Response.json(settings);
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/settings/voice"]}>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+
+    // Partial unavailability: OpenAI synthesis is ready, dictation is unavailable with explicit reason.
+    const openaiCard = await screen.findByTestId("voice-provider-status-openai");
+    expect(openaiCard).toHaveTextContent("Ready");
+    expect(openaiCard).toHaveTextContent(
+      "Dictation unavailable: This voice provider is disabled on the server.",
+    );
+
+    // Profile select has an accessible label.
+    expect(screen.getByTestId("voice-profile-select")).toHaveAttribute(
+      "aria-label",
+      "Server voice profile",
+    );
+
+    // API key input uses descriptor label in aria-label.
+    fireEvent.click(screen.getByTestId("voice-api-key-configure-elevenlabs"));
+    expect(screen.getByTestId("voice-api-key-input-elevenlabs")).toHaveAttribute(
+      "aria-label",
+      "ElevenLabs Scribe Realtime API key",
+    );
+
+    // Custom model input has aria-label and shows inline validation error for invalid IDs.
+    const customInput = screen.getByTestId("voice-stt-model-custom-input");
+    expect(customInput).toHaveAttribute("aria-label", "Custom dictation model ID");
+    fireEvent.change(customInput, { target: { value: "bad model id!" } });
+    fireEvent.blur(customInput);
+    const errorAlert = await screen.findByTestId("voice-stt-model-custom-input-error");
+    expect(errorAlert).toHaveAttribute("role", "alert");
+    expect(customInput).toHaveAttribute("aria-invalid", "true");
+  });
+
+  it("does not show a spurious load error toast when clicking Refresh while a save is in flight", async () => {
+    const toastErrorSpy = vi.spyOn(toast, "error");
+    let finishSave!: (res: Response) => void;
+    const settings = {
+      ...DEFAULT_VOICE_PREFERENCES,
+      stt_profile: "custom",
+      stt_provider: "openai",
+    };
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/capabilities") {
+        return { ok: true, json: async () => mocks.serverInfo.voice };
+      }
+      if (path === "/v1/settings/voice" && init?.method === "PUT") {
+        return new Promise((resolve) => {
+          finishSave = resolve;
+        });
+      }
+      return { ok: true, json: async () => settings };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/settings/voice"]}>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+
+    await screen.findByTestId("voice-provider-status-openai");
+    fireEvent.click(screen.getByTestId("voice-cloud-opt-in-switch"));
+    fireEvent.click(screen.getByTestId("voice-refresh-capabilities"));
+
+    await waitFor(() => expect(screen.getByTestId("voice-refresh-capabilities")).toBeEnabled());
+    expect(toastErrorSpy).not.toHaveBeenCalledWith("Could not load voice settings.");
+
+    finishSave(Response.json({ ...settings, cloud_opt_in: true }));
+    toastErrorSpy.mockRestore();
   });
 });
