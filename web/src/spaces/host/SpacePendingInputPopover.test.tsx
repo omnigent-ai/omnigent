@@ -99,7 +99,7 @@ function ToggledPopover({
   const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return (
     <QueryClientProvider client={queryClient}>
-      <div ref={areaRef}>
+      <div ref={areaRef} tabIndex={-1} data-testid="space-frame-host">
         <iframe data-testid="space-frame" title="space" sandbox="allow-scripts" />
         {open && (
           <SpacePendingInputPopover
@@ -452,23 +452,27 @@ describe("SpacePendingInputPopover", () => {
     expect(onClose.mock.calls).toEqual([[true], [true], [false]]);
   });
 
-  it("hands focus to the space's frame when an answer removes it while focus is inside it", () => {
+  it("hands focus to the space container when an answer removes it while focus is inside it", () => {
     const onClose = vi.fn();
     const { rerender } = render(<ToggledPopover open onClose={onClose} />);
+    const frameHost = screen.getByTestId("space-frame-host");
     const frame = screen.getByTestId("space-frame") as HTMLIFrameElement;
-    const focusSpy = vi.spyOn(frame, "focus");
+    const hostFocusSpy = vi.spyOn(frameHost, "focus");
+    const frameFocusSpy = vi.spyOn(frame, "focus");
 
-    // The popover takes focus on mount; removing it (as an answer does) must not strand that focus.
+    // The popover takes focus on mount; removing it (as an answer does) moves focus to the
+    // space's container, not the iframe, so Tab enters the space without granting a gesture.
     rerender(<ToggledPopover open={false} onClose={onClose} />);
 
-    expect(focusSpy).toHaveBeenCalledTimes(1);
+    expect(hostFocusSpy).toHaveBeenCalledTimes(1);
+    expect(frameFocusSpy).not.toHaveBeenCalled();
   });
 
   it("leaves focus where a click outside put it when the popover is removed", () => {
     const onClose = vi.fn();
     const { rerender, unmount } = render(<ToggledPopover open onClose={onClose} />);
-    const frame = screen.getByTestId("space-frame") as HTMLIFrameElement;
-    const focusSpy = vi.spyOn(frame, "focus");
+    const frameHost = screen.getByTestId("space-frame-host");
+    const focusSpy = vi.spyOn(frameHost, "focus");
     const elsewhere = document.createElement("input");
     document.body.append(elsewhere);
     act(() => elsewhere.focus());
@@ -485,8 +489,8 @@ describe("SpacePendingInputPopover", () => {
     // then moves focus to an outside control without a pointerdown, unmount must not steal it.
     const onClose2 = vi.fn();
     const view2 = render(<ToggledPopover open onClose={onClose2} />);
-    const frame2 = view2.getByTestId("space-frame") as HTMLIFrameElement;
-    const focusSpy2 = vi.spyOn(frame2, "focus");
+    const frameHost2 = view2.getByTestId("space-frame-host");
+    const focusSpy2 = vi.spyOn(frameHost2, "focus");
     const closeBtn = view2.getByRole("button", { name: "Close" });
     act(() => closeBtn.focus());
     // Removing the focused child drops focus to document.body without an outside-node blur.

@@ -1224,22 +1224,6 @@ describe("startSpaceBridge", () => {
         expect.any(AbortSignal),
       );
       bridge.pendingInputClosed("t1", true);
-      expect(events(port, "sessions.pendingInputClosed")).toEqual([
-        { v: 1, kind: "event", event: "sessions.pendingInputClosed", token: "t1", answered: true },
-      ]);
-    });
-
-    it("asks the frame to return focus only when the viewer's focus was in the answer UI", async () => {
-      const pendingInput = host();
-      const { port, bridge } = start({ context: READ_CONTEXT, pendingInput });
-      const rect = { x: 10, y: 20, width: 80, height: 24 };
-
-      port.fromFrame(request("r1", "sessions.v1.showPendingInput", { sessionId: "s1", rect }));
-      await waitFor(() =>
-        expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { token: "t1" } }),
-      );
-
-      bridge.pendingInputClosed("t1", true);
       bridge.returnPendingInputFocus("t1");
       expect(events(port, "sessions.pendingInputClosed")).toEqual([
         { v: 1, kind: "event", event: "sessions.pendingInputClosed", token: "t1", answered: true },

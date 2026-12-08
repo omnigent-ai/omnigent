@@ -5,7 +5,6 @@ import {
   useMemo,
   useRef,
   useState,
-  type MutableRefObject,
   type RefObject,
 } from "react";
 
@@ -794,8 +793,6 @@ export function SpaceFrame({
 
   const [shownPendingInput, setShownPendingInput] = useState<ShownPendingInput | null>(null);
   const shownPendingInputRef = useRef<ShownPendingInput | null>(null);
-  // Whether keyboard focus is inside the answer UI, kept current by the popover.
-  const pendingInputFocusWithinRef = useRef(false);
   // `returnFocus` asks the space to focus the element that opened the answer UI again.
   const closePendingInput = useCallback(
     (returnFocus = false) => {
@@ -862,7 +859,7 @@ export function SpaceFrame({
     sessionState(shownPendingInput.sessionId, { confirmed: true }) === "waiting";
   useEffect(() => {
     if (shownPendingInput !== null && !shownSessionWaits) {
-      closePendingInput(pendingInputFocusWithinRef.current);
+      closePendingInput(false);
     }
   }, [closePendingInput, shownPendingInput, shownSessionWaits]);
 
@@ -1154,7 +1151,6 @@ export function SpaceFrame({
           failed={pendingApprovals.failed}
           snapshotVersionKey={snapshotVersionKey}
           areaRef={frameHostRef}
-          focusWithinRef={pendingInputFocusWithinRef}
           onClose={closePendingInput}
         />
       )}
@@ -1315,7 +1311,6 @@ function ShownPendingInputPopover({
   failed,
   snapshotVersionKey,
   areaRef,
-  focusWithinRef,
   onClose,
 }: {
   spaceName: string;
@@ -1327,7 +1322,6 @@ function ShownPendingInputPopover({
   failed: readonly string[];
   snapshotVersionKey: string;
   areaRef: RefObject<HTMLElement | null>;
-  focusWithinRef: MutableRefObject<boolean>;
   onClose: (returnFocus: boolean) => void;
 }) {
   // A child session is titled by the row that mirrors its prompts.
@@ -1344,7 +1338,6 @@ function ShownPendingInputPopover({
       snapshotVersionKey={snapshotVersionKey}
       anchor={shown.rect}
       areaRef={areaRef}
-      focusWithinRef={focusWithinRef}
       onClose={onClose}
     />
   );

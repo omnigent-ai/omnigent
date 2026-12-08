@@ -438,23 +438,9 @@ describe("InboxPage approval items", () => {
     await waitFor(() => expect(item).toHaveAttribute("data-expanded", "false"));
     expect(screen.queryByTestId("approval-card")).not.toBeInTheDocument();
     // The collapsed row previews the same gating message with its bold tool
-    // name, not the raw `**Bash**` markers.
+    // name, not the raw `**Bash**` markers, and keeps preview and time in its accessible name.
     expect(within(toggle).getByText("Bash", { selector: "strong" })).toBeInTheDocument();
     expect(toggle.textContent).not.toContain("**");
-  });
-
-  it("names a collapsed row by its visible text, not a label that drops the preview", async () => {
-    const row = conversation({ id: "sess_1" });
-    vi.mocked(conversationsHook.useConversations).mockReturnValue(conversationsStub([row]));
-    vi.mocked(sessionsApi.getSession).mockResolvedValue({
-      pendingElicitations: [rawElicitation("eli_1", "Claude wants to call **Bash**")],
-    } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
-    renderPage();
-
-    const item = await screen.findByTestId("inbox-item");
-    const toggle = within(item).getByRole("button", { name: /My Session/ });
-    fireEvent.click(toggle);
-    await waitFor(() => expect(item).toHaveAttribute("data-expanded", "false"));
     expect(toggle).toHaveAccessibleName(expect.stringContaining("wants to call Bash"));
     const timeText = toggle.querySelector(".min-w-8")?.textContent ?? "";
     expect(timeText).not.toBe("");

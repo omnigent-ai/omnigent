@@ -4,7 +4,6 @@ import {
   useLayoutEffect,
   useRef,
   useState,
-  type MutableRefObject,
   type MouseEvent,
   type PointerEvent as ReactPointerEvent,
   type RefObject,
@@ -55,7 +54,6 @@ export function SpacePendingInputPopover({
   snapshotVersionKey,
   anchor,
   areaRef,
-  focusWithinRef,
   onClose,
 }: {
   /** The space that asked, named first so the viewer knows what needs them. */
@@ -72,16 +70,10 @@ export function SpacePendingInputPopover({
   anchor: SpaceSelectionRect;
   /** The space's area, which the popover stays inside. */
   areaRef: RefObject<HTMLElement | null>;
-  /**
-   * Whether keyboard focus is inside the popover. Kept current here so the owner can ask the space
-   * to take focus back when an answer closes the popover.
-   */
-  focusWithinRef?: MutableRefObject<boolean>;
   /** Closes the popover; `returnFocus` says whether focus should go back to the space's element. */
   onClose: (returnFocus: boolean) => void;
 }) {
-  const localFocusWithinRef = useRef(false);
-  const holdsFocusRef = focusWithinRef ?? localFocusWithinRef;
+  const holdsFocusRef = useRef(false);
   const isMobile = useIsMobileViewport();
   // On iOS the docked keyboard covers the sheet's bottom, so the sheet sits above it.
   const keyboardInset = useIOSNativeKeyboardInset(isMobile);
@@ -139,8 +131,8 @@ export function SpacePendingInputPopover({
     };
   }, [holdsFocusRef]);
 
-  // Focus inside the popover is lost when it unmounts (an answer removes it too). Hand it to the
-  // space's frame, which then returns focus to the element that opened the popover.
+  // Focus inside the popover is lost when an answer removes it. Place it on the space's frame
+  // container (not the iframe itself) so Tab enters the space without granting gesture eligibility.
   useEffect(
     () => () => {
       const active = document.activeElement;
@@ -151,7 +143,7 @@ export function SpacePendingInputPopover({
           active === document.documentElement ||
           frameRef.current?.contains(active) === true);
       if (stillOwnsFocus) {
-        areaRef.current?.querySelector("iframe")?.focus({ preventScroll: true });
+        areaRef.current?.focus({ preventScroll: true });
       }
     },
     [areaRef, holdsFocusRef],

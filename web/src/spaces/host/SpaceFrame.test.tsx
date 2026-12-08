@@ -1184,7 +1184,10 @@ describe("SpaceFrame", () => {
           expect.objectContaining({ token, answered: true }),
         ]);
       });
-      expect(eventsOf("sessions.pendingInputClosed")[0]).not.toHaveProperty("returnFocus");
+      await new Promise((resolve) => {
+        setTimeout(resolve, 150);
+      });
+      expect(eventsOf("sessions.pendingInputFocus")).toEqual([]);
       expect(document.activeElement).toBe(elsewhere);
       elsewhere.remove();
     });

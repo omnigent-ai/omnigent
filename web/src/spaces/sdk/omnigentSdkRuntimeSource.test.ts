@@ -2174,13 +2174,28 @@ describe("omnigent SDK pending input", () => {
       expect(other.focus).not.toHaveBeenCalled();
     });
 
-    it("does not move focus when the client is disposed", async () => {
+    it("ignores a stale focus restoration event delivered after the client is disposed", async () => {
       const trigger = focusableTrigger();
-      const { client, shown } = await showFrom(trigger);
+      const { hostPort, client, shown } = await showFrom(trigger);
 
-      client.dispose();
-
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
       await expect(shown).resolves.toEqual({ answered: false });
+      client.dispose();
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
       expect(trigger.focus).not.toHaveBeenCalled();
     });
   });
