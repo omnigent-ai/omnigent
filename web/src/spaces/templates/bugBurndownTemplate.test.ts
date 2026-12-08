@@ -93,11 +93,14 @@ function startPage({
   const requests: { action: string; params: Record<string, unknown>; writesBefore: number }[] = [];
   const requestOptions: ({ idempotencyKey?: string } | undefined)[] = [];
   /** Omnigent's report of the sessions waiting for the viewer, and each Answer it was asked for. */
+  let lastReportedWaiting = new Set<string>();
   const pendingInput = {
     listener: null as ((items: { sessionId: string }[]) => void) | null,
     shown: [] as { sessionId: string; anchor: Element }[],
-    report: (sessionIds: string[]) =>
-      pendingInput.listener?.(sessionIds.map((sessionId) => ({ sessionId }))),
+    report: (sessionIds: string[]) => {
+      lastReportedWaiting = new Set(sessionIds);
+      pendingInput.listener?.(sessionIds.map((sessionId) => ({ sessionId })));
+    },
   };
   const client = {
     context: { app: { id: "app1" }, viewer: { displayName: "Example viewer" }, preview },
@@ -107,6 +110,11 @@ function startPage({
     navigation: { openSession: () => Promise.resolve() },
     sessions: {
       canList: true,
+      list: () =>
+        Promise.resolve({
+          items: [{ id: "w1", needsInput: lastReportedWaiting.has("w1") }],
+          nextCursor: null,
+        }),
       onPendingInputChange: (listener: (items: { sessionId: string }[]) => void) => {
         pendingInput.listener = listener;
         return () => undefined;

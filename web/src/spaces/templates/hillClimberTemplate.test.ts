@@ -102,8 +102,8 @@ function startClimber({
   fastWalks?: boolean;
   htmlOverride?: string;
   loseDeleteReceipt?: boolean;
-  /** Session IDs returned by sessions.list (the viewer's loaded window). */
-  listedSessions?: string[];
+  /** Session entries returned by sessions.list (strings default to needsInput: false). */
+  listedSessions?: (string | { id: string; needsInput: boolean })[];
   createHook?: (
     name: string,
     value: unknown,
@@ -209,7 +209,12 @@ function startClimber({
     sessions: {
       canList: true,
       list: () =>
-        Promise.resolve({ items: listedSessions.map((id) => ({ id })), nextCursor: null }),
+        Promise.resolve({
+          items: listedSessions.map((entry) =>
+            typeof entry === "string" ? { id: entry, needsInput: false } : entry,
+          ),
+          nextCursor: null,
+        }),
       onPendingInputChange: (
         listener: (items: { sessionId: string }[]) => void,
         onError: (error: Error) => void,
@@ -2122,25 +2127,41 @@ describe("hill climber template", () => {
     pendingInput.report([]);
     await waitFor(() => expect(document.body.textContent).not.toContain("Waiting on you (1)"));
     expect(button("Answer")).toBeUndefined();
+    // Never observed waiting in the session, so it does not claim to have been answered.
+    expect(document.body.textContent).not.toContain("Answered · the agent is continuing");
   });
 
-  it("keeps a waiting task visible when its session is outside the loaded session window", async () => {
-    const { load, pendingInput, ready } = startClimber({ listedSessions: ["other-session"] });
+  it("keeps a waiting task visible when its session is outside the sidebar window (unlisted or needsInput in sessions.list)", async () => {
+    const { load, pendingInput, ready } = startClimber({
+      listedSessions: [{ id: "ranked-40", needsInput: true }],
+    });
     await waitFor(() => expect(ready()).toBe(true));
     await load({
       climbs: { c1: CLIMBING },
-      tasks: { t1: { ...WAITING_TASK, status: "needs_input", session_id: "unloaded-session" } },
+      tasks: {
+        t1: { ...WAITING_TASK, status: "needs_input", session_id: "unloaded-session" },
+        t2: {
+          ...WAITING_TASK,
+          title: "Unpinned worker task",
+          status: "needs_input",
+          session_id: "ranked-40",
+        },
+      },
     });
     await waitFor(() => expect(button("Show what to answer")).toBeDefined());
     button("Show what to answer")?.click();
+    // Neither session appears in the sidebar's partial pending-input report.
     pendingInput.report([]);
     await waitFor(() =>
       expect(byId("needs-t1").textContent).toContain("Blocked · open its session to answer"),
     );
-    expect(document.body.textContent).toContain("Waiting on you (1)");
+    expect(byId("needs-t2").textContent).toContain("Blocked · open its session to answer");
+    expect(document.body.textContent).toContain("Waiting on you (2)");
+    expect(document.body.textContent).not.toContain("Answered · the agent is continuing");
     expect(document.getElementById("answer-t1")).toBeNull();
+    expect(document.getElementById("answer-t2")).toBeNull();
     expect(
-      [...byId("needs-t1").querySelectorAll("button")].some(
+      [...byId("needs-t2").querySelectorAll("button")].some(
         (b) => b.textContent === "Open session",
       ),
     ).toBe(true);

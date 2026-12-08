@@ -782,12 +782,12 @@ export const SPACE_TASK_HELPERS = `
       const first = document.getElementById("answer-" + t.id) || document.getElementById("show-answers");
       if (first && !first.disabled) first.focus({ preventScroll: true });
     }
-    // Each task waiting on its session's request, with the record version it waited at. Once it no
-    // longer waits at that version, the session answered it (or the request went away).
+    // Each task waiting on an observed session request, with the record version it waited at. Once
+    // Omnigent confirms that session is no longer waiting at that version, the row says Answered.
     const answeredSeen = new Map();
     function noteWaiting(list) {
       for (const t of list) {
-        if (pending.status === "watching" && waiting(t) && typeof t.value.session_id === "string" && t.value.session_id) {
+        if (pending.status === "watching" && typeof t.value.session_id === "string" && t.value.session_id && pending.waits(t.value.session_id)) {
           answeredSeen.set(t.id, { sessionId: t.value.session_id, version: t.version });
         }
       }
@@ -846,38 +846,53 @@ export const SPACE_TASK_HELPERS = `
     const supported = !!(sessions && sessions.canList && sessions.onPendingInputChange && sessions.showPendingInput);
     let status = supported ? "off" : "unsupported";
     let waitingIds = new Set();
-    // Sessions Omnigent has confirmed in its loaded window (seen waiting, or returned by list).
-    // A session not in knownIds may be outside the loaded window, so its task record stays visible.
-    const knownIds = new Set();
-    let listed = false;
+    // Authoritative waiting/idle state from sessions.list (covers sessions beyond the sidebar's
+    // initial 30-row window): absence from the partial sidebar report alone never marks a session idle.
+    let confirmedIdle = new Set();
+    let confirmedWaiting = new Set();
+    let listing = false;
+    let listAgain = false;
     // Whether Omnigent has reported the viewer's waiting sessions since watching began.
     let reported = false;
     let stop = null;
-    function loadKnownSessions() {
-      if (listed || !sessions || typeof sessions.list !== "function") return;
-      listed = true;
+    function refreshSessionList() {
+      if (!sessions || typeof sessions.list !== "function") return;
+      if (listing) {
+        listAgain = true;
+        return;
+      }
+      listing = true;
+      listAgain = false;
       sessions.list({ limit: 100 }).then((page) => {
+        listing = false;
         if (status !== "watching") return;
+        const nextIdle = new Set();
+        const nextWaiting = new Set();
         for (const item of (page && page.items) || []) {
-          if (item && typeof item.id === "string") knownIds.add(item.id);
+          if (!item || typeof item.id !== "string") continue;
+          if (item.needsInput === true) nextWaiting.add(item.id);
+          else if (item.needsInput === false) nextIdle.add(item.id);
         }
+        confirmedIdle = nextIdle;
+        confirmedWaiting = nextWaiting;
         scheduleRender();
+        if (listAgain) refreshSessionList();
       }, () => {
-        listed = false;
+        listing = false;
       });
     }
     return {
       get status() { return status; },
       waits: (sessionId) => waitingIds.has(sessionId),
-      // Whether a task waits on the viewer. Once Omnigent has reported waiting sessions, a task
-      // with a known session follows its live requests; an unloaded session outside the window
-      // keeps its task record as a fallback instead of disappearing.
+      // Whether a task waits on the viewer. Live sidebar reports answerable sessions in waitingIds;
+      // sessions.list confirms whether a session omitted from that report is actually idle or still
+      // waiting outside the sidebar window. Unknown sessions keep their task record as a fallback.
       taskWaits(task, recordWaits) {
         const sessionId = task.value.session_id;
         if (status !== "watching" || !reported || typeof sessionId !== "string" || !sessionId) return recordWaits;
         if (["done", "skipped"].includes(task.value.status)) return false;
-        if (waitingIds.has(sessionId)) return true;
-        if (knownIds.has(sessionId)) return false;
+        if (waitingIds.has(sessionId) || confirmedWaiting.has(sessionId)) return true;
+        if (confirmedIdle.has(sessionId)) return false;
         return recordWaits;
       },
       start() {
@@ -886,18 +901,23 @@ export const SPACE_TASK_HELPERS = `
         reported = false;
         scheduleRender();
         stop = sessions.onPendingInputChange((items) => {
+          const prev = waitingIds;
           waitingIds = new Set((items || []).map((item) => item && item.sessionId).filter((id) => typeof id === "string"));
-          for (const id of waitingIds) knownIds.add(id);
+          const hadDrop = [...prev].some((id) => !waitingIds.has(id));
+          const first = !reported;
           reported = true;
-          loadKnownSessions();
+          if (first || hadDrop) refreshSessionList();
           scheduleRender();
         }, () => {
           if (stop) stop();
           stop = null;
           status = "denied";
           reported = false;
-          listed = false;
+          listing = false;
+          listAgain = false;
           waitingIds = new Set();
+          confirmedIdle = new Set();
+          confirmedWaiting = new Set();
           scheduleRender();
         });
       },
