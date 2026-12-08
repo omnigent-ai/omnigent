@@ -14,6 +14,7 @@ from datetime import UTC, datetime
 from typing import Any
 
 import pytest
+from sqlalchemy import event
 
 from omnigent.db.db_models import current_workspace_id, workspace_scope
 from omnigent.errors import ErrorCode, OmnigentError
@@ -889,17 +890,33 @@ def test_list_runs_cursor_pagination(store: SqlAlchemyScheduledTaskStore) -> Non
     collected: list[str] = []
     after: str | None = None
     pages = 0
-    while True:
-        runs, after = store.list_runs(_uid("st_page"), limit=10, after_id=after)
-        collected.extend(r.id for r in runs)
-        pages += 1
-        if after is None:
-            break
-        assert pages < 10, "pagination did not terminate"
+    seek_queries = []
+
+    def capture(connection, cursor, statement, parameters, context, executemany):
+        if "ORDER BY" in statement and "scheduled_task_runs" in statement:
+            seek_queries.append(statement)
+
+    event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        while True:
+            runs, after = store.list_runs(_uid("st_page"), limit=10, after_id=after)
+            collected.extend(run.id for run in runs)
+            pages += 1
+            if after is None:
+                break
+            assert pages < 10, "pagination did not terminate"
+    finally:
+        event.remove(store._engine, "before_cursor_execute", capture)
 
     assert collected == expected_newest_first
     # 25 rows / page 10 -> 3 pages (10, 10, 5), last page has null cursor.
     assert pages == 3
+    # MySQL must receive scalar seek ranges; correct page contents alone miss a full scan.
+    if store._engine.dialect.name == "mysql":
+        assert all(
+            "scheduled_task_runs.scheduled_at <" in query and " OR " in query
+            for query in seek_queries[1:]
+        ), seek_queries
 
 
 def test_list_run_statuses_reads_the_newest_runs_of_a_range_up_to_its_limit(

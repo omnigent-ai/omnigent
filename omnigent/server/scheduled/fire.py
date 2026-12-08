@@ -191,6 +191,7 @@ from omnigent.server.session_mcp_selection import (
 from omnigent.server.workflows import workflows_enabled
 from omnigent.stores.conversation_store import (
     CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
+    CONTINUED_BY_LABEL_PREFIX,
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -199,6 +200,7 @@ from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_WORKTREE_SOURCE_LABEL_KEY,
     ConversationNotFoundError,
     muted_labels,
+    retention_archive_restorable,
 )
 from omnigent.util.session_lifecycle import is_session_closed
 
@@ -1441,9 +1443,44 @@ async def _continue_session(
     assert session_id is not None  # guarded by the caller
     start_fire_stage("session_validation", session_id=session_id)
     conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
-    problem = await continued_session_problem(
-        task, conv, host_store=deps.host_store, permission_store=deps.permission_store
+    repairable = conv is not None and retention_archive_restorable(
+        archived=conv.archived, updated_at=conv.updated_at, labels=conv.labels
     )
+    problem = await continued_session_problem(
+        task,
+        replace(conv, archived=False) if repairable and conv is not None else conv,
+        host_store=deps.host_store,
+        permission_store=deps.permission_store,
+    )
+    if problem is None:
+        if repairable:
+            try:
+                await asyncio.to_thread(
+                    deps.conversation_store.restore_retention_archive, session_id
+                )
+            except Exception as exc:  # noqa: BLE001 — incompatible stores keep the target archived
+                _logger.warning(
+                    "Could not restore continued session: %s: %s", type(exc).__name__, exc
+                )
+        try:
+            await asyncio.to_thread(
+                deps.conversation_store.replace_label_if,
+                session_id,
+                CONTINUED_BY_LABEL_PREFIX + task.id,
+                expected=None,
+                value="active:" + uuid.uuid4().hex,
+            )
+        except Exception as exc:  # noqa: BLE001 — incompatible stores already fail closed in retention
+            _logger.warning("Could not protect continued session: %s: %s", type(exc).__name__, exc)
+            await asyncio.to_thread(
+                deps.conversation_store.set_labels,
+                session_id,
+                {CONTINUED_BY_LABEL_PREFIX + task.id: "pending:" + uuid.uuid4().hex},
+            )
+        conv = await asyncio.to_thread(deps.conversation_store.get_conversation, session_id)
+        problem = await continued_session_problem(
+            task, conv, host_store=deps.host_store, permission_store=deps.permission_store
+        )
     if problem is not None:
         reason, error_code = problem
         _logger.warning("scheduled fire: task %s cannot continue its session: %s", task.id, reason)
@@ -1832,6 +1869,11 @@ async def _keep_first_session(
     if task.session_mode != "continue":
         return False
     try:
+        await asyncio.to_thread(
+            deps.conversation_store.set_labels,
+            session_id,
+            {CONTINUED_BY_LABEL_PREFIX + task.id: "active:" + uuid.uuid4().hex},
+        )
         outcome = await asyncio.to_thread(
             deps.scheduled_task_store.adopt_session,
             task.id,

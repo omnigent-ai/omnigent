@@ -12,13 +12,19 @@ tests land in Phase 3+.
 from __future__ import annotations
 
 import pytest
-from sqlalchemy import event
+from sqlalchemy import event, insert
 
+from omnigent.db.db_models import SqlConversationLabel
 from omnigent.entities import (
     MessageData,
     NewConversationItem,
 )
-from omnigent.stores.conversation_store import ARCHIVED_AT_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    ARCHIVED_AT_LABEL_KEY,
+    PINNED_LABEL_KEY,
+    family_pinned_label_key,
+    pinned_label_key,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -477,19 +483,15 @@ def test_archive_stamps_archived_at_once_and_clears_on_unarchive(
 def test_fork_does_not_inherit_archived_at_label(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """A fork is born unarchived, so it must not carry the source's
-    archive time: a stale inherited stamp would make a never-archived
-    clone look retention-expired the moment it is archived."""
+    """A fork starts unarchived and must not inherit its source's archive time."""
     source = conversation_store.create_conversation()
     conversation_store.update_conversation(source.id, archived=True)
-    archived = conversation_store.get_conversation(source.id)
-    assert archived is not None
-    assert ARCHIVED_AT_LABEL_KEY in archived.labels
 
     fork = conversation_store.fork_conversation(source.id)
     forked = conversation_store.get_conversation(fork.id)
     assert forked is not None
     assert ARCHIVED_AT_LABEL_KEY not in forked.labels
+    assert ARCHIVED_AT_LABEL_KEY in conversation_store.get_conversation(source.id).labels
 
 
 def test_label_reads_use_exact_projection(
@@ -518,3 +520,59 @@ def test_label_reads_use_exact_projection(
     finally:
         event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
     assert len(queries) == 1
+
+
+# Pin probes must stay cheap even when unrelated labels sort before every pin key.
+@pytest.mark.parametrize("pin_kind", ["none", "legacy", "user", "family"])
+def test_conditional_archive_pin_probes_have_bounded_work(conversation_store, pin_kind):
+    engine = conversation_store._conv_engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("SQLite VM instructions measure the work done by each pin probe")
+    work_counts = []
+    for label_count in (0, 4000):
+        conv = conversation_store.create_conversation()
+        if pin_kind == "family":
+            sibling = conversation_store.create_conversation()
+            conversation_store.add_new_sibling(conv.id, sibling.id, user_id="owner")
+            conversation_store.set_family_pin(conv.id, "true", user_id="owner")
+        elif pin_kind != "none":
+            key = PINNED_LABEL_KEY if pin_kind == "legacy" else pinned_label_key("owner")
+            conversation_store.set_labels(conv.id, {key: "true"})
+        if label_count:
+            with conversation_store._conv_session_immediate("seed_unrelated_labels") as session:
+                session.execute(
+                    insert(SqlConversationLabel),
+                    [
+                        {
+                            "conversation_id": conv.id,
+                            "key": f"a.unrelated.{offset:05}",
+                            "value": "true",
+                            "updated_at": conv.updated_at,
+                        }
+                        for offset in range(label_count)
+                    ],
+                )
+        work = 0
+
+        def count_step():
+            nonlocal work
+            work += 1
+            return 0
+
+        def start_count(connection, cursor, statement, parameters, context, executemany):
+            connection.connection.driver_connection.set_progress_handler(count_step, 1)
+
+        event.listen(engine, "before_cursor_execute", start_count)
+        try:
+            expected = conversation_store.get_conversation(conv.id, label_keys=())
+            assert conversation_store.has_pins(conv.id) is (pin_kind != "none")
+            assert conversation_store.archive_if_unchanged(expected) is (pin_kind == "none")
+        finally:
+            event.remove(engine, "before_cursor_execute", start_count)
+            with engine.connect() as connection:
+                connection.connection.driver_connection.set_progress_handler(None, 0)
+        work_counts.append(work)
+        saved = conversation_store.get_conversation(conv.id)
+        if pin_kind == "family":
+            assert saved.labels[family_pinned_label_key("owner")] == "true"
+    assert work_counts[1] <= work_counts[0] * 3, work_counts

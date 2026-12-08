@@ -376,7 +376,7 @@ ClearSessionIntoFreshSession = Callable[
 # for a person's request: ``(request, user_id, body, *, identity_source=None,
 # level_cap=None, role_session=None)``.
 PersonSessionCreate = Callable[..., Awaitable[SessionResponse]]
-PersonSessionArchive = Callable[[Request, str, str], Awaitable[None]]
+PersonSessionArchive = Callable[..., Awaitable[bool]]
 _SESSION_LIST_BATCH_SIZE = 1000
 # Wider re-reads one session-list page may spend making room for dropped side
 # chats. Past this a long run of side chats returns a short page with
@@ -4388,17 +4388,30 @@ def register_core_routes(
         return await _update_session(request, session_id, body, include_usage)
 
     async def _set_session_archived(
-        request: Request, session_id: str, archived: bool, *, delete_worktree: bool = False
-    ) -> None:
-        """Persist archive state and schedule the normal runner teardown."""
-        await asyncio.to_thread(
-            conversation_store.update_conversation, session_id, archived=archived
-        )
+        request: Request,
+        session_id: str,
+        archived: bool,
+        *,
+        delete_worktree: bool = False,
+        expected: Conversation | None = None,
+    ) -> bool:
+        """Persist archive state, stopping runners only for explicit archives."""
+        if expected is not None:
+            if not archived or expected.id != session_id:
+                return False
+            if not await asyncio.to_thread(conversation_store.archive_if_unchanged, expected):
+                return False
+        else:
+            await asyncio.to_thread(
+                conversation_store.update_conversation, session_id, archived=archived
+            )
         # Archiving hides the session from the default view (and its unread
         # dot), so drop its per-user read-state to bound in-memory growth.
         # Only on archive→true; unarchiving leaves it pruned (reads as seen).
         if archived is True:
             _prune_session_read_state(session_id)
+            if expected is not None:
+                return True
             # Stop asynchronously after the archive commits and Undo grace elapses.
             # The deferred archived-flag check keeps an undone session's runner alive.
             # A session that archives itself is still mid-turn, so its teardown also
@@ -4421,17 +4434,28 @@ def register_core_routes(
             # Cancel local teardown immediately; the deferred flag check handles
             # Undo arriving on another replica.
             _cancel_pending_archive_stop(normalize_uuid(session_id) or session_id)
+        return True
 
-    async def archive_session_for_person(request: Request, user_id: str, session_id: str) -> None:
+    async def archive_session_for_person(
+        request: Request, user_id: str, session_id: str, *, expected: Conversation | None = None
+    ) -> bool:
         """Archive a session for a verified owner through the normal lifecycle path."""
         await _require_access(
-            user_id, session_id, LEVEL_OWNER, permission_store, conversation_store
+            user_id,
+            session_id,
+            LEVEL_OWNER,
+            permission_store,
+            conversation_store,
+            label_keys=() if expected is not None else None,
         )
-        await _require_archive_teardown_replica(request, session_id, conversation_store)
-        await _set_session_archived(request, session_id, True)
-        await asyncio.to_thread(
-            conversation_store.delete_label, session_id, pinned_label_key(user_id)
-        )
+        if expected is None:
+            await _require_archive_teardown_replica(request, session_id, conversation_store)
+        archived = await _set_session_archived(request, session_id, True, expected=expected)
+        if archived and expected is None:
+            await asyncio.to_thread(
+                conversation_store.delete_label, session_id, pinned_label_key(user_id)
+            )
+        return archived
 
     if register_session_archive is not None:
         register_session_archive(archive_session_for_person)

@@ -15,11 +15,9 @@ import zstandard
 from sqlalchemy import (
     LargeBinary,
     Select,
-    and_,
     asc,
     delete,
     desc,
-    or_,
     select,
     tuple_,
     type_coerce,
@@ -855,6 +853,27 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         # Deleted tasks are dropped after paging so each query examines at most limit + 1 rows.
         return [_to_entity(row) for row in page if row.state != deleted], cursor
 
+    def list_retention_targets(
+        self, *, after: tuple[int, str] | None = None, limit: int = 20
+    ) -> builtins.list[tuple[int, str]]:
+        """Seek the scheduled_tasks primary key, reading at most one page of routing ids."""
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        statement = select(SqlScheduledTask.workspace_id, SqlScheduledTask.id)
+        if after is not None:
+            statement = statement.where(
+                keyset_after(
+                    self._engine.dialect.name,
+                    (SqlScheduledTask.workspace_id, SqlScheduledTask.id),
+                    after,
+                )
+            )
+        statement = statement.order_by(SqlScheduledTask.workspace_id, SqlScheduledTask.id).limit(
+            limit
+        )
+        with self._session("list_retention_targets") as session:
+            return [(row.workspace_id, row.id) for row in session.execute(statement)]
+
     def list_active(self) -> builtins.list[ScheduledTask]:
         """List active scheduled tasks ordered by ``created_at ASC, id ASC``."""
         with self._session("list_active_tasks") as session:
@@ -1529,22 +1548,20 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                     "mysql",
                 )
             if after_id is not None:
-                cursor_scheduled_at = (
-                    select(SqlScheduledTaskRun.scheduled_at)
+                cursor = session.execute(
+                    select(SqlScheduledTaskRun.scheduled_at, SqlScheduledTaskRun.id)
                     .where(SqlScheduledTaskRun.workspace_id == current_workspace_id())
                     .where(SqlScheduledTaskRun.scheduled_task_id == scheduled_task_id)
                     .where(SqlScheduledTaskRun.id == after_id)
-                    .scalar_subquery()
-                )
-                # DESC order: the next page holds rows whose (scheduled_at, id)
-                # sorts strictly *after* the cursor, i.e. is strictly smaller.
+                ).one_or_none()
+                if cursor is None:
+                    return [], None
                 stmt = stmt.where(
-                    or_(
-                        SqlScheduledTaskRun.scheduled_at < cursor_scheduled_at,
-                        and_(
-                            SqlScheduledTaskRun.scheduled_at == cursor_scheduled_at,
-                            SqlScheduledTaskRun.id < after_id,
-                        ),
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlScheduledTaskRun.scheduled_at, SqlScheduledTaskRun.id),
+                        (cursor[0], cursor[1]),
+                        descending=True,
                     )
                 )
             rows = session.execute(stmt.limit(limit + 1)).scalars().all()

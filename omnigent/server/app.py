@@ -2689,7 +2689,18 @@ def create_app(
         # The release flag selects one scheduler for the lifetime of this server.
         scheduler_start_retry: asyncio.Task[None] | None = None
         scheduled_task_scheduler: ScheduledTaskScheduler | PersistentTaskScheduler | None = None
+        run_retention_task: asyncio.Task[None] | None = None
         if automations_enabled and scheduled_task_store is not None:
+            from omnigent.server import session_retention
+
+            retention = session_retention.for_app(
+                app_inst,
+                conversation_store,
+                identity=scheduled_task_dispatch.fire_identity
+                if scheduled_task_dispatch
+                else None,
+            )
+            run_retention_task = asyncio.create_task(retention.run(), name="automation-retention")
             from omnigent.server.scheduled.fire import (
                 ClaimedRunExecutor,
                 FireDeps,
@@ -2893,6 +2904,10 @@ def create_app(
                 with suppress(asyncio.CancelledError):
                     await scheduler_start_retry
             # DB dispatch owns startup tasks/heartbeats; legacy scheduling owns timers.
+            if run_retention_task is not None:
+                run_retention_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await run_retention_task
             if isinstance(scheduled_task_scheduler, PersistentTaskScheduler):
                 await scheduled_task_scheduler.stop()
             elif scheduled_task_scheduler is not None:

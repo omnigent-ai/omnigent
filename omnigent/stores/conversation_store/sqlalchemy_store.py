@@ -114,6 +114,7 @@ from omnigent.stores.conversation_store import (
     _INSTANCE_SCOPED_LABEL_KEYS,
     _SANDBOX_REPO_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
+    CONTINUED_BY_LABEL_PREFIX,
     CREATED_BY_SESSION_LABEL_KEY,
     FAMILY_PIN_LABEL_PREFIX,
     FORK_CARRY_HISTORY_LABEL_KEY,
@@ -130,6 +131,8 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
     PROJECT_IDENTITY_PENDING_LABEL_KEY,
     PROJECT_LABEL_KEY,
+    RETENTION_ARCHIVE_GUARD_LABEL_KEY,
+    RETENTION_ARCHIVED_AT_LABEL_KEY,
     ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -154,6 +157,7 @@ from omnigent.stores.conversation_store import (
     SpawnTreeUsage,
     family_pinned_label_key,
     pinned_label_key,
+    retention_archive_restorable,
     runner_seen_is_fresh,
 )
 from omnigent.stores.conversation_store.activity_error import (
@@ -1950,7 +1954,15 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         def write(session: Session) -> None:
             closing = stable_updates.get("omnigent.closed") == "true"
-            if closing or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates:
+            if (
+                closing
+                or LOOP_TIMER_SUPERSEDED_LABEL_KEY in stable_updates
+                or any(
+                    key == PINNED_LABEL_KEY
+                    or key.startswith((PINNED_LABEL_KEY + ".", CONTINUED_BY_LABEL_PREFIX))
+                    for key in stable_updates
+                )
+            ):
                 self._lock_conversation(session, conversation_id)
             if closing:
                 recovery = _read_session_recovery(session, conversation_id)
@@ -2175,6 +2187,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             promote_pin: bool,
             project_id: str | None,
         ) -> None:
+            for member_id in sorted(set(member_ids) | {label_source_id}):
+                self._lock_conversation(labels_session, member_id)
             if move_existing:
                 labels_session.execute(
                     delete(SqlConversationLabel).where(
@@ -2347,6 +2361,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             with self._profile_label_session(
                 session, operation="move_session_nest"
             ) as labels_session:
+                self._lock_conversation(labels_session, session_id)
                 labels_session.execute(
                     delete(SqlConversationLabel).where(
                         SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -2369,6 +2384,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._lock_session_family(session, family_id)
             ids = self._family_member_ids(session, family_id)
             with self._profile_label_session(session) as labels_session:
+                for member_id in sorted(ids):
+                    self._lock_conversation(labels_session, member_id)
                 self._require_family_representative(labels_session, ids, session_id, family_id)
                 if value:
                     for member_id in ids:
@@ -4216,7 +4233,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         if expected is None:
 
             def insert_absent(session: Session) -> None:
-                if key.startswith(LOOP_TIMER_LABEL_PREFIX):
+                if key.startswith((LOOP_TIMER_LABEL_PREFIX, CONTINUED_BY_LABEL_PREFIX)):
                     self._lock_conversation(session, conversation_id)
                 session.execute(
                     insert(SqlConversationLabel).values(
@@ -4244,7 +4261,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
 
         def write(session: Session) -> bool:
-            if key.startswith(LOOP_TIMER_LABEL_PREFIX):
+            if key.startswith((LOOP_TIMER_LABEL_PREFIX, CONTINUED_BY_LABEL_PREFIX)):
                 self._lock_conversation(session, conversation_id)
             statement = (
                 delete(SqlConversationLabel).where(*match)
@@ -5235,6 +5252,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                 row.session_overrides = _encode_session_overrides(overrides)
                 ap_changed = True
             if archived is not None:
+                ap_sess.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id == conversation_id,
+                        SqlConversationLabel.key.in_(
+                            (RETENTION_ARCHIVED_AT_LABEL_KEY, RETENTION_ARCHIVE_GUARD_LABEL_KEY)
+                        ),
+                    )
+                )
                 # archived lives on the AP conversations row; a visible state change.
                 # Record the archive time as a label on the false->true transition
                 # only, so a redundant re-archive PATCH can't reset the retention
@@ -5320,6 +5346,143 @@ class SqlAlchemyConversationStore(ConversationStore):
             conversation=_to_conversation(row, meta, labels),
             reasoning_effort_changed=reasoning_effort_changed,
             model_override_changed=model_override_changed,
+        )
+
+    def _has_pins(self, session: Session, conversation_id: str) -> bool:
+        query = select(SqlConversationLabel.key).where(
+            SqlConversationLabel.workspace_id == current_workspace_id(),
+            SqlConversationLabel.conversation_id == conversation_id,
+        )
+        if session.scalar(query.where(SqlConversationLabel.key == PINNED_LABEL_KEY).limit(1)):
+            return True
+        for prefix in (PINNED_LABEL_KEY + ".", FAMILY_PIN_LABEL_PREFIX, CONTINUED_BY_LABEL_PREFIX):
+            if session.scalar(
+                query.where(
+                    SqlConversationLabel.key >= prefix,
+                    SqlConversationLabel.key < prefix[:-1] + "/",
+                ).limit(1)
+            ):
+                return True
+        return False
+
+    def has_pins(self, conversation_id: str) -> bool:
+        """Probe pin and continuation protections using the label primary key."""
+        with self._conv_session("check_session_pins") as session:
+            return self._has_pins(session, conversation_id)
+
+    def restore_retention_archive(self, conversation_id: str) -> bool:
+        """Undo only retention's archive, without overriding a person's later archive."""
+
+        def write(session: Session) -> bool:
+            self._lock_conversation(session, conversation_id)
+            row = session.get(SqlConversation, (current_workspace_id(), conversation_id))
+            labels = _fetch_labels(
+                session,
+                conversation_id,
+                keys=(
+                    ARCHIVED_AT_LABEL_KEY,
+                    RETENTION_ARCHIVED_AT_LABEL_KEY,
+                    RETENTION_ARCHIVE_GUARD_LABEL_KEY,
+                ),
+            )
+            if row is None or not retention_archive_restorable(
+                archived=row.archived, updated_at=row.updated_at, labels=labels
+            ):
+                return False
+            row.archived = False
+            row.updated_at = now_epoch()
+            session.execute(
+                delete(SqlConversationLabel).where(
+                    SqlConversationLabel.workspace_id == current_workspace_id(),
+                    SqlConversationLabel.conversation_id == conversation_id,
+                    SqlConversationLabel.key.in_(
+                        (
+                            ARCHIVED_AT_LABEL_KEY,
+                            RETENTION_ARCHIVED_AT_LABEL_KEY,
+                            RETENTION_ARCHIVE_GUARD_LABEL_KEY,
+                        )
+                    ),
+                )
+            )
+            return True
+
+        return run_write_transaction(
+            self._conv_session_immediate, "restore_retained_session", write
+        )
+
+    def archive_if_unchanged(self, expected: Conversation) -> bool:
+        """Archive under the activity, protection and live-state locks without removing labels."""
+        workspace_id = current_workspace_id()
+
+        def write(ap_session: Session, meta: SqlConversationMetadata | None) -> bool:
+            self._lock_conversation(ap_session, expected.id)
+            row = ap_session.get(SqlConversation, (workspace_id, expected.id))
+            if (
+                row is None
+                or row.archived
+                or row.updated_at != expected.updated_at
+                or row.next_position != expected.next_position
+                or meta is None
+                or meta.project_id != expected.project_id
+                or meta.live_status
+                in (
+                    encode_session_live_status("running"),
+                    encode_session_live_status("waiting"),
+                )
+                or meta.pending_elicitation_count
+                or meta.background_work_running
+            ):
+                return False
+            if self._has_pins(ap_session, expected.id):
+                return False
+            now = now_epoch()
+            _upsert_labels(
+                ap_session,
+                expected.id,
+                {
+                    ARCHIVED_AT_LABEL_KEY: str(now),
+                    RETENTION_ARCHIVED_AT_LABEL_KEY: str(now),
+                    RETENTION_ARCHIVE_GUARD_LABEL_KEY: str(now - 1),
+                },
+                now,
+            )
+            recovery = _read_session_recovery(ap_session, expected.id)
+            if recovery is not None:
+                _write_session_recovery(
+                    ap_session, expected.id, replace(recovery, phase="stopped")
+                )
+            row.archived = True
+            # Later current-second writes cannot match; a clock behind by exactly
+            # this one-second gap remains an accepted collision risk.
+            row.updated_at = now - 1
+            return True
+
+        def metadata(session: Session) -> SqlConversationMetadata | None:
+            query = select(SqlConversationMetadata).where(
+                SqlConversationMetadata.workspace_id == workspace_id,
+                SqlConversationMetadata.id == expected.id,
+            )
+            if self._meta_supports_for_update:
+                query = query.with_for_update()
+            return session.scalar(query)
+
+        if self._conv_engine is self._engine:
+            return run_write_transaction(
+                self._conv_session_immediate,
+                "archive_unchanged_session",
+                lambda session: write(session, metadata(session)),
+            )
+
+        def write_split(meta_session: Session) -> bool:
+            meta = metadata(meta_session)
+            return run_write_transaction(
+                self._conv_session_immediate,
+                "archive_unchanged_session",
+                lambda session: write(session, meta),
+            )
+
+        return run_write_transaction(
+            self._session_immediate, "lock_session_for_archive", write_split
         )
 
     def update_conversation(
@@ -7550,6 +7713,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and not key.startswith(f"{PINNED_LABEL_KEY}.")
                 and not key.startswith(f"{MUTED_LABEL_KEY}.")
                 and not key.startswith(FAMILY_PIN_LABEL_PREFIX)
+                and not key.startswith(CONTINUED_BY_LABEL_PREFIX)
                 # A loop's timer stays with its session; the fork has none.
                 and not key.startswith(LOOP_TIMER_LABEL_PREFIX)
                 and not key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX)

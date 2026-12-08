@@ -105,6 +105,7 @@ class _FakeConversation:
     labels: dict[str, str] = field(default_factory=dict)
     runner_id: str | None = None
     archived: bool = False
+    updated_at: int = 0
     session_usage: dict[str, Any] = field(default_factory=dict)
     live_status: str | None = None
     runner_last_seen: int | None = None
