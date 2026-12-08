@@ -594,9 +594,17 @@ def _read_accounts(root: str) -> _AccountsAnswer:
     if (last_good := _last_good_unanswered()) is not None:
         return last_good
     # Nothing to keep, as on an old gh without --json: the plain check's exit code decides.
-    # It names no accounts, so it's never kept, and it isn't reported as a failed check.
+    # It names no accounts, so it's never kept. One that never finished, or that a
+    # rate-limiting wrapper refused, said nothing about the sign-in: a failed check.
     rc, _, _ = _gh(["auth", "status"], cwd=root)
+    if rc is None or rc == _EX_TEMPFAIL:
+        return _NO_ACCOUNTS
     return _AccountsAnswer(rc == 0, [])
+
+
+# sysexits' "temporary failure, try again": how a rate-limiting gh wrapper refuses a call.
+# gh itself never exits with it.
+_EX_TEMPFAIL = 75
 
 
 def _last_good_unanswered() -> _AccountsAnswer | None:

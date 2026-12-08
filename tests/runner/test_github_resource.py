@@ -1705,18 +1705,20 @@ def test_list_accounts_falls_back_on_old_gh(
     assert accounts == []
 
     # Whatever it prints, the plain check's exit code is its answer, and nothing is kept:
-    # an old gh never gave a structured listing to keep.
-    for status, signed_in in [
-        ((None, "", ""), False),
-        ((1, "", "X Timeout trying to log in to github.com account octo (keyring)"), False),
-        ((0, "", "✓ Logged in to timeout.example.com account rate-limit (keyring)"), True),
-        ((75, "", "[command_timer] Rate limit reached for gh auth; retry in 1sec."), False),
+    # an old gh never gave a structured listing to keep. A check that never finished, or
+    # that a rate-limiting wrapper refused (EX_TEMPFAIL, an exit gh never uses), is no answer.
+    for status, signed_in, unanswered in [
+        ((None, "", ""), False, True),
+        ((1, "", "X Timeout trying to log in to github.com account octo (keyring)"), False, False),
+        ((0, "", "✓ Logged in to timeout.example.com account rate-limit (keyring)"), True, False),
+        ((75, "", "[command_timer] Rate limit reached for gh auth; retry in 1sec."), False, True),
+        ((4, "", "To get started with GitHub CLI, please run:  gh auth login"), False, False),
     ]:
         plain_status[0] = status
         accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
         with github_resource.accounts_check_scope() as check:
             assert github_resource._list_accounts("/root") == (signed_in, [])
-        assert check.unanswered is False
+        assert check.unanswered is unanswered
 
 
 class _ScriptedAuthGh:
