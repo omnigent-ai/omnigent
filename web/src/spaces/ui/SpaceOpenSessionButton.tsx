@@ -46,7 +46,7 @@ const LABEL = "Open session";
 // interacting with this menu.
 const NESTED_LAYER =
   "[data-radix-popper-content-wrapper], [role='menu'], [role='listbox'], [role='dialog']";
-const NESTED_OPEN = "[aria-expanded='true'], [data-state='open']";
+const NESTED_OPEN = "[aria-expanded='true'], [data-state='open'], [data-suggestions-open='true']";
 const FOCUSABLE = "button:not([disabled]), [href], [tabindex]:not([tabindex='-1'])";
 
 type RowSlot = Exclude<SessionControlSlot, "icon" | "create">;
@@ -104,6 +104,9 @@ function SessionNeedsResponsePopover({
     [nestedOpen],
   );
 
+  // Reset parent-held open state when awaiting ends so a later prompt stays closed until clicked.
+  useEffect(() => () => onOpenChange(false), [onOpenChange]);
+
   // Clicking inside the space iframe steals focus from this window without firing pointerdown here.
   useEffect(() => {
     if (!open) return undefined;
@@ -143,7 +146,6 @@ function SessionNeedsResponsePopover({
         <TooltipContent side="left">{tooltip}</TooltipContent>
       </Tooltip>
       <PopoverContent
-        ref={contentRef}
         side="bottom"
         align="end"
         data-testid="space-needs-response-popover"
@@ -155,38 +157,40 @@ function SessionNeedsResponsePopover({
           if (nestedOpen()) event.preventDefault();
         }}
       >
-        {loading ? (
-          <p role="status" className="py-2 text-sm text-muted-foreground">
-            Loading what’s waiting…
-          </p>
-        ) : items.length > 0 ? (
-          <div className="space-y-3">
-            {items.map((item) => (
-              <PendingApprovalCard
-                key={item.elicitation.elicitationId}
-                item={item}
-                verdict={verdictFor(item)}
-                sendFailure={failureFor(item)}
-                onSubmit={makeSubmit(item)}
-              />
-            ))}
-          </div>
-        ) : (
-          <div className="space-y-2 text-sm text-muted-foreground">
-            <p>{fallbackText}</p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              onClick={() => {
-                onOpenChange(false);
-                onOpenSession();
-              }}
-            >
-              {LABEL}
-            </Button>
-          </div>
-        )}
+        <div ref={contentRef}>
+          {loading ? (
+            <p role="status" className="py-2 text-sm text-muted-foreground">
+              Loading what’s waiting…
+            </p>
+          ) : items.length > 0 ? (
+            <div className="space-y-3">
+              {items.map((item) => (
+                <PendingApprovalCard
+                  key={item.elicitation.elicitationId}
+                  item={item}
+                  verdict={verdictFor(item)}
+                  sendFailure={failureFor(item)}
+                  onSubmit={makeSubmit(item)}
+                />
+              ))}
+            </div>
+          ) : (
+            <div className="space-y-2 text-sm text-muted-foreground">
+              <p>{fallbackText}</p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                onClick={() => {
+                  onOpenChange(false);
+                  onOpenSession();
+                }}
+              >
+                {LABEL}
+              </Button>
+            </div>
+          )}
+        </div>
       </PopoverContent>
     </Popover>
   );

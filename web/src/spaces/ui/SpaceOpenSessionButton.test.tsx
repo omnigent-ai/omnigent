@@ -621,8 +621,89 @@ describe("SpaceOpenSessionButton", () => {
       fireEvent.click(trigger);
 
       const popover = await screen.findByTestId("space-needs-response-popover");
+      expect(popover).toHaveTextContent(/Waiting for you in the agent's terminal/i);
+      expect(sessionsApi.getSession).not.toHaveBeenCalled();
       const openBtn = within(popover).getByRole("button", { name: "Open session" });
       fireEvent.click(openBtn);
+      expect(onOpenSession).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not reopen automatically when the next prompt arrives after awaiting ends", async () => {
+      vi.useRealTimers();
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        id: "conv_cycle",
+        pendingElicitations: [
+          {
+            elicitation_id: "eli_1",
+            params: { message: "Approve run?", mode: "form", requested_schema: {} },
+          },
+        ],
+      } as never);
+      listSession({ id: "conv_cycle", status: "running", pending_elicitations_count: 1 });
+      renderButton({ sessionId: "conv_cycle" });
+
+      fireEvent.click(badge()!);
+      expect(await screen.findByTestId("space-needs-response-popover")).toBeInTheDocument();
+
+      // Prompt resolves: session returns to running and unmounts the awaiting popover.
+      act(() => {
+        listSession({ id: "conv_cycle", status: "running", pending_elicitations_count: 0 });
+      });
+      await waitFor(() => expect(screen.queryByTestId("space-needs-response-popover")).toBeNull());
+
+      // Next prompt arrives: badge returns, but dropdown stays closed until clicked again.
+      vi.mocked(sessionsApi.getSession).mockClear();
+      act(() => {
+        listSession({ id: "conv_cycle", status: "running", pending_elicitations_count: 1 });
+      });
+      await waitFor(() => expect(badge()).toHaveAttribute("data-state", "awaiting"));
+      expect(screen.queryByTestId("space-needs-response-popover")).toBeNull();
+      expect(sessionsApi.getSession).not.toHaveBeenCalled();
+    });
+
+    it("keeps the dropdown open on Escape while an editor suggestions menu is open", async () => {
+      vi.useRealTimers();
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        id: "conv_esc",
+        pendingElicitations: [
+          {
+            elicitation_id: "eli_esc",
+            params: { message: "Approve run?", mode: "form", requested_schema: {} },
+          },
+        ],
+      } as never);
+      listSession({ id: "conv_esc", status: "running", pending_elicitations_count: 1 });
+      renderButton({ sessionId: "conv_esc" });
+
+      fireEvent.click(badge()!);
+      const popover = await screen.findByTestId("space-needs-response-popover");
+      expect(await within(popover).findByText("Approve run?")).toBeInTheDocument();
+
+      // Simulate an open editor suggestions menu inside the dropdown.
+      const suggestions = document.createElement("div");
+      suggestions.setAttribute("data-suggestions-open", "true");
+      popover.firstElementChild!.appendChild(suggestions);
+
+      fireEvent.keyDown(document, { key: "Escape" });
+      expect(screen.getByTestId("space-needs-response-popover")).toBeInTheDocument();
+
+      // Once suggestions close, Escape closes the dropdown.
+      suggestions.remove();
+      fireEvent.keyDown(document, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("space-needs-response-popover")).toBeNull());
+    });
+
+    it("shows a fallback with Open session when loading pending prompts fails", async () => {
+      vi.useRealTimers();
+      const onOpenSession = vi.fn();
+      vi.mocked(sessionsApi.getSession).mockRejectedValue(new Error("offline"));
+      listSession({ id: "conv_err", status: "running", pending_elicitations_count: 1 });
+      renderButton({ sessionId: "conv_err", onOpenSession });
+
+      fireEvent.click(badge()!);
+      const popover = await screen.findByTestId("space-needs-response-popover");
+      expect(await within(popover).findByText("Couldn’t load what’s waiting.")).toBeInTheDocument();
+      fireEvent.click(within(popover).getByRole("button", { name: "Open session" }));
       expect(onOpenSession).toHaveBeenCalledTimes(1);
     });
 
