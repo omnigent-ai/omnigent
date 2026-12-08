@@ -490,6 +490,40 @@ def test_workspace_attachment_lands_in_uploads_folder_and_leaves_git_clean(tmp_p
     assert status == b""
 
 
+@pytest.mark.parametrize(("filename", "stored"), [(".env.sample", "env.sample"), ("...", None)])
+def test_workspace_attachment_drops_leading_dots_so_sandboxes_show_it(
+    tmp_path: Path, filename: str, stored: str | None
+) -> None:
+    """A dot-named upload is stored visibly, never as a hidden file or ``.gitignore``."""
+    path = materialize_workspace_attachment(filename, b"KEY=value\n", tmp_path)
+
+    assert path is not None
+    assert not path.name.startswith(".")
+    if stored is not None:
+        assert path.name == stored
+    assert (path.parent / ".gitignore").read_bytes() == b"*\n"
+
+
+@pytest.mark.parametrize("occupant", ["other-rules", "symlink"])
+def test_workspace_attachment_is_refused_when_its_gitignore_cannot_be_placed(
+    tmp_path: Path, occupant: str
+) -> None:
+    """An uploads folder whose .gitignore isn't ours gets no upload, so git stays clean."""
+    import subprocess
+
+    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
+    uploads = tmp_path / ".omnigent" / "uploads"
+    uploads.mkdir(parents=True)
+    if occupant == "symlink":
+        (uploads / ".gitignore").symlink_to(tmp_path / "elsewhere")
+    else:
+        (uploads / ".gitignore").write_text("*.log\n")
+
+    assert materialize_workspace_attachment("export.csv", b"a,b\n1,2\n", tmp_path) is None
+    assert not (uploads / "export.csv").exists()
+    assert not (tmp_path / "elsewhere").exists()
+
+
 @pytest.mark.parametrize(
     ("filename", "expected"),
     [("tab\there.zip", "tab_here.zip"), ("y" * 300 + ".zip", "y" * 196 + ".zip")],

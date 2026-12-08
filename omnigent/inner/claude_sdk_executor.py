@@ -126,6 +126,7 @@ from .executor import (
 )
 from .native_attachments import (
     TEXT_INLINE_BUDGET_BYTES,
+    WORKSPACE_ATTACHMENT_DIR,
     framework_notices,
     materialize_workspace_attachment,
     unresolved_attachment_marker,
@@ -141,6 +142,7 @@ from .sandbox import (
     get_backend,
     harness_sandbox_preparation,
     resolve_sandbox,
+    sandbox_hides_workspace_entry,
     validate_harness_sandbox,
     with_additional_read_roots,
     with_additional_write_files,
@@ -5430,8 +5432,9 @@ class ClaudeSDKExecutor(Executor):
 
         The agent reads them with ``sys_os_read``, rooted at this executor's
         working directory. Uploads stay inline when the agent lacks that tool,
-        when there is no absolute working directory it is sure to reach, and
-        in a copy-on-write workspace, whose overlay hides later host writes.
+        when there is no absolute working directory it is sure to reach, in a
+        copy-on-write workspace, whose overlay hides later host writes, and
+        when the sandbox masks the hidden uploads folder.
 
         :param messages: Conversation history as inner :class:`Message` dicts.
         :param tools: The turn's Omnigent tool schemas, e.g. ``[{"name": "sys_os_read"}]``.
@@ -5449,6 +5452,7 @@ class ClaudeSDKExecutor(Executor):
             or workspace is None
             or not workspace.is_absolute()
             or (sandbox is not None and any(p.copy_on_write for p in sandbox.write_path_specs))
+            or sandbox_hides_workspace_entry(self._os_env_spec, WORKSPACE_ATTACHMENT_DIR.parts[0])
         ):
             return messages
         start = 0

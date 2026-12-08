@@ -359,7 +359,8 @@ def materialize_workspace_attachment(
     """
     # Named by content when unnamed, so replaying history reuses the same file.
     default = f"attachment_{hashlib.sha256(raw_bytes).hexdigest()[:12]}.txt"
-    name = _safe_attachment_filename(filename, default)
+    # A dot-named upload would be masked by sandboxes that hide nested dotfiles.
+    name = _safe_attachment_filename(filename, default).lstrip(".") or default
     return _write_attachment(workspace / WORKSPACE_ATTACHMENT_DIR, name, raw_bytes, gitignore=True)
 
 
@@ -435,8 +436,15 @@ def _write_attachment(
         _logger.warning("Refusing to materialize into %s", attachments_dir, exc_info=True)
         return None
     try:
-        if gitignore:
-            _place_no_follow(dir_fd, ".gitignore", _WORKSPACE_ATTACHMENT_GITIGNORE)
+        if (
+            gitignore
+            and _place_no_follow(dir_fd, ".gitignore", _WORKSPACE_ATTACHMENT_GITIGNORE) != "placed"
+        ):
+            # Without the ignore rule the upload could be staged into the repository.
+            _logger.warning(
+                "Refusing to materialize into %s without its .gitignore", attachments_dir
+            )
+            return None
         stem, suffix = os.path.splitext(filename)
         digest = hashlib.sha256(raw_bytes).hexdigest()[:12]
         for name in (filename, f"{stem}_{digest}{suffix}"):

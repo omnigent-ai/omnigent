@@ -126,6 +126,7 @@ from pathlib import Path
 from ._cwd_scan import MaskedEntry, MaskKind, merge_scan_roots, scan_cwd_mask_entries
 from .datamodel import OSEnvSandboxSpec, OSEnvSpec
 from .sandbox import (
+    DEFAULT_CWD_ALLOW_HIDDEN,
     SandboxBackend,
     SandboxPolicy,
     _check_relative_grant_containment,
@@ -227,10 +228,9 @@ _BROAD_GRANT_PATHS: frozenset[str] = frozenset(
 # ---------------------------------------------------------------------------
 
 # Top-level cwd dotfiles allowed through by default when the spec
-# doesn't override ``cwd_allow_hidden``. Identical to the bwrap
-# default so a user who ports a spec between platforms gets the same
-# allowlist.
-_DEFAULT_CWD_ALLOW_HIDDEN = (".venv",)
+# doesn't override ``cwd_allow_hidden``. Shared with bwrap so a spec
+# ported between platforms gets the same allowlist.
+_DEFAULT_CWD_ALLOW_HIDDEN = DEFAULT_CWD_ALLOW_HIDDEN
 
 # S5 (security): per-user HOME subpaths denied by default UNLESS the
 # operator explicitly opts in via a ``read_paths`` entry at-or-under

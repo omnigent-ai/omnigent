@@ -556,14 +556,19 @@ def _text_upload(raw: bytes, filename: str = "export.csv") -> dict:
     }
 
 
-def _workspace_executor(workspace: Path | None):
+def _workspace_executor(workspace: Path | None, sandbox=None):
+    """An executor whose file tools run in *sandbox*, unsandboxed by default."""
     from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 
+    cwd = str(workspace) if workspace is not None else None
+    os_env = OSEnvSpec(type="caller_process", cwd=cwd, sandbox=OSEnvSandboxSpec(type="none"))
     with patch("omnigent.inner.claude_sdk_executor._find_system_claude", return_value=None):
-        return ClaudeSDKExecutor(
-            cwd=str(workspace) if workspace is not None else None,
-            context_window=_SMALL_WINDOW,
-        )
+        executor = ClaudeSDKExecutor(cwd=cwd, context_window=_SMALL_WINDOW, os_env=os_env)
+    if sandbox is not None:
+        # Delivery reads the policy only; this skips host-specific CLI confinement.
+        executor._os_env_spec = OSEnvSpec(type="caller_process", cwd=cwd, sandbox=sandbox)
+    return executor
 
 
 def _scripted_sdk(sent: list[dict]):
@@ -727,24 +732,55 @@ async def test_uploads_within_budget_and_non_text_uploads_stay_inline(tmp_path: 
     assert not (tmp_path / ".omnigent").exists()
 
 
+# Elsewhere the platform default sandbox doesn't mask workspace dot-entries.
+_POSIX_DEFAULT_SANDBOX = pytest.mark.skipif(os.name == "nt", reason="POSIX sandbox default")
+
+
 @pytest.mark.parametrize(
-    "unreachable", ["no-read-tool", "no-workspace", "copy-on-write", "blocked-mcp"]
+    "unreachable",
+    [
+        "no-read-tool",
+        "no-workspace",
+        "copy-on-write",
+        "blocked-mcp",
+        "bwrap-hides-dot-dirs",
+        "seatbelt-hides-dot-dirs",
+        pytest.param("platform-default-sandbox", marks=_POSIX_DEFAULT_SANDBOX),
+        pytest.param("no-os-env", marks=_POSIX_DEFAULT_SANDBOX),
+        "foreign-gitignore",
+    ],
 )
 async def test_large_text_upload_stays_inline_when_the_agent_cannot_read_it(
     tmp_path: Path, unreachable: str
 ) -> None:
     """Without sys_os_read rooted at a workspace that sees the file, nothing is moved."""
-    from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, WritePathSpec
+    from omnigent.inner.datamodel import OSEnvSandboxSpec, WritePathSpec
 
     raw = _csv_bytes(_SMALL_WINDOW_BUDGET + 1)
-    executor = _workspace_executor(None if unreachable == "no-workspace" else tmp_path)
-    if unreachable == "copy-on-write":
-        sandbox = OSEnvSandboxSpec(
-            type="linux_bwrap", write_paths=[WritePathSpec(".", copy_on_write=True)]
-        )
-        executor._os_env_spec = OSEnvSpec(
-            type="caller_process", cwd=str(tmp_path), sandbox=sandbox
-        )
+    sandbox = {
+        "copy-on-write": OSEnvSandboxSpec(
+            type="linux_bwrap",
+            write_paths=[WritePathSpec(".", copy_on_write=True)],
+            cwd_allow_hidden=["*"],
+        ),
+        # Default hidden-dir settings mask .omnigent from sandboxed file tools.
+        "bwrap-hides-dot-dirs": OSEnvSandboxSpec(type="linux_bwrap", write_paths=["."]),
+        "seatbelt-hides-dot-dirs": OSEnvSandboxSpec(
+            type="darwin_seatbelt", write_paths=["."], cwd_allow_hidden=[".venv", ".git"]
+        ),
+    }.get(unreachable)
+    executor = _workspace_executor(
+        None if unreachable == "no-workspace" else tmp_path, sandbox=sandbox
+    )
+    if unreachable == "platform-default-sandbox":
+        executor._os_env_spec.sandbox = None
+    elif unreachable == "no-os-env":
+        # The runner then dispatches file tools in the platform-default sandbox.
+        executor._os_env_spec = None
+    elif unreachable == "foreign-gitignore":
+        # Without our ignore rule the upload could be committed, so it isn't written.
+        (tmp_path / ".omnigent" / "uploads").mkdir(parents=True)
+        (tmp_path / ".omnigent" / "uploads" / ".gitignore").write_text("*.log\n")
     tools = [] if unreachable == "no-read-tool" else _READ_TOOLS
 
     # An enterprise MCP config without the managed relay keeps Omnigent tools away.
@@ -761,7 +797,30 @@ async def test_large_text_upload_stays_inline_when_the_agent_cannot_read_it(
         sent = await _sent_prompt_blocks(executor, [_user_turn(_text_upload(raw))], tools)
 
     assert [block["type"] for block in sent] == ["document"]
-    assert not (tmp_path / ".omnigent").exists()
+    assert not (tmp_path / ".omnigent" / "uploads" / "export.csv").exists()
+    # Every other case is refused before any folder is created.
+    assert (tmp_path / ".omnigent").exists() == (unreachable == "foreign-gitignore")
+
+
+@pytest.mark.parametrize("allow_hidden", [[".venv", ".omnigent"], ["*"]])
+async def test_large_text_upload_reaches_a_sandbox_that_shows_the_uploads_folder(
+    tmp_path: Path, allow_hidden: list[str]
+) -> None:
+    """A sandbox allowing the uploads folder through gets the reference line."""
+    from omnigent.inner.datamodel import OSEnvSandboxSpec
+
+    sandbox = OSEnvSandboxSpec(
+        type="linux_bwrap", write_paths=["."], cwd_allow_hidden=allow_hidden
+    )
+    raw = _csv_bytes(_SMALL_WINDOW_BUDGET + 1)
+
+    sent = await _sent_prompt_blocks(
+        _workspace_executor(tmp_path, sandbox=sandbox), [_user_turn(_text_upload(raw))]
+    )
+
+    stored = tmp_path / ".omnigent" / "uploads" / "export.csv"
+    assert stored.read_bytes() == raw
+    assert f"[Attached: {stored}]" in _prompt_text(sent)
 
 
 @pytest.mark.parametrize(
