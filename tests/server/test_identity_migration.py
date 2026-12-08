@@ -37,6 +37,7 @@ from omnigent.db.enum_codecs import (
     encode_policy_type,
 )
 from omnigent.db.utils import get_or_create_engine
+from omnigent.server import identity_migration
 from omnigent.server.accounts_store import SqlAlchemyAccountStore
 from omnigent.server.identity_migration import build_domain_mapping, remap_identities
 from omnigent.server.passwords import hash_password
@@ -290,7 +291,9 @@ def account_store_ids(db_uri: str) -> set[str]:
         return set(session.execute(select(SqlUser.id)).scalars())
 
 
-def test_remap_repoints_comments_policies_tokens_hosts(db_uri: str) -> None:
+def test_remap_repoints_comments_policies_tokens_hosts(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Every user-id-bearing column is repointed, not just users/grants."""
     account_store = SqlAlchemyAccountStore(db_uri)
     account_store.create_user_with_password("alice", hash_password("password123"))
@@ -349,15 +352,53 @@ def test_remap_repoints_comments_policies_tokens_hosts(db_uri: str) -> None:
 
     from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 
-    reply = SqlAlchemyCommentStore(db_uri).add_reply(
+    comments = SqlAlchemyCommentStore(db_uri)
+    second = comments.add("8af356d908005a65f872c246158c6293", "b.py", "Why?", 0, 1)
+    for index in range(4):
+        comments.add_reply(
+            second.id, second.conversation_id, f"Answer {index}", created_by="alice"
+        )
+    reply = comments.add_reply(
         "747618b4b2dd94383e50ddf180ceddc3",
         "8af356d908005a65f872c246158c6293",
         "Answer",
         created_by="alice",
     )
     assert reply is not None
-    report = remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False)
-    assert report.per_table["comment_replies"] == 1
+
+    def reply_authors() -> list[str | None]:
+        with Session(engine) as session:
+            return sorted(session.execute(select(SqlCommentReply.created_by)).scalars(), key=str)
+
+    # Two replies per batch: five replies take three batches.
+    monkeypatch.setattr("omnigent.server.identity_migration._REPLY_AUTHOR_BATCH", 2)
+    preview = remap_identities(engine, {"alice": "alice@example.com"}, dry_run=True)
+    assert preview.per_table_at_least == {"comment_replies": 2}
+    assert reply_authors() == ["alice"] * 5
+
+    # Interrupt the post-commit move after its first batch commits.
+    batches = 0
+    real_scope = identity_migration._reply_author_scope
+
+    def interrupt_second_batch(old_id: str) -> tuple:
+        nonlocal batches
+        batches += 1
+        if batches == 2:
+            raise RuntimeError("connection lost")
+        return real_scope(old_id)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(identity_migration, "_reply_author_scope", interrupt_second_batch)
+        with pytest.raises(RuntimeError, match="connection lost"):
+            remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False)
+    assert reply_authors() == ["alice"] * 3 + ["alice@example.com"] * 2
+
+    # The old user row is gone, yet a rerun finishes the move with exact counts.
+    resumed = remap_identities(engine, {"alice": "alice@example.com"}, dry_run=False)
+    assert resumed.skipped_missing == ["alice"]
+    assert resumed.per_table == {"comment_replies": 3}
+    assert resumed.per_table_at_least == {}
+    assert reply_authors() == ["alice@example.com"] * 5
 
     with Session(engine) as s:
         assert (
