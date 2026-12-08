@@ -981,7 +981,7 @@ function fakeSessions({ canList = true }: { canList?: boolean } = {}) {
     starts: 0,
     stopped: 0,
     listener: null as
-      ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void) | null,
+      ((items: { sessionId: string }[], change?: { answeredSessionIds: string[] }) => void) | null,
     onError: null as ((error: Error) => void) | null,
     shown: [] as { sessionId: string; anchor: Element }[],
     show: (): Promise<{ answered: boolean }> => Promise.resolve({ answered: true }),
@@ -993,7 +993,7 @@ function fakeSessions({ canList = true }: { canList?: boolean } = {}) {
       onPendingInputChange: (
         listener: (
           items: { sessionId: string }[],
-          change: { answeredSessionIds: string[] },
+          change?: { answeredSessionIds: string[] },
         ) => void,
         onError: (error: Error) => void,
       ) => {
