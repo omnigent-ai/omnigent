@@ -3869,6 +3869,7 @@ async def test_role_handoff_is_only_executable_after_binding(
         "writers-off",
         "finish-writers-off",
         "finish-source-echo",
+        "late-origin-not-replayed",
         "resume-writers-on",
         "writers-paused",
         "native-paused",
@@ -4855,9 +4856,13 @@ async def test_lead_rollover_crash_and_delivery_contract(
                         assert sum(
                             "1 failed or unconfirmed inputs" in str(item.data) for item in queued
                         ) == (0 if phase == "native-forward-failed" else 1)
-                    assert sum(
+                    assert not any(
                         "Native work during retirement" in str(item.data) for item in queued
-                    ) == (1 if phase == "native-forward-failed" else 0)
+                    )
+                    if phase == "native-forward-failed":
+                        assert any(
+                            "1 message reached the old Lead" in str(item.data) for item in queued
+                        )
                     if phase == "native-dead-sender":
                         await replica.state.session_inputs.shutdown()
                     return
@@ -4890,7 +4895,12 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     for item in store.list_pending_inputs(active)
                     if "Native work during retirement" in str(item.data)
                 ]
-                assert len(copies) == (1 if phase == "native-paused" else 0)
+                assert copies == []
+                if phase == "native-paused":
+                    assert any(
+                        "1 message reached the old Lead" in str(item.data)
+                        for item in store.list_pending_inputs(active)
+                    )
                 queued_ids = [item.id for item in store.list_pending_inputs(active)]
                 assert await rollover.check(old.id, ALICE)
                 assert [item.id for item in store.list_pending_inputs(active)] == queued_ids
@@ -5534,6 +5544,38 @@ async def test_lead_rollover_crash_and_delivery_contract(
     # These messages arrive after the swap; a reclaimed trigger now takes a fresh snapshot.
     if phase not in {"items", "ratio"}:
         store.append(old.id, [late_input])
+    if phase == "late-origin-not-replayed":
+        from starlette.datastructures import Headers
+
+        from omnigent.server.schemas import SessionEventInput
+        from omnigent.server.startup_inputs import session_inputs
+
+        # A server-capped forward loses no less protection than a person's late input.
+        forwarded = await session_inputs(app).enqueue(
+            old.id,
+            SessionEventInput.model_validate(_message("Private Slack request after snapshot")),
+            user_id=ALICE,
+            headers=Headers(),
+            first=False,
+            factory_level_cap=2,
+        )
+        assert forwarded.data.startup_options.factory_level_cap == 2
+        assert store.transition_pending_input(
+            old.id, forwarded.id, expected="in_progress", status="incomplete"
+        )
+        store.append(
+            old.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="confirmed-forward",
+                    stable_id=forwarded.id,
+                    replaces_pending_id=forwarded.id,
+                    data=forwarded.data,
+                    created_by=ALICE,
+                )
+            ],
+        )
     if phase == "overflow":
         store.append(
             old.id,
@@ -6353,17 +6395,29 @@ async def test_lead_rollover_crash_and_delivery_contract(
     store.delete_label(active, FINISHED)
     assert await recovered.check(active if phase == "deleted-predecessor" else old.id, ALICE)
     queued = store.list_pending_inputs(active)
-    if phase == "overflow":
-        assert len(queued) == 32
-        assert "41 transcript items" in str(queued[-1].data)
+    if phase == "late-origin-not-replayed":
+        assert len(queued) == 2
+        notice = str(queued[-1].data)
+        assert "2 messages reached the old Lead after the handover snapshot" in notice
+        assert "weren't re-run" in notice and old.id in notice
+        all_successor_inputs = str(queued) + str(store.list_items(active).data)
+        assert "Preserve this late request" not in all_successor_inputs
+        assert "Private Slack request after snapshot" not in all_successor_inputs
+        assert store.get_item(active, forwarded.id) is None
+    elif phase == "overflow":
+        assert len(queued) == 3
+        assert "41 transcript items" in str(queued[1].data)
+        assert "At least 30 messages" in str(queued[-1].data)
     elif phase in {"items", "ratio"}:
         assert len(queued) == 1
     elif phase in {"pending", "retried-before-transfer", "submitted", "attachment", "confirmed"}:
-        assert len(queued) == (4 if phase == "submitted" else 3)
+        assert len(queued) == (2 if phase == "confirmed" else 3)
         if phase == "submitted":
-            # The submitted echo is after the saved boundary, so it forwards once as late input.
+            # Only the unsent input moves; the predecessor's confirmed echo is counted.
             assert store.get_item(active, waiting.id).status == "in_progress"
-        assert sum("Durably accepted request" in str(item.data) for item in queued) == 1
+        assert sum("Durably accepted request" in str(item.data) for item in queued) == (
+            0 if phase in {"submitted", "confirmed"} else 1
+        )
         assert store.list_pending_inputs(old.id) == []
         if phase == "attachment":
             moved = store.get_item(active, pending.id)
@@ -6403,7 +6457,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
                 )
             assert closed.value.code == ErrorCode.CONFLICT
     elif phase == "unconfirmed-timeout":
-        assert len(queued) == 3
+        assert len(queued) == 2
         assert store.get_item(old.id, pending.id).status == "failed"
         assert "verify whether they ran" in str(queued[-1].data)
         assert not any("Durably accepted request" in str(item.data) for item in queued)
@@ -6415,7 +6469,8 @@ async def test_lead_rollover_crash_and_delivery_contract(
         assert "A ticket needs attention" in str(queued[-1].data)
     else:
         assert len(queued) == 2
-        assert sum("Preserve this late request" in str(item.data) for item in queued) == 1
+        assert not any("Preserve this late request" in str(item.data) for item in queued)
+        assert "1 message reached the old Lead" in str(queued[-1].data)
     takeover = [item for item in queued if "active Lead" in str(item.data)]
     assert len(takeover) == 1
     assert "LEAD_HANDOFF" in str(takeover[0].data)

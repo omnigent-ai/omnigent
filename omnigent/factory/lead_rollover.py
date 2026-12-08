@@ -788,32 +788,22 @@ class LeadRollover:
             before_position=state["position"],
         )
         before_ids = {item.id for item in before.data}
-        for step, item in enumerate(reversed(page.data), start=1):
-            if (
-                item.id in before_ids
-                or item.response_id == TRANSFERRED_INPUT_RESPONSE_ID
-                or not isinstance(item.data, MessageData)
-                or item.data.role != "user"
-            ):
-                continue
-            text = (
-                "This request may already have been handled. Check existing results "
-                "before repeating side effects.\n"
-            ) + fenced_data(
-                "LATE_INPUT",
-                f"old Lead {old.id}, input {item.id}",
-                json.dumps(item.data.content, ensure_ascii=False),
-                max_chars=8000,
-            )
-            if not await deliver(step, item.id, text, item.created_by):
-                return False
+        # Echoes can lose their cap and origin metadata. Count late requests without
+        # copying their text into an executable input on the successor.
+        late_count = sum(
+            item.id not in before_ids
+            and item.response_id != TRANSFERRED_INPUT_RESPONSE_ID
+            and isinstance(item.data, MessageData)
+            and item.data.role == "user"
+            for item in page.data
+        )
         current = await asyncio.to_thread(store.get_conversation, old.id, label_keys=())
         count = (current.next_position or 0) - state["position"] if current else 0
         if count > LATE_ITEMS and not await deliver(
-            LATE_ITEMS + 1,
+            1,
             "overflow",
             f"The previous Lead has {count} transcript items since the handoff snapshot. "
-            f"Forwarding is limited to the latest {LATE_ITEMS} messages. "
+            f"The late-message count covers only the latest {LATE_ITEMS} messages. "
             f"Open archived session {old.id} to inspect the rest.",
         ):
             return False
@@ -835,13 +825,21 @@ class LeadRollover:
                 else str(failed_count)
             )
         more = "More may exist. " if unconfirmed.truncated else ""
-        if (failed_count or unconfirmed.truncated) and not await deliver(
-            LATE_ITEMS + 2,
-            "undelivered",
-            f"The previous Lead has {count_text} failed or unconfirmed inputs. {more}"
-            f"Inspect archived session {old.id} and verify whether they ran "
-            "before repeating them.",
-        ):
+        notices = []
+        if late_count:
+            lower_bound = "At least " if count > LATE_ITEMS else ""
+            noun = "message" if late_count == 1 else "messages"
+            notices.append(
+                f"{lower_bound}{late_count} {noun} reached the old Lead after the handover "
+                f"snapshot and weren't re-run; see archived session {old.id}."
+            )
+        if failed_count or unconfirmed.truncated:
+            notices.append(
+                f"The previous Lead has {count_text} failed or unconfirmed inputs. {more}"
+                f"Inspect archived session {old.id} and verify whether they ran "
+                "before repeating them."
+            )
+        if notices and not await deliver(2, "undelivered", "\n\n".join(notices)):
             return False
         await asyncio.to_thread(
             store.set_labels, successor_id, {FINISHED: "1", DELIVERED_THROUGH: ""}
