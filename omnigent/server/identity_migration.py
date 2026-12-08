@@ -61,6 +61,7 @@ from omnigent.db.db_models import (
     current_workspace_id,
 )
 from omnigent.db.query_context import query_name_scope
+from omnigent.db.utils import make_named_managed_session_maker, run_write_transaction
 from omnigent.server.auth import _RESERVED_USERS
 from omnigent.stores.space_store import NotFound, SpaceStore
 
@@ -287,36 +288,36 @@ def _count_reply_authors(session: Session, old_id: str, report: RemapReport) -> 
 
 
 def _drain_reply_authors(engine: Engine, old_id: str, new_id: str, report: RemapReport) -> None:
-    """Repoint an author's replies in bounded batches, one transaction each.
+    """Repoint an author's replies in bounded batches, one committed transaction each.
 
     Updated rows leave the ``(workspace_id, created_by)`` index range, so each batch
     seeks the range afresh. Rerunning a remap resumes an interrupted drain.
     """
+    sessions = make_named_managed_session_maker(
+        engine, query_name_prefix="omnigent.identity_migration", immediate=True
+    )
+
+    def move_batch(session: Session) -> tuple[int, int]:
+        scope = _reply_author_scope(old_id)
+        batch = session.execute(
+            select(*_REPLY_KEYS).where(*scope).order_by(*_REPLY_KEYS).limit(_REPLY_AUTHOR_BATCH)
+        ).all()
+        if not batch:
+            return 0, 0
+        result = cast(
+            CursorResult[tuple[object]],
+            session.execute(
+                update(SqlCommentReply)
+                .where(*scope, tuple_(*_REPLY_KEYS).in_([tuple(row) for row in batch]))
+                .values(created_by=new_id)
+            ),
+        )
+        return len(batch), result.rowcount or 0
+
     while True:
-        with (
-            query_name_scope("omnigent.identity_migration.remap_reply_authors"),
-            Session(engine) as session,
-            session.begin(),
-        ):
-            scope = _reply_author_scope(old_id)
-            batch = session.execute(
-                select(*_REPLY_KEYS)
-                .where(*scope)
-                .order_by(*_REPLY_KEYS)
-                .limit(_REPLY_AUTHOR_BATCH)
-            ).all()
-            if not batch:
-                return
-            result = cast(
-                CursorResult[tuple[object]],
-                session.execute(
-                    update(SqlCommentReply)
-                    .where(*scope, tuple_(*_REPLY_KEYS).in_([tuple(row) for row in batch]))
-                    .values(created_by=new_id)
-                ),
-            )
-        report._bump(SqlCommentReply.__tablename__, result.rowcount or 0)
-        if len(batch) < _REPLY_AUTHOR_BATCH or not result.rowcount:
+        selected, moved = run_write_transaction(sessions, "drain_reply_authors", move_batch)
+        report._bump(SqlCommentReply.__tablename__, moved)
+        if selected < _REPLY_AUTHOR_BATCH or not moved:
             return
 
 
