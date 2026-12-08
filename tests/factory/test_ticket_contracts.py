@@ -583,6 +583,18 @@ def test_safe_filter_projections(
     assert store.get_ticket(project, ticket.id).labels == labels
 
 
+def test_legacy_custom_kind_is_persisted_on_create(store: Any, project: str) -> None:
+    """Guards legacy allowlisting through the ORM create path, beyond the helper contract."""
+    from omnigent.db.db_models import SqlProject
+    from omnigent.stores.project_store.sqlalchemy_store import encode_config
+
+    with store._session_immediate("configure_legacy_test_kind") as session:
+        row = session.get(SqlProject, (0, project))
+        row.config = encode_config({"factory": {"kinds": ["incident"]}})
+    ticket = _create(store, project, labels=[{"key": "kind", "value": "incident"}])
+    assert _filter_columns(store, ticket, "kind") == ("incident",)
+
+
 @pytest.mark.parametrize("assignee", ["Role name", "person@example.test"])
 def test_removed_filter_projections(store: Any, project: str, ticket: Any, assignee: str) -> None:
     """Guards the critical privacy grid that excludes person data from plaintext role IDs."""

@@ -187,8 +187,8 @@ describe("ProjectHomeTitle", () => {
     { name: "Viewer", level: 1, menu: ["View mandate"] },
     // A shared Editor also edits the stages.
     { name: "Editor", level: 2, menu: ["Edit stages", "View mandate"] },
-    // A shared Manager changes the mandate too.
-    { name: "Manager", level: 3, menu: ["Edit stages", "Edit mandate"] },
+    // A shared Manager changes the mandate too, and shares the project.
+    { name: "Manager", level: 3, menu: ["Edit stages", "Edit mandate", "Share"] },
   ])("keeps a shared $name's header from creating a personal project", async ({ level, menu }) => {
     mocks.factoryFeature = true;
     mocks.realFactoryProject = true;

@@ -1,15 +1,7 @@
 // Who a Factory project is shared with, and at which level. Only a Manager, the owner
 // included, may see or change it; the server enforces every level and sharing mode.
 
-import {
-  type FormEvent,
-  type Ref,
-  useId,
-  useMemo,
-  useRef,
-  useState,
-  useSyncExternalStore,
-} from "react";
+import { type FormEvent, useId, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import {
   replaceEqualDeep,
   useInfiniteQuery,
@@ -17,7 +9,7 @@ import {
   useMutation,
   useQueryClient,
 } from "@tanstack/react-query";
-import { InfoIcon, ShareIcon, Trash2Icon } from "lucide-react";
+import { InfoIcon, Trash2Icon } from "lucide-react";
 import { UserSuggestionCombobox } from "@/components/PermissionsModal";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
@@ -40,7 +32,6 @@ import { useUserSearch } from "@/hooks/useUserSearch";
 import {
   FACTORY_SHARE_LEVELS,
   type FactoryShareLevel,
-  canManageShares,
   factoryKeys,
   factorySharesKey,
   listFactoryShares,
@@ -74,42 +65,6 @@ interface ShareChange {
 /** A route this server lacks answers without an error code; Factory refusals carry one. */
 export function sharingUnsupported(cause: unknown): boolean {
   return cause instanceof ApiError && [404, 405].includes(cause.status) && cause.code === null;
-}
-
-/** Opens the project's sharing; shown only to a Manager, as the share routes refuse others. */
-export function FactoryShareButton({
-  projectId,
-  projectName,
-  owner,
-  level,
-  buttonRef,
-}: {
-  projectId: string;
-  projectName: string;
-  owner: boolean;
-  level: number;
-  buttonRef?: Ref<HTMLButtonElement>;
-}) {
-  const [open, setOpen] = useState(false);
-  const allowed = canManageShares(level);
-  // Losing Manager closes the dialog for good rather than until the access comes back.
-  if (open && !allowed) setOpen(false);
-  if (!allowed) return null;
-  return (
-    <>
-      <Button ref={buttonRef} size="sm" variant="outline" onClick={() => setOpen(true)}>
-        <ShareIcon /> Share
-      </Button>
-      {open && (
-        <FactoryShareDialog
-          projectId={projectId}
-          projectName={projectName}
-          owner={owner}
-          onClose={() => setOpen(false)}
-        />
-      )}
-    </>
-  );
 }
 
 export function FactoryShareDialog({

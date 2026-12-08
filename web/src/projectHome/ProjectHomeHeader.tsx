@@ -9,6 +9,7 @@ import {
   ScrollTextIcon,
   SearchIcon,
   Settings2Icon,
+  ShareIcon,
   Trash2Icon,
   XIcon,
 } from "lucide-react";
@@ -31,6 +32,7 @@ import { useProjectConfig, useProjects } from "@/hooks/useConversations";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { canManageShares } from "@/lib/factoryApi";
 import { cn } from "@/lib/utils";
 import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
 import { MOBILE_GLASS_SURFACE } from "@/shell/mobileGlass";
@@ -41,6 +43,7 @@ import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
 import { FactoryProjectActions } from "./FactoryProjectActions";
 import { FactoryPhoneSearch } from "./FactoryPhoneSearch";
 import { FactoryMandateDialog } from "./FactoryMandateDialog";
+import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { teamAccess } from "./FactoryTeamDialog";
 
@@ -241,8 +244,15 @@ function ProjectHomeActionsMenu({
   if (editingStages !== null && editingStages !== stagesProjectId) setEditingStages(null);
   const [editingMandate, setEditingMandate] = useState<string | null>(null);
   if (editingMandate !== null && editingMandate !== mandateProjectId) setEditingMandate(null);
+  // Only a Manager, the owner included, sees or changes who the project is shared with.
+  const shareProjectId =
+    factory.permissionLevel !== null && canManageShares(factory.permissionLevel)
+      ? factory.projectId
+      : null;
+  const [sharing, setSharing] = useState<string | null>(null);
+  if (sharing !== null && sharing !== shareProjectId) setSharing(null);
   // Set as the menu closes, so its focus return doesn't pull focus out of the dialog.
-  const opening = useRef<"stages" | "mandate" | null>(null);
+  const opening = useRef<"stages" | "mandate" | "share" | null>(null);
   const openComposer = useOpenProjectComposer(projectName, canCreateSession);
   useProjectHomePaletteCommands(
     projectName,
@@ -316,7 +326,8 @@ function ProjectHomeActionsMenu({
             event.preventDefault();
             opening.current = null;
             if (dialog === "stages") setEditingStages(stagesProjectId);
-            else setEditingMandate(mandateProjectId);
+            else if (dialog === "mandate") setEditingMandate(mandateProjectId);
+            else setSharing(shareProjectId);
           }}
         >
           {isMobile && <SessionMenuHeader title={projectName} />}
@@ -347,6 +358,18 @@ function ProjectHomeActionsMenu({
             >
               <ScrollTextIcon className="size-3.5" />
               {canEditMandate ? "Edit mandate" : "View mandate"}
+            </DropdownMenuItem>
+          )}
+          {shareProjectId !== null && (
+            <DropdownMenuItem
+              className={itemClass}
+              data-testid="project-share"
+              onSelect={() => {
+                opening.current = "share";
+              }}
+            >
+              <ShareIcon className="size-3.5" />
+              Share
             </DropdownMenuItem>
           )}
           {ownerActions && actions.mute && (
@@ -393,6 +416,14 @@ function ProjectHomeActionsMenu({
           projectName={projectName}
           owner={factory.owner}
           onClose={() => setEditingMandate(null)}
+        />
+      )}
+      {sharing !== null && sharing === shareProjectId && (
+        <FactoryShareDialog
+          projectId={sharing}
+          projectName={projectName}
+          owner={factory.owner}
+          onClose={() => setSharing(null)}
         />
       )}
     </div>

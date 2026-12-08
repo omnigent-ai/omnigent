@@ -1760,7 +1760,12 @@ it.each([
 ] as const)(
   "refetches a denied link %s (%s, read denied: %s)",
   async (action, status, readDenied) => {
-    const saved = { ...file, type: "link", link_url: "https://example.com/doc" };
+    const saved = {
+      ...file,
+      type: "link",
+      link_url: "https://example.com/doc",
+      description: "Protected design review description",
+    };
     let denied = false;
     let reads = 0;
     serve((path, init) => {
@@ -1787,6 +1792,7 @@ it.each([
       />,
     );
     expect(await screen.findByRole("link", { name: /Open link:/ })).toBeInTheDocument();
+    expect(await screen.findByText(saved.description)).toBeInTheDocument();
     if (action === "move") {
       fireEvent.pointerDown(screen.getByRole("button", { name: `Actions for ${file.title}` }), {
         button: 0,
@@ -1811,6 +1817,7 @@ it.each([
       return;
     }
     expect(await screen.findByRole("heading", { name: "File" })).toBeInTheDocument();
+    expect(screen.queryByText(saved.description)).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
     expect(screen.queryByLabelText("Move to folder")).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /Open link:/ })).not.toBeInTheDocument();
