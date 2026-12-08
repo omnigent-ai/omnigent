@@ -3,7 +3,9 @@ import { afterEach, describe, expect, it } from "vitest";
 import {
   DEFAULT_FILE_VIEW_PREFERENCES,
   readFileViewPreferences,
+  useFileViewPreference,
   useStickyScroll,
+  writeFileViewPreference,
   writeFileViewPreferences,
   writeStickyScroll,
 } from "./fileViewPreferences";
@@ -74,6 +76,29 @@ describe("fileViewPreferences", () => {
       // A record saved before sticky scroll existed, or a bad value, keeps it on.
       stickyScroll: true,
     });
+  });
+});
+
+describe("useFileViewPreference", () => {
+  it("follows a change made from any other view, keeping the other preferences", () => {
+    writeFileViewPreferences({ ...DEFAULT_FILE_VIEW_PREFERENCES, stickyScroll: false });
+    const first = renderHook(() => useFileViewPreference("diffLayout"));
+    const second = renderHook(() => useFileViewPreference("diffLayout"));
+    expect(first.result.current).toBe("unified");
+    act(() => writeFileViewPreference("diffLayout", "split"));
+    expect(first.result.current).toBe("split");
+    expect(second.result.current).toBe("split");
+    expect(readFileViewPreferences()).toMatchObject({ diffLayout: "split", stickyScroll: false });
+  });
+
+  it("follows another window's change", () => {
+    const { result } = renderHook(() => useFileViewPreference("hideWhitespace"));
+    expect(result.current).toBe(false);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ hideWhitespace: true }));
+    act(() => {
+      window.dispatchEvent(new StorageEvent("storage", { key: STORAGE_KEY }));
+    });
+    expect(result.current).toBe(true);
   });
 });
 

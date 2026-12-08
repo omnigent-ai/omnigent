@@ -110,16 +110,31 @@ function subscribe(listener: () => void): () => void {
   };
 }
 
-/** Live sticky scroll choice, including changes from ⌘K or another window. */
-export function useStickyScroll(): boolean {
+/** One preference, live: a change from any view, ⌘K, or another window shows at once. */
+export function useFileViewPreference<Key extends keyof FileViewPreferences>(
+  key: Key,
+): FileViewPreferences[Key] {
   return useSyncExternalStore(
     subscribe,
-    () => readFileViewPreferences().stickyScroll,
-    () => DEFAULT_FILE_VIEW_PREFERENCES.stickyScroll,
+    () => readFileViewPreferences()[key],
+    () => DEFAULT_FILE_VIEW_PREFERENCES[key],
   );
+}
+
+/** Save one preference, keeping the others as they are. */
+export function writeFileViewPreference<Key extends keyof FileViewPreferences>(
+  key: Key,
+  value: FileViewPreferences[Key],
+): void {
+  writeFileViewPreferences({ ...readFileViewPreferences(), [key]: value });
+}
+
+/** Live sticky scroll choice, including changes from ⌘K or another window. */
+export function useStickyScroll(): boolean {
+  return useFileViewPreference("stickyScroll");
 }
 
 /** Turn sticky scroll on or off, keeping the other file-view preferences. */
 export function writeStickyScroll(enabled: boolean): void {
-  writeFileViewPreferences({ ...readFileViewPreferences(), stickyScroll: enabled });
+  writeFileViewPreference("stickyScroll", enabled);
 }
