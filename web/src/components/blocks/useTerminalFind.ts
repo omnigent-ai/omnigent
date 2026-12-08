@@ -1,7 +1,7 @@
 // Find state for one terminal: whether its find bar is open, the query and options, and the
 // match count. ⌘F opens it through findRouting while focus is in the terminal.
 
-import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type RefObject, useCallback, useEffect, useMemo, useState } from "react";
 import { DEFAULT_FIND_OPTIONS, type FindOptions } from "@/components/FindBar";
 import { useFindSurface } from "@/lib/findRouting";
 import {
@@ -10,7 +10,6 @@ import {
   terminalFindColors,
   terminalFindStatus,
   terminalSearchOptions,
-  type TerminalFindAnchor,
   type TerminalFindResults,
 } from "./terminalFind";
 import type { TerminalSession } from "./TerminalSession";
@@ -18,14 +17,8 @@ import type { TerminalSession } from "./TerminalSession";
 /** What find needs from a live terminal. */
 export type TerminalFindTarget = Pick<
   TerminalSession,
-  "find" | "clearFind" | "onFindResults" | "focus" | "findAnchor" | "restoreFind" | "onScreenWrite"
+  "find" | "clearFind" | "onFindResults" | "focus"
 >;
-
-/** The selected match of a query, kept so a reconnected terminal selects the same one. */
-interface SelectedMatch {
-  query: string;
-  match: TerminalFindAnchor;
-}
 
 export interface UseTerminalFindOptions {
   /** The terminal's root: ⌘F opens this find while focus is inside it. */
@@ -55,6 +48,11 @@ export interface TerminalFind {
   openFind: () => void;
   /** Closes the bar, removes the highlights, and gives the terminal the keyboard back. */
   close: () => void;
+  /**
+   * Closes the bar and clears its query and highlights without moving focus, for a connection
+   * that dropped or was replaced: its output, and the matches in it, are gone.
+   */
+  dismiss: () => void;
 }
 
 export function useTerminalFind({
@@ -69,9 +67,6 @@ export function useTerminalFind({
   const [query, setQuery] = useState("");
   const [options, setOptions] = useState<FindOptions>(DEFAULT_FIND_OPTIONS);
   const [results, setResults] = useState<TerminalFindResults | null>(null);
-  const selected = useRef<SelectedMatch | null>(null);
-  // Stops waiting for a reconnected terminal's output to show the selected match again.
-  const stopRestoring = useRef<(() => void) | null>(null);
 
   const openFind = useCallback(() => {
     setOpen(true);
@@ -94,57 +89,23 @@ export function useTerminalFind({
     return getTarget()?.onFindResults(setResults);
   }, [open, getTarget, targetKey]);
 
-  // Each change (query, options, theme, reconnect) searches afresh in place: the selected match
-  // stays while it still matches, in a reconnected terminal too. Only Enter and Shift+Enter move.
+  // Each change (query, options, theme, the first connect) searches afresh in place: the selected
+  // match stays while it still matches. Only Enter and Shift+Enter move to another one.
   useEffect(() => {
     if (!open) return;
     const target = getTarget();
     target?.clearFind();
     if (!query || !searchable) {
       setResults(null);
-      selected.current = null;
       return;
     }
-    if (!target) return;
-    const remember = () => {
-      const match = target.findAnchor();
-      selected.current = match ? { query, match } : null;
-    };
-    const inPlace = { ...searchOptions, incremental: true };
-    const previous = selected.current?.query === query ? selected.current.match : null;
-    if (previous && target.restoreFind(query, inPlace, previous)) {
-      remember();
-      return;
-    }
-    target.find(query, inPlace, "previous");
-    if (!previous) {
-      remember();
-      return;
-    }
-    // A new attach may not have drawn the earlier output yet: select the same match once it has.
-    let unsubscribe = () => {};
-    const stopWaiting = () => {
-      unsubscribe();
-      if (stopRestoring.current === stopWaiting) stopRestoring.current = null;
-    };
-    unsubscribe = target.onScreenWrite(() => {
-      if (!target.restoreFind(query, inPlace, previous)) return;
-      stopWaiting();
-      remember();
-    });
-    stopRestoring.current = stopWaiting;
-    return stopWaiting;
+    target?.find(query, { ...searchOptions, incremental: true }, "previous");
   }, [open, query, searchable, searchOptions, getTarget, targetKey]);
 
   const step = useCallback(
     (direction: "next" | "previous") => {
       if (!query || !searchable) return;
-      const target = getTarget();
-      if (!target) return;
-      stopRestoring.current?.();
-      target.find(query, searchOptions, direction);
-      const match = target.findAnchor();
-      selected.current = match ? { query, match } : null;
+      getTarget()?.find(query, searchOptions, direction);
     },
     [query, searchable, searchOptions, getTarget],
   );
@@ -155,6 +116,13 @@ export function useTerminalFind({
     const target = getTarget();
     target?.clearFind();
     target?.focus();
+  }, [getTarget]);
+
+  const dismiss = useCallback(() => {
+    getTarget()?.clearFind();
+    setOpen(false);
+    setQuery("");
+    setResults(null);
   }, [getTarget]);
 
   return {
@@ -170,5 +138,6 @@ export function useTerminalFind({
     previous: useCallback(() => step("previous"), [step]),
     openFind,
     close,
+    dismiss,
   };
 }

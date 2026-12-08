@@ -382,6 +382,9 @@ export function TerminalView({
     shown,
     background: terminalBackground,
   });
+  // A dropped or replaced connection closes find, so a reconnect behaves as it does with find shut.
+  const dismissFindRef = useRef(find.dismiss);
+  dismissFindRef.current = find.dismiss;
 
   useEffect(() => {
     clipboardMountedRef.current = true;
@@ -393,6 +396,7 @@ export function TerminalView({
 
   // Stable dispatcher: updates local state and notifies the parent.
   const notifyState = useCallback((next: ConnectionState) => {
+    if (next.kind === "closed" || next.kind === "error") dismissFindRef.current();
     setState(next);
     onStateChangeRef.current?.(next);
   }, []);
@@ -570,6 +574,7 @@ export function TerminalView({
   // arrived in React 19), so without this every remount would abandon
   // the previous session — xterm buffers, observers, and all.
   const disposeActiveSession = useCallback(() => {
+    dismissFindRef.current();
     sessionRef.current?.dispose();
     sessionRef.current = null;
   }, []);

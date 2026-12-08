@@ -116,7 +116,7 @@ function continuesFullRowToken(above: IBufferLine, row: IBufferLine, cols: numbe
  * Whether ``row`` ends in the empty cell xterm leaves when a wide character didn't fit in
  * the last column and wrapped onto ``next`` early. Row text reads that cell as a space.
  */
-export function endsInWideWrapPadding(
+function endsInWideWrapPadding(
   row: IBufferLine,
   next: IBufferLine | undefined,
   cell: IBufferCell,

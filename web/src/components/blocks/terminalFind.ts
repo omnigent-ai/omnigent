@@ -2,8 +2,6 @@
 // and the match colors. The search itself is xterm's search addon, run by TerminalSession.
 
 import type { ISearchOptions } from "@xterm/addon-search";
-import type { IBuffer } from "@xterm/xterm";
-import { endsInWideWrapPadding } from "./TerminalLinkProvider";
 import type { FindOptions } from "@/components/FindBar";
 import { isHexColor, mixHexColors } from "@/lib/customTheme";
 import { getStyleRoot } from "@/lib/host";
@@ -16,38 +14,6 @@ export interface TerminalFindResults {
   /** Zero-based, or -1 when the selected match is past the counted ones. */
   index: number;
   count: number;
-}
-
-/** Where the selected match starts in the scrollback, and its text. */
-export interface TerminalFindAnchor {
-  row: number;
-  col: number;
-  text: string;
-}
-
-/**
- * The `length` characters of `buffer` from `row` and `col`, following soft wraps onto later rows
- * as a selection reads them: without the padding cell before a wide character that wrapped early.
- */
-export function bufferTextAt(
-  buffer: Pick<IBuffer, "getLine" | "getNullCell" | "length">,
-  row: number,
-  col: number,
-  length: number,
-): string {
-  const cell = buffer.getNullCell();
-  let text = "";
-  let line = buffer.getLine(row);
-  let start = col;
-  for (let index = row; line && text.length < length; index += 1) {
-    const next = index + 1 < buffer.length ? buffer.getLine(index + 1) : undefined;
-    const rowText = line.translateToString(false, start);
-    text += endsInWideWrapPadding(line, next, cell) ? rowText.slice(0, -1) : rowText;
-    if (!next?.isWrapped) break;
-    line = next;
-    start = 0;
-  }
-  return text.slice(0, length);
 }
 
 /** Match backgrounds: every match dim, the selected one strong, as the app's other finds paint. */

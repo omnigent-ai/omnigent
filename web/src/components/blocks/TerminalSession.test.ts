@@ -6,7 +6,6 @@
 // terminal link provider delegates to — the piece that makes terminal URLs
 // open the right way — so we pin it here.
 
-import { act, renderHook } from "@testing-library/react";
 import { Terminal } from "@xterm/xterm";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -35,7 +34,6 @@ import { terminalSurfaceColors } from "@/lib/terminalPalette";
 import { PALETTES } from "@/lib/themePalette";
 import { DEFAULT_FIND_OPTIONS } from "@/components/FindBar";
 import { terminalFindColors, terminalSearchOptions } from "./terminalFind";
-import { useTerminalFind } from "./useTerminalFind";
 
 describe("openTerminalLink", () => {
   afterEach(() => {
@@ -1386,129 +1384,6 @@ describe("TerminalSession", () => {
     expect(scrollLines).toHaveBeenCalledTimes(1);
     expect(scrollLines.mock.calls[0]![0]).toBeLessThan(-term.rows);
     session.dispose();
-  });
-
-  it("selects the same match in a new attach whose output has it in the same place", async () => {
-    const output = "build one\r\nbuild two\r\nbuild three\r\n";
-    const write = (session: TerminalSession, data: string) =>
-      new Promise<void>((resolve) => {
-        (session as unknown as { term: Terminal }).term.write(data, resolve);
-      });
-    const options = terminalSearchOptions(
-      DEFAULT_FIND_OPTIONS,
-      terminalFindColors("#ffffff", "#d4972a"),
-    );
-    const before = makeSession().session;
-    await write(before, output);
-    before.find("build", options, "previous");
-    before.find("build", options, "previous");
-    const anchor = before.findAnchor();
-    expect(anchor).toEqual({ row: 1, col: 0, text: "build" });
-    before.dispose();
-    expect(before.findAnchor()).toBeNull();
-
-    const after = makeSession().session;
-    const results: { index: number; count: number }[] = [];
-    after.onFindResults((result) => results.push(result));
-    // Before its output arrives there is nothing to select.
-    expect(after.restoreFind("build", options, anchor!)).toBe(false);
-    expect(results).toEqual([]);
-    await write(after, output);
-    expect(after.restoreFind("build", options, anchor!)).toBe(true);
-    expect(results.at(-1)).toEqual({ index: 1, count: 3 });
-    expect(after.findAnchor()).toEqual(anchor);
-    after.dispose();
-
-    // Other text in that place isn't the same match.
-    const changed = makeSession().session;
-    await write(changed, "build one\r\nother two\r\nbuild three\r\n");
-    expect(changed.restoreFind("build", options, anchor!)).toBe(false);
-    changed.dispose();
-
-    // An older match across a wide character that wrapped early, leaving an empty last cell.
-    const wideSession = () => {
-      const session = makeSession().session;
-      const { cols } = (session as unknown as { term: Terminal }).term;
-      return { session, output: `${"a".repeat(cols - 2)}x界\r\nx界\r\n` };
-    };
-    const wideBefore = wideSession();
-    await write(wideBefore.session, wideBefore.output);
-    wideBefore.session.find("x界", options, "previous");
-    wideBefore.session.find("x界", options, "previous");
-    const wideAnchor = wideBefore.session.findAnchor();
-    expect(wideAnchor).toMatchObject({ row: 0, text: "x界" });
-    wideBefore.session.dispose();
-
-    const wideAfter = wideSession();
-    const wideResults: { index: number; count: number }[] = [];
-    wideAfter.session.onFindResults((result) => wideResults.push(result));
-    await write(wideAfter.session, wideAfter.output);
-    expect(wideAfter.session.restoreFind("x界", options, wideAnchor!)).toBe(true);
-    expect(wideResults.at(-1)).toEqual({ index: 0, count: 2 });
-    expect(wideAfter.session.findAnchor()).toEqual(wideAnchor);
-    wideAfter.session.dispose();
-  });
-
-  it("keeps the view's selected match across a reconnect to a new attach", async () => {
-    // A reconnect replaces the session; the view's find must not jump to the newest match.
-    const output = "build one\r\nbuild two\r\nbuild three\r\n";
-    const write = (session: TerminalSession, data: string) =>
-      new Promise<void>((resolve) => {
-        (session as unknown as { term: Terminal }).term.write(data, resolve);
-      });
-    const selectedRow = (session: TerminalSession) =>
-      (session as unknown as { term: Terminal }).term.getSelectionPosition()?.start.y;
-    let current = makeSession().session;
-    await write(current, output);
-    const root = { current: document.createElement("div") };
-    // Stable, as the view's is.
-    const getTarget = () => current;
-    const { result, rerender } = renderHook(
-      ({ targetKey }: { targetKey: number }) =>
-        useTerminalFind({
-          root,
-          getTarget,
-          targetKey,
-          shown: false,
-          background: "#ffffff",
-        }),
-      { initialProps: { targetKey: 0 } },
-    );
-    act(() => result.current.openFind());
-    act(() => result.current.setQuery("build"));
-    expect(result.current.status).toBe("3 of 3");
-    act(() => result.current.previous());
-    expect(result.current.status).toBe("2 of 3");
-
-    // The new attach draws the same output after it connects.
-    current.dispose();
-    current = makeSession().session;
-    rerender({ targetKey: 1 });
-    await act(() => write(current, output));
-    expect(result.current.status).toBe("2 of 3");
-    // It survives the addon's own re-count once output settles.
-    await act(
-      () =>
-        new Promise((resolve) => {
-          setTimeout(resolve, 300);
-        }),
-    );
-    expect(result.current.status).toBe("2 of 3");
-    expect(selectedRow(current)).toBe(1);
-
-    // One that already has it selects the match at once.
-    const next = makeSession().session;
-    await write(next, output);
-    current.dispose();
-    current = next;
-    rerender({ targetKey: 2 });
-    expect(result.current.status).toBe("2 of 3");
-    expect(selectedRow(current)).toBe(1);
-
-    // Stepping still moves on from it.
-    act(() => result.current.next());
-    expect(result.current.status).toBe("3 of 3");
-    current.dispose();
   });
 
   it("does not trust raw pane OSC 52 clipboard writes", async () => {

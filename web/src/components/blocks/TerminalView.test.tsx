@@ -113,9 +113,6 @@ vi.mock("./TerminalSession", async (importOriginal) => ({
     });
     find = vi.fn();
     clearFind = vi.fn();
-    findAnchor = vi.fn(() => null);
-    restoreFind = vi.fn(() => false);
-    onScreenWrite = vi.fn(() => () => {});
     onFindResults = vi.fn((listener: (results: { index: number; count: number }) => void) => {
       const instance = terminalSessionMock.instances.find((entry) => entry.find === this.find);
       if (instance) instance.findResults = listener;
@@ -1464,12 +1461,12 @@ describe("shell command paste", () => {
 });
 
 describe("find in terminal", () => {
-  function usePlatform(platform: "MacIntel" | "Linux x86_64") {
+  function stubPlatform(platform: "MacIntel" | "Linux x86_64") {
     vi.stubGlobal("navigator", { ...navigator, platform, userAgentData: undefined });
   }
 
   // A connected terminal with focus in it, as xterm's input textarea holds it.
-  async function focusedTerminal(props: { active?: boolean } = {}) {
+  async function focusedTerminal(props: { active?: boolean; directAttachUrl?: string } = {}) {
     const view = render(
       <TooltipProvider>
         <TerminalView sessionId="conv_abc" terminalId="terminal_bash_s1" {...props} />
@@ -1489,7 +1486,7 @@ describe("find in terminal", () => {
   afterEach(() => vi.unstubAllGlobals());
 
   it("opens on ⌘F, searches as you type, steps with Enter, and closes with Esc", async () => {
-    usePlatform("MacIntel");
+    stubPlatform("MacIntel");
     const { session, input } = await focusedTerminal();
 
     const key = new KeyboardEvent("keydown", {
@@ -1543,8 +1540,86 @@ describe("find in terminal", () => {
     expect(session.focus).toHaveBeenCalled();
   });
 
+  // Opens find on a focused, connected terminal and searches for "build".
+  async function searchingTerminal(props: { directAttachUrl?: string } = {}) {
+    stubPlatform("MacIntel");
+    const terminal = await focusedTerminal(props);
+    act(() => {
+      terminal.input.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "f", metaKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    const field = within(findBar()!).getByRole("textbox", { name: "Find in terminal" });
+    fireEvent.change(field, { target: { value: "build" } });
+    expect(field).toHaveFocus();
+    terminal.session.clearFind.mockClear();
+    return { ...terminal, field };
+  }
+
+  it("closes and clears find when the connection drops, and the reconnect leaves it shut", async () => {
+    const { session, input } = await searchingTerminal();
+
+    act(() => session.onState({ kind: "closed", reason: "code 1006", code: 1006 }));
+    expect(findBar()).toBeNull();
+    expect(session.clearFind).toHaveBeenCalled();
+    // The field is gone, and find hands the keyboard to nothing that's about to go away.
+    expect(document.activeElement).toBe(document.body);
+    expect(session.focus).not.toHaveBeenCalled();
+
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(2), {
+      timeout: RECONNECT_BACKOFF_MS[0] + 1000,
+    });
+    const reconnected = terminalSessionMock.instances[1]!;
+    act(() => reconnected.onState({ kind: "connected" }));
+    expect(findBar()).toBeNull();
+    expect(reconnected.find).not.toHaveBeenCalled();
+
+    // ⌘F opens a fresh find on the reconnected terminal.
+    reconnected.container.append(input);
+    input.focus();
+    act(() => {
+      input.dispatchEvent(
+        new KeyboardEvent("keydown", { key: "f", metaKey: true, bubbles: true, cancelable: true }),
+      );
+    });
+    expect(within(findBar()!).getByRole("textbox", { name: "Find in terminal" })).toHaveValue("");
+  });
+
+  it("closes find when a new attach replaces a live one", async () => {
+    let upgrade: ((upgraded: boolean) => void) | undefined;
+    vi.mocked(resolveInitialAttachUrl).mockImplementationOnce(async (_direct, relay) => relay);
+    vi.mocked(watchDirectUpgrade).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          upgrade = resolve;
+        }),
+    );
+    const { session } = await searchingTerminal({
+      directAttachUrl: "ws://127.0.0.1:54321/attach?token=t",
+    });
+
+    await act(async () => upgrade!(true));
+    await waitFor(() => expect(terminalSessionMock.instances).toHaveLength(2));
+    expect(findBar()).toBeNull();
+    expect(session.clearFind).toHaveBeenCalled();
+    expect(terminalSessionMock.instances[1]!.find).not.toHaveBeenCalled();
+  });
+
+  it("leaves focus where the user moved it when the connection drops", async () => {
+    const { session } = await searchingTerminal();
+    const composer = document.createElement("textarea");
+    document.body.append(composer);
+    composer.focus();
+
+    act(() => session.onState({ kind: "closed", reason: "code 1006", code: 1006 }));
+    expect(findBar()).toBeNull();
+    expect(composer).toHaveFocus();
+    expect(session.focus).not.toHaveBeenCalled();
+    composer.remove();
+  });
+
   it("claims the ⌘F the desktop menu replays at the window", async () => {
-    usePlatform("MacIntel");
+    stubPlatform("MacIntel");
     await focusedTerminal();
     const key = new KeyboardEvent("keydown", {
       key: "f",
@@ -1560,7 +1635,7 @@ describe("find in terminal", () => {
   });
 
   it("leaves Ctrl+F to the shell off the Mac", async () => {
-    usePlatform("Linux x86_64");
+    stubPlatform("Linux x86_64");
     const { input } = await focusedTerminal();
     const key = new KeyboardEvent("keydown", {
       key: "f",
@@ -1576,7 +1651,7 @@ describe("find in terminal", () => {
   });
 
   it("offers no find while the terminal is hidden", async () => {
-    usePlatform("MacIntel");
+    stubPlatform("MacIntel");
     const { input } = await focusedTerminal({ active: false });
     const key = new KeyboardEvent("keydown", {
       key: "f",

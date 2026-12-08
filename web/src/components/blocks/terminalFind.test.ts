@@ -1,8 +1,6 @@
-import { Terminal } from "@xterm/xterm";
 import { afterEach, describe, expect, it } from "vitest";
 import { DEFAULT_FIND_OPTIONS } from "@/components/FindBar";
 import {
-  bufferTextAt,
   isSearchableQuery,
   readFindHighlight,
   TERMINAL_FIND_LIMIT,
@@ -89,45 +87,5 @@ describe("terminalSearchOptions", () => {
         activeMatchColorOverviewRuler: "#222222",
       },
     });
-  });
-});
-
-describe("bufferTextAt", () => {
-  // A real xterm buffer, 10 columns wide, so wraps are xterm's own.
-  async function buffer(output: string) {
-    const term = new Terminal({ cols: 10, rows: 4, allowProposedApi: true });
-    await new Promise<void>((resolve) => {
-      term.write(output, resolve);
-    });
-    return { term, buffer: term.buffer.active };
-  }
-
-  it("reads the text at a place in one row", async () => {
-    const { term, buffer: rows } = await buffer("one\r\na build");
-    expect(bufferTextAt(rows, 1, 2, 5)).toBe("build");
-    term.dispose();
-  });
-
-  it("follows a match onto the soft-wrapped rows after it, but not past a real line break", async () => {
-    const wrapped = await buffer("xxxxxxxbuild");
-    expect(bufferTextAt(wrapped.buffer, 0, 7, 5)).toBe("build");
-    wrapped.term.dispose();
-    const broken = await buffer("xxxxxxxbui\r\nld");
-    expect(bufferTextAt(broken.buffer, 0, 7, 5)).toBe("bui");
-    broken.term.dispose();
-  });
-
-  it("skips the empty cell a wide character leaves when it wraps early, as a selection does", async () => {
-    // 界 is two cells wide and doesn't fit in the last column, so it starts the next row.
-    const { term, buffer: rows } = await buffer("abcdefghx界");
-    expect(rows.getLine(1)?.isWrapped).toBe(true);
-    expect(bufferTextAt(rows, 0, 8, 2)).toBe("x界");
-    term.dispose();
-  });
-
-  it("is empty past the end of the buffer", async () => {
-    const { term, buffer: rows } = await buffer("one");
-    expect(bufferTextAt(rows, 10, 0, 3)).toBe("");
-    term.dispose();
   });
 });
