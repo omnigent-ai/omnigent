@@ -102,6 +102,7 @@ NOTIFICATION_HANDOFF_PENDING = 6
 NOTIFICATION_DIGEST_PENDING = 7
 NOTIFICATION_BATCH_PENDING = 8
 NOTIFICATION_SINGLETON_PENDING = 9
+NOTIFICATION_ROUTER_PENDING = 10
 HANDOFF_PAYLOAD_KEY = "notification_handoff"
 #: Where an event's payload stores its actor's level cap (see :attr:`EventActor.level_cap`).
 #: Only the store reads and writes it, so no reader of an event's payload sees it.
@@ -123,6 +124,7 @@ NOTIFICATION_STATES = frozenset(
         NOTIFICATION_DIGEST_PENDING,
         NOTIFICATION_BATCH_PENDING,
         NOTIFICATION_SINGLETON_PENDING,
+        NOTIFICATION_ROUTER_PENDING,
     }
 )
 
@@ -551,6 +553,24 @@ def _event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> TicketEve
             ),
         ),
         payload=payload,
+        created_at=row.created_at,
+        notification_state=row.notification_state,
+    )
+
+
+def _pending_event(row: SqlProjectTicketEvent, session_ids: SessionIdCodec) -> PendingNotification:
+    return PendingNotification(
+        workspace_id=row.workspace_id,
+        project_id=row.project_id,
+        ticket_id=row.ticket_id,
+        id=row.id,
+        position=row.position,
+        kind=_EVENT_KIND_NAMES.get(row.kind, "unknown"),
+        actor=EventActor(
+            user_id=row.user_id,
+            session_id=public_session_id(session_ids, row.session_id),
+            agent_id=row.agent_id,
+        ),
         created_at=row.created_at,
         notification_state=row.notification_state,
     )
@@ -1462,6 +1482,20 @@ class SqlAlchemyProjectTicketStore:
         next_cursor = f"{page[-1].position}:{page[-1].id}" if len(rows) > limit and page else None
         return Page([_event(row, self._session_ids) for row in page], next_cursor)
 
+    def first_event(
+        self, project_id: str, ticket_id: str, kind: str
+    ) -> PendingNotification | None:
+        """Read the real first event's metadata before deciding whether to open its payload."""
+        key = self._ticket_key(project_id, ticket_id)
+        if key is None or kind not in EVENT_KINDS:
+            return None
+        query = _first_event_query(key, kind).options(
+            defer(SqlProjectTicketEvent.payload, raiseload=True)
+        )
+        with self._session("select_first_ticket_event") as session:
+            row = session.execute(query).scalars().first()
+            return _pending_event(row, self._session_ids) if row is not None else None
+
     def board_asks(self, project_id: str, tickets: Sequence[Ticket]) -> dict[str, TicketEvent]:
         """Read a bounded candidate page's latest asks.
 
@@ -1616,24 +1650,7 @@ class SqlAlchemyProjectTicketStore:
                 f"{last.workspace_id}:{last.project_id}:{last.ticket_id}:{last.position}:{last.id}"
             )
         return Page(
-            [
-                PendingNotification(
-                    workspace_id=row.workspace_id,
-                    project_id=row.project_id,
-                    ticket_id=row.ticket_id,
-                    id=row.id,
-                    position=row.position,
-                    kind=_EVENT_KIND_NAMES.get(row.kind, "unknown"),
-                    actor=EventActor(
-                        user_id=row.user_id,
-                        session_id=public_session_id(self._session_ids, row.session_id),
-                        agent_id=row.agent_id,
-                    ),
-                    created_at=row.created_at,
-                    notification_state=row.notification_state,
-                )
-                for row in page
-            ],
+            [_pending_event(row, self._session_ids) for row in page],
             next_cursor,
         )
 
@@ -1761,7 +1778,13 @@ class SqlAlchemyProjectTicketStore:
         )
 
     def reserve_notification_batch(
-        self, events: Sequence[TicketEvent], *, session_id: str, text: str
+        self,
+        events: Sequence[TicketEvent],
+        *,
+        session_id: str,
+        text: str,
+        creation_comment: bool = False,
+        creation_comments: Mapping[str, str | None] | None = None,
     ) -> NotificationBatch | None:
         """Reserve a bounded, single-author batch atomically, or lose an overlapping claim.
 
@@ -1769,6 +1792,10 @@ class SqlAlchemyProjectTicketStore:
         strand the other members, and a retry never adds newly arrived events.
         A deleted member's snapshot remains in surviving manifests until those
         tickets are deleted or an explicit rollback cleanup removes the metadata.
+        With *creation_comment*, claim a creation and its first comment before either
+        lane delivers; ordinary digest reservations still require digest-pending rows.
+        *creation_comments* records the first comment observed for each creation;
+        a changed identity under the append lock makes this reservation lose.
         """
         if not events or len(events) > OUTBOX_PAGE_MAX:
             raise TicketStoreError("notification batch exceeds its bound")
@@ -1783,6 +1810,13 @@ class SqlAlchemyProjectTicketStore:
             raise TicketStoreError("notification batch requires one project and author")
         if len(text.encode()) > BATCH_TEXT_MAX_BYTES:
             raise TicketValueTooLargeError("notification batch text exceeds its bound")
+        if creation_comment and (
+            len(events) != 2
+            or [event.kind for event in events] != ["created", "comment"]
+            or events[0].ticket_id != events[1].ticket_id
+            or any(event.actor.session_id or event.actor.agent_id for event in events)
+        ):
+            raise TicketStoreError("creation handoff requires a person's creation and comment")
         members = tuple(sorted({(event.ticket_id, event.id) for event in events}))
         batch = NotificationBatch(
             first.workspace_id,
@@ -1794,12 +1828,25 @@ class SqlAlchemyProjectTicketStore:
             min(event.created_at for event in events),
         )
 
+        expected_states = {event.id: (NOTIFICATION_DIGEST_PENDING,) for event in events}
+        if creation_comment:
+            expected_states = {
+                events[0].id: (NOTIFICATION_PENDING, NOTIFICATION_DIGEST_PENDING),
+                events[1].id: (NOTIFICATION_PENDING,),
+            }
+
+        observed_comments = dict(creation_comments or {})
+        if creation_comment:
+            observed_comments[events[0].id] = events[1].id
+
         def write(session: Session) -> NotificationBatch | None:
+            if not self._lock_creation_comments(session, events, observed_comments):
+                return None
             rows = select_envelope_rows(
                 session, self._batch_rows(batch).with_for_update(), SqlProjectTicketEvent
             )
             if len(rows) != len(members) or any(
-                row.notification_state != NOTIFICATION_DIGEST_PENDING
+                row.notification_state not in expected_states[row.id]
                 or row.user_id != batch.user_id
                 for row in rows
             ):
@@ -1817,12 +1864,13 @@ class SqlAlchemyProjectTicketStore:
         )
 
     def reserve_notification_singleton(
-        self, event: TicketEvent, *, session_id: str
+        self, event: TicketEvent, *, session_id: str, first_comment_id: str | None = None
     ) -> TicketEvent | None:
         """Freeze one recipient and its pending state under the core event's row lock.
 
         The compact manifest copies no event text. If it cannot fit, the write
         rolls back and the worker retries only until the original event expires.
+        A creation also holds the append lock and rechecks *first_comment_id*.
         """
         if current_workspace_id() != event.workspace_id:
             raise EnvelopeWorkspaceError("notification reservation requires its workspace scope")
@@ -1831,6 +1879,8 @@ class SqlAlchemyProjectTicketStore:
         )
 
         def write(session: Session) -> TicketEvent | None:
+            if not self._lock_creation_comments(session, [event], {event.id: first_comment_id}):
+                return None
             row = get_envelope_row(
                 session,
                 SqlProjectTicketEvent,
@@ -1858,6 +1908,42 @@ class SqlAlchemyProjectTicketStore:
                 self._session_immediate, "reserve_ticket_notification_singleton", write
             )
         )
+
+    @staticmethod
+    def _lock_creation_comments(
+        session: Session,
+        events: Sequence[TicketEvent],
+        observed: Mapping[str, str | None],
+    ) -> bool:
+        """Recheck first-comment identity under the ticket lock used by event insertion."""
+        for event in sorted(events, key=lambda item: (item.ticket_id, item.id)):
+            if (
+                event.kind != "created"
+                or event.position != 0
+                or event.actor.session_id
+                or event.actor.agent_id
+            ):
+                continue
+            key = (event.workspace_id, event.project_id, event.ticket_id)
+            ticket = session.execute(
+                select(SqlProjectTicket.id)
+                .where(
+                    SqlProjectTicket.workspace_id == event.workspace_id,
+                    SqlProjectTicket.project_id == event.project_id,
+                    SqlProjectTicket.id == event.ticket_id,
+                )
+                .with_for_update()
+            ).first()
+            if ticket is None:
+                return False
+            first_comment = session.execute(
+                _first_event_query(key, "comment")
+                .with_only_columns(SqlProjectTicketEvent.id)
+                .with_for_update()
+            ).scalar_one_or_none()
+            if first_comment != observed.get(event.id):
+                return False
+        return True
 
     @staticmethod
     def _batch_rows(batch: NotificationBatch) -> Any:
@@ -1971,6 +2057,20 @@ class SqlAlchemyProjectTicketStore:
             self._session_immediate, "cleanup_ticket_notification_batches", write
         )
 
+    def recover_notification_handoff(
+        self,
+        event: TicketEvent | PendingNotification,
+        recover_state: Callable[[TicketEvent], int],
+    ) -> bool:
+        """Resolve a pending handoff from its readable receipts under its event-row lock."""
+        return self._set_notification_handoff(
+            event,
+            NOTIFICATION_HANDOFF_PENDING,
+            expected_states=(NOTIFICATION_HANDOFF_PENDING,),
+            worker_session_ids=None,
+            recover_state=recover_state,
+        )
+
     def _set_notification_handoff(
         self,
         event: TicketEvent | PendingNotification,
@@ -1978,6 +2078,7 @@ class SqlAlchemyProjectTicketStore:
         *,
         expected_states: tuple[int, ...] | None,
         worker_session_ids: Sequence[str] | None,
+        recover_state: Callable[[TicketEvent], int] | None = None,
     ) -> bool:
         if current_workspace_id() != event.workspace_id:
             raise TicketStoreError("notification handoff requires its workspace scope")
@@ -1993,6 +2094,8 @@ class SqlAlchemyProjectTicketStore:
                 expected_states is not None and row.notification_state not in expected_states
             ):
                 return False
+            next_state = recover_state(_event(row, self._session_ids)) if recover_state else state
+            _require_state(next_state)
             if worker_session_ids is not None:
                 if state != NOTIFICATION_HANDOFF_PENDING:
                     raise TicketStoreError("worker sessions require a pending handoff")
@@ -2006,12 +2109,12 @@ class SqlAlchemyProjectTicketStore:
                     },
                 }
             handoff = row.payload.get(HANDOFF_PAYLOAD_KEY)
-            if state == NOTIFICATION_AWAITING_WORKER and (
+            if next_state == NOTIFICATION_AWAITING_WORKER and (
                 handoff is not None and not handoff.get("pending")
             ):
                 row.notification_state = NOTIFICATION_QUEUED
             else:
-                row.notification_state = state
+                row.notification_state = next_state
             flush_envelope_rows(session)
             return True
 
@@ -2595,6 +2698,14 @@ def _latest_event_query(key: tuple[int, str, str], kind: str) -> Any:
         )
         .order_by(SqlProjectTicketEvent.position.desc(), SqlProjectTicketEvent.id.desc())
         .limit(1)
+    )
+
+
+def _first_event_query(key: tuple[int, str, str], kind: str) -> Any:
+    return (
+        _latest_event_query(key, kind)
+        .order_by(None)
+        .order_by(SqlProjectTicketEvent.position, SqlProjectTicketEvent.id)
     )
 
 

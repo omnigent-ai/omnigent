@@ -32,6 +32,7 @@ interface ConnectionsProps {
   projectName: string;
   owner: boolean;
   slackAvailable?: boolean;
+  compact?: boolean;
   onOpenSlackSettings: () => void;
 }
 
@@ -57,8 +58,14 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
     <>
       <Popover open={open} onOpenChange={setOpen}>
         <PopoverTrigger asChild>
-          <Button ref={triggerRef} size="sm" variant="outline">
-            <PlugIcon className="size-4" /> Connections
+          <Button
+            ref={triggerRef}
+            size={props.compact ? "icon-sm" : "sm"}
+            variant="outline"
+            aria-label={props.compact ? "Connections" : undefined}
+          >
+            <PlugIcon className="size-4" />
+            {!props.compact && "Connections"}
           </Button>
         </PopoverTrigger>
         <PopoverContent
