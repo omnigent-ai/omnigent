@@ -4811,13 +4811,29 @@ describe("Factory project tools", () => {
     ) {
       return this.querySelector('[role="tabpanel"], [aria-label="Ticket"]') ? ROW_WIDTH_PX : 0;
     });
-    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
-    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&tool=team`);
+    const recorded = serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    // Warm caches render the ticket and its activity before the row is first measured.
+    const client = renderHome(true, `/projects/Payments?ticket=${TICKET_ID}`);
+    const warmTicket = await screen.findByTestId("factory-ticket-panel");
+    expect(await within(warmTicket).findByText("It loops after sign-in.")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
+    );
+    cleanup();
+    const reopened = recorded.length;
+    const activity = () =>
+      recorded
+        .slice(reopened)
+        .filter((request) => request.path.includes("/events") || request.path.endsWith("/seen"));
+    renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&tool=team`, { client });
     const team = await screen.findByRole("tabpanel", { name: "Team" });
     // The ticket stays mounted, but hidden and out of reach, so the board keeps its room.
     const ticketPanel = screen.getByTestId("factory-ticket-panel").closest("aside");
     await waitFor(() => expect(ticketPanel).not.toBeVisible());
     expect(ticketPanel).toHaveAttribute("inert");
+    // Nor is its activity read or marked seen, even before the row is measured.
+    expect(within(ticketPanel!).getByText("It loops after sign-in.")).toBeInTheDocument();
+    expect(activity()).toEqual([]);
     // Covering the inert ticket, Team owns Escape, so a covered chat's approval can't take it.
     expect(team).toHaveAttribute("data-escape-owner");
     // Escape closes Team first, and the ticket comes back where it was.
@@ -4827,6 +4843,7 @@ describe("Factory project tools", () => {
     expect(ticketPanel).toBeVisible();
     expect(ticketPanel).not.toHaveAttribute("inert");
     expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+    await waitFor(() => expect(activity()).not.toEqual([]));
     // An expanded ticket already hides the board, so it stays beside Team on the same row.
     fireEvent.click(
       within(screen.getByTestId("factory-ticket-panel")).getByRole("button", {

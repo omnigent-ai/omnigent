@@ -255,6 +255,9 @@ function FactoryProjectHome({
   // An expanded ticket already stands in the board's place, so it fits beside the tool.
   const toolCoversTicket =
     ticketId !== null && selectedTool !== null && (phone || (narrowRow && !expanded));
+  // Before the row is measured the tool may yet cover the ticket, so its activity waits.
+  const toolMayCoverTicket =
+    toolCoversTicket || (ticketId !== null && selectedTool !== null && !expanded && rowWidth === 0);
   const ticketPanelRef = useInertRef<HTMLElement>(toolCoversTicket, panelRef);
   const resize = useResizablePanel(
     ticketId !== null && !expanded && !phone,
@@ -661,7 +664,7 @@ function FactoryProjectHome({
                 ownerHandoffsAvailable={settings.data.ticket_owner_handoffs === true}
                 permissionLevel={level}
                 // A chat, or a phone's full-screen tool, covers the ticket's activity.
-                activityPaused={chatSessionId !== null || toolCoversTicket}
+                activityPaused={chatSessionId !== null || toolMayCoverTicket}
                 onClose={closePanel}
                 returnFocusSessionId={
                   chatReturn?.ticketId === ticketId ? chatReturn.sessionId : null
