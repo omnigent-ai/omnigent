@@ -6,6 +6,7 @@ Pure helpers for ``GET /v1/projects/{id}/automations``; the route reads the stor
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
@@ -37,14 +38,17 @@ def failure_streak(runs: Sequence[ScheduledTaskRun]) -> int:
 def longest_gap_seconds(rule: str, timezone: str, now: datetime) -> float | None:
     """The longest wait between two upcoming runs of *rule*, or ``None`` if it can't tell.
 
-    An hourly daytime schedule's longest gap is its overnight one, so "overdue" doesn't
-    fire every night. A rule with fewer than two runs left has no gap.
+    Gaps are measured over :data:`_GAP_HORIZON` from the next run, and always include the
+    one after it, so a weekly or monthly schedule reads the same whatever the day. An
+    hourly daytime schedule's longest gap is its overnight one, so "overdue" doesn't fire
+    every night. A rule with fewer than two runs left has no gap.
     """
     try:
         tz = ZoneInfo(timezone or "UTC")
     except (ZoneInfoNotFoundError, ValueError):
         tz = ZoneInfo("UTC")
     longest = 0.0
+    first: datetime | None = None
     previous: datetime | None = None
     cursor = now
     for _ in range(_GAP_MAX_OCCURRENCES):
@@ -52,7 +56,11 @@ def longest_gap_seconds(rule: str, timezone: str, now: datetime) -> float | None
             upcoming = get_next_fire_time(rule, cursor, tz)
         except RRuleValidationError:
             return None
-        if upcoming is None or upcoming - now > _GAP_HORIZON:
+        if upcoming is None:
+            break
+        if first is None:
+            first = upcoming
+        elif longest and upcoming - first > _GAP_HORIZON:
             break
         if previous is not None:
             longest = max(longest, (upcoming - previous).total_seconds())
@@ -76,3 +84,40 @@ def is_overdue(task: ScheduledTask, runs: Sequence[ScheduledTaskRun], now: datet
     successes = [run.finished_at or run.fired_at for run in runs if run.status == "succeeded"]
     since = max((at for at in successes if at), default=task.created_at)
     return now.timestamp() - since > OVERDUE_GAP_MULTIPLE * gap
+
+
+@dataclass(frozen=True)
+class RunHealth:
+    """How an automation's recent runs went, for a project's list of automations."""
+
+    last_run_status: str | None
+    last_run_error_code: str | None
+    failure_streak: int
+    overdue: bool
+
+
+def run_health(
+    task: ScheduledTask,
+    runs: Sequence[ScheduledTaskRun],
+    last_run_status: str | None,
+    now: datetime,
+    *,
+    schedule_known: bool = True,
+) -> RunHealth:
+    """Summarize *task*'s recent runs. Iterates its rule, so call it off the event loop.
+
+    :param runs: The task's recent runs, newest first.
+    :param last_run_status: The status of its latest run, as the store reports it.
+    :param schedule_known: ``False`` when the saved rule isn't when it runs, as for a
+        trigger the server polls, so it's never overdue.
+    """
+    return RunHealth(
+        last_run_status=last_run_status,
+        last_run_error_code=(
+            next((run.error_code for run in runs if run.status == "failed"), None)
+            if last_run_status == "failed"
+            else None
+        ),
+        failure_streak=failure_streak(runs),
+        overdue=schedule_known and is_overdue(task, runs, now),
+    )

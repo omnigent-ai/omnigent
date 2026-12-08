@@ -97,7 +97,7 @@ from omnigent.server.scheduled.rrule import (
     is_one_time_rule,
     validate_rrule,
 )
-from omnigent.server.scheduled.run_health import failure_streak, is_overdue
+from omnigent.server.scheduled.run_health import RunHealth, run_health
 from omnigent.server.scheduled.run_reconciler import force_fail_stale_runs
 from omnigent.server.scheduled.run_sharing import delete_task_grants
 from omnigent.server.scheduled.run_stats import (
@@ -2131,13 +2131,11 @@ def create_scheduled_tasks_router(
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
 
+        hide_trigger_rrule = _hides_trigger_rrule(request)
+
         def read(
             project: Project,
-        ) -> tuple[
-            list[tuple[ScheduledTask, ScheduledTaskViewerRole]],
-            dict[str, str],
-            dict[str, list[ScheduledTaskRun]],
-        ]:
+        ) -> list[tuple[ScheduledTask, ScheduledTaskViewerRole, RunHealth]]:
             # Only a project's owner files automations into it, so its owner's and the
             # caller's own cover every readable row through indexed owner reads. With no
             # caller (single-user) every task is the caller's.
@@ -2161,47 +2159,49 @@ def create_scheduled_tasks_router(
                 if (role := scheduled_task_viewer_role(request, task, caller_id, permission_store))
                 is not None
             ]
-            ids = [task.id for task, _ in visible]
-            runs = {
-                task_id: store.list_runs(task_id, limit=_PROJECT_AUTOMATION_HEALTH_RUNS)[0]
-                for task_id in ids
-            }
-            return visible, store.list_latest_run_status_for_tasks(ids), runs
-
-        visible, latest_status, runs = await asyncio.to_thread(read, project)
-        names = await _owner_display_names([task for task, role in visible if role == "viewer"])
-        hide_trigger_rrule = _hides_trigger_rrule(request)
-        now = datetime.now(UTC)
-        rows = []
-        for task, role in visible:
-            hidden_rule = hide_trigger_rrule and is_trigger_automation(task)
-            status = latest_status.get(task.id)
-            task_runs = runs[task.id]
-            rows.append(
-                ProjectAutomation(
-                    id=task.id,
-                    name=task.name,
-                    rrule=None if hidden_rule else task.rrule,
-                    timezone=task.timezone,
-                    state=task.state,
-                    owner_user_id=task.user_id,
-                    owner_display_name=(
-                        names.get(task.user_id or "", task.user_id) if role == "viewer" else None
-                    ),
-                    viewer_role=role,
-                    last_run_at=task.last_run_at,
-                    last_run_status=status,
-                    last_run_error_code=(
-                        next((run.error_code for run in task_runs if run.status == "failed"), None)
-                        if status == "failed"
-                        else None
-                    ),
-                    failure_streak=failure_streak(task_runs),
-                    # A trigger's saved rule isn't when it polls, so it can't tell.
-                    overdue=not hidden_rule and is_overdue(task, task_runs, now),
-                    next_run_at=_next_run_at(task, request),
-                )
+            latest_status = store.list_latest_run_status_for_tasks(
+                [task.id for task, _ in visible]
             )
+            now = datetime.now(UTC)
+            return [
+                (
+                    task,
+                    role,
+                    run_health(
+                        task,
+                        store.list_runs(task.id, limit=_PROJECT_AUTOMATION_HEALTH_RUNS)[0],
+                        latest_status.get(task.id),
+                        now,
+                        # A trigger's saved rule isn't when it polls.
+                        schedule_known=not (hide_trigger_rrule and is_trigger_automation(task)),
+                    ),
+                )
+                for task, role in visible
+            ]
+
+        visible = await asyncio.to_thread(read, project)
+        names = await _owner_display_names([task for task, role, _ in visible if role == "viewer"])
+        rows = [
+            ProjectAutomation(
+                id=task.id,
+                name=task.name,
+                rrule=None if hide_trigger_rrule and is_trigger_automation(task) else task.rrule,
+                timezone=task.timezone,
+                state=task.state,
+                owner_user_id=task.user_id,
+                owner_display_name=(
+                    names.get(task.user_id or "", task.user_id) if role == "viewer" else None
+                ),
+                viewer_role=role,
+                last_run_at=task.last_run_at,
+                last_run_status=health.last_run_status,
+                last_run_error_code=health.last_run_error_code,
+                failure_streak=health.failure_streak,
+                overdue=health.overdue,
+                next_run_at=_next_run_at(task, request),
+            )
+            for task, role, health in visible
+        ]
         return ProjectAutomationList(data=rows)
 
     @router.get("/scheduled-tasks/{scheduled_task_id}")
