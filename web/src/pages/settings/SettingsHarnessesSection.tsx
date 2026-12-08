@@ -165,7 +165,13 @@ export const SettingsHarnessesSection = () => {
     listedHost?.disk_status !== undefined,
   );
   const selectedHost = useMemo(
-    () => (listedHost ? { ...listedHost, disk_status: diskStatus ?? null } : null),
+    () =>
+      listedHost
+        ? {
+            ...listedHost,
+            disk_status: diskStatus === undefined ? listedHost.disk_status : diskStatus,
+          }
+        : null,
     [listedHost, diskStatus],
   );
   useRefreshHarnessAccounts(
