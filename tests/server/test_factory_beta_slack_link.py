@@ -702,7 +702,8 @@ async def test_owner_pause_wins_during_repair(
     from omnigent.factory.beta.slack_manager import manager_configuration
     from omnigent.server.routes import _workspace_validation
 
-    test_clock = [float(now_epoch())]
+    # Lease expiry must not move the audit event into tomorrow's UTC bucket.
+    test_clock = [float((now_epoch() // 86_400) * 86_400)]
     app, client, project, binding, original = await _manager(make, clock=test_clock)
     tasks = app.state.scheduled_task_store
     app.state.factory.conversation_store.update_conversation(original.session_id, archived=True)

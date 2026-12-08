@@ -635,7 +635,11 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         request: Request, binding_id: str, caller: BetaCaller = owner
     ) -> dict[str, Any]:
         """Remove a link, so any project can link its channel."""
-        from omnigent.factory.beta.slack_manager import _require_owner, retire_manager
+        from omnigent.factory.beta.slack_manager import (
+            _require_owner,
+            cleanup_pending_manager,
+            retire_manager,
+        )
 
         key = parse_id(binding_id)
         store = beta(request)
@@ -673,6 +677,13 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         )
 
                 require_current_binding()
+                cleanup_pending_manager(
+                    request.app.state.factory,
+                    caller.project.id,
+                    key,
+                    payload,
+                    actor=caller.user_id,
+                )
                 retired = "manager_removed"
                 if task_id:
                     # Keep the claim and polling hold until retirement succeeds, so failures retry.
@@ -864,7 +875,10 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             destination = project_router(state.factory, caller.project)
             if destination is None or destination.active_session_id is None:
                 raise _invalid("Start the Lead before associating this Slack manager")
-            from omnigent.factory.beta.slack_manager import _require_owner
+            from omnigent.factory.beta.slack_manager import (
+                PENDING_MANAGER_RETIREMENT,
+                _require_owner,
+            )
 
             store = beta(request)
             previous = store.get_doc(caller.project.id, BINDING_KIND, key)
@@ -872,6 +886,12 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 raise OmnigentError(
                     "This project has no such Slack link", code=ErrorCode.NOT_FOUND
                 )
+            pending = previous.payload.get(PENDING_MANAGER_RETIREMENT)
+            adopted_pending = (
+                isinstance(pending, dict)
+                and pending.get("v") == 1
+                and pending.get("task_id") == task.id
+            )
             displaced = previous.payload.get("created_manager_task_id")
             old_task = None
             if displaced and displaced != task.id:
@@ -892,11 +912,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     {
                         "manager_task_id": task.id,
                         "created_manager_task_id": task.id if displaced == task.id else None,
+                        # The adopted task is now covered by the current binding reference.
+                        **({PENDING_MANAGER_RETIREMENT: None} if adopted_pending else {}),
                     },
                     claim_kind=CLAIM_KIND,
                     expected_metadata={
                         "manager_task_id": previous.payload.get("manager_task_id"),
                         "manager_operation": previous.payload.get("manager_operation"),
+                        PENDING_MANAGER_RETIREMENT: pending,
                     },
                 ):
                     raise OmnigentError(

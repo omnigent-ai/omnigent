@@ -658,18 +658,138 @@ async def test_real_flags_preserve_ordinary_routes_and_fire(manager: Any, scope:
         "retire-fails",
         "created-before-error",
         "lost_binding",
+        "lease-expired-preparation",
+        "lease-expired-unlink",
+        "lease-expired-retention",
+        "lease-expired-server-pause",
+        "lease-expired-owner-edit",
+        "lease-expired-owner-edit-retention",
+        "lease-expired-reassociate",
+        "lease-expired-deployment-off",
+        "lease-expired-project-off",
     ],
 )
-async def test_repair_rollback_and_retirement(manager: Any, replacement: str) -> None:
+async def test_repair_rollback_and_retirement(
+    manager: Any, replacement: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Commit failures must not revive retired or ambiguously created managers."""
     env, permissions = manager, manager.permissions
     old_id = env.task_id
-    if replacement in ("paused_shared_automatic", "post-retire-read", "retire-fails"):
+    if replacement in (
+        "paused_shared_automatic",
+        "post-retire-read",
+        "retire-fails",
+    ) or replacement.startswith("lease-expired"):
         old_id = (await _ensure(env))["manager_task_id"]
         seed_legacy_manager_grant(permissions, old_id, BOB, LEVEL_READ)
-    if replacement not in ("active_manual", "lost_binding"):
+    if replacement not in (
+        "active_manual",
+        "lost_binding",
+        "lease-expired-deployment-off",
+        "lease-expired-project-off",
+        "lease-expired-server-pause",
+    ):
         env.tasks.update(old_id, state="paused")
     original = env.tasks.get(old_id)
+    if replacement.startswith("lease-expired"):
+        # Expiry between reservation and attach must not lose durable retirement authority.
+        from omnigent.factory.beta.slack_manager import stop_deleted_project_managers
+        from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
+        from omnigent.server.routes import _workspace_validation
+
+        clock = [env.beta.now()]
+        env.beta = SqlAlchemyBetaFactoryStore(
+            env.db_uri, gate=env.factory.beta_open, clock=lambda: clock[0]
+        )
+        env.factory._stores["beta"] = env.beta
+        stat = _workspace_validation._ask_host_stat
+        expired = False
+
+        async def expire_during_preparation(**fields: Any) -> dict[str, Any]:
+            nonlocal expired
+            result = await stat(**fields)
+            if not expired:
+                assert _binding(env).payload["manager_task_id"] != old_id
+                assert env.tasks.get(old_id) == original
+                clock[0] += 601
+                expired = True
+            return result
+
+        with monkeypatch.context() as rpc:
+            rpc.setattr(_workspace_validation, "_ask_host_stat", expire_during_preparation)
+            with pytest.raises(OmnigentError, match="expired"):
+                await _ensure(env)
+        assert expired and env.tasks.get(old_id) == original
+        if replacement in ("lease-expired-deployment-off", "lease-expired-project-off"):
+            state = env.app.state
+            state.feature_flags = resolve_feature_flags(
+                {
+                    "OMNIGENT_FEATURES": "-factory"
+                    if replacement.endswith("deployment-off")
+                    else "factory"
+                }
+            )
+            if replacement.endswith("project-off"):
+                SqlAlchemyFactorySettingsStore(env.db_uri).update(
+                    env.project, actor_user_id=ALICE, changes={"enabled": False}
+                )
+            # Both the scheduler callback and manual Run must reject the displaced original.
+            await _fire(env, old_id)
+            await _fire(env, old_id, persistent=True)
+            response = await env.client.post(f"/v1/scheduled-tasks/{old_id}/run")
+            assert response.status_code in (202, 409), response.text
+            await _drain()
+            assert not env.launched
+            state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+            SqlAlchemyFactorySettingsStore(env.db_uri).update(
+                env.project, actor_user_id=ALICE, changes={"enabled": True}
+            )
+            # A catch-up fire after re-enabling still sees the held link.
+            await _fire(env, old_id)
+            assert not env.launched
+            return
+        link_path = env.route.removesuffix("/manager")
+        if replacement == "lease-expired-reassociate":
+            permissions.revoke_for_scheduled_task(BOB, old_id)
+            associated = await env.client.put(env.route, json={"task_id": old_id})
+            assert associated.status_code == 200, associated.text
+            assert _binding(env).payload.get("manager_pending_retirement") is None
+            removed = await env.client.delete(link_path)
+            assert removed.status_code == 200, removed.text
+            assert env.tasks.get(old_id).state == "paused"
+            return
+        if replacement in ("lease-expired-owner-edit", "lease-expired-owner-edit-retention"):
+            edited = env.tasks.update(old_id, name="Owner's accepted edit")
+            if replacement == "lease-expired-owner-edit-retention":
+                assert env.factory._project_store.delete(env.project, user_id=ALICE)
+                stop_deleted_project_managers(env.factory, env.project)
+                assert env.tasks.get(old_id) == edited
+                assert permissions.list_for_scheduled_task(old_id)[0]
+                return
+            response = await env.client.delete(link_path)
+            assert response.status_code == 409
+            assert env.tasks.get(old_id) == edited
+            assert permissions.list_for_scheduled_task(old_id)[0]
+            return
+        if replacement == "lease-expired-preparation":
+            repaired = await env.client.post(link_path + "/repair")
+            assert repaired.status_code == 200, repaired.text
+            assert env.tasks.get(old_id) is None
+            assert permissions.list_for_scheduled_task(old_id)[0] == []
+        if replacement == "lease-expired-server-pause":
+            from omnigent.factory.beta.slack_manager import _pause_repair_snapshot
+
+            _pause_repair_snapshot(env.tasks, original)
+            assert env.tasks.get(old_id).state == "paused"
+        if replacement == "lease-expired-retention":
+            assert env.factory._project_store.delete(env.project, user_id=ALICE)
+            stop_deleted_project_managers(env.factory, env.project)
+        else:
+            removed = await env.client.delete(link_path)
+            assert removed.status_code == 200, removed.text
+        assert env.tasks.get(old_id) is None
+        assert permissions.list_for_scheduled_task(old_id)[0] == []
+        return
     failed, locked_reads, moved = False, 0, False
     creating, retired, failed_read = True, False, False
     reserved: dict[str, Any] = {}
@@ -753,7 +873,12 @@ async def test_repair_rollback_and_retirement(manager: Any, replacement: str) ->
     assert _binding(env).payload["manager_task_id"] == old_id
     creating = False
     with _database_events(env, before_cursor_execute=before, after_cursor_execute=after):
-        result = await _ensure(env)
+        if replacement == "post-retire-read":
+            with pytest.raises(sa.exc.SQLAlchemyError, match="Binding read failed"):
+                await _ensure(env)
+            result = _binding(env).payload
+        else:
+            result = await _ensure(env)
     created = env.tasks.get(result["manager_task_id"])
     assert created.id != old_id and created.session_id and created.session_mode == "continue"
     assert created.state == original.state
@@ -772,21 +897,8 @@ async def test_repair_rollback_and_retirement(manager: Any, replacement: str) ->
         )
     if replacement == "post-retire-read":
         assert retired and failed_read
-        assert "held" in _preflight(env, created)
-        payload = _binding(env).payload
-        env.beta.cleanup_claim_metadata(
-            env.project,
-            slack_link.BINDING_KIND,
-            env.binding,
-            {
-                "manager_operation": {
-                    **payload["manager_operation"],
-                    "started_at": int(time.time()) - 601,
-                }
-            },
-            claim_kind=slack_link.CLAIM_KIND,
-            expected_metadata={"manager_task_id": created.id},
-        )
+        # Failed checkpoint acknowledgement must preserve the prepared replacement.
+        assert _binding(env).payload["manager_pending_retirement"]["task_id"] == old_id
         assert (await _ensure(env))["manager_task_id"] == created.id
     assert _preflight(env, created) is None
     if replacement == "active_manual":
