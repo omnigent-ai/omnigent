@@ -9,6 +9,7 @@ import queue
 import threading
 import uuid
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, cast
@@ -313,6 +314,63 @@ async def test_failing_slow_or_overflowing_hooks_never_reach_the_caller(
     assert len(drops) == 1
     assert any("hook failed" in record.getMessage() for record in caplog.records)
     assert any("took" in record.getMessage() for record in caplog.records)
+
+    # Lazy thread startup must also fail without breaking the session's terminal event.
+    def unavailable(_thread: threading.Thread) -> None:
+        raise RuntimeError("thread capacity exhausted")
+
+    with monkeypatch.context() as patches:
+        patches.setattr(threading.Thread, "start", unavailable)
+        session_hooks.notify_turn_end(conversation, None, "completed")
+    assert session_hooks._worker is None and session_hooks._queue.empty()
+    assert session_hooks.flush_session_hooks()
+
+
+@pytest.mark.asyncio
+async def test_capture_finishing_after_close_does_not_restart_the_hook_worker(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A capture can outlive unregister; a fresh reviewer can miss the late-submit race.
+    app, _, session_id = await make("factory", opted_in=True)
+    _hook_events(app)
+    loop = asyncio.get_running_loop()
+    capturing = asyncio.Event()
+    release = threading.Event()
+    started: list[threading.Thread] = []
+    start = threading.Thread.start
+
+    def record_start(thread: threading.Thread) -> None:
+        if thread.name == "session-hooks":
+            started.append(thread)
+        start(thread)
+
+    class PausedExecutor(ThreadPoolExecutor):
+        def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+            def run() -> Any:
+                loop.call_soon_threadsafe(capturing.set)
+                assert release.wait(10)
+                return fn(*args, **kwargs)
+
+            return super().submit(run)
+
+    previous = loop._default_executor
+    with PausedExecutor() as executor:
+        loop.set_default_executor(executor)
+        monkeypatch.setattr(threading.Thread, "start", record_start)
+        pending = asyncio.create_task(
+            session_hooks.notify_stored_turn_end(
+                session_id, "completed", SqlAlchemyConversationStore(db_uri)
+            )
+        )
+        try:
+            await asyncio.wait_for(capturing.wait(), timeout=10)
+            app.state.factory.close()
+        finally:
+            release.set()
+            await pending
+            loop._default_executor = previous
+    assert started == []
+    assert session_hooks._worker is None and session_hooks._queue.empty()
 
 
 @pytest.mark.asyncio

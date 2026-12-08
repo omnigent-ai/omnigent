@@ -2,7 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import threading
 from collections.abc import AsyncIterator
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -34,6 +38,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConver
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 from tests.server.helpers import create_test_session
 from tests.server.test_factory_tools_and_hooks import TOKEN, _rpc
 
@@ -195,6 +200,150 @@ async def test_beta_hooks_join_whatever_the_gates_and_only_once(
     assert _registered(runtime) == (0, 0, False)
     runtime.start_beta_hooks()
     assert _registered(runtime) == (1, 1, True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path",
+    [
+        "registration",
+        "cost",
+        "turn",
+        "stored",
+        "boundary",
+        "capture",
+        "delivery",
+        "non-project-cost",
+        "non-project-turn",
+        "gate-error",
+    ],
+)
+async def test_closed_hooks_create_no_queries_threads_tasks_or_timers(
+    make: Any,
+    db_uri: str,
+    turn_ends: list[SessionTurnEnd],
+    path: str,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The grid catches load before the worker-side gate, including reused executor threads.
+    app, _, _, session_id = await make("", opted_in=True)
+    runtime = app.state.factory
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversation = conversations.get_conversation(session_id)
+    assert conversation is not None
+    event_conversation = conversation
+    if path.startswith("non-project"):
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        event_conversation = replace(conversation, project_id=None)
+    elif path == "gate-error":
+
+        class UnavailableFlags(FeatureFlags):
+            def may_be_enabled(self, feature: Feature) -> bool:
+                raise RuntimeError("flag provider unavailable")
+
+        app.state.feature_flags = UnavailableFlags()
+    loop = asyncio.get_running_loop()
+
+    class CountedExecutor(ThreadPoolExecutor):
+        submitted = 0
+
+        def submit(self, fn: Any, /, *args: Any, **kwargs: Any) -> Any:
+            self.submitted += 1
+            return super().submit(fn, *args, **kwargs)
+
+    previous = loop._default_executor
+    starts: list[threading.Thread] = []
+    start = threading.Thread.start
+
+    def record_start(thread: threading.Thread) -> None:
+        starts.append(thread)
+        start(thread)
+
+    with CountedExecutor() as executor, monkeypatch.context() as patches:
+        patches.setattr(threading.Thread, "start", record_start)
+        loop.set_default_executor(executor)
+        try:
+            tasks = asyncio.all_tasks()
+            timers = tuple(loop._scheduled)
+            with recorded_statements(engines=[sa.Engine]) as statements:
+                runtime.start_beta_hooks()
+                if path == "gate-error":
+                    session_hooks.notify_cost_delta(conversation, None, 0.25)
+                    session_hooks.notify_turn_end(conversation, None, "completed")
+                    await session_hooks.notify_stored_turn_end(
+                        session_id, "completed", conversations
+                    )
+                elif path.endswith("cost"):
+                    session_hooks.notify_cost_delta(event_conversation, None, 0.25)
+                    runtime.cost_delta(event_conversation, None, 0.25)
+                elif path.endswith("turn"):
+                    session_hooks.notify_turn_end(event_conversation, None, "completed")
+                    runtime.turn_end(event_conversation, None, "completed")
+                elif path in ("stored", "boundary"):
+                    await session_hooks.notify_stored_turn_end(
+                        session_id,
+                        "completed",
+                        conversations,
+                        before_position=conversation.next_position if path == "boundary" else None,
+                    )
+                elif path == "capture":
+                    assert (
+                        runtime.capture_turn_end(
+                            session_id,
+                            None,
+                            conversations,
+                            before_position=None,
+                            last_item_id=None,
+                            capture_current=True,
+                        )
+                        is None
+                    )
+                elif path == "delivery":
+                    runtime.stored_turn_end(conversation, None, "completed", conversations)
+                assert statements == []
+            assert executor.submitted == 0
+            assert starts == []
+            assert asyncio.all_tasks() == tasks
+            assert tuple(loop._scheduled) == timers
+            assert session_hooks._worker is None and session_hooks._queue.empty()
+        finally:
+            loop._default_executor = previous
+
+    # Passive registration must become usable on the next event without a restart.
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    session_hooks.notify_turn_end(conversation, None, "completed")
+    assert session_hooks.flush_session_hooks()
+    assert [event.conversation.id for event in turn_ends] == [session_id]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cost", [False, True], ids=["turn", "cost"])
+async def test_unknown_deployment_reads_only_the_project_before_owner_refusal(
+    make: Any, db_uri: str, turn_ends: list[SessionTurnEnd], cost: bool
+) -> None:
+    # Unknown owner availability must retain shared-project delivery and expose its read cost.
+    class UnknownOwners(FeatureFlags):
+        def may_be_enabled(self, feature: Feature) -> bool:
+            return feature is Feature.FACTORY or super().may_be_enabled(feature)
+
+    app, _, _, session_id = await make("", opted_in=True)
+    app.state.feature_flags = UnknownOwners()
+    runtime = app.state.factory
+    runtime.start_beta_hooks()
+    events: list[Any] = []
+    register = runtime.on_cost_delta if cost else runtime.on_turn_end
+    register(events.append, enabled=lambda: True)
+    conversation = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert conversation is not None
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        if cost:
+            session_hooks.notify_cost_delta(conversation, None, 0.25)
+        else:
+            session_hooks.notify_turn_end(conversation, None, "completed")
+        assert session_hooks.flush_session_hooks()
+    selects = [statement for statement in statements if statement.lstrip().startswith("SELECT")]
+    assert len(selects) == 1 and "projects" in selects[0]
+    assert events == turn_ends == []
 
 
 @pytest.mark.asyncio

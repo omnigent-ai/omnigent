@@ -1,9 +1,9 @@
 """Hand a session's cost deltas and turn ends to registered feature hooks, off the request path.
 
 A feature that reacts to these events registers :class:`SessionHooks`. Until one
-does, the ``notify_*`` call sites return at once and nothing else runs. Once one
-does, each event carries a transcript boundary onto a bounded queue that one
-worker thread drains, so a
+has its live gate open, the ``notify_*`` call sites return without starting a worker
+or capturing a transcript. Eligible events carry a transcript boundary onto a
+bounded queue that one worker thread drains before exiting, so a
 hook can never block or fail the session path: a full queue drops the event, and
 a hook's errors and slow calls are logged, never raised. Each event carries a copy
 of its submitter's context variables, such as the workspace and the acting
@@ -39,6 +39,10 @@ DROP_LOG_INTERVAL_SECONDS = 60.0
 
 class SessionHooks(Protocol):
     """A feature's reactions to session events. Called on the worker thread, one at a time."""
+
+    def session_hooks_enabled(self, *, cost: bool = False) -> bool:
+        """Check the live, query-free gate before capturing or queuing an event."""
+        ...
 
     def cost_delta(
         self, conversation: Conversation, owner_id: str | None, delta_usd: float
@@ -84,20 +88,13 @@ _last_drop_log = 0.0
 
 
 def register_session_hooks(hooks: SessionHooks) -> Callable[[], None]:
-    """Register *hooks*, starting the worker; returns a function that unregisters them.
+    """Register passive *hooks*; returns a function that unregisters them.
 
-    Unregistering the last hooks stops the worker; events still queued are dropped.
+    The first eligible event starts the worker, which exits when its queue empties.
+    Unregistering the last hooks stops it; events still queued are dropped.
     """
-    global _worker
     with _lock:
         _hooks.append(hooks)
-        if _worker is None:
-            stop = threading.Event()
-            thread = threading.Thread(
-                target=_drain, args=(stop,), name="session-hooks", daemon=True
-            )
-            _worker = (thread, stop)
-            thread.start()
 
     def unregister() -> None:
         global _worker
@@ -110,22 +107,38 @@ def register_session_hooks(hooks: SessionHooks) -> Callable[[], None]:
         if worker is not None:
             worker[1].set()
             worker[0].join(timeout=5)
-            while not _queue.empty():
-                _queue.get_nowait()
-                _queue.task_done()
+            with _lock:
+                if not _hooks:
+                    while True:
+                        try:
+                            _queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        _queue.task_done()
 
     return unregister
 
 
+def _eligible_hooks(*, cost: bool = False) -> tuple[SessionHooks, ...]:
+    eligible = []
+    for hooks in tuple(_hooks):
+        try:
+            if hooks.session_hooks_enabled(cost=cost):
+                eligible.append(hooks)
+        except Exception:
+            _logger.exception("Could not check session hook availability")
+    return tuple(eligible)
+
+
 def notify_cost_delta(conversation: Conversation, owner_id: str | None, delta_usd: float) -> None:
     """Queue a session's cost delta for the hooks; a no-op when none are registered."""
-    if _hooks:
+    if conversation.project_id is not None and _eligible_hooks(cost=True):
         _submit(lambda hooks: hooks.cost_delta(conversation, owner_id, delta_usd))
 
 
 def notify_turn_end(conversation: Conversation, owner_id: str | None, status: str) -> None:
     """Queue a session's turn end for the hooks; a no-op when none are registered."""
-    if _hooks:
+    if conversation.project_id is not None and _eligible_hooks():
         _submit(lambda hooks: hooks.turn_end(conversation, owner_id, status))
 
 
@@ -139,7 +152,8 @@ async def notify_stored_turn_end(
     last_item_id: str | None = None,
 ) -> None:
     """Queue a turn end with its transcript boundary fixed before later input arrives."""
-    if not _hooks:
+    eligible = _eligible_hooks()
+    if not eligible:
         return
 
     captured: dict[int, Conversation | None] | None = None
@@ -147,7 +161,7 @@ async def notify_stored_turn_end(
         # Output-free failures have no persisted output boundary. Capture now;
         # the hook worker may run after another input has already been stored.
         captured = {}
-        for hooks in tuple(_hooks):
+        for hooks in eligible:
             try:
                 captured[id(hooks)] = await asyncio.to_thread(
                     hooks.capture_turn_end,
@@ -186,12 +200,32 @@ def flush_session_hooks(timeout: float = 5.0) -> bool:
 
 
 def _submit(call: Callable[[SessionHooks], None]) -> None:
-    global _drops, _last_drop_log
+    global _drops, _last_drop_log, _worker
     try:
         context = contextvars.copy_context()
         # SQLAlchemy sessions are not thread-safe; the worker must open its own.
         context.run(db_utils._shared_read_sessions.set, None)
-        _queue.put_nowait((context, call))
+        with _lock:
+            if not _hooks:
+                return
+            _queue.put_nowait((context, call))
+            if _worker is None:
+                stop = threading.Event()
+                thread = threading.Thread(
+                    target=_drain, args=(stop,), name="session-hooks", daemon=True
+                )
+                _worker = (thread, stop)
+                try:
+                    thread.start()
+                except RuntimeError:
+                    _worker = None
+                    while True:
+                        try:
+                            _queue.get_nowait()
+                        except queue.Empty:
+                            break
+                        _queue.task_done()
+                    _logger.exception("Could not start the session hook worker; events dropped")
     except queue.Full:
         with _lock:
             _drops += 1
@@ -203,11 +237,15 @@ def _submit(call: Callable[[SessionHooks], None]) -> None:
 
 
 def _drain(stop: threading.Event) -> None:
+    global _worker
     while not stop.is_set():
-        try:
-            context, call = _queue.get(timeout=0.2)
-        except queue.Empty:
-            continue
+        with _lock:
+            try:
+                context, call = _queue.get_nowait()
+            except queue.Empty:
+                if _worker is not None and _worker[1] is stop:
+                    _worker = None
+                return
         try:
             for hooks in tuple(_hooks):
                 started = time.monotonic()
@@ -219,4 +257,10 @@ def _drain(stop: threading.Event) -> None:
                 if elapsed > SLOW_HOOK_SECONDS:
                     _logger.warning("A session hook took %.1fs", elapsed)
         finally:
-            _queue.task_done()
+            with _lock:
+                idle = _queue.empty()
+                if idle and _worker is not None and _worker[1] is stop:
+                    _worker = None
+                _queue.task_done()
+        if idle:
+            return

@@ -794,6 +794,14 @@ class FactoryRuntime:
 
     # ── Session hooks ───────────────────────────────────────────────────────
 
+    def session_hooks_enabled(self, *, cost: bool = False) -> bool:
+        """Check query-free deployment availability before eligibility or capture."""
+        if not self.may_be_enabled():
+            return False
+        return self._session_event_sender is not None or self._has_eligible_hooks(
+            self._cost_callbacks if cost else self._turn_callbacks
+        )
+
     def start_session_events(self, receiver: SessionEvents) -> None:
         """Use a remote receiver instead of local callbacks in the session plane.
 
@@ -880,10 +888,10 @@ class FactoryRuntime:
         self, conversation: Conversation, owner_id: str | None, delta_usd: float
     ) -> None:
         """:class:`~omnigent.server.session_hooks.SessionHooks`: runs on the hook worker."""
+        if conversation.project_id is None or not self.session_hooks_enabled(cost=True):
+            return
         sender = self._session_event_sender
-        if (
-            sender is not None or self._has_eligible_hooks(self._cost_callbacks)
-        ) and self.session_active(conversation, owner_id):
+        if self.session_active(conversation, owner_id):
             if sender is not None and sender.remote_ready(conversation.project_id):
                 if not math.isfinite(delta_usd):
                     return
@@ -919,10 +927,7 @@ class FactoryRuntime:
         capture_current: bool = False,
     ) -> Conversation | None:
         """Retain an observed boundary, or capture it while handling the terminal event."""
-        if (
-            self._session_event_sender is None
-            and not self._has_eligible_hooks(self._turn_callbacks)
-        ) or not self.may_be_enabled():
+        if not self.session_hooks_enabled():
             return None
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
             if last_item_id is not None:
@@ -942,14 +947,7 @@ class FactoryRuntime:
         store: ConversationStore,
     ) -> None:
         """Resolve the current owner while retaining the captured transcript boundary."""
-        if (
-            (
-                self._session_event_sender is None
-                and not self._has_eligible_hooks(self._turn_callbacks)
-            )
-            or not self.may_be_enabled()
-            or conversation.project_id is None
-        ):
+        if not self.session_hooks_enabled() or conversation.project_id is None:
             return
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
             owner = store.get_session_owner_authority(
@@ -963,15 +961,10 @@ class FactoryRuntime:
 
     def turn_end(self, conversation: Conversation, owner_id: str | None, status: str) -> None:
         """Check the project gate under the event owner's authority on the hook worker."""
+        if conversation.project_id is None:
+            return
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
-            if (
-                (
-                    self._session_event_sender is not None
-                    or self._has_eligible_hooks(self._turn_callbacks)
-                )
-                and self.may_be_enabled()
-                and self.session_active(conversation, owner_id)
-            ):
+            if self.session_hooks_enabled() and self.session_active(conversation, owner_id):
                 sender = self._session_event_sender
                 if sender is not None and sender.remote_ready(conversation.project_id):
                     assert conversation.project_id is not None
@@ -1761,10 +1754,10 @@ class FactoryRuntime:
             self.register_tool_provider(tools.BetaToolProvider(self))
 
     def start_beta_hooks(self) -> None:
-        """Join the beta features' session callbacks once, even while Factory is off.
+        """Register passive beta callbacks once, even while Factory is off.
 
-        Usage checks the deployment-wide background gate on each call. Every event
-        still passes :meth:`beta_open` before its callbacks run.
+        Deployment availability is checked before capture or worker startup. Usage
+        also checks the background gate, and every callback passes :meth:`beta_open`.
         Starting again before :meth:`close` adds nothing. Call this from the server's
         startup, not concurrently.
         """
