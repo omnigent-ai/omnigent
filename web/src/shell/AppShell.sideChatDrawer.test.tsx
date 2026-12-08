@@ -120,12 +120,14 @@ import { usePullRequestInfo } from "@/hooks/usePullRequests";
 import { useConversations } from "@/hooks/useConversations";
 import { useSession } from "@/hooks/useSession";
 import { createSideChat } from "@/lib/sessionsApi";
+import type { SessionCreatedEvent } from "@/lib/events";
 import type { Session } from "@/lib/types";
-import { useChatStore } from "@/store/chatStore";
+import { handleSessionEvent, useChatStore } from "@/store/chatStore";
 import { writeSessionWorkspaceState } from "@/lib/sessionWorkspaceState";
 import { subagentTabId } from "@/lib/subagentTabs";
 
 const usePullRequestInfoMock = vi.mocked(usePullRequestInfo);
+type ChatSend = ReturnType<typeof useChatStore.getState>["send"];
 
 afterEach(cleanup);
 
@@ -172,6 +174,7 @@ function NavProbe() {
   return (
     <>
       <Link to="/c/conv_other">Another session</Link>
+      <Link to="/inbox">Inbox</Link>
       <Link to="/c/conv_ws">Back to session</Link>
     </>
   );
@@ -187,6 +190,7 @@ function renderShell(path = "/c/conv_ws") {
             <Routes>
               <Route element={<AppShell />}>
                 <Route path="c/:conversationId" element={<NavProbe />} />
+                <Route path="inbox" element={<NavProbe />} />
               </Route>
             </Routes>
           </MemoryRouter>
@@ -321,6 +325,60 @@ describe("mobile side-chats drawer", () => {
 
     expect(drawer).toHaveAttribute("data-state", "open");
     expect(within(drawer).getByTestId("side-chat-pane-stub")).toHaveTextContent("conv_side_new");
+  });
+
+  it.each([
+    { when: "the user closed the drawer", goToInbox: false, drawerState: "closed" },
+    { when: "the user went to Inbox and back", goToInbox: true, drawerState: "open" },
+  ])("handles a Codex fork that arrives after $when", async ({ goToInbox, drawerState }) => {
+    // Codex forks from a `/side` on the parent and announces the child later.
+    const send = vi.fn<ChatSend>(async (_text, _agentId, _files, sendOptions) => {
+      useChatStore.setState({
+        awaitingSideChatFor: sendOptions?.pinnedConversationId ?? null,
+        awaitingSideChatInTab: sendOptions?.stayedInSideChatTab ?? null,
+      });
+    });
+    useChatStore.setState({ sessionHarness: "codex-native", boundAgentId: "agent_parent", send });
+    renderShell();
+    openActionsMenu();
+    fireEvent.click(screen.getByRole("menuitem", { name: "Side chats" }));
+    const drawer = screen.getByTestId("side-chats-panel-drawer");
+    fireEvent.click(within(drawer).getByRole("button", { name: "New side chat" }));
+    await act(async () =>
+      fireEvent.click(within(drawer).getByRole("button", { name: "Send first message" })),
+    );
+    expect(send).toHaveBeenCalledWith(
+      "/side what is backoff?",
+      "agent_parent",
+      undefined,
+      expect.objectContaining({ pinnedConversationId: "conv_ws" }),
+    );
+
+    if (goToInbox) {
+      fireEvent.click(screen.getByRole("link", { name: "Inbox" }));
+      fireEvent.click(screen.getByRole("link", { name: "Back to session" }));
+    } else {
+      fireEvent.click(within(drawer).getByRole("button", { name: "Close" }));
+    }
+    act(() =>
+      handleSessionEvent({
+        type: "session_created",
+        conversationId: "conv_ws",
+        childSessionId: "conv_side_new",
+        agentId: "agent_child",
+        parentSessionId: "conv_ws",
+      } as SessionCreatedEvent),
+    );
+
+    const drawerAfter = screen.getByTestId("side-chats-panel-drawer");
+    expect(drawerAfter).toHaveAttribute("data-state", drawerState);
+    if (!goToInbox) {
+      openActionsMenu();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Side chats" }));
+    }
+    expect(within(drawerAfter).getByTestId("side-chat-pane-stub")).toHaveTextContent(
+      "conv_side_new",
+    );
   });
 
   it("closes when navigating to another session", () => {

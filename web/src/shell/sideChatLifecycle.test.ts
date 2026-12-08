@@ -99,16 +99,21 @@ describe("startSideChat on a native fork", () => {
     useChatStore.setState({ send });
     const create = vi.spyOn(sessionsApi, "createSideChat");
     const awaitingDrafts = { current: ["pending:zero"] };
+    const visit = { current: 0 };
 
-    await startSideChat(options({ harness: "codex-native", awaitingDrafts }));
+    await startSideChat(options({ harness: "codex-native", awaitingDrafts, visit }));
 
     expect(send).toHaveBeenCalledWith("/side What changed?", "agent_parent", undefined, {
       pinnedConversationId: "conv_parent",
-      fromSideChatTab: true,
+      stayedInSideChatTab: expect.any(Function),
       onError: expect.any(Function),
     });
     expect(awaitingDrafts.current).toEqual(["pending:zero", "pending:one"]);
     expect(create).not.toHaveBeenCalled();
+    const stayed = send.mock.calls[0][3]?.stayedInSideChatTab;
+    expect(stayed?.()).toBe(true);
+    visit.current += 1;
+    expect(stayed?.()).toBe(false);
   });
 
   it("drops the queued draft and rejects when the send fails", async () => {

@@ -153,7 +153,7 @@ export function createInitialConversationState(): ConversationState {
     sendLatchSeenRunning: null,
     historyGeneration: 0,
     awaitingSideChatFor: null,
-    awaitingSideChatInTab: false,
+    awaitingSideChatInTab: null,
   };
 }
 

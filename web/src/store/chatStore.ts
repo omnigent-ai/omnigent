@@ -295,8 +295,8 @@ export interface SendOptions {
    * status still settles.
    */
   onError?: (message: string, refused?: boolean) => void;
-  /** A `/side` sent from its own draft tab, which will show the forked child. */
-  fromSideChatTab?: boolean;
+  /** For a `/side` sent from its own draft tab: whether the user has stayed on the parent since. */
+  stayedInSideChatTab?: () => boolean;
   /** Fires when policy denies the input, so a caller can tell denial from acceptance. */
   onDenied?: () => void;
   /**
@@ -1149,8 +1149,8 @@ export interface ConversationState {
    * background sub-agent spawn must never yank anyone.
    */
   awaitingSideChatFor: string | null;
-  /** The armed `/side` came from a draft tab and the user has stayed on the parent since. */
-  awaitingSideChatInTab: boolean;
+  /** The armed `/side`'s `SendOptions.stayedInSideChatTab`, or null when it has none. */
+  awaitingSideChatInTab: (() => boolean) | null;
   /**
    * The active session's sub-agent head name (e.g. `"gpt"`), or null for a
    * top-level session. Set from the snapshot on bind; lets a head sub-agent's
@@ -2634,7 +2634,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   pendingModelChange: null,
   sessionHarness: null,
   awaitingSideChatFor: null,
-  awaitingSideChatInTab: false,
+  awaitingSideChatInTab: null,
   sideChatToOpen: null,
   sideChatSelectionTarget: null,
   sideChatDrafts: {},
@@ -3164,7 +3164,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     if (opensSideChat) {
       useChatStore.setState({
         awaitingSideChatFor: pinnedId ?? get().conversationId,
-        awaitingSideChatInTab: opts?.fromSideChatTab === true,
+        awaitingSideChatInTab: opts?.stayedInSideChatTab ?? null,
       });
     }
     const skipPendingBubble = opensSideChat || compacts;
@@ -3563,7 +3563,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
       // as a side-chat tab. Clear only our own arm: a newer `/side` re-arm or a
       // `session_created` that already consumed the latch must not be clobbered.
       if (opensSideChat && get().awaitingSideChatFor === submitConversationId) {
-        useChatStore.setState({ awaitingSideChatFor: null, awaitingSideChatInTab: false });
+        useChatStore.setState({ awaitingSideChatFor: null, awaitingSideChatInTab: null });
       }
       // A caller that owns its own failure UX (e.g. a codex `/side`, whose error
       // belongs to the side-chat tab, not the parent chat) takes the message and
@@ -4053,8 +4053,6 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     // whose stream died (terminal status, failed bind) is deliberately NOT
     // treated as live: it must cold-bind again or it stays stale forever.
     const wasLive = conversationId !== null && isConversationStreamCurrent(conversationId);
-    // Leaving the parent means a pending `/side` fork from a draft tab is revealed on return.
-    if (get().awaitingSideChatInTab) useChatStore.setState({ awaitingSideChatInTab: false });
 
     // No abort, no state wipe: the outgoing conversation's entry keeps its
     // stream open and keeps applying events in the background. That is the
@@ -10647,11 +10645,11 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
         // only by an explicit side-chat request, so it is rare in practice.)
         return {
           awaitingSideChatFor: null,
-          awaitingSideChatInTab: false,
+          awaitingSideChatInTab: null,
           sideChatToOpen: {
             childId: event.childSessionId,
             parentId: event.conversationId,
-            ...(s.awaitingSideChatInTab ? { startedInTab: true } : {}),
+            ...(s.awaitingSideChatInTab?.() ? { startedInTab: true } : {}),
           },
         };
       });

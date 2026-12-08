@@ -54,6 +54,8 @@ export function startSideChat({
   onCreated,
   visit,
 }: StartSideChatOptions): Promise<void> {
+  const sentInVisit = visit.current;
+  const stayedOnParent = () => visit.current === sentInVisit;
   if (usesNativeSideChatFork(harness)) {
     if (parentAgentId === null) return Promise.reject(new Error("no agent"));
     // `send` resolves after its internal catch, so a failure (e.g. the host is too
@@ -65,7 +67,7 @@ export function startSideChat({
       .getState()
       .send(SIDE_CHAT_COMMAND_PREFIX + text, parentAgentId, undefined, {
         pinnedConversationId: conversationId,
-        fromSideChatTab: true,
+        stayedInSideChatTab: stayedOnParent,
         onError: (message) => {
           sendFailed = true;
           awaitingDrafts.current = awaitingDrafts.current.filter((id) => id !== draftKey);
@@ -76,7 +78,6 @@ export function startSideChat({
         if (sendFailed) throw new Error("side chat send failed");
       });
   }
-  const sentInVisit = visit.current;
   return createSideChat(
     conversationId,
     useChatStore.getState().sideChatComposers[draftKey]?.settings,
@@ -89,7 +90,7 @@ export function startSideChat({
       // The text moved to the real child; a failed create keeps the draft for a retry.
       useChatStore.getState().clearSideChatComposer(draftKey);
       useChatStore.getState().openSideChatWithDraft(childSessionId, text, conversationId, {
-        startedInTab: visit.current === sentInVisit,
+        startedInTab: stayedOnParent(),
       });
     },
     (err) => {
