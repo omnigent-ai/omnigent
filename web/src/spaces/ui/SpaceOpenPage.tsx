@@ -8,6 +8,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { Loader2Icon } from "lucide-react";
 
 import { PageScroll } from "@/components/PageScroll";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { Link, useLocation, useNavigate, useParams } from "@/lib/routing";
 import {
   beginSpaceOpening,
@@ -25,11 +26,12 @@ export function SpaceOpenPage() {
   const { spaceId = "" } = useParams<{ spaceId: string }>();
   const location = useLocation();
   const keepSidebar = spaceOpenKeepsSidebar(location);
+  const isMobile = useIsMobileViewport();
   const fullScreen = useMemo(
-    () => (!keepSidebar ? true : spaceOpensFullScreen(spaceId)),
+    () => (!keepSidebar || isMobile ? true : spaceOpensFullScreen(spaceId)),
     // Capture once per navigation so updating the remembered mode during open does not re-trigger it.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [keepSidebar, spaceId, location.key],
+    [keepSidebar, isMobile, spaceId, location.key],
   );
   const space = useSpace(spaceId);
   // Showing the space here links it to the session it opens; that session's panel must list it
@@ -73,7 +75,7 @@ export function SpaceOpenPage() {
     if (data === undefined) return undefined;
     let cancelled = false;
     setOpenError(undefined);
-    if (!keepSidebar) rememberSpaceFullScreen(spaceId, true);
+    if (!keepSidebar && !isMobile) rememberSpaceFullScreen(spaceId, true);
     const open = (url: string) => {
       if (!cancelled) go(url);
     };
@@ -83,7 +85,7 @@ export function SpaceOpenPage() {
     return () => {
       cancelled = true;
     };
-  }, [data, go, keepSidebar, fullScreen, spaceId, attempt]);
+  }, [data, go, keepSidebar, isMobile, fullScreen, spaceId, attempt]);
 
   if (error === undefined) {
     return (

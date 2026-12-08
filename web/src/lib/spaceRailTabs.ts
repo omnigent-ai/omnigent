@@ -7,7 +7,8 @@ export interface SpaceRailRequest {
   conversationId: string;
   /** The side panel tab, for example `space:<id>`. */
   key: string;
-  maximize: boolean;
+  /** `true` enters full screen, `false` explicitly docks, `undefined` preserves current mode. */
+  maximize?: boolean;
   keepSidebar: boolean;
 }
 
@@ -142,14 +143,14 @@ export function spaceOpensFullScreen(spaceId: string): boolean {
 }
 
 /**
- * Shows the tab `key` in the side panel of `conversationId`, opening the panel, and in full
- * screen with `maximize`, where the panel shows only that tab; `keepSidebar` leaves the sidebar
- * open then. A request made before navigating to the session waits until its panel shows the tab.
+ * Shows the tab `key` in the side panel of `conversationId`, opening the panel. `maximize: true`
+ * enters full screen, `maximize: false` explicitly docks, and omitting `maximize` preserves the
+ * panel's current state; `keepSidebar` leaves the sidebar unchanged when entering full screen.
  */
 export function requestSpaceRailTab(
   conversationId: string,
   key: string,
-  { maximize = false, keepSidebar = false }: { maximize?: boolean; keepSidebar?: boolean } = {},
+  { maximize, keepSidebar = false }: { maximize?: boolean; keepSidebar?: boolean } = {},
 ): void {
   useSpaceRailRequest.setState({ requested: { conversationId, key, maximize, keepSidebar } });
 }

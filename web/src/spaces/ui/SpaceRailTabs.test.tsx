@@ -606,19 +606,24 @@ describe("space tabs in a session's side panel", () => {
     await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
     expect(useSpaceRailRequest.getState().fullScreenBySpace["2"]).toBe(true);
 
-    // Leaving full screen remembers docked mode; re-entering remembers full screen.
+    // Leaving full screen remembers docked mode for space 2 alone.
     fireEvent.click(screen.getByRole("button", { name: "Toggle panel full screen" }));
     await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("no"));
     expect(useSpaceRailRequest.getState().fullScreenBySpace["2"]).toBe(false);
+    expect(useSpaceRailRequest.getState().fullScreenBySpace["1"]).toBeUndefined();
 
+    // Toggling space 1 to full screen does not overwrite space 2's remembered docked mode.
+    fireEvent.click(screen.getByRole("tab", { name: "Board" }));
     fireEvent.click(screen.getByRole("button", { name: "Toggle panel full screen" }));
     await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
-    expect(useSpaceRailRequest.getState().fullScreenBySpace["2"]).toBe(true);
+    expect(useSpaceRailRequest.getState().fullScreenBySpace["1"]).toBe(true);
+    expect(useSpaceRailRequest.getState().fullScreenBySpace["2"]).toBe(false);
 
-    // Switching sessions or unmounting leaves the remembered full-screen mode intact.
+    // Switching sessions or unmounting leaves both true and false remembered modes intact.
     rerender(<Rail conversationId="conv_2" />);
     unmount();
-    expect(useSpaceRailRequest.getState().fullScreenBySpace["2"]).toBe(true);
+    expect(useSpaceRailRequest.getState().fullScreenBySpace["1"]).toBe(true);
+    expect(useSpaceRailRequest.getState().fullScreenBySpace["2"]).toBe(false);
   });
 
   it("exits maximized mode when a docked space open is requested while another tab is maximized", async () => {
@@ -630,6 +635,19 @@ describe("space tabs in a session's side panel", () => {
     act(() => requestSpaceRailTab("conv_1", "space:2", { maximize: false, keepSidebar: true }));
     await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("no"));
     expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Report");
+  });
+
+  it("preserves maximization for a space-tab request without maximize options", async () => {
+    renderWithSpaces(<Rail conversationId="conv_1" />, { path: "/c/conv_1" });
+    await screen.findByRole("tab", { name: "Board" });
+    fireEvent.click(screen.getByRole("button", { name: "Toggle panel full screen" }));
+    await waitFor(() => expect(screen.getByLabelText("full screen")).toHaveTextContent("yes"));
+
+    act(() => requestSpaceRailTab("conv_1", "space:2"));
+    await waitFor(() =>
+      expect(screen.getByRole("region", { name: "content" })).toHaveTextContent("shows Report"),
+    );
+    expect(screen.getByLabelText("full screen")).toHaveTextContent("yes");
   });
 
   it("names the space in the URL while it fills the screen", async () => {

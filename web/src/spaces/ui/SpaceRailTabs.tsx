@@ -550,7 +550,13 @@ export function useSpaceRailTabState(
     // Full screen is asked for once: leaving it afterwards is the viewer's choice. A phone
     // reads only its sheet, since the desktop panel's maximized state can outlive it.
     if (
-      mobile ? chosen.fullScreen : requested.maximize ? maximized || chosen.fullScreen : !maximized
+      mobile
+        ? chosen.fullScreen
+        : requested.maximize === undefined
+          ? true
+          : requested.maximize
+            ? maximized || chosen.fullScreen
+            : !maximized
     )
       attemptsRef.current.maximized = true;
     const onTab = chosen.conversationId === conversationId && chosen.key === requested.key;
@@ -577,8 +583,9 @@ export function useSpaceRailTabState(
       choose(requested.key, true);
       return undefined;
     }
-    const entersFullScreen = requested.maximize && !attemptsRef.current.maximized;
-    const exitsFullScreen = !requested.maximize && maximized && !attemptsRef.current.maximized;
+    const entersFullScreen = requested.maximize === true && !attemptsRef.current.maximized;
+    const exitsFullScreen =
+      requested.maximize === false && maximized && !attemptsRef.current.maximized;
     if (entersFullScreen) fullScreenKeepsSidebarRef.current = requested.keepSidebar;
     choose(requested.key, entersFullScreen ? true : exitsFullScreen ? false : undefined);
     onShowRef.current();

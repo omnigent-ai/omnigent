@@ -3532,31 +3532,13 @@ function AppShellImpl() {
   );
   // ⇧⌘F and its ⌘K row: a hidden workspace opens straight into full screen.
   const toggleWorkspaceFullScreen = useCallback(() => {
-    const spaceTabActive =
-      rightRailTab === "space" && selectedFilePath === null && selectedTerminalKey === null;
     if (!workspacePanelVisible) {
       revealRightPanel();
-      if (!rightPanelMaximized) {
-        if (spaceTabActive) maximizeRightPanelKeepingSidebar();
-        else toggleRightPanelMaximized();
-      }
-      return;
-    }
-    if (!rightPanelMaximized && spaceTabActive) {
-      maximizeRightPanelKeepingSidebar();
+      if (!rightPanelMaximized) toggleRightPanelMaximized();
       return;
     }
     toggleRightPanelMaximized();
-  }, [
-    workspacePanelVisible,
-    revealRightPanel,
-    rightPanelMaximized,
-    rightRailTab,
-    selectedFilePath,
-    selectedTerminalKey,
-    maximizeRightPanelKeepingSidebar,
-    toggleRightPanelMaximized,
-  ]);
+  }, [workspacePanelVisible, revealRightPanel, rightPanelMaximized, toggleRightPanelMaximized]);
   // Only the tabs sidebar fills the window; a phone shows the workspace as its own screen, and
   // a grid route has its own rail.
   const workspaceCanFillWindow =
