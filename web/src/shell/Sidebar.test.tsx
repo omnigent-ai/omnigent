@@ -155,6 +155,7 @@ vi.mock("@/hooks/useConversations", async () => {
   const { conversationHooksMock } = await import("@/test/sidebarMockHelpers");
   return {
     ...conversationHooksMock(),
+    PROJECTS_REFETCH_INTERVAL_MS: 60_000,
     usePinnedConversations: () => {
       const idSet = new Set(pinnedIdsRef.current);
       return {
@@ -322,6 +323,7 @@ function renderSidebar(
       </CapabilitiesProvider>
     </QueryClientProvider>
   );
+  onTestFinished(() => qc.clear());
   const result = render(tree());
   // Re-render the same tree, as a query does when the hook mocks return new data.
   return {
@@ -344,10 +346,25 @@ function selectSessionFilter(value: "all" | "mine" | "shared" | "archived") {
     ctrlKey: false,
     pointerType: "mouse",
   });
-  // With sidebar_grouping_ui on, the Display options sit in a submenu.
-  const displayMenu = screen.queryByTestId("session-display-menu");
-  if (displayMenu) fireEvent.keyDown(displayMenu, { key: "ArrowRight" });
-  fireEvent.click(screen.getByTestId(`session-filter-${value}`));
+  const openSubmenu = (id: string) =>
+    fireEvent.keyDown(screen.getByTestId(id), { key: "ArrowRight" });
+  const archived = screen.getByTestId("session-filter-archived");
+  if ((archived.getAttribute("aria-checked") === "true") !== (value === "archived"))
+    fireEvent.click(archived);
+  openSubmenu("session-display-menu");
+  fireEvent.click(
+    screen.getByTestId(
+      `session-filter-${value === "all" || value === "archived" ? "mine" : value}`,
+    ),
+  );
+  if (value === "all" || value === "archived") {
+    fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
+    openSubmenu("session-display-menu");
+    const others = screen.queryByTestId("session-owner-shared");
+    if (others) fireEvent.click(others);
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+  }
 }
 
 /** Show only sessions others shared with the viewer. */
@@ -904,22 +921,15 @@ describe("Sidebar session list", () => {
     expect(slot).not.toHaveClass("w-6");
   });
 
-  it("offers the four display filters and defaults to My sessions", () => {
+  it("offers Owner checkboxes and defaults to Me", () => {
     mockConversations(THREE_TYPE_CONVERSATIONS);
     renderSidebar();
-
-    fireEvent.pointerDown(screen.getByTestId("session-filter"), {
-      button: 0,
-      ctrlKey: false,
-      pointerType: "mouse",
-    });
-    expect(screen.getByText("Display")).toBeInTheDocument();
-    for (const value of ["all", "mine", "shared", "archived"]) {
-      expect(screen.getByTestId(`session-filter-${value}`)).toBeInTheDocument();
-    }
-    // Radio semantics: exactly one option is checked, and it's "My sessions".
-    expect(screen.getByTestId("session-filter-mine")).toHaveAttribute("aria-checked", "true");
-    expect(screen.getByTestId("session-filter-all")).toHaveAttribute("aria-checked", "false");
+    fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0, ctrlKey: false });
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
+    expect(screen.getByTestId("session-owner-shared")).toHaveAttribute("aria-checked", "false");
+    expect(screen.getByRole("menuitem", { name: "Only Me" })).toBeInTheDocument();
+    expect(screen.getByRole("menuitem", { name: "Only Others" })).toBeInTheDocument();
   });
 
   it("keeps the picked filter across a remount", () => {
@@ -946,7 +956,8 @@ describe("Sidebar session list", () => {
       ctrlKey: false,
       pointerType: "mouse",
     });
-    expect(screen.getByTestId("session-filter-shared")).toHaveAttribute("aria-checked", "true");
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    expect(screen.getByTestId("session-owner-shared")).toHaveAttribute("aria-checked", "true");
   });
 
   it("withholds the conversation list until identity is ready", () => {
@@ -1008,7 +1019,8 @@ describe("Sidebar session list", () => {
       ctrlKey: false,
       pointerType: "mouse",
     });
-    expect(screen.getByTestId("session-filter-mine")).toHaveAttribute("aria-checked", "true");
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
     expect(screen.queryByTestId("session-filter-shared")).toBeNull();
   });
 
@@ -1027,7 +1039,8 @@ describe("Sidebar session list", () => {
       ctrlKey: false,
       pointerType: "mouse",
     });
-    expect(screen.getByTestId("session-filter-mine")).toHaveAttribute("aria-checked", "true");
+    fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+    expect(screen.getByTestId("session-owner-mine")).toHaveAttribute("aria-checked", "true");
     expect(screen.queryByTestId("session-filter-shared")).toBeNull();
   });
 
@@ -2800,8 +2813,8 @@ describe("Sidebar tabs", () => {
       pointerType: "mouse",
     });
     expect(screen.queryByTestId("session-filter-shared")).toBeNull();
-    expect(screen.getByTestId("session-filter-all")).toBeInTheDocument();
-    fireEvent.click(screen.getByTestId("session-filter-archived"));
+    fireEvent.keyDown(document.activeElement!, { key: "Escape" });
+    selectSessionFilter("archived");
 
     // Picking a filter still re-scopes the list here — the local-server case
     // must not pin the scope and swallow the choice.
@@ -2843,7 +2856,7 @@ describe("Sidebar tabs", () => {
     expect(within(archivedPinned).getByText("conv_shared")).toBeInTheDocument();
   });
 
-  it("hides the Projects section on the Shared tab", () => {
+  it("keeps the Projects section available for shared projects on Others", () => {
     // Folders only hold the viewer's own sessions, so they have nothing to show
     // among sessions shared with the viewer.
     projectsMock.push("Alpha");
@@ -2855,7 +2868,7 @@ describe("Sidebar tabs", () => {
     expect(screen.getByText("Projects")).toBeInTheDocument();
 
     showSharedTab();
-    expect(screen.queryByText("Projects")).toBeNull();
+    expect(screen.getByText("Projects")).toBeInTheDocument();
     expect(screen.queryByText("Alpha")).toBeNull();
     expect(screen.getByText("conv_shared")).toBeInTheDocument();
   });
@@ -5340,7 +5353,7 @@ describe("Sidebar view options", () => {
 
       fireEvent.click(within(menu).getByTestId("session-filter-menu-back"));
       expect(within(menu).queryByRole("menuitemradio")).toBeNull();
-      fireEvent.click(within(menu).getByTestId("session-show-menu"));
+      fireEvent.click(within(menu).getByTestId("session-property-visibility-menu"));
       fireEvent.click(within(menu).getByTestId("session-show-branch"));
       expect(within(menu).getByTestId("session-show-repo")).toBeInTheDocument();
 
@@ -5414,7 +5427,7 @@ describe("Sidebar view options", () => {
     const controls = () => within(row).getByTestId("quick-pin-conversation").closest(".absolute");
     expect(controls()).toHaveClass("top-1/2");
 
-    openViewSubmenu("session-show-menu");
+    openViewSubmenu("session-property-visibility-menu");
     // Checkbox items keep the menu open, so all three toggle in one visit.
     fireEvent.click(screen.getByTestId("session-show-branch"));
     fireEvent.click(screen.getByTestId("session-show-environment"));
@@ -5474,7 +5487,7 @@ describe("Sidebar view options", () => {
     expect(meta("conv_plain")!.querySelector("svg")).toHaveClass("lucide-folder");
     expect(meta("conv_unfiled")).toBeNull();
 
-    openViewSubmenu("session-show-menu");
+    openViewSubmenu("session-property-visibility-menu");
     fireEvent.click(screen.getByTestId("session-show-project"));
     expect(meta("conv_alpha")).toBeNull();
     expect(JSON.parse(localStorage.getItem("omnigent:sidebar-view")!).show).toEqual([]);
@@ -5490,7 +5503,7 @@ describe("Sidebar view options", () => {
     renderGroupingSidebar();
     expect(screen.queryByTestId("session-row-harness")).toBeNull();
 
-    openViewSubmenu("session-show-menu");
+    openViewSubmenu("session-property-visibility-menu");
     fireEvent.click(screen.getByTestId("session-show-harness"));
 
     const claude = within(screen.getByText("conv_claude").closest("li")!);
@@ -5528,7 +5541,7 @@ describe("Sidebar view options", () => {
       useSessionWorktreesMock.mock.calls.every((args) => args.every((arg) => arg === null)),
     ).toBe(true);
 
-    openViewSubmenu("session-show-menu");
+    openViewSubmenu("session-property-visibility-menu");
     fireEvent.click(screen.getByTestId("session-show-branch"));
     const row = within(screen.getByText("conv_workspace").closest("li")!);
     expect(row.getByTestId("session-row-meta")).toHaveTextContent(/^feature\/web$/);
@@ -5576,7 +5589,7 @@ describe("Sidebar view options", () => {
     expect(meta).not.toHaveTextContent("Build Mac");
   });
 
-  it("shows a managed-sandbox session's repo name from its label when Show → Repo is on", () => {
+  it("shows a managed-sandbox session's repo name from its label when Property visibility → Repo is on", () => {
     mockConversations([
       conv("conv_sandbox", "Codex", {
         status: "idle",
@@ -5586,7 +5599,7 @@ describe("Sidebar view options", () => {
     ]);
     renderGroupingSidebar();
 
-    openViewSubmenu("session-show-menu");
+    openViewSubmenu("session-property-visibility-menu");
     fireEvent.click(screen.getByTestId("session-show-repo"));
 
     const sandbox = screen.getByText("conv_sandbox").closest("li")!;
@@ -6085,15 +6098,15 @@ describe("sidebar_grouping_ui release flag", () => {
       expect(screen.queryByTestId("session-row-meta")).toBeNull();
       expect(screen.queryByTestId("session-row-updated")).toBeNull();
 
-      // The menu offers Display alone, as a flat list.
+      // Owner and Archived stay available without grouping controls.
       fireEvent.pointerDown(screen.getByTestId("session-filter"), {
         button: 0,
         ctrlKey: false,
         pointerType: "mouse",
       });
-      expect(screen.getByText("Display")).toBeInTheDocument();
+      expect(screen.getByText("Owner")).toBeInTheDocument();
       expect(screen.queryByTestId("session-grouping-menu")).toBeNull();
-      expect(screen.queryByTestId("session-show-menu")).toBeNull();
+      expect(screen.queryByTestId("session-property-visibility-menu")).toBeNull();
       fireEvent.keyDown(document.activeElement!, { key: "Escape" });
 
       // The tooltip is the plain one: no harness, no GitHub lookup.
@@ -6260,7 +6273,7 @@ describe("sidebar_grouping_ui release flag", () => {
     // Shared carries the list controls (and the filter) while Projects is hidden.
     const shared = screen.getByRole("button", { name: "Shared with me" }).closest("section")!;
     expect(within(shared).getByTestId("sessions-new-session")).toBeInTheDocument();
-    expect(within(shared).getByTestId("session-filter")).toBeInTheDocument();
+    expect(screen.getByTestId("session-filter")).toBeInTheDocument();
     fireEvent.click(within(shared).getByRole("button", { name: "Select sessions" }));
     fireEvent.click(screen.getByRole("link", { name: /conv_shared/ }));
     expect(screen.getByText("1 selected")).toBeInTheDocument();

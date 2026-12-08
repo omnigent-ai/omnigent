@@ -10,6 +10,7 @@ export const setConversationMutedMock = vi.fn();
 
 export function conversationHooksMock() {
   return {
+    PROJECTS_REFETCH_INTERVAL_MS: 60_000,
     useConversations: vi.fn(),
     // Same gate as the real hook, so tests drive it through the server info.
     useAutomationsEnabled: () => {

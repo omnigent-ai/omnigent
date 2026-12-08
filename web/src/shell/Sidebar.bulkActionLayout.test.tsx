@@ -153,7 +153,10 @@ describe("bulk-action bar layout", () => {
     [
       "session-filter",
       "Filter sessions",
-      () => fireEvent.click(screen.getByTestId("session-filter-all")),
+      () => {
+        fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+        fireEvent.click(screen.getByTestId("session-filter-mine"));
+      },
     ],
     [
       "bulk-move-to-project",

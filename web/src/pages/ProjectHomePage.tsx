@@ -10,6 +10,7 @@ import {
 } from "@/projectHome/ProjectHomeHeader";
 import {
   PROJECT_PANEL_SESSION_PARAM,
+  PROJECT_ID_PARAM,
   projectSessionPanelSearch,
 } from "@/projectHome/projectHomeNavigation";
 import { FactoryProjectGate } from "@/projectHome/FactoryTicketBoard";
@@ -34,10 +35,12 @@ export function ProjectHomePage() {
     useProjectComposerStore((state) => state.open) && !isMobile && canCreateSession;
   const setComposerOpen = useProjectComposerStore((state) => state.setOpen);
   useEffect(() => () => setComposerOpen(false), [setComposerOpen]);
+  const [searchParams] = useSearchParams();
+  const requestedId = searchParams.get(PROJECT_ID_PARAM);
   const searchQuery = useProjectBoardSearchStore((state) => state.query);
   const setSearchQuery = useProjectBoardSearchStore((state) => state.setQuery);
   // Each project starts unfiltered.
-  useEffect(() => () => setSearchQuery(""), [projectName, setSearchQuery]);
+  useEffect(() => () => setSearchQuery(""), [projectName, requestedId, setSearchQuery]);
 
   function closeComposerOnEscape(event: KeyboardEvent<HTMLDivElement>) {
     // Portaled menus bubble through React too; they handle their own Escape.

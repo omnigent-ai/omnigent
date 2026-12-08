@@ -315,6 +315,24 @@ describe("Project home route", () => {
     expect(await screen.findByTestId("chat-location")).toHaveTextContent("/?project=My%20Project");
     expect(screen.queryByText("project home page")).toBeNull();
   });
+  // A shared identity must survive the unrelated session-board feature and preference.
+  it.each([true, false])(
+    "keeps the shared project when session boards are off (feature %s)",
+    async (project_kanban) => {
+      localStorage.setItem(PROJECT_KANBAN_BOARD_STORAGE_KEY, "false");
+      renderRoute(
+        "/projects/My%20Project?projectId=shared-id",
+        {},
+        {
+          ...FALLBACK_SERVER_INFO,
+          factory_available: true,
+          features: { project_kanban },
+        },
+      );
+      expect(await screen.findByText("project home page")).toBeInTheDocument();
+      expect(screen.queryByTestId("chat-location")).toBeNull();
+    },
+  );
 });
 
 describe("Shell page loading", () => {
