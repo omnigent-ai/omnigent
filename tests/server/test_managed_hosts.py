@@ -4793,6 +4793,62 @@ async def test_cancelled_wake_keeps_lock_through_host_start_without_stages(
     assert stages == []
 
 
+@pytest.mark.parametrize(
+    ("resume_preserves_host", "hint"),
+    [
+        (False, "Sign the sandbox host in again, then retry."),
+        (False, None),
+        (True, "Sign the sandbox host in again, then retry."),
+    ],
+)
+async def test_wake_timeout_while_host_registers_reports_provider_hint(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, resume_preserves_host: bool, hint: str | None
+) -> None:
+    """A wake that times out before its host registers says so, with the provider's guidance."""
+    import omnigent.server.managed_hosts as managed
+
+    host_store = HostStore(db_uri)
+    register = _registering_host(host_store)
+    host_signs_in = True
+
+    def _register_on_start(invocation: HostStartInvocation) -> None:
+        if host_signs_in:
+            register(invocation)
+
+    fake = _IsloFakeLauncher(
+        on_host_start=_register_on_start,
+        can_resume=True,
+        resume_preserves_host=resume_preserves_host,
+    )
+    monkeypatch.setattr(fake, "host_online_failure_hint", lambda _sandbox_id: hint)
+    config = _injected_config(fake)
+    first = await launch_managed_host(config=config, owner=_OWNER, host_store=host_store)
+    host_signs_in = False
+    host_store.set_offline(first.host_id)
+    monkeypatch.setattr(managed, "_ONLINE_POLL_INTERVAL_S", 0.01)
+    monkeypatch.setattr(managed, "MANAGED_HOST_ONLINE_TIMEOUT_S", 60)
+    monkeypatch.setattr(managed, "MANAGED_WAKE_TIMEOUT_S", 1.0)
+    tracker = ManagedLaunchTracker()
+    tracker.begin("conv-wake")
+    state = tracker.get("conv-wake")
+    assert state is not None
+
+    with pytest.raises(HTTPException) as error:
+        await resume_managed_host(first.host_id, host_store, config, launch_state=state)
+
+    unconnected = "managed host wake timed out after 1.0s; the sandbox's host has not connected"
+    assert error.value.status_code == 504
+    assert error.value.detail == (f"{unconnected} — {hint}" if hint else unconnected)
+    assert state.host_online_failure_hint is None
+    host_store.upsert_on_connect(
+        host_id=first.host_id, name=managed.managed_host_name(first.host_id), user_id=_OWNER
+    )
+    resume_lock = managed._resume_locks[first.host_id]
+    await asyncio.wait_for(resume_lock.acquire(), timeout=5)
+    resume_lock.release()
+    assert state.host_online_failure_hint is None
+
+
 _WAKE_STEPS = (
     "is_online",
     "get_host",

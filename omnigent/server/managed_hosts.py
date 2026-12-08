@@ -5176,6 +5176,7 @@ async def resume_managed_host(
             launch_state=launch_state,
         )
     )
+    pending_hint: Callable[[], str | None] | None = None
     try:
         await asyncio.wait({wake}, timeout=MANAGED_WAKE_TIMEOUT_S)
     except asyncio.CancelledError:
@@ -5186,18 +5187,23 @@ async def resume_managed_host(
         # Cancelling the task would release the lock while its provider call still runs.
         if not wake.done():
             abandoned.set()
+            if launch_state is not None:
+                pending_hint = launch_state.host_online_failure_hint
+                launch_state.host_online_failure_hint = None
             _abandoned_wakes.add(wake)
             wake.add_done_callback(partial(_finish_abandoned_wake, host_id))
     if wake.done():
         wake.result()
         return
-    raise HTTPException(
-        status_code=504,
-        detail=(
-            f"managed host wake timed out after {MANAGED_WAKE_TIMEOUT_S}s; "
-            "the sandbox may be unreachable"
-        ),
-    )
+    timed_out = f"managed host wake timed out after {MANAGED_WAKE_TIMEOUT_S}s"
+    if pending_hint is not None:
+        hint = await read_provider_recovery_hint(pending_hint)
+        raise HTTPException(
+            status_code=504,
+            detail=f"{timed_out}; the sandbox's host has not connected"
+            + (f" — {hint}" if hint else ""),
+        )
+    raise HTTPException(status_code=504, detail=f"{timed_out}; the sandbox may be unreachable")
 
 
 def _finish_abandoned_wake(host_id: str, wake: asyncio.Task[None]) -> None:
@@ -5364,7 +5370,8 @@ async def _resume_preserving_host(
     if abandoned.is_set():
         return
     await asyncio.to_thread(launcher.resume, sandbox_id)
-    with _provider_recovery_hint(launch_state, launcher, sandbox_id):
+    hint_state = None if abandoned.is_set() else launch_state
+    with _provider_recovery_hint(hint_state, launcher, sandbox_id):
         await _wait_for_host_online(
             host_store,
             host.host_id,
