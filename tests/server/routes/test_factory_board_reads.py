@@ -229,9 +229,20 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
         return result
 
     monkeypatch.setattr(store, "record_board_read", audit)
+
+    def audit_counts() -> tuple[int, int]:
+        today = day_of(store.now())
+        events = store.read_events(
+            board.target, "board_reads", first_day=today - 1, last_day=today, limit=100
+        ).items
+        return len(recorded), len(events)
+
     paging = {"limit": 1} if action == "stages" else {}
+    recorded_before, persisted_before = audit_counts()
     response = await board.client.get(board.url(action), headers=board.agent, params=paging)
     assert response.status_code == 200, response.text
+    assert audit_counts() == (recorded_before + 1, persisted_before + 1)
+    recorded_before, persisted_before = audit_counts()
     failed, tool = await _call(
         board.client,
         board.agent,
@@ -242,6 +253,7 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
         **paging,
     )
     assert not failed, tool
+    assert audit_counts() == (recorded_before + 1, persisted_before + 1)
     data = _data(response.json())
     assert data == _data(tool)
     reads = 2
@@ -256,10 +268,13 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
                 break
             assert isinstance(data["next_cursor"], str) and data["next_cursor"]
             paging["after"] = data["next_cursor"]
+            recorded_before, persisted_before = audit_counts()
             response = await board.client.get(
                 board.url(action), headers=board.agent, params=paging
             )
             assert response.status_code == 200, response.text
+            assert audit_counts() == (recorded_before + 1, persisted_before + 1)
+            recorded_before, persisted_before = audit_counts()
             failed, tool = await _call(
                 board.client,
                 board.agent,
@@ -269,6 +284,7 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
                 **paging,
             )
             assert not failed, tool
+            assert audit_counts() == (recorded_before + 1, persisted_before + 1)
             data = _data(response.json())
             assert data == _data(tool)
             records.extend(data["stages"])
