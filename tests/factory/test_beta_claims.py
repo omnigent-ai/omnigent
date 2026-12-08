@@ -239,7 +239,7 @@ def test_watcher_binding_transitions_compare_the_previous_value(
     """Stale writes must not undo Pause, reuse a reservation or lose cleanup authority."""
     binding, original, replacement = (uuid.uuid4().hex for _ in range(3))
     marker = {"token": "first", "started_at": int(clock.now)}
-    pending = {"v": 1, "task_id": original, "fingerprint": "saved"}
+    pending = {"v": 1, "task_id": original}
     before, after = {
         "desired-state": ({"desired_state": "active"}, {"desired_state": "paused"}),
         "lease": (
@@ -275,14 +275,11 @@ def test_watcher_binding_transitions_compare_the_previous_value(
     assert _claims(store)["C0STATE"]["holder_key"] == binding
 
 
-@pytest.mark.parametrize(
-    "kind", ["generated", "manual", "edited", "retargeted", "legacy-checkpoint"]
-)
-def test_displaced_watcher_cleanup_preserves_manual_work_and_owner_edits(
+@pytest.mark.parametrize("kind", ["generated", "retargeted"])
+def test_displaced_watcher_cleanup_deletes_only_its_generated_watcher(
     store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, db_uri: str, kind: str
 ) -> None:
-    """Retirement may delete generated work, but never acquire authority over owner edits."""
-    from omnigent.errors import OmnigentError
+    """Retirement deletes the link's displaced watcher, never one that targets other work."""
     from omnigent.factory.beta.slack_manager import (
         cleanup_pending_manager,
         pending_manager_retirement,
@@ -298,9 +295,7 @@ def test_displaced_watcher_cleanup_preserves_manual_work_and_owner_edits(
         agent_id=uuid.uuid4().hex,
         timezone="UTC",
     )
-    pending = pending_manager_retirement(original, task, generated=kind != "manual")
-    if kind == "legacy-checkpoint":
-        pending.pop("generated")
+    pending = pending_manager_retirement(original)
     payload = {
         "v": 1,
         "channel_id": "C0STATE",
@@ -315,28 +310,10 @@ def test_displaced_watcher_cleanup_preserves_manual_work_and_owner_edits(
     )
     runtime._stores["beta"] = store
     runtime.slack_manager_tasks = lambda: tasks
-    if kind == "edited":
-        task = tasks.update(original, name="Owner's accepted edit")
-        with pytest.raises(OmnigentError):
-            cleanup_pending_manager(runtime, project, binding, payload, actor=None)
-        assert tasks.get(original) == task
-        assert (
-            store.get_doc(project, BINDING, binding).payload["manager_pending_retirement"]
-            == pending
-        )
-    else:
-        if kind == "retargeted":
-            task = tasks.update(original, prompt="Owner's unrelated work")
-        cleanup_pending_manager(runtime, project, binding, payload, actor=None)
-        saved = tasks.get(original)
-        if kind == "manual":
-            assert saved.state == "paused" and saved.prompt == task.prompt
-        elif kind == "retargeted":
-            assert saved == task
-        else:
-            assert saved is None
-        assert (
-            store.get_doc(project, BINDING, binding).payload["manager_pending_retirement"] is None
-        )
+    if kind == "retargeted":
+        task = tasks.update(original, prompt="Owner's unrelated work")
+    cleanup_pending_manager(runtime, project, binding, payload, actor=None)
+    assert tasks.get(original) == (task if kind == "retargeted" else None)
+    assert store.get_doc(project, BINDING, binding).payload["manager_pending_retirement"] is None
     runtime._stores.pop("beta")
     runtime.close()

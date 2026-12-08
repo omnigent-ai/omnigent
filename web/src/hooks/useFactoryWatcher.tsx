@@ -1,12 +1,7 @@
 import { createContext, useContext, useMemo, type ReactNode } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { factoryWatcherTarget, type ScheduledTask } from "@/lib/scheduledTasksApi";
-import {
-  factoryKeys,
-  getFactoryOptInSettings,
-  listSlackLinks,
-  type SlackLink,
-} from "@/lib/factoryApi";
+import { factoryKeys, listSlackLinks, type SlackLink } from "@/lib/factoryApi";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 
@@ -21,7 +16,10 @@ export function useFactoryWatcher() {
   return useContext(WatcherContext);
 }
 
-/** Only marked Factory tasks need a binding read; unavailable ownership fails closed. */
+/**
+ * Only marked Factory tasks need a binding read; unavailable ownership fails closed,
+ * including while the project is opted out and its links can't be read.
+ */
 export function FactoryWatcherProvider({
   task,
   enabled = true,
@@ -38,33 +36,7 @@ export function FactoryWatcherProvider({
   if (!enabled || info === "loading" || task?.viewerRole === "viewer")
     return <WatcherContext.Provider value={unavailable}>{children}</WatcherContext.Provider>;
   return (
-    <ProjectWatcher taskId={task!.id} target={target}>
-      {children}
-    </ProjectWatcher>
-  );
-}
-
-function ProjectWatcher({
-  taskId,
-  target,
-  children,
-}: {
-  taskId: string;
-  target: { projectId: string; bindingId: string };
-  children: ReactNode;
-}) {
-  const settings = useQuery({
-    queryKey: factoryKeys.optIn(target.projectId),
-    queryFn: () => getFactoryOptInSettings(target.projectId),
-    retry: false,
-    staleTime: 30_000,
-  });
-  if (settings.isPending || settings.isFetching || settings.isError || !settings.data)
-    return <WatcherContext.Provider value={unavailable}>{children}</WatcherContext.Provider>;
-  if (settings.data.enabled === false)
-    return <WatcherContext.Provider value={ordinary}>{children}</WatcherContext.Provider>;
-  return (
-    <BindingWatcher taskId={taskId} target={target}>
+    <BindingWatcher taskId={task!.id} target={target}>
       {children}
     </BindingWatcher>
   );
@@ -92,19 +64,18 @@ function BindingWatcher({
     queryFn: () => watcherLinks(target.projectId),
   });
   const binding = lookup.data?.find((link) => link.id === target.bindingId);
-  const generated =
-    binding?.manager_task_id === taskId && binding.created_manager_task_id === taskId;
+  const current = binding?.manager_task_id === taskId;
   const unresolved = lookup.isPending || lookup.isFetching || lookup.isError;
   const value = useMemo(
     () => ({
-      restricted: unresolved || generated,
+      restricted: unresolved || current,
       canRun:
         !unresolved &&
-        binding?.manager_task_id === taskId &&
-        (binding.desired_state ?? "active") === "active" &&
-        binding.manager_operation_pending !== true,
+        current &&
+        (binding?.desired_state ?? "active") === "active" &&
+        binding?.manager_operation_pending !== true,
     }),
-    [unresolved, generated, binding, taskId],
+    [unresolved, current, binding],
   );
   return <WatcherContext.Provider value={value}>{children}</WatcherContext.Provider>;
 }

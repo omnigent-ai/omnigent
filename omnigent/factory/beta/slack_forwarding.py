@@ -1,7 +1,7 @@
 """Validate an associated Slack manager before ordinary peer-message delivery.
 
 The target lives in the scheduled task's existing trigger header. Losing either
-side of the association stops delivery until the owner associates it again.
+side of the association stops delivery until the owner repairs the link.
 """
 
 from __future__ import annotations
@@ -19,7 +19,6 @@ from omnigent.factory.session_messaging import (
     link_context,
 )
 from omnigent.factory.slack_trigger import factory_target
-from omnigent.factory.slack_trigger import trigger_config as trigger_config
 from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
     scheduled_task_owner_id,
@@ -142,13 +141,7 @@ def forwarding_destination(
     from omnigent.server.routes.scheduled_task_permissions import has_scheduled_task_grants
     from omnigent.server.session_orchestration import require_owned_session
 
-    if not matches(
-        task,
-        project.id,
-        {**binding, "id": binding_id},
-        manual_association=marked is not None
-        and binding.get("created_manager_task_id") != task.id,
-    ):
+    if not matches(task, project.id, {**binding, "id": binding_id}):
         refuse()
     conversations = factory.conversation_store
     if conversations is None:
@@ -167,8 +160,6 @@ def forwarding_destination(
         )
     elif task.user_id is not None:
         refuse()
-    if marked is None and binding.get("created_manager_task_id") != task.id:
-        refuse()
     identity = project_router(factory, project)
     router = factory.live_identity_session(project, identity) if identity is not None else None
     if router is None or not input_available:
@@ -183,7 +174,7 @@ def forwarding_destination(
             code=ErrorCode.FACTORY_ROUTER_UNAVAILABLE,
         )
     if marked is None:
-        # Only an owner-created link may bootstrap its task's first manager session.
+        # The claimed binding above created this task, so its session may take the label.
         conversations.set_labels(source.id, {MANAGER_TARGET_LABEL: ":".join(target)})
         record(
             factory.beta,

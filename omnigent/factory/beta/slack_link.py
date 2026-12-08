@@ -140,7 +140,6 @@ def _link_json(
         "desired_state": payload.get("desired_state", "active"),
         "manager_operation_pending": payload.get("manager_operation") is not None,
         "created_manager_task_id": payload.get("created_manager_task_id"),
-        **({"manager_reason": payload["manager_reason"]} if payload.get("manager_reason") else {}),
         **(
             {"manager_task_id": payload["manager_task_id"]}
             if payload.get("manager_task_id")
@@ -153,10 +152,6 @@ def _link_json(
             "A previous repair did not finish; click Repair. Polling is held."
             if manager_operation_expired(payload["manager_operation"], now)
             else "Repair is in progress; polling is held."
-        )
-    elif payload.get("manager_repair_conflict"):
-        result["manager_reason"] = (
-            "Review the retained automation, then Repair and Resume in Project Settings."
         )
     return result
 
@@ -202,7 +197,7 @@ def record(store: SqlAlchemyBetaFactoryStore, project_id: str, action: str, **de
     if action == "manager_reference_cleared":
         detail.setdefault(
             "reason",
-            "The automation now targets another Slack link; only this reference was removed.",
+            "This link no longer owns the automation; only this reference was removed.",
         )
     try:
         store.append_events(project_id, AUDIT_STREAM, [{"v": 1, "action": action, **detail}])

@@ -285,14 +285,15 @@ the header menu), and each place is a separate entry point.
   Settings owns the watcher's desired state and offers Pause, Resume, Repair and Unlink.
   Repair rebuilds the generated watcher from its binding and preserves an accepted Pause.
   Open watcher shows status and history in a read-only Automations view; the server
-  refuses changes and deletion there. Only the current active private watcher polls.
+  refuses changes and deletion there, also for a replaced watcher awaiting cleanup.
+  Only the current active private watcher polls.
   Sessions stay private even when new sessions are public by default. A failed Unlink
-  keeps the link and channel claim for a retry until cleanup succeeds.
-  Existing manually associated automations are paused and detached on Unlink, never
-  deleted. Explicit Repair replaces one with a generated watcher and keeps the old
-  automation paused in the owner's list. New manual associations are unavailable.
-  With Factory off or the project opted out, the owner can edit and delete the automation
-  normally. Opting back in after it changed or was deleted shows Needs repair.
+  keeps the link and channel claim for a retry until cleanup succeeds. Repair and Unlink
+  delete only watchers the link created.
+  While the project is opted out, its watcher stays managed and inert: Automations refuses
+  edits, deletion and Run. With Factory off, the owner can edit and delete the automation
+  normally; turning Factory back on after it was deleted, or its prompt, schedule or
+  session changed, shows Needs repair.
   Start the Lead to receive requests.
   `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers pasted links, the link lifecycle,
   manager status and repair, and keeps the section unmounted without Slack requests

@@ -350,10 +350,6 @@ function serve({
               created_manager_task_id: "repaired-watcher",
               desired_state: link.desired_state ?? "active",
               manager_state: link.desired_state === "paused" ? "paused" : "lead_not_started",
-              manager_reason:
-                link.manager_task_id && link.manager_task_id !== link.created_manager_task_id
-                  ? "The manual automation was paused and replaced by this link's watcher."
-                  : link.manager_reason,
             }
           : link,
       );
@@ -1138,8 +1134,8 @@ it.each([
   expect(server.enabled).toBe(false);
 });
 
-// Generated watchers are read-only; a missing link must still permit owner cleanup.
-it.each(["generated", "unavailable", "manual", "factory-off", "opted-out", "foreign", "missing"])(
+// Generated watchers are read-only, also while opted out; a missing link still permits cleanup.
+it.each(["generated", "unavailable", "factory-off", "opted-out", "foreign", "missing"])(
   "opens stored watcher ownership safely: %s",
   async (mode) => {
     const server = serve();
@@ -1162,31 +1158,26 @@ it.each(["generated", "unavailable", "manual", "factory-off", "opted-out", "fore
     vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
       const path = new URL(String(input), "http://localhost").pathname;
       if (path === "/v1/scheduled-tasks/factory-manager") return Promise.resolve(json(task));
-      if (path === `/v1/projects/${"1".repeat(32)}/factory`) {
-        server.requests.push(`GET ${path}`);
-        return Promise.resolve(
-          mode === "foreign"
-            ? json({ error: { code: "not_found", message: "Project not found" } }, 404)
-            : json({ enabled: mode !== "opted-out", beta_available: mode !== "opted-out" }),
-        );
-      }
       if (path === `/v1/projects/${"1".repeat(32)}/slack/links`) {
         server.requests.push(`GET ${path}`);
+        // The server hides links of another owner's or an opted-out project.
         return Promise.resolve(
-          mode === "unavailable"
-            ? json({ error: { code: "unavailable", message: "Binding unavailable" } }, 503)
-            : mode === "missing"
-              ? json(page([]))
-              : json(
-                  page([
-                    {
-                      ...slackLink("2".repeat(32), "C0FACTORY", "demo"),
-                      manager_task_id: task.id,
-                      created_manager_task_id: mode === "manual" ? "someone-else" : task.id,
-                      desired_state: "active",
-                    },
-                  ]),
-                ),
+          mode === "foreign" || mode === "opted-out"
+            ? json({ error: { code: "not_found", message: "Project not found" } }, 404)
+            : mode === "unavailable"
+              ? json({ error: { code: "unavailable", message: "Binding unavailable" } }, 503)
+              : mode === "missing"
+                ? json(page([]))
+                : json(
+                    page([
+                      {
+                        ...slackLink("2".repeat(32), "C0FACTORY", "demo"),
+                        manager_task_id: task.id,
+                        created_manager_task_id: task.id,
+                        desired_state: "active",
+                      },
+                    ]),
+                  ),
         );
       }
       return factoryFetch(input, init);
@@ -1209,7 +1200,7 @@ it.each(["generated", "unavailable", "manual", "factory-off", "opted-out", "fore
         features: { ...CONNECTIONS_INFO.features, factory: mode !== "factory-off" },
       },
     );
-    if (mode === "generated" || mode === "unavailable" || mode === "foreign") {
+    if (mode !== "factory-off" && mode !== "missing") {
       await screen.findByRole("heading", { name: "Slack watcher" });
       await waitFor(() => expect(view.client.isFetching()).toBe(0));
       expect(screen.queryByTestId("task-name-input")).toBeNull();
@@ -1217,13 +1208,9 @@ it.each(["generated", "unavailable", "manual", "factory-off", "opted-out", "fore
     } else {
       expect(await screen.findByTestId("task-name-input")).toHaveValue("Slack manager");
     }
-    if (mode === "factory-off" || mode === "opted-out" || mode === "foreign")
-      expect(server.requests.filter((request) => request.includes("/slack/links"))).toEqual([]);
     if (mode === "factory-off")
       expect(
-        server.requests.filter((request) =>
-          request.endsWith(`/projects/${"1".repeat(32)}/factory`),
-        ),
+        server.requests.filter((request) => request.includes(`/projects/${"1".repeat(32)}/`)),
       ).toEqual([]);
     expect(server.requests.some((request) => /^(PATCH|DELETE|POST) /.test(request))).toBe(false);
   },
@@ -1240,11 +1227,11 @@ function slackLink(id: string, channelId: string, name: string | null): SlackLin
   };
 }
 
-// A failed provision must remain repairable, and converting a manual association must be explicit.
-it("repairs failed provisioning and converts a manual automation without losing Pause", async () => {
+// A failed provision must remain repairable without losing an accepted Pause.
+it("repairs failed provisioning without losing Pause", async () => {
   const current = {
     ...slackLink("link_failed", "C0FAILED", "repair-failed"),
-    manager_task_id: "manual-task",
+    manager_task_id: "original-task",
     created_manager_task_id: "original-task",
     desired_state: "paused" as const,
     manager_state: "needs_repair" as const,
@@ -1252,7 +1239,6 @@ it("repairs failed provisioning and converts a manual automation without losing 
   const server = serve({ links: [current], repairFails: true });
   mount(<FactorySlackLinksSettings projectId={PROJECT_ID} />);
   await screen.findByText("#repair-failed");
-  expect(screen.getByText(/keeps the old automation paused/)).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Repair #repair-failed" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Repair unavailable");
   expect(screen.getByText("#repair-failed")).toBeVisible();
@@ -1260,7 +1246,6 @@ it("repairs failed provisioning and converts a manual automation without losing 
   server.repairFails = false;
   fireEvent.click(screen.getByRole("button", { name: "Repair #repair-failed" }));
   await screen.findByText("Paused");
-  expect(await screen.findByText(/manual automation was paused and replaced/)).toBeVisible();
   expect(server.links[0].desired_state).toBe("paused");
   expect(screen.getByRole("link", { name: "Open watcher" })).toHaveAttribute(
     "href",

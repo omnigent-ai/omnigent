@@ -4457,12 +4457,18 @@ def test_slack_unlink_stops_only_the_owners_manager(
     if cleanup_fails:
         event.listen(permissions._engine, "do_execute", refuse_cleanup)
     try:
-        stop_manager(
+        action = stop_manager(
             store, _uid("project"), binding, actor="owner@example.com", permissions=permissions
         )
     finally:
         if cleanup_fails:
             event.remove(permissions._engine, "do_execute", refuse_cleanup)
+    if not created_by_link:
+        # Only a link-created watcher may be deleted; another reference leaves the task as is.
+        assert action == "manager_reference_cleared"
+        assert store.get(task_id).state == "active"
+        assert permissions.list_for_scheduled_task(task_id)[0]
+        return
     assert task_id not in {task.id for task in store.list_active()}
     if cleanup_fails:
         assert "grant cleanup" in caplog.text
@@ -4472,6 +4478,6 @@ def test_slack_unlink_stops_only_the_owners_manager(
         stop_manager(
             store, _uid("project"), binding, actor="owner@example.com", permissions=permissions
         )
-    assert bool(permissions.list_for_scheduled_task(task_id)[0]) is not created_by_link
+    assert not permissions.list_for_scheduled_task(task_id)[0]
     saved = store.get(task_id)
-    assert saved is None or saved.state == ("deleted" if created_by_link else "paused")
+    assert saved is None or saved.state == "deleted"

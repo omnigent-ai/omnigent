@@ -241,7 +241,6 @@ async def _private(env: Any, session: str) -> None:
         ("missing", 1),
         ("stolen", 2),
         ("lost-association", 1),
-        ("legacy-manual", 1),
         ("damaged", 1),
         ("unsupported", 1),
         ("project-deleted", 0),
@@ -295,14 +294,6 @@ async def test_binding_security_and_read_budget(manager: Any, condition: str, re
             slack_link.BINDING_KIND,
             env.binding,
             {"manager_task_id": None},
-            claim_kind=slack_link.CLAIM_KIND,
-        )
-    elif condition == "legacy-manual":
-        store.update_claim_metadata(
-            env.project,
-            slack_link.BINDING_KIND,
-            env.binding,
-            {"created_manager_task_id": None},
             claim_kind=slack_link.CLAIM_KIND,
         )
     elif condition in ("damaged", "unsupported"):
@@ -611,18 +602,7 @@ async def test_a_seventh_forward_retries_after_an_earlier_input_ends(
 
 
 @pytest.mark.parametrize("persistent", [False, True])
-@pytest.mark.parametrize(
-    "fault",
-    [
-        "nonprivate",
-        "resumed-private",
-        "legacy-manual",
-        "legacy-paused",
-        "legacy-held",
-        "missing-fingerprint",
-        "mismatched-fingerprint",
-    ],
-)
+@pytest.mark.parametrize("fault", ["nonprivate", "resumed-private", "changed-instructions"])
 async def test_only_the_current_private_watcher_polls(
     manager: Any, persistent: bool, fault: str
 ) -> None:
@@ -641,26 +621,10 @@ async def test_only_the_current_private_watcher_polls(
     assert env.factory.slack_manager_preflight(env.tasks, previous, (env.project, env.binding))
     current = env.tasks.get(repaired.json()["manager_task_id"])
     await _private(env, current.session_id)
-    if fault in {"nonprivate", "resumed-private"}:
-        env.permissions.grant(BOB, current.session_id, LEVEL_EDIT)
+    if fault == "changed-instructions":
+        env.tasks.update(current.id, prompt=current.prompt + "\nCustom instructions")
     else:
-        assert env.beta.update_claim_metadata(
-            env.project,
-            slack_link.BINDING_KIND,
-            env.binding,
-            {
-                "created_manager_task_id": None,
-                "desired_state": "paused" if fault == "legacy-paused" else "active",
-                "manager_operation": {"token": "held"} if fault == "legacy-held" else None,
-            }
-            if fault in {"legacy-manual", "legacy-paused", "legacy-held"}
-            else {
-                "manager_configuration_fingerprint": None
-                if fault == "missing-fingerprint"
-                else "changed"
-            },
-            claim_kind=slack_link.CLAIM_KIND,
-        )
+        env.permissions.grant(BOB, current.session_id, LEVEL_EDIT)
     resumed = False
     loop = asyncio.get_running_loop()
 

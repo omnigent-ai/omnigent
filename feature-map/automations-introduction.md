@@ -21,7 +21,8 @@ beside the Automations heading reopens it.
 - `slack-manager`: linking a Factory project's Slack channel creates an owner-private
   watcher. Project Settings owns Link, Pause, Resume, Repair and Unlink. Open watcher
   shows its status and run history in Automations; generated watchers cannot be edited,
-  reset or deleted there. A manual run requires the current active binding.
+  reset or deleted there, even while the project is opted out. A manual run requires
+  the current active binding of an opted-in project.
 - `capabilities`: show periodic Jira/Slack/GitHub/Linear/PagerDuty/Google Calendar checks only with session
   continuity and orchestration; show continuity and sandbox copy only when
   supported. Use the deployment's app name.

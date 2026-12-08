@@ -225,21 +225,12 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
                     state.
                   </p>
                 )}
-                {current.manager_task_id &&
-                  current.manager_task_id !== current.created_manager_task_id && (
-                    <p className="text-xs text-muted-foreground">
-                      Repair creates a Settings-owned watcher and keeps the old automation paused in
-                      Automations.
-                    </p>
-                  )}
               </div>
               <div className="flex flex-wrap items-center gap-2">
                 {current.manager_state && (
                   <Badge variant="outline">{stateLabels[current.manager_state]}</Badge>
                 )}
-                {(current.manager_state === "needs_repair" ||
-                  (current.manager_task_id &&
-                    current.manager_task_id !== current.created_manager_task_id)) && (
+                {current.manager_state === "needs_repair" && (
                   <Button
                     type="button"
                     size="sm"
@@ -251,15 +242,14 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
                     Repair
                   </Button>
                 )}
-                {current.manager_task_id &&
-                  current.manager_task_id === current.created_manager_task_id && (
-                    <Link
-                      to={`/tasks/${encodeURIComponent(current.manager_task_id)}`}
-                      className="text-sm underline"
-                    >
-                      Open watcher
-                    </Link>
-                  )}
+                {current.manager_task_id && (
+                  <Link
+                    to={`/tasks/${encodeURIComponent(current.manager_task_id)}`}
+                    className="text-sm underline"
+                  >
+                    Open watcher
+                  </Link>
+                )}
                 {current.desired_state && (
                   <Button
                     type="button"
