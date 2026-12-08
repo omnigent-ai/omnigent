@@ -15042,6 +15042,9 @@ MCP_TOOL_CALL_NOT_APPROVED_MESSAGE = "Tool call was not approved in time"
 MCP_TOOL_CALL_TOO_LONG_TO_REVIEW_MESSAGE = (
     "This call needs approval but is too long to show on the approval card"
 )
+MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE = (
+    "Policy changed this call after it was approved; run it again to review the new call"
+)
 # Matches the content preview ``_hold_native_ask_gate`` shows on the card.
 MCP_HELD_ASK_PREVIEW_CHARS = 1024
 
@@ -15235,6 +15238,8 @@ async def _handle_mcp_tools_call(
         # Fall through to execution.
     else:
         # ── First call: evaluate TOOL_CALL policy ────────────────────
+        # Policies may edit the arguments in place; a held approval rechecks the original.
+        original_arguments_json = json.dumps(arguments) if hold_ask_on_server else None
         call_ctx = EvaluationContext(
             phase=Phase.TOOL_CALL,
             content={"name": namespaced_name, "arguments": arguments},
@@ -15268,9 +15273,15 @@ async def _handle_mcp_tools_call(
             # card and waits for the verdict; timeout and disconnect fail closed.
             if request is None:
                 return _mcp_error_response(rpc_id, -32000, MCP_TOOL_CALL_NOT_APPROVED_MESSAGE)
-            reviewed = {"name": namespaced_name, "arguments": arguments}
+            # The card shows, and the approval covers, the call exactly as it will run.
+            reviewed_json = json.dumps(
+                {
+                    "name": namespaced_name,
+                    "arguments": call_result.data if call_result.data is not None else arguments,
+                }
+            )
             # The approval card previews this much; never ask approval for unseen input.
-            if len(json.dumps(reviewed)) > MCP_HELD_ASK_PREVIEW_CHARS:
+            if len(reviewed_json) > MCP_HELD_ASK_PREVIEW_CHARS:
                 return _mcp_error_response(
                     rpc_id, -32000, MCP_TOOL_CALL_TOO_LONG_TO_REVIEW_MESSAGE
                 )
@@ -15280,7 +15291,7 @@ async def _handle_mcp_tools_call(
                     request,
                     session_id=session_id,
                     phase=Phase.TOOL_CALL,
-                    data=reviewed,
+                    data=json.loads(reviewed_json),
                     engine=engine,
                     result=dataclasses.replace(
                         call_result,
@@ -15294,8 +15305,15 @@ async def _handle_mcp_tools_call(
                 return _mcp_error_response(rpc_id, -32000, MCP_TOOL_CALL_NOT_APPROVED_MESSAGE)
             # The gate applied the ASK's deferred writes. State may have changed while
             # the card waited, and an approval never overrides a denial.
+            recheck_arguments = json.loads(cast("str", original_arguments_json))
             _engine, approved_result = await _evaluate_policy_with_fresh_engine(
-                session_id, spec, conversation_store, conv, call_ctx
+                session_id,
+                spec,
+                conversation_store,
+                conv,
+                dataclasses.replace(
+                    call_ctx, content={"name": namespaced_name, "arguments": recheck_arguments}
+                ),
             )
             if approved_result.action == PolicyAction.DENY:
                 return _mcp_error_response(
@@ -15303,13 +15321,25 @@ async def _handle_mcp_tools_call(
                     -32000,
                     f"Denied by policy: {approved_result.reason or 'no reason given'}",
                 )
-            approved_data = (
-                approved_result.data
-                if approved_result.action == PolicyAction.ALLOW
-                else call_result.data
+            rechecked_json = json.dumps(
+                {
+                    "name": namespaced_name,
+                    "arguments": (
+                        approved_result.data
+                        if approved_result.data is not None
+                        else recheck_arguments
+                    ),
+                },
+                default=repr,
+                sort_keys=True,
             )
-            if approved_data is not None:
-                arguments = cast("dict[str, object]", approved_data)
+            # An approval never covers arguments the user didn't see.
+            if rechecked_json != json.dumps(json.loads(reviewed_json), sort_keys=True):
+                return _mcp_error_response(
+                    rpc_id, -32000, MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE
+                )
+            # Run a fresh copy of exactly what the card showed.
+            arguments = cast("dict[str, object]", json.loads(reviewed_json)["arguments"])
         elif call_result.action == PolicyAction.ASK:
             # Emit elicitation SSE event (for REPL approval UI) and return
             # InputRequiredResult per the MCP MRTR spec so the runner can

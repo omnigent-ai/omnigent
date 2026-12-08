@@ -63,6 +63,11 @@ approved. Restart without the flag and confirm the button is gone.
   cells, and output is lost on reload. The agent does not see the output.
 - The request stays open while an approval is pending; approving in another tab
   also works. An unanswered approval refuses the run.
+- The approval card shows the shell call exactly as it will run, including any
+  policy rewrite. A call whose card text would exceed 1,024 characters is
+  refused instead of asked, even when the code fits the 64 KiB limit, and a
+  run whose call a policy changes after approval is refused so it can be
+  reviewed again.
 - The runner's `python3` is used, not a project virtual environment, unless the
   sandbox's PATH puts one first. Windows hosts are not supported.
 - Side chats and session grids show no Run action.

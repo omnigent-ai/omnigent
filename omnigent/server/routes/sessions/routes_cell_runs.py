@@ -33,6 +33,7 @@ from omnigent.server.routes._sessions.helpers import (
     _runner_lookup_error_must_surface,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE,
     MCP_TOOL_CALL_DECLINED_MESSAGE,
     MCP_TOOL_CALL_NOT_APPROVED_MESSAGE,
     MCP_TOOL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
@@ -177,8 +178,15 @@ def _refusal_status(message: str) -> int:
         MCP_TOOL_CALL_TOO_LONG_TO_REVIEW_MESSAGE,
     ):
         return 403
-    if message.startswith("No runner bound"):
+    if (
+        message.startswith("No runner bound")
+        or message == MCP_TOOL_CALL_CHANGED_AFTER_APPROVAL_MESSAGE
+    ):
         return 409
+    # Nothing started, so the client must not suggest the run may be in progress.
+    if message.startswith(("Session not found or has no agent", "Agent not found")):
+        return 404
+    # Only a runner failure leaves it unclear whether the code ran.
     return 502
 
 

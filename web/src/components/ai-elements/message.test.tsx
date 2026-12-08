@@ -1032,22 +1032,28 @@ describe("MessageResponse cell runs", () => {
     }
   });
 
-  it("offers no Run action for other languages, open fences or streaming text", async () => {
+  it("offers no Run action for other languages, streaming text or empty code", async () => {
     const run = vi.fn(() => Promise.resolve(result()));
     const { rerender } = render(response(run, "```js\nconsole.log(1)\n```", true, "conv_js"));
     await screen.findByRole("button", { name: "Copy Code" });
     expect(screen.queryByRole("button", { name: "Run cell" })).toBeNull();
 
-    rerender(
-      <CellRunContext.Provider value={{ sessionId: "conv_js", run }}>
-        <MessageResponse allowCellRuns isStreaming mode="static">
-          {"```python\nprint(1)"}
-        </MessageResponse>
-      </CellRunContext.Provider>,
-    );
-    const button = await screen.findByRole("button", { name: "Run cell" });
-    expect(button).toBeDisabled();
-    fireEvent.click(button);
+    // Each case trips one guard. An open fence only counts as unfinished while streaming.
+    for (const [source, isStreaming] of [
+      ["```python\nprint(1)\n```", true],
+      ["```python\n  \n```", false],
+    ] as const) {
+      rerender(
+        <CellRunContext.Provider value={{ sessionId: "conv_js", run }}>
+          <MessageResponse allowCellRuns isStreaming={isStreaming} mode="static">
+            {source}
+          </MessageResponse>
+        </CellRunContext.Provider>,
+      );
+      const button = await screen.findByRole("button", { name: "Run cell" });
+      expect(button).toBeDisabled();
+      fireEvent.click(button);
+    }
     expect(run).not.toHaveBeenCalled();
   });
 });

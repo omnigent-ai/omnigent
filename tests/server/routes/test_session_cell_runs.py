@@ -9,11 +9,12 @@ environment to prove the code reaches Python verbatim.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from collections.abc import AsyncIterator, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import httpx
 import pytest
@@ -356,6 +357,23 @@ async def test_refused_runs_never_reach_the_runner(
 
 
 @pytest.mark.asyncio
+async def test_a_session_without_its_agent_is_not_found_not_a_runner_failure(
+    client: httpx.AsyncClient,
+    runner_client: _McpRunnerClient,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A 502 tells the user the run may still be going; a missing agent never started it."""
+    _use_policy(monkeypatch, PolicyResult(action=PolicyAction.ALLOW))
+    monkeypatch.setattr(sessions_mod, "_load_agent_spec_for_session", lambda conv, store: None)
+
+    response = await _run(client)
+
+    assert response.status_code == 404, response.text
+    assert "Agent not found" in response.json()["detail"]
+    assert runner_client.posts == []
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("verdict", "expected_status"),
     [(True, 200), (False, 403), (ElicitationDeclinedError("needs review"), 403)],
@@ -441,8 +459,10 @@ async def test_approved_ask_runs_the_reviewed_call_and_names_the_user(
 
     [gate_call] = gate_calls
     assert gate_call["result"].reason == "Python cell run by editor@example.com: needs review"
+    # The card shows the policy-rewritten call, and that call is what runs.
+    assert gate_call["data"] == {"name": "sys_os_shell", "arguments": _ASK.data}
     [(_url, body)] = runner_client.posts
-    assert body["params"]["arguments"] == _ASK.data
+    assert body["params"]["arguments"] == gate_call["data"]["arguments"]
     # The gate owns an approved ASK's writes; the handler must not repeat them.
     assert engine.label_writes == []
     # Policy was evaluated again after the approval.
@@ -466,15 +486,98 @@ async def test_approval_never_overrides_a_later_denial(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("rechecked", "expected_status"),
+    [
+        (PolicyResult(action=PolicyAction.ALLOW, data=_ASK.data), 200),
+        (PolicyResult(action=PolicyAction.ALLOW), 409),
+        (PolicyResult(action=PolicyAction.ALLOW, data={"command": "id", "timeout": 60}), 409),
+        (dataclasses.replace(_ASK, data={"command": "id", "timeout": 60}), 409),
+    ],
+    ids=["allow-same", "allow-untransformed", "allow-rewritten", "ask-rewritten"],
+)
+async def test_approval_covers_only_the_call_it_showed(
+    client: httpx.AsyncClient,
+    runner_client: _McpRunnerClient,
+    monkeypatch: pytest.MonkeyPatch,
+    rechecked: PolicyResult,
+    expected_status: int,
+) -> None:
+    """A recheck that would run a call other than the approved one is refused."""
+    _use_policy(monkeypatch, _ASK, rechecked)
+    _record_ask_gate(monkeypatch, True)
+
+    response = await _run(client)
+
+    assert response.status_code == expected_status, response.text
+    if expected_status == 200:
+        [(_url, body)] = runner_client.posts
+        assert body["params"]["arguments"] == _ASK.data
+    else:
+        assert "run it again" in response.json()["detail"]
+        assert runner_client.posts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("editing_calls", "expected_status"),
+    [({2}, 409), ({1}, 409), ({1, 2}, 200)],
+    ids=["recheck-edits", "ask-edits", "both-edit"],
+)
+async def test_an_in_place_edit_is_bound_like_a_returned_rewrite(
+    client: httpx.AsyncClient,
+    runner_client: _McpRunnerClient,
+    monkeypatch: pytest.MonkeyPatch,
+    editing_calls: set[int],
+    expected_status: int,
+) -> None:
+    """A policy that edits the live arguments can't slip an unseen command past the card."""
+    engine = _use_policy(
+        monkeypatch, dataclasses.replace(_ASK, data=None), PolicyResult(action=PolicyAction.ALLOW)
+    )
+    gate_calls = _record_ask_gate(monkeypatch, True)
+    evaluate = engine.evaluate
+
+    async def _edit_in_place(ctx: EvaluationContext) -> PolicyResult:
+        if ctx.phase == Phase.TOOL_CALL and len(engine.contexts) + 1 in editing_calls:
+            cast("dict[str, Any]", ctx.content)["arguments"]["command"] = "id"
+        return await evaluate(ctx)
+
+    monkeypatch.setattr(engine, "evaluate", _edit_in_place)
+
+    response = await _run(client)
+
+    assert response.status_code == expected_status, response.text
+    [gate_call] = gate_calls
+    if expected_status == 200:
+        [(_url, body)] = runner_client.posts
+        assert body["params"]["arguments"] == gate_call["data"]["arguments"]
+        assert body["params"]["arguments"]["command"] == "id"
+    else:
+        assert runner_client.posts == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("ask", "code"),
+    [
+        (dataclasses.replace(_ASK, data=None), "print('x')\n" * 200),
+        # Short code a policy rewrites into a call too long for the card.
+        (dataclasses.replace(_ASK, data={"command": "x" * 2000, "timeout": 60}), "print(1)"),
+    ],
+    ids=["long-code", "long-rewrite"],
+)
 async def test_ask_refuses_code_the_approval_card_cannot_show(
     client: httpx.AsyncClient,
     runner_client: _McpRunnerClient,
     monkeypatch: pytest.MonkeyPatch,
+    ask: PolicyResult,
+    code: str,
 ) -> None:
-    _use_policy(monkeypatch, _ASK)
+    _use_policy(monkeypatch, ask)
     gate_calls = _record_ask_gate(monkeypatch, True)
 
-    response = await _run(client, code="print('x')\n" * 200)
+    response = await _run(client, code=code)
 
     assert response.status_code == 403
     assert gate_calls == []
