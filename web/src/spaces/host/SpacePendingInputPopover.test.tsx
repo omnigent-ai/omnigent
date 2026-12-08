@@ -466,7 +466,7 @@ describe("SpacePendingInputPopover", () => {
 
   it("leaves focus where a click outside put it when the popover is removed", () => {
     const onClose = vi.fn();
-    const { rerender } = render(<ToggledPopover open onClose={onClose} />);
+    const { rerender, unmount } = render(<ToggledPopover open onClose={onClose} />);
     const frame = screen.getByTestId("space-frame") as HTMLIFrameElement;
     const focusSpy = vi.spyOn(frame, "focus");
     const elsewhere = document.createElement("input");
@@ -479,6 +479,30 @@ describe("SpacePendingInputPopover", () => {
     expect(focusSpy).not.toHaveBeenCalled();
     expect(document.activeElement).toBe(elsewhere);
     elsewhere.remove();
+    unmount();
+
+    // If a focused child inside the popover is removed (focus falls back to body) and the viewer
+    // then moves focus to an outside control without a pointerdown, unmount must not steal it.
+    const onClose2 = vi.fn();
+    const view2 = render(<ToggledPopover open onClose={onClose2} />);
+    const frame2 = view2.getByTestId("space-frame") as HTMLIFrameElement;
+    const focusSpy2 = vi.spyOn(frame2, "focus");
+    const closeBtn = view2.getByRole("button", { name: "Close" });
+    act(() => closeBtn.focus());
+    // Removing the focused child drops focus to document.body without an outside-node blur.
+    act(() => {
+      closeBtn.remove();
+      document.body.focus();
+    });
+    const shortcutTarget = document.createElement("input");
+    document.body.append(shortcutTarget);
+    act(() => shortcutTarget.focus());
+
+    view2.rerender(<ToggledPopover open={false} onClose={onClose2} />);
+
+    expect(focusSpy2).not.toHaveBeenCalled();
+    expect(document.activeElement).toBe(shortcutTarget);
+    shortcutTarget.remove();
   });
 
   it("says so when the session's prompts couldn't be loaded, instead of loading forever", () => {

@@ -124,10 +124,17 @@ export function SpacePendingInputPopover({
         if (document.activeElement?.tagName === "IFRAME") onCloseRef.current(false);
       }, 0);
     };
+    const trackFocus = (event: FocusEvent) => {
+      if (event.target instanceof Node && !frameRef.current?.contains(event.target)) {
+        holdsFocusRef.current = false;
+      }
+    };
     document.addEventListener("pointerdown", closeOutside, true);
+    document.addEventListener("focusin", trackFocus, true);
     window.addEventListener("blur", closeOnFrameFocus);
     return () => {
       document.removeEventListener("pointerdown", closeOutside, true);
+      document.removeEventListener("focusin", trackFocus, true);
       window.removeEventListener("blur", closeOnFrameFocus);
     };
   }, [holdsFocusRef]);
@@ -136,8 +143,16 @@ export function SpacePendingInputPopover({
   // space's frame, which then returns focus to the element that opened the popover.
   useEffect(
     () => () => {
-      if (holdsFocusRef.current)
+      const active = document.activeElement;
+      const stillOwnsFocus =
+        holdsFocusRef.current &&
+        (active === null ||
+          active === document.body ||
+          active === document.documentElement ||
+          frameRef.current?.contains(active) === true);
+      if (stillOwnsFocus) {
         areaRef.current?.querySelector("iframe")?.focus({ preventScroll: true });
+      }
     },
     [areaRef, holdsFocusRef],
   );
