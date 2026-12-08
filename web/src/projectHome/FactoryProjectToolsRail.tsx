@@ -3,22 +3,34 @@
 // Phones have no rail: a tool fills the screen.
 
 import { useId, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
-import { FolderIcon, UsersIcon } from "lucide-react";
+import { CalendarClockIcon, FolderIcon, UsersIcon } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { cn } from "@/lib/utils";
 
 /**
- * The tools in tab order. A tool marked unavailable keeps its entry but leaves the rail.
- * Files never shares the board with a ticket, so it takes Escape first; Team sits beside a
- * ticket's chat and leaves Escape to it.
+ * The tools in tab order. A tool marked unavailable keeps its entry but leaves the rail; a board
+ * can also make a tool unavailable at runtime (see `unavailableTools`).
+ * Files never shares the board with a ticket, so it takes Escape first; Team and Automations sit
+ * beside a ticket and leave Escape to it.
  */
 export const FACTORY_PROJECT_TOOLS = [
   { id: "files", label: "Files", Icon: FolderIcon, available: true, ownsEscape: true },
   { id: "team", label: "Team", Icon: UsersIcon, available: true, ownsEscape: false },
+  {
+    id: "automations",
+    label: "Automations",
+    Icon: CalendarClockIcon,
+    available: true,
+    ownsEscape: false,
+  },
 ] as const;
 export type FactoryProjectToolId = (typeof FACTORY_PROJECT_TOOLS)[number]["id"];
+
+/** The `unavailableTools` default: every tool is available. */
+export const NO_UNAVAILABLE_TOOLS: ReadonlySet<FactoryProjectToolId> =
+  new Set<FactoryProjectToolId>();
 
 /** The narrowest a tool panel gets; the board keeps this much room beside it. */
 export const FACTORY_PROJECT_TOOL_MIN_WIDTH_PX = 320;
@@ -32,9 +44,19 @@ const KEY_STEPS: Partial<Record<string, -1 | 1>> = {
   ArrowRight: 1,
 };
 
-/** The available tool a `tool` parameter names; anything else opens no tool. */
-export function availableProjectTool(value: string | null): FactoryProjectToolId | null {
-  return FACTORY_PROJECT_TOOLS.find((tool) => tool.available && tool.id === value)?.id ?? null;
+/**
+ * The available tool a `tool` parameter names, not counting `unavailableTools`; anything else
+ * opens no tool.
+ */
+export function availableProjectTool(
+  value: string | null,
+  unavailableTools: ReadonlySet<FactoryProjectToolId> = NO_UNAVAILABLE_TOOLS,
+): FactoryProjectToolId | null {
+  return (
+    FACTORY_PROJECT_TOOLS.find(
+      (tool) => tool.available && !unavailableTools.has(tool.id) && tool.id === value,
+    )?.id ?? null
+  );
 }
 
 /**
@@ -50,6 +72,7 @@ export function FactoryProjectToolsRail({
   onSelectTool,
   ticketPanelWidthPx,
   renderTool,
+  unavailableTools = NO_UNAVAILABLE_TOOLS,
 }: {
   children: ReactNode;
   /** The wrapper around the board and ticket panel, which bounds the ticket's width. */
@@ -63,10 +86,14 @@ export function FactoryProjectToolsRail({
   /** The ticket panel's width when one is open, which the tool panel keeps clear of. */
   ticketPanelWidthPx: number | undefined;
   renderTool: (tool: FactoryProjectToolId) => ReactNode;
+  /** Tools this board can't offer right now, which leave the rail. */
+  unavailableTools?: ReadonlySet<FactoryProjectToolId>;
 }) {
   const phone = useIsMobileViewport();
   const panelId = useId();
-  const tools = FACTORY_PROJECT_TOOLS.filter((tool) => tool.available);
+  const tools = FACTORY_PROJECT_TOOLS.filter(
+    (tool) => tool.available && !unavailableTools.has(tool.id),
+  );
   const activeTool = tools.find((tool) => tool.id === selectedTool);
   // The roving tab stop follows focus; until a tab is focused, it's the open tool's tab.
   const [focusedTab, setFocusedTab] = useState<number | null>(null);

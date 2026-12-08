@@ -75,6 +75,7 @@ import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProject
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel } from "./FactoryTeamPanel";
+import { FactoryProjectAutomations, useUnavailableProjectTools } from "./FactoryProjectAutomations";
 import {
   FactoryProjectToolsRail,
   availableProjectTool,
@@ -233,8 +234,10 @@ function FactoryProjectHome({
   // Files hides behind an open ticket or the composer. Its tool stays in the URL, so it
   // returns once they close.
   // An old view=files link names the Files tool until the rewrite below replaces it.
+  const unavailableTools = useUnavailableProjectTools();
   const requestedTool = availableProjectTool(
     searchParams.get(PROJECT_TOOL_PARAM) ?? (searchParams.get("view") === "files" ? "files" : null),
+    unavailableTools,
   );
   const selectedTool =
     requestedTool === "files" && (ticketId !== null || composerOpen) ? null : requestedTool;
@@ -464,6 +467,7 @@ function FactoryProjectHome({
       selectedTool={selectedTool}
       onSelectTool={selectTool}
       ticketPanelWidthPx={resize.panelWidth}
+      unavailableTools={unavailableTools}
       renderTool={(tool) =>
         tool === "files" ? (
           <ProjectFilesView
@@ -472,6 +476,12 @@ function FactoryProjectHome({
             projectName={projectName}
             canEdit={canEditBoard(level)}
             level={level}
+            onClose={closeTool}
+          />
+        ) : tool === "automations" ? (
+          <FactoryProjectAutomations
+            projectId={projectId}
+            focusOnOpen={loadedTool !== "automations"}
             onClose={closeTool}
           />
         ) : (
