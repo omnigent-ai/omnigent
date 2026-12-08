@@ -1902,6 +1902,65 @@ def test_the_sandbox_merge_guard_reads_the_active_login_now(
     assert github_resource._active_login("/root", "github.com") is None
 
 
+def _read_pr_info(
+    monkeypatch: pytest.MonkeyPatch, gh: "_ScriptedAuthGh", host: str = "github.com"
+) -> dict[str, object]:
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/bin/gh")
+    monkeypatch.setattr(github_resource._config, "github_account_preference", lambda _key: None)
+    reference = PullRequestRef.from_url(f"https://{host}/example/repo/pull/7")
+    return github_resource._reference_info("/root", reference)
+
+
+def test_a_pr_read_reports_a_check_with_no_answer_and_when_its_accounts_were_listed(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _NO_ANSWER)
+    first = _read_pr_info(monkeypatch, gh)
+    assert "accounts_check" not in first
+    listed_at = first["accounts_checked_at"]
+    assert isinstance(listed_at, float)
+
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    kept = _read_pr_info(monkeypatch, gh)
+
+    assert kept["accounts_check"] == "failed"
+    assert kept["accounts_checked_at"] == listed_at
+    assert kept["selected_account"] == "octo"
+
+
+def test_a_pr_read_reports_a_sign_out_as_an_answer(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _listing())
+    _read_pr_info(monkeypatch, gh)
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+
+    signed_out = _read_pr_info(monkeypatch, gh)
+
+    assert "accounts_check" not in signed_out
+    assert signed_out["accounts"] == []
+    assert signed_out["selected_account"] is None
+
+
+@pytest.mark.parametrize(("check", "reported"), [(_NO_ANSWER, "failed"), (_SIGNED_OUT, None)])
+def test_a_pr_read_on_a_host_reports_only_a_host_check_with_no_answer(
+    monkeypatch: pytest.MonkeyPatch,
+    accounts_clock: list[float],
+    check: tuple[int | None, str, str],
+    reported: str | None,
+) -> None:
+    del accounts_clock
+    monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", "github.example.com")
+    gh = _ScriptedAuthGh(_listing("octo"))
+    gh.host_check = check
+
+    info = _read_pr_info(monkeypatch, gh, host="github.example.com")
+
+    assert info["pr"] is None
+    assert info.get("accounts_check") == reported
+
+
 def test_a_confirmation_that_expires_during_a_failed_check_signs_the_host_out(
     monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
 ) -> None:

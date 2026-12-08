@@ -55,6 +55,7 @@ Design notes:
 from __future__ import annotations
 
 import base64
+import functools
 import json
 import logging
 import os
@@ -64,11 +65,11 @@ import subprocess
 import tempfile
 import threading
 import time
-from collections.abc import Iterator, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, NamedTuple
 from urllib.parse import quote
 
 from omnigent import config as _config
@@ -373,14 +374,85 @@ _accounts_clock = time.monotonic
 _accounts_lock = threading.Lock()
 # One listing runs at a time; the reads waiting on it take its answer.
 _accounts_refresh_lock = threading.Lock()
-# ``(listed_at, authenticated, accounts)``: logins, hosts and states only, never a token.
-_accounts_listed: tuple[float, bool, list[dict[str, Any]]] | None = None
+# ``(listed_at, authenticated, accounts, listed_at_wall)``: logins, hosts and states only,
+# never a token.
+_accounts_listed: tuple[float, bool, list[dict[str, Any]], float] | None = None
+
+
+class _AccountsAnswer(NamedTuple):
+    """One read of gh's accounts, and what it says about the check behind it."""
+
+    authenticated: bool
+    accounts: list[dict[str, Any]]
+    # The check gave no answer, so these are the last good accounts, or none.
+    unanswered: bool = False
+    # When the accounts were listed, in seconds since the epoch; None when none were.
+    listed_at: float | None = None
+
+
+_NO_ACCOUNTS = _AccountsAnswer(False, [], unanswered=True)
 # Each finished refresh, answered or not, and what it returned, so the reads that waited on
 # it share its outcome instead of each running another.
 _accounts_refreshes = 0
-_accounts_refreshed: tuple[bool, list[dict[str, Any]]] = (False, [])
+_accounts_refreshed = _NO_ACCOUNTS
 # When ``gh`` last confirmed a login on each host that its listing leaves out.
 _hosts_confirmed_at: dict[str, float] = {}
+
+
+@dataclass
+class AccountsCheck:
+    """What one info read's sign-in checks found: whether any gave no answer, and when the
+    accounts it reports were listed."""
+
+    unanswered: bool = False
+    listed_at: float | None = None
+
+    def report(self, info: dict[str, Any]) -> dict[str, Any]:
+        """Add ``accounts_check`` and ``accounts_checked_at`` to *info*, and return it.
+
+        ``accounts_check`` is ``"failed"`` only when a check gave no answer, so the page can
+        tell a check it couldn't make from a real sign-out.
+        """
+        if self.listed_at is not None:
+            info["accounts_checked_at"] = self.listed_at
+        if self.unanswered:
+            info["accounts_check"] = "failed"
+        return info
+
+
+_accounts_check: ContextVar[AccountsCheck | None] = ContextVar("accounts_check", default=None)
+
+
+@contextmanager
+def accounts_check_scope() -> Iterator[AccountsCheck]:
+    """Record what the sign-in checks in the block find, for one info read's payload."""
+    check = AccountsCheck()
+    token = _accounts_check.set(check)
+    try:
+        yield check
+    finally:
+        _accounts_check.reset(token)
+
+
+def _note_accounts_check(*, unanswered: bool = False, listed_at: float | None = None) -> None:
+    if (check := _accounts_check.get()) is None:
+        return
+    check.unanswered = check.unanswered or unanswered
+    if listed_at is not None:
+        check.listed_at = listed_at
+
+
+def _reporting_accounts_check(
+    build: Callable[..., dict[str, Any]],
+) -> Callable[..., dict[str, Any]]:
+    """Run an info read inside :func:`accounts_check_scope` and report its checks."""
+
+    @functools.wraps(build)
+    def read(*args: Any, **kwargs: Any) -> dict[str, Any]:
+        with accounts_check_scope() as check:
+            return check.report(build(*args, **kwargs))
+
+    return read
 
 
 def _forget_gh_accounts() -> None:
@@ -389,16 +461,16 @@ def _forget_gh_accounts() -> None:
     with _accounts_lock:
         _accounts_listed = None
         _accounts_refreshes = 0
-        _accounts_refreshed = (False, [])
+        _accounts_refreshed = _NO_ACCOUNTS
         _hosts_confirmed_at.clear()
 
 
-def _cached_accounts(max_age: float) -> tuple[bool, list[dict[str, Any]]] | None:
+def _cached_accounts(max_age: float) -> _AccountsAnswer | None:
     with _accounts_lock:
         listed = _accounts_listed
     if listed is None or _accounts_clock() - listed[0] > max_age:
         return None
-    return listed[1], [dict(account) for account in listed[2]]
+    return _AccountsAnswer(listed[1], [dict(a) for a in listed[2]], listed_at=listed[3])
 
 
 def _list_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
@@ -410,8 +482,15 @@ def _list_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
 
     A listing serves every read for :data:`_ACCOUNTS_FRESH_SECONDS`. A listing ``gh`` answers
     always replaces it, even with no accounts; one that gives no answer keeps the last for
-    :data:`_ACCOUNTS_LAST_GOOD_SECONDS`.
+    :data:`_ACCOUNTS_LAST_GOOD_SECONDS`. Inside :func:`accounts_check_scope`, it records
+    which of these it was.
     """
+    answer = _shared_accounts(root)
+    _note_accounts_check(unanswered=answer.unanswered, listed_at=answer.listed_at)
+    return answer.authenticated, [dict(a) for a in answer.accounts]
+
+
+def _shared_accounts(root: str) -> _AccountsAnswer:
     global _accounts_refreshes, _accounts_refreshed
     if (fresh := _cached_accounts(_ACCOUNTS_FRESH_SECONDS)) is not None:
         return fresh
@@ -424,17 +503,18 @@ def _list_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
         if not _accounts_refresh_lock.acquire(timeout=max(0.0, wait)):
             if deadline is not None:
                 _gh_timed_out.set(True)
-            return _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS) or (False, [])
+            last_good = _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS)
+            return last_good._replace(unanswered=True) if last_good else _NO_ACCOUNTS
     try:
         with _accounts_lock:
             if _accounts_refreshes != seen:
                 # A refresh finished while this read waited: its outcome, failed or not.
-                return _accounts_refreshed[0], [dict(a) for a in _accounts_refreshed[1]]
-        result = _read_accounts(root)
+                return _accounts_refreshed
+        answer = _read_accounts(root)
         with _accounts_lock:
             _accounts_refreshes += 1
-            _accounts_refreshed = (result[0], [dict(a) for a in result[1]])
-        return result
+            _accounts_refreshed = answer
+        return answer
     finally:
         _accounts_refresh_lock.release()
 
@@ -482,20 +562,26 @@ def _listed_accounts(root: str) -> tuple[list[dict[str, Any]] | None, bool]:
     return None, _gh_gave_no_answer(rc, out, err)
 
 
-def _read_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
+def _read_accounts(root: str) -> _AccountsAnswer:
     global _accounts_listed
     accounts, no_answer = _listed_accounts(root)
     if accounts is not None:
         authenticated = any(a.get("state") == "success" for a in accounts)
+        listed_at = time.time()
         with _accounts_lock:
-            _accounts_listed = (_accounts_clock(), authenticated, [dict(a) for a in accounts])
-        return authenticated, accounts
+            _accounts_listed = (
+                _accounts_clock(),
+                authenticated,
+                [dict(a) for a in accounts],
+                listed_at,
+            )
+        return _AccountsAnswer(authenticated, accounts, listed_at=listed_at)
     # Only a check that said nothing keeps the last listing; any other failure is an answer.
     if no_answer and (last_good := _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS)) is not None:
-        return last_good
+        return last_good._replace(unanswered=True)
     # Older gh (no --json hosts): fall back to the plain status exit code.
     rc, _, _ = _gh(["auth", "status"], cwd=root)
-    return rc == 0, []
+    return _AccountsAnswer(rc == 0, [], unanswered=no_answer)
 
 
 def _known_github_host(host: str) -> bool:
@@ -1323,6 +1409,7 @@ def _repo_payload(name_with_owner: str | None, url: object) -> dict[str, Any]:
     return repo
 
 
+@_reporting_accounts_check
 def _workspace_github_info(root: str) -> dict[str, Any]:
     """Resolve GitHub context for the workspace: repo, branch, base, and PR.
 
@@ -1568,6 +1655,7 @@ def _head_repository_url(reference: PullRequestRef, head: object, owner: object)
     return None
 
 
+@_reporting_accounts_check
 def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
     info: dict[str, Any] = {
         "object": "session.github.info",
