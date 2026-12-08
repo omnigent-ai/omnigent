@@ -1,6 +1,6 @@
 // Factory components must complete their main flows together through real hooks and HTTP adapters.
 // Load the real setup UI before timing its interactions.
-import "@/components/scheduled/CreateScheduledTaskDialog";
+import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -25,8 +25,17 @@ import { setOmnigentHostConfig } from "@/lib/host";
 import { resolveIdentity } from "@/lib/identity";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
-import { encodeTriggerPrompt, emptyTriggerFields } from "@/components/scheduled/triggerTemplates";
+import {
+  decodeTriggerPrompt,
+  triggerServiceName,
+  TRIGGER_TEMPLATES,
+  encodeTriggerPrompt,
+  emptyTriggerFields,
+  stripTriggerHeader,
+  type TriggerSource,
+} from "@/components/scheduled/triggerTemplates";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import { listScheduledTasks } from "@/lib/scheduledTasksApi";
 import { SCHEDULED_TASKS_KEY } from "@/hooks/useScheduledTasks";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { FactoryOptInField } from "./FactoryOptInField";
@@ -134,6 +143,8 @@ function serve({ enabled = true, betaAvailable = true, headerControls = false } 
     permissionLevel: LEVEL_MANAGE,
     settingsGate: null as Promise<void> | null,
     taskRows: [] as Record<string, unknown>[],
+    taskCreates: [] as Record<string, unknown>[],
+    taskEdits: [] as Record<string, unknown>[],
     refuseTasks: false,
     ticket: newTicket(),
     stages: structuredClone(STAGES),
@@ -150,6 +161,7 @@ function serve({ enabled = true, betaAvailable = true, headerControls = false } 
     shareGate: null as Promise<void> | null,
     refuseShare: false,
     requests: [] as string[],
+    ticketQueries: [] as URLSearchParams[],
   };
   const settings = () => ({
     enabled: state.enabled,
@@ -173,14 +185,36 @@ function serve({ enabled = true, betaAvailable = true, headerControls = false } 
     state.requests.push(`${method} ${path}`);
     if (path === "/v1/me") return json({ user_id: OWNER });
     if (path === "/v1/info") return json(INFO);
+    if (path === "/v1/scheduled-tasks" && method === "POST") {
+      state.taskCreates.push(body);
+      const row = { ...body, id: "created-task", state: "active", owner_user_id: OWNER };
+      state.taskRows.push(row);
+      return json(row);
+    }
+    if (path.startsWith("/v1/scheduled-tasks/") && method === "PATCH") {
+      state.taskEdits.push(body);
+      const row = state.taskRows.find((task) => task.id === path.split("/").at(-1));
+      if (!row) return json({ detail: "Not found" }, 404);
+      Object.assign(row, body);
+      return json(row);
+    }
     if (path === "/v1/scheduled-tasks")
       return state.refuseTasks
         ? json({ error: { message: "PRIVATE provider detail", code: "unavailable" } }, 503)
         : json({ scheduled_tasks: state.taskRows });
-    if (path === "/v1/agents") return json({ data: [], has_more: false });
-    if (path === "/v1/hosts") return json({ hosts: [] });
+    if (path === "/v1/agents")
+      return json({
+        data: [{ id: "intake-agent", name: "intake", harness: null, skills: [] }],
+        has_more: false,
+      });
+    if (path === "/v1/hosts")
+      return json({
+        hosts: [{ host_id: "intake-host", name: "Synthetic host", status: "online" }],
+      });
     if (path === "/v1/harnesses") return json({ data: [] });
     if (path === "/v1/sessions") return json({ data: [], has_more: false, last_id: null });
+    if (path === "/v1/projects")
+      return json({ data: [{ id: PROJECT_ID, name: "Payments" }], has_more: false });
     if (path === "/v1/sessions/projects") return json([{ id: PROJECT_ID, name: "Payments" }]);
     if (path === PROJECT)
       return json({
@@ -191,6 +225,8 @@ function serve({ enabled = true, betaAvailable = true, headerControls = false } 
     if (path === `${PROJECT}/factory`) {
       if (state.settingsGate) await state.settingsGate;
       if (method === "PUT") state.enabled = body.enabled;
+      if (method === "GET" && !state.enabled)
+        return json({ error: { code: "not_found", message: "Project not found" } }, 404);
       return json(settings());
     }
     if (path === `${PROJECT}/factory/stages` && method === "PUT") {
@@ -218,12 +254,14 @@ function serve({ enabled = true, betaAvailable = true, headerControls = false } 
           more: false,
         })),
       });
-    if (path === `${PROJECT}/tickets`)
+    if (path === `${PROJECT}/tickets`) {
+      state.ticketQueries.push(new URLSearchParams(requestUrl.search));
       return json(
         page(
           requestUrl.searchParams.get("stage_id") === state.ticket.stage_id ? [state.ticket] : [],
         ),
       );
+    }
     if (path === `${PROJECT}/read-state`)
       return json(
         page([
@@ -449,6 +487,7 @@ afterEach(() => {
 const CONNECTIONS_INFO = {
   ...INFO,
   features: { factory: true, session_orchestration: true, automations_v2: true },
+  scheduled_task_trigger_headers: true,
   scheduled_task_projects: true,
   scheduled_task_session_modes: true,
   enabled_connections: ["github", "mcp"],
@@ -470,6 +509,7 @@ it.each(["owner", "shared", "factory-off", "automations-off", "projects-off", "u
       <FactoryConnectionsMenu
         projectId={PROJECT_ID}
         projectName="Payments"
+        initialStage={STAGES[0]}
         owner={mode !== "shared"}
         slackAvailable={false}
         onOpenSlackSettings={() => undefined}
@@ -513,6 +553,9 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
     {
       source: "jira",
       ...emptyTriggerFields("jira"),
+      linkBack: false,
+      linkBackTouched: true,
+      instructions: "Triage incoming work.",
       scope: "PAY",
       worker: { placement: "same_host", agentId: null, model: "", effort: "", permissionMode: "" },
     },
@@ -521,6 +564,8 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
   const base = {
     prompt,
     project_id: PROJECT_ID,
+    agent_id: "intake-agent",
+    host_id: "intake-host",
     session_mode: "continue",
     owner_user_id: OWNER,
     last_run_at: null,
@@ -611,7 +656,218 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
   await waitFor(() =>
     expect(screen.queryByRole("heading", { name: "Connections", hidden: true })).toBeNull(),
   );
+  // Saved explicit refusals must survive the real edit/save path.
+  const task = (await listScheduledTasks()).find((row) => row.id === "never")!;
+  view.unmount();
+  async function editAndSave({
+    headers,
+    savedHeader = headers,
+    editingTask = task,
+    factory = true,
+    next = "linear",
+    linkBack = false,
+  }: {
+    headers: boolean;
+    savedHeader?: boolean;
+    editingTask?: typeof task;
+    factory?: boolean;
+    next?: TriggerSource;
+    linkBack?: boolean;
+  }) {
+    const editor = mount(
+      <SidebarDataProvider identityReady={false}>
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={() => undefined}
+          editingTask={{
+            ...editingTask,
+            prompt: savedHeader ? editingTask.prompt : stripTriggerHeader(editingTask.prompt),
+          }}
+        />
+      </SidebarDataProvider>,
+      undefined,
+      {
+        ...CONNECTIONS_INFO,
+        scheduled_task_trigger_headers: headers,
+        factory_available: factory,
+        features: { ...CONNECTIONS_INFO.features, factory },
+      },
+    );
+    await waitFor(() => expect(screen.getByLabelText("Automation title")).toHaveValue(task.name));
+    fireEvent.click(screen.getByTestId("task-trigger-type"));
+    fireEvent.click(await screen.findByTestId(`task-trigger-type-${next}`));
+    fireEvent.change(screen.getByTestId("task-trigger-scope"), { target: { value: "PAY" } });
+    expect(screen.getByTestId("task-trigger-link-back")).toHaveAttribute(
+      "aria-checked",
+      String(linkBack),
+    );
+    const editsBefore = server.taskEdits.length;
+    const update = screen.getByTestId("create-scheduled-task-submit");
+    await waitFor(() => expect(update).toBeEnabled());
+    fireEvent.click(update);
+    await waitFor(() => expect(server.taskEdits).toHaveLength(editsBefore + 1));
+    const updatedPrompt = String(server.taskEdits[editsBefore].prompt);
+    if (headers) {
+      expect(decodeTriggerPrompt(updatedPrompt)?.source).toBe(next);
+      expect(decodeTriggerPrompt(updatedPrompt)?.linkBack).toBe(linkBack);
+    } else {
+      expect(decodeTriggerPrompt(updatedPrompt)).toBeNull();
+      expect(updatedPrompt).toContain(triggerServiceName(next));
+    }
+    if (linkBack) expect(updatedPrompt).toContain("Post each pending link-back");
+    else expect(updatedPrompt).not.toContain("Post each pending link-back");
+    editor.unmount();
+  }
+  await editAndSave({ headers: true });
+  // Ordinary older tasks keep destination defaults regardless of Factory availability.
+  const calendar = {
+    ...task,
+    prompt: encodeTriggerPrompt(
+      {
+        source: "google_calendar",
+        ...emptyTriggerFields("google_calendar"),
+        scope: "primary",
+        instructions: "Triage incoming work.",
+        worker: {
+          placement: "same_host",
+          agentId: null,
+          model: "",
+          effort: "",
+          permissionMode: "",
+        },
+      },
+      { sessionLink: "https://omni.example.test/c/example" },
+    ),
+  };
+  await editAndSave({
+    headers: true,
+    editingTask: calendar,
+    factory: false,
+    next: "jira",
+    linkBack: true,
+  });
+  await editAndSave({
+    headers: false,
+    editingTask: calendar,
+    factory: false,
+    next: "jira",
+    linkBack: true,
+  });
+  await editAndSave({
+    headers: true,
+    savedHeader: false,
+    editingTask: calendar,
+    factory: true,
+    next: "jira",
+    linkBack: true,
+  });
 });
+
+// The real save must retain intake instructions and consent without changing ordinary trigger defaults.
+it.each([
+  ["jira", false, false],
+  ["jira", false, true],
+  ["linear", false, false],
+  ["github", false, false],
+  ["pagerduty", false, false],
+  ["github", true, false],
+  ["github", true, "google_calendar"],
+  ["ordinary", false, false],
+] as const)(
+  "saves the %s intake journey with link-back opt-in %s and provider switch %s",
+  async (source, optIn, switchProvider) => {
+    const server = serve();
+    await resolveIdentity();
+    const ordinary = source === "ordinary";
+    const initialProvider = ordinary ? "jira" : source;
+    const provider = switchProvider === true ? "linear" : switchProvider || initialProvider;
+    mount(
+      <SidebarDataProvider identityReady={false}>
+        {ordinary ? (
+          <CreateScheduledTaskDialog
+            open
+            onOpenChange={() => undefined}
+            initialTrigger="jira"
+            initialName="Ignored ordinary name"
+            initialPrompt="Ignored ordinary instructions"
+          />
+        ) : (
+          <FactoryConnectionsMenu
+            projectId={PROJECT_ID}
+            projectName="Payments"
+            initialStage={STAGES[0]}
+            owner
+            onOpenSlackSettings={() => undefined}
+          />
+        )}
+      </SidebarDataProvider>,
+      undefined,
+      CONNECTIONS_INFO,
+    );
+    if (!ordinary) {
+      fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+      fireEvent.click(
+        within(
+          await screen.findByRole("region", { name: triggerServiceName(initialProvider) }),
+        ).getByRole("button", { name: "Set up automation" }),
+      );
+    }
+    await screen.findByRole("dialog");
+    await waitFor(() =>
+      expect(screen.getByLabelText("Automation title")).toHaveValue(
+        ordinary
+          ? TRIGGER_TEMPLATES.jira.name
+          : `${triggerServiceName(initialProvider)} intake for Payments`,
+      ),
+    );
+    expect(screen.getByTestId("task-trigger-link-back")).toHaveAttribute(
+      "data-state",
+      ordinary ? "checked" : "unchecked",
+    );
+    if (optIn) fireEvent.click(screen.getByTestId("task-trigger-link-back"));
+    if (switchProvider) {
+      fireEvent.click(screen.getByTestId("task-trigger-type"));
+      fireEvent.click(await screen.findByTestId(`task-trigger-type-${provider}`));
+    }
+    fireEvent.change(screen.getByTestId("task-trigger-scope"), {
+      target: { value: provider === "github" ? "example/repo" : "PAY" },
+    });
+    if (ordinary) {
+      expect(screen.getByTestId("task-trigger-instructions")).toHaveValue("");
+      fireEvent.change(screen.getByTestId("task-trigger-instructions"), {
+        target: { value: "Ordinary instructions" },
+      });
+    }
+    const save = screen.getByTestId("create-scheduled-task-submit");
+    await waitFor(() => expect(save).toBeEnabled());
+    fireEvent.click(save);
+    await waitFor(() => expect(server.taskCreates).toHaveLength(1));
+    const body = server.taskCreates[0];
+    expect(body.name).toBe(
+      ordinary
+        ? TRIGGER_TEMPLATES.jira.name
+        : `${triggerServiceName(initialProvider)} intake for Payments`,
+    );
+    expect(body.project_id).toBe(ordinary ? undefined : PROJECT_ID);
+    const saved = decodeTriggerPrompt(String(body.prompt));
+    expect(saved?.source).toBe(provider);
+    expect(saved?.linkBackTouched).toBe(
+      ordinary || provider === "google_calendar" ? undefined : true,
+    );
+    expect(saved?.linkBack).toBe((ordinary || optIn) && provider !== "google_calendar");
+    expect(String(body.prompt).includes("Post each pending link-back")).toBe(
+      (ordinary || optIn) && provider !== "google_calendar",
+    );
+    if (ordinary) expect(saved?.instructions).toBe("Ordinary instructions");
+    else {
+      expect(saved?.instructions).toContain("external_ref");
+      expect(saved?.instructions).toContain("Do not change the source item's status");
+      expect(saved?.instructions).toContain(`project_id "${PROJECT_ID}"`);
+      expect(saved?.instructions).toContain('stage_id "open"');
+      expect(saved?.instructions).toContain("comment on that Factory ticket");
+    }
+  },
+);
 
 it("opens a ticket, edits it, mentions a role and attaches a pull request", async () => {
   const server = serve();
@@ -794,7 +1050,7 @@ it("reads activity, loads earlier history and follows an output link", async () 
 });
 
 it.each(["", "login"])(
-  "uses both header rows to filter, search, open a result and save a stage name (pending query %j)",
+  "uses both header rows and preserves settings drafts (pending query %j)",
   async (pendingQuery) => {
     // One HTTP journey catches header controls losing the board state or permission gates.
     const server = serve({ headerControls: true });
@@ -826,7 +1082,38 @@ it.each(["", "login"])(
     expect(header.getByRole("button", { name: "New ticket" })).toBeVisible();
     expect(header.getByRole("button", { name: "Connections" })).toBeVisible();
     expect(header.queryByRole("searchbox")).toBeNull();
-    const controls = within(screen.getByRole("region", { name: "Board controls" }));
+    // A saved Factory toggle must not remount the real header's unsaved settings form.
+    fireEvent.click(header.getByRole("button", { name: "Project settings" }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "Project settings" });
+    const settingsFields = within(settingsDialog);
+    const worktree = settingsFields.getByTestId("project-settings-worktree");
+    if (worktree.getAttribute("aria-checked") !== "true") fireEvent.click(worktree);
+    const branch = settingsFields.getByTestId("project-settings-base-branch");
+    fireEvent.change(branch, { target: { value: "unsaved-header-branch" } });
+    const toggleFactory = async (enabled: boolean) => {
+      await waitFor(() =>
+        expect(settingsFields.getByRole("switch", { name: "Factory" })).toBeEnabled(),
+      );
+      fireEvent.click(settingsFields.getByRole("switch", { name: "Factory" }));
+      await waitFor(() =>
+        expect(settingsFields.getByRole("switch", { name: "Factory" })).toHaveAttribute(
+          "aria-checked",
+          String(enabled),
+        ),
+      );
+      await waitFor(() => {
+        const newTicketButton = header.queryByText("New ticket");
+        if (enabled) expect(newTicketButton).not.toBeNull();
+        else expect(newTicketButton).toBeNull();
+      });
+      expect(screen.getByRole("dialog", { name: "Project settings" })).toBe(settingsDialog);
+      expect(branch).toHaveValue("unsaved-header-branch");
+      expect(server.enabled).toBe(enabled);
+    };
+    await toggleFactory(false);
+    await toggleFactory(true);
+    fireEvent.click(settingsFields.getByRole("button", { name: "Cancel" }));
+    const controls = within(await screen.findByRole("region", { name: "Board controls" }));
     expect(controls.getByRole("navigation", { name: "Project views" })).toBeVisible();
     const filters = within(controls.getByRole("group", { name: "Filter tickets" }));
     expect(filters.getByRole("button", { name: "All tickets" })).toHaveAttribute(
@@ -840,8 +1127,31 @@ it.each(["", "login"])(
     );
     fireEvent.click(filters.getByRole("button", { name: "Yours" }));
     expect(filters.getByRole("button", { name: "Yours" })).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() =>
+      expect(
+        server.ticketQueries.some(
+          (params) => params.get("needs") === "input" && params.get("owner") === OWNER,
+        ),
+      ).toBe(true),
+    );
+    const beforeReset = server.ticketQueries.length;
     fireEvent.click(filters.getByRole("button", { name: "All tickets" }));
     expect(filters.getByRole("button", { name: "Yours" })).toHaveAttribute("aria-pressed", "false");
+    expect(filters.getByRole("button", { name: "Needs input" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(filters.getByRole("button", { name: "All tickets" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await waitFor(() =>
+      expect(
+        server.ticketQueries
+          .slice(beforeReset)
+          .some((params) => !params.has("needs") && !params.has("owner")),
+      ).toBe(true),
+    );
     fireEvent.pointerDown(controls.getByRole("button", { name: "Group tickets into lanes" }), {
       button: 0,
     });
@@ -854,6 +1164,19 @@ it.each(["", "login"])(
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     await screen.findByText("Queued");
     expect(server.stages[0].name).toBe("Queued");
+    // The relocated header must pass the current project stage into its preset.
+    fireEvent.click(header.getByRole("button", { name: "Connections" }));
+    fireEvent.click(
+      within(await screen.findByRole("region", { name: "Jira" })).getByRole("button", {
+        name: "Set up automation",
+      }),
+    );
+    const instructions = await screen.findByTestId<HTMLTextAreaElement>(
+      "task-trigger-instructions",
+    );
+    expect(instructions.value).toContain('initial stage "Queued" (stage_id "open")');
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
     fireEvent.change(controls.getByRole("searchbox", { name: "Search tickets" }), {
       target: { value: "login" },
     });

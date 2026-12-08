@@ -603,7 +603,6 @@ function FactoryProjectHome({
                   />
                 ) : null
               }
-              connectionsButton={null}
               overlayClearance={overlayClearance}
             />
           </TicketCardRelationsProvider>
@@ -740,7 +739,6 @@ const TICKET_MIN_WIDTH_PX = 360;
 const DRAG_CLICK_SUPPRESS_MS = 250;
 
 export function FactoryTicketBoard({
-  connectionsButton,
   betaViews,
   viewNavigation,
   summaryOpen,
@@ -767,7 +765,6 @@ export function FactoryTicketBoard({
   initialStageId: string;
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
-  connectionsButton?: ReactNode;
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
@@ -969,7 +966,6 @@ export function FactoryTicketBoard({
           )}
         </div>
       )}
-      {connectionsButton}
       {betaViews}
       {move.isError && (
         <p role="alert" className="text-sm text-destructive">

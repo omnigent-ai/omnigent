@@ -5,6 +5,7 @@ import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover
 import { Spinner } from "@/components/ui/spinner";
 import {
   decodeTriggerPrompt,
+  factoryIntakePreset,
   SESSION_LINK_ID_PLACEHOLDER,
   triggerPromptSource,
   triggerScope,
@@ -30,6 +31,7 @@ type Source = (typeof SOURCES)[number];
 interface ConnectionsProps {
   projectId: string;
   projectName: string;
+  initialStage: { id: string; name: string };
   owner: boolean;
   slackAvailable?: boolean;
   compact?: boolean;
@@ -45,6 +47,13 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
   const triggerRef = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [source, setSource] = useState<Source | null>(null);
+  const preset =
+    source &&
+    factoryIntakePreset(
+      source,
+      { id: props.projectId, name: props.projectName },
+      props.initialStage,
+    );
   if (
     !isFeatureEnabled(info, "factory") ||
     !automations ||
@@ -97,11 +106,14 @@ export function FactoryConnectionsMenu(props: ConnectionsProps) {
             ))}
         </PopoverContent>
       </Popover>
-      {props.owner && source !== null && (
+      {props.owner && source !== null && preset && (
         <Suspense fallback={<Spinner aria-label="Loading automation setup" />}>
           <CreateScheduledTaskDialog
             open
             initialTrigger={source}
+            factoryIntakePreset
+            initialName={preset.name}
+            initialPrompt={preset.instructions}
             initialProject={{ id: props.projectId, name: props.projectName }}
             sessionLink={getShareableSessionLink(SESSION_LINK_ID_PLACEHOLDER, rebasePath)}
             onOpenChange={(next) => {

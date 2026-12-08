@@ -7,6 +7,7 @@ import {
   factoryKeys,
   getFactorySettings,
   listSharedFactoryProjects,
+  type FactoryStage,
 } from "@/lib/factoryApi";
 import { useSearchParams } from "@/lib/routing";
 import { PROJECT_ID_PARAM } from "./projectHomeNavigation";
@@ -70,6 +71,8 @@ export function useFactoryProject(projectName: string): {
   canEdit: boolean;
   /** Beta availability from the existing Factory settings read. */
   betaAvailable?: boolean;
+  /** Initial stage from the same gated settings read as projectId. */
+  initialStage?: FactoryStage;
   /** The caller's level on the project, as its Factory settings report it, once read. */
   permissionLevel: number | null;
   canCreateSession: boolean;
@@ -122,6 +125,7 @@ export function useFactoryProject(projectName: string): {
   return {
     owner: ownProject !== undefined,
     betaAvailable: featureOn && !denied && settings.data?.beta_available === true,
+    initialStage: featureOn && !denied ? settings.data?.stages.stages[0] : undefined,
     projectId: featureOn && settings.data !== undefined && !denied ? candidateId : null,
     // Session filing resolves personal project names, independently of ticket permissions.
     canCreateSession:
