@@ -16,6 +16,7 @@ from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     STARTUP_LABEL,
+    DeliveryClaim,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 
@@ -29,6 +30,24 @@ def _input(message="saved prompt", **kwargs):
         data=MessageData(role="user", content=[{"type": "input_text", "text": message}]),
         **kwargs,
     )
+
+
+def test_expiry_claim_mismatch_leaves_input_and_label_unchanged(db_uri):
+    # Expiry must not fail a new retry that reused the same saved input identity.
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.create_conversation()
+    [saved] = store.append(conversation.id, [_input().model_copy(update={"status": "incomplete"})])
+    label_key = "omnigent.startup.sent"
+    store.set_labels(conversation.id, {label_key: "attempt-b"})
+    assert not store.transition_pending_input(
+        conversation.id,
+        saved.id,
+        expected="incomplete",
+        status="failed",
+        delivery_claim=DeliveryClaim(conversation.id, label_key, "attempt-a", "attempt-a"),
+    )
+    assert store.get_item(conversation.id, saved.id) == saved
+    assert store.get_labels(conversation.id, (label_key,)) == {label_key: "attempt-b"}
 
 
 def test_restart_and_concurrent_submission_claims(db_uri, monkeypatch):

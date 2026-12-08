@@ -1009,6 +1009,7 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
         "retried_missing_marker",
         "retry_during_receipt",
         "settled_before_next_stamp",
+        "two_replica_retry",
     ],
 )
 async def test_saved_input_receipt_deadline_survives_restarts(
@@ -1146,6 +1147,84 @@ async def test_saved_input_receipt_deadline_survives_restarts(
         assert await context.claim(store, conv.id)
         service._watch_receipt(conv.id, first.id)
         await poll_until_async(lambda: len(sleeps) == 1, timeout_s=2)
+        if restart_at == "two_replica_retry":
+            # A recovered watcher must not use an old attempt's deadline to fail a retry.
+            from sqlalchemy import event
+
+            now += 700
+            recovered = ManagedStartupInputs(SqlAlchemyConversationStore(db_uri), HostRegistry())
+            services.append(recovered)
+            host_id = uuid4().hex
+            store.set_host_id(conv.id, host_id, "/tmp/workspace")
+            connection = recovered.hosts.register(
+                host_id,
+                AsyncMock(),
+                HostHelloFrame(
+                    version="test", frame_protocol_version=1, name="recovery", runners=[]
+                ),
+                owner=None,
+            )
+            entered, release = threading.Event(), threading.Event()
+
+            def pause_recovered_row(_conn, _cursor, statement, _params, execution, _many):
+                sql = " ".join(statement.lower().split())
+                if (
+                    sql.startswith("select")
+                    and "from conversation_items" in sql
+                    and not entered.is_set()
+                    and any(
+                        first.id in parameters.values()
+                        for parameters in execution.compiled_parameters
+                    )
+                ):
+                    entered.set()
+                    assert release.wait(10), "recovered watcher was not released"
+
+            event.listen(
+                recovered.conversations._conv_engine, "before_cursor_execute", pause_recovered_row
+            )
+            try:
+                assert not await recovered._recover_session(app, conv.id, connection)
+                assert await asyncio.to_thread(entered.wait, 10), "recovered watcher did not pause"
+                sleeps[0][1].set()
+                await asyncio.gather(*service._receipt_watches.values())
+                assert store.get_item(conv.id, first.id).status == "failed"
+                assert await service.retry(conv.id)
+                assert await StartupInputContext(app, Headers(), first.created_by, first.id).claim(
+                    store, conv.id
+                )
+                retried_stamp = store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))[
+                    startup_inputs.SENT_AT_LABEL
+                ]
+                release.set()
+                await poll_until_async(
+                    lambda: (
+                        len(sleeps) > 1 and (sleeps[-1][0] > 0 or not recovered._receipt_watches)
+                    ),
+                    timeout_s=5,
+                )
+                assert store.get_item(conv.id, first.id).status == "incomplete"
+                assert sleeps[-1][0] == 600.0
+                assert (
+                    store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))[
+                        startup_inputs.SENT_AT_LABEL
+                    ]
+                    == retried_stamp
+                )
+                now += 600
+                sleeps[-1][1].set()
+                await asyncio.gather(*recovered._receipt_watches.values())
+                assert store.get_item(conv.id, first.id).status == "failed"
+                await receipt("first saved message", "native:retried-replica")
+                assert store.get_item(conv.id, first.id) is None
+            finally:
+                release.set()
+                event.remove(
+                    recovered.conversations._conv_engine,
+                    "before_cursor_execute",
+                    pause_recovered_row,
+                )
+            return
         if restart_at in {"retried_withdrawn", "retried_missing_marker", "retry_during_receipt"}:
             from sqlalchemy import event
 
@@ -2736,12 +2815,30 @@ async def test_saved_delivery_identifies_failed_boundary(
 
             from omnigent.server.startup_inputs import SENT_AT_LABEL
 
+            timestamp_failed = False
+            rollback_failed = False
+
             def fail_timestamp_write(_conn, _cursor, statement, _params, execution, _many):
-                if statement.lstrip().upper().startswith(("INSERT", "UPDATE")) and any(
-                    SENT_AT_LABEL in parameters.values()
-                    for parameters in execution.compiled_parameters
+                nonlocal timestamp_failed, rollback_failed
+                sql = statement.lstrip().upper()
+                if (
+                    not timestamp_failed
+                    and sql.startswith(("INSERT", "UPDATE"))
+                    and any(
+                        SENT_AT_LABEL in parameters.values()
+                        for parameters in execution.compiled_parameters
+                    )
                 ):
+                    timestamp_failed = True
                     raise RuntimeError("timestamp write unavailable")
+                if (
+                    timestamp_failed
+                    and not rollback_failed
+                    and sql.startswith("SELECT")
+                    and "FROM CONVERSATION_LABELS" in sql
+                ):
+                    rollback_failed = True
+                    raise RuntimeError("rollback label read unavailable")
 
             event.listen(
                 env.conv_store._conv_engine, "before_cursor_execute", fail_timestamp_write
@@ -2754,12 +2851,23 @@ async def test_saved_delivery_identifies_failed_boundary(
                 )
             saved = env.conv_store.get_item(session_id, entry.id)
             assert saved is not None and saved.status == "in_progress"
+            assert timestamp_failed and rollback_failed
             assert not [event for event in forwarded if event.get("type") == "message"]
             assert not [
                 item for item in env.conv_store.list_items(session_id).data if item.type == "error"
             ]
             assert startup._closed_retry_wait((current_workspace_id(), session_id)) > 0
             assert "input stays queued" in caplog.text
+            assert (
+                len(
+                    [
+                        record
+                        for record in caplog.records
+                        if "Unable to clear hand-off time" in record.getMessage()
+                    ]
+                )
+                == 1
+            )
             await startup._deliver(env.app, session_id, entry)
             await startup._deliver(env.app, session_id, entry)
             assert len([event for event in forwarded if event.get("type") == "message"]) == 1
