@@ -919,10 +919,13 @@ Open the imported session and choose a host and working directory to resume it,
 then continue from Chat or Terminal.
 
 **Sidebar row:** hover a row and open its menu, or right-click the row. Both
-offer pin, fork, rename, mark as unread or read, create automation (when
+offer pin, copy link, fork, rename, mark as unread or read, create automation (when
 automations are on), Move session, archive or unarchive,
-and delete. Create automation opens the New automation dialog for the session;
-saving files its copy in the automation's project and opens the automation. The
+and delete. Copy link copies the session's full link and confirms with a "Link
+copied" toast; if the clipboard refuses, an error toast shows the link to copy by
+hand. With `quick_pick_palette` on, ⌘K's actions for a session (⌘↵ on its row)
+offer it too. Create automation opens the New automation dialog for
+the session; saving files its copy in the automation's project and opens the automation. The
 dialog and the automation's page link the session it starts from under Starts
 from. Deleting a session an automation runs from asks to Delete both, and leaves
 the automation's page for the automations list. With automations off for the
@@ -979,7 +982,9 @@ notify or show as before. Turning the setting off releases held notifications.
 **Project folder:** right-click its header or open its three-dot menu, then
 choose Rename project. Start typing as soon as the dialog opens. Or double-click
 the folder's name (not its chevron) to edit it in place: Enter or blur saves,
-Escape cancels, and the dialog remains the place to change its emoji. Delete project
+Escape cancels, and the dialog remains the place to change its emoji. Copy link
+in the same menus copies the project's full link, which carries its ID, with the
+same toasts. Delete project
 archives every session in the folder; when any of them has an agent working,
 awaiting approval, or running background work, the dialog says how many and
 that deleting stops them, then asks again with Delete anyway.
