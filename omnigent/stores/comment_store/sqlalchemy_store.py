@@ -272,7 +272,7 @@ class SqlAlchemyCommentStore(CommentStore):
         """Update a comment's fields, scoped to a conversation. See base class for contract."""
 
         def write(session: Session) -> Comment | None:
-            # Read the clock under the row lock so a delayed edit cannot move it back.
+            # The locked timestamp update prevents delayed edits from moving it backwards.
             return update_comment_in_session(
                 session,
                 comment_id,

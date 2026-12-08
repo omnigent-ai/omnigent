@@ -43,7 +43,10 @@ _MESSAGE_HEADER = "Please address the following review comments."
 
 
 def _reply_instruction(comment_id: str) -> str:
-    return f"Answer in-thread with reply_to_comment(comment_id={comment_id!r}, body=...)."
+    return (
+        "If reply_to_comment is available, answer in-thread with "
+        f"reply_to_comment(comment_id={comment_id!r}, body=...)."
+    )
 
 
 def _format_message(

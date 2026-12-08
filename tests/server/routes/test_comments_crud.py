@@ -455,7 +455,8 @@ async def test_send_comments_cards_and_status_choice(
         "body": answer,
     }
     assert card["instruction"] == (
-        f"Answer in-thread with reply_to_comment(comment_id='{parent.id}', body=...)."
+        "If reply_to_comment is available, answer in-thread with "
+        f"reply_to_comment(comment_id='{parent.id}', body=...)."
     )
     assert store.get(parent.id, session_id).status == "draft"
     # The default request keeps the text format and marks the comment addressed.
