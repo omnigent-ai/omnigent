@@ -100,6 +100,14 @@ def build_session_history(
                 )
                 return
             page_items = resp.json().get("data", [])
+        except httpx.TransportError as exc:
+            _logger.warning(
+                "Last-item seed failed for session=%s: %s",
+                session_id,
+                exc,
+                extra={"session_id": session_id},
+            )
+            return
         except (httpx.HTTPError, ValueError):
             _logger.warning(
                 "Last-item seed failed for session=%s",

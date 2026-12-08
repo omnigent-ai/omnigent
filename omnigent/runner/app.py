@@ -5273,6 +5273,13 @@ def create_runner_app(
                 conv_id,
                 extra={"session_id": conv_id},
             )
+        except httpx.TimeoutException as exc:
+            _logger.warning(
+                "Interrupt forward to harness timed out for %s: %s",
+                conv_id,
+                exc,
+                extra={"session_id": conv_id},
+            )
         except Exception:
             _logger.warning(
                 "Interrupt forward to harness failed for %s",
