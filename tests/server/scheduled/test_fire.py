@@ -5786,6 +5786,10 @@ async def test_a_workflow_automation_stops_once_its_shared_workflow_is_unshared(
                 interval_s=0.01,
             )
             assert not launched, "Launch proceeded after its workflow grant was revoked"
+            # The failed run is visible before the separate pause write completes.
+            await asyncio.wait_for(
+                claimed_fire if claimed_fire is not None else _drain(), timeout=10
+            )
             (run,) = tasks.list_runs(task.id)[0]
             assert (run.status, run.error_code) == ("failed", "workflow_missing")
             assert tasks.get(task.id).state == "paused"
