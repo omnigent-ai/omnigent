@@ -5298,6 +5298,9 @@ async def _wait_for_host_reconnect(
 
 
 _HOST_RUNNER_STARTUP_POLL_S = 1.0
+# Extra wait after the connect grace for a runner the host still reports alive;
+# a worktree session's first bootstrap can take about 20s.
+_HOST_RUNNER_BOOT_EXTENSION_S = 20.0
 # The host forgets a dead runner before it sends that runner's exit report.
 _EXIT_REPORT_GRACE_S = 3.0
 
@@ -5324,8 +5327,9 @@ async def _wait_for_host_bound_runner_client(
     host_conn: HostConnection,
     host_registry: HostRegistry,
     conversation_store: ConversationStore | None = None,
+    boot_extension_s: float = 0.0,
 ) -> httpx.AsyncClient | None:
-    """Wait for this runner, extending startup only for an explicit pending sign-in.
+    """Wait for this runner, extending startup for a pending sign-in or a booting process.
 
     Host liveness can end the ordinary grace early for a dead or untracked
     process. A bounded sign-in wait keeps the same binding and input until
@@ -5333,6 +5337,8 @@ async def _wait_for_host_bound_runner_client(
     Stop, rebind, cancellation and process exit still end the wait promptly.
 
     :param conversation_store: Optional binding check while sign-in is pending.
+    :param boot_extension_s: One extra wait when the initial grace ends while the
+        host still reports the process alive; a relaunch would restart its boot.
     """
     from omnigent.runner.identity import RUNNER_SIGN_IN_PENDING_WAIT_S
 
@@ -5397,6 +5403,17 @@ async def _wait_for_host_bound_runner_client(
                     await asyncio.gather(status_task, return_exceptions=True)
                     status_task = asyncio.create_task(query_status())
                     await status_task
+                if (
+                    status_task.result() == "alive"
+                    and boot_extension_s > 0
+                    and sign_in_deadline is None
+                ):
+                    # A slow bootstrap outlasts the grace; wait once more instead
+                    # of relaunching. A sign-in wait keeps its own deadline.
+                    connect_task = wait_for_connection(boot_extension_s)
+                    boot_extension_s = 0.0
+                    status_task = asyncio.create_task(query_status(pause=True))
+                    continue
                 if status_task.result() != "sign_in_pending":
                     return None
             status = status_task.result()
@@ -6532,6 +6549,7 @@ async def ensure_runner_connected(
                     host_conn=host_conn,
                     host_registry=host_registry,
                     conversation_store=conversation_store,
+                    boot_extension_s=_HOST_RUNNER_BOOT_EXTENSION_S,
                 )
                 if runner_client is not None:
                     return runner_client, await _reread()

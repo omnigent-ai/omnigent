@@ -278,6 +278,7 @@ from omnigent.server.routes._sessions.helpers import (
     require_filesystem_attachment_runtime,
 )
 from omnigent.server.routes._sessions.orchestration import (
+    _HOST_RUNNER_BOOT_EXTENSION_S,
     _await_exit_report,
     _best_effort_stop,
     _cancel_runner_relays,
@@ -3798,6 +3799,7 @@ def register_events_routes(
                         host_conn=_grace_host_conn,
                         host_registry=_grace_host_reg,
                         conversation_store=conversation_store,
+                        boot_extension_s=_HOST_RUNNER_BOOT_EXTENSION_S,
                     )
                 else:
                     # Host tunnel absent: no one to query, so this is the
