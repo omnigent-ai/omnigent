@@ -29,6 +29,7 @@ from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from typing import Any, TypeVar
+from urllib.parse import unquote
 
 from sqlalchemy.orm import Session
 
@@ -732,6 +733,7 @@ def create_ticket(
     stage_id: str | None = None,
     labels: Sequence[Mapping[str, Any]] = (),
     related_ids: Sequence[str] = (),
+    external_ref: str | None = None,
 ) -> dict[str, Any]:
     """File a ticket, in the project's initial stage unless *stage_id* names another.
 
@@ -739,6 +741,18 @@ def create_ticket(
     """
     require_level(caller, LEVEL_EDIT)
     factory.require_coordination(caller.source_session_id, "Filing tickets")
+    linked: list[tuple[str, dict[str, Any]]] = []
+    if external_ref is not None:
+        # The file service imports ticket permissions, so load its validator after initialization.
+        from omnigent.factory.files import validated_link_url
+
+        url = validated_link_url(external_ref)
+        for candidate in (external_ref, url, unquote(url)):
+            if _scanned(caller, "external_ref", candidate, OUTPUT_URL_MAX_CHARS, []) != candidate:
+                raise _invalid(
+                    "The external link cannot be stored because it matched the secret scan"
+                )
+        linked.append((OUTPUT_EVENT, {"type": "link", "url": url}))
     found: list[dict[str, Any]] = []
     title = _scanned(
         caller, "title", _text(title, "title", TITLE_MAX_CHARS), TITLE_MAX_CHARS, found
@@ -782,7 +796,7 @@ def create_ticket(
             related_ids=related,
             requested_by=caller.user_id,
             payload=created,
-            events=_ask_events(settled),
+            events=[*_ask_events(settled), *linked],
         )
     factory.ticket_events_written(ticket)
     factory.queue_usage(
