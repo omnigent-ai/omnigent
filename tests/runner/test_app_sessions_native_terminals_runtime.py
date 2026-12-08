@@ -4900,29 +4900,35 @@ _LATE_SIGN_IN_SCREEN = (
 
 
 @pytest.mark.parametrize(
-    ("late_screen", "records_while_waiting", "record_at_plan_setup", "state_published_at_clear"),
+    ("late_screens", "records_while_waiting", "record_at_plan_setup", "state_published_at_clear"),
     [
-        (None, ["agent_startup_pending"], "agent_startup_pending", [True]),
+        ((), ["agent_startup_pending"], "agent_startup_pending", [True]),
         (
-            _LATE_SIGN_IN_SCREEN,
+            (_LATE_SIGN_IN_SCREEN,),
             ["agent_startup_pending", "databricks_sign_in_pending"],
             None,
             [False, True],
         ),
         (
-            _HOOK_REVIEW_SCREEN,
+            (_HOOK_REVIEW_SCREEN,),
             ["agent_startup_pending", "codex_hook_review_pending"],
             None,
             [False, True],
         ),
+        (
+            (_LATE_SIGN_IN_SCREEN, _HOOK_REVIEW_SCREEN),
+            ["agent_startup_pending", "databricks_sign_in_pending", "codex_hook_review_pending"],
+            None,
+            [False, True],
+        ),
     ],
-    ids=["still-starting", "late-sign-in", "late-hook-review"],
+    ids=["still-starting", "late-sign-in", "late-hook-review", "sign-in-then-hook-review"],
 )
 @pytest.mark.asyncio
 async def test_codex_discover_thread_and_forward_hands_a_waiting_turn_over_at_thread_start(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
-    late_screen: str | None,
+    late_screens: tuple[str, ...],
     records_while_waiting: list[str],
     record_at_plan_setup: str | None,
     state_published_at_clear: list[bool],
@@ -4932,7 +4938,8 @@ async def test_codex_discover_thread_and_forward_hands_a_waiting_turn_over_at_th
 
     A chat turn waits on the still-starting record rather than failing, so a
     launcher that only later asks for a sign-in, or Codex reviewing its hooks
-    only later, must still replace the record with that prompt's card. When the
+    only later, must still replace the record with that prompt's card, and a
+    review after a completed sign-in replaces the sign-in card. When the
     thread starts, what a turn arriving during Plan setup sees depends on the
     record: a still-starting record stays until the bridge state is up, so that
     turn keeps waiting; a prompt record is already resolved and is cleared
@@ -4962,8 +4969,12 @@ async def test_codex_discover_thread_and_forward_hands_a_waiting_turn_over_at_th
         if len(wait_calls) == 1:
             raise TimeoutError
         records_seen.append(_record_code())
-        if late_screen is not None and len(wait_calls) == 2:
-            pane.screen = late_screen
+        step = len(wait_calls) - 2
+        if step < len(late_screens):
+            # The previous screen stays up for several polls first; a prompt already
+            # recorded is not recorded again.
+            await asyncio.sleep(0.1)
+            pane.screen = late_screens[step]
             await asyncio.sleep(3600.0)
         return thread_id
 
