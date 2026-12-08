@@ -41,7 +41,6 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import yaml
-from PIL import Image, ImageSequence, UnidentifiedImageError
 
 from omnigent.server.admin_list import resolve_data_dir
 
@@ -667,6 +666,8 @@ class _IcoEntry:
 
 
 def _valid_ico(content: bytes) -> bool:
+    from PIL import Image
+
     if len(content) < 6 or content[:4] != b"\x00\x00\x01\x00":
         return False
     image_count = int.from_bytes(content[4:6], "little")
@@ -731,6 +732,8 @@ def _valid_ico(content: bytes) -> bool:
 
 
 def _raster_media_type(path: Path, content: bytes) -> str | None:
+    from PIL import Image, ImageSequence, UnidentifiedImageError
+
     expected = _RASTER_FORMATS.get(path.suffix.lower())
     if expected is None:
         return None

@@ -20,6 +20,7 @@ from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjec
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore
+from omnigent.factory.work_rules import default_work_rules
 from omnigent.runner.identity import (
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
@@ -122,16 +123,29 @@ async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db
     assert (await client.get("/v1/info", headers=AS_ALICE)).json()["factory_available"] is False
     project_id = await _project(client, db_uri)
     routes = _factory_routes(app)
+    SqlAlchemyFactorySettingsStore(db_uri).update(
+        project_id, actor_user_id=ALICE, changes={"work_rules": default_work_rules().document()}
+    )
     assert OPT_IN in routes and len(routes) >= 5
     for method, path in routes:
         if (method, path) == CLEANUP:
             continue
-        with recorded_statements(db_uri) as statements:
-            response = await client.request(
-                method, _url(path, project_id), json={}, headers=AS_ALICE
+        # Action-filter parameters must remain dark before validation or any store read.
+        filters = (
+            ("", "needs=you", "needs=input", "needs=input&owner=owner@example.com")
+            if (
+                method == "GET"
+                and path.rsplit("/", 1)[-1] in ("tickets", "search", "summary", "counts")
             )
-        assert response.status_code == 404, (method, path, response.text)
-        assert _counted(statements) == [], (method, path)
+            else ("",)
+        )
+        for query in filters:
+            with recorded_statements(db_uri) as statements:
+                response = await client.request(
+                    method, _url(path, project_id), params=query, json={}, headers=AS_ALICE
+                )
+            assert response.status_code == 404, (method, path, response.text)
+            assert _counted(statements) == [], (method, path)
     assert provider.calls == []
 
 
@@ -676,3 +690,86 @@ async def test_share_routes_apply_live_sharing_policy(server: Any, db_uri: str) 
     # The provider deliberately keeps listing and revocation available to the owner.
     assert (await client.get(url, headers=AS_ALICE)).json()["data"][0]["user_id"] == BOB
     assert (await client.delete(f"{url}/{BOB}", headers=AS_ALICE)).status_code == 204
+
+
+@pytest.mark.asyncio
+async def test_work_rules_settings_keep_authority_and_profile_history(
+    server: Any, db_uri: str
+) -> None:
+    # Guards policy adoption and downgrade history across real HTTP writes and locked storage.
+    client, _provider, _ = await server("factory")
+    project_id = await _project(client, db_uri)
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    url = f"/v1/projects/{project_id}/factory/settings"
+    kinds = default_work_rules().document()["kinds"]
+    document = {"format": 1, "kinds": [*kinds, {"id": "incident", "name": "Incident"}]}
+    saved = await client.patch(url, json={"work_rules": document}, headers=AS_ALICE)
+    assert saved.status_code == 200, saved.text
+    rules = saved.json()["work_rules"]
+    assert rules["kinds"][-1]["land"]["non_owner"] is None
+    assert (await client.get(url.removesuffix("/settings"), headers=AS_BOB)).json()[
+        "work_rules"
+    ] == rules
+    chosen = {"allowed": True, "requires": ["approved", "product-ok"]}
+    rules["kinds"][-1]["land"]["non_owner"] = chosen
+    for headers in (AS_BOB, _from_agent(db_uri, ALICE), _token_only(ALICE)):
+        refused = await client.patch(url, json={"work_rules": rules}, headers=headers)
+        assert refused.status_code == 403, refused.text
+    selected = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
+    assert selected.status_code == 200, selected.text
+    rules["kinds"][-1]["land"]["non_owner"]["requires"] = ["approved"]
+    refused = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
+    assert refused.status_code == 409 and "incident" in refused.text and "reset" in refused.text
+    rules["kinds"][-1]["land"]["non_owner"] = {
+        "allowed": False,
+        "requires": ["approved", "product-ok", "risk-ok"],
+    }
+    stricter = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
+    assert stricter.status_code == 200, stricter.text
+    rules = stricter.json()["work_rules"]
+    for reset in (None, {"format": 1, "kinds": kinds}):
+        refused = await client.patch(url, json={"work_rules": reset}, headers=AS_ALICE)
+        assert refused.status_code == 409, refused.text
+    assert (await client.get(url.removesuffix("/settings"), headers=AS_ALICE)).json()[
+        "work_rules"
+    ] == rules
+
+    # Corrupt stored policy must stay readable and repairable without relaxing any gate.
+    from omnigent.db.db_models import SqlProject
+    from omnigent.stores.project_store.sqlalchemy_store import encode_config
+
+    projects = SqlAlchemyProjectStore(db_uri)
+    project = projects.get(project_id, user_id=ALICE)
+    assert project is not None
+    config = project.config
+    config["factory"]["work_rules"]["format"] = 99
+    with projects._session_immediate("seed_invalid_work_rules") as session:
+        row = session.get(SqlProject, (0, project_id))
+        row.config = encode_config(config)
+    for headers in (AS_ALICE, AS_BOB):
+        readable = await client.get(url.removesuffix("/settings"), headers=headers)
+        assert readable.status_code == 200, readable.text
+        assert readable.json()["work_rules_error"]
+    for level in (LEVEL_READ, LEVEL_EDIT, LEVEL_MANAGE):
+        _share(db_uri, project_id, level)
+        assert (await client.get(url.removesuffix("/settings"), headers=AS_BOB)).status_code == 200
+        assert (
+            await client.patch(url, json={"work_rules": rules}, headers=AS_BOB)
+        ).status_code == 403
+    assert (
+        await client.patch(url, json={"mandate": "Keep review."}, headers=AS_ALICE)
+    ).status_code == 200
+    assert (await client.patch(url, json={"work_rules": rules}, headers=AS_BOB)).status_code == 403
+    assert (
+        await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
+    ).status_code == 409
+    for kind in rules["kinds"]:
+        kind["file_by"] = "owner"
+        for profile in ("owner", "non_owner"):
+            kind["land"][profile] = {
+                "allowed": False,
+                "requires": ["approved", "product-ok", "risk-ok", "owner-ok"],
+            }
+    repaired = await client.patch(url, json={"work_rules": rules}, headers=AS_ALICE)
+    assert repaired.status_code == 200, repaired.text
+    assert repaired.json()["work_rules"] == rules

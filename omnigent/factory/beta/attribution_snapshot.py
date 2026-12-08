@@ -177,6 +177,7 @@ def read_snapshot(
     days: int = 30,
     after: str | None = None,
     limit: int = 50,
+    _ticket_id: str | None = None,
 ) -> dict[str, Any]:
     """Read one completed generation without reconstructing its sources.
 
@@ -206,14 +207,27 @@ def read_snapshot(
     prefix = f"{head.generation}:{'r' if dimension == 'role' else 't'}:"
     if continuation is not None and continuation[0] != head.generation:
         raise SnapshotCursorError("Invalid attribution cursor for this snapshot")
-    page = runtime.beta.list_docs(
-        project,
-        ROWS_KIND,
-        prefix=prefix,
-        after=continuation[1] if continuation is not None else None,
-        limit=limit,
-        require_enabled=True,
-    )
+    exact_unreadable = 0
+    if _ticket_id is None:
+        page = runtime.beta.list_docs(
+            project,
+            ROWS_KIND,
+            prefix=prefix,
+            after=continuation[1] if continuation is not None else None,
+            limit=limit,
+            require_enabled=True,
+        )
+        rows, skipped, next_cursor = page.items, page.unreadable, page.next_cursor
+    else:
+        if dimension != "ticket" or identity_key(_ticket_id) != _ticket_id:
+            raise SnapshotCursorError("Invalid ticket for this snapshot")
+        try:
+            row = runtime.beta.get_doc(
+                project, ROWS_KIND, prefix + _ticket_id, require_readable=True
+            )
+        except BetaUnreadableDocumentError:
+            row, exact_unreadable = None, 1
+        rows, skipped, next_cursor = [row] if row is not None else [], exact_unreadable, None
     try:
         latest = runtime.beta.get_doc(project, HEAD_KIND, str(days), require_readable=True)
         latest_head = _finished_head(latest.payload, days) if latest is not None else None
@@ -223,8 +237,7 @@ def read_snapshot(
         raise SnapshotUnavailable("The attribution snapshot changed; restart from page 1")
     field = "identity_id" if dimension == "role" else "ticket_id"
     items: list[dict[str, Any]] = []
-    skipped = page.unreadable
-    for row in page.items:
+    for row in rows:
         key = row.key.removeprefix(prefix)
         if (
             not row.key.startswith(prefix)
@@ -243,10 +256,22 @@ def read_snapshot(
         "page_skipped": skipped,
         "totals_scope": "generation",
         "items": items,
-        "next_cursor": _cursor(project, dimension, head, page.next_cursor)
-        if page.next_cursor is not None
+        "next_cursor": _cursor(project, dimension, head, next_cursor)
+        if next_cursor is not None
         else None,
     }
+
+
+def read_ticket_snapshot(
+    runtime: "FactoryRuntime", project: str, ticket_id: str, *, days: int = 30
+) -> dict[str, Any]:
+    """Read one ticket's immutable allocation, with no group/source scan or build."""
+    page = read_snapshot(runtime, project, dimension="ticket", days=days, _ticket_id=ticket_id)
+    items = page.pop("items")
+    page.pop("next_cursor")
+    # Absence is a known zero only when the generation has no source/group damage.
+    micros = items[0]["micros"] if items else None if page["partial"] else 0
+    return {**page, "ticket_id": ticket_id, "micros": micros}
 
 
 def _staging_session(runtime: "FactoryRuntime", session_id: str, *, activity: bool) -> str:

@@ -7590,3 +7590,69 @@ async def test_recovery_bookkeeping_errors_preserve_launch_outcome(db_uri, monke
     else:
         assert await request == expected
     assert updates[0] is False and updates[-1] is True
+
+
+async def test_wait_for_host_online_wakes_on_local_registration(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A host registering on this replica, even mid DB check, ends the wait early."""
+    from omnigent.host.frames import HostHelloFrame
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import _wait_for_host_online
+    from omnigent.server.routes._sessions.common import set_server_host_registry
+
+    monkeypatch.setattr("omnigent.server.managed_hosts._ONLINE_POLL_INTERVAL_S", 30.0)
+    loop = asyncio.get_running_loop()
+    registry = HostRegistry()
+    online = threading.Event()
+
+    def _register() -> None:
+        registry.register(
+            "host_sandbox",
+            SimpleNamespace(),  # type: ignore[arg-type]
+            HostHelloFrame(version="0.1.0", frame_protocol_version=1, name="sandbox"),
+            owner=_OWNER,
+        )
+
+    def _is_online(_host_id: str) -> bool:
+        # The host registers between this check and the wait that follows it.
+        if online.is_set():
+            return True
+        online.set()
+        loop.call_soon_threadsafe(_register)
+        return False
+
+    set_server_host_registry(registry)
+    try:
+        await asyncio.wait_for(
+            _wait_for_host_online(SimpleNamespace(is_online=_is_online), "host_sandbox"),  # type: ignore[arg-type]
+            timeout=1.0,
+        )
+    finally:
+        set_server_host_registry(None)
+
+
+async def test_wait_for_host_online_polls_when_the_host_registers_elsewhere(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With no local registration, the wait still ends once the DB reports the host online."""
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.managed_hosts import _wait_for_host_online
+    from omnigent.server.routes._sessions.common import set_server_host_registry
+
+    monkeypatch.setattr("omnigent.server.managed_hosts._ONLINE_POLL_INTERVAL_S", 0.01)
+    checks: list[str] = []
+
+    def _is_online(host_id: str) -> bool:
+        checks.append(host_id)
+        return len(checks) >= 3
+
+    set_server_host_registry(HostRegistry())
+    try:
+        await asyncio.wait_for(
+            _wait_for_host_online(SimpleNamespace(is_online=_is_online), "host_remote"),  # type: ignore[arg-type]
+            timeout=1.0,
+        )
+    finally:
+        set_server_host_registry(None)
+    assert checks == ["host_remote"] * 3

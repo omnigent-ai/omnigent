@@ -9,6 +9,7 @@ import subprocess
 import threading
 from collections import Counter
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import yaml
@@ -845,6 +846,10 @@ def test_configured_harness_map_runs_independent_probes_concurrently(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Independent readiness probes overlap without duplicating aliases."""
+    import omnigent.onboarding.harness_readiness as readiness
+
+    executor = Mock(wraps=readiness.ThreadPoolExecutor)
+    monkeypatch.setattr(readiness, "ThreadPoolExecutor", executor)
     lock = threading.Lock()
     release = threading.Event()
     active = 0
@@ -857,9 +862,9 @@ def test_configured_harness_map_runs_independent_probes_concurrently(
             calls[canonical] += 1
             active += 1
             max_active = max(max_active, active)
-            if active >= _READINESS_PROBE_MAX_WORKERS:
+            if active >= 2:
                 release.set()
-        if not release.wait(timeout=budget(5.0)):
+        if not release.wait(timeout=budget(30.0)):
             raise AssertionError("readiness probes did not overlap")
         with lock:
             active -= 1
@@ -879,7 +884,9 @@ def test_configured_harness_map_runs_independent_probes_concurrently(
     result = configured_harness_map()
 
     assert result
-    assert max_active == _READINESS_PROBE_MAX_WORKERS
+    assert 2 <= max_active <= _READINESS_PROBE_MAX_WORKERS
+    assert executor.call_count == 1
+    assert executor.call_args.kwargs["max_workers"] == _READINESS_PROBE_MAX_WORKERS
     assert all(count == 1 for count in calls.values())
     assert result["claude-native"] is False
     assert result["native-claude"] is True

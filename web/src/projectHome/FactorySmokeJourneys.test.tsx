@@ -1,12 +1,15 @@
 // Factory components must complete their main flows together through real hooks and HTTP adapters.
+// Load the real setup UI before timing its interactions.
+import "@/components/scheduled/CreateScheduledTaskDialog";
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
-import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
+import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
 import {
   factoryKeys,
   type FactoryShare,
@@ -16,11 +19,18 @@ import {
   type Ticket,
   type TicketEdit,
   type TicketEvent,
+  type TicketPullRequestRead,
 } from "@/lib/factoryApi";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { resolveIdentity } from "@/lib/identity";
+import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { encodeTriggerPrompt, emptyTriggerFields } from "@/components/scheduled/triggerTemplates";
+import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import { SCHEDULED_TASKS_KEY } from "@/hooks/useScheduledTasks";
+import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { FactoryOptInField } from "./FactoryOptInField";
-import { FactoryShareButton } from "./FactoryShareDialog";
+import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactorySlackLinksSettings } from "./FactorySlackLinksSettings";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
@@ -117,15 +127,22 @@ let unhandled: string[] = [];
 function serve({ enabled = true, betaAvailable = true } = {}) {
   const state = {
     enabled,
+    taskRows: [] as Record<string, unknown>[],
+    refuseTasks: false,
     ticket: newTicket(),
     stages: structuredClone(STAGES),
     events: [comment(0, "Initial report")],
     outputs: [] as { url: string }[],
+    statuses: null as TicketPullRequestRead[] | null,
     shares: [] as FactoryShare[],
     links: [] as SlackLink[],
     seen: -1,
     refuseEdit: false,
     editGate: null as Promise<void> | null,
+    commentGate: null as Promise<void> | null,
+    refuseComment: false,
+    shareGate: null as Promise<void> | null,
+    refuseShare: false,
     requests: [] as string[],
   };
   const settings = () => ({
@@ -143,6 +160,14 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
     state.requests.push(`${method} ${path}`);
     if (path === "/v1/me") return json({ user_id: OWNER });
     if (path === "/v1/info") return json(INFO);
+    if (path === "/v1/scheduled-tasks")
+      return state.refuseTasks
+        ? json({ error: { message: "PRIVATE provider detail", code: "unavailable" } }, 503)
+        : json({ scheduled_tasks: state.taskRows });
+    if (path === "/v1/agents") return json({ data: [], has_more: false });
+    if (path === "/v1/hosts") return json({ hosts: [] });
+    if (path === "/v1/harnesses") return json({ data: [] });
+    if (path === "/v1/sessions") return json({ data: [], has_more: false, last_id: null });
     if (path === "/v1/sessions/projects") return json([{ id: PROJECT_ID, name: "Payments" }]);
     if (path === PROJECT)
       return json({
@@ -168,6 +193,8 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
         approximate: false,
         approximation_reasons: [],
       });
+    if (path === `${PROJECT}/factory/beta/spend/attribution/tickets/${TICKET_ID}`)
+      return json({ error: { code: "conflict", message: "Snapshot not calculated" } }, 409);
     if (path === `${PROJECT}/identities`) return json({ ...page(ROLES), router_identity_id: null });
     if (path === `${PROJECT}/tickets/summary`)
       return json({
@@ -226,6 +253,8 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
       );
     }
     if (path === `${TICKET}/comments` && method === "POST") {
+      if (state.commentGate) await state.commentGate;
+      if (state.refuseComment) return json({ detail: "Comment unavailable" }, 503);
       const entry = comment(state.events.length, body.text);
       state.events.push(entry);
       state.ticket.last_position = entry.position;
@@ -240,14 +269,15 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
     if (path === `${TICKET}/pull-requests/status`)
       return json(
         page(
-          state.outputs.map(({ url }) => ({
-            url,
-            state: "OPEN",
-            is_draft: false,
-            merge_state_status: null,
-            checks_supported: true,
-            checks: { failing: 0, pending: 0, total: 1, partial: false },
-          })),
+          state.statuses ??
+            state.outputs.map(({ url }) => ({
+              url,
+              state: "OPEN" as const,
+              is_draft: false,
+              merge_state_status: null,
+              checks_supported: true,
+              checks: { failing: 0, pending: 0, total: 1, partial: false },
+            })),
         ),
       );
     if (
@@ -261,6 +291,9 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
       return json(page([]));
     if (path === `${PROJECT}/factory/shares`) return json(page(state.shares));
     if (path.startsWith(`${PROJECT}/factory/shares/`)) {
+      await state.shareGate;
+      if (state.refuseShare)
+        return json({ error: { code: "conflict", message: "Sharing did not finish" } }, 409);
       const user_id = decodeURIComponent(path.slice(`${PROJECT}/factory/shares/`.length));
       state.shares = state.shares.filter((share) => share.user_id !== user_id);
       if (method === "DELETE") return new Response(null, { status: 204 });
@@ -296,7 +329,11 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
   return state;
 }
 
-function mount(children: ReactNode, entry = `/projects/Payments?ticket=${TICKET_ID}`) {
+function mount(
+  children: ReactNode,
+  entry = `/projects/Payments?ticket=${TICKET_ID}`,
+  info: ServerInfo = INFO,
+) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
@@ -305,7 +342,7 @@ function mount(children: ReactNode, entry = `/projects/Payments?ticket=${TICKET_
     client,
     ...render(
       <QueryClientProvider client={client}>
-        <CapabilitiesProvider info={INFO}>
+        <CapabilitiesProvider info={info}>
           <TooltipProvider>
             <MemoryRouter initialEntries={[entry]}>{children}</MemoryRouter>
           </TooltipProvider>
@@ -354,15 +391,30 @@ function BoardView() {
   );
 }
 
+/** Opens the share dialog as the project menu's Share does, for its own journeys. */
+function ShareOpener() {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)}>
+        Share
+      </button>
+      {open && (
+        <FactoryShareDialog
+          projectId={PROJECT_ID}
+          projectName="Payments"
+          owner
+          onClose={() => setOpen(false)}
+        />
+      )}
+    </>
+  );
+}
+
 function SettingsView() {
   return (
     <>
-      <FactoryShareButton
-        projectId={PROJECT_ID}
-        projectName="Payments"
-        owner
-        level={LEVEL_MANAGE}
-      />
+      <ShareOpener />
       <FactoryOptInField projectId={PROJECT_ID} />
       <FactorySlackLinksSettings projectId={PROJECT_ID} />
     </>
@@ -376,10 +428,179 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  setOmnigentHostConfig({});
   clients.splice(0).forEach((client) => client.clear());
   clearFactoryDraftsForTests();
+  localStorage.removeItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY);
   vi.unstubAllGlobals();
   expect(unhandled).toEqual([]);
+});
+
+const CONNECTIONS_INFO = {
+  ...INFO,
+  features: { factory: true, session_orchestration: true, automations_v2: true },
+  scheduled_task_projects: true,
+  scheduled_task_session_modes: true,
+  enabled_connections: ["github", "mcp"],
+};
+
+// Permission and visibility boundaries must not become a background task inventory.
+it.each(["owner", "shared", "factory-off", "automations-off", "projects-off", "unavailable"])(
+  "gates Connections requests for %s and leaves a closed menu idle",
+  async (mode) => {
+    const server = serve();
+    server.refuseTasks = mode === "unavailable";
+    const info = {
+      ...CONNECTIONS_INFO,
+      features: { ...CONNECTIONS_INFO.features, factory: mode !== "factory-off" },
+      automations_enabled: mode !== "automations-off",
+      scheduled_task_projects: mode !== "projects-off",
+    };
+    const view = mount(
+      <FactoryConnectionsMenu
+        projectId={PROJECT_ID}
+        projectName="Payments"
+        owner={mode !== "shared"}
+        slackAvailable={false}
+        onOpenSlackSettings={() => undefined}
+      />,
+      undefined,
+      info,
+    );
+    const taskReads = () =>
+      server.requests.filter((request) => request.includes("scheduled-tasks"));
+    expect(taskReads()).toEqual([]);
+    if (mode.endsWith("off")) {
+      expect(screen.queryByRole("button", { name: "Connections" })).toBeNull();
+      return;
+    }
+    fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+    if (mode === "shared") {
+      expect(screen.getByText(/Source automations are private/)).toBeVisible();
+      expect(screen.queryByText("Your automations", { exact: false })).toBeNull();
+      expect(taskReads()).toEqual([]);
+      return;
+    }
+    if (mode === "unavailable") {
+      await screen.findByText("Could not load your automations.");
+      expect(screen.queryByText("No automations configured.")).toBeNull();
+      expect(screen.queryByText("PRIVATE provider detail")).toBeNull();
+      return;
+    }
+    await screen.findAllByText("No automations configured.");
+    expect(taskReads()).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Manage channel links" })).toBeDisabled();
+    fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+    await act(() => view.client.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY }));
+    expect(taskReads()).toHaveLength(1);
+  },
+);
+
+// A successful task/run is not proof of provider access or confirmed ticket intake.
+it("opens board Connections, keeps stale rows and distinguishes task and run states", async () => {
+  const server = serve();
+  const prompt = encodeTriggerPrompt(
+    {
+      source: "jira",
+      ...emptyTriggerFields("jira"),
+      scope: "PAY",
+      worker: { placement: "same_host", agentId: null, model: "", effort: "", permissionMode: "" },
+    },
+    { sessionLink: "https://omni.example.test/c/example" },
+  );
+  const base = {
+    prompt,
+    project_id: PROJECT_ID,
+    session_mode: "continue",
+    owner_user_id: OWNER,
+    last_run_at: null,
+    last_run_status: null,
+    state: "active",
+  };
+  server.taskRows = [
+    { ...base, id: "never", name: "New source" },
+    { ...base, id: "paused", name: "Paused source", state: "paused" },
+    { ...base, id: "unknown", name: "Unknown source", state: "", last_run_status: "" },
+    {
+      ...base,
+      id: "completed",
+      name: "Finite source",
+      state: "completed",
+      last_run_status: "succeeded",
+      last_run_at: 1_700_000_000,
+    },
+    ...["failed", "running", "scheduled", "incomplete"].map((status) => ({
+      ...base,
+      id: status,
+      name: `${status} source`,
+      last_run_status: status,
+      last_run_at: status === "scheduled" ? null : 1_700_000_000,
+      error_detail: "PRIVATE provider detail",
+    })),
+    { ...base, id: "shared", name: "Someone else's source", viewer_role: "viewer" },
+    { ...base, id: "elsewhere", name: "Another project", project_id: "other" },
+  ];
+  await resolveIdentity();
+  const view = mount(
+    <SidebarDataProvider identityReady={false}>
+      <BoardView />
+    </SidebarDataProvider>,
+    "/projects/Payments",
+    CONNECTIONS_INFO,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+  await screen.findByText("New source");
+  for (const [name, state, lastRun] of [
+    ["New source", "Active", "Never run"],
+    ["Paused source", "Paused", "Never run"],
+    ["Finite source", "Completed", "Succeeded"],
+    ["Unknown source", "Unavailable", "Unavailable"],
+    ["failed source", "Active", "Failed"],
+    ["running source", "Active", "Running"],
+    ["scheduled source", "Active", "Scheduled"],
+    ["incomplete source", "Active", "Incomplete"],
+  ]) {
+    const row = within(screen.getByText(name).parentElement!);
+    expect(row.getByText(`State: ${state}`)).toBeVisible();
+    expect(row.getByText(`Last run: ${lastRun}`)).toBeVisible();
+  }
+  expect(screen.queryByText("Someone else's source")).toBeNull();
+  expect(screen.queryByText("Another project")).toBeNull();
+  expect(screen.queryByText("PRIVATE provider detail")).toBeNull();
+  expect(screen.getAllByText("Scope: PAY")[0]).toBeVisible();
+  expect(screen.getAllByRole("link", { name: "View settings and runs" })[0]).toHaveAttribute(
+    "href",
+    "/tasks/never",
+  );
+  server.refuseTasks = true;
+  await act(() => view.client.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY }));
+  await screen.findByText(/Could not refresh/);
+  expect(screen.getByText("New source")).toBeVisible();
+  expect(screen.queryByText("PRIVATE provider detail")).toBeNull();
+  server.refuseTasks = false;
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(screen.queryByText(/Could not refresh/)).toBeNull());
+  expect(screen.getByText("Verified account access: Not available yet")).toBeVisible();
+  expect(screen.getByText("Confirmed ticket intake: Not available yet")).toBeVisible();
+  fireEvent.click(
+    within(screen.getByRole("region", { name: "Jira" })).getByRole("button", {
+      name: "Set up automation",
+    }),
+  );
+  await screen.findByRole("dialog");
+  fireEvent.click(screen.getByRole("button", { name: /Advanced settings/ }));
+  expect(await screen.findByTestId("task-project-trigger")).toHaveTextContent("Payments");
+  expect(server.requests.some((request) => request.startsWith("POST"))).toBe(false);
+  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  await waitFor(() => expect(screen.getByRole("button", { name: "Connections" })).toHaveFocus());
+  // Follow the real board handoff so a wired callback alone cannot satisfy this journey.
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Manage channel links" }));
+  const settings = await screen.findByRole("dialog", { name: "Project settings" });
+  expect(await within(settings).findByText("Slack channels")).toBeVisible();
+  await waitFor(() =>
+    expect(screen.queryByRole("heading", { name: "Connections", hidden: true })).toBeNull(),
+  );
 });
 
 it("opens a ticket, edits it, mentions a role and attaches a pull request", async () => {
@@ -445,7 +666,7 @@ it("opens a ticket, edits it, mentions a role and attaches a pull request", asyn
   await screen.findByRole("option", { name: "Engineer" });
   fireEvent.keyDown(box, { key: "Enter" });
   expect(box).toHaveValue("Ask @Engineer ");
-  fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
+  fireEvent.keyDown(box, { key: "Enter" });
   expect(await screen.findByText("Ask @Engineer", { selector: "p" })).toBeVisible();
   expect(box).toHaveValue("");
 
@@ -464,6 +685,76 @@ it("opens a ticket, edits it, mentions a role and attaches a pull request", asyn
   expect(await screen.findByRole("heading", { name: "Fix the redirect loop" })).toBeVisible();
   expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("");
 });
+
+it.each([
+  { submitWithModEnter: false, mobile: false },
+  { submitWithModEnter: true, mobile: false },
+  { submitWithModEnter: false, mobile: true },
+  { submitWithModEnter: true, mobile: true },
+])(
+  "sends ticket comments with the composer preference ($submitWithModEnter, mobile=$mobile)",
+  async ({ submitWithModEnter, mobile }) => {
+    // The real textarea, mention menu and mutation guard must agree on who handles Enter.
+    localStorage.setItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY, String(submitWithModEnter));
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: mobile && query.startsWith("(max-width:"),
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    const server = serve();
+    await resolveIdentity();
+    mount(<TicketView />);
+    const box = await screen.findByRole<HTMLTextAreaElement>("textbox", { name: "Comment" });
+    const sendKey = { key: "Enter", ctrlKey: submitWithModEnter };
+    fireEvent.keyDown(box, sendKey);
+    expect(server.ticket.comment_count).toBe(0);
+    fireEvent.change(box, { target: { value: "x".repeat(2000) } });
+    fireEvent.keyDown(box, { key: "Enter", altKey: true });
+    expect(box.value).toHaveLength(2000);
+    box.setSelectionRange(1999, 2000);
+    fireEvent.keyDown(box, { key: "Enter", altKey: true });
+    expect(box.value).toBe("x".repeat(1999) + "\n");
+    fireEvent.change(box, { target: { value: "Ask @eng" } });
+    await screen.findByRole("option", { name: "Engineer" });
+    fireEvent.keyDown(box, { key: "Enter" });
+    expect(box).toHaveValue("Ask @Engineer ");
+    if (!submitWithModEnter && !mobile) {
+      for (const modifiers of [{ shiftKey: true }, { isComposing: true }, { keyCode: 229 }]) {
+        expect(fireEvent.keyDown(box, { ...sendKey, ...modifiers })).toBe(true);
+      }
+    }
+    expect(fireEvent.keyDown(box, { ...sendKey, repeat: true })).toBe(mobile);
+    if (submitWithModEnter || mobile) expect(fireEvent.keyDown(box, { key: "Enter" })).toBe(true);
+    if (mobile) expect(fireEvent.keyDown(box, { key: "Enter", ctrlKey: true })).toBe(true);
+    fireEvent.keyDown(box, { key: "Enter", altKey: true });
+    expect(box).toHaveValue("Ask @Engineer \n");
+    expect(server.ticket.comment_count).toBe(0);
+
+    let release!: () => void;
+    server.commentGate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    if (mobile) fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    else fireEvent.keyDown(box, sendKey);
+    await screen.findByRole("button", { name: "Posting…" });
+    fireEvent.change(box, { target: { value: "Next draft" } });
+    fireEvent.keyDown(box, sendKey);
+    expect(server.requests.filter((request) => request === `POST ${TICKET}/comments`)).toHaveLength(
+      1,
+    );
+    await act(async () => release());
+    expect(await screen.findByText("Ask @Engineer", { selector: "p" })).toBeVisible();
+    expect(box).toHaveValue("Next draft");
+    expect(server.ticket.comment_count).toBe(1);
+
+    server.commentGate = null;
+    server.refuseComment = true;
+    if (mobile) fireEvent.click(screen.getByRole("button", { name: "Comment" }));
+    else fireEvent.keyDown(box, sendKey);
+    expect(await screen.findByRole("alert")).toHaveTextContent("Comment unavailable");
+    expect(box).toHaveValue("Next draft");
+  },
+);
 
 it("reads activity, loads earlier history and follows an output link", async () => {
   // Paging through rendered Markdown and outputs exercises the real activity/query composition.
@@ -521,26 +812,183 @@ it("searches the board, opens a result and saves a stage name", async () => {
   expect(screen.getByLabelText("Current route")).toHaveTextContent(`ticket=${TICKET_ID}`);
 });
 
-it("shares a project and links then unlinks its Slack channel", async () => {
+// A delayed refusal must remain visible when a user attempts to dismiss Share mid-write.
+it("keeps pending sharing open until its error is visible", async () => {
   const server = serve();
+  let finish!: () => void;
+  server.shareGate = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  server.refuseShare = true;
   await resolveIdentity();
   mount(<SettingsView />);
   fireEvent.click(screen.getByRole("button", { name: "Share" }));
   const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
-  fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: PERSON } });
-  fireEvent.click(within(dialog).getByRole("combobox", { name: "Level for the new share" }));
-  fireEvent.click(screen.getByRole("option", { name: "Editor" }));
+  const person = within(dialog).getByRole("combobox", { name: "User ID" });
+  fireEvent.change(person, { target: { value: PERSON } });
   fireEvent.click(within(dialog).getByRole("button", { name: "Share" }));
-  await within(dialog).findByText(PERSON);
-  expect(within(dialog).getByRole("combobox", { name: `Level for ${PERSON}` })).toHaveTextContent(
-    "Editor",
-  );
-  expect(server.shares).toEqual([{ user_id: PERSON, level: "editor", factory_enabled: true }]);
-  fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${PERSON}` }));
-  await waitFor(() => expect(within(dialog).queryByText(PERSON)).toBeNull());
+  await waitFor(() => expect(person).toBeDisabled());
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
+  fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
+  fireEvent.click(document.body);
+  finish();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Sharing did not finish");
+  expect(dialog).toBeVisible();
+  expect(server.shares).toEqual([]);
   fireEvent.keyDown(dialog, { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});
 
+it.each(["standalone", "host", "host with member"])(
+  "shares a project across recipient lookup states (%s)",
+  async (mode) => {
+    const hostSearch = mode !== "standalone";
+    const preloadMember = mode !== "host";
+    const server = serve();
+    let finishEmptySearch!: () => void;
+    const emptySearch = new Promise<void>((resolve) => {
+      finishEmptySearch = resolve;
+    });
+    let finishMemberSearch!: () => void;
+    const memberSearch = new Promise<void>((resolve) => {
+      finishMemberSearch = resolve;
+    });
+    let rejectEmptySearch = true;
+    if (hostSearch) {
+      setOmnigentHostConfig({
+        searchUsers: async (query) => {
+          if (query === "stranger@example.test") {
+            await emptySearch;
+            if (rejectEmptySearch) {
+              rejectEmptySearch = false;
+              throw new Error("Directory unavailable");
+            }
+          }
+          if (query.toLowerCase().includes("read")) {
+            await memberSearch;
+            return [{ userId: PERSON }];
+          }
+          return [];
+        },
+      });
+    }
+    if (preloadMember) {
+      server.shares = [{ user_id: PERSON, level: "viewer", factory_enabled: true }];
+    }
+    await resolveIdentity();
+    mount(<SettingsView />);
+    fireEvent.click(screen.getByRole("button", { name: "Share" }));
+    const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
+    // The host boundary supplies new people; standalone suggestions use existing shares.
+    if (preloadMember) await within(dialog).findByText(PERSON);
+    const person = within(dialog).getByRole("combobox", { name: "User ID" });
+    const user = userEvent.setup();
+    if (mode !== "host with member") {
+      await user.click(person);
+      fireEvent.change(person, { target: { value: "stranger@example.test" } });
+      expect(within(dialog).queryByRole("option")).toBeNull();
+      if (hostSearch) {
+        // Enter must not submit before the debounce or during a lookup.
+        await user.keyboard("{Enter}");
+        expect(server.shares).toEqual([]);
+        expect(person).toHaveValue("stranger@example.test");
+        await within(dialog).findByText("Searching…");
+        expect(within(dialog).getByRole("status")).toHaveTextContent(
+          "Enter waits for people search",
+        );
+        await user.keyboard("{Enter}");
+        expect(server.shares).toEqual([]);
+        expect(person).toHaveValue("stranger@example.test");
+        await act(async () => {
+          finishEmptySearch();
+        });
+        // Failed lookup and keyboard retry must not silently grant a typed prefix.
+        await within(dialog).findByRole("button", { name: "Retry search" });
+        expect(within(dialog).getByRole("status")).toHaveTextContent("People search failed");
+        expect(within(dialog).queryByText("No matches")).toBeNull();
+        await user.keyboard("{Escape}{Enter}");
+        expect(server.shares).toEqual([]);
+        const reopenedRetry = within(dialog).getByRole("button", { name: "Retry search" });
+        expect(reopenedRetry).toBeVisible();
+        await user.tab();
+        expect(reopenedRetry).toHaveFocus();
+        await user.keyboard("{Escape}");
+        expect(person).toHaveFocus();
+        expect(within(dialog).queryByRole("button", { name: "Retry search" })).toBeNull();
+        await user.keyboard("{Enter}{Tab}{Enter}");
+        await within(dialog).findByText("No matches");
+        expect(person).toHaveFocus();
+      }
+      // Empty-list navigation must still allow native submission of an unmatched ID.
+      await user.keyboard("{ArrowUp}{Enter}");
+      await within(dialog).findByRole("button", {
+        name: "Stop sharing with stranger@example.test",
+      });
+      expect(server.shares.some((share) => share.user_id === "stranger@example.test")).toBe(true);
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "Stop sharing with stranger@example.test" }),
+      );
+      await waitFor(() => expect(within(dialog).queryByText("stranger@example.test")).toBeNull());
+    }
+    await user.click(person);
+    fireEvent.change(person, { target: { value: "REAd" } });
+    if (preloadMember) {
+      expect(within(dialog).getByRole("option", { name: PERSON })).toBeVisible();
+      fireEvent.keyDown(person, { key: "ArrowDown" });
+    }
+    if (hostSearch) {
+      await within(dialog).findByText("Searching…");
+      if (preloadMember) {
+        // A highlighted option must remain a real DOM target while the host lookup runs.
+        const activeId = person.getAttribute("aria-activedescendant");
+        expect(activeId).toBeTruthy();
+        expect(document.getElementById(activeId!)).toBeVisible();
+      }
+      await act(async () => {
+        finishMemberSearch();
+      });
+    } else {
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 350);
+        });
+      });
+    }
+    expect(await within(dialog).findByRole("option", { name: PERSON })).toBeVisible();
+    if (!preloadMember) fireEvent.keyDown(person, { key: "ArrowDown" });
+    // A duplicate-only host response must preserve the member highlighted before debounce.
+    await user.keyboard("{Enter}");
+    expect(server.requests).not.toContain(`PUT ${PROJECT}/factory/shares/REAd`);
+    expect(person).toHaveValue(PERSON);
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Level for the new share" }));
+    fireEvent.click(screen.getByRole("option", { name: "Editor" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Share" }));
+    await within(dialog).findByText(PERSON);
+    await waitFor(() =>
+      expect(
+        within(dialog).getByRole("combobox", { name: `Level for ${PERSON}` }),
+      ).toHaveTextContent("Editor"),
+    );
+    expect(server.shares).toEqual([{ user_id: PERSON, level: "editor", factory_enabled: true }]);
+    await user.click(person);
+    fireEvent.change(person, { target: { value: "REAd" } });
+    expect(await within(dialog).findAllByRole("option", { name: PERSON })).toHaveLength(1);
+    await user.keyboard("{Enter}");
+    expect(person).toHaveValue("REAd");
+    expect(server.requests).not.toContain(`PUT ${PROJECT}/factory/shares/REAd`);
+    fireEvent.change(person, { target: { value: "" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${PERSON}` }));
+    await waitFor(() => expect(within(dialog).queryByText(PERSON)).toBeNull());
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  },
+);
+
+it("parses Slack links and completes the channel lifecycle", async () => {
+  const server = serve();
+  await resolveIdentity();
+  mount(<SettingsView />);
   const slack = await screen.findByRole("region", { name: /Slack channels/ });
   const channel = within(slack).getByRole("textbox", { name: "Channel link or ID" });
   const workspace = within(slack).getByRole("textbox", { name: "Workspace ID (optional)" });
@@ -622,4 +1070,41 @@ it.each([
   await waitFor(() => expect(client.isFetching()).toBe(0));
   expect(screen.queryByRole("region", { name: /Slack channels/ })).toBeNull();
   expect(server.enabled).toBe(false);
+});
+
+// A mixed-provider journey guards lost failure reasons and recovery through real HTTP adapters.
+it("keeps mixed PR links usable while GitLab status fails and recovers", async () => {
+  const server = serve();
+  const publicMr = "https://gitlab.com/team/app/-/merge_requests/1";
+  const privateMr = "https://gitlab.com/team/app/-/merge_requests/2";
+  const brokenMr = "https://gitlab.example.test/team/nested/app/-/merge_requests/3";
+  server.outputs = [PR, publicMr, privateMr, brokenMr].map((url) => ({ url }));
+  const open = {
+    state: "OPEN" as const,
+    is_draft: false,
+    merge_state_status: null,
+    checks: { failing: 0, pending: 0, total: 0 },
+  };
+  server.statuses = [
+    { ...open, url: PR },
+    { ...open, url: publicMr, pipeline: { status: "manual" } },
+    { url: privateMr, availability: "unavailable", reason: "inaccessible" },
+    { url: brokenMr, availability: "unavailable", reason: "timeout" },
+  ];
+  await resolveIdentity();
+  mount(<TicketView />);
+  const region = await screen.findByRole("region", { name: "Pull requests" });
+  expect(await within(region).findByText("Pipeline manual")).toBeVisible();
+  const links = within(region).getAllByRole("link");
+  expect(links.map((link) => link.getAttribute("href"))).toEqual(
+    server.outputs.map(({ url }) => url),
+  );
+  expect(links[2]).toHaveTextContent("Unavailable: private or no access");
+  expect(links[2]).not.toHaveTextContent("Open");
+  expect(links[3]).toHaveTextContent("Status unavailable: timed out.");
+  server.statuses[3] = { ...open, url: brokenMr, pipeline: { status: "success" } };
+  fireEvent.click(within(region).getByRole("button", { name: `Retry status for ${brokenMr}` }));
+  expect(await within(region).findByText("Pipeline success")).toBeVisible();
+  expect(within(region).queryByText("Status unavailable: timed out.")).not.toBeInTheDocument();
+  expect(within(region).getByText("Unavailable: private or no access")).toBeVisible();
 });

@@ -216,6 +216,113 @@ async def test_the_hosts_git_environment_cannot_redirect_the_repository(
     assert listed == b"a.txt\0"
 
 
+def _bare_store(path: Path) -> Path:
+    subprocess.run(["git", "init", "-q", "--bare", str(path)], check=True)
+    return path
+
+
+def _tree_state(root: Path) -> dict[str, bytes]:
+    return {str(f.relative_to(root)): f.read_bytes() for f in root.rglob("*") if f.is_file()}
+
+
+@pytest.mark.parametrize(
+    "folder",
+    ["repo", "re:po", 'a "quoted" \\ folder', "café"],
+    ids=["plain", "a colon", "a quote and a backslash", "non-ASCII"],
+)
+async def test_a_store_reads_the_checkouts_objects_and_writes_only_into_itself(
+    tmp_path: Path, folder: str
+) -> None:
+    # Git splits the objects path it's given at each colon unless it's quoted.
+    root = _repository(tmp_path / folder)
+    (root / "new.txt").write_text("n\n")
+    store = _bare_store(tmp_path / "store")
+    checkout = await _discover(root)
+    before = _tree_state(root / ".git")
+
+    repository = await GitRepository.for_store(checkout, store, store / "index", Deadline(10))
+    head = _git(root, "rev-parse", "HEAD").strip()
+    await repository.run(["read-tree", head], deadline=Deadline(10), background=True)
+    await repository.run(["add", "-A", "--", "new.txt"], deadline=Deadline(10), background=True)
+    tree = (await repository.run(["write-tree"], deadline=Deadline(10))).decode().strip()
+    listed = await repository.run(["ls-tree", "--name-only", "-z", tree], deadline=Deadline(10))
+
+    assert listed == b"a.txt\0new.txt\0"
+    assert (
+        _tree_state(root / ".git") == before
+    )  # the checkout's index and objects are as they were
+    assert (store / "index").is_file()
+
+
+def test_an_alternate_objects_path_is_one_c_quoted_entry() -> None:
+    from omnigent.host.workspace_git.runner import quoted_alternate
+
+    assert quoted_alternate(Path("/work/re:po/.git/objects")) == '"/work/re:po/.git/objects"'
+    assert quoted_alternate(Path('/a "b" \\c')) == '"/a \\"b\\" \\\\c"'
+    assert quoted_alternate(Path("/tab\there")) == '"/tab\\011here"'
+    assert quoted_alternate(Path("/café")) == '"/café"'
+
+
+def test_only_a_stores_own_variables_can_be_added_to_gits_environment() -> None:
+    from omnigent.host.workspace_git import runner
+
+    allowed = runner._environment(
+        store={"GIT_INDEX_FILE": "/i", "GIT_ALTERNATE_OBJECT_DIRECTORIES": "/o"}
+    )
+    assert allowed["GIT_INDEX_FILE"] == "/i"
+    for name in ("GIT_DIR", "GIT_CONFIG_PARAMETERS", "GIT_EXEC_PATH", "GIT_CONFIG_GLOBAL"):
+        with pytest.raises(ValueError):
+            runner._environment(store={name: "/x"})
+
+
+async def test_a_stores_filters_come_from_its_own_and_the_global_config_not_the_checkouts(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A driver planted in the checkout's config can't run in the store; global ones blank."""
+    home = tmp_path / "home"
+    home.mkdir()
+    (home / ".gitconfig").write_text('[filter "lfs"]\n\tclean = false\n\trequired = true\n')
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME", raising=False)
+    root = _repository(tmp_path / "repo")
+    ran = tmp_path / "ran"
+    _git(root, "config", "filter.evil.clean", f"touch {ran}; cat")
+    (root / ".gitattributes").write_text("*.txt filter=evil\n*.bin filter=lfs\n")
+    (root / "new.txt").write_text("n\n")
+    (root / "new.bin").write_text("b\n")
+    store = _bare_store(tmp_path / "store")
+    checkout = await _discover(root)
+
+    repository = await GitRepository.for_store(checkout, store, store / "index", Deadline(10))
+    await repository.run(["add", "-A", "--", "new.txt", "new.bin"], deadline=Deadline(10))
+
+    assert repository.filter_drivers == frozenset({"lfs"})
+    assert not ran.exists()
+
+
+async def test_background_calls_leave_the_repositorys_slots_to_requests(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.host.workspace_git import runner
+
+    root = _fake_git(tmp_path, monkeypatch, 'case "$*" in *sleep-now*) sleep 5;; esac\nexit 0\n')
+    repository = await _discover(root)
+    slow = [
+        asyncio.ensure_future(
+            repository.run(["sleep-now"], deadline=Deadline(10), background=True)
+        )
+        for _ in range(runner._BACKGROUND_CONCURRENCY)
+    ]
+    await asyncio.sleep(0.3)  # custom-lint: disable=sleep-then-assert -- the walks have started
+    started = asyncio.get_running_loop().time()
+    await repository.run(["status"], deadline=Deadline(2))
+
+    assert asyncio.get_running_loop().time() - started < 1.0
+    for task in slow:
+        task.cancel()
+    await asyncio.gather(*slow, return_exceptions=True)
+
+
 async def test_only_check_ignore_runs_without_literal_pathspecs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

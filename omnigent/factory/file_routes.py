@@ -4,8 +4,9 @@ attachments.
 The rules live in :mod:`omnigent.factory.files`, :mod:`~omnigent.factory.file_folders`
 and :mod:`~omnigent.factory.file_comments`. Each route passes the Factory gate first, so
 an upload's body is read only after it: reading needs Viewer, and saving, moving,
-commenting or deleting needs Editor. Uploads take the session attachments' types and
-size limits. Content is always served as a download that the browser can't sniff or run.
+commenting or deleting needs Editor. Uploads take the Factory file types and
+size limits, including bounded video. Content is always served as a download that the
+browser can't sniff or run.
 """
 
 # No ``from __future__ import annotations``: FastAPI must see the routes' dependency
@@ -19,6 +20,7 @@ from fastapi import APIRouter, Depends, Path, Query, Request, Response
 from pydantic import BaseModel, ConfigDict, Field
 from python_multipart.exceptions import FormParserError
 from starlette.datastructures import FormData, UploadFile
+from starlette.responses import JSONResponse
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import file_comments, file_folders, files
@@ -29,7 +31,7 @@ from omnigent.runtime.content_resolver import _COMPRESSIBLE_IMAGE_MIMES
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._sessions.helpers import (
-    FILE_CONTENT_CACHE_CONTROL,
+    FACTORY_FILE_CONTENT_CACHE_CONTROL,
     _attachment_disposition,
     _file_content_etag,
     _if_none_match_matches,
@@ -48,6 +50,21 @@ class FileMove(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
     folder: str = Field(max_length=file_folders.FOLDER_PATH_MAX_CHARS)
+
+
+class LinkEdit(BaseModel):
+    """Replace the title, destination and description; an omitted description is cleared."""
+
+    model_config = ConfigDict(extra="forbid")
+    title: str = Field(min_length=1, max_length=files.TITLE_MAX_CHARS)
+    link_url: str = Field(min_length=1, max_length=files.LINK_URL_MAX_CHARS)
+    description: str | None = Field(default=None, max_length=files.DESCRIPTION_MAX_CHARS)
+
+
+class LinkCreate(LinkEdit):
+    replace_id: str | None = Field(default=None, max_length=64)
+    ticket_id: str | None = Field(default=None, max_length=64)
+    folder: str | None = Field(default=None, max_length=file_folders.FOLDER_PATH_MAX_CHARS)
 
 
 class FolderCreate(BaseModel):
@@ -113,7 +130,7 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
         # Multipart bodies are CORS-safelisted, so a cross-site page could post one.
         require_trusted_origin(request)
         try:
-            async with request.form(max_files=1, max_fields=3) as form:
+            async with request.form(max_files=1, max_fields=4) as form:
                 sent = form.get("file")
                 if not isinstance(sent, UploadFile) or not sent.filename:
                     raise OmnigentError(
@@ -132,6 +149,7 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
                 new = files.Upload(sent.filename, sent.content_type, content)
                 title, description = _form_text(form, "title"), _form_text(form, "description")
                 folder = _form_text(form, "folder")
+                replace_id = _form_text(form, "replace_id")
         except FormParserError as exc:
             raise OmnigentError(
                 "Malformed multipart upload", code=ErrorCode.INVALID_INPUT
@@ -145,6 +163,7 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
             description=description,
             ticket_id=ticket_id,
             folder=folder,
+            replace_id=replace_id,
         )
 
     @router.post(files_path, status_code=201)
@@ -175,6 +194,11 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
             limit=limit,
         )
         return {"object": "list", **page}
+
+    @router.post(files_path + "/links", status_code=201)
+    async def save_link(request: Request, body: LinkCreate, caller: editor) -> dict[str, Any]:
+        """Save a link without fetching its destination or uploading bytes (Editor)."""
+        return await run(request, caller, files.save_link, **body.model_dump())
 
     # Declared before the file routes, which would otherwise read "folders" as a file id.
     @router.get(folders_path)
@@ -215,12 +239,28 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
     async def file_content(request: Request, file_id: FileId, caller: reader) -> Response:
         """A project file's bytes, as a download."""
         stored = await run(request, caller, files.stored_file, file_id)
+        if files.is_link(stored):
+            raise OmnigentError(
+                "A saved link has no downloadable content", code=ErrorCode.INVALID_INPUT
+            )
         etag = _file_content_etag(stored.blob_key or stored.id)
-        cached = {"ETag": etag, "Cache-Control": FILE_CONTENT_CACHE_CONTROL}
+        cached = {"ETag": etag, "Cache-Control": FACTORY_FILE_CONTENT_CACHE_CONTROL}
         if _if_none_match_matches(request.headers.get("if-none-match"), etag):
             return Response(status_code=304, headers=cached)
-        factory = factory_for(request, caller.project.user_id)
-        content = await asyncio.to_thread(files.file_bytes, factory, stored)
+        try:
+            stored, content = await run(request, caller, files.read_file, stored)
+        except OmnigentError as exc:
+            if exc.code != ErrorCode.STORAGE_UNAVAILABLE:
+                raise
+            return JSONResponse(
+                status_code=503,
+                content={"error": {"code": exc.code, "message": exc.message}},
+                headers={"Retry-After": "1"},
+            )
+        etag = _file_content_etag(stored.blob_key or stored.id)
+        cached["ETag"] = etag
+        if _if_none_match_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers=cached)
         return Response(
             content=content,
             media_type=stored.content_type or "application/octet-stream",
@@ -244,6 +284,13 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
         """Delete a project file (Editor); an agent deletes only files agents saved."""
         await run(request, caller, files.delete_file, file_id)
         return {"id": file_id, "object": "factory.file.deleted", "deleted": True}
+
+    @router.patch(file_path + "/link")
+    async def update_link(
+        request: Request, file_id: FileId, body: LinkEdit, caller: editor
+    ) -> dict[str, Any]:
+        """Edit a saved link; agents edit only agent-authored artifacts."""
+        return await run(request, caller, files.update_link, file_id, **body.model_dump())
 
     @router.get(comments_path)
     async def list_comments(
