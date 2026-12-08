@@ -1,11 +1,11 @@
 // A Factory project's automations beside its board: the recurring work filed under the project
-// that the caller owns or that's shared with them. An owner can pause, resume or run each one;
-// a viewer sees whose it is.
+// that the caller owns or that's shared with them. Each row is the Automations page's row: the
+// card opens the automation, and an owner's ⋯ menu runs, pauses, edits or deletes it.
 
-import { useEffect, useMemo, useRef } from "react";
-import { PauseIcon, PlayIcon, XIcon, ZapIcon } from "lucide-react";
-import { automationOwnerName, isSharedWithViewer } from "@/components/scheduled/ownerOnlyActions";
-import { isTriggerPrompt } from "@/components/scheduled/triggerTemplates";
+import { lazy, Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { XIcon } from "lucide-react";
+import { ScheduledTaskRow } from "@/components/scheduled/ScheduledTaskRow";
+import { isSharedWithViewer } from "@/components/scheduled/ownerOnlyActions";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
 import { showToast } from "@/components/ui/toast";
@@ -19,29 +19,19 @@ import {
 } from "@/hooks/useScheduledTasks";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { automationPagePath } from "@/lib/automationFromSession";
-import { Link } from "@/lib/routing";
-import { describeSchedule, formatNextRunAt, formatRunTimestamp } from "@/lib/scheduleText";
-import {
-  ScheduledTaskApiError,
-  type ScheduledTask,
-  type ScheduledTaskRunStatus,
-} from "@/lib/scheduledTasksApi";
-import { cn } from "@/lib/utils";
+import { useNavigate } from "@/lib/routing";
+import { ScheduledTaskApiError, type ScheduledTask } from "@/lib/scheduledTasksApi";
 import { NO_UNAVAILABLE_TOOLS, type FactoryProjectToolId } from "./FactoryProjectToolsRail";
+
+const CreateScheduledTaskDialog = lazy(() =>
+  import("@/components/scheduled/CreateScheduledTaskDialog").then((module) => ({
+    default: module.CreateScheduledTaskDialog,
+  })),
+);
 
 const AUTOMATIONS_UNAVAILABLE: ReadonlySet<FactoryProjectToolId> = new Set<FactoryProjectToolId>([
   "automations",
 ]);
-
-const LAST_RUN_LABELS: Record<ScheduledTaskRunStatus, string> = {
-  scheduled: "Scheduled",
-  starting: "Running",
-  running: "Running",
-  succeeded: "Succeeded",
-  failed: "Failed",
-  skipped: "Skipped",
-  incomplete: "Incomplete",
-};
 
 /**
  * The rail tools this board can't offer: Automations unless the caller has automations and the
@@ -107,10 +97,15 @@ function useFiledAutomations(projectId: string) {
 /** The project's automations, filed under it by their owners, with the controls the caller has. */
 export function FactoryProjectAutomations({
   projectId,
+  projectName,
+  owner,
   focusOnOpen,
   onClose,
 }: {
   projectId: string;
+  projectName: string;
+  /** Whether the caller owns the project, who alone sets up automations for it here. */
+  owner: boolean;
   /** Whether the person just opened the panel, so its heading takes focus. */
   focusOnOpen: boolean;
   onClose: () => void;
@@ -118,6 +113,7 @@ export function FactoryProjectAutomations({
   const { tasks, loading, failed, retry } = useFiledAutomations(projectId);
   const heading = useRef<HTMLHeadingElement>(null);
   const focusHeading = useRef(focusOnOpen);
+  const [creating, setCreating] = useState(false);
   useEffect(() => {
     if (focusHeading.current) heading.current?.focus();
   }, []);
@@ -154,99 +150,81 @@ export function FactoryProjectAutomations({
               </ul>
             ) : (
               !failed && (
-                <p className="text-sm text-muted-foreground">
-                  No automations are filed in this project yet.
-                </p>
+                <div className="flex flex-col items-start gap-3 text-sm">
+                  <p className="text-muted-foreground">
+                    No automations are filed in this project yet.
+                  </p>
+                  {owner && (
+                    <Button variant="outline" size="sm" onClick={() => setCreating(true)}>
+                      New automation
+                    </Button>
+                  )}
+                </div>
               )
             )}
           </>
+        )}
+        {creating && (
+          <Suspense fallback={<Spinner aria-label="Loading automation setup" />}>
+            <CreateScheduledTaskDialog
+              open
+              initialProject={{ id: projectId, name: projectName }}
+              onOpenChange={(next) => {
+                if (!next) setCreating(false);
+              }}
+              onCloseAutoFocus={(event) => {
+                event.preventDefault();
+                heading.current?.focus();
+              }}
+            />
+          </Suspense>
         )}
       </div>
     </div>
   );
 }
 
+/**
+ * One automation, drawn by the Automations page's row. Shared rows have no actions; an owner's
+ * ⋯ menu runs, pauses, edits or deletes it, and Edit and Delete open its page to finish there.
+ */
 function AutomationRow({ task }: { task: ScheduledTask }) {
   const info = useServerInfo();
+  const navigate = useNavigate();
   const now = useNow();
   const update = useUpdateScheduledTask();
   const runNow = useRunScheduledTaskNow();
-  const readOnly = isSharedWithViewer(task);
-  const paused = task.state === "paused";
-  const failed = task.lastRunStatus === "failed";
-  // As on the Automations page, a trigger runs when new items match, not on a schedule.
-  const triggerMode = task.sessionMode === "continue" && isTriggerPrompt(task.prompt);
-  const schedule = triggerMode
-    ? "Runs when new items match"
-    : describeSchedule(task.rrule, task.timezone);
-  const nextRun = triggerMode ? null : formatNextRunAt(task.nextRunAt, now);
-  const lastRunLabel =
-    task.lastRunStatus === null ? "Never run" : LAST_RUN_LABELS[task.lastRunStatus];
-  const lastRunAt = formatRunTimestamp(task.lastRunAt, now);
-  const busy = update.isPending || runNow.isPending;
-
-  function togglePaused() {
-    update.mutate(
-      { id: task.id, input: { state: paused ? "active" : "paused" } },
-      { onError: () => showToast("Couldn't update the automation") },
-    );
-  }
-
-  function startRun() {
-    runNow.mutate(task.id, {
-      onSuccess: () =>
-        showToast(
-          "Run triggered, it will start shortly. Open automation details to check run history.",
-        ),
-      onError: (error) =>
-        showToast(
-          error instanceof ScheduledTaskApiError && error.status === 409
-            ? "This run is already in progress"
-            : "Couldn't start the run",
-        ),
-    });
-  }
-
+  const openAutomation = () => navigate(automationPagePath(info, task));
   return (
-    <li
-      className="flex flex-col gap-2 rounded-md border p-3 text-sm"
-      data-testid="factory-automation-row"
-      data-state={task.state}
-    >
-      <div className="flex min-w-0 flex-col gap-0.5">
-        <Link to={automationPagePath(info, task)} className="truncate font-medium hover:underline">
-          {task.name}
-        </Link>
-        <p className="text-xs text-muted-foreground">
-          {schedule}
-          {nextRun && ` · Next run ${nextRun}`}
-        </p>
-        <p className="text-xs text-muted-foreground">
-          <span>{paused ? "Paused" : "Active"}</span>
-          {" · "}
-          <span className={cn(failed && "text-status-red")}>
-            {lastRunLabel}
-            {lastRunAt && ` · ${lastRunAt}`}
-          </span>
-        </p>
-        {readOnly && (
-          <p className="text-xs text-muted-foreground">Shared by {automationOwnerName(task)}</p>
-        )}
-      </div>
-      {!readOnly && (
-        <div className="flex flex-wrap justify-end gap-1">
-          <Button variant="ghost" size="sm" disabled={busy} onClick={togglePaused}>
-            {paused ? <PlayIcon /> : <PauseIcon />}
-            {paused ? "Resume" : "Pause"}
-          </Button>
-          {!triggerMode && (
-            <Button variant="ghost" size="sm" disabled={busy} onClick={startRun}>
-              <ZapIcon />
-              Run now
-            </Button>
-          )}
-        </div>
-      )}
+    <li data-testid="factory-automation-row">
+      <ScheduledTaskRow
+        task={task}
+        now={now}
+        busy={update.isPending || runNow.isPending}
+        hideActions={isSharedWithViewer(task)}
+        onEdit={openAutomation}
+        onDelete={openAutomation}
+        onPauseToggle={(target) =>
+          update.mutate(
+            { id: target.id, input: { state: target.state === "paused" ? "active" : "paused" } },
+            { onError: () => showToast("Couldn't update the automation") },
+          )
+        }
+        onRunNow={(target) =>
+          runNow.mutate(target.id, {
+            onSuccess: () =>
+              showToast(
+                "Run triggered, it will start shortly. Open automation details to check run history.",
+              ),
+            onError: (error) =>
+              showToast(
+                error instanceof ScheduledTaskApiError && error.status === 409
+                  ? "This run is already in progress"
+                  : "Couldn't start the run",
+              ),
+          })
+        }
+      />
     </li>
   );
 }

@@ -3,7 +3,7 @@
 // Phones have no rail: a tool fills the screen.
 
 import { useId, useState, type KeyboardEvent, type ReactNode, type RefObject } from "react";
-import { CalendarClockIcon, FolderIcon, UsersIcon } from "lucide-react";
+import { ClockIcon, FolderIcon, UsersIcon } from "lucide-react";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
@@ -21,7 +21,7 @@ export const FACTORY_PROJECT_TOOLS = [
   {
     id: "automations",
     label: "Automations",
-    Icon: CalendarClockIcon,
+    Icon: ClockIcon,
     available: true,
     ownsEscape: false,
   },

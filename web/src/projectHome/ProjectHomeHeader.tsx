@@ -1,7 +1,7 @@
 import {
   BellIcon,
   BellOffIcon,
-  CalendarClockIcon,
+  ClockIcon,
   Columns3Icon,
   FolderIcon,
   MessageCirclePlusIcon,
@@ -378,7 +378,7 @@ function ProjectHomeActionsMenu({
                     replaceSearchParams(projectToolSearch(searchParams, "automations"));
                   }}
                 >
-                  <CalendarClockIcon className="size-3.5" />
+                  <ClockIcon className="size-3.5" />
                   Automations
                 </DropdownMenuItem>
               )}

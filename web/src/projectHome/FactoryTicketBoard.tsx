@@ -481,6 +481,8 @@ function FactoryProjectHome({
         ) : tool === "automations" ? (
           <FactoryProjectAutomations
             projectId={projectId}
+            projectName={projectName}
+            owner={owner}
             focusOnOpen={loadedTool !== "automations"}
             onClose={closeTool}
           />

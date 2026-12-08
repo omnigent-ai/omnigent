@@ -1,6 +1,6 @@
-// The Factory project's Automations panel: which automations it lists, what the owner and a
-// viewer can do to each, and its loading, empty and error states. The scheduled-tasks API is
-// mocked; the hooks under it run for real, so paging and mutations are the code under test.
+// The Factory project's Automations panel: which automations it lists, the row's actions for an
+// owner and none for a viewer, and its loading, empty and error states. The scheduled-tasks API
+// is mocked; the hooks under it run for real, so paging and mutations are the code under test.
 
 import {
   cleanup,
@@ -12,7 +12,7 @@ import {
   within,
 } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { showToast } from "@/components/ui/toast";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -32,6 +32,12 @@ vi.mock("@/lib/scheduledTasksApi", async (importOriginal) => ({
   runScheduledTaskNow: vi.fn(),
 }));
 vi.mock("@/components/ui/toast", () => ({ showToast: vi.fn() }));
+// The setup dialog is heavy and lazy-loaded; the test only needs to see the project it was given.
+vi.mock("@/components/scheduled/CreateScheduledTaskDialog", () => ({
+  CreateScheduledTaskDialog: ({ initialProject }: { initialProject?: { name: string } }) => (
+    <section aria-label="Automation setup">Set up in {initialProject?.name}</section>
+  ),
+}));
 
 const PROJECT_ID = "proj_1";
 const SERVER: ServerInfo = {
@@ -93,23 +99,40 @@ function serve({
   vi.mocked(api.listSharedScheduledTasks).mockResolvedValue({ tasks: shared, nextCursor: null });
 }
 
-function renderPanel(info: ServerInfo | "loading" = SERVER) {
+/** Shows the route the panel last navigated to, so a row's links can be checked. */
+function LocationProbe() {
+  const location = useLocation();
+  return <output data-testid="location">{location.pathname}</output>;
+}
+
+function renderPanel({
+  info = SERVER,
+  owner = true,
+}: { info?: ServerInfo | "loading"; owner?: boolean } = {}) {
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
   });
   return render(
     <QueryClientProvider client={client}>
       <CapabilitiesProvider info={info}>
-        <MemoryRouter>
+        <MemoryRouter initialEntries={["/projects/Payments"]}>
           <FactoryProjectAutomations
             projectId={PROJECT_ID}
+            projectName="Payments"
+            owner={owner}
             focusOnOpen={false}
             onClose={() => {}}
           />
+          <LocationProbe />
         </MemoryRouter>
       </CapabilitiesProvider>
     </QueryClientProvider>,
   );
+}
+
+/** Opens a row's ⋯ menu, as the Automations page's tests do. */
+function openActions(row: HTMLElement) {
+  fireEvent.pointerDown(within(row).getByTestId("task-row-menu"), { button: 0 });
 }
 
 beforeEach(() => {
@@ -148,49 +171,92 @@ describe("FactoryProjectAutomations", () => {
     renderPanel();
     const rows = await screen.findAllByTestId("factory-automation-row");
     expect(rows).toHaveLength(1);
-    expect(within(rows[0]).getByRole("link", { name: "Here" })).toHaveAttribute(
-      "href",
-      "/tasks/st_here",
-    );
+    expect(within(rows[0]).getByRole("button", { name: "Open Here" })).toBeInTheDocument();
     expect(screen.queryByText("Elsewhere")).toBeNull();
     expect(screen.queryByText("Unfiled")).toBeNull();
   });
 
-  it("gives the owner Pause and Run now, and a viewer only the owner's name", async () => {
+  it("gives an owner's row an actions menu, and a shared row the owner's name and no actions", async () => {
     serve({
       own: [task({ id: "st_own", name: "Mine" })],
       shared: [sharedTask("st_shared", "Theirs")],
     });
     renderPanel();
     const [mine, theirs] = await screen.findAllByTestId("factory-automation-row");
-    expect(within(mine).getByRole("button", { name: "Pause" })).toBeInTheDocument();
-    expect(within(mine).getByRole("button", { name: "Run now" })).toBeInTheDocument();
+    expect(within(mine).getByTestId("task-row-menu")).toBeInTheDocument();
     expect(within(theirs).getByText("Shared by Bob")).toBeInTheDocument();
-    expect(within(theirs).queryByRole("button")).toBeNull();
+    expect(within(theirs).queryByTestId("task-row-menu")).toBeNull();
   });
 
-  it("pauses, resumes and runs an owner's automation through the API", async () => {
-    serve({ own: [task({ id: "st_own", state: "active" })] });
+  it("pauses an owner's automation from its ⋯ menu", async () => {
+    serve({ own: [task({ id: "st_own" })] });
     vi.mocked(api.updateScheduledTask).mockResolvedValue(task({ state: "paused" }));
-    vi.mocked(api.runScheduledTaskNow).mockResolvedValue("run_1");
     renderPanel();
-    fireEvent.click(await screen.findByRole("button", { name: "Pause" }));
+    openActions(await screen.findByTestId("factory-automation-row"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Pause" }));
     await waitFor(() =>
       expect(api.updateScheduledTask).toHaveBeenCalledWith("st_own", { state: "paused" }),
     );
-    fireEvent.click(screen.getByRole("button", { name: "Run now" }));
+  });
+
+  it("runs an owner's automation from its ⋯ menu, and says it has started", async () => {
+    serve({ own: [task({ id: "st_own" })] });
+    vi.mocked(api.runScheduledTaskNow).mockResolvedValue("run_1");
+    renderPanel();
+    openActions(await screen.findByTestId("factory-automation-row"));
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Run now" }));
     await waitFor(() => expect(api.runScheduledTaskNow).toHaveBeenCalledWith("st_own"));
     await waitFor(() =>
       expect(showToast).toHaveBeenCalledWith(expect.stringContaining("Run triggered")),
     );
   });
 
-  it("shows a paused automation as paused, with Resume and no next run", async () => {
-    serve({ own: [task({ state: "paused", nextRunAt: null })] });
+  it.each(["Edit", "Delete"])(
+    "opens the automation's page from the ⋯ menu's %s, where it is changed or confirmed",
+    async (action) => {
+      serve({ own: [task({ id: "st_own" })] });
+      renderPanel();
+      openActions(await screen.findByTestId("factory-automation-row"));
+      fireEvent.click(await screen.findByRole("menuitem", { name: action }));
+      expect(screen.getByTestId("location")).toHaveTextContent(/^\/tasks\/st_own$/);
+    },
+  );
+
+  it("opens a row's automation when its card is chosen, shared rows included", async () => {
+    serve({ shared: [sharedTask("st_shared", "Theirs")] });
     renderPanel();
-    const row = await screen.findByTestId("factory-automation-row");
-    expect(within(row).getByText("Paused")).toBeInTheDocument();
-    expect(within(row).getByRole("button", { name: "Resume" })).toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("button", { name: "Open Theirs" }));
+    expect(screen.getByTestId("location")).toHaveTextContent(/^\/tasks\/st_shared$/);
+  });
+
+  it("shows a Paused pill only on a paused automation, and no active or last-run status", async () => {
+    serve({
+      own: [
+        task({ id: "st_held", name: "Held", state: "paused" }),
+        task({ id: "st_live", name: "Live", state: "active", lastRunStatus: "succeeded" }),
+      ],
+    });
+    renderPanel();
+    const [held, live] = await screen.findAllByTestId("factory-automation-row");
+    expect(within(held).getByText("Paused")).toBeInTheDocument();
+    expect(within(live).queryByText("Paused")).toBeNull();
+    expect(within(live).queryByText("Active")).toBeNull();
+    expect(within(live).queryByText("Succeeded")).toBeNull();
+    openActions(held);
+    expect(await screen.findByRole("menuitem", { name: "Resume" })).toBeInTheDocument();
+  });
+
+  it("warns with a red ⚠ only on a row whose last run failed", async () => {
+    serve({
+      own: [
+        task({ id: "st_bad", name: "Broken", lastRunStatus: "failed" }),
+        task({ id: "st_ok", name: "Fine", lastRunStatus: "succeeded" }),
+      ],
+    });
+    renderPanel();
+    const [broken, fine] = await screen.findAllByTestId("factory-automation-row");
+    expect(within(broken).getByRole("img", { name: "Last run failed" })).toBeInTheDocument();
+    expect(within(fine).queryByRole("img", { name: "Last run failed" })).toBeNull();
   });
 
   it("reads every page of the shared automations, each once", async () => {
@@ -204,11 +270,13 @@ describe("FactoryProjectAutomations", () => {
     vi.mocked(api.listScheduledTasks).mockResolvedValue([]);
     renderPanel();
     const rows = await screen.findAllByTestId("factory-automation-row");
-    expect(rows.map((row) => within(row).getByRole("link").textContent)).toEqual([
-      "First",
-      "Second",
-      "Third",
-    ]);
+    expect(
+      rows.map((row) =>
+        within(row)
+          .getByRole("button", { name: /^Open / })
+          .getAttribute("aria-label"),
+      ),
+    ).toEqual(["Open First", "Open Second", "Open Third"]);
     expect(vi.mocked(api.listSharedScheduledTasks).mock.calls).toEqual([
       [null],
       ["cursor_1"],
@@ -218,17 +286,28 @@ describe("FactoryProjectAutomations", () => {
 
   it("does not ask for shared automations when the server cannot share them", async () => {
     serve({ own: [task()] });
-    renderPanel({ ...SERVER, scheduled_task_shared_with_me: false });
+    renderPanel({ info: { ...SERVER, scheduled_task_shared_with_me: false } });
     await screen.findByTestId("factory-automation-row");
     expect(api.listSharedScheduledTasks).not.toHaveBeenCalled();
   });
 
-  it("says when nothing is filed in the project", async () => {
+  it("says when nothing is filed in the project, and lets its owner set one up", async () => {
     serve({ own: [task({ projectId: null })] });
     renderPanel();
     expect(
       await screen.findByText("No automations are filed in this project yet."),
     ).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "New automation" }));
+    expect(await screen.findByText("Set up in Payments")).toBeInTheDocument();
+  });
+
+  it("offers no New automation to a member who does not own the project", async () => {
+    serve({ own: [] });
+    renderPanel({ owner: false });
+    expect(
+      await screen.findByText("No automations are filed in this project yet."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "New automation" })).toBeNull();
   });
 
   it("shows a loading state, then an error that Try again clears", async () => {
@@ -242,7 +321,7 @@ describe("FactoryProjectAutomations", () => {
     expect(alert).toHaveTextContent("Couldn’t load all of this project’s automations.");
     expect(screen.queryByText("No automations are filed in this project yet.")).toBeNull();
     fireEvent.click(within(alert).getByRole("button", { name: "Try again" }));
-    expect(await screen.findByRole("link", { name: "Back" })).toBeInTheDocument();
+    expect(await screen.findByRole("button", { name: "Open Back" })).toBeInTheDocument();
     expect(screen.queryByRole("alert")).toBeNull();
   });
 

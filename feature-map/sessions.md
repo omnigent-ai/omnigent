@@ -333,9 +333,12 @@ the header menu), and each place is a separate entry point.
   this project. It appears only when automations are on and the server files them
   under projects (`scheduled_task_projects`). The caller's own rows come first, then
   the automations shared with them (`scheduled_task_shared_with_me`), read through
-  every page. Owners can pause or resume and run each row; a shared row reads
-  **Shared by** the owner and has no controls. Loading, empty and error states
-  apply, and no cost or spend is shown
+  every page. Each row is the Automations page's row: the whole card opens the
+  automation, and a Paused pill shows only when paused. An owner's ⋯ menu runs,
+  pauses or resumes, edits and deletes it. A shared row reads **Shared by** the
+  owner and has no menu. A failed last run shows a red ⚠. Loading, empty and error
+  states apply, the owner's empty state offers **New automation**, and no cost or
+  spend is shown
   (`web/src/projectHome/FactoryProjectAutomations.test.tsx`).
 - `factory-ticket-pull-requests`: a ticket lists the pull requests its comments
   and edits added as outputs. Editors can choose **Attach PR** in this section's
@@ -813,10 +816,12 @@ the header menu), and each place is a separate entry point.
 - For an opted-in Factory project with automations on, choose **Automations** in the
   board's tool rail (`?tool=automations`), or on a phone open the project's ⋯ menu and
   choose **Automations**. The panel opens beside the board on desktop and full-screen
-  on a phone, and the board stays mounted. Choose a row's name to open that
-  automation's page. Owners' rows have **Pause** or **Resume** and **Run now**. The
-  entry is absent when automations are off or the server does not file them under
-  projects.
+  on a phone, and the board stays mounted. Choose a row to open its
+  automation's page. An owner's row opens its ⋯ menu for **Run now**, **Pause** or
+  **Resume**, **Edit** and **Delete**; Edit and Delete open that page to finish
+  there. A shared row has no menu. With no automations, the owner sees
+  **New automation**, which opens setup with this project chosen. The entry is
+  absent when automations are off or the server does not file them under projects.
 
 - For answering a session's waiting prompt from a space, with the `spaces` feature on, make a
   space from the **Where was I** template, run a scan, and press **Show live status**; choose
@@ -1426,12 +1431,13 @@ feature overrides cannot enable unavailable ticket routes.
 
 - **`factory-project-automations` (component contract):**
   `pnpm --dir web exec vitest run src/projectHome/FactoryProjectAutomations.test.tsx src/projectHome/FactoryTicketBoard.test.tsx`
-  covers the project filter, own and shared rows, owner controls, every shared page,
-  the rail and phone-menu gate, and the absence of cost. It needs no server or browser.
+  covers the project filter, own and shared rows, the ⋯ menu actions, the Paused pill
+  and ⚠, whole-card navigation, every shared page, the owner's New automation, the
+  rail and phone-menu gate, and the absence of cost. It needs no server or browser.
   Manual check, with a server that reports `scheduled_task_projects` and automations
   on: open a Factory project, choose the rail's **Automations** tab, and expect the
-  project's rows. **Pause** and **Run now** appear only on your own rows, and Run now
-  shows "Run triggered". A shared row reads **Shared by** with no controls.
+  project's rows as cards. Open a row's ⋯ menu on your own row to run it, and expect
+  "Run triggered". A shared row reads **Shared by** and has no ⋯ menu.
 
 - **`session-grid` (browser contract):**
   `tests/browser_ui/chat/test_session_grid.py` drives sidebar drops, previews,
@@ -2273,8 +2279,8 @@ its discoverability.
 - Without `scheduled_task_shared_with_me` the panel lists only your own automations
   and shows no notice that shared ones are missing.
 - A trigger automation (continue-session, with a trigger prompt) reads "Runs when
-  new items match" and has no **Run now**. A paused automation keeps **Run now**,
-  as on the Automations page.
+  new items match" and its ⋯ menu has no **Run now**. A paused automation keeps
+  **Run now** in its menu, as on the Automations page.
 - Rows carry no cost, spend, latest output or failure streak. A failed last run
-  shows **Failed** in red with its time, and nothing more.
+  shows a red ⚠ and nothing more; the Paused pill shows only for a paused automation.
 - An automation that appears in both lists shows once, as the caller's own row.
