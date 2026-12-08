@@ -5,6 +5,7 @@ import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-libra
 import { QueryClient } from "@tanstack/react-query";
 import type { ReactNode } from "react";
 import { createPortal } from "react-dom";
+import { toast } from "sonner";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import {
@@ -28,6 +29,9 @@ import type * as UseTerminalsModule from "@/hooks/useTerminals";
 import { WorkspaceTabsPanel, type WorkspaceTabsPanelProps } from "./WorkspaceTabsPanel";
 import { resetWorkspaceTabsSessionsForTests, workspaceTabsSession } from "./workspaceTabsSessions";
 
+vi.mock("sonner", () => ({
+  toast: Object.assign(vi.fn(), { error: vi.fn(), success: vi.fn() }),
+}));
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
   getSessionSpaces: vi.fn(),
@@ -269,5 +273,51 @@ describe("space tabs in the tabs sidebar", () => {
     });
     expect(draft).toHaveAttribute("aria-selected", "true");
     expect(linkSpaceToSession).not.toHaveBeenCalled();
+  });
+
+  describe("when the server refuses", () => {
+    const refuse = () =>
+      vi.mocked(linkSpaceToSession).mockRejectedValue(new Error("Request failed (500)"));
+
+    it("brings a closed tab back when its space can't be hidden", async () => {
+      renderPanel();
+      fireEvent.click(await within(workspaceTabs()).findByRole("tab", { name: /Board/ }));
+      refuse();
+      fireEvent.click(screen.getByRole("button", { name: "Close Board" }));
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith("Couldn't hide Board from this session"),
+      );
+      expect(
+        await within(workspaceTabs()).findByRole("tab", { name: /Board/ }),
+      ).toBeInTheDocument();
+      expect(spaceTabsInStore()).toHaveLength(1);
+    });
+
+    it("takes back a reopened tab whose space can't be shown again", async () => {
+      renderPanel();
+      fireEvent.click(await within(workspaceTabs()).findByRole("tab", { name: /Board/ }));
+      fireEvent.click(screen.getByRole("button", { name: "Close Board" }));
+      await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
+      refuse();
+      act(() => {
+        workspaceTabsSession(SESSION).store.reopenClosed();
+      });
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith("Couldn't show Board in this session"),
+      );
+      await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
+    });
+
+    it("takes back a hidden space's tab chosen on the New tab page when it can't be shown", async () => {
+      shown = [];
+      renderPanel();
+      refuse();
+      fireEvent.click(await screen.findByRole("option", { name: /^Report/ }));
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith("Couldn't show Report in this session"),
+      );
+      await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
+      expect(within(workspaceTabs()).queryByRole("tab", { name: /Report/ })).toBeNull();
+    });
   });
 });

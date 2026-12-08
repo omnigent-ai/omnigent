@@ -112,7 +112,8 @@ export interface SpaceRailTabState {
    */
   loading: boolean;
   select: (key: string) => void;
-  close: (key: string) => void;
+  /** Closes the tab, hiding its space from the session; `onHideFailed` hears a refused hide. */
+  close: (key: string, options?: { onHideFailed?: () => void }) => void;
   /** Whether the viewer can close the tabs. */
   canClose: boolean;
   /** On a phone: whether the selected space covers the session. */
@@ -821,7 +822,7 @@ export function useSpaceRailTabState(
       choose(key, mobile ? true : undefined);
       if (!mobile) onShowRef.current();
     },
-    close: (key) => {
+    close: (key, options) => {
       clearSpaceRailRequest();
       if (selected === key) {
         // The tab next to it takes its place, as browser tabs do.
@@ -842,7 +843,9 @@ export function useSpaceRailTabState(
       }
       const spaceId = spaceIdFromRailKey(key);
       if (spaceId !== null)
-        showInSession.mutate({ spaceId, sessionId: conversationId, shown: false });
+        showInSession
+          .mutateAsync({ spaceId, sessionId: conversationId, shown: false })
+          .catch(() => options?.onHideFailed?.());
     },
     // A viewer's own shelf: anyone who can read the session hides spaces beside it for
     // themselves, even where they can't build one there.

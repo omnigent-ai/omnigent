@@ -4,11 +4,13 @@
 // sidebar; this hook keeps that state and the sidebar's tabs in step.
 
 import { type ReactNode, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { toast } from "sonner";
 
 import { useSpaceRailTabState } from "@/spaces/ui/SpaceRailTabs";
-import { useShowSpaceInSession } from "@/spaces/ui/spaceQueries";
+import { invalidateSpaces, useShowSpaceInSession } from "@/spaces/ui/spaceQueries";
 import { setSpaceDraft } from "@/spaces/ui/spaceDrafts";
-import { spaceIdFromRailKey } from "@/spaces/host/spaceSession";
+import { spaceIdFromRailKey, spaceRailKey } from "@/spaces/host/spaceSession";
 
 import type { NewTabSpace } from "./newTabEntries";
 import {
@@ -80,7 +82,8 @@ export function useWorkspaceSpaceTabs({
 }: WorkspaceSpaceTabsOptions): WorkspaceSpaceTabs {
   const selectedTab = tabs.find((tab) => tab.id === selectedTabId);
   const selectedSpaceKey = selectedTab ? spaceKeyOfTab(selectedTab) : null;
-  const { mutate: showSpaceInSession } = useShowSpaceInSession();
+  const { mutateAsync: showSpaceInSession } = useShowSpaceInSession();
+  const queryClient = useQueryClient();
 
   // The spaces code shows its chosen space by asking for it; the tab is selected once both the
   // choice has rendered and the tab exists, which can take a render or two after the request.
@@ -116,6 +119,43 @@ export function useWorkspaceSpaceTabs({
     : spaceRail.tabs.map((tab) => tab.key).join("\n");
   const tabsSignature = tabs.flatMap((tab) => spaceKeyOfTab(tab) ?? []).join("\n");
   const closeSpace = spaceRail.close;
+  const newItems = spaceRail.newItems;
+  const spaceRows = useMemo(() => newTabSpaces(newItems), [newItems]);
+  // Read when a hide or show is refused, after the renders since it was asked for.
+  const latestRef = useRef({ listed: [] as string[], names: new Map<string, string>() });
+  latestRef.current = {
+    listed: listedSignature === null || listedSignature === "" ? [] : listedSignature.split("\n"),
+    // Hidden spaces are named only among the New tab page's rows.
+    names: new Map([
+      ...spaceRows.flatMap((row) =>
+        row.id === undefined ? [] : [[spaceRailKey(row.id), row.label] as const],
+      ),
+      ...spaceRail.tabs.map((tab) => [tab.key, tab.label] as const),
+    ]),
+  };
+  // A refused hide or show leaves the space as the server has it: the tab comes back, or goes.
+  const reconcileRefused = useCallback(
+    (key: string, shown: boolean) => {
+      const place = spaceTabPlace(key);
+      if (place === null) return;
+      const { listed, names } = latestRef.current;
+      const name = names.get(key) ?? "the space";
+      const hasTab = store.tabs().some((tab) => "place" in tab && spaceKeyOfTab(tab) === key);
+      if (shown) {
+        toast.error(`Couldn't show ${name} in this session`);
+        if (hasTab && !listed.includes(key)) store.removeSpaceTabs([place.id]);
+      } else {
+        toast.error(`Couldn't hide ${name} from this session`);
+        if (!hasTab && listed.includes(key))
+          void store.open(
+            { place },
+            { opener: "restore", disposition: "background", position: "end" },
+          );
+      }
+      invalidateSpaces(queryClient);
+    },
+    [store, queryClient],
+  );
   useEffect(() => {
     if (pending || listedSignature === null) return;
     const split = (signature: string) => (signature === "" ? [] : signature.split("\n"));
@@ -136,7 +176,8 @@ export function useWorkspaceSpaceTabs({
     });
     if (removed.length > 0) store.removeSpaceTabs(removed);
     // Closing a tab hides its space here, or cancels the New space draft's build.
-    for (const key of plan.hide) closeSpace(key);
+    for (const key of plan.hide)
+      closeSpace(key, { onHideFailed: () => reconcileRefused(key, false) });
     for (const key of plan.show) {
       const spaceId = spaceIdFromRailKey(key);
       if (spaceId === null) setSpaceDraft(conversationId, true);
@@ -146,7 +187,7 @@ export function useWorkspaceSpaceTabs({
           sessionId: conversationId,
           shown: true,
           handlesActions: false,
-        });
+        }).catch(() => reconcileRefused(key, true));
     }
   }, [
     pending,
@@ -156,6 +197,7 @@ export function useWorkspaceSpaceTabs({
     store,
     closeSpace,
     showSpaceInSession,
+    reconcileRefused,
   ]);
 
   // The viewer's own choice of a space tab is the spaces code's choice too.
@@ -191,8 +233,6 @@ export function useWorkspaceSpaceTabs({
   const fullScreen = canFullScreen && maximized && selectedSpaceKey !== null;
   const names = new Map(spaceRail.tabs.map((tab) => [tab.key, tab.label]));
   const renderSpace = spaceRail.render;
-  const newItems = spaceRail.newItems;
-  const spaceRows = useMemo(() => newTabSpaces(newItems), [newItems]);
   return {
     render: (tab, selected, toolbar) => {
       const key = spaceKeyOfTab(tab);
