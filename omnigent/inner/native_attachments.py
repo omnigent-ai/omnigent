@@ -419,6 +419,10 @@ def _write_attachment(
     """
     if filename in (".", "..") or os.sep in filename:
         return None
+    if not _no_follow_writes_supported():
+        # Without no-follow writes a planted symlink could redirect the file.
+        _logger.warning("Cannot write attachments safely on this platform")
+        return None
     try:
         attachments_dir.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         root_fd = os.open(attachments_dir.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
@@ -516,6 +520,19 @@ def _safe_attachment_filename(filename: object, default: str) -> str:
     return f"{stem}{suffix}" or default
 
 
+def _no_follow_writes_supported() -> bool:
+    """
+    Whether this platform has the primitives :func:`_write_attachment` relies on.
+
+    Windows lacks ``O_NOFOLLOW``, ``O_DIRECTORY`` and ``dir_fd`` support.
+
+    :returns: ``True`` when attachments can be written without following symlinks.
+    """
+    return all(
+        hasattr(os, name) for name in ("O_DIRECTORY", "O_NOFOLLOW", "O_NONBLOCK", "fchmod")
+    ) and all(function in os.supports_dir_fd for function in (os.open, os.mkdir, os.unlink))
+
+
 def _place_no_follow(
     dir_fd: int, name: str, raw_bytes: bytes
 ) -> Literal["placed", "taken", "symlink"]:
@@ -527,8 +544,9 @@ def _place_no_follow(
     :param raw_bytes: Decoded attachment payload.
     :returns: ``"placed"`` when the name now holds *raw_bytes* (freshly
         created, or an identical regular file reused with its execute bits
-        cleared); ``"taken"`` when it holds other content or is not a regular
-        file; ``"symlink"`` when it is a symlink.
+        cleared); ``"taken"`` when it holds other content, is not a regular
+        file, or is an executable hardlinked elsewhere; ``"symlink"`` when it
+        is a symlink.
     :raises OSError: When writing a new file fails part-way.
     """
     try:
@@ -544,8 +562,14 @@ def _place_no_follow(
             return "taken"
         if _read_fd(fd, info.st_size) != raw_bytes:
             return "taken"
+        mode = stat.S_IMODE(info.st_mode)
+        if not mode & 0o111:
+            return "placed"
+        # Clearing execute bits on a hardlink would also change the file it links to.
+        if info.st_nlink > 1:
+            return "taken"
         try:
-            os.fchmod(fd, stat.S_IMODE(info.st_mode) & ~0o111)
+            os.fchmod(fd, mode & ~0o111)
         except OSError:
             # A reused file must not stay executable; if the bits can't be
             # cleared, fall through to the collision name instead.

@@ -6,7 +6,9 @@ import base64
 import hashlib
 import importlib
 import logging
+import os
 import re
+import stat
 from pathlib import Path
 from typing import Any
 
@@ -509,9 +511,6 @@ def test_workspace_attachment_is_refused_when_its_gitignore_cannot_be_placed(
     tmp_path: Path, occupant: str
 ) -> None:
     """An uploads folder whose .gitignore isn't ours gets no upload, so git stays clean."""
-    import subprocess
-
-    subprocess.run(["git", "init", "--quiet", str(tmp_path)], check=True)
     uploads = tmp_path / ".omnigent" / "uploads"
     uploads.mkdir(parents=True)
     if occupant == "symlink":
@@ -556,6 +555,50 @@ def test_workspace_attachment_refuses_symlinked_omnigent_dir(tmp_path: Path) -> 
 
     assert materialize_workspace_attachment("export.csv", b"data", workspace) is None
     assert list(elsewhere.iterdir()) == []
+
+
+@pytest.mark.skipif(os.name == "nt" or not hasattr(os, "link"), reason="POSIX hardlinks")
+@pytest.mark.parametrize("mode", [0o755, 0o644])
+@pytest.mark.parametrize(
+    ("linked_name", "raw"), [("export.csv", b"a,b\n"), (".gitignore", b"*\n")]
+)
+def test_workspace_attachment_leaves_a_hardlinked_file_untouched(
+    tmp_path: Path, linked_name: str, raw: bytes, mode: int
+) -> None:
+    """A hardlinked name is reused only when that needs no permission change."""
+    tool = tmp_path / "tool"
+    tool.write_bytes(raw)
+    tool.chmod(mode)
+    uploads = tmp_path / "repo" / ".omnigent" / "uploads"
+    uploads.mkdir(parents=True)
+    os.link(tool, uploads / linked_name)
+
+    path = materialize_workspace_attachment("export.csv", raw, tmp_path / "repo")
+
+    assert tool.read_bytes() == raw
+    assert stat.S_IMODE(tool.stat().st_mode) == mode
+    if mode == 0o644:
+        assert path == uploads / "export.csv"
+    elif linked_name == ".gitignore":
+        assert path is None
+    else:
+        assert path is not None and path.name != linked_name
+        assert path.read_bytes() == raw
+
+
+@pytest.mark.parametrize("missing", ["O_NOFOLLOW", "O_DIRECTORY", "dir_fd"])
+def test_attachments_are_not_written_without_no_follow_primitives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing: str
+) -> None:
+    """Where symlinks can't be refused safely, as on Windows, nothing is written."""
+    if missing == "dir_fd":
+        monkeypatch.setattr(os, "supports_dir_fd", set())
+    else:
+        monkeypatch.delattr(os, missing, raising=False)
+
+    assert materialize_attachment(_zip_block(), tmp_path / "bridge") is None
+    assert materialize_workspace_attachment("export.csv", b"a,b\n", tmp_path) is None
+    assert not (tmp_path / ".omnigent").exists()
 
 
 def test_workspace_attachment_reference_line_opens_with_the_attached_marker() -> None:

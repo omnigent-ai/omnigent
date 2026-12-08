@@ -748,10 +748,11 @@ _POSIX_DEFAULT_SANDBOX = pytest.mark.skipif(os.name == "nt", reason="POSIX sandb
         pytest.param("platform-default-sandbox", marks=_POSIX_DEFAULT_SANDBOX),
         pytest.param("no-os-env", marks=_POSIX_DEFAULT_SANDBOX),
         "foreign-gitignore",
+        "no-safe-writer",
     ],
 )
 async def test_large_text_upload_stays_inline_when_the_agent_cannot_read_it(
-    tmp_path: Path, unreachable: str
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, unreachable: str
 ) -> None:
     """Without sys_os_read rooted at a workspace that sees the file, nothing is moved."""
     from omnigent.inner.datamodel import OSEnvSandboxSpec, WritePathSpec
@@ -781,6 +782,10 @@ async def test_large_text_upload_stays_inline_when_the_agent_cannot_read_it(
         # Without our ignore rule the upload could be committed, so it isn't written.
         (tmp_path / ".omnigent" / "uploads").mkdir(parents=True)
         (tmp_path / ".omnigent" / "uploads" / ".gitignore").write_text("*.log\n")
+    elif unreachable == "no-safe-writer":
+        # Windows has no no-follow open flags to write the upload safely with.
+        monkeypatch.delattr(os, "O_NOFOLLOW", raising=False)
+        monkeypatch.delattr(os, "O_DIRECTORY", raising=False)
     tools = [] if unreachable == "no-read-tool" else _READ_TOOLS
 
     # An enterprise MCP config without the managed relay keeps Omnigent tools away.
