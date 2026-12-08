@@ -15,6 +15,8 @@ import { ApiError } from "@/lib/sessionsApi";
 import { TicketMarkdown } from "./FactoryTicketMarkdown";
 import { useSessionReadable } from "./FactoryTicketRoles";
 
+const MAX_TIMER_MS = 2 ** 31 - 1;
+
 export function FactoryTicketFinalResult({
   projectId,
   ticket,
@@ -73,7 +75,18 @@ export function FactoryTicketFinalResult({
   const [, tick] = useState(0);
   useEffect(() => {
     if (retryAt <= Date.now()) return;
-    const timer = setTimeout(() => tick((value) => value + 1), retryAt - Date.now());
+    let timer = setTimeout(
+      function recheckRetryWindow() {
+        const remaining = retryAt - Date.now();
+        if (remaining > 0) {
+          // Timers can wake before the wall clock reaches the retry deadline.
+          timer = setTimeout(recheckRetryWindow, Math.min(MAX_TIMER_MS, Math.max(5, remaining)));
+        } else {
+          tick((value) => value + 1);
+        }
+      },
+      Math.min(MAX_TIMER_MS, retryAt - Date.now()),
+    );
     return () => clearTimeout(timer);
   }, [retryAt]);
 

@@ -1314,24 +1314,42 @@ describe("New space tab", () => {
 describe("the space beside New session", () => {
   it("shows the space New session starts from, docked or full screen", async () => {
     vi.mocked(getSpace).mockResolvedValue(BOARD);
-    renderWithSpaces(<SpaceNewSessionPanel active sidebarOpen={false} onOpenSidebar={vi.fn()} />, {
+    let setSidebar!: (open: boolean) => void;
+    function Panel() {
+      const [sidebarOpen, setSidebarOpen] = useState(false);
+      setSidebar = setSidebarOpen;
+      return <SpaceNewSessionPanel active sidebarOpen={sidebarOpen} onOpenSidebar={vi.fn()} />;
+    }
+    renderWithSpaces(<Panel />, {
       path: "/?space_start=1",
     });
 
     const panel = await screen.findByRole("complementary", { name: "Board" });
+    const toolbar = within(panel).getByRole("toolbar", { name: "Board tabs" });
     expect(panel).not.toHaveAttribute("data-maximized");
+    expect(toolbar).not.toHaveClass("traffic-light-clearance");
     expect(within(panel).getByText("shows Board")).toBeInTheDocument();
 
     fireEvent.click(within(panel).getByRole("button", { name: "Full screen" }));
     expect(panel).toHaveAttribute("data-maximized", "true");
+    // Full screen with the sidebar collapsed reaches the top-left window corner, so the bar
+    // clears macOS window controls and the title-bar cluster.
+    expect(toolbar).toHaveClass("traffic-light-clearance");
     // The bar covers the header, so it offers the sidebar and moves the controls in.
     expect(within(panel).getByRole("button", { name: "Open sidebar" })).toBeInTheDocument();
     expect(
       within(screen.getByTestId("space-toolbar-slot")).getByTestId("space-controls"),
     ).toBeInTheDocument();
 
+    // Expanding the sidebar moves the panel right of it, so no clearance is needed.
+    act(() => setSidebar(true));
+    expect(toolbar).not.toHaveClass("traffic-light-clearance");
+    act(() => setSidebar(false));
+    expect(toolbar).toHaveClass("traffic-light-clearance");
+
     fireEvent.click(within(panel).getByRole("button", { name: "Open session" }));
     expect(panel).not.toHaveAttribute("data-maximized");
+    expect(toolbar).not.toHaveClass("traffic-light-clearance");
   });
 
   it("keeps a running space through a failed poll, and gives way once it is gone", async () => {

@@ -46,6 +46,7 @@ from typing import Any, Generic, TypeVar, cast
 
 import zstandard
 from sqlalchemy import (
+    Engine,
     LargeBinary,
     Table,
     and_,
@@ -706,11 +707,13 @@ def _locked_payload(session: Session, pk: tuple[Any, ...]) -> dict[str, Any] | N
 
 
 class SqlAlchemyBetaFactoryStore:
-    """Beta Factory documents and events, through a small connection pool of their own.
+    """Beta Factory documents and events, through a database engine of their own.
 
     :param storage_location: SQLAlchemy database URI, e.g. ``"sqlite:///omnigent.db"``.
     :param gate: Whether beta work may run now for a project id or reserved scope id.
     :param clock: Seconds since the epoch.
+    :param engine_factory: Optional factory for a new engine dedicated to this store.
+        The store disposes it on close; never return a shared engine.
     """
 
     def __init__(
@@ -719,9 +722,14 @@ class SqlAlchemyBetaFactoryStore:
         *,
         gate: Callable[[str], bool],
         clock: Callable[[], float] = time.time,
+        engine_factory: Callable[[str], Engine] | None = None,
     ) -> None:
-        self._engine = create_small_pool_engine(
-            storage_location, pool_size=POOL_SIZE, pool_timeout=POOL_TIMEOUT_SECONDS
+        self._engine = (
+            create_small_pool_engine(
+                storage_location, pool_size=POOL_SIZE, pool_timeout=POOL_TIMEOUT_SECONDS
+            )
+            if engine_factory is None
+            else engine_factory(storage_location)
         )
         prefix = "omnigent.factory.beta.store"
         # Each read returns its connection at once, so a shared read scope can't hold the pool.

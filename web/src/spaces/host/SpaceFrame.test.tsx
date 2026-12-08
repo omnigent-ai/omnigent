@@ -959,6 +959,7 @@ describe("SpaceFrame", () => {
 
       const token = await show("s1", "sess_1");
       const popover = await screen.findByTestId("space-pending-input-popover");
+      expect(popover).toHaveAttribute("aria-label", "Team board needs you");
       expect(popover).toHaveTextContent("Deploy to staging?");
       expect(JSON.stringify(responseFor("s1"))).not.toContain("Deploy to staging?");
 

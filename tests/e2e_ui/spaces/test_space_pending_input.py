@@ -204,7 +204,8 @@ def _when_armed(popover) -> None:
 
 
 def _card(frame: FrameLocator, title: str):
-    return frame.locator("div.session").filter(has_text=title).first
+    """A session's row under its change on the default timeline, with its Answer control."""
+    return frame.locator(".tl-session").filter(has_text=title).first
 
 
 @pytest.mark.timeout(400)
@@ -284,7 +285,7 @@ def test_space_answers_pending_input_and_follows_the_inbox(page: Page, spaces_se
 
 
 _TASK_TITLE = "Export to Parquet"
-_TASK_ROW = "article.task"
+_TASK_ROW = ".tl-item"
 
 
 @pytest.mark.timeout(300)
