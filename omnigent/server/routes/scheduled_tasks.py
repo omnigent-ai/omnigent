@@ -242,15 +242,18 @@ class ProjectAutomation(BaseModel):
     last_run_status: str | None
     last_run_error_code: str | None = Field(description="Why the latest run failed, if it did")
     failure_streak: int = Field(description="Failed runs in a row since the last success")
-    overdue: bool = Field(description="Active, but too long without a successful run")
     next_run_at: str | None
 
 
 class ProjectAutomationList(BaseModel):
-    """The automations filed under a project that the caller may read."""
+    """One page of the automations filed under a project that the caller may read."""
 
     object: Literal["list"] = "list"
     data: list[ProjectAutomation]
+    next_cursor: str | None = Field(
+        description="Pass as after for the next page; null on the last. A page can be "
+        "short, even empty, while this is set"
+    )
 
 
 class ScheduledTaskRunStatsDay(BaseModel):
@@ -278,7 +281,7 @@ class ScheduledTaskRunStats(BaseModel):
     )
 
 
-# Runs read per automation for its failure streak and last success.
+# Runs read per listed automation for its failure streak.
 _PROJECT_AUTOMATION_HEALTH_RUNS = 50
 
 # 9999-12-31T23:59:59Z, the last second ``datetime`` can format.
@@ -779,17 +782,23 @@ def _align_stored_workflow(existing: ScheduledTask, fields: dict[str, Any]) -> b
 _AGENT_AUTOMATION_ACTION = "Agent automation changes"
 
 
-def _inbox_cursor_task_id(task_id: str) -> str:
-    """An Inbox cursor's task ID: bare hex if a UUID, else as the store allocated it.
+def _task_cursor(after: str, what: str) -> tuple[int, str]:
+    """Parse a ``created_at:task_id`` cursor; the task ID is bare hex if a UUID.
 
-    :raises ValueError: If the ID is empty.
+    :param what: The list, for the error, e.g. ``"automation Inbox"``.
+    :raises HTTPException: 422 for a malformed cursor.
     """
-    if not task_id:
-        raise ValueError("missing task ID")
     try:
-        return uuid.UUID(task_id).hex
+        timestamp, task_id = after.split(":", 1)
+        created_at = int(timestamp)
+        if not task_id or not 0 <= created_at <= 2**63 - 1:
+            raise ValueError("invalid cursor")
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid {what} cursor") from exc
+    try:
+        return created_at, uuid.UUID(task_id).hex
     except ValueError:
-        return task_id
+        return created_at, task_id
 
 
 class CloneScheduledTaskRequest(BaseModel):
@@ -1989,17 +1998,7 @@ def create_scheduled_tasks_router(
         """Latest sessionless failures; session-linked failures use the session Inbox."""
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
-        cursor = None
-        if after is not None:
-            try:
-                timestamp, task_id = after.split(":", 1)
-                cursor = (int(timestamp), _inbox_cursor_task_id(task_id))
-                if not 0 <= cursor[0] <= 2**63 - 1:
-                    raise ValueError("invalid timestamp")
-            except ValueError as exc:
-                raise HTTPException(
-                    status_code=422, detail="Invalid automation Inbox cursor"
-                ) from exc
+        cursor = None if after is None else _task_cursor(after, "automation Inbox")
         # One query per listed automation: keep it off the event loop.
         failures, next_cursor = await asyncio.to_thread(
             store.list_inbox_failures,
@@ -2110,16 +2109,31 @@ def create_scheduled_tasks_router(
         return shared[0][0] if shared else None
 
     @router.get("/projects/{project_id}/automations", response_model=ProjectAutomationList)
-    async def list_project_automations(request: Request, project_id: str) -> ProjectAutomationList:
-        """List the automations filed under a project that the caller may read.
+    async def list_project_automations(
+        request: Request,
+        project_id: str,
+        limit: int = Query(default=50, ge=1, le=100),
+        # Room for a timestamp and a task ID in any form the store allocates.
+        after: str | None = Query(default=None, max_length=256),
+    ) -> ProjectAutomationList:
+        """List one page of the automations filed under a project that the caller may read.
 
         The caller must own the project or hold a Factory share on it, and an agent
         filed in a project may read only that one; anyone else gets 404. Rows are the
         automations the caller could open on their own: theirs, and those shared with
         them, which a viewer can't change. Each row is a summary without the prompt,
-        target or session. Reading writes nothing, so a run past its maximum age still
-        reads as running until its owner's list or its history fails it.
+        target, session or cost. Reading writes nothing, so a run past its maximum age
+        still reads as running until its owner's list or its history fails it.
+
+        Only a project's owner files automations into it, so a page walks that owner's
+        automations oldest first and keeps this project's. It examines at most *limit*,
+        so it can be short, even empty, while ``next_cursor`` continues.
+
+        :param limit: Most automations to examine (1–100, default 50).
+        :param after: Cursor, a previous page's ``next_cursor``.
+        :raises HTTPException: 422 for a malformed cursor.
         """
+        cursor = None if after is None else _task_cursor(after, "project automations")
         caller = _owner(request)
         caller_id = None if caller == RESERVED_USER_LOCAL else caller
         project = await asyncio.to_thread(_readable_project, request, project_id, caller)
@@ -2131,56 +2145,43 @@ def create_scheduled_tasks_router(
         if project is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
 
-        hide_trigger_rrule = _hides_trigger_rrule(request)
-
         def read(
             project: Project,
-        ) -> list[tuple[ScheduledTask, ScheduledTaskViewerRole, RunHealth]]:
-            # Only a project's owner files automations into it, so its owner's and the
-            # caller's own cover every readable row through indexed owner reads. With no
-            # caller (single-user) every task is the caller's.
-            owners: list[str | None] = [caller_id]
-            if caller_id is not None and project.user_id not in (None, caller_id):
-                owners.append(project.user_id)
-            found = {
-                task.id: task
-                for owner_id in owners
-                for task in store.list(
-                    owner_user_id=owner_id,
-                    exclude_agent_ids=PROACTIVE_AGENT_IDS,
-                    kinds=("automation",),
-                    project_id=project.id,
-                )
-            }
-            tasks = sorted(found.values(), key=lambda task: (task.created_at, task.id))
+        ) -> tuple[list[tuple[ScheduledTask, ScheduledTaskViewerRole, RunHealth]], str | None]:
+            # The local user's tasks store no owner, though its projects do.
+            owner_id = None if caller_id is None else project.user_id
+            page, next_key = store.list_owner_page(
+                owner_id, "automation", after=cursor, limit=limit
+            )
             visible = [
                 (task, role)
-                for task in tasks
-                if (role := scheduled_task_viewer_role(request, task, caller_id, permission_store))
+                for task in page
+                if task.project_id == project.id
+                and not is_proactive_task(task)
+                and (
+                    role := scheduled_task_viewer_role(request, task, caller_id, permission_store)
+                )
                 is not None
             ]
             latest_status = store.list_latest_run_status_for_tasks(
                 [task.id for task, _ in visible]
             )
-            now = datetime.now(UTC)
-            return [
+            rows = [
                 (
                     task,
                     role,
                     run_health(
-                        task,
                         store.list_runs(task.id, limit=_PROJECT_AUTOMATION_HEALTH_RUNS)[0],
                         latest_status.get(task.id),
-                        now,
-                        # A trigger's saved rule isn't when it polls.
-                        schedule_known=not (hide_trigger_rrule and is_trigger_automation(task)),
                     ),
                 )
                 for task, role in visible
             ]
+            return rows, None if next_key is None else f"{next_key[0]}:{next_key[1]}"
 
-        visible = await asyncio.to_thread(read, project)
+        visible, next_cursor = await asyncio.to_thread(read, project)
         names = await _owner_display_names([task for task, role, _ in visible if role == "viewer"])
+        hide_trigger_rrule = _hides_trigger_rrule(request)
         rows = [
             ProjectAutomation(
                 id=task.id,
@@ -2197,12 +2198,11 @@ def create_scheduled_tasks_router(
                 last_run_status=health.last_run_status,
                 last_run_error_code=health.last_run_error_code,
                 failure_streak=health.failure_streak,
-                overdue=health.overdue,
                 next_run_at=_next_run_at(task, request),
             )
             for task, role, health in visible
         ]
-        return ProjectAutomationList(data=rows)
+        return ProjectAutomationList(data=rows, next_cursor=next_cursor)
 
     @router.get("/scheduled-tasks/{scheduled_task_id}")
     async def get_scheduled_task(

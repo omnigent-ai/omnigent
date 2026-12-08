@@ -4340,22 +4340,72 @@ def test_a_timer_claim_cleans_up_a_bounded_number_of_runs(
     assert "TEMP B-TREE" not in plan, plan
 
 
+def test_an_owner_page_examines_at_most_its_limit_through_the_kind_index(
+    store: SqlAlchemyScheduledTaskStore,
+) -> None:
+    """Pages continue across rows the caller filters out, and each reads limit + 1 rows."""
+    from sqlalchemy import event
+
+    created = [
+        store.create(
+            scheduled_task_id=_uid(f"st_owner_page_{index}"),
+            **_reminder_fields(
+                kind="automation",
+                rrule="FREQ=DAILY",
+                project_id=_uid("project" if index % 3 == 0 else "other project"),
+            ),
+        )
+        for index in range(7)
+    ]
+    store.update(created[3].id, state="deleted")
+    store.create(scheduled_task_id=_uid("st_owner_page_reminder"), **_reminder_fields())
+    store.create(
+        scheduled_task_id=_uid("st_owner_page_other_owner"),
+        **_reminder_fields(kind="automation", rrule="FREQ=DAILY", user_id="someone else"),
+    )
+    queries = []
+
+    def capture(conn, cursor, statement, parameters, context, executemany):
+        if statement.lstrip().startswith("SELECT"):
+            queries.append((statement, parameters))
+
+    pages = []
+    cursor = None
+    event.listen(store._engine, "before_cursor_execute", capture)
+    try:
+        while True:
+            page, cursor = store.list_owner_page("u", "automation", after=cursor, limit=2)
+            pages.append([task.id for task in page])
+            if cursor is None:
+                break
+    finally:
+        event.remove(store._engine, "before_cursor_execute", capture)
+    expected = [task.id for task in sorted(created, key=lambda task: (task.created_at, task.id))]
+    # Every state comes back, the deleted one included, for the caller to filter.
+    assert [task_id for page in pages for task_id in page] == expected
+    assert [len(page) for page in pages] == [2, 2, 2, 1]
+    assert len(queries) == len(pages)
+    assert store.list_owner_page("nobody", "automation") == ([], None)
+    with pytest.raises(ValueError):
+        store.list_owner_page("u", "automation", limit=101)
+    if store._engine.dialect.name != "sqlite":
+        return
+    statement, parameters = queries[-1]
+    with store._engine.connect() as connection:
+        plan = str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all())
+    assert "ix_scheduled_tasks_kind_scope" in plan and "SEARCH" in plan, plan
+    assert "TEMP B-TREE" not in plan, plan
+
+
 def test_listing_one_kind_reads_only_its_rows_through_the_kind_index(
     store: SqlAlchemyScheduledTaskStore,
 ) -> None:
-    """However many timers an owner has, the Automations list never examines them.
-
-    Listing one project's automations reads the same rows and filters them.
-    """
+    """However many timers an owner has, the Automations list never examines them."""
     from sqlalchemy import event
 
     automation = store.create(
         scheduled_task_id=_uid("st_plan_automation"),
         **_reminder_fields(kind="automation", rrule="FREQ=DAILY"),
-    )
-    filed = store.create(
-        scheduled_task_id=_uid("st_plan_filed"),
-        **_reminder_fields(kind="automation", rrule="FREQ=DAILY", project_id=_uid("project")),
     )
     reminder = store.create(scheduled_task_id=_uid("st_kinds_reminder"), **_reminder_fields())
     timer = _timer(store, "st_plan_timer", repeat=True)
@@ -4368,30 +4418,21 @@ def test_listing_one_kind_reads_only_its_rows_through_the_kind_index(
     event.listen(store._engine, "before_cursor_execute", capture)
     try:
         listed = store.list(owner_user_id="u", kinds=("automation",))
-        in_project = store.list(
-            owner_user_id="u", kinds=("automation",), project_id=filed.project_id
-        )
     finally:
         event.remove(store._engine, "before_cursor_execute", capture)
-    assert {task.id for task in listed} == {automation.id, filed.id}
-    assert [task.id for task in in_project] == [filed.id]
-    assert store.list(owner_user_id="u", kinds=("automation",), project_id=_uid("other")) == []
+    assert [task.id for task in listed] == [automation.id]
     assert {task.id for task in store.list(owner_user_id="u")} == {
         automation.id,
-        filed.id,
         reminder.id,
         timer.id,
     }
-    assert len(queries) == 2
+    [(statement, parameters)] = queries
     if store._engine.dialect.name != "sqlite":
         return
-    for statement, parameters in queries:
-        with store._engine.connect() as connection:
-            plan = str(
-                connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all()
-            )
-        assert "ix_scheduled_tasks_kind_scope" in plan and "SEARCH" in plan, plan
-        assert "TEMP B-TREE" not in plan, plan
+    with store._engine.connect() as connection:
+        plan = str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all())
+    assert "ix_scheduled_tasks_kind_scope" in plan and "SEARCH" in plan, plan
+    assert "TEMP B-TREE" not in plan, plan
 
 
 def test_inbox_failures_never_list_timers(store: SqlAlchemyScheduledTaskStore) -> None:

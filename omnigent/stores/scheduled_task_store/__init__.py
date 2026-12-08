@@ -262,7 +262,6 @@ class ScheduledTaskStore(ABC):
         owner_user_id: str | None = None,
         exclude_agent_ids: frozenset[str] = frozenset(),
         kinds: Collection[str] | None = None,
-        project_id: str | None = None,
     ) -> list[ScheduledTask]:
         """
         List non-deleted scheduled tasks ordered by ``created_at ASC, id ASC``.
@@ -271,8 +270,6 @@ class ScheduledTaskStore(ABC):
         :param exclude_agent_ids: Leave out tasks bound to these agents.
         :param kinds: When given, return only tasks of these kinds, e.g.
             ``("automation",)``; ``None`` returns every kind.
-        :param project_id: When given, return only tasks filed under this project.
-            No index covers it, so pair it with *owner_user_id*.
         :returns: List of :class:`ScheduledTask` instances.
         """
         ...
@@ -294,6 +291,29 @@ class ScheduledTaskStore(ABC):
         Tasks bound to ``exclude_agent_ids`` are left out.
         """
         del owner_user_id, generation, check_generation, after, limit, exclude_agent_ids
+        return [], None
+
+    def list_owner_page(
+        self,
+        owner_user_id: str | None,
+        kind: str,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 50,
+    ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None]:
+        """Page one owner's tasks of one *kind*, in every state, by ``created_at, id``.
+
+        Each page examines at most *limit* rows, so the caller filters them and a page
+        can come back short, even empty, with a continuation.
+
+        :param owner_user_id: The owner, or ``None`` for the local user's tasks.
+        :param kind: The task kind, e.g. ``"automation"``.
+        :param after: Continue after this ``(created_at, id)``, from a previous page.
+        :param limit: Most tasks to examine, 1 to 100.
+        :returns: The page and the key to continue after, or ``None`` at the end.
+            Stores without an owner index return empty.
+        """
+        del owner_user_id, kind, after, limit
         return [], None
 
     def list_for_agent(

@@ -807,14 +807,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         owner_user_id: str | None = None,
         exclude_agent_ids: frozenset[str] = frozenset(),
         kinds: Collection[str] | None = None,
-        project_id: str | None = None,
     ) -> list[ScheduledTask]:
         """List non-deleted scheduled tasks ordered by ``created_at ASC, id ASC``.
 
         When *owner_user_id* is given, only tasks owned by that user are returned.
         Tasks bound to *exclude_agent_ids* are left out, and only *kinds* are read
-        when given, so listing automations never loads an agent's timers. A
-        *project_id* filters the rows those columns' indexes find.
+        when given, so listing automations never loads an agent's timers.
         """
         with self._session("list_tasks") as session:
             stmt = (
@@ -833,10 +831,35 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                         sorted(encode_scheduled_task_kind(kind) for kind in kinds)
                     )
                 )
-            if project_id is not None:
-                stmt = stmt.where(SqlScheduledTask.project_id == project_id)
             rows = session.execute(stmt).scalars().all()
             return [_to_entity(r) for r in rows]
+
+    def list_owner_page(
+        self,
+        owner_user_id: str | None,
+        kind: str,
+        *,
+        after: tuple[int, str] | None = None,
+        limit: int = 50,
+    ) -> tuple[builtins.list[ScheduledTask], tuple[int, str] | None]:
+        """See base class. Seeks ``ix_scheduled_tasks_kind_scope`` with no other filter."""
+        if not 1 <= limit <= 100:
+            raise ValueError("limit must be between 1 and 100")
+        stmt = select(SqlScheduledTask).where(
+            SqlScheduledTask.kind == encode_scheduled_task_kind(kind),
+            SqlScheduledTask.workspace_id == current_workspace_id(),
+            SqlScheduledTask.user_id == owner_user_id,
+        )
+        if after is not None:
+            stmt = stmt.where(
+                self._cursor_after((SqlScheduledTask.created_at, SqlScheduledTask.id), after)
+            )
+        stmt = stmt.order_by(asc(SqlScheduledTask.created_at), asc(SqlScheduledTask.id))
+        with self._session("list_owner_task_page") as session:
+            rows = session.execute(stmt.limit(limit + 1)).scalars().all()
+            page = [_to_entity(row) for row in rows[:limit]]
+        cursor = (page[-1].created_at, page[-1].id) if len(rows) > limit else None
+        return page, cursor
 
     def list_for_agent(
         self, agent_id: str, *, after: str | None = None, limit: int = 100

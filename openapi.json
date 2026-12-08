@@ -6984,11 +6984,6 @@
             ],
             "title": "Next Run At"
           },
-          "overdue": {
-            "description": "Active, but too long without a successful run",
-            "title": "Overdue",
-            "type": "boolean"
-          },
           "owner_display_name": {
             "anyOf": [
               {
@@ -7055,14 +7050,13 @@
           "last_run_status",
           "last_run_error_code",
           "failure_streak",
-          "overdue",
           "next_run_at"
         ],
         "title": "ProjectAutomation",
         "type": "object"
       },
       "ProjectAutomationList": {
-        "description": "The automations filed under a project that the caller may read.",
+        "description": "One page of the automations filed under a project that the caller may read.",
         "properties": {
           "data": {
             "items": {
@@ -7070,6 +7064,18 @@
             },
             "title": "Data",
             "type": "array"
+          },
+          "next_cursor": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Pass as after for the next page; null on the last. A page can be short, even empty, while this is set",
+            "title": "Next Cursor"
           },
           "object": {
             "const": "list",
@@ -7079,7 +7085,8 @@
           }
         },
         "required": [
-          "data"
+          "data",
+          "next_cursor"
         ],
         "title": "ProjectAutomationList",
         "type": "object"
@@ -22329,7 +22336,7 @@
     },
     "/v1/projects/{project_id}/automations": {
       "get": {
-        "description": "List the automations filed under a project that the caller may read.\n\nThe caller must own the project or hold a Factory share on it, and an agent\nfiled in a project may read only that one; anyone else gets 404. Rows are the\nautomations the caller could open on their own: theirs, and those shared with\nthem, which a viewer can't change. Each row is a summary without the prompt,\ntarget or session. Reading writes nothing, so a run past its maximum age still\nreads as running until its owner's list or its history fails it.",
+        "description": "List one page of the automations filed under a project that the caller may read.\n\nThe caller must own the project or hold a Factory share on it, and an agent\nfiled in a project may read only that one; anyone else gets 404. Rows are the\nautomations the caller could open on their own: theirs, and those shared with\nthem, which a viewer can't change. Each row is a summary without the prompt,\ntarget, session or cost. Reading writes nothing, so a run past its maximum age\nstill reads as running until its owner's list or its history fails it.\n\nOnly a project's owner files automations into it, so a page walks that owner's\nautomations oldest first and keeps this project's. It examines at most *limit*,\nso it can be short, even empty, while `next_cursor` continues.\n\n**Raises**\n\n- `HTTPException` \u2014 422 for a malformed cursor.",
         "operationId": "list_project_automations_v1_projects__project_id__automations_get",
         "parameters": [
           {
@@ -22339,6 +22346,37 @@
             "schema": {
               "title": "Project Id",
               "type": "string"
+            }
+          },
+          {
+            "description": "Most automations to examine (1\u2013100, default 50).",
+            "in": "query",
+            "name": "limit",
+            "required": false,
+            "schema": {
+              "default": 50,
+              "maximum": 100,
+              "minimum": 1,
+              "title": "Limit",
+              "type": "integer"
+            }
+          },
+          {
+            "description": "Cursor, a previous page's `next_cursor`.",
+            "in": "query",
+            "name": "after",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "maxLength": 256,
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "After"
             }
           }
         ],

@@ -8374,9 +8374,9 @@ async def test_a_project_lists_the_automations_each_caller_may_read(
         "last_run_status": "running",
         "last_run_error_code": None,
         "failure_streak": 0,
-        "overdue": False,
         "next_run_at": rows[shared]["next_run_at"],
     }
+    assert listed.json()["next_cursor"] is None
     assert rows[shared]["next_run_at"] is not None
     assert (
         rows[private]["last_run_status"],
@@ -8385,6 +8385,22 @@ async def test_a_project_lists_the_automations_each_caller_may_read(
     ) == ("failed", "launch_failed", 2)
     # Reading the list wrote nothing.
     assert store.get_run(stale_run).status == "running"
+    # A page examines at most its limit, so other projects' rows leave pages empty.
+    paged: list[list[str]] = []
+    cursor = None
+    while True:
+        params: dict[str, object] = {"limit": 1, **({"after": cursor} if cursor else {})}
+        page = await auth_client.get(url, params=params, headers=_headers())
+        assert page.status_code == 200, page.text
+        paged.append([row["id"] for row in page.json()["data"]])
+        cursor = page.json()["next_cursor"]
+        if cursor is None:
+            break
+    assert sorted(task_id for ids in paged for task_id in ids) == sorted([shared, private])
+    assert [] in paged[:-1] and all(len(ids) <= 1 for ids in paged)
+    for params in ({"after": "not-a-cursor"}, {"after": "1:"}, {"limit": 0}, {"limit": 101}):
+        malformed = await auth_client.get(url, params=params, headers=_headers())
+        assert malformed.status_code == 422, (params, malformed.text)
     other_rows = await auth_client.get(f"/v1/projects/{other}/automations", headers=_headers())
     assert [row["id"] for row in other_rows.json()["data"]] == [elsewhere]
 
