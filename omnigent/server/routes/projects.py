@@ -142,6 +142,8 @@ _DEFAULT_PROJECT_PAGE = 50
 # Seconds before retrying a failed restore of an identity's session (e.g. no host online).
 _HEAL_RETRY_SECONDS = 60.0
 _MAX_PROJECT_PAGE = 200
+# Grants checked on the Lead's session; past this the team read is refused, not truncated.
+_AUDIENCE_GRANT_LIMIT = 500
 
 
 def _to_response(project: Project) -> dict[str, Any]:
@@ -1650,7 +1652,7 @@ def create_projects_router(
         """Refuse when anyone who can read the Lead's work here can't see the source.
 
         What the Lead reads lands in its transcript and replies: project members, people the
-        Lead session (or its root) is shared with directly, a public share, or a Slack channel
+        Lead session (or its root) is shared with, a public share, or a Slack channel
         open to outsiders could all read it.
         """
         refused = OmnigentError(
@@ -1674,11 +1676,14 @@ def create_projects_router(
             if session is not None and session.root_conversation_id:
                 sessions.add(session.root_conversation_id)
             for session_id in sessions:
-                grants, _ = await asyncio.to_thread(
-                    permission_store.list_direct_for_session, session_id, limit=500
+                # Effective access, so people reaching the Lead through a group count too.
+                grants, more = await asyncio.to_thread(
+                    permission_store.list_for_session, session_id, limit=_AUDIENCE_GRANT_LIMIT
                 )
+                if more is not None:
+                    raise refused
                 readers.update(grant.user_id for grant in grants)
-        readers.discard(target.user_id)
+        readers = {reader for reader in readers if not same_user_id(reader, target.user_id)}
         if RESERVED_USER_PUBLIC in readers:
             raise refused
         for reader in readers:

@@ -9,6 +9,7 @@ import pytest
 
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
+from omnigent.server.routes import projects as projects_routes
 from omnigent.stores.conversation_store import (
     SIDE_CHAT_SOURCE_LABEL_KEY,
     SLACK_RESPONDER_LABEL_KEY,
@@ -383,8 +384,12 @@ async def test_an_explicit_role_list_skips_roles_the_team_has_and_never_notifies
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reader", ["carol@example.com", RESERVED_USER_PUBLIC])
 async def test_the_lead_cant_read_a_team_for_someone_its_session_is_shared_with(
-    multi_user_client: httpx.AsyncClient, db_uri: str, reader: str
+    multi_user_client: httpx.AsyncClient, db_uri: str, reader: str, monkeypatch
 ) -> None:
+    # Effective access counts: a store's direct list can leave out a grant held through a group.
+    monkeypatch.setattr(
+        SqlAlchemyPermissionStore, "list_direct_for_session", lambda *args, **kwargs: ([], None)
+    )
     client = multi_user_client
     source = await _source(client, db_uri)
     target = await _named_project(client, "Invoices")
@@ -424,5 +429,41 @@ async def test_the_lead_cant_read_a_team_into_a_slack_channel_open_to_outsiders(
     assert refused.status_code == 403, refused.text
     # A members-only channel reaches only people who are already on the project.
     store.update(target["id"], user_id=ALICE, config={"slack_members_only": True})
+    allowed = await client.get(f"{source['path']}/team-pack", headers=as_lead)
+    assert allowed.status_code == 200, allowed.text
+
+
+@pytest.mark.asyncio
+async def test_the_lead_cant_read_a_team_past_the_grants_it_can_check(
+    multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch
+) -> None:
+    client = multi_user_client
+    source = await _source(client, db_uri)
+    target = await _named_project(client, "Invoices")
+    as_lead = _lead_headers(db_uri, target)
+    grants = SqlAlchemyPermissionStore(db_uri)
+    for reader in (BOB, "carol@example.com"):
+        shared = await client.post(
+            f"{source['path']}/shares", json={"user_id": reader, "role": "member"}, headers=OWNER
+        )
+        assert shared.status_code == 200, shared.text
+        grants.grant(reader, target["main_session_id"], LEVEL_READ)
+    allowed = await client.get(f"{source['path']}/team-pack", headers=as_lead)
+    assert allowed.status_code == 200, allowed.text
+    # Everyone can see the source, but grants past the page it checks fail closed.
+    monkeypatch.setattr(projects_routes, "_AUDIENCE_GRANT_LIMIT", 1)
+    refused = await client.get(f"{source['path']}/team-pack", headers=as_lead)
+    assert refused.status_code == 403 and "isn't shared with everyone" in refused.text
+
+
+@pytest.mark.asyncio
+async def test_the_owner_under_another_letter_case_isnt_an_outside_reader(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    source = await _source(client, db_uri)
+    target = await _named_project(client, "Invoices")
+    as_lead = _lead_headers(db_uri, target)
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE.upper(), target["main_session_id"], LEVEL_READ)
     allowed = await client.get(f"{source['path']}/team-pack", headers=as_lead)
     assert allowed.status_code == 200, allowed.text
