@@ -203,11 +203,12 @@ export function useWorkspaceSpaceTabs({
     });
     if (removed.length > 0) {
       store.removeSpaceTabs(removed);
-      // Where a removed selected tab lands isn't the viewer's choice: the spaces code picks what
-      // shows next, such as the built space replacing the New space draft.
+      // The spaces code asked to show a space, such as the one built from the New space draft
+      // being removed: the tab the strip lands on meanwhile isn't told to it, so its request wins.
       const landed = store.selectedTab();
       const landedKey = landed ? spaceKeyOfTab(landed) : null;
-      if (landedKey !== null) syncedRef.current = `${conversationId}\n${landedKey}`;
+      if (landedKey !== null && showRequestRef.current !== null)
+        syncedRef.current = `${conversationId}\n${landedKey}`;
     }
     const nameOf = (key: string) => namesRef.current.get(key) ?? "the space";
     // Closing a tab hides its space here, or cancels the New space draft's build.

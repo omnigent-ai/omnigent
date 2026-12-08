@@ -32,6 +32,7 @@ import type * as PanesViewGateModule from "../panesViewGate";
 import { openTabAsPane, resetAppPanes, setAppPaneHost } from "../appPanes";
 
 import { WorkspaceTabsPanel, type WorkspaceTabsPanelProps } from "./WorkspaceTabsPanel";
+import { spaceKeyOfTab } from "./spaceTabs";
 import { MAX_WORKSPACE_TABS } from "./workspaceTabsPersistence";
 import { resetWorkspaceTabsSessionsForTests, workspaceTabsSession } from "./workspaceTabsSessions";
 
@@ -307,6 +308,32 @@ describe("space tabs in the tabs sidebar", () => {
     await act(() => queryClient.invalidateQueries());
     await waitFor(() => expect(spaceTabsInStore()).toHaveLength(0));
     expect(linkSpaceToSession).not.toHaveBeenCalled();
+  });
+
+  it("keeps the strip and the space shown full screen in step when the selected space goes", async () => {
+    shown = [BOARD, REPORT, TRACKER];
+    const { queryClient, rerender } = renderPanel();
+    const tab = (name: RegExp) => within(workspaceTabs()).findByRole("tab", { name });
+    await tab(/Incident tracker/);
+    const { store } = workspaceTabsSession(SESSION);
+    const idOf = (id: string) =>
+      store.tabs().find((each) => "place" in each && spaceKeyOfTab(each) === `space:${id}`)!.id;
+    act(() => store.select(idOf("board")));
+    act(() => store.select(idOf("report")));
+    expect(await tab(/Report/)).toHaveAttribute("aria-selected", "true");
+    // Hidden elsewhere: the strip goes back to Board, though Tracker follows Report in the list.
+    shown = [BOARD, TRACKER];
+    await act(() => queryClient.invalidateQueries());
+    await waitFor(() =>
+      expect(within(workspaceTabs()).queryByRole("tab", { name: /Report/ })).toBeNull(),
+    );
+    expect(await tab(/Board/)).toHaveAttribute("aria-selected", "true");
+
+    rerender({ maximized: true, sidebarOpen: false, onOpenSidebar: vi.fn() });
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent(`/c/${SESSION}?space=board`),
+    );
+    expect(useSpaceRailRequest.getState().fullScreenSpaceId).toBe("board");
   });
 
   it("drops a saved tab whose space the session no longer shows, and keeps one it does", async () => {
