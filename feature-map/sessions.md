@@ -982,7 +982,8 @@ notify or show as before. Turning the setting off releases held notifications.
 choose Rename project. Start typing as soon as the dialog opens. Or double-click
 the folder's name (not its chevron) to edit it in place: Enter or blur saves,
 Escape cancels, and the dialog remains the place to change its emoji. Copy link
-in the same menus copies the project's full link, with the same toasts. Delete project
+in the same menus copies the project's full link, which carries its ID, with the
+same toasts. Delete project
 archives every session in the folder; when any of them has an agent working,
 awaiting approval, or running background work, the dialog says how many and
 that deleting stops them, then asks again with Delete anyway.

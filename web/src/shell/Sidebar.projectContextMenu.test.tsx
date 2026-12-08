@@ -417,7 +417,9 @@ describe("project folder header context menu", () => {
     expect(copyLink.compareDocumentPosition(divider)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
     fireEvent.click(copyLink);
 
-    expect(mocks.copyText).toHaveBeenCalledWith(`${window.location.origin}/projects/Sprint%2042`);
+    expect(mocks.copyText).toHaveBeenCalledWith(
+      `${window.location.origin}/projects/Sprint%2042?projectId=p_sprint42`,
+    );
     await waitFor(() => expect(success).toHaveBeenCalledWith("Link copied"));
   });
 
@@ -431,7 +433,7 @@ describe("project folder header context menu", () => {
 
     await waitFor(() =>
       expect(error).toHaveBeenCalledWith("Couldn’t copy the link", {
-        description: `${window.location.origin}/projects/Sprint%2042`,
+        description: `${window.location.origin}/projects/Sprint%2042?projectId=p_sprint42`,
       }),
     );
   });
