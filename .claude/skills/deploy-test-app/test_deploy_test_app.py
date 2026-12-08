@@ -191,6 +191,32 @@ class WatchGuardTest(unittest.TestCase):
         with self.assertRaises(deploy.GuardError):
             watch.check_watch_worktree(Path("/tmp/not-the-host-worktree"))
 
+    def test_failed_or_hung_fetch_is_logged_and_skipped(self) -> None:
+        import subprocess
+        from unittest import mock
+
+        logged: list[str] = []
+        failed = subprocess.CompletedProcess([], 1, "", "Rate limit reached for ls-remote")
+        hung = subprocess.TimeoutExpired(["git", "fetch"], watch.FETCH_TIMEOUT_SECONDS)
+        with mock.patch.object(watch, "log", logged.append):
+            with mock.patch.object(watch, "git", return_value=failed):
+                self.assertIsNone(watch.fetch_tip(Path("/tmp")))
+            with mock.patch.object(watch, "git", side_effect=hung):
+                self.assertIsNone(watch.fetch_tip(Path("/tmp")))
+        self.assertIn("Rate limit", logged[0])
+        self.assertIn("timed out", logged[1])
+
+    def test_no_new_tip_leaves_the_host_alone(self) -> None:
+        from unittest import mock
+
+        host = mock.Mock()
+        state = {"synced": "a" * 40}
+        for tip in (None, "a" * 40):
+            with mock.patch.object(watch, "fetch_tip", return_value=tip):
+                watch.poll_and_sync(host, Path("/tmp"), state, 60)
+        host.stop.assert_not_called()
+        host.start.assert_not_called()
+
     def test_script_digest_tracks_scripts_but_not_tests(self) -> None:
         import tempfile
 
