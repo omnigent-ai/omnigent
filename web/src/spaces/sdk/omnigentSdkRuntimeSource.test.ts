@@ -1748,6 +1748,29 @@ describe("omnigent SDK runtime", () => {
 describe("omnigent SDK pending input", () => {
   const SESSIONS_CONTEXT: SpaceInitContext = { ...CONTEXT, capabilities: ["sessions.read"] };
   const waiting = { sessionId: "s1", kind: "permission", count: 2, since: 1700000000 };
+  const NO_CHANGE = { answeredSessionIds: [] };
+
+  it("tells each listener which sessions the viewer answered", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    const listener = vi.fn();
+    client.sessions.onPendingInputChange(listener);
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.pendingInput" }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [waiting] } });
+    await vi.waitFor(() => expect(listener).toHaveBeenCalledWith([waiting], NO_CHANGE));
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "sessions.pendingInput",
+      items: [],
+      answered: ["s1"],
+    });
+    await vi.waitFor(() =>
+      expect(listener).toHaveBeenLastCalledWith([], { answeredSessionIds: ["s1"] }),
+    );
+  });
 
   it("subscribes once, hands every listener the host's reports, and stops calling after unsubscribe", async () => {
     const runtime = loadRuntime();
@@ -1767,12 +1790,12 @@ describe("omnigent SDK pending input", () => {
       requestsOn(hostPort, 0).filter((sent) => JSON.stringify(sent).includes("pendingInput")),
     ).toHaveLength(1);
     respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [waiting] } });
-    await vi.waitFor(() => expect(second).toHaveBeenCalledWith([waiting]));
-    expect(first).toHaveBeenCalledWith([waiting]);
+    await vi.waitFor(() => expect(second).toHaveBeenCalledWith([waiting], NO_CHANGE));
+    expect(first).toHaveBeenCalledWith([waiting], NO_CHANGE);
 
     stopFirst();
     hostPort.postMessage({ v: 1, kind: "event", event: "sessions.pendingInput", items: [] });
-    await vi.waitFor(() => expect(second).toHaveBeenLastCalledWith([]));
+    await vi.waitFor(() => expect(second).toHaveBeenLastCalledWith([], NO_CHANGE));
     expect(first).toHaveBeenCalledTimes(1);
   });
 
@@ -1867,12 +1890,12 @@ describe("omnigent SDK pending input", () => {
     const late = vi.fn();
     client.sessions.onPendingInputChange(late);
     hostPort.postMessage({ v: 1, kind: "event", event: "sessions.pendingInput", items: [] });
-    await vi.waitFor(() => expect(late).toHaveBeenCalledWith([]));
+    await vi.waitFor(() => expect(late).toHaveBeenCalledWith([], NO_CHANGE));
     await new Promise((resolve) => {
       setTimeout(resolve, 5);
     });
 
-    expect(late.mock.calls).toEqual([[[]]]);
+    expect(late.mock.calls).toEqual([[[], NO_CHANGE]]);
   });
 
   it("tells onError when the viewer did not allow it", async () => {

@@ -140,8 +140,12 @@ export interface SpaceBridge {
   dispose: () => void;
   /** Tells the frame whether the viewer's space session is being created now. */
   setAgentStarting: (starting: boolean) => void;
-  /** Tells a frame that subscribed which sessions wait for the viewer's answer, when that changed. */
-  setPendingInput: (items: SpacePendingInputItem[]) => void;
+  /**
+   * Tells a frame that subscribed which sessions wait for the viewer's answer, when that changed.
+   * `answeredSessionIds` names the sessions, among those that just left `items`, that the viewer
+   * answered; see `SpacePendingInputEventMessage`.
+   */
+  setPendingInput: (items: SpacePendingInputItem[], answeredSessionIds?: string[]) => void;
   /** Tells the frame that the answer UI `token` names closed. */
   pendingInputClosed: (token: string, answered: boolean) => void;
   /** Tells the frame the app's look changed, when it did. */
@@ -231,6 +235,11 @@ export function toSessionListRequest(params: Record<string, unknown>): SpaceSess
   return params.after === undefined
     ? { limit }
     : { limit, after: requireString(params, "after", 128) };
+}
+
+/** What a frame was last told about pending input, compared to decide whether to tell it again. */
+function pendingInputKey(items: SpacePendingInputItem[], answered: readonly string[]): string {
+  return JSON.stringify([items, answered]);
 }
 
 /** Validates a `sessions.v1.pendingInput` call: `subscribe` keeps the frame told of changes. */
@@ -991,7 +1000,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         if (stillCurrent()) {
           if (subscribe) {
             pendingInputSubscribed = true;
-            pendingInputSent = JSON.stringify(items);
+            pendingInputSent = pendingInputKey(items, []);
           }
           respond({
             v: SPACE_PROTOCOL_VERSION,
@@ -1193,9 +1202,9 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         starting,
       });
     },
-    setPendingInput: (items) => {
+    setPendingInput: (items, answeredSessionIds = []) => {
       if (closed || !pendingInputSubscribed) return;
-      const key = JSON.stringify(items);
+      const key = pendingInputKey(items, answeredSessionIds);
       if (key === pendingInputSent) return;
       pendingInputSent = key;
       port.postMessage({
@@ -1203,6 +1212,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         kind: "event",
         event: "sessions.pendingInput",
         items,
+        answered: answeredSessionIds,
       });
     },
     setConsentPending: (pending) => {

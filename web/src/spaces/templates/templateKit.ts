@@ -849,34 +849,40 @@ export const SPACE_TASK_HELPERS = `
     const supported = !!(sessions && sessions.canList && sessions.onPendingInputChange && sessions.showPendingInput);
     let status = supported ? "off" : "unsupported";
     let waitingIds = new Set();
-    // Recorded per session whenever a live report drops it from waitingIds (independent of render
-    // timing). Each transition sequence number settles at most one task record version so a later
-    // rewrite by the agent clears the Answered label.
-    let transitionSeq = 0;
-    const settledAtSeq = new Map();
-    const taskSettlement = new Map();
+    // The record version each task was last rendered with, and the session it named then. A
+    // rendered version is what the viewer saw before the request was answered.
+    const seenTask = new Map();
+    // The version of each task that was current when its session's answered request ended. A
+    // record rewritten after that (even one the next render has not read yet) is not settled.
+    const settledTask = new Map();
     // Whether Omnigent has reported the viewer's waiting sessions since watching began.
     let reported = false;
     let stop = null;
+    function observe(task) {
+      const sessionId = task.value.session_id;
+      if (typeof sessionId === "string" && sessionId) seenTask.set(task.id, { sessionId, version: task.version });
+      else seenTask.delete(task.id);
+    }
+    // Settled only when the report said the viewer answered the session (not evicted from the
+    // sidebar's loaded rows), and this record version is the one rendered while it waited.
     function isSettled(task) {
       const sessionId = task.value.session_id;
       if (status !== "watching" || !reported || typeof sessionId !== "string" || !sessionId) return false;
       if (waitingIds.has(sessionId)) return false;
-      const seq = settledAtSeq.get(sessionId);
-      if (!seq) return false;
-      const recorded = taskSettlement.get(task.id);
-      if (recorded && recorded.sessionId === sessionId && recorded.settledSeq === seq) {
-        return recorded.version === task.version;
-      }
-      taskSettlement.set(task.id, { sessionId, version: task.version, settledSeq: seq });
-      return true;
+      if (["done", "skipped"].includes(task.value.status)) return false;
+      const recorded = settledTask.get(task.id);
+      return !!recorded && recorded.sessionId === sessionId && recorded.version === task.version;
     }
     return {
       get status() { return status; },
       waits: (sessionId) => waitingIds.has(sessionId),
-      settled: isSettled,
+      settled(task) {
+        observe(task);
+        return isSettled(task);
+      },
       // Prefer live waiting; otherwise use the record unless this task version was settled.
       taskWaits(task, recordWaits) {
+        observe(task);
         const sessionId = task.value.session_id;
         if (["done", "skipped"].includes(task.value.status)) return false;
         if (status !== "watching" || !reported || typeof sessionId !== "string" || !sessionId) return recordWaits;
@@ -889,12 +895,20 @@ export const SPACE_TASK_HELPERS = `
         status = "watching";
         reported = false;
         scheduleRender();
-        stop = sessions.onPendingInputChange((items) => {
+        stop = sessions.onPendingInputChange((items, change) => {
           const prev = waitingIds;
           waitingIds = new Set((items || []).map((item) => item && item.sessionId).filter((id) => typeof id === "string"));
-          for (const id of waitingIds) settledAtSeq.delete(id);
+          const answered = new Set(change && Array.isArray(change.answeredSessionIds) ? change.answeredSessionIds : []);
+          for (const [taskId, recorded] of settledTask) {
+            if (waitingIds.has(recorded.sessionId)) settledTask.delete(taskId);
+          }
+          // Only a confirmed answer settles. A session that left the report for another reason
+          // (evicted from the loaded rows) keeps each task on its record.
           for (const id of prev) {
-            if (!waitingIds.has(id)) settledAtSeq.set(id, ++transitionSeq);
+            if (waitingIds.has(id) || !answered.has(id)) continue;
+            for (const [taskId, seen] of seenTask) {
+              if (seen.sessionId === id) settledTask.set(taskId, { sessionId: id, version: seen.version });
+            }
           }
           reported = true;
           scheduleRender();

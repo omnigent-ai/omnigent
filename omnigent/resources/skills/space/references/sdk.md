@@ -128,7 +128,10 @@ export interface OmnigentSessions {
   ) => Promise<OmnigentSessionListPage>;
   pendingInput: (options?: OmnigentCallOptions) => Promise<{ items: OmnigentPendingInput[] }>;
   onPendingInputChange: (
-    listener: (items: readonly OmnigentPendingInput[]) => void,
+    listener: (
+      items: readonly OmnigentPendingInput[],
+      change: { readonly answeredSessionIds: readonly string[] },
+    ) => void,
     onError?: (error: OmnigentError) => void,
   ) => () => void;
   showPendingInput: (
@@ -353,7 +356,9 @@ export type SpaceWireErrorCode = SpaceErrorCode | (string & Record<never, never>
   reason shown.
 - **Sessions.** `client.sessions` needs the `sessions.read` capability: `canList` is false without it, and calls
   then fail with `UNSUPPORTED`. The first call asks the viewer to allow it. `onPendingInputChange` reports a failed
-  start through its `onError`; nothing retries it, so call it again to retry. Use `pendingInputChip(sessionId, options)`
+  start through its `onError`; nothing retries it, so call it again to retry. Its listener's second argument,
+  `change.answeredSessionIds`, names the sessions the viewer answered since the last report; a session that only
+  left the loaded window is not among them. Use `pendingInputChip(sessionId, options)`
   to render a clickable "Needs approval" / "Needs answer" chip that opens Omnigent's answer popover beside itself,
   rather than hand-rolling static badges.
 - **Navigation.** Each navigation call must follow a click inside the app. `display` is `tab` (the default), `page`

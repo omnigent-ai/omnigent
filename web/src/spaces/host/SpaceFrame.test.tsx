@@ -1108,7 +1108,10 @@ describe("SpaceFrame", () => {
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([
         expect.objectContaining({ token, answered: true }),
       ]);
-      expect(eventsOf("sessions.pendingInput")).toEqual([expect.objectContaining({ items: [] })]);
+      // The sidebar still lists the session with nothing waiting, so the frame hears it was answered.
+      expect(eventsOf("sessions.pendingInput")).toEqual([
+        expect.objectContaining({ items: [], answered: ["sess_1"] }),
+      ]);
     });
 
     it("doesn't call a session answered when it only left the loaded rows", async () => {
@@ -1126,6 +1129,9 @@ describe("SpaceFrame", () => {
       await waitFor(() => expect(eventsOf("sessions.pendingInputClosed")).toHaveLength(1));
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([
         expect.objectContaining({ token, answered: false }),
+      ]);
+      expect(eventsOf("sessions.pendingInput")).toEqual([
+        expect.objectContaining({ items: [], answered: [] }),
       ]);
     });
 

@@ -931,6 +931,8 @@ describe("interaction helpers", () => {
 
 interface TaskRecord {
   id: string;
+  /** The record's version: a rewrite by the agent changes it. */
+  version?: string;
   updatedAt?: string;
   value: {
     title: string;
@@ -945,6 +947,8 @@ interface PendingInput {
   waits: (sessionId: string) => boolean;
   start: () => void;
   answer: (taskId: string, sessionId: string, button: Element) => Promise<void>;
+  settled: (task: TaskRecord) => boolean;
+  taskWaits: (task: TaskRecord, recordWaits: boolean) => boolean;
 }
 const taskKit = new Function(
   `${SPACE_INTERACTION_HELPERS}\n${SPACE_TASK_HELPERS}\nreturn { createTaskCards, createPendingInput, conversationCard, saveTextEntry };`,
@@ -976,7 +980,9 @@ function fakeSessions({ canList = true }: { canList?: boolean } = {}) {
   const fake = {
     starts: 0,
     stopped: 0,
-    listener: null as ((items: { sessionId: string }[]) => void) | null,
+    listener: null as
+      | ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void)
+      | null,
     onError: null as ((error: Error) => void) | null,
     shown: [] as { sessionId: string; anchor: Element }[],
     show: (): Promise<{ answered: boolean }> => Promise.resolve({ answered: true }),
@@ -986,7 +992,7 @@ function fakeSessions({ canList = true }: { canList?: boolean } = {}) {
     sessions: {
       canList,
       onPendingInputChange: (
-        listener: (items: { sessionId: string }[]) => void,
+        listener: (items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void,
         onError: (error: Error) => void,
       ) => {
         fake.starts += 1;
@@ -1027,7 +1033,7 @@ function taskCardsFor(
     errLine: () => null,
     getTasks: () => [...tasks],
     getRelated: () => null,
-    waiting: (task: TaskRecord) => needs.includes(task.value.status),
+    waiting: (task: TaskRecord) => pending.taskWaits(task, needs.includes(task.value.status)),
     rel: () => "now",
     openSessionBtn: (sessionId: string) =>
       sessionId ? node("button", { type: "button" }, "Open session") : null,
@@ -1485,69 +1491,106 @@ describe("latest action", () => {
   });
 });
 
-describe("createPendingInput", () => {
-  const createPendingInput = new Function(
-    `${SPACE_TASK_HELPERS}; return createPendingInput;`,
-  )() as (
-    client: unknown,
-    errs: Map<string, unknown>,
-    scheduleRender: () => void,
-    msg: (e: unknown) => string,
-  ) => {
-    status: string;
-    waits: (sessionId: string) => boolean;
-    settled: (task: { id: string; version: string; value: Record<string, unknown> }) => boolean;
-    taskWaits: (
-      task: { id: string; version: string; value: Record<string, unknown> },
-      recordWaits: boolean,
-    ) => boolean;
-    start: () => void;
-  };
-
-  it("preserves a waiting -> cleared transition delivered before any render, and clears on record rewrite or restart", () => {
-    let onItems: ((items: { sessionId: string }[]) => void) | null = null;
-    let onError: ((error: unknown) => void) | null = null;
-    const pending = createPendingInput(
-      {
-        sessions: {
-          canList: true,
-          onPendingInputChange: (
-            listener: (items: { sessionId: string }[]) => void,
-            errListener: (error: unknown) => void,
-          ) => {
-            onItems = listener;
-            onError = errListener;
-            return () => {
-              onItems = null;
-            };
-          },
-          showPendingInput: () => Promise.resolve({ answered: true }),
-        },
-      },
-      new Map(),
-      () => undefined,
-      (e) => String(e),
-    );
-    const taskV1 = { id: "t1", version: "v1", value: { status: "needs_input", session_id: "w1" } };
-
+describe("createPendingInput settlement", () => {
+  const task = (id: string, version: string, status: string, sessionId = "w1"): TaskRecord => ({
+    id,
+    version,
+    value: { title: id, status, session_id: sessionId },
+  });
+  // Omnigent's report: the sessions still waiting, and which of the previous ones were answered.
+  const report = (
+    sessions: ReturnType<typeof fakeSessions>,
+    waiting: string[],
+    answered: string[] = [],
+  ) =>
+    sessions.listener!(waiting.map((sessionId) => ({ sessionId })), {
+      answeredSessionIds: answered,
+    });
+  const started = () => {
+    const sessions = fakeSessions();
+    const pending = taskKit.createPendingInput(sessions.client, new Map(), () => {}, String);
     pending.start();
-    // Both reports arrive back-to-back before any render reads taskWaits.
-    onItems!([{ sessionId: "w1" }]);
-    onItems!([]);
+    return { sessions, pending };
+  };
+  const answeredLabel = () =>
+    (document.body.textContent ?? "").split("Answered · the agent is continuing").length - 1;
 
+  it("settles a waiting -> answered transition, and clears on record rewrite or restart", () => {
+    const { sessions, pending } = started();
+    const taskV1 = task("t1", "v1", "needs_input");
+    report(sessions, ["w1"]);
+    // Rendered while it waited; both reports then arrive before the next render reads taskWaits.
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+    report(sessions, [], ["w1"]);
     expect(pending.taskWaits(taskV1, true)).toBe(false);
     expect(pending.settled(taskV1)).toBe(true);
 
     // Rewriting the task record to a new version clears settlement.
-    const taskV2 = { id: "t1", version: "v2", value: { status: "needs_input", session_id: "w1" } };
+    const taskV2 = task("t1", "v2", "needs_input");
     expect(pending.settled(taskV2)).toBe(false);
     expect(pending.taskWaits(taskV2, true)).toBe(true);
 
     // Permission failure + watch restart before the next report keeps the task record fallback.
-    onError!(new Error("denied"));
+    sessions.onError!(new Error("denied"));
     expect(pending.status).toBe("denied");
     pending.start();
     expect(pending.settled(taskV1)).toBe(false);
     expect(pending.taskWaits(taskV1, true)).toBe(true);
+  });
+
+  it("does not settle a record rewritten before the first read after the clear", () => {
+    const { sessions, pending } = started();
+    report(sessions, ["w1"]);
+    expect(pending.taskWaits(task("t1", "v1", "needs_input"), true)).toBe(true);
+    report(sessions, [], ["w1"]);
+    // The agent rewrites the record before the queued render reads it.
+    const rewritten = task("t1", "v2", "needs_input");
+    expect(pending.settled(rewritten)).toBe(false);
+    expect(pending.taskWaits(rewritten, true)).toBe(true);
+  });
+
+  it("never settles a record version the viewer did not render while its session waited", () => {
+    const { sessions, pending } = started();
+    report(sessions, ["w1"]);
+    // Waiting and answered before any render: the version seen then is unknown.
+    report(sessions, [], ["w1"]);
+    const taskV1 = task("t1", "v1", "needs_input");
+    expect(pending.settled(taskV1)).toBe(false);
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+  });
+
+  it("keeps a task on its record when its waiting session leaves the loaded window unanswered", () => {
+    const { sessions, pending } = started();
+    const taskV1 = task("t1", "v1", "needs_input");
+    report(sessions, ["w1"]);
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+    // Pushed out of the sidebar's loaded rows while its request is still open: not an answer.
+    report(sessions, []);
+    expect(pending.settled(taskV1)).toBe(false);
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+    expect(pending.waits("w1")).toBe(false);
+    document.body.replaceChildren(taskCardsFor([taskV1], pending).tasksCard(null));
+    expect(document.body.textContent).not.toContain("Answered");
+    expect(document.body.textContent).toContain("Needs input ↑");
+  });
+
+  it("never relabels a done or skipped task that shares the answered session", () => {
+    const { sessions, pending } = started();
+    const open = task("t1", "v1", "needs_input");
+    const done = task("t2", "v1", "done");
+    const skipped = task("t3", "v1", "skipped");
+    report(sessions, ["w1"]);
+    for (const item of [open, done, skipped]) {
+      pending.taskWaits(item, item.value.status === "needs_input");
+    }
+    report(sessions, [], ["w1"]);
+    expect(pending.settled(open)).toBe(true);
+    expect(pending.settled(done)).toBe(false);
+    expect(pending.settled(skipped)).toBe(false);
+    expect(pending.taskWaits(done, false)).toBe(false);
+    document.body.replaceChildren(taskCardsFor([open, done, skipped], pending).tasksCard(null));
+    expect(answeredLabel()).toBe(1);
+    expect(document.body.textContent).toContain("done");
+    expect(document.body.textContent).toContain("skipped");
   });
 });

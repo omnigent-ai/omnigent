@@ -1187,7 +1187,33 @@ describe("startSpaceBridge", () => {
       bridge.setPendingInput([]);
       bridge.setPendingInput([]);
       expect(events(port, "sessions.pendingInput")).toEqual([
-        { v: 1, kind: "event", event: "sessions.pendingInput", items: [] },
+        { v: 1, kind: "event", event: "sessions.pendingInput", items: [], answered: [] },
+      ]);
+    });
+
+    it("names the sessions the viewer answered, and tells the frame again when only that changes", async () => {
+      const pendingInput = host();
+      const { port, bridge } = start({ context: READ_CONTEXT, pendingInput });
+      port.fromFrame(request("r1", "sessions.v1.pendingInput", { subscribe: true }));
+      await waitFor(() =>
+        expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { items: [waiting] } }),
+      );
+      // Cleared in the session: the report names it as answered, once.
+      bridge.setPendingInput([], [waiting.sessionId]);
+      bridge.setPendingInput([], [waiting.sessionId]);
+      // Pushed out of the loaded rows without an answer: the report names nothing.
+      bridge.setPendingInput([waiting]);
+      bridge.setPendingInput([]);
+      expect(events(port, "sessions.pendingInput")).toEqual([
+        {
+          v: 1,
+          kind: "event",
+          event: "sessions.pendingInput",
+          items: [],
+          answered: [waiting.sessionId],
+        },
+        { v: 1, kind: "event", event: "sessions.pendingInput", items: [waiting], answered: [] },
+        { v: 1, kind: "event", event: "sessions.pendingInput", items: [], answered: [] },
       ]);
     });
 

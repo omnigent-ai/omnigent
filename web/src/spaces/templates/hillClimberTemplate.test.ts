@@ -184,11 +184,16 @@ function startClimber({
   /** Omnigent's report of the sessions waiting for the viewer, and each Answer it was asked for. */
   const pendingInput = {
     starts: 0,
-    listener: null as ((items: { sessionId: string }[]) => void) | null,
+    listener: null as
+      | ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void)
+      | null,
     onError: null as ((error: Error) => void) | null,
     shown: [] as { sessionId: string; anchor: Element }[],
-    report: (sessionIds: string[]) =>
-      pendingInput.listener?.(sessionIds.map((sessionId) => ({ sessionId }))),
+    report: (sessionIds: string[], answeredSessionIds: string[] = []) =>
+      pendingInput.listener?.(
+        sessionIds.map((sessionId) => ({ sessionId })),
+        { answeredSessionIds },
+      ),
   };
   const client = {
     context: {
@@ -206,7 +211,7 @@ function startClimber({
     sessions: {
       canList: true,
       onPendingInputChange: (
-        listener: (items: { sessionId: string }[]) => void,
+        listener: (items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void,
         onError: (error: Error) => void,
       ) => {
         pendingInput.starts += 1;
@@ -2030,9 +2035,9 @@ describe("hill climber template", () => {
     pendingInput.report(["w1"]);
     await waitFor(() => expect(byId("answer-t1")).not.toBeNull());
 
-    // Answered in the session, or its runner ended: the report drops the session. The agent has
-    // not rewritten the task yet, so the space says so instead of asking again.
-    pendingInput.report([]);
+    // Answered in the session: the report drops the session and names it as answered. The agent
+    // has not rewritten the task yet, so the space says so instead of asking again.
+    pendingInput.report([], ["w1"]);
     await waitFor(() =>
       expect(document.body.textContent).toContain("Answered · the agent is continuing"),
     );
@@ -2058,7 +2063,7 @@ describe("hill climber template", () => {
     await waitFor(() => expect(byId("answer-t1")).not.toBeNull());
     expect(document.body.textContent).toContain("Waiting on you (2)");
     // Answered in the session; the agent has not touched the running record.
-    pendingInput.report([]);
+    pendingInput.report([], ["w1"]);
     await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
     await waitFor(() =>
       expect(document.body.textContent).toContain("Answered · the agent is continuing"),
@@ -2086,7 +2091,7 @@ describe("hill climber template", () => {
     button("Show what to answer")?.click();
     pendingInput.report(["w1"]);
     await waitFor(() => expect(byId("answer-t1")).not.toBeNull());
-    pendingInput.report([]);
+    pendingInput.report([], ["w1"]);
     await waitFor(() =>
       expect(document.body.textContent).toContain("Answered · the agent is continuing"),
     );

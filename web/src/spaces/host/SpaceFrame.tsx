@@ -92,6 +92,7 @@ import type {
   SpaceFrameErrorCategory,
   SpaceInitContext,
   SpaceMethod,
+  SpacePendingInputItem,
   SpaceSessionListRequest,
   SpaceTheme,
 } from "../sdk/spaceProtocol";
@@ -726,9 +727,6 @@ export function SpaceFrame({
     kindsWaitersRef.current = [];
     for (const resolve of waiters) resolve();
   });
-  useEffect(() => {
-    if (pendingInputActive) bridgeRef.current?.setPendingInput(pendingLatestRef.current.items);
-  }, [pendingInputActive, pendingInputKey]);
 
   // Whether a session waits, with answers in flight subtracted or (`confirmed`) by the server's
   // count: `unknown` when the session isn't among the loaded rows (for example, pushed out of the
@@ -763,6 +761,24 @@ export function SpaceFrame({
     (waitingSessionId: string) => sessionState(waitingSessionId) === "waiting",
     [sessionState],
   );
+  // The items last sent to the frame. A session that left them is reported as answered only when
+  // the sidebar still lists it with nothing waiting; `unknown` (no longer in the loaded rows) is
+  // not an answer, so the frame keeps its own record of that task.
+  const sentPendingInputRef = useRef<SpacePendingInputItem[]>([]);
+  useEffect(() => {
+    if (!pendingInputActive) return;
+    const items = pendingLatestRef.current.items;
+    const sent = sentPendingInputRef.current;
+    sentPendingInputRef.current = items;
+    const answered = sent
+      .map((item) => item.sessionId)
+      .filter(
+        (waitingId) =>
+          !items.some((item) => item.sessionId === waitingId) &&
+          sessionState(waitingId) === "answered",
+      );
+    bridgeRef.current?.setPendingInput(items, answered);
+  }, [pendingInputActive, pendingInputKey, sessionState]);
 
   const readPendingInput = useCallback(
     async (signal: AbortSignal) => {

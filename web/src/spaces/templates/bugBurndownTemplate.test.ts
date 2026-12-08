@@ -94,10 +94,15 @@ function startPage({
   const requestOptions: ({ idempotencyKey?: string } | undefined)[] = [];
   /** Omnigent's report of the sessions waiting for the viewer, and each Answer it was asked for. */
   const pendingInput = {
-    listener: null as ((items: { sessionId: string }[]) => void) | null,
+    listener: null as
+      | ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void)
+      | null,
     shown: [] as { sessionId: string; anchor: Element }[],
-    report: (sessionIds: string[]) =>
-      pendingInput.listener?.(sessionIds.map((sessionId) => ({ sessionId }))),
+    report: (sessionIds: string[], answeredSessionIds: string[] = []) =>
+      pendingInput.listener?.(
+        sessionIds.map((sessionId) => ({ sessionId })),
+        { answeredSessionIds },
+      ),
   };
   const client = {
     context: { app: { id: "app1" }, viewer: { displayName: "Example viewer" }, preview },
@@ -107,7 +112,9 @@ function startPage({
     navigation: { openSession: () => Promise.resolve() },
     sessions: {
       canList: true,
-      onPendingInputChange: (listener: (items: { sessionId: string }[]) => void) => {
+      onPendingInputChange: (
+        listener: (items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void,
+      ) => {
         pendingInput.listener = listener;
         return () => undefined;
       },
@@ -977,7 +984,7 @@ describe("bug burndown page", () => {
     page.pendingInput.report(["w1"]);
     await waitFor(() => expect(document.getElementById("answer-t1")).not.toBeNull());
     // Answered in the session. The task record still says needs_input until the agent rewrites it.
-    page.pendingInput.report([]);
+    page.pendingInput.report([], ["w1"]);
     await waitFor(() =>
       expect(document.body.textContent).toContain("Answered · the agent is continuing"),
     );
