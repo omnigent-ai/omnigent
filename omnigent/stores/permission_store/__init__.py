@@ -313,6 +313,10 @@ class PermissionStore(ABC):
         """Read the target account and generation before an operation on another user."""
         ...
 
+    def validate_account_authority(self, user_id: str | None) -> None:
+        """Reject a revoked captured account before returning a retained operation."""
+        raise NotImplementedError("This store cannot validate captured account authority")
+
     def deleted_accounts(self, user_ids: Sequence[str]) -> set[str]:  # noqa: ARG002
         """Return those of *user_ids* that name a deleted account, read in one batch.
 

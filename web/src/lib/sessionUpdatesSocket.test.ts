@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as capabilities from "./capabilities";
 import {
   HIDDEN_RECONNECT_JITTER_MS,
   HIDDEN_RECONNECT_MS,
@@ -68,8 +69,13 @@ function latestWs(): FakeWebSocket {
 }
 
 describe("sessionUpdatesSocket heartbeat watchdog", () => {
-  beforeEach(() => {
+  beforeEach(async () => {
     vi.useFakeTimers();
+    vi.stubGlobal(
+      "fetch",
+      async () => new Response(JSON.stringify({ ticket_activity_push: true })),
+    );
+    await capabilities.resolveServerInfo();
     FakeWebSocket.instances = [];
     vi.stubGlobal("WebSocket", FakeWebSocket as unknown as typeof WebSocket);
   });
@@ -78,14 +84,44 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
     // Tear down the shared singleton's connection + timers so cases don't leak
     // into each other, then restore real timers/globals.
     sessionUpdatesSocket.stop();
+    vi.restoreAllMocks();
     vi.clearAllTimers();
     vi.unstubAllGlobals();
     vi.unstubAllEnvs();
     vi.useRealTimers();
   });
 
+  // The transport boundary catches flag leaks and accidental reuse of the session endpoint.
+  it.each([false, true])("opens the Factory socket only when available: %s", async (enabled) => {
+    vi.resetModules();
+    vi.stubGlobal(
+      "fetch",
+      async () =>
+        new Response(
+          JSON.stringify({
+            features: { factory: enabled },
+            ticket_activity_push: enabled,
+          }),
+        ),
+    );
+    const { resolveServerInfo } = await import("./capabilities");
+    const { SessionUpdatesSocket: Transport } = await import("./sessionUpdatesSocket");
+    await resolveServerInfo();
+    const socket = new Transport("/v1/factory/updates");
+    socket.start();
+    expect(FakeWebSocket.instances).toHaveLength(enabled ? 1 : 0);
+    if (enabled) expect(new URL(latestWs().url).pathname).toBe("/v1/factory/updates");
+    socket.stop();
+    const sessions = new Transport();
+    sessions.setWatchedTickets([{ project_id: "project", ticket_id: "ticket" }]);
+    sessions.start();
+    latestWs().open();
+    expect(latestWs().sent.at(-1)).toEqual({ type: "watch", session_ids: [] });
+    sessions.stop();
+  });
+
   it("sends atomic session and ticket changes once and re-acknowledges ticket-only force", () => {
-    const socket = new SessionUpdatesSocket();
+    const socket = new SessionUpdatesSocket("/v1/factory/updates");
     socket.start();
     const ws = latestWs();
     ws.open();
@@ -102,7 +138,7 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
   });
 
   it("retains ticket watches on sidebar changes and reconnect, and explicitly clears the last one", () => {
-    const socket = new SessionUpdatesSocket();
+    const socket = new SessionUpdatesSocket("/v1/factory/updates");
     socket.start();
     const first = latestWs();
     first.open();
@@ -148,6 +184,65 @@ describe("sessionUpdatesSocket heartbeat watchdog", () => {
       vi.advanceTimersByTime(RECONNECT_CEILING_MS);
       expect(latestWs()).not.toBe(first);
       expect(latestWs().url).toBe(first.url);
+    } finally {
+      socket.stop();
+      vi.resetModules();
+    }
+  });
+
+  it("moves an open socket onto the modal host once it resolves", async () => {
+    vi.resetModules();
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    const { resolveModalHost, setSessionHost } = await import("./sessionHost");
+    const { sessionUpdatesSocket: socket } = await import("./sessionUpdatesSocket");
+    try {
+      socket.start();
+      const first = latestWs();
+      const clientKey = new URL(first.url).searchParams.get("omnigent_slice_key");
+      expect(clientKey).toMatch(/^[0-9a-f]{32}$/);
+      first.open();
+      socket.setWatched(["sess_open"]);
+
+      // Unchanged key: no churn.
+      socket.refreshRouting();
+      expect(latestWs()).toBe(first);
+
+      setSessionHost("sess_oss", "host_oss");
+      resolveModalHost(["host_oss"]);
+      socket.refreshRouting();
+      const second = latestWs();
+      expect(second).not.toBe(first);
+      expect(first.closeCount).toBe(1);
+      expect(new URL(second.url).searchParams.get("omnigent_slice_key")).toBe("host_oss");
+      second.open();
+      expect(second.sent.at(-1)).toEqual({ type: "watch", session_ids: ["sess_open"] });
+    } finally {
+      socket.stop();
+      vi.resetModules();
+    }
+  });
+
+  it("replaces a socket that is still connecting when the modal host resolves", async () => {
+    vi.resetModules();
+    vi.stubEnv("VITE_OMNIGENT_HOST_ROUTING", "true");
+    const { resolveModalHost, setSessionHost } = await import("./sessionHost");
+    const { sessionUpdatesSocket: socket } = await import("./sessionUpdatesSocket");
+    try {
+      socket.start();
+      const first = latestWs();
+      socket.setWatched(["sess_open"]);
+
+      setSessionHost("sess_oss", "host_oss");
+      resolveModalHost(["host_oss"]);
+      socket.refreshRouting();
+      const second = latestWs();
+      expect(second).not.toBe(first);
+      expect(first.closeCount).toBe(1);
+      first.open();
+      expect(first.sent).toEqual([]);
+      second.open();
+      expect(second.sent.at(-1)).toEqual({ type: "watch", session_ids: ["sess_open"] });
+      expect(second.closeCount).toBe(0);
     } finally {
       socket.stop();
       vi.resetModules();

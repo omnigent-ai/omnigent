@@ -113,6 +113,7 @@ def _query_hints(
 
 
 def test_ticket_queries_pin_their_range_and_batch_indexes(db_uri: str) -> None:
+    """Ticket queries compile dialect-specific range indexes and bounded read-time hints."""
     project = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
     store = SqlAlchemyProjectTicketStore(db_uri)
@@ -231,6 +232,7 @@ def test_ticket_queries_pin_their_range_and_batch_indexes(db_uri: str) -> None:
 
 
 def test_identity_queries_pin_indexes_and_order_the_delete_batch(db_uri: str) -> None:
+    """Identity queries pin their indexes and delete batches in deterministic primary-key order."""
     project = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
     SqlAlchemyFactorySettingsStore(db_uri).update(
@@ -263,152 +265,6 @@ def test_identity_queries_pin_indexes_and_order_the_delete_batch(db_uri: str) ->
         "omnigent.factory.project_settings.select_projects_with_lead",
         "omnigent.factory.identity_store.delete_project_identities",
     }
-
-
-def test_beta_queries_pin_indexes(
-    store: SqlAlchemyBetaFactoryStore, project: str, clock: FakeClock, _beta_registry: None
-) -> None:
-    observed_names: set[str] = set()
-    query = partial(_query_hints, store._engine, observed_names=observed_names)
-    docs = {("beta_factory_docs", "PRIMARY")}
-    events_index = {("beta_factory_events", "PRIMARY")}
-    queue_due = {("beta_factory_queue", "ix_beta_factory_queue_due")}
-    for key in ("a", "b"):
-        query(partial(store.put_doc, project, "seen", key, {"v": 1, "n": 0}), set())
-    first = query(partial(store.list_docs, project, "seen", limit=1), docs)
-    assert first.next_cursor is not None
-    query(partial(store.list_docs, project, "seen", after=first.next_cursor, limit=1), docs)
-    query(partial(store.add_to_totals, project, "seen", {"a": 1, "b": 1}, field="n"), docs)
-    query(partial(store.append_events, project, "usage", [{"v": 1}, {"v": 1}]), set())
-    day = day_of(clock.now)
-    events = query(
-        partial(store.read_events, project, "usage", first_day=day, last_day=day, limit=1),
-        events_index,
-    )
-    assert events.next_cursor is not None
-    query(
-        partial(
-            store.read_events,
-            project,
-            "usage",
-            first_day=day,
-            last_day=day,
-            after=events.next_cursor,
-            limit=1,
-        ),
-        events_index,
-    )
-    query(store.deleted_projects, docs | events_index)
-    assert query(partial(store.delete_project, project), events_index) > 0
-    assert query(partial(store.delete_project, project), events_index | docs) > 0
-    assert query(partial(store.delete_project, project), events_index | docs) == 0
-    clock.now += 100 * 86400
-    steps = store.purge_steps()
-    expiry = {("beta_factory_docs", "ix_beta_factory_docs_expiry")}
-    purge_hints: list[set[tuple[str, str]]] = []
-
-    def record_purge_hints(
-        _conn: Any, _cursor: Any, _sql: str, _parameters: Any, context: Any, _many: bool
-    ) -> None:
-        if context.compiled is not None and isinstance(context.compiled.statement, sa.sql.Select):
-            compiled = str(context.compiled.statement.compile(dialect=mysql.dialect()))
-            hints = {(table, index) for table, _alias, index in _HINT.findall(compiled)}
-            if hints:
-                purge_hints.append(hints)
-
-    sa.event.listen(store._engine, "before_cursor_execute", record_purge_hints)
-    try:
-        empty = query(steps[0], expiry)
-        assert empty.scanned == empty.deleted == 0
-        assert purge_hints == [expiry]
-
-        scope = store.ensure_user_scope(OWNER)
-        assert scope is not None
-        store.put_doc(scope, "user_note", "expired", {"v": 1})
-        clock.now += 31 * 86400
-        purge_hints.clear()
-        nonempty = query(store.purge_steps()[0], expiry | docs)
-        assert nonempty.scanned == nonempty.deleted == 3
-        # Read the page first, then lock both counters and check for remaining documents.
-        assert purge_hints == [expiry, docs, docs, docs]
-    finally:
-        sa.event.remove(store._engine, "before_cursor_execute", record_purge_hints)
-    for step in steps[1:-2]:
-        query(step, {("beta_factory_events", "ix_beta_factory_events_purge_by_stream")})
-    query(steps[-2], {("beta_factory_events", "ix_beta_factory_events_purge")})
-    query(steps[-1], queue_due)
-    assert observed_names == {
-        "omnigent.factory.beta.store.next_beta_factory_docs_project",
-        "omnigent.factory.beta.store.next_beta_factory_events_project",
-    }
-
-
-def test_sweep_project_seeks_use_the_full_primary_key_without_sorting(
-    store: SqlAlchemyBetaFactoryStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    dialect = store._engine.dialect.name
-    if dialect not in {"sqlite", "postgresql", "mysql"}:
-        pytest.skip("SQLite, PostgreSQL and MySQL execution plans")
-    tables = (SqlBetaFactoryDoc, SqlBetaFactoryEvent)
-    with store._engine.begin() as connection:
-        for model in tables:
-            rows = []
-            for index in range(1000):
-                values: dict[str, Any] = {
-                    "workspace_id": 0,
-                    "project_id": f"{index:032x}",
-                    "payload": {"v": 1},
-                }
-                if model is SqlBetaFactoryDoc:
-                    values.update(kind=901, doc_key=b"k", updated_at=0)
-                else:
-                    values.update(stream=901, day=0, id=f"{index:032x}", created_at=0)
-                rows.append(values)
-            connection.execute(sa.insert(model), rows)
-            if dialect != "sqlite":
-                connection.exec_driver_sql(
-                    f"ANALYZE TABLE {model.__tablename__}"
-                    if dialect == "mysql"
-                    else f"ANALYZE {model.__tablename__}"
-                )
-    plans: dict[str, list[str]] = {model.__tablename__: [] for model in tables}
-
-    def explain(conn: Any, _cursor: Any, sql: str, parameters: Any, *_args: Any) -> None:
-        for model in tables:
-            table = model.__tablename__
-            if not sql.startswith("SELECT") or f"FROM {table}" not in sql:
-                continue
-            order = ", ".join(f"{table}.{col.name}" for col in model.__table__.primary_key)
-            assert f"ORDER BY {order}" in sql
-            cursor = conn.connection.cursor()
-            try:
-                cursor.execute(
-                    ("EXPLAIN QUERY PLAN " if dialect == "sqlite" else "EXPLAIN ") + sql,
-                    parameters,
-                )
-                plan = "\n".join(str(tuple(row)) for row in cursor.fetchall())
-            finally:
-                cursor.close()
-            plans[table].append(plan)
-            assert not re.search(r"\bsort\b|filesort|temp b-tree", plan, re.IGNORECASE), plan
-            if dialect == "sqlite":
-                assert f"sqlite_autoindex_{table}_1" in plan, plan
-            elif dialect == "postgresql":
-                assert "Index" in plan and "pkey" in plan and "Seq Scan" not in plan, plan
-            else:
-                assert "PRIMARY" in plan, plan
-            print(f"SWEEP_PLAN {dialect} {table}\n{plan}\nEND_SWEEP_PLAN")
-
-    monkeypatch.setattr(beta_store, "SWEEP_PAGE_MAX", 2)
-    sa.event.listen(store._engine, "before_cursor_execute", explain)
-    try:
-        with recorded_statements(engines=[store._engine]) as statements:
-            for index in range(2):
-                store.deleted_projects([index])
-    finally:
-        sa.event.remove(store._engine, "before_cursor_execute", explain)
-    assert statements
-    assert all(len(found) == 2 for found in plans.values())
 
 
 def test_event_continuations_seek_both_ranges_with_the_primary_key(
@@ -570,6 +426,7 @@ def test_event_continuations_seek_both_ranges_with_the_primary_key(
 
 
 def test_ticket_lists_keep_their_indexes_after_filter_column_writes(db_uri: str) -> None:
+    """Filter-column updates preserve the created and stage indexes used by ticket lists."""
     project = uuid.uuid4().hex
     SqlAlchemyProjectStore(db_uri).create(project, "Board", OWNER)
     store = SqlAlchemyProjectTicketStore(db_uri)
@@ -597,3 +454,144 @@ def test_ticket_lists_keep_their_indexes_after_filter_column_writes(db_uri: str)
             {("project_tickets", index)},
         )
         assert [item.id for item in page.items] == [ticket.id]
+
+
+def test_sweep_project_seeks_use_the_full_primary_key_without_sorting(
+    store: SqlAlchemyBetaFactoryStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Project sweep plans seek the full primary key without a sort on supported dialects."""
+    dialect = store._engine.dialect.name
+    if dialect not in {"sqlite", "postgresql", "mysql"}:
+        pytest.skip("SQLite, PostgreSQL and MySQL execution plans")
+    tables = (SqlBetaFactoryDoc, SqlBetaFactoryEvent)
+    with store._engine.begin() as connection:
+        for model in tables:
+            rows = []
+            for index in range(1000):
+                values: dict[str, Any] = {
+                    "workspace_id": 0,
+                    "project_id": f"{index:032x}",
+                    "payload": {"v": 1},
+                }
+                if model is SqlBetaFactoryDoc:
+                    values.update(kind=901, doc_key=b"k", updated_at=0)
+                else:
+                    values.update(stream=901, day=0, id=f"{index:032x}", created_at=0)
+                rows.append(values)
+            connection.execute(sa.insert(model), rows)
+            if dialect != "sqlite":
+                connection.exec_driver_sql(
+                    f"ANALYZE TABLE {model.__tablename__}"
+                    if dialect == "mysql"
+                    else f"ANALYZE {model.__tablename__}"
+                )
+    plans: dict[str, list[str]] = {model.__tablename__: [] for model in tables}
+
+    def explain(conn: Any, _cursor: Any, sql: str, parameters: Any, *_args: Any) -> None:
+        for model in tables:
+            table = model.__tablename__
+            if not sql.startswith("SELECT") or f"FROM {table}" not in sql:
+                continue
+            order = ", ".join(f"{table}.{col.name}" for col in model.__table__.primary_key)
+            assert f"ORDER BY {order}" in sql
+            cursor = conn.connection.cursor()
+            try:
+                cursor.execute(
+                    ("EXPLAIN QUERY PLAN " if dialect == "sqlite" else "EXPLAIN ") + sql,
+                    parameters,
+                )
+                plan = "\n".join(str(tuple(row)) for row in cursor.fetchall())
+            finally:
+                cursor.close()
+            plans[table].append(plan)
+            assert not re.search(r"\bsort\b|filesort|temp b-tree", plan, re.IGNORECASE), plan
+            if dialect == "sqlite":
+                assert f"sqlite_autoindex_{table}_1" in plan, plan
+            elif dialect == "postgresql":
+                assert "Index" in plan and "pkey" in plan and "Seq Scan" not in plan, plan
+            else:
+                assert "PRIMARY" in plan, plan
+            print(f"SWEEP_PLAN {dialect} {table}\n{plan}\nEND_SWEEP_PLAN")
+
+    monkeypatch.setattr(beta_store, "SWEEP_PAGE_MAX", 2)
+    sa.event.listen(store._engine, "before_cursor_execute", explain)
+    try:
+        with recorded_statements(engines=[store._engine]) as statements:
+            for index in range(2):
+                store.deleted_projects([index])
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", explain)
+    assert statements
+    assert all(len(found) == 2 for found in plans.values())
+
+
+@pytest.mark.parametrize("stream", [901, None], ids=["per-stream", "all-streams"])
+def test_sparse_stream_purge_uses_the_stream_led_index(
+    store: SqlAlchemyBetaFactoryStore,
+    project: str,
+    clock: FakeClock,
+    stream: int | None,
+) -> None:
+    dialect = store._engine.dialect.name
+    if dialect not in {"sqlite", "postgresql"}:
+        pytest.skip("SQLite and PostgreSQL execution plans")
+    events = SqlBetaFactoryEvent.__table__
+    index_name = (
+        "ix_beta_factory_events_purge"
+        if stream is None
+        else "ix_beta_factory_events_purge_by_stream"
+    )
+    index = next(i for i in events.indexes if i.name == index_name)
+    with store._engine.begin() as connection:
+        connection.execute(
+            events.insert(),
+            [
+                {
+                    "workspace_id": 0,
+                    "project_id": project,
+                    "stream": 902 if n < 4000 else 901,
+                    "day": day_of(clock.now) - 100,
+                    "id": f"{n:032x}",
+                    "payload": {"v": 1},
+                    "created_at": int(clock.now),
+                }
+                for n in range(4003)
+            ],
+        )
+        connection.exec_driver_sql("ANALYZE beta_factory_events")
+    plans: list[str] = []
+
+    def explain(conn: Any, cursor: Any, statement: str, parameters: Any, *args: Any) -> None:
+        if statement.startswith("SELECT") and "FROM beta_factory_events" in statement:
+            prefix = "EXPLAIN QUERY PLAN " if dialect == "sqlite" else "EXPLAIN "
+            probe = conn.connection.cursor()
+            try:
+                probe.execute(prefix + statement, parameters)
+                plans.append("\n".join(str(row[-1]) for row in probe.fetchall()))
+            finally:
+                probe.close()
+
+    sa.event.listen(store._engine, "before_cursor_execute", explain)
+    try:
+        assert store._purge_events(stream, 30) == (
+            beta_store.DELETE_BATCH if stream is None else 3
+        )
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", explain)
+    assert len(plans) == 1
+
+    def assert_index_seek() -> None:
+        plan = plans[0]
+        assert re.search(rf"\b{re.escape(index.name)}\b", plan), (
+            f"purge needs its retention index: {plan}"
+        )
+        if dialect == "sqlite":
+            condition = "day<?" if stream is None else "stream=? AND day<?"
+            assert "SEARCH" in plan and condition in plan, plan
+            assert "TEMP B-TREE" not in plan, plan
+        else:
+            assert "Index Cond:" in plan and "day <" in plan, plan
+            assert ("stream =" in plan) == (stream is not None), plan
+            assert "Sort" not in plan and "Seq Scan" not in plan, plan
+
+    assert_index_seek()

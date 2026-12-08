@@ -1681,6 +1681,113 @@ def test_manual_attach_and_exclusion(tracked: str, monkeypatch: pytest.MonkeyPat
     assert url not in {entry.url for entry in SessionPrRegistry("session").list()}
 
 
+def test_an_association_attach_makes_only_the_access_check(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The check's one read also carries the title and state, which the reply and cache keep."""
+    url = B.replace("42", "99")
+    calls: list[list[str]] = []
+
+    def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
+        calls.append(args)
+        answer = {"number": 99, "url": url, "title": " Faster links ", "state": "OPEN"}
+        return 0, json.dumps(answer), ""
+
+    monkeypatch.setattr(github, "_gh", gh)
+    reply = pr_resource.update_session_pr(tracked, "session", url, "attach", reply="association")
+    assert calls == [
+        [
+            "pr",
+            "view",
+            "99",
+            "-R",
+            "github.com/example/two",
+            "--json",
+            "number,url,title,state,isDraft",
+        ]
+    ]
+    assert reply["reply"] == "association"
+    assert reply["selected_pr_url"] == url
+    assert "pr" not in reply
+    listed = {entry["url"]: entry for entry in reply["prs"]}
+    assert set(listed) == {A, B, url}
+    assert (listed[url]["title"], listed[url]["state"], listed[url]["is_draft"]) == (
+        "Faster links",
+        "OPEN",
+        False,
+    )
+    # The panel's next read takes the title from the cache rather than asking gh again.
+    cached = {entry.url: entry for entry in SessionPrRegistry("session").list()}[url]
+    assert cached.title == "Faster links"
+    assert cached.title_checked_at > 0
+
+
+def test_an_association_attach_still_refuses_a_pr_the_host_cannot_read(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    url = B.replace("42", "99")
+    monkeypatch.setattr(github, "_gh", lambda *_args, **_kwargs: (1, "", "Not Found"))
+    with pytest.raises(ValueError, match="Cannot access this pull request"):
+        pr_resource.update_session_pr(tracked, "session", url, "attach", reply="association")
+    assert url not in {entry.url for entry in SessionPrRegistry("session").list()}
+
+
+def test_an_association_remove_never_calls_the_provider(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        github, "_gh", lambda *args, **_kwargs: pytest.fail(f"unexpected gh call {args}")
+    )
+    monkeypatch.setattr(github, "_git", lambda *args, **_kwargs: pytest.fail("unexpected git"))
+    reply = pr_resource.update_session_pr(tracked, "session", A, "remove", reply="association")
+    assert reply["reply"] == "association"
+    assert "selected_pr_url" not in reply
+    assert [entry["url"] for entry in reply["prs"]] == [B]
+    assert [entry.url for entry in SessionPrRegistry("session").list()] == [B]
+
+
+def test_an_unknown_reply_reads_the_whole_panel(
+    tracked: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Only the one known value narrows the answer, so a typo can't skip a read silently."""
+    reads: list[str | None] = []
+    monkeypatch.setattr(
+        pr_resource,
+        "pr_info",
+        lambda _root, *, session_id=None, pr_url=None: reads.append(pr_url) or {"prs": []},
+    )
+    pr_resource.update_session_pr(tracked, "session", A, "remove", reply="associations")
+    assert reads == [None]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reply", ["association", None])
+async def test_the_runner_route_passes_the_reply_choice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, reply: str | None
+) -> None:
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    received: list[str | None] = []
+
+    def update(_root: str, *, session_id: str, url: str, action: str, reply: str | None):
+        received.append(reply)
+        return {"prs": [], "session": session_id, "url": url, "action": action}
+
+    monkeypatch.setattr(pr_resource, "update_session_pr", update)
+    app = create_runner_app(
+        runner_workspace=tmp_path,
+        server_client=NullServerClient(),  # type: ignore[arg-type]
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://runner"
+    ) as client:
+        response = await client.post(
+            "/v1/sessions/session/resources/github/prs",
+            json={"url": A, "action": "remove", **({"reply": reply} if reply else {})},
+        )
+    assert response.status_code == 200, response.text
+    assert received == [reply]
+
+
 def test_default_selection_matches_metadata_and_all_pages(
     tracked: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:

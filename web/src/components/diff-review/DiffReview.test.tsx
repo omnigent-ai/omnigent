@@ -38,6 +38,7 @@ import {
   resetUnsavedOwnedFilesOnly,
   writeOwnedFilesOnly,
 } from "./ownedFilesPreference";
+import { resetRememberedReviewFilters, ReviewFilterMemoryScope } from "./reviewFilterMemory";
 import { computeFileDiff } from "./fileDiffComputation";
 import type { ReviewRevealTarget, ReviewScrollAnchor } from "./reviewNavigation";
 import type { DiffReviewContent } from "./reviewItems";
@@ -48,6 +49,10 @@ import { chooseSettingValue, expectSetting, settingIn } from "@/test/paletteComm
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { findTreeRow, treeRowPaths } from "@/test/fileTree";
 import type { DiffReviewToolbarProps } from "./DiffReviewToolbar";
+
+// Pull Requests v2: off unless a case turns it on.
+const pullRequestsV2 = vi.hoisted(() => ({ on: false }));
+vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => pullRequestsV2.on }));
 
 const device = vi.hoisted(() => ({ mobile: false }));
 // A rich diff choice shows after its click; a test can hold that until it releases it.
@@ -213,6 +218,7 @@ const lineScrolls = () => codeView.scrolls.filter((target) => target.type === "l
 
 // Every case starts from the same state, whatever order the cases run in.
 afterEach(() => {
+  pullRequestsV2.on = false;
   codeView.scrolls = [];
   codeView.commits = [];
   codeView.items = [];
@@ -226,6 +232,7 @@ afterEach(() => {
   vi.unstubAllGlobals();
   // Tree widths, viewed files and rich choices persist; a case's choices aren't the next one's.
   window.localStorage.clear();
+  resetRememberedReviewFilters();
   resetRememberedPaneWidthForTesting(CHANGES_REVIEW_TREE_WIDTH);
   resetRememberedPaneWidthForTesting(PULL_REQUEST_REVIEW_TREE_WIDTH);
 });
@@ -490,6 +497,87 @@ describe("DiffReview toolbar", () => {
     resize(900);
     expect(within(toolbar).queryByRole("button", { name: "More view options" })).toBeNull();
     expect(within(toolbar).getByRole("button", { name: "Diff options" })).toBeInTheDocument();
+  });
+
+  it("gathers the filters and view controls into Diff options while narrow with Pull Requests v2", () => {
+    pullRequestsV2.on = true;
+    const resize = installResizableWidth(300);
+    const onWrapLinesChange = vi.fn();
+    const narrowReview = (wrapLines: boolean) => (
+      <DiffReview
+        {...props(ready, {
+          wrapLines,
+          onWrapLinesChange,
+          onIgnoreWhitespaceChange: () => undefined,
+        })}
+      />
+    );
+    const view = render(narrowReview(false));
+    const toolbar = screen.getByRole("toolbar", { name: "Diff review" });
+    // The gathered controls leave the toolbar, and no other menu stands in for them.
+    for (const name of ["Filter changed files", "Hide whitespace changes", "More view options"]) {
+      expect(within(toolbar).queryByRole("button", { name })).toBeNull();
+    }
+    let menu = openDiffOptions(toolbar);
+    expect(
+      within(menu)
+        .getAllByRole("menuitem")
+        .map((item) => item.textContent),
+    ).toEqual(["Hide whitespace changes", "Collapse all files"]);
+    // The filters come first, with their test file choices standing in for the cycling toggle.
+    expect(
+      within(menu)
+        .getAllByRole("menuitemradio")
+        .map((item) => item.textContent),
+    ).toEqual([
+      "Show all files",
+      "Skip test files",
+      "Show only test files",
+      "By path",
+      "By size, largest first",
+    ]);
+    // A toggle keeps the menu open and shows the setting's new action.
+    fireEvent.click(within(menu).getByRole("menuitem", { name: "Hide whitespace changes" }));
+    menu = screen.getByRole("menu", { name: "Diff options" });
+    fireEvent.click(within(menu).getByRole("menuitemcheckbox", { name: "Wrap long lines" }));
+    expect(onWrapLinesChange).toHaveBeenCalledWith(true);
+    // Wrapping alone lights Diff options, as the gathered filters and toggles do.
+    const options = () => within(toolbar).getByRole("button", { name: "Diff options" });
+    expect(options()).toHaveAttribute("data-state", "off");
+    view.rerender(narrowReview(true));
+    expect(options()).toHaveAttribute("data-state", "on");
+
+    // A wide toolbar's Diff options holds only sorting and wrapping, and stays unlit.
+    resize(900);
+    expect(within(toolbar).getByRole("button", { name: "Filter changed files" })).toBeVisible();
+    expect(options()).toHaveAttribute("data-state", "off");
+  });
+
+  it("filters a narrow review from Diff options, which ⌘K's filter command opens", async () => {
+    pullRequestsV2.on = true;
+    installResizableWidth(300);
+    render(
+      <DiffReview
+        {...props(ready, {
+          files: [reviewFile("src/a.ts", "modified"), reviewFile("src/a.test.ts", "modified")],
+        })}
+      />,
+    );
+    const toolbar = screen.getByRole("toolbar", { name: "Diff review" });
+    const options = within(toolbar).getByRole("button", { name: "Diff options" });
+    expect(options).toHaveAttribute("data-state", "off");
+    const commands = Object.values(usePaletteCommandsStore.getState().groups).flatMap(
+      (group) => group.commands,
+    );
+    act(() => commands.find((command) => command.label === "Filter changed files")!.run());
+    const onlyTests = await screen.findByRole("menuitemradio", { name: "Show only test files" });
+    fireEvent.click(onlyTests);
+    // The menu stays open to show the choice, as the filter menu does on a wide review.
+    expect(screen.getByRole("menuitemradio", { name: "Show only test files" })).toHaveAttribute(
+      "aria-checked",
+      "true",
+    );
+    expect(options).toHaveAttribute("data-state", "on");
   });
 
   it("sorts the diff by size from its options, as every review then does", () => {
@@ -1380,6 +1468,50 @@ describe("the current file's actions in ⌘K", () => {
     expect(ran).toEqual([FIRST, TEST]);
   });
 
+  describe("filters kept by the review's tab", () => {
+    const TEST = "src/b.test.ts";
+    const listed = () => codeView.props!.items.map((item) => pathFromReviewItemId(item.id));
+    const reviewIn = (tab: string | null, reviewScope: string) => (
+      <ReviewFilterMemoryScope.Provider value={tab}>
+        <DiffReview {...filteredReview([FIRST, TEST])} reviewScope={reviewScope} />
+      </ReviewFilterMemoryScope.Provider>
+    );
+
+    it("shows a review again with the filters it last showed, apart from other reviews", () => {
+      const first = render(reviewIn("tab-1", "pull-request:one"));
+      showTestFiles("Only test files");
+      expect(listed()).toEqual([TEST]);
+
+      // Leaving the review, as for its Overview, and coming back keeps the test files alone.
+      first.unmount();
+      const again = render(reviewIn("tab-1", "pull-request:one"));
+      expect(listed()).toEqual([TEST]);
+
+      // Another review shown in its place starts from its own filters, and keeps the first's.
+      again.rerender(reviewIn("tab-1", "pull-request:two"));
+      expect(listed()).toEqual([FIRST, TEST]);
+      again.rerender(reviewIn("tab-1", "pull-request:one"));
+      expect(listed()).toEqual([TEST]);
+    });
+
+    it("starts the same review unfiltered in another tab", () => {
+      const first = render(reviewIn("tab-1", "pull-request:one"));
+      showTestFiles("Only test files");
+      first.unmount();
+      render(reviewIn("tab-2", "pull-request:one"));
+      expect(listed()).toEqual([FIRST, TEST]);
+    });
+
+    it("keeps nothing outside a tab that remembers filters", () => {
+      const first = render(reviewIn(null, "pull-request:one"));
+      showTestFiles("Only test files");
+      expect(listed()).toEqual([TEST]);
+      first.unmount();
+      render(reviewIn(null, "pull-request:one"));
+      expect(listed()).toEqual([FIRST, TEST]);
+    });
+  });
+
   it("withdraws the file's actions when the filters list no file", () => {
     render(<DiffReview {...filteredReview([FIRST])} />);
     expect(fileCommands()).not.toEqual([]);
@@ -2105,6 +2237,18 @@ describe("DiffReview owned files filter", () => {
     await user.keyboard(" ");
     expect(listed()).toEqual([OWNED]);
     expect(onHeaderClick).not.toHaveBeenCalled();
+  });
+
+  it("returns focus to Diff options when the chip goes in a narrow review with Pull Requests v2", async () => {
+    pullRequestsV2.on = true;
+    installResizableWidth(300);
+    const user = userEvent.setup();
+    render(<DiffReview {...ownedReview()} />);
+    fireEvent.click(badge());
+    expect(listed()).toEqual([OWNED]);
+    await user.click(chipRemove()!);
+    expect(listed()).toEqual([OTHER, OWNED]);
+    expect(screen.getByRole("button", { name: "Diff options" })).toHaveFocus();
   });
 
   it("remembers the choice per review, applying it once ownership arrives", () => {

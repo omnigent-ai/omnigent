@@ -211,6 +211,7 @@ import {
   githubRecovery,
   githubRecoveryCopy,
   type RecoverySurface,
+  NO_REMOTE_COPY,
   unsupportedRemoteRecovery,
 } from "@/lib/codeHostRecovery";
 import { gitProviderCopy, type GitProviderCopy, hostedOnGitHub } from "@/lib/gitProviders";
@@ -391,6 +392,7 @@ import { pullRequestStatusDisplay } from "@/lib/pullRequestStatusDisplay";
 import { PullRequestLifecycleBadge } from "@/shell/PullRequestLifecycleBadge";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { PullRequestReferenceScope } from "@/shell/pullRequestReferences/PullRequestReferenceScope";
+import { usePullRequestPageLinkBehavior } from "@/shell/pullRequestLinks/usePullRequestPageLinkBehavior";
 import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
 import { GITHUB_MARKDOWN_REHYPE_PLUGINS } from "@/lib/githubMarkdownPlugins";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
@@ -561,6 +563,7 @@ export type PullRequestPanelState =
   | { kind: "host-outdated" }
   | { kind: "unavailable" }
   | { kind: "not-a-git-repo" }
+  | { kind: "no-remote" }
   | { kind: "unsupported-remote"; remoteHost: string | undefined }
   | { kind: "no-cli"; cli: string }
   | { kind: "repo-unresolved" }
@@ -628,6 +631,8 @@ export function derivePullRequestPanelState(info: {
   }
   // Git repo present; the provider CLI layers PR/repo metadata on top of it.
   const { auth, repo, pr, branch } = normalizePullRequestInfo(data);
+  // No remote means no repository to resolve, whatever the CLI or sign-in.
+  if (data.reason === "no_remote") return { kind: "no-remote" };
   // A provider can authenticate with a token without installing its CLI.
   if (auth.cli?.available === false && !auth.authenticated) {
     return { kind: "no-cli", cli: auth.cli.name };
@@ -2875,17 +2880,22 @@ function PullRequestDetailsProviders({
   /** What the details already read, which references to those PRs show without a lookup. */
   references: Omit<
     React.ComponentProps<typeof PullRequestReferenceScope>,
-    "pullRequestUrl" | "children"
+    "pullRequestUrl" | "behavior" | "children"
   >;
   children: React.ReactNode;
 }) {
+  const linkBehavior = usePullRequestPageLinkBehavior(references.conversationId);
   return (
     <PullRequestChangesHereContext.Provider value={changesHere}>
       <TooltipProvider delayDuration={0}>
         {/* The accounts this PR's header names, so its pickers don't say them again. */}
         <VisibleMacAccountsProvider>
           <PullRequestAttachmentsProvider {...attachments}>
-            <PullRequestReferenceScope pullRequestUrl={pullRequestUrl} {...references}>
+            <PullRequestReferenceScope
+              pullRequestUrl={pullRequestUrl}
+              behavior={linkBehavior}
+              {...references}
+            >
               <MarkdownCompletionProvider source={completion}>
                 {children}
               </MarkdownCompletionProvider>
@@ -2996,7 +3006,7 @@ export function PullRequestPanelDetails({
   const shownPair = useShownChangesPair(fileReadSession, prUrl, revision, changes, prDiff, {
     keepPrevious: sharedReview,
   });
-  // The new page's Try Again on a failed Changes read asks both reads again.
+  // The new page's Try again on a failed Changes read asks both reads again.
   const retryChanges = useCallback(() => {
     void changes.refetch();
     void prDiff.refetch();
@@ -3765,6 +3775,16 @@ export function PullRequestPanelDetails({
           {emptyStateAction}
         </PullRequestEmptyState>
       );
+    case "no-remote":
+      return (
+        <PullRequestEmptyState
+          icon={GitBranchIcon}
+          title={NO_REMOTE_COPY.title}
+          hint={codeSpans(NO_REMOTE_COPY.hint)}
+        >
+          {emptyStateAction}
+        </PullRequestEmptyState>
+      );
     case "unsupported-remote": {
       const remote = unsupportedRemoteRecovery(panelState.remoteHost);
       if (remote.kind === "named-host-remote") {
@@ -4006,7 +4026,7 @@ export function PullRequestPanelDetails({
         title="Changes Unavailable"
         actions={
           <Button variant="outline" size="sm" onClick={retryChanges}>
-            Try Again
+            Try again
           </Button>
         }
       >
@@ -4234,6 +4254,7 @@ export function PullRequestPanelDetails({
       reviewers: pr.reviewers,
       headRef: pr.head_ref ?? data.branch,
       baseRef: pr.base_ref ?? baseRef,
+      headRepositoryUrl: pr.head_repository_url,
     },
     hostAccount: viewerLogin(data.auth),
     // Changes go through the session the PR reads through, so its host's account is the one used.

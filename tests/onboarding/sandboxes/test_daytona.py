@@ -567,7 +567,9 @@ def test_provision_image_resolution_order(
 def test_provision_outbound_proxy_url_from_server_env(
     fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The server env's proxy URL (credentials included) is forwarded verbatim."""
+    """
+    Daytona receives the upstream URL. Runners inherit the sandbox gateway address.
+    """
     proxy_url = "https://user:pass@proxy.example.com:28431"
     monkeypatch.setenv(OUTBOUND_PROXY_URL_ENV_VAR, proxy_url)
 
@@ -575,6 +577,22 @@ def test_provision_outbound_proxy_url_from_server_env(
 
     [create] = fake_daytona.create_calls
     assert create.params.outbound_proxy_url == proxy_url
+    gateway_url = "http://gateway.example:18080"
+    daytona_proxy_env = {
+        "HTTP_PROXY": gateway_url,
+        "HTTPS_PROXY": gateway_url,
+        "NO_PROXY": "localhost,127.0.0.1,::1",
+    }
+    runner_env = _build_runner_env(
+        {**(create.params.env_vars or {}), **daytona_proxy_env},
+        server_url="https://omnigent.example.com",
+        runner_id="runner_abc",
+        binding_token="tok",
+        workspace="/home/daytona/workspace",
+        parent_pid=42,
+    )
+    assert {name: runner_env.get(name) for name in daytona_proxy_env} == daytona_proxy_env
+    assert proxy_url not in runner_env.values()
 
 
 def test_provision_outbound_proxy_url_empty_string_treated_as_unset(
@@ -587,6 +605,7 @@ def test_provision_outbound_proxy_url_empty_string_treated_as_unset(
 
     [create] = fake_daytona.create_calls
     assert create.params.outbound_proxy_url is None
+    assert create.params.env_vars is None
 
 
 def test_provision_secrets_forwarded_to_create(
@@ -618,15 +637,26 @@ def test_provision_secrets_forwarded_to_create(
     assert {name: opencode_env.get(name) for name in secret_env} == secret_env
 
 
-def test_provision_secrets_keep_configured_runner_passthrough(
-    fake_daytona: _FakeDaytonaState, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("outbound_proxy_url", "secrets"),
+    [
+        ("", {"MY_API_KEY": "my-secret-name"}),
+        ("https://proxy.example", None),
+        ("https://proxy.example", {"MY_API_KEY": "my-secret-name"}),
+    ],
+    ids=["secrets", "outbound-proxy", "both"],
+)
+def test_provision_keeps_configured_runner_passthrough(
+    fake_daytona: _FakeDaytonaState,
+    monkeypatch: pytest.MonkeyPatch,
+    outbound_proxy_url: str,
+    secrets: dict[str, str] | None,
 ) -> None:
     """Passthrough names injected through ``env`` stay first and are not repeated."""
+    monkeypatch.setenv(OUTBOUND_PROXY_URL_ENV_VAR, outbound_proxy_url)
     monkeypatch.setenv("OMNIGENT_RUNNER_ENV_PASSTHROUGH", "MY_API_KEY, HTTP_PROXY")
 
-    DaytonaSandboxLauncher(
-        env=["OMNIGENT_RUNNER_ENV_PASSTHROUGH"], secrets={"MY_API_KEY": "my-secret-name"}
-    ).provision("a")
+    DaytonaSandboxLauncher(env=["OMNIGENT_RUNNER_ENV_PASSTHROUGH"], secrets=secrets).provision("a")
 
     [create] = fake_daytona.create_calls
     assert create.params.env_vars == {

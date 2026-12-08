@@ -16,6 +16,7 @@
  */
 
 import { hostFetch } from "./host";
+import { observeServerResponse } from "./serverRestart";
 import {
   effectiveQuickPickEnabled,
   followedUiFeatureOverride,
@@ -86,12 +87,15 @@ export type FeatureKey =
   | "floating_composer"
   | "workspace_sidebar_v2"
   | "sidebar_saved_views"
+  | "chrome_browser"
   | "floating_panes"
   | "spaces"
   | "pull_requests_v2"
+  | "pull_request_open_in_omnigent"
   | "shared_session_updates_socket"
   | "factory"
-  | "terminal_theme_colors";
+  | "terminal_theme_colors"
+  | "terminal_file_upload";
 
 /** Deployment-wide release-feature values advertised by the server. */
 export type FeatureValues = Record<string, boolean>;
@@ -426,6 +430,8 @@ export interface ServerInfo {
   space_templates?: boolean;
   /** Share modes and template links (`/v1/spaces/templates/<id>`); absent on older servers. */
   space_template_links?: boolean;
+  /** `sample_data` on template use; absent on older servers, which always copy the sample records. */
+  space_template_sample_data?: boolean;
   /**
    * The server lists the spaces shared with the caller; when false, Shared with you holds the
    * ones they opened. Absent on older servers, which list them.
@@ -474,6 +480,11 @@ export interface ServerInfo {
    * absent on older servers (off), including ones that store session PRs.
    */
   scheduled_task_run_pull_requests?: boolean;
+  /**
+   * True when the Chrome browser tab's profile setup and reset routes are served;
+   * absent on older servers (off).
+   */
+  chrome_browser_profile_setup?: boolean;
   /**
    * True when `POST /v1/scheduled-tasks/{id}/clone` copies an automation under a new ID;
    * absent on older servers (off).
@@ -787,7 +798,9 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
       // Route through the host transport (`hostFetch`) so the embed hits the
       // proxied omnigent API; standalone `hostFetch` falls back to plain
       // `fetch("/v1/info")`, preserving the original behavior.
-      const res = await hostFetch("/v1/info", undefined, { hostless: true });
+      const res = await observeServerResponse(() =>
+        hostFetch("/v1/info", undefined, { hostless: true }),
+      );
       if (res.ok) {
         const data = (await res.json()) as Partial<ServerInfo>;
         const smartRoutingEnabled = data.smart_routing_enabled === true;
@@ -893,6 +906,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           space_copy: data.space_copy === true,
           space_templates: data.space_templates === true,
           space_template_links: data.space_template_links === true,
+          space_template_sample_data: data.space_template_sample_data === true,
           space_shared_listing: data.space_shared_listing !== false,
           space_drafts: data.space_drafts === true,
           space_shared_list: data.space_shared_list === true,
@@ -907,6 +921,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           inbox_mark_all_read: data.inbox_mark_all_read === true,
           scheduled_task_shared_with_me: data.scheduled_task_shared_with_me === true,
           scheduled_task_run_pull_requests: data.scheduled_task_run_pull_requests === true,
+          chrome_browser_profile_setup: data.chrome_browser_profile_setup === true,
           scheduled_task_clone: data.scheduled_task_clone === true,
           scheduled_task_retries: data.scheduled_task_retries === true,
           scheduled_task_overlap_modes: Array.isArray(data.scheduled_task_overlap_modes)

@@ -220,7 +220,7 @@ export async function sendLifecycleChange(
   }));
   const outcome = await change;
   if (outcome.kind === "changed" && isDraftAction(id)) report?.succeeded(OWN_ACTION[id]);
-  // GitHub may have made it: a Check Again that finds it made reports it then.
+  // GitHub may have made it: a Check again that finds it made reports it then.
   else if (outcome.kind === "unknown" && report) keepUnconfirmedReport(attempt, report);
   settle(target, id, capture, outcome, changes.toasts, attempt);
   return outcome.kind;
@@ -296,7 +296,7 @@ export function refusedLifecycleChange(
 }
 
 /**
- * Try Again after a refusal, as the account and sign-in the refused change was made as: the
+ * Try again after a refusal, as the account and sign-in the refused change was made as: the
  * notice's bound identity, never a fresh capture. Ready and Disable are sent again; Convert asks again on
  * `surface`. Where that identity no longer holds for `owner`, the workspace user now, nothing is
  * sent and the notice says so. Null where there's no refusal to try again.
@@ -328,7 +328,7 @@ export function retryLifecycleChange(
 }
 
 /**
- * Check Again after an unknown outcome: read the PR afresh as the account the change was made
+ * Check again after an unknown outcome: read the PR afresh as the account the change was made
  * as, which settles the notice once it answers. It never sends the change again. Null where
  * there was nothing to check, or a check was already under way.
  */

@@ -223,13 +223,13 @@ async def test_a_slow_filesystem_never_stalls_the_event_loop(
     for index in range(4):
         _write(root / f"tracked{index}.txt", "y\n")
         _write(root / f"untracked{index}.txt", "new\n")
-    real_lstat_beneath = working_copy._lstat_beneath
+    real_lstat_beneath = working_copy.lstat_beneath
 
     def slow_lstat_beneath(directory: Path, path: str) -> os.stat_result | None:
         time.sleep(0.1)
         return real_lstat_beneath(directory, path)
 
-    monkeypatch.setattr(working_copy, "_lstat_beneath", slow_lstat_beneath)
+    monkeypatch.setattr(working_copy, "lstat_beneath", slow_lstat_beneath)
     longest_stall = 0.0
 
     async def tick() -> None:

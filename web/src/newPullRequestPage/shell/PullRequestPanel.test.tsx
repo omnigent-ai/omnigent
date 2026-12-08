@@ -181,7 +181,7 @@ vi.mock("@/newPullRequestPage/hooks/usePullRequests", async (importOriginal) => 
     pullRequestPatchRevision: original.pullRequestPatchRevision,
     pullRequestChangedFilesQueryOptions: original.pullRequestChangedFilesQueryOptions,
     pullRequestDiffQueryOptions: original.pullRequestDiffQueryOptions,
-    // Quote Reply writes the real draft the comment box reads.
+    // Quote reply writes the real draft the comment box reads.
     usePullRequestCommentQuote: original.usePullRequestCommentQuote,
     // Edit and Delete run through the real routing, which keeps them off without this Mac.
     usePullRequestCommentEditWrite: original.usePullRequestCommentEditWrite,
@@ -2712,6 +2712,19 @@ describe("PullRequestPanel", () => {
     expect(screen.queryByRole("combobox", { name: "GitHub account" })).toBeNull();
   });
 
+  it("names a checkout with no remote instead of pointing at sign-in", () => {
+    const info = state.info!.data!;
+    info.repo = null;
+    info.pr = null;
+    info.authenticated = false;
+    info.reason = "no_remote";
+    renderPanel();
+    expect(screen.getByText("This checkout has no remote")).toBeInTheDocument();
+    expect(screen.getByText("git remote add origin <url>")).toBeInTheDocument();
+    expect(screen.queryByText(/sign/i)).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "GitHub account" })).toBeNull();
+  });
+
   describe("when the host's GitHub CLI can't reach the repo", () => {
     function signInState(accounts: PullRequestAccount[], authenticated = false) {
       const info = state.info!.data!;
@@ -3314,7 +3327,7 @@ describe("on the new pull request page", () => {
       expect(screen.getAllByText("Could not load changed files.")).toHaveLength(1);
       expectNoFileList();
       expect(screen.getByRole("tabpanel", { name: /^Changes/ })).toContainElement(alert);
-      await userEvent.click(screen.getByRole("button", { name: "Try Again" }));
+      await userEvent.click(screen.getByRole("button", { name: "Try again" }));
       expect(refetchFiles).toHaveBeenCalled();
       expect(state.refetchDiff).toHaveBeenCalled();
     });
@@ -3513,7 +3526,7 @@ describe("on the new pull request page", () => {
         const activity = screen.getByRole("region", { name: "Activity" });
         fireEvent.click(
           await within(activity).findByRole("button", {
-            name: "Show old.py, Line 273, in Changes",
+            name: "Show old.py, Line 273, in changes",
           }),
         );
         expect(info).toHaveBeenCalledWith(
@@ -3597,7 +3610,7 @@ describe("on the new pull request page", () => {
         fireEvent.mouseDown(screen.getByRole("tab", { name: "Overview" }));
         const activity = screen.getByRole("region", { name: "Activity" });
         const show = await within(activity).findByRole("button", {
-          name: "Show added.py, Line 273, in Changes",
+          name: "Show added.py, Line 273, in changes",
         });
         // The kept files are the previous push's: they can't say the latest push lacks a file.
         expect(sharedReview.props).toMatchObject({ outdated: true });
@@ -3792,7 +3805,7 @@ describe("on the new pull request page", () => {
     const activity = screen.getByRole("region", { name: "Activity" });
     fireEvent.click(
       await within(activity).findByRole("button", {
-        name: "Show src/app.ts, Line 273, in Changes",
+        name: "Show src/app.ts, Line 273, in changes",
       }),
     );
     expect(await screen.findByTestId("shared-review")).toBeInTheDocument();
@@ -3922,7 +3935,11 @@ describe("on the new pull request page", () => {
     expect(screen.getByRole("tab", { name: "Changes 2" })).toBeVisible();
     expect(screen.getByRole("heading", { level: 1, name: "chore: dummy PR" })).toBeVisible();
     expect(screen.getByText("Opened by dev")).toBeVisible();
-    expect(screen.getByText("2 files")).toBeVisible();
+    // GitHub's order: the base, then the head it merges from, with a copy of its name a click away.
+    expect(screen.getByRole("group", { name: "Merges test/pr-view into main" })).toBeVisible();
+    expect(screen.getByRole("button", { name: "Copy branch name" })).toBeVisible();
+    // The file count is the Changes tab's pill, not repeated here.
+    expect(screen.queryByText("2 files")).toBeNull();
     expect(screen.getByText("+4")).toBeVisible();
     expect(screen.getByText("−1")).toBeVisible();
     expect(screen.getByText("e2e")).toBeInTheDocument();
@@ -4835,6 +4852,26 @@ describe("derivePullRequestPanelState", () => {
     expect(derivePullRequestPanelState(q({ data: { ...ready, repo: null } })).kind).toBe(
       "repo-unresolved",
     );
+    expect(
+      derivePullRequestPanelState(
+        q({ data: { ...ready, repo: null, pr: null, authenticated: false, reason: "no_remote" } }),
+      ).kind,
+    ).toBe("no-remote");
+    // Installing the CLI can't help a checkout with no remote either.
+    expect(
+      derivePullRequestPanelState(
+        q({
+          data: {
+            ...ready,
+            gh_available: false,
+            authenticated: false,
+            repo: null,
+            pr: null,
+            reason: "no_remote",
+          },
+        }),
+      ).kind,
+    ).toBe("no-remote");
     const noPr = derivePullRequestPanelState(q({ data: { ...ready, pr: null } }));
     expect(noPr).toEqual({ kind: "no-pr", branch: "feat/x" });
     expect(derivePullRequestPanelState(q({ data: ready }))).toEqual({ kind: "ready" });
@@ -6648,8 +6685,8 @@ describe("pull request list", () => {
       expect(onShowAllPullRequests).toHaveBeenCalledTimes(1);
       // Linking another pull request belongs to the list and the overview, not this one's header,
       // whose menu refreshes this pull request alone.
-      expect(screen.getByRole("button", { name: "Pull Request Actions" })).toBeEnabled();
-      expect(screen.queryByRole("button", { name: "Refresh Pull Request" })).toBeNull();
+      expect(screen.getByRole("button", { name: "Pull request actions" })).toBeEnabled();
+      expect(screen.queryByRole("button", { name: "Refresh pull request" })).toBeNull();
       expect(screen.queryByRole("button", { name: /^Link a PR/ })).toBeNull();
     });
 
@@ -6739,10 +6776,10 @@ describe("pull request list", () => {
         Object.values(usePaletteCommandsStore.getState().groups)
           .flatMap((group) => group.commands)
           .find((command) => /^Remove .* from this session$/.test(command.label));
-      // The header keeps Remove in its Pull Request Actions menu, with no standalone button.
+      // The header keeps Remove in its Pull request actions menu, with no standalone button.
       expect(screen.queryByRole("button", { name: "Remove from this session" })).toBeNull();
       const removeItem = () => {
-        const actions = screen.queryByRole("button", { name: "Pull Request Actions" });
+        const actions = screen.queryByRole("button", { name: "Pull request actions" });
         if (!actions || actions.hasAttribute("disabled")) return null;
         fireEvent.keyDown(actions, { key: "Enter" });
         const item = screen.queryByRole("menuitem", { name: "Remove from this session" });
@@ -7063,7 +7100,7 @@ describe("pull request list", () => {
     });
     expect(await screen.findByRole("menuitem", { name: /^GitHub link/ })).toBeVisible();
     fireEvent.keyDown(menu, { key: "Escape" });
-    expect(!!screen.queryByRole("button", { name: "Remove All" })).toBe(managesSessionLinks);
+    expect(!!screen.queryByRole("button", { name: "Remove all" })).toBe(managesSessionLinks);
     const removals = Object.values(usePaletteCommandsStore.getState().groups)
       .flatMap((group) => group.commands)
       .filter((command) => /from this session|^Unlink /.test(command.label));
@@ -7083,15 +7120,15 @@ describe("pull request list", () => {
     }
     const bar = screen.getByRole("toolbar", { name: "Selected pull requests" });
     expect(within(bar).getByRole("button", { name: /^Remove/ })).toBeVisible();
-    await user.click(within(bar).getByRole("button", { name: "More Actions" }));
-    expect(await screen.findByRole("menuitem", { name: "Copy Links" })).toBeVisible();
-    expect(screen.getByRole("menuitem", { name: "Copy Branch Names" })).toBeVisible();
+    await user.click(within(bar).getByRole("button", { name: "More actions" }));
+    expect(await screen.findByRole("menuitem", { name: "Copy links" })).toBeVisible();
+    expect(screen.getByRole("menuitem", { name: "Copy branch names" })).toBeVisible();
     expect(
       Object.values(usePaletteCommandsStore.getState().groups)
         .flatMap((group) => group.commands)
         .map((command) => command.label),
-    ).toEqual(expect.arrayContaining(["Copy Links to 2 Pull Requests"]));
-    await user.click(screen.getByRole("menuitem", { name: "Copy Links" }));
+    ).toEqual(expect.arrayContaining(["Copy links to 2 pull requests"]));
+    await user.click(screen.getByRole("menuitem", { name: "Copy links" }));
     expect(await navigator.clipboard.readText()).toBe(`${OPEN}\n${MERGED}`);
   });
 
@@ -8363,8 +8400,8 @@ describe("pull request list", () => {
     }
 
     it.each([
-      ["Edit Labels…", "Filter labels"],
-      ["Request Review…", "Filter reviewers"],
+      ["Edit labels…", "Filter labels"],
+      ["Request review…", "Filter reviewers"],
     ])("%s on the list's row opens its picker in the PR beside it", async (label, picker) => {
       renderBeside();
       fireEvent.contextMenu(await screen.findByRole("row", { name: /Retry uploads/ }));
@@ -8372,12 +8409,12 @@ describe("pull request list", () => {
       expect(await screen.findByRole("combobox", { name: picker })).toBeVisible();
     });
 
-    it("Edit Labels on ⌘K opens the picker in the PR beside the list", async () => {
+    it("Edit labels on ⌘K opens the picker in the PR beside the list", async () => {
       renderBeside();
       await screen.findByRole("row", { name: /Retry uploads/ });
       const command = Object.values(usePaletteCommandsStore.getState().groups)
         .flatMap((group) => group.commands)
-        .find((candidate) => candidate.label === "Edit Labels on #1 Retry uploads…");
+        .find((candidate) => candidate.label === "Edit labels on #1 Retry uploads…");
       act(() => command!.run());
       expect(await screen.findByRole("combobox", { name: "Filter labels" })).toBeVisible();
     });
@@ -9284,7 +9321,7 @@ describe("Commits tab", () => {
       expect(diff.choose).toHaveBeenCalledWith("all");
     });
 
-    it("offer Try Again in the menu by the file count after a chosen comparison failed", async () => {
+    it("offer Try again in the menu by the file count after a chosen comparison failed", async () => {
       const diff = await stackedChanges({ kind: "all", fallback: "failed" });
       await screen.findByTestId("shared-review");
       expect(screen.queryByTestId("pull-request-stack-diff-bar")).toBeNull();
@@ -9331,7 +9368,7 @@ describe("Commits tab", () => {
       },
     );
 
-    it("keep a failed comparison's reason and Try Again where all changes have no files", async () => {
+    it("keep a failed comparison's reason and Try again where all changes have no files", async () => {
       state.changes = {
         data: { available: true, data: [] },
         isLoading: false,
