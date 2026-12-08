@@ -29,7 +29,7 @@ from omnigent.factory.identity_sessions import (
     unplaced_native_role_session,
 )
 from omnigent.factory.identity_store import retired_identities
-from omnigent.factory.project_settings import factory_settings
+from omnigent.factory.project_settings import auto_start_roles, factory_settings
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.planes.http_client import HttpRoleSessions
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
@@ -257,13 +257,18 @@ class FactoryRoleKeepalive:
         )
         self._trim(self._role_cursors)
         retired = retired_identities(factory_settings(project.config))
+        authorized = auto_start_roles(factory_settings(project.config))
         attempts = 0
         for identity in page.items:
             if not self.open() or attempts >= STARTS_PER_PASS:
                 break
             previous_role = self._role_cursors.get(key)
             self._role_cursors[key] = f"{identity.created_at}:{identity.id}"
-            if identity.id in retired or (not ALL_ROLES and not identity.is_lead):
+            if (
+                identity.id not in authorized
+                or identity.id in retired
+                or (not ALL_ROLES and not identity.is_lead)
+            ):
                 continue
             request = Request(
                 {"type": "http", "app": self.app, "headers": [], "method": "POST", "path": "/"}

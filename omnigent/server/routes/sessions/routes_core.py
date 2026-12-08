@@ -5612,9 +5612,17 @@ def register_core_routes(
             if not filed:
                 raise _session_not_found()
         if body.archived is not None:
-            await _set_session_archived(
+            archived = await _set_session_archived(
                 request, session_id, body.archived, delete_worktree=body.delete_worktree
             )
+            factory = getattr(request.app.state, "factory", None)
+            if (
+                archived
+                and body.archived
+                and factory is not None
+                and not request_from_agent(request)
+            ):
+                await asyncio.to_thread(factory.forget_auto_start_for_session, conv, user_id)
         # Some labels are cleared by DELETE, not by upserting an empty value:
         # the project membership (empty = "remove from project") and the pinned
         # flag (empty = "unpin"). Split any empty-valued clear keys out before

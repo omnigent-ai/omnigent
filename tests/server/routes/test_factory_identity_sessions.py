@@ -2590,10 +2590,69 @@ def _message(text: str) -> dict[str, Any]:
 
 
 async def test_the_owners_agents_in_the_project_start_identities_but_never_the_lead(
-    client_for: Any, db_uri: str
+    client_for: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     client = client_for("factory")
     project_id, identity_id = await _project_with_identity(client, db_uri, factory_on=True)
+    app = client._transport.app
+    factory = app.state.factory
+    keeper = factory.role_keepalive
+    _online_host(app, monkeypatch)
+    clock, wall_clock = [1000.0], [time.time()]
+    monkeypatch.setattr(factory, "_monotonic", lambda: clock[0])
+    monkeypatch.setattr(keeper, "_wall_clock", lambda: wall_clock[0])
+    _share(db_uri, project_id, LEVEL_MANAGE)
+    made = await client.post(
+        f"/v1/projects/{project_id}/identities", json={"name": "Manager-created"}, headers=AS_BOB
+    )
+    assert made.status_code == 200, made.text
+    managed_role = made.json()["id"]
+    keeper.attach(lambda: None)
+    try:
+        factory.wake_role_sessions(project_id)
+        for _ in range(4):
+            await keeper.run_pass()
+        assert factory.identities.get_identity(project_id, managed_role).active_session_id is None
+        refused = await _start(client, project_id, managed_role, AS_BOB)
+        assert refused.status_code == 403, refused.text
+        assert managed_role not in factory.project(project_id).config["factory"].get(
+            "auto_start_roles", []
+        )
+        authorized = await _start(client, project_id, managed_role)
+        assert authorized.status_code == 200, authorized.text
+        previous = authorized.json()["session_id"]
+        assert managed_role in factory.project(project_id).config["factory"]["auto_start_roles"]
+        factory.role_session_ended(
+            factory.conversation_store.get_conversation(previous), crashed=True
+        )
+        clock[0] += 61
+        factory.wake_role_sessions(project_id)
+        for _ in range(3):
+            await keeper.run_pass()
+        replacement = factory.identities.get_identity(project_id, managed_role).active_session_id
+        assert replacement and replacement != previous
+        assert factory.conversation_store.get_conversation(previous).archived
+        stopped = await client.patch(
+            f"/v1/sessions/{replacement}", json={"archived": True}, headers=HEADERS
+        )
+        assert stopped.status_code == 200, stopped.text
+        assert (
+            managed_role not in factory.project(project_id).config["factory"]["auto_start_roles"]
+        )
+        clock[0] += 70
+        wall_clock[0] += 70
+        factory.wake_role_sessions(project_id, reset=True)
+        for _ in range(3):
+            await keeper.run_pass()
+        assert (
+            factory.identities.get_identity(project_id, managed_role).active_session_id
+            == replacement
+        )
+        restarted = await _start(client, project_id, managed_role)
+        assert restarted.status_code == 200, restarted.text
+        assert restarted.json()["session_id"] != replacement
+    finally:
+        keeper.detach()
     agent = _agent_in(db_uri, project_id)
     started = await _start(client, project_id, identity_id, agent)
     assert started.status_code == 200 and started.json()["created"] is True, started.text
@@ -3002,9 +3061,9 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         grant_held = False
         wait_ready = FactoryRuntime.wait_identity_session_ready
 
-        async def observe_redirect(self, session_id):
+        async def observe_redirect(self, session_id, **kwargs):
             redirecting.set()
-            return await wait_ready(self, session_id)
+            return await wait_ready(self, session_id, **kwargs)
 
         def hold_snapshot(_session):
             if (current_query_name() or "").endswith(".prepare_project_identity_session"):
@@ -3253,9 +3312,9 @@ async def test_two_servers_racing_to_start_an_identity_keep_one_session(
         wait_ready = FactoryRuntime.wait_identity_session_ready
         grant = SqlAlchemyPermissionStore.grant
 
-        async def observe_redirect(self, session_id):
+        async def observe_redirect(self, session_id, **kwargs):
             redirecting.set()
-            return await wait_ready(self, session_id)
+            return await wait_ready(self, session_id, **kwargs)
 
         def fail_winner_grant(self, user_id, session_id, *args, **kwargs):
             session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
@@ -4255,6 +4314,9 @@ async def test_first_run_team_keeps_role_sessions_alive(
     explicit = await client.post(roster + "/orchestrator/session", headers=HEADERS)
     assert explicit.status_code == 400
     assert explicit.json()["error"]["code"] == "factory_role_agent_required"
+    if form != "http-old":
+        requested = await _start(client, pid, role.json()["id"])
+        assert requested.status_code == 400, requested.text
     keeper = factory.role_keepalive
     keeper.attach(lambda: None)
     try:
@@ -4467,6 +4529,9 @@ async def test_factory_role_keepalive_gates(
         ).status_code == 200
     else:
         pid, _role = await _project_with_identity(client, db_uri, factory_on=gate != "project-off")
+    factory.settings.set_role_auto_start(
+        pid, _role, actor_user_id=factory.project(pid).user_id, allowed=True
+    )
     keeper = factory.role_keepalive
     keeper.attach(lambda: None)
     try:
@@ -4959,8 +5024,11 @@ async def test_factory_role_keepalive_gates(
             clock[0] += 8
             factory.wake_role_sessions(pid)
             await keeper.run_pass()
-            assert factory.identities.get_identity(pid, _role).active_session_id != original
+            assert factory.identities.get_identity(pid, _role).active_session_id == original
             assert factory.conversation_store.get_conversation(original).archived
+            resumed = await _start(client, pid, _role)
+            assert resumed.status_code == 200, resumed.text
+            assert resumed.json()["session_id"] != original
             return
         if gate == "crash-backoff":
             clock = [0.0]

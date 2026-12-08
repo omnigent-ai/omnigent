@@ -122,10 +122,12 @@ def test_generic_config_writes_keep_the_factory_namespace(
     )
     assert replaced is not None and replaced.config == {
         "model": "m2",
-        "factory": {"enabled": True, "mandate": "M"},
+        "factory": {"enabled": True, "mandate": "M", "auto_start_roles": [LEAD_IDENTITY_UUID]},
     }
     cleared = projects.update(project_id, user_id=OWNER, config={})
-    assert cleared is not None and cleared.config == {"factory": {"enabled": True, "mandate": "M"}}
+    assert cleared is not None and cleared.config == {
+        "factory": {"enabled": True, "mandate": "M", "auto_start_roles": [LEAD_IDENTITY_UUID]}
+    }
     from concurrent.futures import ThreadPoolExecutor
     from contextvars import copy_context
     from threading import Event
@@ -240,7 +242,10 @@ def test_identity_settings_name_the_projects_identities_and_stay_bounded(
         assert identities.delete_identity(project_id, identity_id, actor_user_id=OWNER)
         assert not identities.identity_exists(project_id, identity_id)
     stored = projects.get(project_id, user_id=OWNER)
-    assert stored is not None and stored.config["factory"] == {"enabled": True}
+    assert stored is not None and stored.config["factory"] == {
+        "enabled": True,
+        "auto_start_roles": [LEAD_IDENTITY_UUID],
+    }
 
 
 def test_a_retired_identity_keeps_its_name_and_slot_and_needs_room_to_be_recorded(
@@ -651,6 +656,45 @@ def test_the_owner_turns_factory_on_and_that_creates_the_lead(
     assert project.config["model"] == "m1"
     lead = identities.get_identity(project_id, LEAD_IDENTITY_UUID)
     assert lead is not None and lead.is_lead
+    # Server-owned grants fail closed on damaged documents and disappear with deleted roles.
+    from omnigent.factory.identity_store import IDENTITY_MAX_COUNT
+    from omnigent.factory.project_settings import auto_start_roles
+
+    assert auto_start_roles(project.config["factory"]) == {LEAD_IDENTITY_UUID}
+    for value in (
+        None,
+        {},
+        "not a list",
+        [LEAD_IDENTITY_UUID, LEAD_IDENTITY_UUID],
+        ["bad"],
+        [uuid.uuid4().hex for _ in range(IDENTITY_MAX_COUNT + 2)],
+    ):
+        assert not auto_start_roles({"auto_start_roles": value})
+    valid = [uuid.uuid4().hex for _ in range(IDENTITY_MAX_COUNT + 1)]
+    assert auto_start_roles({"auto_start_roles": valid}) == set(valid)
+    member = identities.create_identity(project_id, actor_user_id=OWNER, name="Authorized")
+    with pytest.raises(OmnigentError) as private:
+        settings.update(project_id, actor_user_id=OWNER, changes={"auto_start_roles": [member.id]})
+    assert private.value.code == ErrorCode.INVALID_INPUT
+    with pytest.raises(OmnigentError) as manager_start:
+        settings.set_role_auto_start(
+            project_id, member.id, actor_user_id=MANAGER, actor_level=LEVEL_MANAGE, allowed=True
+        )
+    assert manager_start.value.code == ErrorCode.FORBIDDEN
+    marked = settings.set_role_auto_start(project_id, member.id, actor_user_id=OWNER, allowed=True)
+    assert member.id in auto_start_roles(marked.config["factory"])
+    stale = settings.set_role_auto_start(
+        project_id,
+        member.id,
+        actor_user_id=OWNER,
+        allowed=False,
+        expected_session_id=uuid.uuid4().hex,
+    )
+    assert member.id in auto_start_roles(stale.config["factory"])
+    identities.delete_identity(project_id, member.id, actor_user_id=OWNER)
+    assert member.id not in auto_start_roles(
+        projects.get(project_id, user_id=OWNER).config["factory"]
+    )
     # The Lead remains the owner opt-in witness across disable and enable.
     with pytest.raises(OmnigentError) as conflict:
         identities.delete_identity(project_id, LEAD_IDENTITY_UUID, actor_user_id=OWNER)
@@ -707,7 +751,10 @@ def test_writes_change_only_the_keys_they_name(
         settings.update(project_id, actor_user_id=OWNER, changes={"unknown_setting": True})
     assert refused.value.code == ErrorCode.INVALID_INPUT
     cleared = settings.update(project_id, actor_user_id=OWNER, changes={"mandate": None})
-    assert cleared is not None and factory_settings(cleared.config) == {"enabled": True}
+    assert cleared is not None and factory_settings(cleared.config) == {
+        "enabled": True,
+        "auto_start_roles": [LEAD_IDENTITY_UUID],
+    }
     # A key only another server knows can't be written here, by anyone.
     for actor in (OWNER, MANAGER):
         with pytest.raises(OmnigentError) as unknown:
@@ -741,6 +788,7 @@ def test_writes_change_only_the_keys_they_name(
     )
     assert edited is not None and factory_settings(edited.config) == {
         "enabled": True,
+        "auto_start_roles": [LEAD_IDENTITY_UUID],
         "from_a_newer_server": {"keep": 1},
         "mandate": "Be.",
     }

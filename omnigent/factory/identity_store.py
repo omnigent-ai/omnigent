@@ -442,11 +442,19 @@ def identity_ids(session: Session, project_id: str) -> list[str]:
 
 def _forget_identity(session: Session, project: SqlProject, identity_id: str) -> None:
     """Drop the Factory settings that name a deleted identity."""
+    from omnigent.factory.project_settings import AUTO_START_ROLES_SETTING, auto_start_roles
+
     config = decode_config(project.config)
     settings = config.get(FACTORY_CONFIG_KEY)
     if not isinstance(settings, dict):
         return
     normalized = normalize_extra_reviewers(session, project.id, settings)
+    if AUTO_START_ROLES_SETTING in settings:
+        present = set(identity_ids(session, project.id)) - {identity_id}
+        grants = sorted(auto_start_roles(settings) & present)
+        if settings[AUTO_START_ROLES_SETTING] != grants:
+            settings[AUTO_START_ROLES_SETTING] = grants
+            normalized = True
     retired = retired_identities(settings)
     named = retired.pop(identity_id, None) is not None
     if named and retired:

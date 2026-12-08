@@ -441,6 +441,45 @@ class FactoryRuntime:
         if self.role_keepalive is not None:
             self.role_keepalive.owner_available(owner_id)
 
+    def forget_auto_start(
+        self,
+        project: Project,
+        identity_id: str,
+        *,
+        actor_user_id: str | None,
+        actor_level: int | None = None,
+        expected_session_id: str | None = None,
+    ) -> None:
+        """Pause an authorized person's role until its next explicit Start."""
+        self.settings.set_role_auto_start(
+            project.id,
+            identity_id,
+            actor_user_id=actor_user_id,
+            actor_level=actor_level,
+            allowed=False,
+            expected_session_id=expected_session_id,
+        )
+
+    def forget_auto_start_for_session(
+        self, session: Conversation, actor_user_id: str | None
+    ) -> None:
+        """Apply a person's committed archive only to the role's current binding."""
+        if not self.may_be_enabled() or not session.project_id:
+            return
+        identity_id = session.labels.get(PROJECT_IDENTITY_LABEL_KEY)
+        if not identity_id:
+            return
+        project = self.project(session.project_id)
+        if project is None or not self.project_active(project):
+            return
+        self.forget_auto_start(
+            project,
+            identity_id,
+            actor_user_id=actor_user_id,
+            actor_level=self._access_provider.level(project, actor_user_id),
+            expected_session_id=session.id,
+        )
+
     def role_session_ended(self, session: Any, *, crashed: bool = False) -> None:
         """Report a committed deletion/archive or an authoritative process exit."""
         if self.role_keepalive is not None:

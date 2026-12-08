@@ -59,6 +59,7 @@ from omnigent.factory.identity_store import (
     effective_router,
     extra_reviewer_identities,
     identity_ids,
+    identity_key,
     insert_lead_if_missing,
     named_reviewers,
     normalize_extra_reviewers,
@@ -139,6 +140,7 @@ PROJECT_MANDATE_MAX_BYTES = 32_000
 PROJECT_MANDATE_MAX_STORED = 40_000
 #: Most projects whose Lead may read one project's board.
 MAX_BOARD_READERS = 20
+AUTO_START_ROLES_SETTING = "auto_start_roles"
 _PROJECT_ID = re.compile(r"^[0-9a-f]{32}$")
 _STAGE_ID = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
@@ -147,6 +149,21 @@ def factory_settings(config: Mapping[str, Any]) -> dict[str, Any]:
     """The Factory settings in a project's *config*, or ``{}`` when it has none."""
     settings = config.get(FACTORY_CONFIG_KEY)
     return dict(settings) if isinstance(settings, dict) else {}
+
+
+def auto_start_roles(settings: Mapping[str, Any]) -> frozenset[str]:
+    """Return explicitly authorized roles, or none when the stored list is malformed."""
+    if not isinstance(settings, Mapping):
+        return frozenset()
+    value = settings.get(AUTO_START_ROLES_SETTING)
+    if (
+        not isinstance(value, list)
+        or len(value) > IDENTITY_MAX_COUNT + 1
+        or not all(isinstance(entry, str) and _PROJECT_ID.fullmatch(entry) for entry in value)
+    ):
+        return frozenset()
+    roles = frozenset(value)
+    return roles if len(roles) == len(value) else frozenset()
 
 
 @dataclass
@@ -484,7 +501,8 @@ class SqlAlchemyFactorySettingsStore:
         their level in the project as the caller resolved it, to reach each key's level
         in :data:`NON_OWNER_SETTINGS`; both are checked against the locked row. Turning
         ``enabled`` on also creates the project's Lead when it has none, in the same
-        transaction. The first enable discards settings accepted before owner opt-in;
+        transaction, and authorizes its automatic starts. Other roles need explicit
+        grants. The first enable discards settings accepted before owner opt-in;
         other settings writes require an existing Lead.
 
         :returns: The updated project, or ``None`` when it doesn't exist.
@@ -564,6 +582,15 @@ class SqlAlchemyFactorySettingsStore:
                 RETIRED_SETTING,
             } & checked.keys():
                 _check_identity_settings(session, project_id, settings)
+            if enabled is True:
+                insert_lead_if_missing(session, project_id)
+                present = set(identity_ids(session, project_id))
+                grants = (auto_start_roles(settings) & present) | {LEAD_IDENTITY_UUID}
+                if len(grants) > IDENTITY_MAX_COUNT + 1:
+                    raise _invalid(
+                        f"At most {IDENTITY_MAX_COUNT + 1} roles may start automatically"
+                    )
+                settings[AUTO_START_ROLES_SETTING] = sorted(grants)
             config[FACTORY_CONFIG_KEY] = settings
             encoded = (
                 _encode_within_room(config, "the mandate", "it or the stages")
@@ -573,12 +600,100 @@ class SqlAlchemyFactorySettingsStore:
             if encoded != row.config:
                 row.config = encoded
                 row.updated_at = now_epoch()
-            if enabled:
-                insert_lead_if_missing(session, project_id)
             flush_envelope_rows(session)
             return project_entity(row)
 
         return run_write_transaction(self._session, "update_factory_settings", write)
+
+    def set_role_auto_start(
+        self,
+        project_id: str,
+        identity_id: str,
+        *,
+        actor_user_id: str | None,
+        allowed: bool,
+        source_session_id: str | None = None,
+        actor_level: int | None = None,
+        expected_session_id: str | None = None,
+    ) -> Project | None:
+        """Grant or revoke automatic starts under the project's lock.
+
+        The caller verifies source-session authority and project access. Owners may
+        grant any role in person, or a non-Lead role from a verified source session.
+        Managers may grant only the Lead, in person. Only an owner or Manager in
+        person may revoke, and only while the expected active binding still matches.
+        A stale revocation returns the current project without changing its config.
+        """
+        parsed, identity = parse_id(project_id), identity_key(identity_id)
+        if parsed is None:
+            return None
+        if identity is None:
+            raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+        if not isinstance(allowed, bool):
+            raise _invalid("Automatic role starts must be allowed or disallowed")
+        if source_session_id is not None and self._session_ids.to_stored(source_session_id) is None:
+            raise OmnigentError("A verified source session is required", code=ErrorCode.FORBIDDEN)
+        expected = self._session_ids.to_stored(expected_session_id)
+        if expected_session_id is not None and expected is None:
+            raise _invalid("The expected session id is invalid")
+
+        def write(session: Session) -> Project | None:
+            require_active_account(session, actor_user_id)
+            row = session.get(SqlProject, (current_workspace_id(), parsed), with_for_update=True)
+            if row is None:
+                return None
+            owner = row.user_id == actor_user_id
+            manager = (
+                actor_user_id is not None
+                and actor_level is not None
+                and actor_level >= LEVEL_MANAGE
+            )
+            in_person = source_session_id is None
+            if allowed:
+                permitted = (owner and (in_person or identity != LEAD_IDENTITY_UUID)) or (
+                    manager and in_person and identity == LEAD_IDENTITY_UUID
+                )
+            else:
+                permitted = in_person and (owner or manager)
+            if not permitted:
+                raise OmnigentError(
+                    "You cannot change automatic starts for this role", code=ErrorCode.FORBIDDEN
+                )
+            config = decode_config(row.config)
+            settings = factory_settings(config)
+            if settings.get(FILES_DELETING):
+                raise OmnigentError(
+                    "Project deletion is in progress; retry deletion before changing settings",
+                    code=ErrorCode.CONFLICT,
+                )
+            role = get_envelope_row(
+                session,
+                SqlProjectIdentity,
+                (current_workspace_id(), parsed, identity),
+                with_for_update=True,
+            )
+            if role is None:
+                raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
+            if not allowed and role.active_session_id != expected:
+                return project_entity(row)
+            present = set(identity_ids(session, parsed))
+            grants = set(auto_start_roles(settings) & present)
+            if allowed:
+                grants.add(identity)
+            else:
+                grants.discard(identity)
+            if len(grants) > IDENTITY_MAX_COUNT + 1:
+                raise _invalid(f"At most {IDENTITY_MAX_COUNT + 1} roles may start automatically")
+            settings[AUTO_START_ROLES_SETTING] = sorted(grants)
+            config[FACTORY_CONFIG_KEY] = settings
+            encoded = encode_config(config)
+            if encoded != row.config:
+                row.config = encoded
+                row.updated_at = now_epoch()
+            flush_envelope_rows(session)
+            return project_entity(row)
+
+        return run_write_transaction(self._session, "set_factory_role_auto_start", write)
 
     def disable_for_cleanup(self, project_id: str, *, actor_user_id: str | None) -> Project | None:
         """Disable an owned project even when partial deletion already removed its Lead."""

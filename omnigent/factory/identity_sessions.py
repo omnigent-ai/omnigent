@@ -34,6 +34,7 @@ from omnigent.factory.identity_store import (
     identity_key,
 )
 from omnigent.factory.module import gate
+from omnigent.factory.project_settings import auto_start_roles, factory_settings
 from omnigent.factory.runtime import FactoryRuntime, IdentityStart
 from omnigent.factory.session_overlay import identity_start_key, with_project_defaults
 from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
@@ -393,7 +394,24 @@ async def _start_identity_session(
         return identity
 
     snapshot = await asyncio.to_thread(check_existing_start)
-    if not automatic:
+    if automatic:
+        if snapshot.id not in auto_start_roles(factory_settings(project.config)):
+            raise OmnigentError(
+                "Start this role once before enabling automatic recovery", code=ErrorCode.FORBIDDEN
+            )
+    else:
+        authorized = await asyncio.to_thread(
+            factory.settings.set_role_auto_start,
+            project.id,
+            snapshot.id,
+            actor_user_id=caller.user_id,
+            actor_level=caller.level,
+            source_session_id=caller.source_session_id,
+            allowed=True,
+        )
+        if authorized is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        project = authorized
         factory.wake_role_sessions(project.id, reset=True, identity_id=snapshot.id)
 
     def join_live(identity: ProjectIdentity) -> RoleSessionReply | None:
