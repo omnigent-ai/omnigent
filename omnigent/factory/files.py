@@ -45,10 +45,10 @@ from omnigent.factory.ticket_store import (
 from omnigent.factory.tickets import require_level
 from omnigent.runtime.content_resolver import (
     MAX_ATTACHMENT_UPLOAD_BYTES,
-    _is_text_like_attachment,
     _resolve_content_type,
     attachment_text_type_for_extension,
     attachment_upload_limit,
+    is_text_like_attachment,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.file_store.sqlalchemy_store import merge_file_metadata
@@ -71,6 +71,7 @@ ATTACHMENT_PAGE_DEFAULT = 20
 FILENAME_MAX_CHARS = 255
 CONTENT_TYPE_MAX_CHARS = 256
 LINK_URL_MAX_CHARS = 2_048
+VIDEO_TYPES = frozenset({"video/mp4", "video/webm", "video/quicktime", "video/ogg", "video/x-m4v"})
 TITLE_MAX_CHARS = 200
 DESCRIPTION_MAX_CHARS = 2_000
 #: File rows each transaction of a project delete removes.
@@ -108,17 +109,20 @@ def upload_type(filename: str, declared: str | None) -> tuple[str, int]:
 
     The limits are the ones session attachments use: each type's limit from
     :func:`~omnigent.runtime.content_resolver.attachment_upload_limit`, capped by
-    ``MAX_ATTACHMENT_UPLOAD_BYTES``. Images, PDFs and text are accepted.
+    ``MAX_ATTACHMENT_UPLOAD_BYTES``. Factory also accepts allowlisted video at
+    that same overall cap; session attachment policy is unchanged.
 
     :raises OmnigentError: ``INVALID_INPUT`` for any other type.
     """
     content_type = _resolve_content_type(declared, filename)
     limit = attachment_upload_limit(content_type)
+    if content_type in VIDEO_TYPES:
+        limit = MAX_ATTACHMENT_UPLOAD_BYTES
     if limit is None and (by_extension := attachment_text_type_for_extension(filename)):
         content_type, limit = by_extension, attachment_upload_limit(by_extension)
     if limit is None:
         raise OmnigentError(
-            f"Project files can be images, PDFs or text, not {content_type}",
+            f"Project files can be images, PDFs or text, or supported videos, not {content_type}",
             code=ErrorCode.INVALID_INPUT,
         )
     if len(content_type) > CONTENT_TYPE_MAX_CHARS:
@@ -439,7 +443,7 @@ def save_text(
         :func:`save_file` takes.
     """
     content_type, _limit = upload_type(filename, None)
-    if not _is_text_like_attachment(content_type, filename):
+    if not is_text_like_attachment(content_type, filename):
         raise _invalid("Name the file with a text extension, such as .md, .txt or .json")
     return save_file(factory, caller, Upload(filename, content_type, text.encode()), **fields)
 
@@ -560,7 +564,7 @@ def file_bytes(factory: FactoryRuntime, stored: StoredFile) -> bytes:
 
 def is_text(stored: StoredFile) -> bool:
     """Whether a file is text an agent can read."""
-    return _is_text_like_attachment(stored.content_type or "", stored.filename)
+    return is_text_like_attachment(stored.content_type or "", stored.filename)
 
 
 def _require_agent_artifact(caller: FactoryCaller, stored: StoredFile, action: str) -> None:

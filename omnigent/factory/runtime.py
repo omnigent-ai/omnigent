@@ -25,7 +25,7 @@ from collections.abc import Awaitable, Callable, Collection, Iterable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from itertools import batched
-from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, TypeVar
+from typing import TYPE_CHECKING, Any, Generic, Protocol, TypeGuard, TypeVar
 
 from omnigent.db.account_authority import (
     account_authority_scope,
@@ -87,6 +87,7 @@ from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
     from fastapi import FastAPI, Request
+    from sqlalchemy.orm import Session
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.file_lifecycle import FactoryFileLifecycle
@@ -124,6 +125,19 @@ BETA_GATE_CACHE_MAX = 10_000
 
 
 _EventT = TypeVar("_EventT")
+
+
+@dataclass(frozen=True, eq=False)
+class _SessionCallback(Generic[_EventT]):
+    callback: Callable[[_EventT], None]
+    eligible: Callable[[], bool] | None
+
+    def is_eligible(self) -> bool:
+        try:
+            return self.eligible is None or contextvars.Context().run(self.eligible)
+        except Exception:
+            _logger.exception("Couldn't check Factory session hook eligibility")
+            return False
 
 
 class IdentitySessionLive(OmnigentError):
@@ -286,11 +300,13 @@ class FactoryRuntime:
         session_ids: Callable[[], SessionIdCodec] | None = None,
         factory_tables_ready: Callable[[], bool] | None = None,
         sql_grants_ready: Callable[[], bool] | None = None,
+        owner_handoffs_enabled: Callable[[], bool] | None = None,
         register_session_delete_hook: bool = True,
     ) -> None:
         self._storage_location = storage_location
         self._tables_ready = factory_tables_ready or (lambda: True)
         self._sql_grants_ready = sql_grants_ready or self.tables_ready
+        self._owner_handoffs_enabled = owner_handoffs_enabled or (lambda: False)
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.agent_store = agent_store
         self.agent_cache = agent_cache
@@ -311,8 +327,8 @@ class FactoryRuntime:
         self._working_state_provider: Callable[[Project, ProjectIdentity], str | None] | None = (
             None
         )
-        self._cost_callbacks: list[Callable[[SessionCostDelta], None]] = []
-        self._turn_callbacks: list[Callable[[SessionTurnEnd], None]] = []
+        self._cost_callbacks: list[_SessionCallback[SessionCostDelta]] = []
+        self._turn_callbacks: list[_SessionCallback[SessionTurnEnd]] = []
         self._ticket_listeners: list[Callable[[TicketActivityChange], None]] = []
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
@@ -535,7 +551,7 @@ class FactoryRuntime:
         return self._may_be_enabled is None or self._may_be_enabled()
 
     def background_enabled(self) -> bool:
-        """Whether deployment-wide Factory callbacks may register. Runs no query."""
+        """Whether deployment-wide Factory usage callbacks may run. Runs no query."""
         return (
             self.may_be_enabled()
             if self._background_enabled is None
@@ -567,6 +583,10 @@ class FactoryRuntime:
         return project is not None and self.project_active(project)
 
     # ── Beta gate ───────────────────────────────────────────────────────────
+
+    def owner_handoffs_enabled(self) -> bool:
+        """Whether deployment has opted in after upgrading every owner-preserving writer."""
+        return self._owner_handoffs_enabled()
 
     def beta_ready(self) -> bool:
         """Whether beta storage is ready on this server, as the deployment reports it."""
@@ -651,6 +671,8 @@ class FactoryRuntime:
         request: Request,
         conversation: Conversation | None = None,
         actor: dict[str, str] | None = None,
+        *,
+        gate_only: bool = False,
     ) -> str | None:
         """Check foreign board gates and target access before tool policies run."""
         from omnigent.factory.access import project_access
@@ -674,6 +696,8 @@ class FactoryRuntime:
         ):
             return None
         require_open(self)
+        if gate_only:
+            return None  # Target checks wait until the caller's runner binding is verified.
         arguments = params.get("arguments")
         target = arguments.get("project_id") if isinstance(arguments, dict) else None
         if conversation is None:
@@ -750,45 +774,59 @@ class FactoryRuntime:
             await sender.stop()
 
     def on_cost_delta(
-        self, callback: Callable[[SessionCostDelta], None], *, enabled: Callable[[], bool]
+        self,
+        callback: Callable[[SessionCostDelta], None],
+        *,
+        enabled: Callable[[], bool],
+        eligible: Callable[[], bool] | None = None,
     ) -> Callable[[], None]:
         """Call *callback*, off the request path, for each priced turn in a Factory session.
 
         Registers nothing unless *enabled*, the server's background gate, is open; it's
-        read without a user scope. Events can be dropped, and turn ends can repeat, so
-        callbacks must be idempotent.
+        read without a user scope. Optional *eligible* is a read-free predicate checked
+        without a user scope before event reads and delivery. Events can be dropped,
+        so callbacks must be idempotent.
         """
-        return self._add_hook(self._cost_callbacks, callback, enabled)
+        return self._add_hook(self._cost_callbacks, callback, enabled, eligible)
 
     def on_turn_end(
-        self, callback: Callable[[SessionTurnEnd], None], *, enabled: Callable[[], bool]
+        self,
+        callback: Callable[[SessionTurnEnd], None],
+        *,
+        enabled: Callable[[], bool],
+        eligible: Callable[[], bool] | None = None,
     ) -> Callable[[], None]:
         """Call *callback*, off the request path, when a turn in a Factory session ends.
 
-        Registers nothing unless the server's background gate is open. Each event
-        rechecks the gate before loading its session and owner. Turn ends can repeat,
+        The registration predicate is read once without a user scope. Callbacks that
+        must follow gate changes register unconditionally and recheck their gate on
+        each call. Optional *eligible* is a read-free predicate checked without a user
+        scope before event reads and delivery; omitting it keeps a callback eligible.
+        Every event passes the project gate before callbacks run. Turn ends can repeat,
         so callbacks must be idempotent.
         """
-        return self._add_hook(self._turn_callbacks, callback, enabled)
+        return self._add_hook(self._turn_callbacks, callback, enabled, eligible)
 
     def _add_hook(
         self,
-        callbacks: list[Callable[[_EventT], None]],
+        callbacks: list[_SessionCallback[_EventT]],
         callback: Callable[[_EventT], None],
         enabled: Callable[[], bool],
+        eligible: Callable[[], bool] | None,
     ) -> Callable[[], None]:
         if not contextvars.Context().run(enabled):
             return lambda: None
+        registration = _SessionCallback(callback, eligible)
         # The first callback joins the server's session hooks; until then they stay idle.
         with self._lock:
-            callbacks.append(callback)
+            callbacks.append(registration)
             if self._unregister_hooks is None:
                 self._unregister_hooks = register_session_hooks(self)
 
         def remove() -> None:
             with self._lock:
-                if callback in callbacks:
-                    callbacks.remove(callback)
+                if registration in callbacks:
+                    callbacks.remove(registration)
 
         return remove
 
@@ -797,9 +835,9 @@ class FactoryRuntime:
     ) -> None:
         """:class:`~omnigent.server.session_hooks.SessionHooks`: runs on the hook worker."""
         sender = self._session_event_sender
-        if (self._cost_callbacks or sender is not None) and self.session_active(
-            conversation, owner_id
-        ):
+        if (
+            sender is not None or self._has_eligible_hooks(self._cost_callbacks)
+        ) and self.session_active(conversation, owner_id):
             if sender is not None and sender.remote_ready(conversation.project_id):
                 if not math.isfinite(delta_usd):
                     return
@@ -836,7 +874,8 @@ class FactoryRuntime:
     ) -> Conversation | None:
         """Retain an observed boundary, or capture it while handling the terminal event."""
         if (
-            not self._turn_callbacks and self._session_event_sender is None
+            self._session_event_sender is None
+            and not self._has_eligible_hooks(self._turn_callbacks)
         ) or not self.may_be_enabled():
             return None
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
@@ -858,7 +897,10 @@ class FactoryRuntime:
     ) -> None:
         """Resolve the current owner while retaining the captured transcript boundary."""
         if (
-            (not self._turn_callbacks and self._session_event_sender is None)
+            (
+                self._session_event_sender is None
+                and not self._has_eligible_hooks(self._turn_callbacks)
+            )
             or not self.may_be_enabled()
             or conversation.project_id is None
         ):
@@ -877,7 +919,10 @@ class FactoryRuntime:
         """Check the project gate under the event owner's authority on the hook worker."""
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
             if (
-                (self._turn_callbacks or self._session_event_sender is not None)
+                (
+                    self._session_event_sender is not None
+                    or self._has_eligible_hooks(self._turn_callbacks)
+                )
                 and self.may_be_enabled()
                 and self.session_active(conversation, owner_id)
             ):
@@ -933,10 +978,15 @@ class FactoryRuntime:
                 _logger.exception("A Factory ticket listener failed")
 
     @staticmethod
-    def _run_hooks(callbacks: list[Callable[[_EventT], None]], event: _EventT) -> None:
-        for callback in tuple(callbacks):
+    def _has_eligible_hooks(callbacks: list[_SessionCallback[_EventT]]) -> bool:
+        return any(registration.is_eligible() for registration in tuple(callbacks))
+
+    @staticmethod
+    def _run_hooks(callbacks: list[_SessionCallback[_EventT]], event: _EventT) -> None:
+        for registration in tuple(callbacks):
             try:
-                callback(event)
+                if registration.is_eligible():
+                    registration.callback(event)
             except Exception:
                 _logger.exception("A Factory session hook failed")
 
@@ -1349,17 +1399,25 @@ class FactoryRuntime:
         """Revoke access through the deployment's sharing policy."""
         self._access_provider.revoke(project, user_id, actor=actor)
 
-    def project_level(self, project: Project, user_id: str | None) -> int | None:
+    def project_level(
+        self, project: Project, user_id: str | None, *, session: Session | None = None
+    ) -> int | None:
         """*user_id*'s level on *project*: MANAGE for its owner, else what its shares give.
 
         The provider is asked only for a user sharing applies to (see
-        :meth:`shared_projects`); everyone else gets ``None``.
+        :meth:`shared_projects`); everyone else gets ``None``. With *session*,
+        providers supporting transactional reads reuse the locked write connection.
         """
         if project.user_id == user_id:
             return LEVEL_MANAGE
         if not self._sharing_on_for(user_id):
             return None
-        level = self._access_provider.level(project, user_id)
+        reader = getattr(self._access_provider, "level_in_transaction", None)
+        level = (
+            reader(project, user_id, session=session)
+            if session is not None and reader is not None
+            else self._access_provider.level(project, user_id)
+        )
         return level if level in GRANTABLE_LEVELS else None
 
     def project_cleanup_level(self, project: Project, user_id: str | None) -> int | None:
@@ -1604,10 +1662,10 @@ class FactoryRuntime:
             self.register_tool_provider(tools.BetaToolProvider(self))
 
     def start_beta_hooks(self) -> None:
-        """Join the beta features' session callbacks once, under their registration gates.
+        """Join the beta features' session callbacks once, even while Factory is off.
 
-        Usage needs Factory on deployment-wide at startup. Other callbacks may join
-        while it is off; every event still passes :meth:`beta_open` before it runs.
+        Usage checks the deployment-wide background gate on each call. Every event
+        still passes :meth:`beta_open` before its callbacks run.
         Starting again before :meth:`close` adds nothing. Call this from the server's
         startup, not concurrently.
         """

@@ -1,6 +1,7 @@
 // Factory components must complete their main flows together through real hooks and HTTP adapters.
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -18,6 +19,7 @@ import {
   type TicketEvent,
   type TicketPullRequestRead,
 } from "@/lib/factoryApi";
+import { setOmnigentHostConfig } from "@/lib/host";
 import { resolveIdentity } from "@/lib/identity";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
@@ -131,6 +133,8 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
     editGate: null as Promise<void> | null,
     commentGate: null as Promise<void> | null,
     refuseComment: false,
+    shareGate: null as Promise<void> | null,
+    refuseShare: false,
     requests: [] as string[],
   };
   const settings = () => ({
@@ -271,6 +275,9 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
       return json(page([]));
     if (path === `${PROJECT}/factory/shares`) return json(page(state.shares));
     if (path.startsWith(`${PROJECT}/factory/shares/`)) {
+      await state.shareGate;
+      if (state.refuseShare)
+        return json({ error: { code: "conflict", message: "Sharing did not finish" } }, 409);
       const user_id = decodeURIComponent(path.slice(`${PROJECT}/factory/shares/`.length));
       state.shares = state.shares.filter((share) => share.user_id !== user_id);
       if (method === "DELETE") return new Response(null, { status: 204 });
@@ -386,6 +393,7 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  setOmnigentHostConfig({});
   clients.splice(0).forEach((client) => client.clear());
   clearFactoryDraftsForTests();
   localStorage.removeItem(COMPOSER_SEND_SHORTCUT_STORAGE_KEY);
@@ -602,26 +610,183 @@ it("searches the board, opens a result and saves a stage name", async () => {
   expect(screen.getByLabelText("Current route")).toHaveTextContent(`ticket=${TICKET_ID}`);
 });
 
-it("shares a project and links then unlinks its Slack channel", async () => {
+// A delayed refusal must remain visible when a user attempts to dismiss Share mid-write.
+it("keeps pending sharing open until its error is visible", async () => {
   const server = serve();
+  let finish!: () => void;
+  server.shareGate = new Promise<void>((resolve) => {
+    finish = resolve;
+  });
+  server.refuseShare = true;
   await resolveIdentity();
   mount(<SettingsView />);
   fireEvent.click(screen.getByRole("button", { name: "Share" }));
   const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
-  fireEvent.change(within(dialog).getByRole("textbox"), { target: { value: PERSON } });
-  fireEvent.click(within(dialog).getByRole("combobox", { name: "Level for the new share" }));
-  fireEvent.click(screen.getByRole("option", { name: "Editor" }));
+  const person = within(dialog).getByRole("combobox", { name: "User ID" });
+  fireEvent.change(person, { target: { value: PERSON } });
   fireEvent.click(within(dialog).getByRole("button", { name: "Share" }));
-  await within(dialog).findByText(PERSON);
-  expect(within(dialog).getByRole("combobox", { name: `Level for ${PERSON}` })).toHaveTextContent(
-    "Editor",
-  );
-  expect(server.shares).toEqual([{ user_id: PERSON, level: "editor", factory_enabled: true }]);
-  fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${PERSON}` }));
-  await waitFor(() => expect(within(dialog).queryByText(PERSON)).toBeNull());
+  await waitFor(() => expect(person).toBeDisabled());
+  fireEvent.keyDown(dialog, { key: "Escape" });
+  fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
+  fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
+  fireEvent.click(document.body);
+  finish();
+  expect(await screen.findByRole("alert")).toHaveTextContent("Sharing did not finish");
+  expect(dialog).toBeVisible();
+  expect(server.shares).toEqual([]);
   fireEvent.keyDown(dialog, { key: "Escape" });
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+});
 
+it.each(["standalone", "host", "host with member"])(
+  "shares a project across recipient lookup states (%s)",
+  async (mode) => {
+    const hostSearch = mode !== "standalone";
+    const preloadMember = mode !== "host";
+    const server = serve();
+    let finishEmptySearch!: () => void;
+    const emptySearch = new Promise<void>((resolve) => {
+      finishEmptySearch = resolve;
+    });
+    let finishMemberSearch!: () => void;
+    const memberSearch = new Promise<void>((resolve) => {
+      finishMemberSearch = resolve;
+    });
+    let rejectEmptySearch = true;
+    if (hostSearch) {
+      setOmnigentHostConfig({
+        searchUsers: async (query) => {
+          if (query === "stranger@example.test") {
+            await emptySearch;
+            if (rejectEmptySearch) {
+              rejectEmptySearch = false;
+              throw new Error("Directory unavailable");
+            }
+          }
+          if (query.toLowerCase().includes("read")) {
+            await memberSearch;
+            return [{ userId: PERSON }];
+          }
+          return [];
+        },
+      });
+    }
+    if (preloadMember) {
+      server.shares = [{ user_id: PERSON, level: "viewer", factory_enabled: true }];
+    }
+    await resolveIdentity();
+    mount(<SettingsView />);
+    fireEvent.click(screen.getByRole("button", { name: "Share" }));
+    const dialog = await screen.findByRole("dialog", { name: "Share Payments" });
+    // The host boundary supplies new people; standalone suggestions use existing shares.
+    if (preloadMember) await within(dialog).findByText(PERSON);
+    const person = within(dialog).getByRole("combobox", { name: "User ID" });
+    const user = userEvent.setup();
+    if (mode !== "host with member") {
+      await user.click(person);
+      fireEvent.change(person, { target: { value: "stranger@example.test" } });
+      expect(within(dialog).queryByRole("option")).toBeNull();
+      if (hostSearch) {
+        // Enter must not submit before the debounce or during a lookup.
+        await user.keyboard("{Enter}");
+        expect(server.shares).toEqual([]);
+        expect(person).toHaveValue("stranger@example.test");
+        await within(dialog).findByText("Searching…");
+        expect(within(dialog).getByRole("status")).toHaveTextContent(
+          "Enter waits for people search",
+        );
+        await user.keyboard("{Enter}");
+        expect(server.shares).toEqual([]);
+        expect(person).toHaveValue("stranger@example.test");
+        await act(async () => {
+          finishEmptySearch();
+        });
+        // Failed lookup and keyboard retry must not silently grant a typed prefix.
+        await within(dialog).findByRole("button", { name: "Retry search" });
+        expect(within(dialog).getByRole("status")).toHaveTextContent("People search failed");
+        expect(within(dialog).queryByText("No matches")).toBeNull();
+        await user.keyboard("{Escape}{Enter}");
+        expect(server.shares).toEqual([]);
+        const reopenedRetry = within(dialog).getByRole("button", { name: "Retry search" });
+        expect(reopenedRetry).toBeVisible();
+        await user.tab();
+        expect(reopenedRetry).toHaveFocus();
+        await user.keyboard("{Escape}");
+        expect(person).toHaveFocus();
+        expect(within(dialog).queryByRole("button", { name: "Retry search" })).toBeNull();
+        await user.keyboard("{Enter}{Tab}{Enter}");
+        await within(dialog).findByText("No matches");
+        expect(person).toHaveFocus();
+      }
+      // Empty-list navigation must still allow native submission of an unmatched ID.
+      await user.keyboard("{ArrowUp}{Enter}");
+      await within(dialog).findByRole("button", {
+        name: "Stop sharing with stranger@example.test",
+      });
+      expect(server.shares.some((share) => share.user_id === "stranger@example.test")).toBe(true);
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: "Stop sharing with stranger@example.test" }),
+      );
+      await waitFor(() => expect(within(dialog).queryByText("stranger@example.test")).toBeNull());
+    }
+    await user.click(person);
+    fireEvent.change(person, { target: { value: "REAd" } });
+    if (preloadMember) {
+      expect(within(dialog).getByRole("option", { name: PERSON })).toBeVisible();
+      fireEvent.keyDown(person, { key: "ArrowDown" });
+    }
+    if (hostSearch) {
+      await within(dialog).findByText("Searching…");
+      if (preloadMember) {
+        // A highlighted option must remain a real DOM target while the host lookup runs.
+        const activeId = person.getAttribute("aria-activedescendant");
+        expect(activeId).toBeTruthy();
+        expect(document.getElementById(activeId!)).toBeVisible();
+      }
+      await act(async () => {
+        finishMemberSearch();
+      });
+    } else {
+      await act(async () => {
+        await new Promise<void>((resolve) => {
+          setTimeout(resolve, 350);
+        });
+      });
+    }
+    expect(await within(dialog).findByRole("option", { name: PERSON })).toBeVisible();
+    if (!preloadMember) fireEvent.keyDown(person, { key: "ArrowDown" });
+    // A duplicate-only host response must preserve the member highlighted before debounce.
+    await user.keyboard("{Enter}");
+    expect(server.requests).not.toContain(`PUT ${PROJECT}/factory/shares/REAd`);
+    expect(person).toHaveValue(PERSON);
+    fireEvent.click(within(dialog).getByRole("combobox", { name: "Level for the new share" }));
+    fireEvent.click(screen.getByRole("option", { name: "Editor" }));
+    fireEvent.click(within(dialog).getByRole("button", { name: "Share" }));
+    await within(dialog).findByText(PERSON);
+    await waitFor(() =>
+      expect(
+        within(dialog).getByRole("combobox", { name: `Level for ${PERSON}` }),
+      ).toHaveTextContent("Editor"),
+    );
+    expect(server.shares).toEqual([{ user_id: PERSON, level: "editor", factory_enabled: true }]);
+    await user.click(person);
+    fireEvent.change(person, { target: { value: "REAd" } });
+    expect(await within(dialog).findAllByRole("option", { name: PERSON })).toHaveLength(1);
+    await user.keyboard("{Enter}");
+    expect(person).toHaveValue("REAd");
+    expect(server.requests).not.toContain(`PUT ${PROJECT}/factory/shares/REAd`);
+    fireEvent.change(person, { target: { value: "" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: `Stop sharing with ${PERSON}` }));
+    await waitFor(() => expect(within(dialog).queryByText(PERSON)).toBeNull());
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  },
+);
+
+it("parses Slack links and completes the channel lifecycle", async () => {
+  const server = serve();
+  await resolveIdentity();
+  mount(<SettingsView />);
   const slack = await screen.findByRole("region", { name: /Slack channels/ });
   const channel = within(slack).getByRole("textbox", { name: "Channel link or ID" });
   const workspace = within(slack).getByRole("textbox", { name: "Workspace ID (optional)" });

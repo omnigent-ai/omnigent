@@ -6,14 +6,17 @@ The existing human-only settings route and owner-only setting permissions apply.
 Managers and agent sessions cannot change it. All project readers can inspect
 its canonical form through `GET /v1/projects/{project_id}/factory`.
 
-This document prepares a common policy representation. Ticket filing,
-classification, completion-stage moves and sign-off authority retain their
-existing behavior. Landing decisions remain advisory. Start instructions are
-text guidance and grant no permission. The legacy `factory.kinds` setting still
-controls only the safe plain-text index; saving `work_rules` does not reindex
-existing tickets or change that index's allowlist.
-The API stores and returns start instructions; session instruction delivery is
-left to a later change.
+The advisory sign-off decisions, ask routing and router guidance read the same
+validated policy. Ticket filing, classification authority, completion-stage
+moves and sign-off authority retain their existing behavior. No production
+action calls the landing helper. Start instructions are delivered beside identity
+instructions as owner-written guidance: they may narrow the mandate but never
+widen it, authorize an action or remove a structured gate.
+
+The plain index remains unchanged for every project. Legacy `factory.kinds`
+controls its allowlist, which still matches exact spelling; `Bug` and ` bug `
+remain unindexed. Policy lookup alone strips whitespace and lowercases kind IDs.
+Raw labels remain unchanged. Index normalization needs a separate reindex plan.
 
 ## Document
 
@@ -28,8 +31,8 @@ Each kind has these fields:
   value of the existing `kind` ticket label.
 - `name`: a nonblank display name of up to 80 characters. Changing it does not
   change requirements.
-- `file_by`: `existing_editors` by default, or `owner`. This is policy data for
-  later consumers; it does not change ticket filing permissions today.
+- `file_by`: `existing_editors` by default, or `owner`. This remains policy data;
+  it does not change ticket filing permissions.
 - `start`: an object with `instructions`, at most 512 UTF-8 bytes of guidance.
 - `land`: an object with `owner` and `non_owner` profiles. Each explicit profile
   contains `allowed` (a boolean) and a unique `requires` list drawn from
@@ -76,3 +79,27 @@ unknown kind returns an actionable error and does not change ticket labels.
 The canonical document must fit in 12,000 JSON-escaped characters, and the whole
 project config must still fit its existing 64 KiB limit. Validation failures
 leave the stored document unchanged.
+
+## Invalid stored policy and repair
+
+Version 1 retains its original nine required IDs even if later versions add new
+built-ins. Unknown versions and malformed stored documents block landing.
+Settings reads still succeed, with `work_rules: null` and an actionable
+`work_rules_error`. Landing advice stays blocked and reports the problem. Pending sign-offs contain
+the existing human sign-off requirements from before work rules, so an invalid
+document cannot drop product approval. Landing diagnostics never reroute questions or
+prevent an ordinary reply from answering them.
+The condition is logged once per document fingerprint, with a bounded cache.
+
+Only the owner may submit a complete, valid replacement. If the previous policy
+cannot be validated, no last-valid policy is assumed: the replacement must set
+`file_by` to `owner` for every kind, block both landing profiles and retain all
+four requirements. Removing the invalid document is refused. This conservative
+repair does not grant a policy relaxation; that still needs the later reset flow.
+Unrelated settings remain editable under their existing permissions.
+
+Saving the default landing profiles preserves the same advice, asks and router
+text as having no rules, including tickets without a kind. Absent and saved-default policy keep
+the existing unknown-kind advice. Non-default configured policy blocks unknown
+and empty kinds, including owner-requested tickets and repaired strict policy. Start guidance uses its own
+`project_start_guidance` wrapper with the same defusing and UTF-8 bounds.

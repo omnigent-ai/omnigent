@@ -22,7 +22,7 @@ export interface WorkspaceTab {
   id: TabId;
   place: WorkspacePlace;
   binding?: TabBinding;
-  /** The one Files tab, which navigates in place. */
+  /** A Files tab, which browses with its tree and navigates in place; there can be several. */
   role?: "files";
   openedBy: TabOpener;
   attention?: PendingPlace;

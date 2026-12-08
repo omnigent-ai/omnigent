@@ -2740,6 +2740,7 @@ def create_app(
                     owned_hosts=dispatch_hooks.owned_hosts,
                     dispatch_enabled=dispatch_hooks.dispatch_enabled,
                     poll_interval=dispatch_hooks.poll_interval,
+                    fire_stagger=dispatch_hooks.fire_stagger,
                     # Skipping assumes the built-in executor's continued-session delivery.
                     busy_until=(
                         build_busy_until(fire_deps) if dispatch_hooks.on_fire is None else None
@@ -3176,6 +3177,10 @@ def create_app(
             ),
             factory_tables_ready=project_store.factory_tables_ready,
             sql_grants_ready=project_store.sql_grants_ready,
+            owner_handoffs_enabled=lambda: deployment_gate_enabled(
+                lambda: app.state.feature_flags.enabled(Feature.FACTORY_OWNER_HANDOFFS),
+                "factory_owner_handoffs",
+            ),
             agent_store=agent_store,
             agent_cache=agent_cache,
             artifact_store=artifact_store,
@@ -4899,7 +4904,8 @@ def create_app(
 
     app.include_router(
         create_mcp_gateway_router(
-            McpPolicyAdapter(conversation_store, agent_store, auth_provider, permission_store)
+            McpPolicyAdapter(conversation_store, agent_store, auth_provider, permission_store),
+            factory_enabled=app.state.factory is not None and app.state.factory.may_be_enabled(),
         ),
         prefix="/v1",
         tags=["mcp_gateway"],
@@ -6665,6 +6671,11 @@ def create_app(
     app.add_middleware(_RejectInternalPathsMiddleware, base_path=resolved_base_path)
 
     if plane != "all":
+        from omnigent.planes.routes import PROJECT_SERVED_NOW, SHARED_ROUTES, route_identity
+
+        app.state.project_served_routes = tuple(
+            route for route in app.routes if route_identity(route) in PROJECT_SERVED_NOW
+        )
         # Retain the existing endpoints and dependencies; only their ownership changes.
         # FastAPI GET routes do not implicitly add HEAD, so match GET exactly.
         project_route = "/v1/projects/{project_id}/factory"
@@ -6673,8 +6684,8 @@ def create_app(
             for route in app.routes
             if (
                 (
-                    getattr(route, "path", None) in (project_route, "/health")
-                    and getattr(route, "methods", None) == {"GET"}
+                    route_identity(route) in PROJECT_SERVED_NOW
+                    or route_identity(route) in SHARED_ROUTES
                 )
                 if plane == "project"
                 else not (

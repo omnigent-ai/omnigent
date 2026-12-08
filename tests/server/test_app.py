@@ -775,7 +775,7 @@ async def test_branding_snapshot_performs_no_request_time_io_or_decode(
     original_load = server_config_module.load_server_config
     original_read_bytes = Path.read_bytes
     original_validation = server_config_module._validated_image
-    original_image_open = server_config_module.Image.open
+    original_image_open = Image.open
     resolved_logo = logo.resolve()
 
     def _counted_load() -> dict[str, object]:
@@ -804,7 +804,7 @@ async def test_branding_snapshot_performs_no_request_time_io_or_decode(
     monkeypatch.setattr(server_config_module, "load_server_config", _counted_load)
     monkeypatch.setattr(Path, "read_bytes", _counted_read_bytes)
     monkeypatch.setattr(server_config_module, "_validated_image", _counted_validation)
-    monkeypatch.setattr(server_config_module.Image, "open", _counted_image_open)
+    monkeypatch.setattr(Image, "open", _counted_image_open)
 
     app = _build_branding_app(db_uri, tmp_path, "no-request-io")
     startup_counts = (config_loads, logo_reads, validations, pillow_opens)

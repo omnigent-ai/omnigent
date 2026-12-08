@@ -28,6 +28,10 @@ from omnigent.stores.project_store.access import DefaultProjectAccessProvider
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
 from tests.server.conftest import _sqlite_db_template as _sqlite_db_template
+from tests.server.conftest import mock_llm as mock_llm
+from tests.server.conftest import runtime_init as runtime_init
+from tests.server.routes.test_factory_routes import AS_ALICE
+from tests.server.routes.test_factory_routes import server as server
 from tests.server.test_project_access_provider import ALICE
 
 ACTOR = EventActor(user_id=ALICE)
@@ -358,6 +362,106 @@ def test_mysql_range_plans(store: Any, project: str, ticket: Any, outbox: bool) 
     assert all("filesort" not in (plan["Extra"] or "").lower() for plan in plans)
 
 
+def test_card_session_total_has_bounded_work(store: Any, project: str, ticket: Any) -> None:
+    """Guards examined link work as history grows; constant SELECT counts miss full scans."""
+    import re
+
+    from omnigent.db.db_models import SqlProjectTicketSession
+
+    cap = 500
+    work = []
+    steps = [0]
+
+    def tick() -> int:
+        steps[0] += 1
+        return 0
+
+    def measure(conn: Any, _cursor: Any, sql: str, args: Any, *_rest: Any) -> None:
+        if not sql.lstrip().upper().startswith("SELECT") or "project_ticket_sessions" not in sql:
+            return
+        driver = conn.connection
+        with contextlib.closing(driver.cursor()) as probe:
+            if store._dialect == "postgresql":
+                probe.execute("EXPLAIN (ANALYZE, FORMAT JSON) " + sql, args)
+                pending = [probe.fetchone()[0][0]["Plan"]]
+                examined = 0
+                while pending:
+                    node = pending.pop()
+                    pending.extend(node.get("Plans", []))
+                    if node.get("Relation Name") == "project_ticket_sessions":
+                        examined += (
+                            node["Actual Rows"] + node.get("Rows Removed by Filter", 0)
+                        ) * node["Actual Loops"]
+                work.append(examined)
+            elif store._dialect == "mysql":
+                probe.execute("EXPLAIN ANALYZE " + sql, args)
+                plan = probe.fetchone()[0]
+                scans = [
+                    line for line in plan.splitlines() if " on project_ticket_sessions " in line
+                ]
+                assert scans, plan
+                work.append(
+                    sum(
+                        float(rows) * int(loops)
+                        for line in scans
+                        for rows, loops in re.findall(
+                            r"actual time=[^)]* rows=([0-9.e+]+) loops=(\d+)", line
+                        )
+                    )
+                )
+            else:
+                probe.execute("EXPLAIN QUERY PLAN " + sql, args)
+                assert any(
+                    "SEARCH project_ticket_sessions USING COVERING INDEX" in row[-1]
+                    for row in probe.fetchall()
+                )
+                steps[0] = 0
+                driver.set_progress_handler(tick, 1)
+
+    def finish(conn: Any, _cursor: Any, sql: str, *_rest: Any) -> None:
+        if (
+            store._dialect == "sqlite"
+            and sql.lstrip().upper().startswith("SELECT")
+            and "project_ticket_sessions" in sql
+        ):
+            conn.connection.set_progress_handler(None, 0)
+            work.append(steps[0])
+
+    for count in (0, 500, 501, 5000):
+        with store._engine.begin() as connection:
+            connection.execute(
+                sa.delete(SqlProjectTicketSession).where(
+                    SqlProjectTicketSession.ticket_id == ticket.id
+                )
+            )
+            if count:
+                connection.execute(
+                    sa.insert(SqlProjectTicketSession),
+                    [
+                        {
+                            "workspace_id": 0,
+                            "project_id": project,
+                            "ticket_id": ticket.id,
+                            "session_id": uuid.uuid4().hex,
+                            "created_at": 1,
+                        }
+                        for _ in range(count)
+                    ],
+                )
+        sa.event.listen(store._engine, "before_cursor_execute", measure)
+        sa.event.listen(store._engine, "after_cursor_execute", finish)
+        try:
+            total = store.card_session_totals(project, [ticket.id]).get(ticket.id, 0)
+        finally:
+            sa.event.remove(store._engine, "before_cursor_execute", measure)
+            sa.event.remove(store._engine, "after_cursor_execute", finish)
+        if count > cap + 1:
+            assert work[-1] <= work[-2] + (32 if store._dialect == "sqlite" else 0), work
+        if store._dialect != "sqlite":
+            assert work[-1] <= cap + 1, work
+        assert total == min(count, cap + 1)
+
+
 def _create(store: Any, project: str, title: str = "Contract", **fields: Any) -> Any:
     return store.create_ticket(
         project, title=title, description="", stage_id="open", actor=ACTOR, **fields
@@ -437,7 +541,8 @@ def test_safe_filter_projections(
         ticket = _create(store, project, labels=labels, requested_by="BuildBot")
         with store._session_immediate("seed_stale_filter_columns") as session:
             row = session.get(SqlProjectTicket, (0, project, ticket.id))
-            row.owner_id = row.assignee_id = None
+            row.owner_id = "responsible@example.test"
+            row.assignee_id = None
             row.kind = None if expected is not None else "bug"
     if writer == "create":
         ticket = _create(store, project, labels=labels, requested_by="BuildBot")
@@ -463,7 +568,7 @@ def test_safe_filter_projections(
                 session_ids=UUID_SESSION_IDS,
             )
     assert _filter_columns(store, ticket, "owner_id", "assignee_id", "kind") == (
-        "BuildBot",
+        "BuildBot" if writer == "create" else "responsible@example.test",
         role,
         expected,
     )
@@ -750,9 +855,10 @@ def test_agent_audits_describe_only_changed_fields(
     )
 
 
-@pytest.mark.parametrize("view", ["ticket", "list", "stage", "owner"])
-def test_views_never_read_private_role_instructions(
-    service: Any, monkeypatch: pytest.MonkeyPatch, view: str
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view", ["ticket", "list", "stage", "owner", "route"])
+async def test_views_never_read_private_role_instructions(
+    service: Any, server: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, view: str
 ) -> None:
     """Guards the critical view privacy grid that must never read private role instructions."""
     from omnigent.db import envelope
@@ -766,10 +872,19 @@ def test_views_never_read_private_role_instructions(
         name="Builder",
         actor_user_id=ALICE,
         instructions="private-role-instructions",
+        session_overrides={"model": "private-role-overrides"},
     )
     filed = tickets.create_ticket(
         factory, owner, title="Assigned", labels=[{"key": "assignee", "value": role.name}]
     )
+    if view == "route":
+        from tests.server.test_project_access_provider import _seed_session
+
+        client, _, _ = await server("factory")
+        linked = _seed_session(db_uri, ALICE)
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(linked, owner.project.id)
+        factory.tickets.link_session(owner.project.id, filed["id"], linked)
+        factory.identities.set_active_session(owner.project.id, role.id, linked)
     assert factory._stores["usage_delivery"].flush()
     decrypted: list[Any] = []
     decrypt = cipher.decrypt_many
@@ -781,7 +896,13 @@ def test_views_never_read_private_role_instructions(
 
     monkeypatch.setattr(cipher, "decrypt_many", record)
     with recorded_statements(engines=[factory.tickets._engine]) as statements:
-        if view == "ticket":
+        if view == "route":
+            response = await client.get(
+                f"/v1/projects/{owner.project.id}/tickets", headers=AS_ALICE
+            )
+            assert response.status_code == 200, response.text
+            assert response.json()["data"][0]["card_status"]["agents"][0]["name"] == "Builder"
+        elif view == "ticket":
             tickets.get_ticket(factory, owner, filed["id"])
         else:
             filters = (
@@ -793,9 +914,20 @@ def test_views_never_read_private_role_instructions(
             )
             tickets.list_tickets(factory, owner, **filters)
     assert not any(
-        isinstance(value, bytes) and b"private-role-instructions" in value for value in decrypted
+        isinstance(value, bytes)
+        and (b"private-role-instructions" in value or b"private-role-overrides" in value)
+        for value in decrypted
     )
-    assert all("project_identities.instructions" not in sql for sql in statements)
+    assert all(
+        "project_identities.instructions" not in sql
+        and "project_identities.session_overrides" not in sql
+        for sql in statements
+    ), [
+        sql
+        for sql in statements
+        if "project_identities.instructions" in sql
+        or "project_identities.session_overrides" in sql
+    ]
 
 
 @pytest.mark.parametrize("reverse", [False, True])

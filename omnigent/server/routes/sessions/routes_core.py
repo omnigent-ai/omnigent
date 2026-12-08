@@ -309,6 +309,7 @@ from omnigent.server.session_orchestration import (
     require_named_source_private,
     require_orchestration_source,
 )
+from omnigent.server.session_provenance import with_execution_source
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.comment_store import CommentStore
@@ -1995,6 +1996,18 @@ def register_core_routes(
                 if not explicit_project:
                     body.project_id = inherited_project
                     body.model_fields_set.discard("project_id")
+        running_task = None
+        if source is not None and "project_id" not in body.model_fields_set:
+            from omnigent.server.scheduled.harness_settings import automation_running_in
+
+            # A worker an automation's run starts goes in the automation's current
+            # project, which may differ from the one its kept session was filed in.
+            running_task = await automation_running_in(
+                getattr(request.app.state, "scheduled_task_store", None),
+                source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY),
+                source_session_id=source.id,
+                user_id=user_id,
+            )
         agent_sibling = False
         if source is not None and request.app.state.feature_flags.enabled(
             Feature.SIBLING_SESSIONS
@@ -2031,6 +2044,8 @@ def register_core_routes(
                 # An agent that names another project gets a standalone session there;
                 # the source and destination checks above still apply.
                 body.sibling_source_id = None
+            elif running_task is not None and running_task.project_id != sibling_source.project_id:
+                body.sibling_source_id = None
             else:
                 body.sibling_source_id = sibling_source.id
                 body.project_id = sibling_source.project_id
@@ -2053,6 +2068,7 @@ def register_core_routes(
             source=source,
             orchestration_source=orchestration_source,
             launching_task=launching_task,
+            running_task=running_task,
         )
         if body.parent_session_id is not None:
             # A runner reconciles and retries its own timed-out child create, so
@@ -2070,6 +2086,7 @@ def register_core_routes(
         source: Conversation | None,
         orchestration_source: str | None,
         launching_task: ScheduledTask | None,
+        running_task: ScheduledTask | None = None,
         identity_source: str | None = None,
         propagate_identity_race: bool = False,
         role_session: RoleSessionRequest | None = None,
@@ -2080,6 +2097,8 @@ def register_core_routes(
         new one is retired unstarted, its input goes to that session, and that
         session is returned.
 
+        :param running_task: The automation whose run *source* is. A worker that names
+            no project is filed in its current project.
         :param identity_source: The verified agent session a server route starts a
             project identity's session for.
         """
@@ -2106,7 +2125,13 @@ def register_core_routes(
                     background_title_coordinator=background_title_coordinator,
                     project_store=project_store,
                     created_by_session_id=source.id if source is not None else None,
-                    created_by_project_id=source.project_id if source is not None else None,
+                    created_by_project_id=(
+                        running_task.project_id
+                        if running_task is not None
+                        else source.project_id
+                        if source is not None
+                        else None
+                    ),
                     created_by_scheduled_task_id=(
                         source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
                         if source is not None
@@ -2172,11 +2197,14 @@ def register_core_routes(
                             # ``initial_items`` are already persisted and forwarded by
                             # now, so suppress the runner's recovery turn or they run
                             # twice.
-                            init_body = await with_session_instructions(
-                                build_runner_session_init_payload(
+                            init_body = await with_execution_source(
+                                await with_session_instructions(
+                                    build_runner_session_init_payload(
+                                        conv,
+                                        server_version=VERSION,
+                                        suppress_recovery_turn=True,
+                                    ),
                                     conv,
-                                    server_version=VERSION,
-                                    suppress_recovery_turn=True,
                                 ),
                                 conv,
                             )
@@ -4929,14 +4957,17 @@ def register_core_routes(
                     try:
                         runner_init_resp = await _runner_client.post(
                             "/v1/sessions",
-                            json=await with_session_instructions(
-                                build_runner_session_init_payload(
-                                    conv,
-                                    server_version=VERSION,
-                                    suppress_recovery_turn=(
-                                        suppress_recovery_turn
-                                        or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                            json=await with_execution_source(
+                                await with_session_instructions(
+                                    build_runner_session_init_payload(
+                                        conv,
+                                        server_version=VERSION,
+                                        suppress_recovery_turn=(
+                                            suppress_recovery_turn
+                                            or conv.labels.get(SIDE_CHAT_LABEL_KEY) == "1"
+                                        ),
                                     ),
+                                    conv,
                                 ),
                                 conv,
                             ),

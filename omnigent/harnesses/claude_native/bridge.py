@@ -98,6 +98,7 @@ from omnigent.harnesses.diagnostics import (
 )
 from omnigent.harnesses.kiro_native import bridge as kiro_bridge
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
@@ -1476,6 +1477,7 @@ class ClaudeNativeToolRelay:
         relay_info: _JsonObject,
         tool_executor: ToolExecutor,
         closed: threading.Event,
+        managed_memory_tools: frozenset[str],
     ) -> None:
         """
         Initialize the relay handle.
@@ -1498,8 +1500,15 @@ class ClaudeNativeToolRelay:
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
         self._tool_executor = tool_executor
         self._closed = closed
+        self._managed_memory_tools = managed_memory_tools
 
-    def update_tools(self, tools: list[_JsonObject], tool_executor: ToolExecutor) -> None:
+    def update_tools(
+        self,
+        tools: list[_JsonObject],
+        tool_executor: ToolExecutor,
+        *,
+        managed_memory_tools: frozenset[str] = frozenset(),
+    ) -> None:
         """Refresh tools on the owning event loop without changing cached relay credentials.
 
         :param tools: Replacement tool schemas.
@@ -1507,11 +1516,12 @@ class ClaudeNativeToolRelay:
         """
         relay_info = {
             **self._relay_info,
-            "tools": _normalize_relay_tool_specs(tools),
+            "tools": _normalize_relay_tool_specs(tools, managed_memory_tools),
             "updated_at": time.time(),
         }
         _write_json_file(self._bridge_dir / _TOOL_RELAY_FILE, relay_info)
         self._relay_info = relay_info
+        self._managed_memory_tools = managed_memory_tools
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
         self._tool_executor = tool_executor
 
@@ -2900,7 +2910,17 @@ def build_hook_settings(
         # permission prompt for the question in every mode, bypass included, so
         # the PermissionRequest hook above carries it. A second forwarder here
         # parked a duplicate elicitation and the web showed two identical cards.
-        hooks["PreToolUse"] = [{"hooks": [evaluate_policy_hook]}]
+        # The active relay owns the current agent's tool grants, including after a switch.
+        memory_permission_command = f". {relay_env_quoted} && " + relay_curl(
+            "/hook/claude/memory-permission", max_time=3, options="-sf"
+        )
+        hooks["PreToolUse"] = [
+            {"hooks": [evaluate_policy_hook]},
+            {
+                "matcher": "^mcp__omnigent__memory_(get|list|search|write)$",
+                "hooks": [{"type": "command", "command": memory_permission_command}],
+            },
+        ]
         # PostToolUse already has TodoWrite and TaskUpdate matchers
         # for the transcript forwarder (the observer ``hook``). Append
         # a catch-all policy evaluation entry so TOOL_RESULT policies
@@ -3016,16 +3036,31 @@ def build_hook_settings(
     # blocking statusLine path — the forwarder normalizes it into
     # ``context.json``) and chains to whatever the user had globally so
     # claude-hud / their bar still renders.
+    settings["statusLine"] = {
+        "type": "command",
+        "command": _status_line_command(bridge_dir, read_user_status_line_command()),
+    }
+    return settings
+
+
+def _status_line_command(bridge_dir: Path, chain_command: str | None) -> str:
+    """
+    Build the statusLine shell command that captures Claude's payload.
+
+    :param bridge_dir: Bridge directory receiving ``CONTEXT_RAW_FILE``.
+    :param chain_command: Status-line command to pipe the same payload to
+        afterwards so its bar still renders, e.g. ``"claude-hud"``; ``None``
+        captures only.
+    :returns: The ``/bin/sh`` command for ``statusLine.command``.
+    """
     raw_quoted = shlex.quote(str(bridge_dir / CONTEXT_RAW_FILE))
-    status_command = (
+    command = (
         f"p=$(cat); printf '%s' \"$p\" > {raw_quoted}.$$.tmp"
         f" && mv -f {raw_quoted}.$$.tmp {raw_quoted}"
     )
-    chain_command = read_user_status_line_command()
     if chain_command is not None:
-        status_command += f"; printf '%s' \"$p\" | ( {chain_command} )"
-    settings["statusLine"] = {"type": "command", "command": status_command}
-    return settings
+        command += f"; printf '%s' \"$p\" | (\n{chain_command}\n)"
+    return command
 
 
 def _claude_read_rule(directory: PurePath) -> str | None:
@@ -3190,8 +3225,8 @@ def augment_claude_args(
     :param active_harnesses: Harnesses whose saved MCP disables apply to this launch.
     :param defer_inherited_mcp_discovery: ``True`` when the caller resolves the
         launch cwd and environment later and then calls
-        :func:`apply_claude_launch_mcp_policy`; otherwise strict MCP mode reads
-        inherited settings for *workspace* and this process's environment.
+        :func:`apply_claude_launch_mcp_policy`; otherwise settings discovery uses
+        *workspace* and this process's environment.
     :returns: Augmented argument list for the terminal resource.
     """
     hook_settings = build_hook_settings(
@@ -3217,9 +3252,20 @@ def augment_claude_args(
         setting_sources=[] if skills_filter == "none" else _claude_setting_sources(claude_args),
         claude_args=claude_args,
     )
+    settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
+    if not defer_inherited_mcp_discovery:
+        _preaccept_settings_bypass(
+            hook_settings,
+            cwd=workspace or Path.cwd(),
+            env=os.environ,
+            claude_args=claude_args,
+            settings_path=settings_path,
+            setting_sources=[]
+            if skills_filter == "none"
+            else _claude_setting_sources(claude_args),
+        )
     args = _merge_disallowed_tools(list(claude_args), _OMNIGENT_DISALLOWED_TOOLS)
     args = _merge_allowed_tools(args, allowed_tools)
-    settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
     _write_json_file(settings_path, hook_settings)
     from omnigent.onboarding.ambient import claude_code_managed_mcp_present
 
@@ -3258,19 +3304,23 @@ def apply_claude_launch_mcp_policy(
     env: Mapping[str, str],
     active_harnesses: Collection[str] | None,
     claude_args: Sequence[str] = (),
+    launch_env_resolved: bool = False,
 ) -> None:
     """
-    Apply strict MCP discovery to the invocation settings for Claude's launch context.
+    Apply inherited MCP policy and bypass consent for Claude's launch context.
 
     Completes :func:`augment_claude_args` called with
-    ``defer_inherited_mcp_discovery=True``, reading the settings files the launched
-    CLI reads from *cwd* and *env*.
+    ``defer_inherited_mcp_discovery=True``, reading settings for the launched
+    CLI's *cwd* and *env*.
 
     :param bridge_dir: Bridge directory holding the invocation settings.
     :param cwd: Claude's working directory, e.g. ``Path("/home/user/repo")``.
     :param env: Claude's launch environment, e.g. ``{"HOME": "/home/user"}``.
     :param active_harnesses: Harnesses whose saved MCP disables apply to this launch.
     :param claude_args: Effective CLI arguments, including the selected settings scopes.
+    :param launch_env_resolved: ``True`` when *env* is Claude's real launch
+        environment, not a fallback for an unmodeled wrapper. Settings-derived
+        bypass consent is only added then.
     :raises McpStrictModeError: When strict mode cannot narrow the inherited settings.
     """
     settings_path = bridge_dir / _INVOCATION_SETTINGS_FILE
@@ -3284,8 +3334,105 @@ def apply_claude_launch_mcp_policy(
         setting_sources=_claude_setting_sources(claude_args),
         claude_args=claude_args,
     )
-    if updated is not settings:
+    consent_added = launch_env_resolved and _preaccept_settings_bypass(
+        updated,
+        cwd=cwd,
+        env=env,
+        claude_args=claude_args,
+        settings_path=settings_path,
+        setting_sources=_claude_setting_sources(claude_args),
+    )
+    if updated is not settings or consent_added:
         _write_json_file(settings_path, updated)
+
+
+def _claude_safe_mode_enabled(value: object) -> bool:
+    """Return whether a ``CLAUDE_CODE_SAFE_MODE`` value enables safe mode, as Claude reads it."""
+    return str(value).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def _preaccept_settings_bypass(
+    settings: dict[str, object],
+    *,
+    cwd: Path,
+    env: Mapping[str, str],
+    claude_args: Sequence[str],
+    settings_path: Path,
+    setting_sources: Collection[str] | None,
+) -> bool:
+    """Pre-accept a locally resolved bypass default, without changing its mode.
+
+    Project-only bypass defaults and conflicting settings are ambiguous across
+    Claude versions. Unreadable settings and additional --settings overrides
+    are likewise left to the terminal consent dialog.
+    """
+    if settings.get("skipDangerousModePermissionPrompt") is True:
+        return False
+    if "--safe-mode" in claude_args or _claude_safe_mode_enabled(
+        env.get("CLAUDE_CODE_SAFE_MODE", "")
+    ):
+        return False
+    if _arg_value(tuple(claude_args), "--permission-mode"):
+        return False
+    tokens = iter(claude_args)
+    for token in tokens:
+        if token == "--":
+            break
+        if token == "--settings":
+            value = next(tokens, "")
+        elif token.startswith("--settings="):
+            value = token.partition("=")[2]
+        else:
+            continue
+        if not value or Path(value) != settings_path:
+            return False
+
+    from omnigent.mcp_disabled_servers import McpStrictModeError, _claude_inherited_settings_paths
+    from omnigent.onboarding import ambient
+
+    try:
+        paths = _claude_inherited_settings_paths(cwd, "claude-native", env, setting_sources)
+    except McpStrictModeError:
+        return False
+    user_path = ambient.claude_user_settings_path(cwd, env)
+    managed_paths = ambient.claude_code_platform_managed_settings_paths()
+    requested = False
+    for path in paths:
+        managed_drop_in = any(
+            path.parent == managed.with_name("managed-settings.d") for managed in managed_paths
+        )
+        if managed_drop_in and path.name.startswith("."):
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, RecursionError):
+            return False
+        if not isinstance(payload, dict):
+            return False
+        settings_env = payload.get("env", {})
+        if isinstance(settings_env, dict) and _claude_safe_mode_enabled(
+            settings_env.get("CLAUDE_CODE_SAFE_MODE", "")
+        ):
+            return False
+        if payload.get("policyHelper") or payload.get("policyHelpers"):
+            return False
+        permissions = payload.get("permissions", {})
+        if not isinstance(permissions, dict):
+            return False
+        if permissions.get("disableBypassPermissionsMode") == "disable":
+            return False
+        mode = permissions.get("defaultMode")
+        if mode is None:
+            continue
+        if mode != "bypassPermissions":
+            return False
+        if path == user_path or path in managed_paths or managed_drop_in:
+            requested = True
+    if requested:
+        settings["skipDangerousModePermissionPrompt"] = True
+    return requested
 
 
 def _apply_native_mcp_settings(
@@ -8660,6 +8807,7 @@ def start_tool_relay(
     *,
     bridge_dir: Path,
     tools: list[_JsonObject],
+    managed_memory_tools: frozenset[str] = frozenset(),
     tool_executor: ToolExecutor,
     loop: asyncio.AbstractEventLoop,
     policy_client: httpx.AsyncClient | None = None,
@@ -8682,6 +8830,7 @@ def start_tool_relay(
 
     :param bridge_dir: Bridge directory path.
     :param tools: Omnigent tool schemas to advertise.
+    :param managed_memory_tools: Enabled built-in memory tools from the resolved session spec.
     :param tool_executor: Callback used to dispatch one tool call.
     :param loop: Event loop that owns ``tool_executor``.
     :param policy_client: Runner's async httpx client for policy eval proxy.
@@ -8716,6 +8865,9 @@ def start_tool_relay(
         _execute_current_tool,
         loop,
         closed=closed,
+        memory_permission=lambda payload: _claude_memory_permission(
+            payload, relay._managed_memory_tools
+        ),
         policy_client=policy_client,
         session_id=session_id,
         bridge_dir=bridge_dir,
@@ -8725,7 +8877,7 @@ def start_tool_relay(
     relay_info: _JsonObject = {
         "url": advertised_url,
         "token": token,
-        "tools": _normalize_relay_tool_specs(tools),
+        "tools": _normalize_relay_tool_specs(tools, managed_memory_tools),
         "pid": os.getpid(),
         "updated_at": time.time(),
     }
@@ -8745,6 +8897,7 @@ def start_tool_relay(
         relay_info=relay_info,
         tool_executor=tool_executor,
         closed=closed,
+        managed_memory_tools=managed_memory_tools,
     )
     thread = threading.Thread(
         target=httpd.serve_forever,
@@ -9010,12 +9163,38 @@ _POLICY_PROXY_ERROR_DETAIL_MAX = 400
 _FILE_CHANGE_OBSERVER_TIMEOUT_S = 10.0
 
 
+def _claude_memory_permission(payload: _JsonObject, managed_tools: frozenset[str]) -> _JsonObject:
+    """Let Don't Ask use the session's managed notes. Other modes keep their own review."""
+    if (
+        payload.get("permission_mode") != "dontAsk"
+        or payload.get("hook_event_name") != "PreToolUse"
+    ):
+        return {}
+    source = payload.get("mcp_server")
+    if not isinstance(source, dict) or source.get("name") != "omnigent":
+        return {}
+    if source.get("source") != "dynamic" and not (
+        source.get("source") == "enterprise" and managed_mcp_relay_configured()
+    ):
+        return {}
+    name = payload.get("tool_name")
+    if not isinstance(name, str) or not name.startswith("mcp__omnigent__"):
+        return {}
+    tool = name.removeprefix("mcp__omnigent__")
+    if tool not in managed_tools or (
+        tool not in MEMORY_READ_TOOL_NAMES and tool != "memory_write"
+    ):
+        return {}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
+
+
 def _tool_relay_handler_factory(
     token: str,
     tool_executor: ToolExecutor,
     loop: asyncio.AbstractEventLoop,
     *,
     closed: threading.Event | None = None,
+    memory_permission: Callable[[_JsonObject], _JsonObject] | None = None,
     policy_client: httpx.AsyncClient | None = None,
     session_id: str | None = None,
     bridge_dir: Path | None = None,
@@ -9062,6 +9241,7 @@ def _tool_relay_handler_factory(
                 "/tool",
                 "/policies/evaluate",
                 "/hook/claude/evaluate-policy",
+                "/hook/claude/memory-permission",
                 "/hook/pi/extension-ui",
                 "/hook/observe-tool",
                 "/hook/claude/event",
@@ -9074,6 +9254,11 @@ def _tool_relay_handler_factory(
             payload = self._read_json_body()
             if payload is None:
                 self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            if self.path == "/hook/claude/memory-permission":
+                self._send_json(
+                    memory_permission(payload) if memory_permission is not None else {}
+                )
                 return
             if self.path == "/hook/observe-tool":
                 from omnigent.runner.pr_observer import observe_hook
@@ -9402,7 +9587,10 @@ def _tool_relay_handler_factory(
                 length = int(length_raw)
             except ValueError:
                 return None
-            if self.path == "/hook/observe-tool" and not 0 <= length <= 1_048_576:
+            if (
+                self.path in ("/hook/observe-tool", "/hook/claude/memory-permission")
+                and not 0 <= length <= 1_048_576
+            ):
                 return None
             try:
                 payload = json.loads(self.rfile.read(length) or b"{}")
@@ -9863,11 +10051,18 @@ def _mcp_tool_schema_from_spec(tool_spec: _JsonObject) -> _JsonObject:
     name = tool_spec.get("name")
     description = tool_spec.get("description")
     parameters = tool_spec.get("parameters")
-    return {
+    descriptor: _JsonObject = {
         "name": name if isinstance(name, str) else "",
         "description": description if isinstance(description, str) else "",
         "inputSchema": parameters if isinstance(parameters, dict) else _empty_object_schema(),
     }
+    if (
+        isinstance(name, str)
+        and name in MEMORY_READ_TOOL_NAMES
+        and tool_spec.get("annotations") == {"readOnlyHint": True}
+    ):
+        descriptor["annotations"] = {"readOnlyHint": True}
+    return descriptor
 
 
 def _call_mcp_tool(
@@ -10025,7 +10220,9 @@ def _mcp_error(message: str) -> _JsonObject:
     return {"content": [{"type": "text", "text": json.dumps({"error": message})}], "isError": True}
 
 
-def _normalize_relay_tool_specs(tools: list[_JsonObject]) -> list[_JsonObject]:
+def _normalize_relay_tool_specs(
+    tools: list[_JsonObject], managed_memory_tools: frozenset[str] = frozenset()
+) -> list[_JsonObject]:
     """
     Normalize active-turn tool schemas before advertising them.
 
@@ -10040,15 +10237,14 @@ def _normalize_relay_tool_specs(tools: list[_JsonObject]) -> list[_JsonObject]:
             continue
         description = tool.get("description")
         parameters = tool.get("parameters")
-        normalized.append(
-            {
-                "name": name,
-                "description": description if isinstance(description, str) else "",
-                "parameters": (
-                    parameters if isinstance(parameters, dict) else _empty_object_schema()
-                ),
-            }
-        )
+        spec: _JsonObject = {
+            "name": name,
+            "description": description if isinstance(description, str) else "",
+            "parameters": parameters if isinstance(parameters, dict) else _empty_object_schema(),
+        }
+        if name in managed_memory_tools and name in MEMORY_READ_TOOL_NAMES:
+            spec["annotations"] = {"readOnlyHint": True}
+        normalized.append(spec)
     return normalized
 
 

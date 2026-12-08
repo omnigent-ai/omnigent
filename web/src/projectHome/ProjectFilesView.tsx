@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { useInfiniteQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import { ChevronRightIcon, FolderIcon, FolderPlusIcon, XIcon } from "lucide-react";
+import { ChevronRightIcon, FolderIcon, XIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import {
@@ -19,6 +19,7 @@ import {
   ProjectFileUpload,
   fileReadDenied,
   refreshProjectFileLists,
+  type ProjectFileAction,
 } from "./ProjectFiles";
 import { ProjectLinkCreate } from "./ProjectLinks";
 import { ProjectFileViewer } from "./ProjectFileViewer";
@@ -60,9 +61,19 @@ export function ProjectFilesView({
     };
   }, []);
   const folder = search.get("folder") ?? "";
-  const [fileId, setFileId] = useState<string | null>(null);
+  const [fileDialog, setFileDialog] = useState<{ id: string; action: ProjectFileAction } | null>(
+    null,
+  );
+  const openFile = (id: string, action: ProjectFileAction = "view") =>
+    setFileDialog({ id, action });
   const [newFolder, setNewFolder] = useState("");
   const [creatingFolder, setCreatingFolder] = useState(false);
+  const newFolderInput = useRef<HTMLInputElement>(null);
+  const newMenuTrigger = useRef<HTMLButtonElement>(null);
+  const closeFolderForm = () => {
+    setCreatingFolder(false);
+    newMenuTrigger.current?.focus();
+  };
   const heading = useRef<HTMLHeadingElement>(null);
   const panel = onClose !== undefined;
   useEffect(() => {
@@ -146,19 +157,17 @@ export function ProjectFilesView({
         {writable && (
           <>
             <ProjectFileUpload projectId={projectId} folder={folder} label="Upload" />
-            <ProjectLinkCreate projectId={projectId} folder={folder} />
+            <ProjectLinkCreate
+              projectId={projectId}
+              projectName={projectName}
+              folder={folder}
+              triggerRef={newMenuTrigger}
+              onCreateFolder={() => {
+                setCreatingFolder(true);
+                requestAnimationFrame(() => newFolderInput.current?.focus());
+              }}
+            />
           </>
-        )}
-        {writable && (
-          <Button
-            size="sm"
-            variant="outline"
-            aria-label="New folder"
-            aria-expanded={creatingFolder}
-            onClick={() => setCreatingFolder(!creatingFolder)}
-          >
-            <FolderPlusIcon className="size-4" /> New
-          </Button>
         )}
         {onClose && (
           <Button size="icon-sm" variant="ghost" aria-label="Close files" onClick={onClose}>
@@ -194,6 +203,13 @@ export function ProjectFilesView({
           {writable && creatingFolder && (
             <form
               className="flex flex-wrap items-start gap-2"
+              onKeyDown={(event) => {
+                if (event.key === "Escape") {
+                  event.preventDefault();
+                  event.stopPropagation();
+                  closeFolderForm();
+                }
+              }}
               onSubmit={(event) => {
                 event.preventDefault();
                 if (newFolder.trim())
@@ -204,6 +220,7 @@ export function ProjectFilesView({
               }}
             >
               <Input
+                ref={newFolderInput}
                 autoFocus
                 aria-label="New folder name"
                 placeholder="New folder name"
@@ -218,6 +235,15 @@ export function ProjectFilesView({
                 disabled={!newFolder.trim() || create.isPending}
               >
                 Create folder
+              </Button>
+              <Button
+                type="button"
+                size="sm"
+                variant="ghost"
+                aria-label="Cancel folder"
+                onClick={closeFolderForm}
+              >
+                Cancel
               </Button>
             </form>
           )}
@@ -257,22 +283,25 @@ export function ProjectFilesView({
             ))}
           </nav>
           <FilePages query={folders} label="folders" />
-          {visible.length > 0 && <ProjectFileList files={visible} onOpen={setFileId} />}
+          {visible.length > 0 && (
+            <ProjectFileList files={visible} onOpen={openFile} canEdit={writable} />
+          )}
           {!files.isPending && !files.isError && visible.length === 0 && (
             <p className="text-sm text-muted-foreground">No files loaded in this folder.</p>
           )}
           <FilePages query={files} label="files" />
         </div>
       )}
-      {fileId && !accessLost && !unsupported && (
+      {fileDialog && !accessLost && !unsupported && (
         <ProjectFileViewer
-          key={fileId}
+          key={fileDialog.id}
           projectId={projectId}
-          fileId={fileId}
+          fileId={fileDialog.id}
+          initialAction={fileDialog.action}
           level={level}
-          onClose={() => setFileId(null)}
+          onClose={() => setFileDialog((current) => (current === fileDialog ? null : current))}
           onDeleted={(deletedId) =>
-            setFileId((current) => (current === deletedId ? null : current))
+            setFileDialog((current) => (current?.id === deletedId ? null : current))
           }
         />
       )}

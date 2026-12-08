@@ -1,15 +1,24 @@
 // Who a Factory project is shared with, and at which level. Only a Manager, the owner
 // included, may see or change it; the server enforces every level and sharing mode.
 
-import { type FormEvent, useId, useState, useSyncExternalStore } from "react";
 import {
+  type FormEvent,
+  type Ref,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from "react";
+import {
+  replaceEqualDeep,
   useInfiniteQuery,
   useIsMutating,
   useMutation,
   useQueryClient,
 } from "@tanstack/react-query";
 import { InfoIcon, ShareIcon, Trash2Icon } from "lucide-react";
-import { AddUserField } from "@/components/PermissionsModal";
+import { UserSuggestionCombobox } from "@/components/PermissionsModal";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import {
@@ -27,6 +36,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Spinner } from "@/components/ui/spinner";
+import { useUserSearch } from "@/hooks/useUserSearch";
 import {
   FACTORY_SHARE_LEVELS,
   type FactoryShareLevel,
@@ -39,6 +49,7 @@ import {
   writeErrorMessage,
 } from "@/lib/factoryApi";
 import { getCurrentUserId, subscribeIdentity } from "@/lib/identity";
+import type { UserSuggestion } from "@/lib/host";
 import { ApiError } from "@/lib/sessionsApi";
 import { FACTORY_SHARED_PROJECT_KEY } from "./useFactoryProject";
 
@@ -61,7 +72,7 @@ interface ShareChange {
 }
 
 /** A route this server lacks answers without an error code; Factory refusals carry one. */
-function sharingUnsupported(cause: unknown): boolean {
+export function sharingUnsupported(cause: unknown): boolean {
   return cause instanceof ApiError && [404, 405].includes(cause.status) && cause.code === null;
 }
 
@@ -71,11 +82,13 @@ export function FactoryShareButton({
   projectName,
   owner,
   level,
+  buttonRef,
 }: {
   projectId: string;
   projectName: string;
   owner: boolean;
   level: number;
+  buttonRef?: Ref<HTMLButtonElement>;
 }) {
   const [open, setOpen] = useState(false);
   const allowed = canManageShares(level);
@@ -84,7 +97,7 @@ export function FactoryShareButton({
   if (!allowed) return null;
   return (
     <>
-      <Button size="sm" variant="outline" onClick={() => setOpen(true)}>
+      <Button ref={buttonRef} size="sm" variant="outline" onClick={() => setOpen(true)}>
         <ShareIcon /> Share
       </Button>
       {open && (
@@ -143,6 +156,23 @@ export function FactoryShareDialog({
   });
   const listed = shares.data?.pages.flatMap((page) => page.data) ?? [];
   const [newUserId, setNewUserId] = useState("");
+  const userSearch = useUserSearch(newUserId);
+  const previousSuggestions = useRef<UserSuggestion[]>([]);
+  const suggestions = useMemo(() => {
+    const query = newUserId.trim().toLowerCase();
+    const visibleIds =
+      shares.data?.pages.flatMap((page) => page.data.map((share) => share.user_id)) ?? [];
+    const people = new Map<string, { userId: string; displayName?: string }>(
+      visibleIds
+        .filter((userId) => userId.toLowerCase().includes(query))
+        .map((userId) => [userId, { userId }]),
+    );
+    for (const person of userSearch.suggestions) people.set(person.userId, person);
+    previousSuggestions.current = replaceEqualDeep(previousSuggestions.current, [
+      ...people.values(),
+    ]);
+    return previousSuggestions.current;
+  }, [shares.data, newUserId, userSearch.suggestions]);
   const [newLevel, setNewLevel] = useState<FactoryShareLevel>("viewer");
   const [error, setError] = useState<string | null>(null);
   // A change that may end the caller's own Manager access waits for them to confirm it.
@@ -241,8 +271,12 @@ export function FactoryShareDialog({
   );
   if (shares.data === undefined && sharingUnsupported(shares.error)) {
     return (
-      <Dialog open onOpenChange={(next) => !next && onClose()}>
-        <DialogContent className="sm:max-w-lg" data-testid="factory-share-dialog">
+      <Dialog open onOpenChange={(next) => !next && !busy && onClose()}>
+        <DialogContent
+          className="sm:max-w-lg"
+          data-testid="factory-share-dialog"
+          showCloseButton={!busy}
+        >
           {header}
           <p role="status" className="text-sm text-muted-foreground">
             This server can’t share Factory projects yet. Update Omnigent to manage who has access
@@ -254,10 +288,20 @@ export function FactoryShareDialog({
   }
 
   return (
-    <Dialog open onOpenChange={(next) => !next && onClose()}>
+    <Dialog open onOpenChange={(next) => !next && !busy && onClose()}>
       <DialogContent
         className="flex max-h-[85dvh] flex-col sm:max-w-lg"
         data-testid="factory-share-dialog"
+        onEscapeKeyDown={(event) => {
+          // Radix listens before React's popup handler can dismiss only suggestions.
+          if (
+            event.target instanceof Element &&
+            event.target.closest('[data-factory-suggestions-open="true"]')
+          ) {
+            event.preventDefault();
+          }
+        }}
+        showCloseButton={!busy}
       >
         {header}
         <form onSubmit={submit} className="flex items-end gap-2">
@@ -265,8 +309,13 @@ export function FactoryShareDialog({
             <label htmlFor={userFieldId} className="text-sm font-medium text-muted-foreground">
               User ID
             </label>
-            <AddUserField
+            <UserSuggestionCombobox
+              requireSuggestionSelection
               id={userFieldId}
+              suggestions={suggestions}
+              isLoading={userSearch.isLoading}
+              isSearchSettled={userSearch.isSettled}
+              searchError={userSearch.hasError ? { retry: userSearch.retrySearch } : undefined}
               value={newUserId}
               onChange={setNewUserId}
               disabled={busy}

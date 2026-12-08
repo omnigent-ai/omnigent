@@ -246,11 +246,15 @@ def test_identity_settings_name_the_projects_identities_and_stay_bounded(
     assert project is not None and project.config["factory"]["retired_roles"] == {role.id: retired}
     refused(ErrorCode.INVALID_INPUT, router_identity=role.id)
 
+    assert identities.identity_exists(project_id, role.id)  # Retirement keeps the row.
+    assert not identities.identity_exists(uuid.uuid4().hex, role.id)
+
     # Deleting an identity drops the settings that name it.
     other = identities.create_identity(project_id, actor_user_id=OWNER, name="Ops")
     settings.update(project_id, actor_user_id=OWNER, changes={"router_identity": other.id})
     for identity_id in (role.id, other.id):
         assert identities.delete_identity(project_id, identity_id, actor_user_id=OWNER)
+        assert not identities.identity_exists(project_id, identity_id)
     stored = projects.get(project_id, user_id=OWNER)
     assert stored is not None and stored.config["factory"] == {"enabled": True}
 
@@ -906,7 +910,12 @@ def test_work_rules_settings_validation_grid(
     # Guards atomic, fail-closed policy validation across schema, limits and owner authority.
     from copy import deepcopy
 
-    from omnigent.factory.work_rules import default_work_rules, project_work_rules
+    from omnigent.factory.work_rules import (
+        check_work_rules_change,
+        default_work_rules,
+        project_work_rules,
+        validate_work_rules,
+    )
 
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Rules", OWNER)
@@ -916,13 +925,24 @@ def test_work_rules_settings_validation_grid(
     with pytest.raises(OmnigentError, match="Unknown work_rules kind"):
         rules.kind("not_configured")
     document = rules.document()
+    boundary = document["kinds"] + [{"id": f"custom_{n}", "name": "Custom"} for n in range(24)]
+    assert len(validate_work_rules({"format": 1, "kinds": boundary[:-1]}).kinds) == 32
+
+    def changed_at(source: Any, path: tuple[Any, ...], value: Any) -> Any:
+        changed = deepcopy(source)
+        target = changed
+        for part in path[:-1]:
+            target = target[part]
+        target[path[-1]] = value
+        return changed
+
     invalid: list[tuple[tuple[Any, ...], Any]] = [
         (("format",), 2),
         (("format",), True),
         (("format",), "1"),
         (("approvers",), [MANAGER]),
         (("kinds",), []),
-        (("kinds",), document["kinds"] * 4),
+        (("kinds",), boundary),
         (("kinds",), document["kinds"] + [document["kinds"][0]]),
         (("kinds", 0, "id"), "Feature"),
         (("kinds", 0, "id"), "x" * 65),
@@ -947,15 +967,14 @@ def test_work_rules_settings_validation_grid(
         for n in range(23)
     ]
     for path, value in invalid:
-        changed = deepcopy(document)
-        target: Any = changed
-        for part in path[:-1]:
-            target = target[part]
-        target[path[-1]] = value
+        changed = changed_at(document, path, value)
         with pytest.raises(OmnigentError) as refused:
             settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": changed})
         assert refused.value.code == ErrorCode.INVALID_INPUT, (path, value)
         assert "work_rules" in str(refused.value)
+        if path == ("kinds", 0, "land", "non_owner") and value is None:
+            # Generic rejection does not protect the field-specific repair instructions.
+            assert "kind feature" in str(refused.value) and "land.non_owner" in str(refused.value)
     with pytest.raises(OmnigentError, match="shorten") as too_large:
         settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": oversized})
     assert too_large.value.code == ErrorCode.INVALID_INPUT
@@ -972,8 +991,38 @@ def test_work_rules_settings_validation_grid(
     accepted = settings.update(project_id, actor_user_id=OWNER, changes={"work_rules": document})
     assert accepted is not None and project_work_rules(factory_settings(accepted.config)) == rules
     for bad_stored in (None, {}, {"format": 2, "kinds": []}):
-        with pytest.raises(OmnigentError, match="work_rules"):
-            project_work_rules({"work_rules": bad_stored})
+        assert project_work_rules({"work_rules": bad_stored}).error
+
+    # Each independent relaxation must fail even when every other repair safeguard holds.
+    strict = deepcopy(document)
+    requirements = ["approved", "product-ok", "risk-ok", "owner-ok"]
+    for kind in strict["kinds"]:
+        kind["file_by"] = "owner"
+        kind["land"] = {
+            who: {"allowed": False, "requires": requirements} for who in ("owner", "non_owner")
+        }
+    strict["kinds"].append({**deepcopy(strict["kinds"][0]), "id": "incident"})
+    relaxations = [
+        (("kinds", -1, "file_by"), "existing_editors"),
+        (("kinds", -1, "land", "non_owner"), None),
+        *((("kinds", -1, "land", who, "allowed"), True) for who in ("owner", "non_owner")),
+        *(
+            (
+                ("kinds", -1, "land", who, "requires"),
+                [key for key in requirements if key != removed],
+            )
+            for who in ("owner", "non_owner")
+            for removed in requirements[1:]
+        ),
+    ]
+    for before in ({"work_rules": strict}, {"work_rules": {}}):
+        check_work_rules_change(before, strict)
+        for path, value in relaxations:
+            replacement = changed_at(strict, path, value)
+            validate_work_rules(replacement)
+            with pytest.raises(OmnigentError) as refused:
+                check_work_rules_change(before, replacement)
+            assert refused.value.code == ErrorCode.CONFLICT, (path, value)
 
 
 def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> None:
@@ -996,6 +1045,9 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
     assert project_kinds({}) == frozenset(expected)
     assert project_kinds({"factory": {"kinds": ["incident"]}}) == {"incident"}
     rules = project_work_rules({})
+    # Display names are a public default independent of the kind-ID policy grid.
+    assert rules.kind("ux").name == "UX"
+    assert rules.kind(" FEATURE ").id == "feature"
     stage = default_stages().initial
     sha = "a" * 40
     for kind, (allowed, product) in expected.items():
@@ -1011,10 +1063,105 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
             assert decision.may_land == (
                 requester == OWNER or (requester == MANAGER and allowed and not product)
             )
-    for kind in ("unknown prose", " FEATURE ", ""):
+    assert land_gate(
+        [
+            {"key": "kind", "value": " FEATURE "},
+            {"key": "approved", "value": sha},
+            {"key": "product-ok"},
+        ],
+        stage=stage,
+        requested_by=MANAGER,
+        owner=OWNER,
+    ).may_land
+    for kind in ("unknown prose", ""):
         labels = [{"key": "kind", "value": kind}, {"key": "approved", "value": sha}]
         assert land_gate(labels, stage=stage, requested_by=OWNER, owner=OWNER).may_land
         assert not land_gate(labels, stage=stage, requested_by=MANAGER, owner=OWNER).may_land
     assert land_gate(
         [{"key": "approved", "value": sha}], stage=stage, requested_by=None, owner=None
     ).may_land
+
+    # Preserve legacy decisions, asks and guidance across default-policy inputs.
+    import dataclasses
+    import hashlib
+    import itertools
+
+    from omnigent.factory import asks, role_guidance
+    from omnigent.factory.ticket_kinds import DEFAULT_KINDS
+
+    def read(labels: Any, options: Any, question: Any, settings: Any) -> list[Any]:
+        return [
+            pending_sign_offs(labels, **options, settings=settings),
+            dataclasses.asdict(
+                land_gate(labels, stage=default_stages().initial, **options, settings=settings)
+            ),
+            asks.open_ask(
+                [*labels, {"key": "needs-human"}], None, **options, settings=settings
+            ).payload(),
+            asks.route_ask(
+                labels,
+                members={"owner@example.com": LEVEL_MANAGE, "editor@example.com": LEVEL_EDIT},
+                asker=None,
+                question=question,
+                **options,
+                settings=settings,
+            ).payload(),
+        ]
+
+    saved_defaults = {"work_rules": rules.document()}
+    rows = []
+    for kind, spelling, requester, owner, risk, supplied, question in itertools.product(
+        (*DEFAULT_KINDS, "unknown prose", ""),
+        range(3),
+        ("owner@example.com", "editor@example.com", "github:contributor", None),
+        ("owner@example.com", None),
+        (False, True),
+        (False, True),
+        (None, "product approval please", "@Editor which wording?"),
+    ):
+        value = (kind, kind.upper(), f" {kind.upper()} ")[spelling]
+        labels = [{"key": "kind", "value": value}, {"key": "approved", "value": "a" * 40}]
+        if risk:
+            labels.append({"key": "risk", "value": "review needed"})
+        if supplied:
+            labels.extend(
+                {"key": key, "value": "a" * 40} for key in ("product-ok", "risk-ok", "owner-ok")
+            )
+        options = {"requested_by": requester, "owner": owner}
+
+        row = read(labels, options, question, None)
+        assert row == read(labels, options, question, {})
+        # Saving compatibility defaults must preserve human sign-offs and all ask bytes.
+        saved = read(labels, options, question, saved_defaults)
+        assert row == saved
+        # Invalid stored policy must not drop human gates while landing remains blocked.
+        for bad in (None, {}, {"format": 99, "kinds": []}):
+            invalid = read(labels, options, question, {"work_rules": bad})
+            assert [invalid[index] for index in (0, 2, 3)] == [row[index] for index in (0, 2, 3)]
+            assert not invalid[1]["may_land"]
+        rows.append(row)
+    rows.append(
+        [
+            role_guidance.LEAD_SKILL,
+            role_guidance.ROUTER_GUIDANCE,
+            role_guidance.for_session(None, router_id=None),
+        ]
+    )
+    digest = hashlib.sha256(
+        json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
+    ).hexdigest()
+    assert digest == "c6225fbd3667e17f9c32b8de8eb2ee68a89b11684a75b28ea1dc7a340d5facf5"
+
+    # Review/SHA diagnostics belong to landing, not the human question's routing.
+    for approved in (None, "b" * 40):
+        labels = [
+            {"key": "kind", "value": "feature"},
+            {"key": "owner-ok", "value": "a" * 40},
+            {"key": "product-ok"},
+        ]
+        if approved:
+            labels.append({"key": "approved", "value": approved})
+        options = {"requested_by": "github:contributor", "owner": OWNER}
+        before = read(labels, options, "@Editor which wording?", None)
+        after = read(labels, options, "@Editor which wording?", saved_defaults)
+        assert before == after

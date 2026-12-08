@@ -75,10 +75,13 @@ class Feature(StrEnum):
     SPACES = "spaces"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     PULL_REQUESTS_V2 = "pull_requests_v2"
+    PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
+    WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
 
 
 class FeatureIntent(StrEnum):
@@ -476,6 +479,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.29.0",
     ),
     FeatureDefinition(
+        feature=Feature.PULL_REQUEST_OPEN_IN_OMNIGENT,
+        description="Open a pull request link in the chat's workspace sidebar on a plain click",
+        owner="web",
+        review_by_release="0.29.0",
+        follows=Feature.PULL_REQUESTS_V2,
+    ),
+    FeatureDefinition(
         feature=Feature.FACTORY_DIGEST_WRITES,
         description=(
             "Reserve ticket digests by default when Factory is enabled. Opt out while any "
@@ -485,6 +495,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         review_by_release="0.30.0",
         frontend_visible=False,
         follows=Feature.FACTORY,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_OWNER_HANDOFFS,
+        description=(
+            "Allow ticket ownership handoffs only after every writer sharing the database "
+            "preserves independent owners; retain that writer floor during rollback"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
     ),
     FeatureDefinition(
         feature=Feature.FACTORY,
@@ -503,6 +523,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Take files pasted or dropped on a terminal instead of losing them",
         owner="web",
         review_by_release="0.30.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.WORKING_COPY_SNAPSHOT,
+        description=(
+            "Capture each checkout's uncommitted work as a commit in a host-private Git store, "
+            "and serve the Diffs page's working-copy comparisons from it"
+        ),
+        owner="server",
+        review_by_release="0.32.0",
+        frontend_visible=False,
     ),
 )
 

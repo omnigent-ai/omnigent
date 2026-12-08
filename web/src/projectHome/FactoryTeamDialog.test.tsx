@@ -828,9 +828,10 @@ describe("the Factory Team", () => {
     renderHome();
     const dialog = await openTeam();
 
-    pick(dialog, "Mandate");
-    expect(within(dialog).getByRole("textbox", { name: "Mandate" })).toHaveAttribute("readonly");
-    expect(within(dialog).queryByRole("button", { name: "Save mandate" })).toBeNull();
+    // The mandate has its own dialog, from the project's menu.
+    expect(
+      within(within(dialog).getByRole("navigation")).queryByRole("button", { name: "Mandate" }),
+    ).toBeNull();
     expect(within(dialog).queryByRole("button", { name: /New role/ })).toBeNull();
 
     for (const name of ["Lead", "Reviewer", "Designer"]) {
@@ -1058,98 +1059,79 @@ describe("the Factory Team", () => {
     });
   });
 
-  it.each(["role", "mandate", "create"])(
-    "locks %s fields through mutation settlement",
-    async (kind) => {
-      let finishWrite = () => {};
-      let finishRefresh = () => {};
-      const pendingWrite = new Promise<void>((resolve) => {
-        finishWrite = resolve;
-      });
-      const pendingRefresh = new Promise<void>((resolve) => {
-        finishRefresh = resolve;
-      });
-      let written = false;
-      let refreshing = false;
-      const recorded = serve({
-        owned: true,
-        override: async (method, path) => {
-          if (method === "PATCH" || (method === "POST" && path === `${PROJECT}/identities`)) {
-            await pendingWrite;
-            written = true;
-          }
-          if (written && method === "GET" && path === `${PROJECT}/identities`) {
-            refreshing = true;
-            await pendingRefresh;
-            if (kind === "role") return [503, { error: { message: "Team unavailable" } }];
-          }
-          return undefined;
-        },
-      });
-      renderHome();
-      const dialog = await openTeam();
-      if (kind === "mandate") pick(dialog, "Mandate");
-      if (kind === "role") {
-        pick(dialog, "Designer");
-        fireEvent.click(within(dialog).getByRole("button", { name: "Delete…" }));
-      }
-      if (kind === "create") {
-        pick(dialog, "New role");
-        fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
-          target: { value: "Operator" },
-        });
-      }
-      const fieldName = kind === "mandate" ? "Mandate" : "Instructions";
-      const field = () => within(dialog).getByRole("textbox", { name: fieldName });
-      fireEvent.change(field(), { target: { value: "Submitted value" } });
-      const action = kind === "mandate" ? "Save mandate" : kind === "create" ? "Add role" : "Save";
-      fireEvent.click(within(dialog).getByRole("button", { name: action }));
-      await waitFor(() => expect(writes(recorded)).toHaveLength(1));
-      expect(field()).toHaveAttribute("readonly");
-      if (kind === "mandate") {
-        pick(dialog, "Designer");
-        pick(dialog, "Mandate");
-        expect(field()).toHaveAttribute("readonly");
-        expect(within(field().closest("form")!).getByRole("button")).toBeDisabled();
-        fireEvent.submit(field().closest("form")!);
-        expect(writes(recorded)).toHaveLength(1);
-      }
-      if (kind === "role") {
-        expect(within(dialog).getByRole("button", { name: "Retire…" })).toBeDisabled();
-        expect(within(dialog).getByRole("button", { name: "Delete Designer" })).toBeDisabled();
-        expect(within(dialog).getByRole("button", { name: "Start session" })).toBeDisabled();
-      }
-      if (kind !== "mandate")
-        expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveAttribute("readonly");
-      if (kind === "create")
-        expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveAttribute("readonly");
-      await act(async () => finishWrite());
-      if (kind !== "mandate") {
-        await waitFor(() => expect(refreshing).toBe(true));
-        expect(field()).toHaveAttribute("readonly");
-        if (kind === "role") {
-          expect(within(dialog).getByRole("button", { name: "Retire…" })).toBeDisabled();
-          expect(within(dialog).getByRole("button", { name: "Delete Designer" })).toBeDisabled();
-          expect(within(dialog).getByRole("button", { name: "Start session" })).toBeDisabled();
+  it.each(["role", "create"])("locks %s fields through mutation settlement", async (kind) => {
+    let finishWrite = () => {};
+    let finishRefresh = () => {};
+    const pendingWrite = new Promise<void>((resolve) => {
+      finishWrite = resolve;
+    });
+    const pendingRefresh = new Promise<void>((resolve) => {
+      finishRefresh = resolve;
+    });
+    let written = false;
+    let refreshing = false;
+    const recorded = serve({
+      owned: true,
+      override: async (method, path) => {
+        if (method === "PATCH" || (method === "POST" && path === `${PROJECT}/identities`)) {
+          await pendingWrite;
+          written = true;
         }
-        expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveAttribute("readonly");
-        if (kind === "create")
-          expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveAttribute("readonly");
-        await act(async () => finishRefresh());
-      }
-      await waitFor(() => expect(field()).not.toHaveAttribute("readonly"));
-      expect(field()).toHaveValue("Submitted value");
-      if (kind === "create") {
-        expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveValue("Operator");
-        expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
-      } else if (kind === "mandate") {
-        expect(within(dialog).getByRole("button", { name: action })).toBeDisabled();
-        expect(writes(recorded)).toHaveLength(1);
-      } else {
-        expect(within(dialog).getByText(SNAPSHOT_NOTE)).toBeInTheDocument();
-      }
-    },
-  );
+        if (written && method === "GET" && path === `${PROJECT}/identities`) {
+          refreshing = true;
+          await pendingRefresh;
+          if (kind === "role") return [503, { error: { message: "Team unavailable" } }];
+        }
+        return undefined;
+      },
+    });
+    renderHome();
+    const dialog = await openTeam();
+    if (kind === "role") {
+      pick(dialog, "Designer");
+      fireEvent.click(within(dialog).getByRole("button", { name: "Delete…" }));
+    }
+    if (kind === "create") {
+      pick(dialog, "New role");
+      fireEvent.change(within(dialog).getByRole("textbox", { name: "Name" }), {
+        target: { value: "Operator" },
+      });
+    }
+    const field = () => within(dialog).getByRole("textbox", { name: "Instructions" });
+    fireEvent.change(field(), { target: { value: "Submitted value" } });
+    const action = kind === "create" ? "Add role" : "Save";
+    fireEvent.click(within(dialog).getByRole("button", { name: action }));
+    await waitFor(() => expect(writes(recorded)).toHaveLength(1));
+    expect(field()).toHaveAttribute("readonly");
+    if (kind === "role") {
+      expect(within(dialog).getByRole("button", { name: "Retire…" })).toBeDisabled();
+      expect(within(dialog).getByRole("button", { name: "Delete Designer" })).toBeDisabled();
+      expect(within(dialog).getByRole("button", { name: "Start session" })).toBeDisabled();
+    }
+    expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveAttribute("readonly");
+    if (kind === "create")
+      expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveAttribute("readonly");
+    await act(async () => finishWrite());
+    await waitFor(() => expect(refreshing).toBe(true));
+    expect(field()).toHaveAttribute("readonly");
+    if (kind === "role") {
+      expect(within(dialog).getByRole("button", { name: "Retire…" })).toBeDisabled();
+      expect(within(dialog).getByRole("button", { name: "Delete Designer" })).toBeDisabled();
+      expect(within(dialog).getByRole("button", { name: "Start session" })).toBeDisabled();
+    }
+    expect(within(dialog).getByRole("textbox", { name: "Model" })).toHaveAttribute("readonly");
+    if (kind === "create")
+      expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveAttribute("readonly");
+    await act(async () => finishRefresh());
+    await waitFor(() => expect(field()).not.toHaveAttribute("readonly"));
+    expect(field()).toHaveValue("Submitted value");
+    if (kind === "create") {
+      expect(within(dialog).getByRole("textbox", { name: "Name" })).toHaveValue("Operator");
+      expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
+    } else {
+      expect(within(dialog).getByText(SNAPSHOT_NOTE)).toBeInTheDocument();
+    }
+  });
 
   it.each(["retire", "restore", "delete"])(
     "locks editing while %s settles across pane remounts",
@@ -1207,7 +1189,7 @@ describe("the Factory Team", () => {
       expect(within(dialog).getByRole("button", { name: "Save" })).toBeDisabled();
       fireEvent.submit(within(dialog).getByRole("button", { name: "Save" }).closest("form")!);
       expect(writes(recorded)).toHaveLength(1);
-      pick(dialog, "Mandate");
+      pick(dialog, "Lead");
       pick(dialog, roleName);
       expect(within(dialog).getByRole("textbox", { name: "Instructions" })).toHaveAttribute(
         "readonly",
@@ -1225,7 +1207,9 @@ describe("the Factory Team", () => {
       await act(async () => finishRefresh());
       await within(dialog).findByText(/Your changes are kept/);
       if (action === "delete") {
-        expect(within(dialog).getByRole("textbox", { name: "Mandate" })).toBeInTheDocument();
+        expect(
+          within(within(dialog).getByRole("navigation")).getByRole("button", { name: "Lead" }),
+        ).toHaveAttribute("aria-current", "true");
         expect(
           within(within(dialog).getByRole("navigation")).queryByRole("button", {
             name: "Designer",
@@ -1327,42 +1311,6 @@ describe("the Factory Team", () => {
       `/c/${LIVE_SESSION}`,
     );
     expect(writes(recorded)).toEqual([]);
-  });
-
-  it("says running sessions keep their instructions once the mandate is saved", async () => {
-    let refuse = true;
-    const recorded = serve({
-      owned: true,
-      override: (method, path) =>
-        refuse && method === "PATCH" && path === `${PROJECT}/factory/settings`
-          ? [403, { error: { message: "Mandate refused" } }]
-          : undefined,
-    });
-    renderHome();
-    const dialog = await openTeam();
-    pick(dialog, "Mandate");
-    fireEvent.change(within(dialog).getByRole("textbox", { name: "Mandate" }), {
-      target: { value: "Keep payments safe and fast." },
-    });
-    expect(within(dialog).queryByText(SNAPSHOT_NOTE)).toBeNull();
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save mandate" }));
-
-    expect(await within(dialog).findByRole("alert")).toHaveTextContent("Mandate refused");
-    expect(within(dialog).getByRole("textbox", { name: "Mandate" })).toHaveValue(
-      "Keep payments safe and fast.",
-    );
-    expect(within(dialog).queryByText(SNAPSHOT_NOTE)).toBeNull();
-    refuse = false;
-    fireEvent.click(within(dialog).getByRole("button", { name: "Save mandate" }));
-    expect(await within(dialog).findByText(SNAPSHOT_NOTE)).toBeInTheDocument();
-    expect(writes(recorded)).toHaveLength(2);
-    expect(writes(recorded).slice(1)).toEqual([
-      {
-        method: "PATCH",
-        path: `${PROJECT}/factory/settings`,
-        body: JSON.stringify({ mandate: "Keep payments safe and fast." }),
-      },
-    ]);
   });
 
   it("lets a Manager edit the Lead, and retire and delete roles", async () => {
@@ -1469,7 +1417,9 @@ describe("the Factory Team", () => {
             name: "Designer",
           }),
         ).toBeNull();
-        expect(within(dialog).getByRole("textbox", { name: "Mandate" })).toBeInTheDocument();
+        expect(
+          within(within(dialog).getByRole("navigation")).getByRole("button", { name: "Lead" }),
+        ).toHaveAttribute("aria-current", "true");
         if (reviewerMode === "list") {
           const reviewers = within(dialog).getByRole("group", { name: "Reviews changes" });
           expect(within(reviewers).getAllByRole("listitem")).toHaveLength(1);

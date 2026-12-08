@@ -93,7 +93,7 @@ const surfaces = vi.hoisted(
 );
 vi.mock("./TerminalPaneSurface", () => ({
   TerminalPaneSurface: (props: TerminalPaneSurfaceProps) => {
-    const { terminal, active, focusRequest } = props;
+    const { terminal, active, shown, focusRequest } = props;
     useEffect(() => {
       surfaces.set(terminal.id, props);
     });
@@ -101,6 +101,7 @@ vi.mock("./TerminalPaneSurface", () => ({
       <div
         data-testid={`terminal-${terminal.id}`}
         data-active={String(active)}
+        data-shown={String(shown ?? active)}
         data-focus-request={focusRequest ?? ""}
       >
         <div {...{ [TERMINAL_SURFACE_ATTRIBUTE]: "" }}>
@@ -371,8 +372,10 @@ describe("SplitPanesMainView", () => {
     expect(await screen.findByTestId(`terminal-${SHELL_ID}`)).toBeInTheDocument();
     expect(screen.getByTestId("tasks-spot")).toHaveTextContent("chat pane row");
     const tasksSlot = document.querySelector("[data-pane-strip-tasks-host]")!;
-    // After the pane's name, and before its switch at the row's end.
-    expect(tasksSlot.previousElementSibling).toHaveAttribute("data-testid", "pane-strip-name");
+    // After the pane's title, which holds its name, and before its switch at the row's end.
+    expect(
+      tasksSlot.previousElementSibling?.querySelector("[data-testid=pane-strip-name]"),
+    ).toHaveTextContent("Chat");
     expect(
       tasksSlot.compareDocumentPosition(
         document.querySelector("[data-pane-strip-view-toggle-host]")!,
@@ -423,6 +426,8 @@ describe("SplitPanesMainView", () => {
     rerender(<View conversationId={conversationId} />);
     expect(screen.getByTestId(`terminal-${SHELL_ID}`).dataset.active).toBe("true");
     expect(screen.getByTestId(`terminal-${AGENT_ID}`).dataset.active).toBe("false");
+    // The unfocused agent pane is still on screen, so a drop on it is for it.
+    expect(screen.getByTestId(`terminal-${AGENT_ID}`).dataset.shown).toBe("true");
   });
 
   it("tells the sidebar which shells it shows, so they never mount there too", async () => {
@@ -614,8 +619,9 @@ describe("SplitPanesMainView", () => {
     await screen.findByTestId(`terminal-${AGENT_ID}`);
     expect(document.querySelector("[data-chat-pane-body-host]")).not.toBeNull();
     expect(document.querySelector(`[data-pane-strip="${AGENT}"]`)?.textContent).toContain("Chat");
-    // Under the web chat, the agent's terminal keeps no keyboard.
+    // Under the web chat, the agent's terminal keeps no keyboard and isn't on screen.
     expect(screen.getByTestId(`terminal-${AGENT_ID}`).dataset.active).toBe("false");
+    expect(screen.getByTestId(`terminal-${AGENT_ID}`).dataset.shown).toBe("false");
   });
 
   it("holds a focus request for the chat pane until its composer is there to take it", async () => {
