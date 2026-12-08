@@ -4,12 +4,13 @@ import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProjectIdentity } from "@/lib/projectsApi";
 import type * as SessionsApi from "@/lib/sessionsApi";
-import { sendUserMessage } from "@/lib/sessionsApi";
+import { postEvent, sendUserMessage } from "@/lib/sessionsApi";
 import { NewProjectWelcome } from "./ProjectTicketBoard";
 
 const state = vi.hoisted(() => ({
   project: { id: "p1", name: "P", main_session_id: "lead-session" } as Record<string, unknown>,
   team: [] as Partial<ProjectIdentity>[],
+  harness: "claude-native",
 }));
 vi.mock("./useProjectAgentSession", () => ({
   useProjectRecord: () => ({ data: state.project }),
@@ -20,7 +21,8 @@ vi.mock("./useProjectIdentities", () => ({
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsApi>()),
   sendUserMessage: vi.fn(async () => ({ queued: false })),
-  getSessionSlim: vi.fn(async () => ({ id: "lead-session", harness: "claude-native" })),
+  getSessionSlim: vi.fn(async () => ({ id: "lead-session", harness: state.harness })),
+  postEvent: vi.fn(async () => ({ queued: false })),
 }));
 vi.mock("@/components/TidePool", () => ({ TidePoolScene: () => null }));
 
@@ -44,8 +46,10 @@ function renderWelcome() {
 
 afterEach(() => {
   cleanup();
+  vi.clearAllMocks();
   state.project = { id: "p1", name: "P", main_session_id: "lead-session" };
   state.team = [];
+  state.harness = "claude-native";
 });
 
 describe("a new project's welcome", () => {
@@ -60,6 +64,21 @@ describe("a new project's welcome", () => {
       expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith("lead-session", "/project-setup"),
     );
     expect(screen.getByTestId("location")).toHaveTextContent("/projects/p1/orchestrator");
+  });
+
+  it("runs the setup skill as a skill event for an in-process Lead", async () => {
+    state.team = [lead];
+    state.harness = "claude-sdk";
+    renderWelcome();
+    fireEvent.click(screen.getByRole("button", { name: "Set up the team" }));
+    // An in-process harness doesn't read "/project-setup" from a plain message.
+    await waitFor(() =>
+      expect(postEvent).toHaveBeenCalledExactlyOnceWith("lead-session", {
+        type: "slash_command",
+        data: { kind: "skill", name: "project-setup", arguments: "" },
+      }),
+    );
+    expect(sendUserMessage).not.toHaveBeenCalled();
   });
 
   it.each([

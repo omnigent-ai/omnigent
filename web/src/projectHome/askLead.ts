@@ -1,6 +1,7 @@
 import { useMutation } from "@tanstack/react-query";
 import { skillInvocationPrefix } from "@/lib/harnessSetup";
-import { getSessionSlim, sendUserMessage } from "@/lib/sessionsApi";
+import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
+import { getSessionSlim, postEvent, sendUserMessage } from "@/lib/sessionsApi";
 import { useNavigate, useSearchParams } from "@/lib/routing";
 import { projectOrchestratorPath, withoutProjectTool } from "./projectHomeNavigation";
 import { useProjectRecord } from "./useProjectAgentSession";
@@ -49,12 +50,21 @@ export function useAskLead(projectId: string | null) {
     mutationFn: async (text: string) => send(text, requireLead()),
     onSuccess: openLead,
   });
-  // Runs the setup skill directly, in the invocation the Lead's harness understands.
+  // Runs the setup skill directly, in the invocation the Lead's harness understands: a
+  // native terminal reads `/project-setup` itself; an in-process harness needs the event.
   const setUp = useMutation({
     mutationFn: async () => {
       const sessionId = requireLead();
-      const { harness } = await getSessionSlim(sessionId);
-      await send(projectSetupCommand(harness), sessionId);
+      const session = await getSessionSlim(sessionId);
+      if (isNativeTerminalSession(session)) {
+        await send(projectSetupCommand(session.harness), sessionId);
+        return;
+      }
+      const sent = await postEvent(sessionId, {
+        type: "slash_command",
+        data: { kind: "skill", name: PROJECT_SETUP_SKILL, arguments: "" },
+      });
+      if (sent.denied) throw new Error("You can't message this project's Lead.");
     },
     onSuccess: openLead,
   });

@@ -553,8 +553,9 @@ describe("OpenCode setup", () => {
 });
 
 describe("skillInvocationPrefix", () => {
-  it("returns $ for codex-native", () => {
+  it("returns $ for codex-native, in either spelling", () => {
     expect(skillInvocationPrefix("codex-native")).toBe("$");
+    expect(skillInvocationPrefix("native-codex")).toBe("$");
   });
 
   it("returns / for non-Codex native harnesses", () => {
