@@ -34,7 +34,6 @@ from tests.e2e.conftest import (
     configure_mock_llm,
     create_runner_bound_session,
     get_mock_requests,
-    release_mock_gate,
     upload_agent,
 )
 
@@ -298,7 +297,12 @@ def test_codex_native_parent_woken_by_finished_child(
             description="the parent orchestrator going idle after dispatch",
             deadline=deadline,
         )
-        release_mock_gate(mock_url)
+        # A release frees only a request already waiting, so retry until the child's arrives.
+        _wait_for(
+            lambda: httpx.post(f"{mock_url}/gate/release", timeout=5.0).json()["released"],
+            description="the worker's gated model request being released",
+            deadline=deadline,
+        )
         _wait_for(
             lambda: _CHILD_MARKER in _items_blob(client, child_id),
             description="the worker persisting its completion marker",
