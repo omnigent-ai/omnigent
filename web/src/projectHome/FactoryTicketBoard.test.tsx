@@ -694,6 +694,7 @@ describe("Expanded Factory ticket", () => {
     expect(comment).toHaveValue("Keep ticket draft");
   });
 
+  // The same editors must survive regrouping; remounts can silently discard drafts and focus.
   it("preserves description and comment drafts and keeps property errors in the main column", async () => {
     vi.stubGlobal("omnigentDesktop", { kind: "electron" });
     let panelWidth = 899;
@@ -703,6 +704,9 @@ describe("Expanded Factory ticket", () => {
       owned: true,
       level: LEVEL_EDIT,
       override: (method, path) => {
+        if (method === "GET" && path === `/v1/projects/${PROJECT_ID}/tickets/${TICKET_ID}`) {
+          return [200, ticket({ number: 1495 })];
+        }
         if (method === "GET" && path === pullRequestsPath) {
           return [200, { object: "list", data: [], next_cursor: null }];
         }
@@ -713,10 +717,17 @@ describe("Expanded Factory ticket", () => {
     });
     const client = renderHome(true);
     const panel = await openTicketCard();
-    fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
+    const editDescription = await within(panel).findByRole("button", { name: "Edit description" });
+    const content = within(panel).getByTestId("factory-ticket-content");
+    expect(within(content).getByRole("heading", { name: "Fix the login redirect" })).toBeVisible();
+    expect(within(content).getByText("T-1495")).toBeVisible();
+    const details = within(panel).getByRole("region", { name: "Ticket details" });
+    expect(within(details).getByRole("combobox", { name: "Stage" })).toBeVisible();
+    expect(within(details).getByTestId("factory-ticket-assignee")).toBeVisible();
+    fireEvent.click(editDescription);
     const title = within(panel).getByRole("textbox", { name: "Title" });
     const description = within(panel).getByRole("textbox", { name: "Description" });
-    expect(title.closest("header")).not.toBeNull();
+    expect(content).toContainElement(title);
     expect((title as HTMLInputElement).form).toBe(description.closest("form"));
     fireEvent.change(title, { target: { value: "Unsaved title" } });
     const comment = within(panel).getByRole("textbox", { name: "Comment" });
@@ -774,6 +785,10 @@ describe("Expanded Factory ticket", () => {
     const properties = await within(panel).findByRole("complementary", {
       name: "Ticket properties",
     });
+    expect(within(panel).getByTestId("factory-ticket-content")).toBe(content);
+    expect(content).toContainElement(title);
+    expect(properties).toContainElement(details);
+    expect(within(content).getByText("T-1495")).toBeVisible();
     expectPullRequestDraft();
     expect(within(properties).getByText("Requested by")).toBeInTheDocument();
     expect(within(properties).getByText("Owner")).toBeVisible();
@@ -805,7 +820,8 @@ describe("Expanded Factory ticket", () => {
     expect(description).toHaveValue("Unsaved description");
     expect(within(panel).getByRole("textbox", { name: "Title" })).toBe(title);
     expect(title).toHaveValue("Unsaved title");
-    expect(title.closest("header")).not.toBeNull();
+    expect(content).toContainElement(title);
+    expect(within(content).getByText("T-1495")).toBeVisible();
     expect(within(panel).getByRole("textbox", { name: "Comment" })).toBe(comment);
     expect(comment).toHaveValue("Unsaved comment");
     expect(within(panel).getByRole("alert")).toHaveTextContent("Stage update refused");
@@ -832,7 +848,9 @@ describe("Expanded Factory ticket", () => {
         within(panel).getByRole("heading", { name: "Fix the login redirect" }),
       ).toBeInTheDocument();
       expect(
-        within(bar).getByRole("button", { name: "Edit title: Fix the login redirect" }),
+        within(within(panel).getByTestId("factory-ticket-content")).getByRole("button", {
+          name: "Edit title: Fix the login redirect",
+        }),
       ).toBeInTheDocument();
       fireEvent.click(within(panel).getByRole("button", { name: "Expand ticket" }));
       expect(within(panel).getByTitle(fullLabel)).toBe(bar);
@@ -4339,7 +4357,9 @@ describe("Factory board cursor and draft handling", () => {
     renderHome(true);
     const panel = await openTicketCard();
     fireEvent.click(await within(panel).findByRole("button", { name: "Edit description" }));
-    expect(within(panel).getByRole("textbox", { name: "Title" }).closest("header")).not.toBeNull();
+    expect(within(panel).getByTestId("factory-ticket-content")).toContainElement(
+      within(panel).getByRole("textbox", { name: "Title" }),
+    );
     fireEvent.change(within(panel).getByRole("textbox", { name: "Title" }), {
       target: { value: "Keep my title draft" },
     });
