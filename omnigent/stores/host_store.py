@@ -852,13 +852,14 @@ class HostStore:
                 .where(
                     SqlHost.workspace_id == current_workspace_id(),
                     SqlHost.user_id == owner_id,
-                    SqlHost.deleted_at.is_(None),
                 )
                 .order_by(SqlHost.name)
                 .limit(21)
             ).all()
             now = now_epoch()
-            return len(rows) > 20 or any(host_is_live(_row_to_host(row), now) for row in rows)
+            return len(rows) > 20 or any(
+                row.deleted_at is None and host_is_live(_row_to_host(row), now) for row in rows
+            )
 
     def online_host_ids(self, host_ids: list[str]) -> set[str]:
         """

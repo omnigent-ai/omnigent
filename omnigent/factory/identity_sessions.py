@@ -252,9 +252,7 @@ async def start_identity_session(
             agent = default_project_agent(request, factory)
             if agent is None:
                 raise OmnigentError(
-                    f"Choose an agent for the {identity.name}"
-                    if online
-                    else f"Connect a host to start the {identity.name}",
+                    f"Choose an agent for the {identity.name}",
                     code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
                 )
             if not usable_by_identities(agent, project):
