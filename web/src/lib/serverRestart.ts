@@ -7,7 +7,7 @@ export const SERVER_ANSWER_EVENT = "omnigent:server-answer";
 export function isRestartResponse(response: Response): boolean {
   return (
     [502, 503, 504].includes(response.status) &&
-    !response.headers?.get("content-type")?.includes("json")
+    !response.headers?.get("content-type")?.toLowerCase().includes("json")
   );
 }
 

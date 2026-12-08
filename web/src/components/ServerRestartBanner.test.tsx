@@ -32,14 +32,18 @@ afterEach(() => {
 it("shows sustained restart failures and refreshes cached data after recovery", async () => {
   vi.useFakeTimers();
   vi.spyOn(Math, "random").mockReturnValue(0.5);
-  let response: "before" | "unrelated" | "gateway" | "network" | "after" = "before";
+  let response: "before" | "unrelated" | "mixed-case-json" | "gateway" | "network" | "after" =
+    "before";
   const networkError = new TypeError("Failed to fetch");
   vi.stubGlobal("fetch", async () => {
     if (response === "network") throw networkError;
-    if (response === "unrelated") {
+    if (response === "unrelated" || response === "mixed-case-json") {
       return new Response('{"error":{"code":"runner_unavailable","message":"Runner offline"}}', {
         status: 503,
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type":
+            response === "mixed-case-json" ? "Application/JSON; Charset=UTF-8" : "application/json",
+        },
       });
     }
     if (response === "gateway")
@@ -72,8 +76,18 @@ it("shows sustained restart failures and refreshes cached data after recovery", 
   });
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
   // A real answer breaks the failure streak, even when it is an application error.
-  response = "unrelated";
-  await authenticatedFetch("/v1/example");
+  response = "mixed-case-json";
+  await act(async () => {
+    await Promise.all(
+      Array.from({ length: 3 }, async () => {
+        const error = await apiErrorFromResponse(await authenticatedFetch("/v1/example"));
+        expect(error.message).toBe("Runner offline");
+        expect(error.code).toBe("runner_unavailable");
+        expect(error.status).toBe(503);
+      }),
+    );
+  });
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
   response = "network";
   await act(async () => {
     await Promise.all(
