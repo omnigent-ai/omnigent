@@ -1274,6 +1274,7 @@ class _SwitchableServerClient:
         self.agent_id = agent_id
         self.bridge_id = bridge_id
         self.workflows_enabled = False
+        self.comment_replies_enabled = False
 
     class _Response:
         """Stub 200 response carrying a caller-supplied JSON body."""
@@ -1305,7 +1306,12 @@ class _SwitchableServerClient:
         """
         del kwargs
         if url == "/v1/info":
-            return self._Response({"features": {"workflows": self.workflows_enabled}})
+            return self._Response(
+                {
+                    "features": {"workflows": self.workflows_enabled},
+                    "comment_replies": self.comment_replies_enabled,
+                }
+            )
         if url.endswith("/labels"):
             labels = {BRIDGE_ID_LABEL_KEY: self.bridge_id} if self.bridge_id else {}
             return self._Response({"labels": labels})
@@ -1774,6 +1780,14 @@ async def test_native_relay_updates_workflow_tools_after_server_reconnect(
                     names = _relay_tool_names(relay_file)
                     assert names & JOURNAL_TOOL_NAMES == (JOURNAL_TOOL_NAMES if enabled else set())
                     assert "list_comments" in names
+                # Replies flip alone, with workflows and the spec unchanged.
+                for replies in (False, True, False):
+                    server_client.comment_replies_enabled = replies
+                    await app.state.catch_up_scan()
+                    await _launch_bridged(client, session_id)
+                    names = _relay_tool_names(relay_file)
+                    assert ("reply_to_comment" in names) is replies, sorted(names)
+                    assert names & JOURNAL_TOOL_NAMES == set()
             finally:
                 await client.delete(f"/v1/sessions/{session_id}")
     finally:

@@ -162,6 +162,7 @@ class _CommentRelayBinding:
     :param bridge_dir: Directory the relay wrote ``tool_relay.json`` into,
         e.g. ``Path("/tmp/omnigent-bridge/conv_abc123")``.
     :param workflows_enabled: Whether the workflow tools were advertised.
+    :param comment_replies_enabled: Whether ``reply_to_comment`` was advertised.
     :param routing_available: The routing stamp the advertised surface was built
         under; the advisor is advertised only while it is ``True``.
     """
@@ -170,6 +171,7 @@ class _CommentRelayBinding:
     spec_entry: _SpecEntry | None
     bridge_dir: Path
     workflows_enabled: bool = False
+    comment_replies_enabled: bool = False
     routing_available: bool = False
 
 
