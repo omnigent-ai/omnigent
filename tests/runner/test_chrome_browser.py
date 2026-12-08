@@ -779,7 +779,8 @@ async def test_sessions_on_one_chrome_each_get_their_own_tab_and_picker(tmp_path
     )
     await poll_until_async(lambda: _picker(second) == ["page-b"], timeout_s=5)
 
-    assert second_chrome.sent("Target.createTarget") == [{"url": "about:blank"}]
+    # Its own window: Chrome paints only a window's front tab, so a shared one would freeze.
+    assert second_chrome.sent("Target.createTarget") == [{"url": "about:blank", "newWindow": True}]
     assert _attached_targets(second_chrome) == ["page-b"]
     assert _picker(first) == ["page-1"]
     assert read_state(state_file).tabs == {"session-a": ["page-1"], "session-b": ["page-b"]}

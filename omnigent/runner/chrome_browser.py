@@ -656,13 +656,17 @@ class ChromeBrowserSession:
             )
 
     async def _create_own_tab(self) -> str:
-        """Open a blank tab and record it as this session's.
+        """Open a blank tab, in its own window when sessions share Chrome, and record it.
 
         Another session's viewer may claim a new tab before it is recorded here;
         that tab stays theirs and this session opens another.
         """
+        params: dict[str, Any] = {"url": "about:blank"}
+        if self._ownership is not None:
+            # Chrome paints only the front tab of a window, so sessions sharing one freeze.
+            params["newWindow"] = True
         for _attempt in range(_CREATE_TAB_ATTEMPTS):
-            created = await self._cdp.command("Target.createTarget", {"url": "about:blank"})
+            created = await self._cdp.command("Target.createTarget", params)
             created_id = str(created["targetId"])
             if self._ownership is None:
                 return created_id

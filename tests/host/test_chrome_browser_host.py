@@ -526,3 +526,8 @@ def test_the_saved_port_is_reused(tmp_path: Path) -> None:
     chrome_host.prepare()
 
     assert chrome_host.cdp_url == "http://127.0.0.1:45999"
+
+
+def test_covered_windows_keep_painting_so_every_session_streams(tmp_path: Path) -> None:
+    command = chrome_command("chrome", port=9, profile_dir=tmp_path, profile_directory=None)
+    assert "--disable-backgrounding-occluded-windows" in command

@@ -144,6 +144,8 @@ def chrome_command(
         "--no-first-run",
         "--no-default-browser-check",
         "--mute-audio",
+        # Each session streams its own window; headless Chrome stops painting covered ones.
+        "--disable-backgrounding-occluded-windows",
         f"--window-size={_WINDOW_SIZE}",
     ]
     if profile_directory:
