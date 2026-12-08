@@ -12476,6 +12476,42 @@ async def test_github_pr_update_reports_lock_contention_on_host(
     assert (target in {entry.url for entry in registry.list()}) == (action == "attach")
 
 
+@pytest.mark.parametrize("action", ["attach", "remove"])
+def test_github_pr_update_on_host_answers_with_only_the_links_when_asked(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, action: str
+) -> None:
+    from omnigent.host.frames import HostFsWriteFrame
+    from omnigent.runner import github_resource, pr_resource
+    from omnigent.runner.session_prs import PullRequestRef, SessionPrRegistry
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    checked: list[str] = []
+
+    def access_check(_root: str, reference: PullRequestRef, fields: str) -> dict[str, object]:
+        checked.append(fields)
+        return {"number": reference.number, "title": "Linked", "state": "OPEN"}
+
+    monkeypatch.setattr(github_resource, "_pr_json", access_check)
+    monkeypatch.setattr(pr_resource, "pr_info", lambda *_a, **_kw: pytest.fail("full read"))
+    url = "https://github.com/example/one/pull/42"
+    SessionPrRegistry("session").record(
+        [PullRequestRef.from_url(url)], relationship="created", source="test"
+    )
+    target = url.replace("42", "100") if action == "attach" else url
+    frame = HostFsWriteFrame(
+        request_id="pr-update",
+        op="github_prs_update",
+        workspace=str(tmp_path),
+        session_id="session",
+        params={"url": target, "action": action, "reply": "association"},
+    )
+    result = _make_host_process()._handle_fs_write(frame)
+    assert result.status == "ok", result.error
+    assert result.payload["reply"] == "association"
+    assert checked == (["number,url,title,state,isDraft"] if action == "attach" else [])
+    assert (target in {entry["url"] for entry in result.payload["prs"]}) == (action == "attach")
+
+
 def test_github_label_ops_are_served_on_host(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
