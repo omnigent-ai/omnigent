@@ -21,7 +21,7 @@ from omnigent.db.utils import get_or_create_engine
 from omnigent.entities import FunctionCallData, MessageData, NewConversationItem
 from omnigent.factory.access import FactoryAccess
 from omnigent.factory.identity_routes import create_identity_router
-from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, ROUTER_SETTING
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.planes.api import TurnDeliveryRequest
@@ -53,20 +53,24 @@ class _IdleSocket:
 
 
 @contextmanager
-def _paused_liveness(db_uri: str) -> Iterator[tuple[threading.Event, threading.Event]]:
-    """Pause one real delivery's final read before its persistence transaction."""
+def _paused_check_read(
+    db_uri: str, *, latest_item: bool = False
+) -> Iterator[tuple[threading.Event, threading.Event]]:
+    """Pause a real read before delivery or ownership-loss cleanup."""
     engine = get_or_create_engine(db_uri)
     entered, release = threading.Event(), threading.Event()
 
     def pause(conn, cursor, statement, parameters, context, executemany):
         sql = " ".join(statement.lower().split())
-        if (
-            sql.startswith(
+        selected = (
+            sql.startswith("select") and "from conversation_items" in sql and "order by" in sql
+            if latest_item
+            else sql.startswith(
                 "select omnigent_conversation_metadata.runner_id, "
                 "omnigent_conversation_metadata.runner_last_seen"
             )
-            and not entered.is_set()
-        ):
+        )
+        if selected and not entered.is_set():
             entered.set()
             assert release.wait(20), "delivery was not released"
 
@@ -139,6 +143,9 @@ def _failed_receipt_write(
         "receipt-retry",
         "router-replaced-empty",
         "router-replaced-saved",
+        "router-archived",
+        "router-closed",
+        "stale-cleanup",
         "destination-race",
         "lost-claim",
         "progress",
@@ -217,7 +224,8 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
         project_id, router_id, worker_id = (uuid.uuid4().hex for _ in range(3))
         workspaces = (
             (0,)
-            if scenario in {"query-budget", "batch-budget", "destination-race", "lost-claim"}
+            if scenario
+            in {"query-budget", "batch-budget", "destination-race", "lost-claim", "stale-cleanup"}
             else (0, 41)
         )
         for workspace in workspaces:
@@ -231,7 +239,7 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                     runner_id=f"router-{workspace}",
                     labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
                 )
-                if scenario != "router-replaced-empty":
+                if scenario not in {"router-replaced-empty", "router-archived", "router-closed"}:
                     stores.touch_runner_liveness([router.runner_id], int(time.time()))
                 factory.identities.set_active_session(project_id, LEAD_IDENTITY_UUID, router.id)
                 worker = stores.create_conversation(
@@ -368,7 +376,7 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
             stop_on_clock.update(workspaces)
         if scenario in {"destination-race", "lost-claim"}:
             # Fence a real in-flight save against a router change on another replica.
-            with _paused_liveness(db_uri) as (entered, release):
+            with _paused_check_read(db_uri) as (entered, release):
                 first = asyncio.create_task(check.check_once())
                 try:
                     assert await asyncio.to_thread(entered.wait, 10)
@@ -445,7 +453,12 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                         )
                         is True
                     )
-        if scenario in {"router-replaced-empty", "router-replaced-saved"}:
+        if scenario in {
+            "router-replaced-empty",
+            "router-replaced-saved",
+            "router-archived",
+            "router-closed",
+        }:
             # A replaced router must neither strand an empty pin nor duplicate a saved input.
             saved_in_first = scenario == "router-replaced-saved"
             receipts = {}
@@ -456,17 +469,42 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                     receipts[workspace] = receipt
                     assert destination == router_id
                     assert (stores.get_item(router_id, receipt) is not None) is saved_in_first
+                    identity_id = LEAD_IDENTITY_UUID
+                    invalid = scenario in {"router-archived", "router-closed"}
+                    if invalid:
+                        role = factory.identities.create_identity(
+                            project_id, actor_user_id=None, name="Coordinator"
+                        )
+                        identity_id = role.id
+                        if scenario == "router-archived":
+                            stores.update_conversation(router_id, archived=True)
+                        else:
+                            stores.set_labels(router_id, {"omnigent.closed": "true"})
+                        factory.settings.update(
+                            project_id, actor_user_id=None, changes={ROUTER_SETTING: identity_id}
+                        )
                     replacement = stores.create_conversation(
                         project_id=project_id,
                         agent_id=uuid.uuid4().hex,
                         runner_id=f"replacement-{workspace}",
-                        labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+                        labels={PROJECT_IDENTITY_LABEL_KEY: identity_id},
                     )
                     replacements[workspace] = replacement.id
                     stores.touch_runner_liveness([replacement.runner_id], int(time.time()))
                     assert factory.identities.set_active_session(
-                        project_id, LEAD_IDENTITY_UUID, replacement.id, expected=router_id
+                        project_id,
+                        identity_id,
+                        replacement.id,
+                        expected=None if invalid else router_id,
                     )
+                    if invalid:
+                        roles = factory.identities.list_identities(project_id)
+                        assert (
+                            next(
+                                role for role in roles.items if role.id == LEAD_IDENTITY_UUID
+                            ).active_session_id
+                            == router_id
+                        )
             # Lose checker memory before retrying the persisted decision.
             check = StuckToolCallCheck(
                 factory, stores, delivery, clock=clock, running_sessions=running_session_ids
@@ -533,6 +571,7 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                         for sql in reads
                     ) >= 2 or any(
                         "conversation_labels.key in (" in sql
+                        and "1!=1" not in sql.replace(" ", "")
                         and sql.partition("conversation_labels.key in (")[2].count(",") == 0
                         for sql in reads
                     )
@@ -561,12 +600,14 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                 labels = stores.get_conversation(worker_id).labels
                 pending = stores.list_pending_inputs(router_id)
                 assert ("omnigent.stuck" in labels) is not excluded
-                assert len(pending) == (0 if excluded or scenario == "receipt-retry" else 1)
+                assert len(pending) == (
+                    0 if excluded or scenario in {"receipt-retry", "late-stop-write"} else 1
+                )
                 if not excluded:
                     assert f"Bash `{command}`" in labels["omnigent.stuck"]
                     if scenario == "receipt-retry":
                         assert ":" in labels["omnigent.stuck.notified"]
-                    else:
+                    elif scenario != "late-stop-write":
                         assert worker_id in str(pending[0].data)
                 if scenario == "automatic-framing":
                     # Crafted tags must not turn worker text into owner instructions.
@@ -590,6 +631,78 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                     assert "press Stop" not in before + untrusted
                     assert after.count("press Stop") == 1
                     assert "session's owner" in after
+        if scenario == "stale-cleanup":
+            # A replica cleaning an old call must not erase a newer receipt from its successor.
+            with workspace_scope(0):
+                stores.append(
+                    worker_id,
+                    [
+                        NewConversationItem(
+                            type="message",
+                            response_id="turn",
+                            data=MessageData(role="assistant", agent="worker", content=[]),
+                        )
+                    ],
+                )
+                _session_status_cache.pop(worker_id, None)
+            with _paused_check_read(db_uri, latest_item=True) as (entered, release):
+                old = asyncio.create_task(check.check_once())
+                try:
+                    assert await asyncio.to_thread(entered.wait, 10)
+                    with workspace_scope(0):
+                        (new_call,) = stores.append(
+                            worker_id,
+                            [
+                                NewConversationItem(
+                                    type="function_call",
+                                    response_id="next-turn",
+                                    data=FunctionCallData(
+                                        agent="worker",
+                                        name="Bash",
+                                        arguments='{"command":"echo newer"}',
+                                        call_id="new-call",
+                                    ),
+                                )
+                            ],
+                        )
+                        now[0] = max(now[0], new_call.created_at) + 20 * 60 + 1
+                        _session_status_cache[worker_id] = "running"
+                    successor = StuckToolCallCheck(
+                        factory,
+                        stores,
+                        delivery,
+                        clock=clock,
+                        running_sessions=running_session_ids,
+                    )
+                    await successor.check_once()
+                    with workspace_scope(0):
+                        newer_labels = stores.get_conversation(worker_id).labels
+                        receipt = newer_labels["omnigent.stuck.notified"]
+                        assert ":" not in receipt
+                        assert stores.get_item(router_id, receipt) is not None
+                finally:
+                    release.set()
+                    await asyncio.wait_for(old, 10)
+            with workspace_scope(0):
+                role = factory.identities.create_identity(
+                    project_id, actor_user_id=None, name="Coordinator"
+                )
+                replacement = stores.create_conversation(
+                    project_id=project_id,
+                    agent_id=uuid.uuid4().hex,
+                    runner_id="replacement",
+                    labels={PROJECT_IDENTITY_LABEL_KEY: role.id},
+                )
+                stores.touch_runner_liveness([replacement.runner_id], int(time.time()))
+                assert factory.identities.set_active_session(project_id, role.id, replacement.id)
+                factory.settings.update(
+                    project_id, actor_user_id=None, changes={ROUTER_SETTING: role.id}
+                )
+                await successor.check_once()
+                assert stores.get_item(replacement.id, receipt) is None
+                assert stores.get_item(router_id, receipt) is not None
+                assert stores.get_conversation(worker_id).labels == newer_labels
+            return
         if scenario.startswith("stop-") or scenario in {
             "clear-failure",
             "archive-clear-failure",

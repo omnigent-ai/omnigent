@@ -10,11 +10,11 @@ import logging
 import re
 import time
 from bisect import bisect_right
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass
 
-from omnigent.entities import ConversationItem
+from omnigent.entities import Conversation, ConversationItem
 from omnigent.factory.background import background_scope
 from omnigent.factory.identity_store import (
     IDENTITY_PAGE_MAX,
@@ -148,10 +148,47 @@ class StuckToolCallCheck:
         if not remaining:
             self._cursor = None
 
-    async def _clear(self, workspace_id: int, session_id: str) -> None:
+    async def _clear(
+        self, workspace_id: int, session_id: str, observed: Mapping[str, str]
+    ) -> None:
         for key in (STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY):
-            await asyncio.to_thread(self._conversations.delete_label, session_id, key)
+            if key in observed:
+                await asyncio.to_thread(
+                    self._conversations.replace_label_if,
+                    session_id,
+                    key,
+                    expected=observed[key],
+                    value=None,
+                )
         self._labelled.discard((workspace_id, session_id))
+
+    async def _recipient(
+        self,
+        project_id: str,
+        owner_id: str | None,
+        identity_id: str | None,
+        candidate_id: str | None,
+        stuck_session_id: str,
+    ) -> Conversation | None:
+        """Validate a pinned or current router using the same bounded reads."""
+        if identity_id is None or candidate_id is None:
+            return None
+        router = await asyncio.to_thread(
+            self._conversations.get_conversation,
+            candidate_id,
+            label_keys=(PROJECT_IDENTITY_LABEL_KEY, CLOSED_LABEL_KEY),
+        )
+        if (
+            router is None
+            or router.archived
+            or is_session_closed(router.labels, router.title)
+            or parse_id(router.project_id) != parse_id(project_id)
+            or router.id == stuck_session_id
+            or router.labels.get(PROJECT_IDENTITY_LABEL_KEY) != identity_id
+            or await asyncio.to_thread(self._factory.owner_of_session, router) != owner_id
+        ):
+            return None
+        return router
 
     @staticmethod
     def _receipt(workspace_id: int, session_id: str, item_id: str) -> str:
@@ -169,11 +206,11 @@ class StuckToolCallCheck:
             label_keys=(STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY),
         )
         if conv is None:
-            await self._clear(workspace_id, session_id)
+            await self._clear(workspace_id, session_id, {})
             return
         if not stuck_tool_call_labels_are_valid(conv):
             if STUCK_LABEL_KEY in conv.labels or STUCK_NOTIFIED_LABEL_KEY in conv.labels:
-                await self._clear(workspace_id, session_id)
+                await self._clear(workspace_id, session_id, conv.labels)
             self._labelled.discard((workspace_id, session_id))
             return
         if not local_running:
@@ -187,7 +224,7 @@ class StuckToolCallCheck:
             )
             # A handoff removes local ownership while the persisted turn keeps running.
             if conv.project_id is None or progressed:
-                await self._clear(workspace_id, session_id)
+                await self._clear(workspace_id, session_id, conv.labels)
             else:
                 self._labelled.discard((workspace_id, session_id))
             return
@@ -198,7 +235,7 @@ class StuckToolCallCheck:
         )
         if project is None:
             if STUCK_LABEL_KEY in conv.labels or (workspace_id, session_id) in self._labelled:
-                await self._clear(workspace_id, session_id)
+                await self._clear(workspace_id, session_id, conv.labels)
             return
         scope = await asyncio.to_thread(self._owner_scope, project.user_id)
         with scope:
@@ -209,7 +246,7 @@ class StuckToolCallCheck:
             call = open_tool_call(item)
             if conv.archived or call is None or self._clock() - call.opened_at < STUCK_AFTER_S:
                 if STUCK_LABEL_KEY in conv.labels or (workspace_id, session_id) in self._labelled:
-                    await self._clear(workspace_id, session_id)
+                    await self._clear(workspace_id, session_id, conv.labels)
                 return
             assert item is not None
             receipt = self._receipt(workspace_id, session_id, item.id)
@@ -241,8 +278,19 @@ class StuckToolCallCheck:
                 if destination is not None
                 else None
             )
-            if destination is not None and router_role is None:
-                # An inactive pin protects only an input already saved in that session.
+            router = (
+                await self._recipient(
+                    project.id,
+                    project.user_id,
+                    router_role.id if router_role else None,
+                    destination,
+                    session_id,
+                )
+                if destination is not None
+                else None
+            )
+            if destination is not None and router is None:
+                # An unusable pin protects only an input already saved in that session.
                 saved = await asyncio.to_thread(store.get_item, destination, receipt)
                 if saved is not None:
                     await asyncio.to_thread(
@@ -256,29 +304,14 @@ class StuckToolCallCheck:
                 destination = None
             if destination is None:
                 router_role = roles_by_id.get(effective_router(settings, list(roles_by_id)) or "")
-            router_session_id = (
-                destination or router_role.active_session_id if router_role is not None else None
-            )
-            router = (
-                await asyncio.to_thread(
-                    store.get_conversation,
-                    router_session_id,
-                    label_keys=(PROJECT_IDENTITY_LABEL_KEY, CLOSED_LABEL_KEY),
+                router = await self._recipient(
+                    project.id,
+                    project.user_id,
+                    router_role.id if router_role else None,
+                    router_role.active_session_id if router_role else None,
+                    session_id,
                 )
-                if router_session_id is not None
-                else None
-            )
-            if (
-                router_role is None
-                or router is None
-                or router.archived
-                or is_session_closed(router.labels, router.title)
-                or parse_id(router.project_id) != parse_id(project.id)
-                or await asyncio.to_thread(self._factory.owner_of_session, router)
-                != project.user_id
-                or router.id == session_id
-                or router.labels.get(PROJECT_IDENTITY_LABEL_KEY) != router_role.id
-            ):
+            if router is None:
                 return
             decision = f"{receipt}:{router.id}"
             if destination is None and not await asyncio.to_thread(
@@ -288,6 +321,9 @@ class StuckToolCallCheck:
                 expected=notified,
                 value=decision,
             ):
+                return
+            current = await asyncio.to_thread(store.get_conversation, session_id, label_keys=())
+            if current is None or not stuck_tool_call_labels_are_valid(current):
                 return
             title = defuse_tags(conv.title or "Untitled", WRAPPER_TAGS)
             details = fenced_data(
