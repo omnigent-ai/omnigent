@@ -11,7 +11,8 @@ import re
 import tarfile
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
@@ -88,6 +89,10 @@ from omnigent.harness_plugins import (
 from omnigent.host.launch_audit import request_client_audit_attributes
 from omnigent.resources import examples as _examples_resources
 from omnigent.resources import proactive as _proactive_resources
+from omnigent.runner.chrome_browser_profile import (
+    ChromeBrowserProfileSetup,
+    configured_profile_setup,
+)
 from omnigent.runtime import (
     get_terminal_registry,
     pending_elicitations,
@@ -156,6 +161,8 @@ from omnigent.server.preference_requests import DEFAULT_PREFERENCE_POLICY, Prefe
 from omnigent.server.proactive_agent import PROACTIVE_AGENT_NAME, ProactiveProvisioner
 from omnigent.server.routes._host_launch import routed_slice_key
 from omnigent.server.routes.builtin_agents import create_builtin_agents_router
+from omnigent.server.routes.chrome_browser_attach import create_chrome_browser_attach_router
+from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
 from omnigent.server.routes.comments import create_comments_router
 from omnigent.server.routes.default_policies import create_default_policies_router
 from omnigent.server.routes.dictation import create_dictation_router
@@ -378,6 +385,8 @@ class ServerInfoResponse(BaseModel):
     # GET /v1/sessions/projects reports ``config.muted``; older servers drop it,
     # so a saved project mute would never read back.
     project_mute: bool = True
+    # Project create accepts Factory intent and validates its runtime target.
+    factory_project_runtime_validation: bool = True
     # GET /v1/sessions applies ``include_archived`` to ``visibility=mine`` and
     # ``shared``; older servers drop archived rows there.
     session_list_scoped_archives: bool = True
@@ -478,8 +487,8 @@ class ServerInfoResponse(BaseModel):
     # /v1/spaces, with the ``spaces`` feature and a space store; absent on older
     # servers, which clients treat as unsupported.
     spaces: bool = False
-    # Spaces can be shared through ``/v1/spaces/{id}/permissions``: needs
-    # ``spaces`` and a store that keeps space grants.
+    # Spaces can be shared through ``/v1/spaces/{id}/permissions``: needs ``spaces``, the
+    # ``space_sharing`` feature and a store that keeps space grants.
     space_sharing: bool = False
     # POST /v1/spaces/{id}/copy makes a copy; needs ``spaces``. Absent on older servers,
     # which clients treat as unsupported.
@@ -488,8 +497,10 @@ class ServerInfoResponse(BaseModel):
     # (/v1/spaces/templates). Needs ``spaces``; sharing a template needs ``space_sharing``.
     # Absent on older servers, which clients treat as unsupported.
     space_templates: bool = False
-    # Template pages and their use (/v1/spaces/templates/{id}, .../use). Absent on older
-    # servers, which offer neither.
+    # Template pages and their use (/v1/spaces/templates/{id}, .../use). Needs the
+    # ``space_sharing`` feature; with it off the routes still serve existing grants and the
+    # owner's own templates, but clients offer no template links. Absent on older servers,
+    # which offer neither.
     space_template_links: bool = False
     # ``sample_data`` on template use (/v1/spaces/templates/{id}/use). Absent on older
     # servers, which always start a space from a template's sample data.
@@ -527,6 +538,9 @@ class ServerInfoResponse(BaseModel):
     # ``GET /v1/scheduled-tasks/{id}/run-pull-requests``, the PRs of each run, served
     # beside ``session_pull_requests``. Older servers that store session PRs lack it.
     scheduled_task_run_pull_requests: bool = False
+    # The Chrome browser tab's profile setup and reset routes, served with the
+    # ``chrome_browser`` flag. Older servers lack them.
+    chrome_browser_profile_setup: bool = False
     # ``POST /v1/scheduled-tasks/{id}/clone`` copies an automation under a new ID, on
     # the database scheduler (``automations_v2``) only; absent on older servers.
     scheduled_task_clone: bool = False
@@ -981,6 +995,7 @@ def _wrong_replica_error_body(request: Request, exc: WrongReplicaError) -> dict[
         "message": f"{exc.message}; {remedy}",
         "slice_key_header": OMNIGENT_SLICE_KEY_HEADER,
         "slice_key": resend_slice_key,
+        **({"replay_safe": True} if exc.replay_safe else {}),
     }
 
 
@@ -2093,6 +2108,7 @@ def create_app(
     turn_delivery: "TurnDelivery | None" = None,
     session_events: "SessionEvents | None" = None,
     role_sessions: "RoleSessions | None" = None,
+    chrome_browser_profile_setup: ChromeBrowserProfileSetup | None = None,
 ) -> FastAPI:
     """
     Build and return the FastAPI application with all routes mounted.
@@ -2149,6 +2165,10 @@ def create_app(
         levels too, unless a deployment sets ``factory_cap_project_levels`` on
         ``app.state`` to ``False``, read on each call. Project deletion also uses
         the provider's grant cleanup, even while Factory access is off.
+    :param chrome_browser_profile_setup: Which pages mean a host's Chrome profile
+        needs a managed sign-in, sent to capable hosts while the ``chrome_browser``
+        feature is on. ``None`` reads ``OMNIGENT_CHROME_BROWSER_PROFILE_SETUP``
+        (JSON); unset or invalid sends nothing, so hosts use their own variable.
     :param automations: Whether this request's caller can use automations. A static
         bool or a zero-arg callable resolved per request; ``None`` enables them.
         When off, the ``/v1/scheduled-tasks`` routes return 404 and ``GET /v1/info``
@@ -2360,9 +2380,12 @@ def create_app(
     scheduler_settings = resolved_server_config.get("scheduled_task_scheduler")
     if not automations_v2_enabled:
         scheduler_settings = (
-            {"startup_retry_seconds": scheduler_settings["startup_retry_seconds"]}
+            {
+                key: value
+                for key, value in scheduler_settings.items()
+                if key in {"startup_retry_seconds", "host_reconnect_grace_seconds"}
+            }
             if isinstance(scheduler_settings, dict)
-            and "startup_retry_seconds" in scheduler_settings
             else {}
         )
     dispatch_config = (
@@ -2498,11 +2521,11 @@ def create_app(
         :param app_inst: The FastAPI app, used to attach
             per-AP state via ``app_inst.state.*``.
         """
-        # Bump AnyIO default thread limiter from 40 → 200; every
-        # ``asyncio.to_thread`` and FastAPI sync route grabs one.
+        # Size both FastAPI sync work and asyncio.to_thread work to the same limit.
         from anyio import to_thread as _to_thread
 
         _to_thread.current_default_thread_limiter().total_tokens = 200
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=200))
 
         if plane != "all":
             logging.getLogger(__name__).info("Starting server plane: %s", plane)
@@ -2691,6 +2714,7 @@ def create_app(
                 FireDeps,
                 build_busy_until,
                 build_on_fire,
+                build_on_missed,
                 build_run_now,
                 build_session_busy,
             )
@@ -2717,6 +2741,7 @@ def create_app(
                 app_state=app_inst.state,
                 project_store=project_store,
                 single_user_owner=RESERVED_USER_LOCAL if auth_provider is not None else None,
+                host_reconnect_grace_s=dispatch_config.host_reconnect_grace_seconds,
             )
             if not automations_v2_enabled:
                 # Legacy Run now uses this fire path, including for paused tasks.
@@ -2725,6 +2750,7 @@ def create_app(
                 scheduled_task_scheduler = ScheduledTaskScheduler(
                     store=scheduled_task_store,
                     on_fire=build_on_fire(fire_deps),
+                    on_missed=build_on_missed(fire_deps),
                 )
             else:
                 assert isinstance(scheduled_task_store, ScheduledTaskDispatchStore)
@@ -2857,10 +2883,35 @@ def create_app(
         )
         if factory_notifications is not None:
             factory_notifications.start(turn_end_enabled=factory_background_open)
+        from omnigent.factory.stuck_tool_calls import StuckToolCallCheck
+        from omnigent.server.routes._sessions.common import running_session_ids
+
+        stuck_tool_calls = (
+            StuckToolCallCheck(
+                app.state.factory,
+                conversation_store,
+                app.state.turn_delivery,
+                owner_scope=factory_owner_scope,
+                running_sessions=running_session_ids,
+            )
+            if (
+                app.state.factory is not None
+                and conversation_store is not None
+                and app.state.factory.may_be_enabled()
+            )
+            else None
+        )
+        if stuck_tool_calls is not None and conversation_store is not None:
+            conversation_store.stuck_tool_call_cleanup_enabled = factory_background_open
+            stuck_tool_calls.start()
         try:
             with monitor_event_loop():
                 yield
         finally:
+            if stuck_tool_calls is not None:
+                if conversation_store is not None:
+                    conversation_store.stuck_tool_call_cleanup_enabled = None
+                await stuck_tool_calls.stop()
             if factory_notifications is not None:
                 await factory_notifications.stop()
             if unregister_factory_instructions is not None:
@@ -3157,6 +3208,13 @@ def create_app(
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
     app.state.factory_enabled_for = factory_enabled_for
+    # The forwarded cap switch is read with no user, neither a named owner nor the current
+    # request's, so saving, enforcing and clearing a cap all get the same switch answer.
+    # Factory's own opt-in is still checked per owner. A failed read raises: requests are
+    # refused and a clear keeps the cap, since reading it as off would drop a saved cap.
+    app.state.factory_forwarded_caps_enabled = lambda: app.state.feature_flags.enabled_for(
+        Feature.FACTORY_FORWARDED_TURN_CAPS, None
+    )
     # Factory's stores open lazily, only once a gated path asks for them.
     app.state.factory = (
         FactoryRuntime(
@@ -3193,6 +3251,8 @@ def create_app(
         if project_store is not None
         else None
     )
+    if app.state.factory is not None:
+        app.state.factory.configure_slack_managers(app.state)
     app.state.session_events = (
         session_events
         if session_events is not None
@@ -3219,6 +3279,10 @@ def create_app(
 
     app.state.spaces_available = lambda: (
         space_store is not None and app.state.feature_flags.enabled(Feature.SPACES)
+    )
+    # Off refuses new grants and template links; existing grants keep working.
+    app.state.space_sharing_available = lambda: (
+        app.state.spaces_available() and app.state.feature_flags.enabled(Feature.SPACE_SHARING)
     )
     app.state.memory_available = lambda: (
         memory_store is not None and app.state.feature_flags.enabled(Feature.MEMORY)
@@ -3536,6 +3600,10 @@ def create_app(
     app.state.managed_launches = ManagedLaunchTracker()
     app.state.server_metrics = server_metrics
     app.state.server_metrics_otel = server_metrics_otel
+    from omnigent.server.single_flight import PollSingleFlightMiddleware, single_flight_enabled
+
+    if single_flight_enabled():
+        app.add_middleware(PollSingleFlightMiddleware)
     app.add_middleware(_WebSocketMetricsMiddleware, metrics=server_metrics)
     # CSWSH guard: reject cross-origin WebSocket handshakes before any
     # route accepts them. Added after the metrics middleware so it is the
@@ -4670,6 +4738,7 @@ def create_app(
                 "session_mute": True,
                 "session_create_mute": True,
                 "project_mute": True,
+                "factory_project_runtime_validation": True,
                 "session_list_scoped_archives": True,
                 "scripted_sessions": app.state.feature_flags.enabled(Feature.SCRIPTED_SESSIONS),
                 "sibling_sessions": frontend_features[Feature.SIBLING_SESSIONS.value],
@@ -4686,6 +4755,7 @@ def create_app(
                 "session_claude_sdk_clear": True,
                 "codex_nonblocking_decline": True,
                 "session_rewind": True,
+                "chrome_browser_profile_setup": frontend_features[Feature.CHROME_BROWSER.value],
                 "session_pull_requests": session_pull_requests.open_store(conversation_store)
                 is not None,
                 "scheduled_task_run_pull_requests": session_pull_requests.open_store(
@@ -4698,13 +4768,14 @@ def create_app(
                 "workflow_sharing": workflows_available
                 and stores_workflow_grants(permission_store),
                 "spaces": app.state.spaces_available(),
-                "space_sharing": app.state.spaces_available()
+                "space_sharing": app.state.space_sharing_available()
                 and stores_space_grants(permission_store),
                 "space_copy": app.state.spaces_available(),
                 # Templates are the owner's without sharing, so they need only spaces.
                 "space_templates": app.state.spaces_available(),
-                # Template pages and their use (/v1/spaces/templates/{id}, .../use).
-                "space_template_links": app.state.spaces_available(),
+                # Template pages and their use (/v1/spaces/templates/{id}, .../use). Off with
+                # space sharing, so clients offer no template links.
+                "space_template_links": app.state.space_sharing_available(),
                 "space_template_sample_data": app.state.spaces_available(),
                 "space_shared_listing": getattr(app.state, "space_access", None) is None
                 or app.state.space_access.lists_shared,
@@ -5008,6 +5079,27 @@ def create_app(
         prefix="/v1",
         tags=["terminals"],
     )
+    if resolved_feature_flags.enabled(Feature.CHROME_BROWSER):
+        app.include_router(
+            create_chrome_browser_attach_router(
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+                conversation_store=conversation_store,
+            ),
+            prefix="/v1",
+            tags=["chrome-browser"],
+        )
+        app.include_router(
+            create_chrome_browser_setup_router(
+                host_registry=host_registry,
+                conversation_store=conversation_store,
+                host_store=host_store,
+                auth_provider=auth_provider,
+                permission_store=permission_store,
+            ),
+            prefix="/v1",
+            tags=["chrome-browser"],
+        )
     app.include_router(
         create_session_mcp_servers_router(
             conversation_store,
@@ -5692,6 +5784,47 @@ def create_app(
 
     set_relay_host_offline_probe(_relay_turn_held_for_host)
 
+    from omnigent.server.routes._sessions.orchestration import set_relay_input_terminal_hook
+
+    async def finish_forwarded_input(
+        session_id: str, event: Mapping[str, Any], store: ConversationStore, runner_id: str | None
+    ) -> None:
+        from omnigent.server.factory_turn_cap import enabled, terminal_input
+
+        if app.state.factory is None or not app.state.factory.may_be_enabled():
+            return
+        owner = runner_router.runner_owner(runner_id) if runner_router and runner_id else None
+        if enabled(app, owner):
+            from omnigent.server.routes._sessions.helpers import _resolve_harness
+            from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+
+            labels = await asyncio.to_thread(
+                store.get_labels, session_id, (FORWARDED_INPUT_CAP_LABEL,)
+            )
+            if FORWARDED_INPUT_CAP_LABEL not in labels:
+                return
+            conv = await asyncio.to_thread(store.get_conversation, session_id, label_keys=())
+            harness = await asyncio.to_thread(
+                _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+            )
+            native_end = event.get("type") in {
+                "input.native_turn_ended",
+                "input.native_turn_candidate",
+            }
+            # Native response completion acknowledges injection, not the real end.
+            if native_end and harness not in {"codex-native", "claude-native"}:
+                return
+            if not native_end and harness not in {
+                "omnigent",
+                "claude-sdk",
+                "codex",
+                "openai-agents",
+            }:
+                return
+            await terminal_input(app, store, session_id, event, owner)
+
+    set_relay_input_terminal_hook(finish_forwarded_input)
+
     async def _on_runner_disconnect(runner_id: str, connection: RunnerSession) -> None:
         """Schedule offline-marking for the turns *this* runner interrupted.
 
@@ -6289,6 +6422,11 @@ def create_app(
                 on_host_update=_on_hosts_changed,
                 harness_install=app.state.harness_install,
                 sandbox_config=sandbox_config,
+                chrome_profile_setup=(
+                    (chrome_browser_profile_setup or configured_profile_setup())
+                    if resolved_feature_flags.enabled(Feature.CHROME_BROWSER)
+                    else None
+                ),
             ),
             prefix="/v1",
             tags=["hosts"],

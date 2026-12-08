@@ -34,7 +34,7 @@ from omnigent.db.account_authority import (
 )
 from omnigent.db.db_models import SqlProject, current_workspace_id
 from omnigent.db.utils import get_or_create_engine, make_named_managed_session_maker, now_epoch
-from omnigent.entities import Agent, Conversation, Project
+from omnigent.entities import Agent, Conversation, Project, ScheduledTask
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.agent_rules import (
     find_agent,
@@ -42,6 +42,8 @@ from omnigent.factory.agent_rules import (
     resolved_agent_id,
 )
 from omnigent.factory.identity_store import (
+    LEAD_IDENTITY_UUID,
+    ROUTER_SETTING,
     ProjectIdentity,
     SqlAlchemyProjectIdentityStore,
     api_identity_id,
@@ -58,6 +60,7 @@ from omnigent.factory.role_launch import role_requires_approval
 from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
+from omnigent.factory.slack_trigger import ManagerPlacement, PreparedManagerSession
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
 from omnigent.planes.api import CostEvent, SessionEvents, TurnEndedEvent
 from omnigent.planes.http_client import _record_kept_role_session
@@ -83,15 +86,16 @@ from omnigent.stores.project_store.access import (
     ProjectAccessProvider,
 )
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
-from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.dedicated_executor import DedicatedExecutor
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 if TYPE_CHECKING:
     from fastapi import FastAPI, Request
+    from sqlalchemy import Engine
     from sqlalchemy.orm import Session
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.file_lifecycle import FactoryFileLifecycle
-    from omnigent.factory.identity_store import ProjectIdentity
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.server.auth import AuthProvider
     from omnigent.stores import AgentStore
@@ -99,6 +103,7 @@ if TYPE_CHECKING:
     from omnigent.stores.comment_store import CommentStore
     from omnigent.stores.conversation_store import ConversationStore
     from omnigent.stores.file_store import FileStore
+    from omnigent.stores.scheduled_task_store import ScheduledTaskStore
 
 _logger = logging.getLogger(__name__)
 
@@ -269,6 +274,8 @@ class FactoryRuntime:
     :param session_ids: Deployment session-id codec, resolved when each store opens.
     :param beta_ready: Whether beta storage is ready on this server, asked by every beta
         path on top of the flag and the project's opt-in; ``None`` is always ready.
+    :param beta_engine_factory: Optional factory for a new engine owned by the beta store.
+        Called lazily on first beta use; never return a shared engine.
     :param background_enabled: Query-free deployment-wide gate for usage callbacks.
         Without one, callbacks use ``may_be_enabled``.
     :param factory_tables_ready: Whether project deletion may use Factory tables.
@@ -296,6 +303,7 @@ class FactoryRuntime:
         comment_store: CommentStore | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         beta_ready: Callable[[], bool] | None = None,
+        beta_engine_factory: Callable[[str], Engine] | None = None,
         background_enabled: Callable[[], bool] | None = None,
         session_ids: Callable[[], SessionIdCodec] | None = None,
         factory_tables_ready: Callable[[], bool] | None = None,
@@ -308,6 +316,27 @@ class FactoryRuntime:
         self._sql_grants_ready = sql_grants_ready or self.tables_ready
         self._owner_handoffs_enabled = owner_handoffs_enabled or (lambda: False)
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
+        self.slack_manager_tasks: Callable[[], Any] = lambda: None
+        self.slack_manager_permissions: Any = None
+        self.slack_manager_executor = DedicatedExecutor(
+            max_workers=4, thread_name_prefix="factory-slack-manager"
+        )
+        self.slack_manager_loop: asyncio.AbstractEventLoop | None = None
+        self.slack_manager_check_host: (
+            Callable[[str | None, str | None, str, str], Awaitable[ManagerPlacement | None]] | None
+        ) = None
+        self.slack_manager_create_session: (
+            Callable[[ScheduledTask, dict[str, str]], PreparedManagerSession] | None
+        ) = None
+        self.slack_manager_session_problem: (
+            Callable[[ScheduledTask, Conversation], tuple[str, str] | None] | None
+        ) = None
+        self.slack_manager_mutation_problem: (
+            Callable[[ScheduledTask, tuple[str, str], str], str | None] | None
+        ) = None
+        self.slack_manager_preflight: (
+            Callable[[ScheduledTaskStore, ScheduledTask, tuple[str, str]], str | None] | None
+        ) = None
         self.agent_store = agent_store
         self.agent_cache = agent_cache
         self.artifact_store = artifact_store
@@ -333,6 +362,7 @@ class FactoryRuntime:
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
         self._beta_ready = beta_ready
+        self._beta_engine_factory = beta_engine_factory
         # (workspace, project) -> (owner, turned on, read at); see ``beta_open``.
         self._gate_cache: OrderedDict[tuple[int, str], tuple[str | None, bool, float]] = (
             OrderedDict()
@@ -545,6 +575,12 @@ class FactoryRuntime:
                 self._lock.release()
         except Exception:
             _logger.warning("Couldn't queue Factory usage", exc_info=True)
+
+    def configure_slack_managers(self, app_state: Any) -> None:
+        """Install lazy session adapters without opening Factory stores."""
+        from omnigent.factory.slack_manager_sessions import configure_slack_managers
+
+        configure_slack_managers(self, app_state)
 
     def may_be_enabled(self) -> bool:
         """Whether an unknown project owner could have Factory enabled. Runs no query."""
@@ -990,14 +1026,42 @@ class FactoryRuntime:
             except Exception:
                 _logger.exception("A Factory session hook failed")
 
+    def live_router_session(self, project: Project) -> Conversation | None:
+        """Resolve manager placement through keyed identity/session reads, without writes."""
+        lead = self.identities.get_identity(project.id, LEAD_IDENTITY_UUID)
+        if lead is None:
+            return None
+        settings = factory_settings(project.config)
+        retired = retired_identities(settings)
+        selected = settings.get(ROUTER_SETTING)
+        router = lead
+        if isinstance(selected, str) and selected != lead.id and selected not in retired:
+            found = self.identities.get_identity(project.id, selected)
+            if found is not None:
+                router = found
+        if router.id in retired:
+            return None
+        return self.live_identity_session(project, router, read_only=True)
+
     def live_identity_session(
-        self, project: Project, identity: ProjectIdentity
+        self, project: Project, identity: ProjectIdentity, *, read_only: bool = False
     ) -> Conversation | None:
         """The identity's active session while it still works as the identity: not
-        deleted, archived or closed, and still in the project under its label."""
+        deleted, archived or closed, and still in the project under its label.
+
+        Only the labels these checks need are read, so the returned session carries no
+        others. A caller that needs other labels must read them separately.
+        """
         if identity.active_session_id is None or self._sessions is None:
             return None
-        session = self._sessions.get_conversation(identity.active_session_id)
+        session = self._sessions.get_conversation(
+            identity.active_session_id,
+            label_keys=(
+                PROJECT_IDENTITY_LABEL_KEY,
+                PROJECT_IDENTITY_PENDING_LABEL_KEY,
+                CLOSED_LABEL_KEY,
+            ),
+        )
         if session is None:
             return None
         pending = session.labels.get(PROJECT_IDENTITY_PENDING_LABEL_KEY)
@@ -1007,8 +1071,12 @@ class FactoryRuntime:
             or session.project_id != project.id
             or (session.labels or {}).get(PROJECT_IDENTITY_LABEL_KEY) != identity.id
         ):
-            if pending == "1" and not self._sessions.replace_label_if(
-                session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
+            if (
+                not read_only
+                and pending == "1"
+                and not self._sessions.replace_label_if(
+                    session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
+                )
             ):
                 raise OmnigentError(
                     "The identity start changed; retry using its current session",
@@ -1018,6 +1086,8 @@ class FactoryRuntime:
         if pending == "abandoned" or (
             pending == "1" and now_epoch() - session.created_at >= IDENTITY_START_TIMEOUT_SECONDS
         ):
+            if read_only:
+                return None
             if pending == "abandoned" or self._sessions.replace_label_if(
                 session.id, PROJECT_IDENTITY_PENDING_LABEL_KEY, expected="1", value="abandoned"
             ):
@@ -1640,14 +1710,33 @@ class FactoryRuntime:
 
     @property
     def beta(self) -> SqlAlchemyBetaFactoryStore:
-        """The beta store, on its own small pool, opened on first use, behind :meth:`beta_open`."""
+        """The beta store, on its own engine, opened on first use, behind :meth:`beta_open`."""
 
         def build() -> SqlAlchemyBetaFactoryStore:
             from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 
-            return SqlAlchemyBetaFactoryStore(self._storage_location, gate=self.beta_open)
+            return SqlAlchemyBetaFactoryStore(
+                self._storage_location,
+                gate=self.beta_open,
+                engine_factory=self._beta_engine_factory,
+            )
 
         return self._store("beta", build)
+
+    def validate_ticket_labels(self, project: Project, labels: Sequence[dict[str, str]]) -> None:
+        """Validate optional thread links at the shared ticket-write boundary."""
+        if (
+            not any(label["key"] == "slack-thread" for label in labels)
+            or not self.may_be_enabled()
+            or not self.enabled_for(project.user_id)
+            or not self.beta_ready()
+        ):
+            return
+        from omnigent.factory.beta.slack_threads import THREAD_LABEL, resolve_thread
+
+        for label in labels:
+            if label["key"] == THREAD_LABEL:
+                resolve_thread(self, project, label["value"])
 
     def mount_beta(self, app: FastAPI, *, auth_provider: AuthProvider | None) -> None:
         """Mount the beta features' routes and serve their tools. Runs no query.
@@ -1878,7 +1967,13 @@ class FactoryRuntime:
 
         try:
             run_purge(self.beta, holder=holder)
-            run_sweep(self.beta, holder=holder)
+            from omnigent.factory.beta.slack_manager import stop_deleted_project_managers
+
+            run_sweep(
+                self.beta,
+                holder=holder,
+                before_delete=lambda project: stop_deleted_project_managers(self, project),
+            )
         except Exception:
             _logger.exception("Factory beta retention run failed")
 
@@ -1906,6 +2001,7 @@ class FactoryRuntime:
         # After the hook workers have stopped, and before the beta pool closes.
         if cost_buffer is not None:
             cost_buffer.close()
+        self.slack_manager_executor.close()
         beta = self._stores.get("beta")
         if beta is not None:
             beta.close()

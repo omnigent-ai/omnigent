@@ -32,7 +32,7 @@ from omnigent.spec import AgentSpec
 # reads as a known runtime signal rather than a user-typed instruction.
 SUBAGENT_WAKE_NOTICE_SHAPE = (
     "[System: sub-agent <agent>/<title> finished (<status>) — "
-    "<N> results waiting in inbox. Call sys_read_inbox to collect.]"
+    "results waiting in inbox. Call sys_read_inbox to collect.]"
 )
 
 SUBAGENT_WAKE_NOTICE_INSTRUCTION = (

@@ -64,7 +64,11 @@ async def server(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterat
 
 async def _project(client: httpx.AsyncClient, db_uri: str, *, opted_in: bool = True) -> str:
     name = f"Board {uuid.uuid4().hex[:8]}"
-    created = await client.post("/v1/projects", json={"name": name}, headers=AS_ALICE)
+    created = await client.post(
+        "/v1/projects",
+        json={"name": name, "config": {"host_type": "managed"}},
+        headers=AS_ALICE,
+    )
     assert created.status_code == 200, created.text
     project_id = created.json()["id"]
     if opted_in:
@@ -220,6 +224,47 @@ async def test_shared_projects_past_the_first_page_are_reachable(
     )
     assert ordered.status_code == 200, ordered.text
     assert ordered.json()["ordered_project_ids"] == [owned_id]
+
+    # Server truth for Me, Others and both, including recipient isolation and revocation.
+    outsider = {"X-Forwarded-Email": "other@example.test"}
+    private = await client.post("/v1/projects", json={"name": "Private roadmap"}, headers=outsider)
+    assert private.status_code == 200, private.text
+    for revoked in (False, True):
+        if revoked:
+            removed = await client.delete(
+                f"/v1/projects/{shared[0]}/factory/shares/{BOB}", headers=AS_ALICE
+            )
+            assert removed.status_code == 204, removed.text
+        for headers, own_ids, shared_ids in (
+            (AS_BOB, {owned_id}, set(shared[1:] if revoked else shared)),
+            (outsider, {private.json()["id"]}, set()),
+        ):
+            projects = (await client.get("/v1/projects", headers=headers)).json()
+            own_rows = projects["data"]
+            shared_rows = projects["shared_projects"]
+            cursor = projects.get("shared_next_cursor")
+            while cursor is not None:
+                page = (
+                    await client.get(
+                        "/v1/factory/shared-projects", params={"after": cursor}, headers=headers
+                    )
+                ).json()
+                shared_rows += page["data"]
+                cursor = page["next_cursor"]
+            for rows, expected_ids in (
+                (own_rows, own_ids),
+                (shared_rows, shared_ids),
+                (own_rows + shared_rows, own_ids | shared_ids),
+            ):
+                assert {row["id"] for row in rows} == expected_ids
+                for row in rows:
+                    assert (
+                        await client.get(f"/v1/projects/{row['id']}", headers=headers)
+                    ).status_code == 200
+            for project in set(shared) - shared_ids:
+                assert (
+                    await client.get(f"/v1/projects/{project}", headers=headers)
+                ).status_code == 404
 
 
 @pytest.mark.asyncio
@@ -540,6 +585,32 @@ async def test_only_the_owner_turns_factory_on_in_person(server: Any, db_uri: st
     assert turned_off.status_code == 200 and turned_off.json()["enabled"] is False
     assert (await client.get(url, headers=AS_ALICE)).status_code == 404
     assert (await client.put(url, json={"enabled": "yes"}, headers=AS_ALICE)).status_code == 422
+
+
+@pytest.mark.asyncio
+async def test_factory_enable_requires_runtime_defaults_but_disable_recovers(
+    server: Any,
+    db_uri: str,
+) -> None:
+    """Enable rejects an incomplete runtime while disable remains a recovery path."""
+    client, _provider, app = await server("factory")
+    created = await client.post(
+        "/v1/projects",
+        json={"name": "Incomplete runtime", "config": {"host_id": "host_abc"}},
+        headers=AS_ALICE,
+    )
+    assert created.status_code == 200, created.text
+    project_id = created.json()["id"]
+    url = f"/v1/projects/{project_id}/factory"
+
+    refused = await client.put(url, json={"enabled": True}, headers=AS_ALICE)
+    assert refused.status_code == 400, refused.text
+    assert "working directory" in refused.json()["error"]["message"]
+
+    app.state.factory.settings.update(project_id, actor_user_id=ALICE, changes={"enabled": True})
+    disabled = await client.put(url, json={"enabled": False}, headers=AS_ALICE)
+    assert disabled.status_code == 200, disabled.text
+    assert disabled.json()["enabled"] is False
 
 
 @pytest.mark.asyncio

@@ -162,6 +162,21 @@ export interface OmnigentSessionListPage {
   nextCursor: string | null;
 }
 
+export interface OmnigentPendingInputChipOptions {
+  /** Label shown when live pending state has not reported a kind for this session. Default: "Needs response". */
+  label?: string;
+  /**
+   * Keep the chip visible without subscribing to live pending state (clicking asks Omnigent for
+   * access and opens the answer popover; the chip keeps `label` unless a live listener is active).
+   * Default: false.
+   */
+  alwaysShow?: boolean;
+  /** Called when clicking the chip fails to open the answer UI (for example permission denied). */
+  onError?: (error: OmnigentError) => void;
+  /** Called when the answer UI opened from the chip closes. */
+  onClose?: (result: { answered: boolean }) => void;
+}
+
 export interface OmnigentSessions {
   /** False until the host grants `sessions.read` for this revision; calls then fail with `UNSUPPORTED`. */
   readonly canList: boolean;
@@ -178,9 +193,15 @@ export interface OmnigentSessions {
    * (for example `PERMISSION_DENIED` when the viewer did not let the space see their sessions, or
    * `DEADLINE_EXCEEDED` when they took longer to decide); nothing retries it, so call
    * `onPendingInputChange` again to try again. Returns a function that stops the calls.
+   * `change.answeredSessionIds` names the sessions, among those the previous call listed, that the
+   * viewer answered (the sidebar confirmed it). A session that stopped waiting for another reason,
+   * such as scrolling out of the loaded window, is not named: its request may still be open.
    */
   onPendingInputChange: (
-    listener: (items: readonly OmnigentPendingInput[]) => void,
+    listener: (
+      items: readonly OmnigentPendingInput[],
+      change: { readonly answeredSessionIds: readonly string[] },
+    ) => void,
     onError?: (error: OmnigentError) => void,
   ) => () => void;
   /**
@@ -192,6 +213,15 @@ export interface OmnigentSessions {
     sessionId: string,
     options: { anchor: Element } & OmnigentCallOptions,
   ) => Promise<{ answered: boolean }>;
+  /**
+   * Returns a host-styled clickable chip for a session waiting on the viewer. Clicking it opens
+   * Omnigent's answer UI beside the chip. When `alwaysShow` is false (default), it follows live
+   * pending state and hides itself whenever the session is not waiting.
+   */
+  pendingInputChip: (
+    sessionId: string,
+    options?: OmnigentPendingInputChipOptions,
+  ) => HTMLButtonElement;
 }
 
 /** Opens Omnigent pages in a new tab. Each call must follow a click inside the app. */
@@ -229,6 +259,11 @@ export interface OmnigentNavigation {
     params: { name: string; prompt: string; schedule?: string; display?: "tab" | "page" },
     options?: OmnigentCallOptions,
   ) => Promise<{ opened: true }>;
+  /**
+   * Opens an external `https:` URL in a new browser tab (`noopener,noreferrer`) after a click
+   * inside the app. Non-`https:` schemes, relative URLs, and URLs with credentials are refused.
+   */
+  openUrl: (url: string, options?: OmnigentCallOptions) => Promise<{ opened: true }>;
 }
 
 /**

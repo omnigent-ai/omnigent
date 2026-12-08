@@ -41,6 +41,7 @@ import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import {
   canEditBoard,
+  canManageShares,
   factoryKeys,
   formatTicketCount,
   sumTicketCounts,
@@ -61,7 +62,7 @@ import {
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
-import { FactoryShareButton } from "./FactoryShareDialog";
+import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
@@ -71,6 +72,7 @@ import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
+import { FactoryReviewerStatus, hasReviewWorkflow } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
@@ -78,7 +80,12 @@ import { FactoryTicketPanel } from "./FactoryTicketPanel";
 import { FactoryTicketSearchResults } from "./FactoryTicketSearchResults";
 import { LaneTabs } from "./LaneTabs";
 import { ProjectFilesView } from "./ProjectFilesView";
-import { useProjectComposerStore } from "./ProjectHomeHeader";
+import {
+  FactoryEditStagesButton,
+  ProjectBoardSearch,
+  useProjectTicketSearchNavigation,
+  useProjectComposerStore,
+} from "./ProjectHomeHeader";
 import { ProjectSessionPanel } from "./ProjectSessionPanel";
 import {
   BOARD_PADDING_PX,
@@ -238,9 +245,9 @@ function FactoryProjectHome({
     settings.data?.beta_available === true && searchParams.get("tab") === "rules" && !composerOpen;
   const selectedView = summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
   const teamButton = useRef<HTMLButtonElement>(null);
-  const shareButton = useRef<HTMLButtonElement>(null);
-  const [teamSelection, setTeamSelection] = useState("orchestrator");
-  const [rulesDialog, setRulesDialog] = useState<"stages" | "settings" | "mandate" | null>(null);
+  const [rulesDialog, setRulesDialog] = useState<
+    "stages" | "settings" | "mandate" | "share" | null
+  >(null);
   if (
     rulesDialog !== null &&
     (settings.data?.beta_available === false ||
@@ -250,7 +257,10 @@ function FactoryProjectHome({
         !teamAccess(owner, settings.data.permission_level).canManage) ||
       (rulesDialog === "stages" &&
         settings.data !== undefined &&
-        !canEditBoard(settings.data.permission_level)))
+        !canEditBoard(settings.data.permission_level)) ||
+      (rulesDialog === "share" &&
+        settings.data !== undefined &&
+        !canManageShares(settings.data.permission_level)))
   )
     setRulesDialog(null);
   const mainAreaVisible = !expanded && !(phone && (ticketId !== null || filesOpen));
@@ -408,6 +418,7 @@ function FactoryProjectHome({
   const { stages } = settings.data.stages;
   const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
+  const reviewWorkflow = hasReviewWorkflow(settings.data.review_stage);
   // Ticket and composer navigation temporarily covers Files, preserving its folder URL.
   return (
     <div ref={splitRef} className="flex min-h-0 min-w-0 flex-1">
@@ -441,7 +452,7 @@ function FactoryProjectHome({
               selectedTicketId={ticketId}
               scrollPaused={boardHidden}
               betaViews={
-                settings.data.beta_available === true ? (
+                phone && settings.data.beta_available === true ? (
                   <FactoryProjectSpend projectId={projectId} />
                 ) : null
               }
@@ -483,12 +494,9 @@ function FactoryProjectHome({
                     active={rulesOpen && mainAreaVisible}
                     settings={settings.data}
                     owner={owner}
-                    onTeam={() => {
-                      setTeamSelection("orchestrator");
-                      teamButton.current?.click();
-                    }}
+                    onTeam={() => teamButton.current?.click()}
                     onMandate={() => setRulesDialog("mandate")}
-                    onShare={() => shareButton.current?.click()}
+                    onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
                     onSettings={owner ? () => setRulesDialog("settings") : undefined}
                   />
@@ -508,12 +516,24 @@ function FactoryProjectHome({
               teamButton={
                 <FactoryTeamButton
                   buttonRef={teamButton}
-                  initialSelection={teamSelection}
-                  onClosed={() => setTeamSelection("orchestrator")}
                   projectId={projectId}
                   projectName={projectName}
                   access={teamAccess(owner, level)}
+                  betaAvailable={settings.data.beta_available === true}
+                  reviewWorkflow={reviewWorkflow}
                 />
+              }
+              reviewerStatus={
+                reviewWorkflow ? (
+                  <FactoryReviewerStatus
+                    projectId={projectId}
+                    owner={owner}
+                    reviewWorkflow
+                    label="Agent review"
+                    compact
+                    fetchIdentities={false}
+                  />
+                ) : null
               }
               filesButton={
                 <Button
@@ -537,15 +557,6 @@ function FactoryProjectHome({
                   <FolderIcon className="size-4" />
                   Files
                 </Button>
-              }
-              shareButton={
-                <FactoryShareButton
-                  buttonRef={shareButton}
-                  projectId={projectId}
-                  projectName={projectName}
-                  owner={owner}
-                  level={level}
-                />
               }
               overlayClearance={overlayClearance}
             />
@@ -654,6 +665,16 @@ function FactoryProjectHome({
           onClose={() => setRulesDialog(null)}
         />
       )}
+      {rulesDialog === "share" &&
+        settings.data.beta_available === true &&
+        canManageShares(level) && (
+          <FactoryShareDialog
+            projectId={projectId}
+            projectName={projectName}
+            owner={owner}
+            onClose={() => setRulesDialog(null)}
+          />
+        )}
       {rulesDialog === "settings" && settings.data.beta_available === true && owner && (
         <ProjectSettingsDialog
           open
@@ -673,8 +694,8 @@ const DRAG_CLICK_SUPPRESS_MS = 250;
 
 export function FactoryTicketBoard({
   teamButton,
+  reviewerStatus,
   filesButton,
-  shareButton,
   betaViews,
   viewNavigation,
   summaryOpen,
@@ -702,8 +723,8 @@ export function FactoryTicketBoard({
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
   teamButton: ReactNode;
+  reviewerStatus?: ReactNode;
   filesButton: ReactNode;
-  shareButton: ReactNode;
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
@@ -722,6 +743,7 @@ export function FactoryTicketBoard({
   overlayClearance?: string;
 }) {
   const searchTerm = useDebouncedValue(searchQuery.trim(), SEARCH_DEBOUNCE_MS);
+  const onSearchChange = useProjectTicketSearchNavigation();
   const [chosenActions, setChosenActions] = useState<TicketActions>({});
   const [yours, setYours] = useState(false);
   const ownerSupported = groupings.includes("owner");
@@ -836,14 +858,38 @@ export function FactoryTicketBoard({
     />
   ) : undefined;
   const toolbar = (
-    <div className="flex shrink-0 flex-wrap items-center gap-3 px-4 pb-3">
+    <div
+      role="region"
+      aria-label="Board controls"
+      className="flex shrink-0 flex-wrap items-center gap-2 px-4 pb-3"
+    >
       {viewNavigation}
+      <ProjectBoardSearch
+        compact
+        factory
+        label="Search tickets"
+        mobileProjectId={projectId}
+        onQueryChange={onSearchChange}
+      />
       {/* Search shows a flat list with stage badges, so grouping applies once search clears. */}
       {!summaryOpen && !rulesOpen && actionsAvailable && (
         <div role="group" aria-label="Filter tickets" className="flex flex-wrap gap-1">
+          <Button
+            size="sm"
+            className="rounded-full"
+            variant={!actions.needs && !yoursActive ? "secondary" : "ghost"}
+            aria-pressed={!actions.needs && !yoursActive}
+            onClick={() => {
+              setChosenActions({});
+              setYours(false);
+            }}
+          >
+            All tickets
+          </Button>
           {(["you", "input"] as const).map((needs) => (
             <Button
               key={needs}
+              className="rounded-full"
               size="sm"
               variant={actions.needs === needs ? "secondary" : "ghost"}
               aria-pressed={actions.needs === needs}
@@ -861,8 +907,9 @@ export function FactoryTicketBoard({
           {ownerSupported && (
             <Button
               size="sm"
-              variant={yours ? "secondary" : "ghost"}
-              aria-pressed={yours}
+              className="rounded-full"
+              variant={yoursActive ? "secondary" : "ghost"}
+              aria-pressed={yoursActive}
               disabled={viewerId === null}
               onClick={() => setYours((current) => !current)}
             >
@@ -871,12 +918,17 @@ export function FactoryTicketBoard({
           )}
         </div>
       )}
-      {!summaryOpen && !rulesOpen && searchTerm === "" && groupings.length > 0 && (
-        <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
+      {!summaryOpen && !rulesOpen && (
+        <div className="order-last ml-auto flex items-center gap-2">
+          {canEdit && <FactoryEditStagesButton projectName={projectName} />}
+          {searchTerm === "" && groupings.length > 0 && (
+            <TicketGroupMenu groupings={groupings} group={group} onChange={setChosenGroup} />
+          )}
+        </div>
       )}
       {teamButton}
+      {reviewerStatus && <div className="order-last basis-full">{reviewerStatus}</div>}
       {filesButton}
-      {shareButton}
       {betaViews}
       {move.isError && (
         <p role="alert" className="text-sm text-destructive">

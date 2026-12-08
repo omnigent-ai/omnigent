@@ -76,7 +76,11 @@ it.each([
         expect(request.searchParams.get("url")).toBe(one);
         return page([two]);
       }
-      expect(JSON.parse(String(init.body))).toEqual({ url: one, action: "remove" });
+      expect(JSON.parse(String(init.body))).toEqual({
+        url: one,
+        action: "remove",
+        reply: "association",
+      });
       return new Response(
         JSON.stringify({ object: "session.github.info", available: true, prs: [two] }),
         { status: 200 },

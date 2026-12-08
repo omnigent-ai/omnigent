@@ -18,6 +18,11 @@ import {
 import type { StackMembersAnswer } from "@/lib/pullRequestStacks/stackMembers";
 import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
 
+import {
+  PullRequestReferenceBehaviorProvider,
+  type PullRequestReferenceLinkBehavior,
+} from "./PullRequestReferenceLink";
+
 /**
  * The seeds a view's reads give: its own PR as read at `knownReadAt`, and its stack's members
  * as the session's host read them, at the time the read went out. Members that stand in for
@@ -54,6 +59,7 @@ export function PullRequestReferenceScope({
   knownReadAt = 0,
   stack = null,
   conversationId,
+  behavior,
   children,
 }: {
   /** The view's own PR; without one, references stay as written. */
@@ -66,6 +72,8 @@ export function PullRequestReferenceScope({
   stack?: StackMembersAnswer | null;
   /** The session whose host looks up the PRs the view references. */
   conversationId?: string;
+  /** What the view's references add: its click, card action and menu; plain links without one. */
+  behavior?: PullRequestReferenceLinkBehavior;
   children: ReactNode;
 }) {
   const queryClient = useQueryClient();
@@ -93,7 +101,9 @@ export function PullRequestReferenceScope({
   }, [queryClient, context, seedsKey, conversationId]);
   return (
     <PullRequestReferenceScopeContext.Provider value={value}>
-      {children}
+      <PullRequestReferenceBehaviorProvider value={behavior}>
+        {children}
+      </PullRequestReferenceBehaviorProvider>
     </PullRequestReferenceScopeContext.Provider>
   );
 }

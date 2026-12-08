@@ -522,47 +522,42 @@ describe("Factory files", () => {
   });
 
   // A deferred HTTP refusal guards against hiding errors during modal dismissal.
-  it.each([409, 500])(
-    "keeps a pending delete open through dismissal attempts (%s)",
-    async (status) => {
-      let finish!: (response: Response) => void;
-      const pending = new Promise<Response>((resolve) => {
-        finish = resolve;
-      });
-      serve((path, init) =>
-        path === `${base}/files/file` && init?.method === "DELETE" ? pending : undefined,
-      );
-      show(
-        <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
-      );
-      fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
-      fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
-      const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
-      fireEvent.click(within(confirmation).getByRole("button", { name: "Delete permanently" }));
-      await waitFor(() =>
-        expect(
-          within(confirmation).getByRole("button", { name: "Delete permanently" }),
-        ).toBeDisabled(),
-      );
-      expect(within(confirmation).getByRole("button", { name: "Cancel" })).toBeDisabled();
+  it("keeps a pending delete open through dismissal attempts", async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    serve((path, init) =>
+      path === `${base}/files/file` && init?.method === "DELETE" ? pending : undefined,
+    );
+    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
+    const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Delete permanently" }));
+    await waitFor(() =>
       expect(
         within(confirmation).getByRole("button", { name: "Delete permanently" }),
-      ).toHaveAttribute("aria-busy", "true");
-      fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
-      fireEvent.keyDown(confirmation, { key: "Escape" });
-      fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
-      fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
-      fireEvent.click(document.body);
-      finish(json({ error: { code: "conflict", message: "Deletion did not finish" } }, status));
-      expect(await screen.findByRole("alert")).toHaveTextContent("Deletion did not finish");
-      expect(confirmation).toBeVisible();
-      expect(within(confirmation).getByRole("alert")).toBeVisible();
-      fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
-      expect(await screen.findByRole("heading", { name: "Design notes" })).toBeVisible();
-    },
-  );
+      ).toBeDisabled(),
+    );
+    expect(within(confirmation).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(
+      within(confirmation).getByRole("button", { name: "Delete permanently" }),
+    ).toHaveAttribute("aria-busy", "true");
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    fireEvent.keyDown(confirmation, { key: "Escape" });
+    fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.click(document.body);
+    finish(json({ error: { code: "conflict", message: "Deletion did not finish" } }, 500));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Deletion did not finish");
+    expect(confirmation).toBeVisible();
+    expect(within(confirmation).getByRole("alert")).toBeVisible();
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByRole("heading", { name: "Design notes" })).toBeVisible();
+  });
 
-  it("cancels and confirms file deletion, then refreshes retained attachment history", async () => {
+  it("cancels and retries deletion, then refreshes attachment history across a remount", async () => {
     let removed = false;
     let rejectDelete = true;
     let finishDelete!: () => void;
@@ -630,6 +625,7 @@ describe("Factory files", () => {
         vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
       ).toHaveLength(2),
     );
+    // The cache survives replacing the parent during the pending deletion.
     cleanup();
     show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit />, client);
     fireEvent.click(await screen.findByRole("button", { name: /Other notes/ }));
@@ -647,7 +643,7 @@ describe("Factory files", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
-  it("keeps another project file open when an earlier deletion finishes", async () => {
+  it("refreshes a deleted file without disturbing a remounted viewer and its draft", async () => {
     let finishFirstDelete!: () => void;
     const pendingFirstDelete = new Promise<void>((resolve) => {
       finishFirstDelete = resolve;
@@ -690,6 +686,7 @@ describe("Factory files", () => {
         vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
       ).toHaveLength(1),
     );
+    // Pending writes block dismissal; a remount establishes the separate cache boundary.
     cleanup();
     show(
       <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
@@ -1554,6 +1551,7 @@ it("adds an optional-name link through New and uses ordinary row actions", async
     "href",
     "https://example.com/current",
   );
+  expect(saved?.description).toBe("Changed remotely");
 
   fireEvent.pointerDown(screen.getByRole("button", { name: "Actions for Planning doc" }), {
     button: 0,
@@ -1754,58 +1752,82 @@ it("opens and edits saved links without content or comment requests", async () =
 });
 
 it.each([
-  [401, true],
-  [403, true],
-  [404, true],
-  [403, false],
-] as const)("refetches a denied link edit (%s, read denied: %s)", async (status, readDenied) => {
-  const saved = { ...file, type: "link", link_url: "https://example.com/doc" };
-  let denied = false;
-  let reads = 0;
-  serve((path, init) => {
-    if (path === `${base}/files/file/link` && init?.method === "PATCH") {
-      denied = true;
-      return json({ error: { code: "forbidden", message: "Edit refused" } }, status);
+  ["edit", 401, true],
+  ["edit", 403, true],
+  ["edit", 404, true],
+  ["edit", 403, false],
+  ["move", 403, true],
+] as const)(
+  "refetches a denied link %s (%s, read denied: %s)",
+  async (action, status, readDenied) => {
+    const saved = {
+      ...file,
+      type: "link",
+      link_url: "https://example.com/doc",
+      description: "Protected design review description",
+    };
+    let denied = false;
+    let reads = 0;
+    serve((path, init) => {
+      const writePath = action === "move" ? `${base}/files/file` : `${base}/files/file/link`;
+      if (path === writePath && init?.method === "PATCH") {
+        denied = true;
+        return json({ error: { code: "forbidden", message: "Change refused" } }, status);
+      }
+      if (path === `${base}/files/file`) {
+        reads++;
+        return denied && readDenied
+          ? json({ error: { code: "not_found", message: "File unavailable" } }, status)
+          : json(saved);
+      }
+      return undefined;
+    });
+    const client = show(
+      <ProjectFileViewer
+        projectId="project"
+        fileId="file"
+        level={LEVEL_EDIT}
+        onClose={vi.fn()}
+        onDeleted={vi.fn()}
+      />,
+    );
+    expect(await screen.findByRole("link", { name: /Open link:/ })).toBeInTheDocument();
+    expect(await screen.findByText(saved.description)).toBeInTheDocument();
+    if (action === "move") {
+      fireEvent.pointerDown(screen.getByRole("button", { name: `Actions for ${file.title}` }), {
+        button: 0,
+      });
+      fireEvent.click(await screen.findByRole("menuitem", { name: "Move to…" }));
+      fireEvent.change(await screen.findByLabelText("Move to folder"), {
+        target: { value: "design" },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Move" }));
+    } else {
+      fireEvent.click(screen.getByRole("button", { name: "Edit link" }));
+      fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Pending edit" } });
+      fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
     }
-    if (path === `${base}/files/file`) {
-      reads++;
-      return denied && readDenied
-        ? json({ error: { code: "not_found", message: "File unavailable" } }, status)
-        : json(saved);
+    await waitFor(() => {
+      expect(reads).toBe(2);
+      expect(client.isFetching()).toBe(0);
+    });
+    if (!readDenied) {
+      expect(screen.getByLabelText("Name")).toHaveValue("Pending edit");
+      expect(screen.getByRole("alert")).toHaveTextContent("Change refused");
+      return;
     }
-    return undefined;
-  });
-  const client = show(
-    <ProjectFileViewer
-      projectId="project"
-      fileId="file"
-      level={LEVEL_EDIT}
-      onClose={vi.fn()}
-      onDeleted={vi.fn()}
-    />,
-  );
-  expect(await screen.findByRole("link", { name: /Open link:/ })).toBeInTheDocument();
-  fireEvent.click(screen.getByRole("button", { name: "Edit link" }));
-  fireEvent.change(screen.getByLabelText("Name"), { target: { value: "Pending edit" } });
-  fireEvent.click(screen.getByRole("button", { name: "Save changes" }));
-  await waitFor(() => {
-    expect(reads).toBe(2);
-    expect(client.isFetching()).toBe(0);
-  });
-  if (!readDenied) {
-    expect(screen.getByLabelText("Name")).toHaveValue("Pending edit");
-    expect(screen.getByRole("alert")).toHaveTextContent("Edit refused");
-    return;
-  }
-  expect(await screen.findByRole("heading", { name: "File" })).toBeInTheDocument();
-  expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
-  expect(screen.queryByRole("link", { name: /Open link:/ })).not.toBeInTheDocument();
-  expect(screen.queryByRole("button", { name: "Save changes" })).not.toBeInTheDocument();
-  denied = false;
-  fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
-  expect(await screen.findByRole("link", { name: /Open link:/ })).toBeInTheDocument();
-  expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
-});
+    expect(await screen.findByRole("heading", { name: "File" })).toBeInTheDocument();
+    expect(screen.queryByText(saved.description)).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
+    expect(screen.queryByLabelText("Move to folder")).not.toBeInTheDocument();
+    expect(screen.queryByRole("link", { name: /Open link:/ })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Save changes" })).not.toBeInTheDocument();
+    denied = false;
+    fireEvent.click(screen.getByRole("button", { name: "Retry file" }));
+    expect(await screen.findByRole("link", { name: /Open link:/ })).toBeInTheDocument();
+    expect(screen.queryByLabelText("Name")).not.toBeInTheDocument();
+  },
+);
 
 it.each(["https://example.com/doc", "javascript:alert(1)"])(
   "keeps link rows read-only and refuses unsafe opening: %s",

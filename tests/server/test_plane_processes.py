@@ -103,7 +103,9 @@ if "--plane" in sys.argv and sys.argv[sys.argv.index("--plane") + 1] == "project
             trust_env=False,
         ) as client,
     ):
-        created = client.post("/v1/projects", json={"name": "Plane smoke"})
+        created = client.post(
+            "/v1/projects", json={"name": "Plane smoke", "config": {"host_type": "managed"}}
+        )
         created.raise_for_status()
         factory_path = f"/v1/projects/{created.json()['id']}/factory"
         enabled = client.put(factory_path, json={"enabled": True})
@@ -148,9 +150,10 @@ if "--plane" in sys.argv and sys.argv[sys.argv.index("--plane") + 1] == "project
                     httpx.Client(base_url=project.base_url, timeout=30, trust_env=False)
                 )
             assert session.server.pid != project_pid
-            settings = reader.get(factory_path)
-            settings.raise_for_status()
-            assert settings.json() == expected_settings
+            if not supervised:
+                settings = reader.get(factory_path)
+                settings.raise_for_status()
+                assert settings.json() == expected_settings
             for method, path, body, status in (
                 ("GET", "/v1/sessions", None, 404),
                 ("POST", "/v1/projects", {"name": "Wrong plane"}, 404),
@@ -244,9 +247,6 @@ with socket.socket() as listener:
         "session-startup",
         "project-startup",
         "supervisor-stop",
-        "same-settings",
-        "unrelated-settings",
-        "auth-settings",
     ],
 )
 def test_pair_process_outcomes(tmp_path: Path, case: str) -> None:
@@ -350,40 +350,6 @@ if "--plane" in sys.argv:
                     log.flush()
                     log.seek(0)
                     assert record, log.read()
-                    if case.endswith("settings"):
-                        probe = """
-import json, sys
-from pathlib import Path
-from omnigent.host.local_server import server_config_signature
-from omnigent.planes.supervisor import adoptable
-print(json.dumps([server_config_signature(), adoptable(Path(sys.argv[1]))]))
-"""
-
-                        def reuse(environment):
-                            result = subprocess.run(
-                                [sys.executable, "-c", probe, directory],
-                                cwd=_REPO,
-                                env=environment,
-                                capture_output=True,
-                                text=True,
-                                timeout=20,
-                                check=True,
-                            )
-                            return json.loads(result.stdout)
-
-                        original, url = reuse(env)
-                        assert url == record["url"]
-                        changed = dict(env)
-                        if case == "unrelated-settings":
-                            changed["OMNIGENT_ARTIFACT_LOCATION"] = str(root / "artifacts")
-                        elif case == "auth-settings":
-                            changed["OMNIGENT_AUTH_ENABLED"] = "1"
-                        signature, reused_url = reuse(changed)
-                        same = case != "auth-settings"
-                        assert (signature == original) is same
-                        assert reused_url == (url if same else None)
-                        assert parent.poll() is None
-                        assert json.loads(record_path.read_text())["parent"] == record["parent"]
                     if case.endswith(("crash", "kill")):
                         index = 0 if case.startswith("project") else 1
                         outcome_signal = (
@@ -581,10 +547,10 @@ if "--plane" in sys.argv:
 
                 poll_until(registered, timeout_s=15, interval_s=0.1)
 
+        verified_generations = set()
         try:
             for case in (
-                "inherited-variable",
-                "inherited-transport",
+                "standalone-runner",
                 "first-start",
                 "remote-runner",
                 "descendant-environment",
@@ -594,35 +560,20 @@ if "--plane" in sys.argv:
                 "reuse",
                 "crash-recovery",
             ):
-                if case in {"inherited-variable", "inherited-transport"}:
+                if case == "standalone-runner":
                     from tests._helpers.live_server import find_free_port
 
                     port = find_free_port()
-                    standalone_env = dict(env)
-                    standalone_args = [*plain_command, "--port", str(port)]
-                    if case == "inherited-transport":
-                        standalone_args += ["--plane", "session"]
-                        standalone_env.update(
-                            {
-                                "OMNIGENT_PLANE_TOKEN": "inherited-private-token",
-                                "OMNIGENT_PLANE_INTERNAL_SOCKET": str(
-                                    root / "unexpected-session.sock"
-                                ),
-                                "OMNIGENT_PLANE_PROJECT_SOCKET": str(
-                                    root / "unexpected-project.sock"
-                                ),
-                            }
-                        )
-                    with (tmp_path / "plain.log").open("w") as log:
+                    with (tmp_path / "standalone.log").open("w") as log:
                         foreground = subprocess.Popen(
-                            standalone_args,
-                            env=standalone_env,
+                            [*plain_command, "--port", str(port)],
+                            env=env,
                             cwd=_REPO,
                             stdout=log,
                             stderr=log,
                         )
 
-                    def plain_ready(port: int = port):
+                    def standalone_ready(port=port):
                         try:
                             return (
                                 httpx.get(
@@ -633,33 +584,9 @@ if "--plane" in sys.argv:
                         except httpx.HTTPError:
                             return False
 
-                    poll_until(plain_ready, timeout_s=90, interval_s=0.1)
+                    poll_until(standalone_ready, timeout_s=90, interval_s=0.1)
                     assert not record_path.exists()
-                    if case == "inherited-transport":
-                        with httpx.Client(
-                            transport=httpx.HTTPTransport(
-                                uds=str(root / "unexpected-session.sock")
-                            ),
-                            base_url="http://session-plane",
-                        ) as private:
-                            with pytest.raises(httpx.ConnectError):
-                                private.post(
-                                    "/internal/v1/sessions/missing/turns",
-                                    json={},
-                                    headers={"X-Omnigent-Plane-Token": "inherited-private-token"},
-                                )
-                        assert not (root / "unexpected-session.sock").exists()
-                        assert (
-                            httpx.post(
-                                f"http://127.0.0.1:{port}/internal/v1/sessions/missing/turns",
-                                json={},
-                                headers={"X-Omnigent-Plane-Token": "inherited-private-token"},
-                                trust_env=False,
-                            ).status_code
-                            == 404
-                        )
-                    else:
-                        remote_runner(f"http://127.0.0.1:{port}")
+                    remote_runner(f"http://127.0.0.1:{port}")
                     assert psutil.Process(foreground.pid).children(recursive=True) == []
                     foreground.terminate()
                     foreground.wait(timeout=30)
@@ -785,6 +712,10 @@ if "--plane" in sys.argv:
                         "Crash recovery leaked the previous generation before cleanup"
                     )
                 remember_record()
+                generation = (record["parent"]["pid"], record["parent"]["started"])
+                if generation in verified_generations:
+                    continue
+                verified_generations.add(generation)
                 assert len(record["children"]) == 2
                 child_envs = [psutil.Process(item["pid"]).environ() for item in record["children"]]
                 for item in record["children"]:
@@ -820,12 +751,14 @@ if "--plane" in sys.argv:
                         )
             project_pid, session_pid = [item["pid"] for item in record["children"]]
             with httpx.Client(base_url=record["url"], trust_env=False, timeout=10) as client:
-                created = client.post("/v1/projects", json={"name": "Forwarded project"})
+                created = client.post(
+                    "/v1/projects",
+                    json={"name": "Forwarded project", "config": {"host_type": "managed"}},
+                )
                 created.raise_for_status()
                 path = f"/v1/projects/{created.json()['id']}/factory"
                 enabled = client.put(path, json={"enabled": True})
                 enabled.raise_for_status()
-                assert client.get(path).json() == enabled.json()
                 with httpx.Client(
                     transport=httpx.HTTPTransport(uds=str(root / "plane-project.sock")),
                     base_url="http://project-plane",

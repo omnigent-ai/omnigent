@@ -11,9 +11,12 @@ import {
 import { SelectionPopupActions } from "@/components/chat/SelectionPopup";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { XIcon } from "lucide-react";
+
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -417,6 +420,8 @@ function elicitationKey(raw: Record<string, unknown>): string {
 
 // How long a read of the sessions waiting for input waits for their prompts' kinds to load.
 const PENDING_INPUT_KINDS_WAIT_MS = 5_000;
+// How long the space gets to re-render the control that opened an answer sheet before focus returns.
+const PENDING_INPUT_FOCUS_RETURN_MS = 100;
 
 interface FrameMount {
   frameId: string;
@@ -457,6 +462,7 @@ export function SpaceFrame({
   // The viewer's answer to letting this mount read their sessions, asked once per page load.
   const [sessionsAccess, setSessionsAccess] = useState<PendingConfirmation | null>(null);
   const sessionsAccessRef = useRef<Promise<boolean> | null>(null);
+  const declineSessionsAccessRef = useRef<HTMLButtonElement>(null);
   // New automation the space opened, for the viewer to review and save.
   const [automationDraft, setAutomationDraft] = useState<SpaceAutomationDraft | null>(null);
   const [closedReason, setClosedReason] = useState<"protocol_violations" | "navigated" | null>(
@@ -555,6 +561,9 @@ export function SpaceFrame({
             prompt: composeSpaceContextPrompt(request.prompt, current),
             ...(request.schedule ? { schedule: request.schedule } : {}),
           });
+          return true;
+        case "openUrl":
+          window.open(request.url, "_blank", "noopener,noreferrer");
           return true;
         case "openSession":
           if (request.display === "panel") {
@@ -657,10 +666,13 @@ export function SpaceFrame({
   }, []);
 
   // A space that can read sessions and write shared data could copy what it learns about the
-  // viewer's sessions where its author can read them, so the viewer decides first.
+  // viewer's sessions where its author can read them, so the viewer decides first. Only Allow
+  // lasts for the page load; a refusal is asked again by the next call.
   const askSessionsAccess = useCallback(() => {
     sessionsAccessRef.current ??= new Promise<boolean>((resolve) => {
       setSessionsAccess({ resolve });
+      // The calls waiting on this decision keep their deadlines paused until it is made.
+      bridgeRef.current?.setConsentPending(true);
     });
     return sessionsAccessRef.current;
   }, []);
@@ -697,6 +709,9 @@ export function SpaceFrame({
   const snapshotVersionKey = pendingApprovals.versionKey;
   // The server's counts, before answers in flight are subtracted: a confirmed answer.
   const serverPendingRows = sidebar?.serverInboxRows ?? NO_ROWS;
+  const serverPendingInputKey = JSON.stringify(
+    spacePendingInputItems(serverPendingRows, retainedItems),
+  );
   const pendingLatest = {
     items: pendingInputItems,
     rows: pendingRows,
@@ -716,9 +731,6 @@ export function SpaceFrame({
     kindsWaitersRef.current = [];
     for (const resolve of waiters) resolve();
   });
-  useEffect(() => {
-    if (pendingInputActive) bridgeRef.current?.setPendingInput(pendingLatestRef.current.items);
-  }, [pendingInputActive, pendingInputKey]);
 
   // Whether a session waits, with answers in flight subtracted or (`confirmed`) by the server's
   // count: `unknown` when the session isn't among the loaded rows (for example, pushed out of the
@@ -753,6 +765,33 @@ export function SpaceFrame({
     (waitingSessionId: string) => sessionState(waitingSessionId) === "waiting",
     [sessionState],
   );
+  // Sessions observed waiting while subscribed. A session is reported as answered only once the
+  // server's count confirms it (not while an answer is still in flight), and `unknown` (evicted
+  // from the loaded rows) drops it without reporting an answer.
+  const observedWaitingRef = useRef(new Set<string>());
+  useEffect(() => {
+    if (!pendingInputActive) return;
+    const latest = pendingLatestRef.current;
+    // Record which parent row mirrors each waiting child before it leaves, so answering it outside
+    // the space's popover still resolves as answered instead of unknown.
+    for (const [targetId, target] of pendingInputTargets(latest.serverRows, latest.bySession)) {
+      if (target.rowId !== targetId) mirroredUnderRef.current.set(targetId, target.rowId);
+    }
+    const items = latest.items;
+    const observed = observedWaitingRef.current;
+    for (const item of items) observed.add(item.sessionId);
+    const answered: string[] = [];
+    for (const waitingId of [...observed]) {
+      const state = sessionState(waitingId, { confirmed: true });
+      if (state === "answered") {
+        answered.push(waitingId);
+        observed.delete(waitingId);
+      } else if (state === "unknown") {
+        observed.delete(waitingId);
+      }
+    }
+    bridgeRef.current?.setPendingInput(items, answered);
+  }, [pendingInputActive, pendingInputKey, serverPendingInputKey, sessionState]);
 
   const readPendingInput = useCallback(
     async (signal: AbortSignal) => {
@@ -781,18 +820,29 @@ export function SpaceFrame({
 
   const [shownPendingInput, setShownPendingInput] = useState<ShownPendingInput | null>(null);
   const shownPendingInputRef = useRef<ShownPendingInput | null>(null);
-  const closePendingInput = useCallback(() => {
-    const shown = shownPendingInputRef.current;
-    if (!shown) return;
-    shownPendingInputRef.current = null;
-    setShownPendingInput(null);
-    // Answered only once the server's count says so: a failed answer still waits, and a session
-    // no longer loaded may still wait.
-    bridgeRef.current?.pendingInputClosed(
-      shown.token,
-      sessionState(shown.sessionId, { confirmed: true }) === "answered",
-    );
-  }, [sessionState]);
+  // `returnFocus` asks the space to focus the element that opened the answer UI again.
+  const closePendingInput = useCallback(
+    (returnFocus = false) => {
+      const shown = shownPendingInputRef.current;
+      if (!shown) return;
+      shownPendingInputRef.current = null;
+      setShownPendingInput(null);
+      // Answered only once the server's count says so: a failed answer still waits, and a session
+      // no longer loaded may still wait.
+      const answered = sessionState(shown.sessionId, { confirmed: true }) === "answered";
+      // Resolve showPendingInput right away so the space redraws before focus is restored.
+      bridgeRef.current?.pendingInputClosed(shown.token, answered);
+      if (!returnFocus) return;
+      // After the space's close redraw settles, restore focus only if focus stayed in the space frame.
+      window.setTimeout(() => {
+        const spaceFrame = frameHostRef.current?.querySelector("iframe");
+        if (spaceFrame != null && document.activeElement === spaceFrame) {
+          bridgeRef.current?.returnPendingInputFocus(shown.token);
+        }
+      }, PENDING_INPUT_FOCUS_RETURN_MS);
+    },
+    [sessionState],
+  );
 
   const showPendingInput = useCallback(
     async (request: SpacePendingInputShowRequest, signal: AbortSignal) => {
@@ -835,7 +885,9 @@ export function SpaceFrame({
     shownPendingInput !== null &&
     sessionState(shownPendingInput.sessionId, { confirmed: true }) === "waiting";
   useEffect(() => {
-    if (shownPendingInput !== null && !shownSessionWaits) closePendingInput();
+    if (shownPendingInput !== null && !shownSessionWaits) {
+      closePendingInput(false);
+    }
   }, [closePendingInput, shownPendingInput, shownSessionWaits]);
 
   // The open card follows the server's counts, so an answer in flight keeps its card until confirmed.
@@ -844,9 +896,21 @@ export function SpaceFrame({
       ? undefined
       : pendingInputTargets(serverPendingRows, retainedItems).get(shownPendingInput.sessionId);
 
+  // Focus goes to the dialog's first button on every open: Radix focuses only when it mounts, and a
+  // reopen during the close animation reuses the mounted dialog.
+  useEffect(() => {
+    if (sessionsAccess !== null) declineSessionsAccessRef.current?.focus();
+  }, [sessionsAccess]);
+
+  // "Don't allow" holds for the page load: the refused promise stays cached. Escape and the close
+  // button only dismiss the dialog ("Not now"), so the next call asks again.
   const settleSessionsAccess = useCallback(
-    (allowed: boolean) => {
-      if (!allowed) reportFrameError("consent_declined", "sessions_read");
+    (allowed: boolean, remembered = false) => {
+      if (!allowed) {
+        reportFrameError("consent_declined", "sessions_read");
+        if (!remembered) sessionsAccessRef.current = null;
+      }
+      bridgeRef.current?.setConsentPending(false);
       setSessionsAccess((pending) => {
         pending?.resolve(allowed);
         return null;
@@ -1210,7 +1274,26 @@ export function SpaceFrame({
         open={sessionsAccess !== null}
         onOpenChange={(open) => !open && settleSessionsAccess(false)}
       >
-        <DialogContent>
+        <DialogContent
+          // Stay above DialogOverlay (z-50) if reopened while the close animation is still mounted.
+          className="z-[51]"
+          showCloseButton={false}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            declineSessionsAccessRef.current?.focus();
+          }}
+        >
+          <DialogClose asChild>
+            <Button
+              variant="ghost"
+              size="icon-lg"
+              className="absolute top-5 right-6 mobile-touch-target"
+              aria-label="Not now"
+              componentId="spaces.sessions_access.not_now"
+            >
+              <XIcon className="size-5 text-muted-foreground" />
+            </Button>
+          </DialogClose>
           <DialogHeader>
             <DialogTitle>Let this space see your sessions?</DialogTitle>
             <DialogDescription>
@@ -1224,10 +1307,11 @@ export function SpaceFrame({
           </DialogHeader>
           <DialogFooter>
             <Button
+              ref={declineSessionsAccessRef}
               variant="outline"
               className="mobile-touch-target"
               componentId="spaces.sessions_access.decline"
-              onClick={() => settleSessionsAccess(false)}
+              onClick={() => settleSessionsAccess(false, true)}
             >
               Don’t allow
             </Button>
@@ -1265,7 +1349,7 @@ function ShownPendingInputPopover({
   failed: readonly string[];
   snapshotVersionKey: string;
   areaRef: RefObject<HTMLElement | null>;
-  onClose: () => void;
+  onClose: (returnFocus: boolean) => void;
 }) {
   // A child session is titled by the row that mirrors its prompts.
   const row =

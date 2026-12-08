@@ -114,7 +114,9 @@ MCP independent creation.
   sibling stays in its creator's project, and an unavailable source project is
   rejected before creation; a different requested project makes a standalone
   session in that project. Without a requested project, a standalone session is
-  filed in its creator's project, if that project still exists. A `project_name`
+  filed in its creator's project, if that project still exists. A session an
+  automation's run creates uses the automation's current project instead, and is
+  standalone when that differs from its creator's. A `project_name`
   argument files the session in the owner's project with that name instead,
   created if missing. On an older server that has `sibling_sessions` on and no
   `sibling_other_project_standalone` in `/v1/info`, the tool refuses
@@ -221,8 +223,11 @@ MCP independent creation.
   live router on each delivery. Concrete session IDs are refused for associated
   managers, including the router's ID. Other sessions keep the existing
   unsupported-target result for these aliases. A starting or unavailable router
-  refuses the forward for retry on a later poll; forwarded text is never queued
-  as a startup input.
+  refuses the forward for retry on a later poll, and a forward is never saved
+  behind a router's startup. With the forwarded turn cap switch on, a forward
+  to a running router is saved in its input queue with an Editor cap and
+  delivered in order. The manager's association is checked when the forward is
+  accepted, not again when the saved forward is delivered.
 - In a native session's Chat or agent terminal, ask for the same operation;
   the native MCP relay supplies the tools.
 - In a session with creation tools enabled, ask for a worker with

@@ -15,7 +15,9 @@ from fastapi import FastAPI
 from omnigent.db.account_authority import account_authority_scope, current_account_user
 from omnigent.factory.beta import (
     hooks,
+    tools,
 )
+from omnigent.factory.beta.tools import BetaTool, BetaToolCall
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.runtime import FactoryRuntime, SessionTurnEnd
 from omnigent.factory.share_provider import SqlProjectShareProvider
@@ -23,8 +25,9 @@ from omnigent.runner.identity import token_bound_runner_id
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server import session_hooks
 from omnigent.server.app import create_app
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, UnifiedAuthProvider
 from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -32,7 +35,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.helpers import create_test_session
-from tests.server.test_factory_tools_and_hooks import TOKEN
+from tests.server.test_factory_tools_and_hooks import TOKEN, _rpc
 
 ALICE, BOB = "alice@example.com", "bob@example.com"
 KPI_DEFINITION = {
@@ -45,7 +48,15 @@ KPI_DEFINITION = {
 ROLE_KPI_DEFINITION = {**KPI_DEFINITION, "name": "Builder deliveries", "target": 5}
 
 
-def beta_app(db_uri: str, tmp_path: Path, features: str, *, people: bool = False) -> FastAPI:
+def beta_app(
+    db_uri: str,
+    tmp_path: Path,
+    features: str,
+    *,
+    people: bool = False,
+    local_owner: bool = False,
+    plane: str = "all",
+) -> FastAPI:
     """A server with Factory's stores; *people* signs callers in by header, with permissions."""
     artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
     accounts: dict[str, Any] = (
@@ -54,6 +65,8 @@ def beta_app(db_uri: str, tmp_path: Path, features: str, *, people: bool = False
             "auth_provider": UnifiedAuthProvider(source="header"),
         }
         if people
+        else {"auth_provider": UnifiedAuthProvider(source="header")}
+        if local_owner
         else {}
     )
     return create_app(
@@ -65,6 +78,7 @@ def beta_app(db_uri: str, tmp_path: Path, features: str, *, people: bool = False
         project_store=SqlAlchemyProjectStore(db_uri),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
         project_access_provider=SqlProjectShareProvider(db_uri),
+        plane=plane,
         **accounts,
     )
 
@@ -76,9 +90,16 @@ async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator
     opened: list[tuple[FastAPI, httpx.AsyncClient]] = []
 
     async def build(
-        features: str, *, opted_in: bool, people: bool = False
+        features: str,
+        *,
+        opted_in: bool,
+        people: bool = False,
+        local_owner: bool = False,
+        plane: str = "all",
     ) -> tuple[FastAPI, httpx.AsyncClient, str, str]:
-        app = beta_app(db_uri, tmp_path, features, people=people)
+        app = beta_app(
+            db_uri, tmp_path, features, people=people, local_owner=local_owner, plane=plane
+        )
         client = httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app),
             base_url="http://test",
@@ -88,7 +109,7 @@ async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator
         project = (await client.post("/v1/projects", json={"name": "Board"})).json()["id"]
         if opted_in:
             settings = SqlAlchemyFactorySettingsStore(db_uri)
-            owner = ALICE if people else None
+            owner = ALICE if people else "local" if local_owner else None
             settings.update(project, actor_user_id=owner, changes={"enabled": True})
         if people:
             return app, client, project, ""
@@ -103,6 +124,47 @@ async def make(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIterator
         await client.aclose()
         app.state.factory.close()
     assert session_hooks._worker is None
+
+
+def _text(result: dict[str, Any]) -> str:
+    return " ".join(part["text"] for part in result["content"])
+
+
+@pytest.mark.asyncio
+async def test_beta_tools_act_at_the_sessions_level_cap(
+    make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls: list[BetaToolCall] = []
+
+    def record(call: BetaToolCall) -> str:
+        calls.append(call)
+        return "edited"
+
+    edit = BetaTool("Edit", {}, record, min_level=LEVEL_EDIT)
+    monkeypatch.setattr(tools, "TOOLS", {"sample_edit": edit})
+    _, client, _, session_id = await make("factory", opted_in=True)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    params = {"name": "sample_edit", "arguments": {}}
+    # The session's cap, written here as creating a capped session writes it, lowers the
+    # user's level and never raises it; one that can't be read refuses the call.
+    for cap, refusal in (
+        (None, None),
+        (str(LEVEL_EDIT), None),
+        (str(LEVEL_READ), "You need more access"),
+        (str(LEVEL_MANAGE), "can't be read"),
+    ):
+        if cap is None:
+            conversations.delete_label(session_id, _TURN_LEVEL_CAP_LABEL)
+        else:
+            conversations.set_labels(session_id, {_TURN_LEVEL_CAP_LABEL: cap})
+        calls.clear()
+        result = (await _rpc(client, session_id, "tools/call", params)).json()["result"]
+        if refusal is None:
+            assert not result.get("isError") and _text(result) == "edited", (cap, result)
+            assert len(calls) == 1 and calls[0].conversation.id == session_id
+        else:
+            assert result["isError"] and refusal in _text(result), (cap, result)
+            assert calls == [], cap
 
 
 @pytest.fixture

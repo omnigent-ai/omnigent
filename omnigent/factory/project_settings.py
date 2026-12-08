@@ -436,6 +436,7 @@ class SqlAlchemyFactorySettingsStore:
         actor_user_id: str | None,
         changes: Mapping[str, Any],
         actor_level: int | None = None,
+        expected_config: Mapping[str, Any] | None = None,
     ) -> Project | None:
         """Merge *changes* into the project's Factory settings; a ``None`` value removes a key.
 
@@ -477,6 +478,11 @@ class SqlAlchemyFactorySettingsStore:
                 return None
             _require_allowed(row, list(checked), actor_user_id, actor_level)
             config = decode_config(row.config)
+            if expected_config is not None and config != expected_config:
+                raise OmnigentError(
+                    "Project settings changed; reload and try again",
+                    code=ErrorCode.CONFLICT,
+                )
             settings = factory_settings(config)
             if settings.get(FILES_DELETING):
                 raise OmnigentError(
