@@ -412,8 +412,10 @@ async function launchDesktop(opts) {
   // as root or in a container — Electron's Chromium refuses to start without
   // --no-sandbox, and --disable-dev-shm-usage avoids the tiny /dev/shm a
   // container gives it. Off by default so local (macOS/dev) runs are unchanged.
+  // xvfb has no GPU, and a launch whose GL init stalls paints no frame at all, so
+  // actionability checks never see the element as stable; composite in software.
   if (process.env.OMNIGENT_PW_NO_SANDBOX) {
-    args.push("--no-sandbox", "--disable-dev-shm-usage");
+    args.push("--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu");
   }
 
   // Film the composited display (window + embedded WebContentsViews) alongside
