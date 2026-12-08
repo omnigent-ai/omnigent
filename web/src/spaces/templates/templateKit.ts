@@ -481,6 +481,23 @@ export const SPACE_INTERACTION_HELPERS = `
     return map;
   }
 
+  // Why an interrupted action stopped, in the viewer's words. Only the reasons listed here are shown;
+  // any other reason, including an inherited property name, shows no text.
+  var ACTION_REASON_TEXT = {
+    not_delivered: "Not sent",
+    not_started: "Didn't start",
+    runner_offline: "Lost its session's host",
+    session_unavailable: "Its session is gone",
+  };
+  function actionReasonText(action) {
+    if (action.status !== "interrupted" || !Object.prototype.hasOwnProperty.call(ACTION_REASON_TEXT, action.reason)) return "";
+    return ACTION_REASON_TEXT[action.reason];
+  }
+  // A finished action's status line: interrupted actions say why, in those words.
+  function actionEndedText(action) {
+    return actionReasonText(action) || "Ended: " + String(action.status || "unknown").replace(/_/g, " ");
+  }
+
   function createActionTools(options) {
     const { client, actions, tracked, recent, busy, unresolved, errs, scheduleRender, isDisabled, isProtected, blockedKey, openStatuses } = options;
     const OPEN = openStatuses;
@@ -545,7 +562,7 @@ export const SPACE_INTERACTION_HELPERS = `
         const prev = actions.get(it.id);
         // A slower watch can return an older open state after another saw completion.
         if (prev && !OPEN.includes(prev.status) && OPEN.includes(it.status)) continue;
-        if (!prev || prev.status !== it.status || prev.summary !== it.summary) changed = true;
+        if (!prev || prev.status !== it.status || prev.summary !== it.summary || prev.reason !== it.reason) changed = true;
         actions.set(it.id, it);
         const index = tracked.indexOf(it.id);
         if (index !== -1 && !OPEN.includes(it.status)) { tracked.splice(index, 1); finished = true; }

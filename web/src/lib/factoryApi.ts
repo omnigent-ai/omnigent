@@ -174,6 +174,8 @@ export interface FactoryKpiValues {
   partial: boolean;
   skipped: number;
   skipped_by_source: Record<string, number>;
+  /** On a role's read, how its values are attributed; null or absent for the project's. */
+  role_scope?: string | null;
 }
 
 export interface FactoryMergedPr {
@@ -473,8 +475,11 @@ export const factoryKeys = {
     ["factory", projectId, "ticket-spend", ticketId, days] as const,
   telemetry: (projectId: string, days: number) =>
     ["factory", projectId, "telemetry", days] as const,
-  kpiValues: (projectId: string, days: number) =>
-    ["factory", projectId, "kpi-values", days] as const,
+  /** A project's values, or one role's when *identityId* names it. */
+  kpiValues: (projectId: string, days: number, identityId?: string) =>
+    identityId === undefined
+      ? (["factory", projectId, "kpi-values", days] as const)
+      : (["factory", projectId, "kpi-values", days, identityId] as const),
   kpiValuesAll: (projectId: string) => ["factory", projectId, "kpi-values"] as const,
   kpiValuesRefusal: (projectId: string) => ["factory", projectId, "kpi-values-refusal"] as const,
   mergedPrs: (projectId: string) => ["factory", projectId, "merged-prs"] as const,
@@ -668,12 +673,17 @@ export function getFactoryTelemetry(projectId: string, days: number): Promise<Fa
   return request(projectPath(projectId, `/telemetry${query({ days })}`));
 }
 
+/** A project's KPI values, or one role's own when *identityId* names it. */
 export function getFactoryKpiValues(
   projectId: string,
   days: number,
   signal?: AbortSignal,
+  identityId?: string,
 ): Promise<FactoryKpiValues> {
-  return request(projectPath(projectId, `/kpis/values${query({ days })}`), { signal });
+  return request(
+    projectPath(projectId, `/kpis/values${query({ days, identity_id: identityId })}`),
+    { signal },
+  );
 }
 
 export function listFactoryMergedPrs(

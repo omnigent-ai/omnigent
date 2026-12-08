@@ -635,9 +635,9 @@ const PAGE_SCRIPT = `
     const label = labels[name] || "Action";
     if (OPEN.includes(action.status)) return h("div", { class: "row sub small-text", role: "status" }, h("span", { class: "spinner", "aria-hidden": "true" }), label + " in progress");
     if (action.status === "done" && !action.summary && !action.reason) return null;
+    const reasonText = actionReasonText(action);
     return h("section", { class: "card stack", role: "status" },
-      h("div", { class: action.status === "done" ? "sub small-text" : "error" }, label + (action.status === "done" ? " finished" : " ended: " + String(action.status || "unknown").replace(/_/g, " "))),
-      action.reason ? h("p", { class: "sub small-text" }, action.reason) : null,
+      h("div", { class: action.status === "done" ? "sub small-text" : "error" }, label + (action.status === "done" ? " finished" : reasonText ? ": " + reasonText : " ended: " + String(action.status || "unknown").replace(/_/g, " "))),
       action.summary ? md(action.summary, "small-text") : null);
   }
   function render() {

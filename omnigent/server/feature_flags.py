@@ -78,6 +78,7 @@ class Feature(StrEnum):
     PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
     FACTORY = "factory"
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
+    FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
@@ -501,6 +502,16 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Allow ticket ownership handoffs only after every writer sharing the database "
             "preserves independent owners; retain that writer floor during rollback"
+        ),
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.FACTORY_FORWARDED_TURN_CAPS,
+        description=(
+            "Cap Slack-forwarded Factory turns at Editor until their own end events. "
+            "Read for the whole deployment, with no user"
         ),
         owner="server",
         review_by_release="0.30.0",

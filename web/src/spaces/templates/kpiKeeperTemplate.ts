@@ -781,7 +781,7 @@ const PAGE_SCRIPT = `
     }
     const ok = a.status === "done";
     return h("div", { class: "stack" },
-      h("div", { class: "row small-text " + (ok ? "sub" : "error") }, ok ? "✓ Finished" : "Ended: " + a.status.replace(/_/g, " ")),
+      h("div", { class: "row small-text " + (ok ? "sub" : "error") }, ok ? "✓ Finished" : actionEndedText(a)),
       a.summary ? md(a.summary, "small-text") : null);
   }
   function detailsBox(id, title, body, cls) {

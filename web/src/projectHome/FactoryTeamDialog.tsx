@@ -39,8 +39,12 @@ import {
 } from "@/lib/factoryApi";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { Link, useNavigate } from "@/lib/routing";
+import { ApiError } from "@/lib/sessionsApi";
+import { getCliServerUrl } from "@/lib/host";
+import { ConnectHostInstructions } from "@/shell/NewChatDialog";
 import { cn } from "@/lib/utils";
 import { FactoryAvatar } from "./FactoryAvatar";
+import { FactoryRoleKpiValues, ROLE_KPI_DAYS } from "./FactoryProjectKpiValues";
 import {
   APPROVAL_SKIPPING_MODES,
   IdentitySessionSettings,
@@ -133,11 +137,14 @@ export function FactoryTeamButton({
   projectId,
   projectName,
   access,
+  betaAvailable = false,
   buttonRef,
 }: {
   projectId: string;
   projectName: string;
   access: TeamAccess;
+  /** Whether the project's beta features, such as role KPIs, are available. */
+  betaAvailable?: boolean;
   buttonRef?: Ref<HTMLButtonElement>;
 }) {
   const [open, setOpen] = useState(false);
@@ -151,6 +158,7 @@ export function FactoryTeamButton({
           projectId={projectId}
           projectName={projectName}
           access={access}
+          betaAvailable={betaAvailable}
           onClose={() => setOpen(false)}
         />
       )}
@@ -162,11 +170,14 @@ export function FactoryTeamDialog({
   projectId,
   projectName,
   access,
+  betaAvailable = false,
   onClose,
 }: {
   projectId: string;
   projectName: string;
   access: TeamAccess;
+  /** Role KPIs are a beta feature: without it the dialog never asks for them. */
+  betaAvailable?: boolean;
   onClose: () => void;
 }) {
   const identities = useQuery({
@@ -325,6 +336,7 @@ export function FactoryTeamDialog({
                     projectId={projectId}
                     identity={current}
                     access={access}
+                    betaAvailable={betaAvailable}
                     onDeleted={() => select(LEAD_IDENTITY_ID)}
                   />
                 )}
@@ -805,11 +817,13 @@ function IdentityPane({
   projectId,
   identity,
   access,
+  betaAvailable,
   onDeleted,
 }: {
   projectId: string;
   identity: ProjectIdentity;
   access: TeamAccess;
+  betaAvailable: boolean;
   onDeleted: () => void;
 }) {
   const { refresh, cacheIdentity } = useTeamCache(projectId);
@@ -990,6 +1004,18 @@ function IdentityPane({
         <InlineError error={save.error} />
         {saved && <SavedNote>{saved}</SavedNote>}
       </form>
+      {betaAvailable && !identity.is_lead && (
+        <section
+          aria-label={`${identity.name} KPIs`}
+          className="flex flex-col gap-2 border-t border-border/60 pt-3"
+        >
+          <h4 className="text-sm font-medium">{identity.name} KPIs · Beta</h4>
+          <p className="text-xs text-muted-foreground">
+            This role’s own measures, over the last {ROLE_KPI_DAYS} completed days.
+          </p>
+          <FactoryRoleKpiValues projectId={projectId} identityId={identity.id} />
+        </section>
+      )}
       {access.canManage && !identity.is_lead && (
         <ManagerIdentityActions projectId={projectId} identity={identity} onDeleted={onDeleted} />
       )}
@@ -1010,6 +1036,7 @@ function IdentitySessionAction({
   hasUnsavedChanges: boolean;
 }) {
   const navigate = useNavigate();
+  const [connectOpen, setConnectOpen] = useState(false);
   const { refresh } = useTeamCache(projectId);
   const start = useMutation({
     mutationFn: () => startIdentitySession(projectId, identity.id),
@@ -1019,6 +1046,10 @@ function IdentitySessionAction({
     },
   });
   const live = identity.active_session_id;
+  const needsHost =
+    start.error instanceof ApiError &&
+    start.error.code === "factory_role_agent_required" &&
+    start.error.message.startsWith("Connect a host");
   if (identity.retired) {
     return (
       <p className="text-sm text-muted-foreground">
@@ -1054,7 +1085,20 @@ function IdentitySessionAction({
           Save changes before opening or starting this session.
         </p>
       )}
-      <InlineError error={start.error} />
+      {needsHost && (
+        <Button variant="link" className="h-auto p-0" onClick={() => setConnectOpen(true)}>
+          {`Connect a host to start the ${identity.name}`}
+        </Button>
+      )}
+      <InlineError error={needsHost ? null : start.error} />
+      <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
+        <DialogContent className="sm:max-w-lg">
+          <DialogHeader>
+            <DialogTitle>Connect a host</DialogTitle>
+          </DialogHeader>
+          <ConnectHostInstructions serverUrl={getCliServerUrl()} />
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

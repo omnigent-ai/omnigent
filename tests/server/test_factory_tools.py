@@ -877,6 +877,21 @@ async def test_clients_cant_set_or_clear_a_sessions_cap(
         headers=HEADERS,
     )
     assert seeded.status_code == 400 and "server-internal" in seeded.text
+    # The forwarded input caps and the closure a continuation sets are server-owned too.
+    from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, FORWARDED_INPUTS_CLOSED_LABEL
+
+    session_id, _token = _session_of(capped)
+    for label in (FORWARDED_INPUT_CAP_LABEL, FORWARDED_INPUTS_CLOSED_LABEL):
+        patched = await client.patch(
+            f"/v1/sessions/{session_id}", json={"labels": {label: "x"}}, headers=HEADERS
+        )
+        assert patched.status_code == 400 and "server-internal" in patched.text, label
+        seeded = await client.post(
+            "/v1/sessions",
+            json={"project_id": project_id, "labels": {label: "x"}},
+            headers=HEADERS,
+        )
+        assert seeded.status_code == 400 and "server-internal" in seeded.text, label
     for field in ("level_cap", "turn_level_cap"):
         created = await client.post(
             "/v1/sessions",
