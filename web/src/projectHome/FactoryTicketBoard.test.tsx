@@ -35,6 +35,7 @@ import { SIGNED_OUT_DRAFT_OWNER } from "@/lib/workspaceDraftOwner";
 import { dropFactoryDrafts } from "./factoryTicketDrafts";
 import {
   ProjectHomeHeaderActions,
+  ProjectHomeTitle,
   useProjectBoardSearchStore,
   useProjectComposerStore,
 } from "./ProjectHomeHeader";
@@ -311,6 +312,13 @@ function LocationProbe() {
   );
 }
 
+/** Opens the project's ⋯ menu, which `renderHome` mounts with `title`. */
+function openProjectMenu() {
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Project actions for Payments" }), {
+    button: 0,
+  });
+}
+
 function renderHome(
   factory: boolean,
   entry = "/projects/Payments",
@@ -319,12 +327,28 @@ function renderHome(
     factoryAvailable?: boolean;
     push?: boolean;
     sidebar?: boolean;
+    /** Also mounts the header title, which holds the desktop project menu. */
+    title?: boolean;
   } = {},
 ) {
   const client =
     options.client ?? new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  // The title's project menu calls the folder menu's actions as it opens and closes.
+  if (options.title === true)
+    vi.mocked(useProjectFolderMenu).mockReturnValue({
+      actions: {
+        openRename: () => undefined,
+        openSettings: () => undefined,
+        openDelete: () => undefined,
+        onMenuOpen: () => undefined,
+        onMenuClose: () => undefined,
+        onCloseAutoFocus: () => undefined,
+      },
+      dialogs: null,
+    } as unknown as ReturnType<typeof useProjectFolderMenu>);
   const page = (
     <>
+      {options.title === true && <ProjectHomeTitle projectName="Payments" />}
       <ProjectHomeHeaderActions projectName="Payments" />
       <ProjectHomePage />
     </>
@@ -3328,13 +3352,40 @@ describe("Factory ticket board levels", () => {
       shown: true,
     },
     { name: "Editor", owned: false, level: LEVEL_EDIT, ownFlag: true, shown: false },
-  ])("offers the $name Share beside Team only to manage access", async (access) => {
+  ])("offers the $name Share in the project menu only to manage access", async (access) => {
     const recorded = serve({ owned: access.owned, level: access.level });
-    renderHome(access.ownFlag, undefined, { factoryAvailable: true });
+    const client = renderHome(access.ownFlag, undefined, { factoryAvailable: true, title: true });
     expect(await screen.findByRole("button", { name: "Team" })).toBeInTheDocument();
-    expect(screen.queryByRole("button", { name: "Share" }) !== null).toBe(access.shown);
+    // Share is no longer in the board's toolbar, only in the project menu.
+    expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+    openProjectMenu();
+    expect(screen.queryByRole("menuitem", { name: "Share" }) !== null).toBe(access.shown);
     // The share list is read only once the dialog opens.
     expect(recorded.some((request) => request.path.includes("/factory/shares"))).toBe(false);
+    if (!access.shown) return;
+    fireEvent.click(screen.getByRole("menuitem", { name: "Share" }));
+    expect(await screen.findByTestId("factory-share-dialog")).toBeInTheDocument();
+    await waitFor(() =>
+      expect(recorded.some((request) => request.path.includes("/factory/shares"))).toBe(true),
+    );
+    // Losing Manager elsewhere closes the dialog for good.
+    act(() =>
+      client.setQueryData<FactorySettings>(
+        factoryKeys.settings(PROJECT_ID),
+        (settings) => settings && { ...settings, permission_level: LEVEL_READ },
+      ),
+    );
+    await waitFor(() => expect(screen.queryByTestId("factory-share-dialog")).toBeNull());
+    // Getting Manager back offers Share again, but doesn't reopen the dialog.
+    act(() =>
+      client.setQueryData<FactorySettings>(
+        factoryKeys.settings(PROJECT_ID),
+        (settings) => settings && { ...settings, permission_level: LEVEL_MANAGE },
+      ),
+    );
+    openProjectMenu();
+    expect(await screen.findByRole("menuitem", { name: "Share" })).toBeInTheDocument();
+    expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
   });
 
   it("drops Share and keeps the board once a Manager gives up Manager", async () => {
@@ -3372,8 +3423,10 @@ describe("Factory ticket board levels", () => {
         return undefined;
       },
     });
-    renderHome(true);
-    fireEvent.click(await screen.findByRole("button", { name: "Share" }));
+    renderHome(true, undefined, { title: true });
+    await screen.findByTestId("factory-ticket-board");
+    openProjectMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Share" }));
     const dialog = await screen.findByTestId("factory-share-dialog");
     fireEvent.pointerDown(
       await within(dialog).findByRole("combobox", { name: "Level for owner@example.com" }),
@@ -3381,10 +3434,13 @@ describe("Factory ticket board levels", () => {
     );
     fireEvent.click(await screen.findByRole("option", { name: "Viewer" }));
     fireEvent.click(within(dialog).getByRole("button", { name: "Give up Manager" }));
-    await waitFor(() => expect(screen.queryByRole("button", { name: "Share" })).toBeNull());
-    expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
+    await waitFor(() => expect(screen.queryByTestId("factory-share-dialog")).toBeNull());
     expect(screen.getByTestId("factory-ticket-board")).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Team" })).toBeInTheDocument();
+    // The menu no longer offers Share to a Viewer.
+    openProjectMenu();
+    expect(await screen.findByRole("menuitem", { name: "View mandate" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Share" })).toBeNull();
   });
 
   it.each([
@@ -4695,7 +4751,6 @@ describe("Factory board groups", () => {
               groupingsReported
               teamButton={null}
               filesButton={null}
-              shareButton={null}
               betaViews={null}
               viewNavigation={null}
               summaryOpen={false}
@@ -4946,7 +5001,6 @@ describe("Factory board groups", () => {
     expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
     // The grouped board keeps the stage columns' toolbar.
     expect(screen.getAllByRole("button", { name: "Team" })).toHaveLength(1);
-    expect(screen.getAllByRole("button", { name: "Share" })).toHaveLength(1);
 
     const paths = recorded.map(({ path }) => path);
     expect(paths).toContain(`${PROJECT}/tickets/lanes?group=owner`);
@@ -5096,7 +5150,6 @@ describe("Factory board groups", () => {
     expect(screen.queryByTestId("factory-ticket-groups")).toBeNull();
     expect(screen.queryByRole("button", { name: "Group: Owner" })).toBeNull();
     expect(screen.getAllByRole("button", { name: "Team" })).toHaveLength(1);
-    expect(screen.getAllByRole("button", { name: "Share" })).toHaveLength(1);
 
     act(() => useProjectBoardSearchStore.getState().setQuery(""));
     expect(await screen.findByRole("button", { name: "Group: Owner" })).toBeInTheDocument();
@@ -8418,6 +8471,23 @@ describe("Rules contents", () => {
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       expect(await within(rules).findByText("Updated synthetic mandate")).toBeVisible();
       expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("Unsent Rules draft");
+      // Rules opens sharing itself; the board's toolbar has no Share button to click.
+      expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+      fireEvent.click(within(rules).getByRole("button", { name: "Edit access" }));
+      await screen.findByTestId("factory-share-dialog");
+      // Losing Manager closes it, and getting Manager back doesn't reopen it.
+      const setLevel = (permission_level: number) =>
+        act(() =>
+          client.setQueryData<FactorySettings>(
+            factoryKeys.settings(PROJECT_ID),
+            (settings) => settings && { ...settings, permission_level },
+          ),
+        );
+      setLevel(LEVEL_READ);
+      await waitFor(() => expect(screen.queryByTestId("factory-share-dialog")).toBeNull());
+      setLevel(LEVEL_MANAGE);
+      expect(await within(rules).findByRole("button", { name: "Edit access" })).toBeVisible();
+      expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
     }
     if ("denial" in row || manager) {
       refused = true;
