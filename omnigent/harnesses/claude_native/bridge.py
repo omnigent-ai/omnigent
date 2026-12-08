@@ -3645,7 +3645,7 @@ def _merge_append_system_prompt(
     prompt_text = f"{extra}\n\n{caller_prompt}" if caller_prompt else extra
     _write_private_file(startup_prompt, prompt_text)
 
-    delimiter = args.index("--") if "--" in args else len(args)
+    delimiter = idx
     merged: list[str] = []
     idx = 0
     inserted = False

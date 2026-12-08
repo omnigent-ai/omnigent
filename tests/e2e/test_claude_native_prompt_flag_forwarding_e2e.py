@@ -277,8 +277,8 @@ def test_caller_prompt_file_and_inline_prompt_reach_claude_with_omnigent(
     """
     Real Claude receives caller instructions and Omnigent's startup guidance once.
 
-    Caller files remain native CLI inputs; Omnigent context reaches Claude through
-    its SessionStart hook. Inline-only input keeps the combined prompt ordering.
+    Caller files remain native CLI inputs with Omnigent context in SessionStart.
+    Inline-only input uses a generated file with the combined prompt ordering.
 
     :param isolated_mock_llm_server_url: Messages API that records Claude's requests.
     :param tmp_path: Holds the caller's file and Omnigent's bridge directory.
@@ -317,17 +317,23 @@ def test_caller_prompt_file_and_inline_prompt_reach_claude_with_omnigent(
         ),
     )
 
-    prompt_args: list[str] = []
-    for prompt_flag, present in (
-        ("--append-system-prompt-file", with_caller_file),
-        ("--append-system-prompt", with_caller_inline),
-    ):
-        assert augmented.count(prompt_flag) == int(present), augmented
-        if present:
-            prompt_index = augmented.index(prompt_flag)
-            prompt_args.extend(augmented[prompt_index : prompt_index + 2])
+    assert augmented.count("--append-system-prompt-file") == 1
+    file_index = augmented.index("--append-system-prompt-file")
+    prompt_args = augmented[file_index : file_index + 2]
     if with_caller_file:
+        assert augmented.count("--append-system-prompt") == int(with_caller_inline)
+        if with_caller_inline:
+            inline_index = augmented.index("--append-system-prompt")
+            prompt_args.extend(augmented[inline_index : inline_index + 2])
         assert prompt_args == caller_args
+    else:
+        assert "--append-system-prompt" not in augmented
+        prompt_path = Path(prompt_args[1])
+        assert prompt_path == bridge_root / "bridge" / bridge.CLAUDE_STARTUP_PROMPT_FILE
+        assert prompt_path.read_text(encoding="utf-8") == (
+            f"OMNIGENT-MARKER session instructions\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+            "\n\nINLINE-MARKER caller prompt"
+        )
     settings_index = augmented.index("--settings")
     # Keep the production SessionStart hook without starting the MCP server.
     output = _run_real_claude(

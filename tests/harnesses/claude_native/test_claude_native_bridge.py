@@ -5212,9 +5212,29 @@ _GENERATED_PROMPT_PATH = "<generated-prompt-path>"
             ("--append-system-prompt-file", _GENERATED_PROMPT_PATH),
         ),
         (
-            ("--append-system-prompt", "Earlier.", "--append-system-prompt=Later."),
+            (
+                "--model",
+                "claude-test",
+                "--append-system-prompt",
+                "Earlier.",
+                "--append-system-prompt=Later.",
+                "--effort",
+                "high",
+            ),
             "Later.",
-            ("--append-system-prompt-file", _GENERATED_PROMPT_PATH),
+            (
+                "--model",
+                "claude-test",
+                "--append-system-prompt-file",
+                _GENERATED_PROMPT_PATH,
+                "--effort",
+                "high",
+            ),
+        ),
+        (
+            ("--append-system-prompt", "--", "--model", "claude-test"),
+            "--",
+            ("--append-system-prompt-file", _GENERATED_PROMPT_PATH, "--model", "claude-test"),
         ),
         (
             ("--append-system-prompt=Earlier.", "--append-system-prompt", ""),
@@ -5278,6 +5298,7 @@ _GENERATED_PROMPT_PATH = "<generated-prompt-path>"
         "user-prompt-separate-value",
         "user-prompt-joined-value",
         "repeated-flags-last-wins",
+        "literal-end-of-options-as-prompt",
         "final-empty-value-clears",
         "final-empty-joined-value-clears",
         "after-end-of-options",
@@ -5322,39 +5343,6 @@ def test_augment_claude_args_appends_caller_system_prompt(
         f"{_FRAMEWORK_PROMPT}\n\n{caller_prompt}" if caller_prompt else _FRAMEWORK_PROMPT
     )
     assert prompt_file.read_text(encoding="utf-8") == expected_prompt
-
-
-def test_augment_claude_args_uses_only_last_repeated_inline_system_prompt(
-    tmp_path: Path,
-) -> None:
-    base_args = augment_claude_args((), bridge_dir=tmp_path, python_executable="/venv/bin/python")
-    args = augment_claude_args(
-        (
-            "--model",
-            "claude-test",
-            "--append-system-prompt",
-            "Earlier.",
-            "--append-system-prompt=Later.",
-            "--effort",
-            "high",
-        ),
-        bridge_dir=tmp_path,
-        python_executable="/venv/bin/python",
-        append_system_prompt=_FRAMEWORK_PROMPT,
-    )
-    prompt_path = tmp_path / claude_native_bridge.CLAUDE_STARTUP_PROMPT_FILE
-
-    assert args == [
-        "--model",
-        "claude-test",
-        "--append-system-prompt-file",
-        str(prompt_path),
-        "--effort",
-        "high",
-        *base_args,
-    ]
-    assert "--append-system-prompt" not in args
-    assert prompt_path.read_text(encoding="utf-8") == f"{_FRAMEWORK_PROMPT}\n\nLater."
 
 
 def test_augment_claude_args_writes_large_unicode_prompt_privately_and_replaces_it(
