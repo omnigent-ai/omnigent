@@ -1,0 +1,81 @@
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { MemoryRouter, useLocation } from "react-router-dom";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ProjectIdentity } from "@/lib/projectsApi";
+import type * as SessionsApi from "@/lib/sessionsApi";
+import { sendUserMessage } from "@/lib/sessionsApi";
+import { LEAD_SETUP_REQUEST } from "./askLead";
+import { NewProjectWelcome } from "./ProjectTicketBoard";
+
+const state = vi.hoisted(() => ({
+  project: { id: "p1", name: "P", main_session_id: "lead-session" } as Record<string, unknown>,
+  team: [] as Partial<ProjectIdentity>[],
+}));
+vi.mock("./useProjectAgentSession", () => ({
+  useProjectRecord: () => ({ data: state.project }),
+}));
+vi.mock("./useProjectIdentities", () => ({
+  useProjectIdentities: () => ({ data: state.team }),
+}));
+vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionsApi>()),
+  sendUserMessage: vi.fn(async () => ({ queued: false })),
+}));
+vi.mock("@/components/TidePool", () => ({ TidePoolScene: () => null }));
+
+const lead = { id: "orchestrator", name: "Lead", builtin: true };
+
+function LocationProbe() {
+  const location = useLocation();
+  return <output data-testid="location">{location.pathname + location.search}</output>;
+}
+
+function renderWelcome() {
+  render(
+    <QueryClientProvider client={new QueryClient()}>
+      <MemoryRouter initialEntries={["/projects/p1"]}>
+        <NewProjectWelcome projectId="p1" />
+        <LocationProbe />
+      </MemoryRouter>
+    </QueryClientProvider>,
+  );
+}
+
+afterEach(() => {
+  cleanup();
+  state.project = { id: "p1", name: "P", main_session_id: "lead-session" };
+  state.team = [];
+});
+
+describe("a new project's welcome", () => {
+  it("offers the Lead's setup while only the Lead is on the team", async () => {
+    state.team = [lead];
+    renderWelcome();
+    expect(screen.getByTestId("new-project-welcome")).toHaveTextContent(
+      "Describe the first job, or have the Lead set up the team first.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Set up the team" }));
+    await waitFor(() =>
+      expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith("lead-session", LEAD_SETUP_REQUEST),
+    );
+    expect(screen.getByTestId("location")).toHaveTextContent("/projects/p1/orchestrator");
+  });
+
+  it.each([
+    ["the team has roles", () => (state.team = [lead, { id: "pm", name: "PM", builtin: false }])],
+    ["the viewer isn't the owner", () => (state.project = { ...state.project, shared: true })],
+    [
+      "the owner removed the Lead",
+      () => (state.project = { ...state.project, lead_removed: true }),
+    ],
+  ])("keeps the plain welcome when %s", (_case, arrange) => {
+    state.team = [lead];
+    arrange();
+    renderWelcome();
+    expect(screen.getByTestId("new-project-welcome")).toHaveTextContent(
+      "Describe the first job, and the factory takes it from there.",
+    );
+    expect(screen.queryByRole("button", { name: "Set up the team" })).toBeNull();
+  });
+});

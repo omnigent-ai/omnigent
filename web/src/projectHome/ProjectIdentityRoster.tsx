@@ -27,6 +27,7 @@ import { cn } from "@/lib/utils";
 import { personaPanelPath, withoutProjectTool } from "./projectHomeNavigation";
 import { usePendingIdentityProposals } from "./IdentityProposalCards";
 import { ProjectTeamDialog } from "./ProjectTeamDialog";
+import { TeamSetupCard } from "./TeamSetupPrompt";
 import { projectIdentitiesKey, useProjectIdentities } from "./useProjectIdentities";
 
 /** Personas shown in the header; the rest open from a "+N" menu so the bar never overflows. */
@@ -177,9 +178,11 @@ export function ProjectIdentityRoster({
         {!identities.isLoading &&
           !identities.isError &&
           ordered.length === 0 &&
-          leadPath === undefined && (
+          (leadPath === undefined ? (
             <ProjectPanelMessage>No agents yet. Use Edit team to add one.</ProjectPanelMessage>
-          )}
+          ) : (
+            <TeamSetupCard projectId={projectId} />
+          ))}
         {open.error && (
           <ProjectPanelMessage error>Could not open: {open.error.message}</ProjectPanelMessage>
         )}

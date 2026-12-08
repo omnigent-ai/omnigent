@@ -29,6 +29,7 @@ import { Link, useNavigate } from "@/lib/routing";
 import { useProjectOrchestratorSession } from "./useProjectAgentSession";
 import { addTicketToSessionDraft } from "./projectTicketDraft";
 import { startSideChat } from "./startSideChat";
+import { LEAD_STARTERS } from "./askLead";
 
 /** Resolve the saved session, or offer the normal composer for explicit replacement. */
 export function ProjectOrchestrator({
@@ -94,7 +95,11 @@ export function ProjectOrchestrator({
         ticketContext={ticket ? { ...ticket, project_id: projectId } : undefined}
       />
     ) : sessionId && onClose ? (
-      <OrchestratorChat key={sessionId} sessionId={sessionId} />
+      <OrchestratorChat
+        key={sessionId}
+        sessionId={sessionId}
+        intro={<LeadChatIntro sessionId={sessionId} />}
+      />
     ) : (
       <div className="flex min-h-0 flex-1 flex-col items-center justify-center gap-4 p-6">
         {isLoading || sessionId ? (
@@ -251,36 +256,68 @@ function TeamMemberChatIntro({
           {charter}
         </p>
       )}
-      <div
-        role="group"
-        aria-label={`Ways to start with ${name}`}
-        className="flex flex-wrap justify-center gap-2"
-      >
-        {TEAM_MEMBER_STARTERS.map((starter) => (
-          <Button
-            key={starter.label}
-            type="button"
-            variant="outline"
-            size="sm"
-            className="rounded-full"
-            onClick={() => {
-              const existing = getSessionDraft(sessionId) ?? { text: "", files: [] };
-              setSessionDraft(sessionId, { ...existing, text: starter.text });
-              // Put the cursor at the end so the prompt can be sent or finished.
-              requestAnimationFrame(() => {
-                const composer = document.querySelector<HTMLTextAreaElement>(
-                  "[data-project-session-panel] textarea",
-                );
-                if (!composer) return;
-                composer.focus();
-                composer.setSelectionRange(composer.value.length, composer.value.length);
-              });
-            }}
-          >
-            {starter.label}
-          </Button>
-        ))}
-      </div>
+      <StarterChips
+        sessionId={sessionId}
+        label={`Ways to start with ${name}`}
+        starters={TEAM_MEMBER_STARTERS}
+      />
+    </div>
+  );
+}
+
+/** What an empty Lead chat shows: what the Lead does and a few ways to start. */
+function LeadChatIntro({ sessionId }: { sessionId: string }) {
+  return (
+    <div className="mx-auto flex max-w-md flex-col items-center gap-3 px-4 text-center">
+      <p className="text-sm text-muted-foreground" data-testid="lead-chat-intro">
+        The Lead coordinates this project. It can set the project up, hire its team and keep the
+        board moving.
+      </p>
+      <StarterChips
+        sessionId={sessionId}
+        label="Ways to start with the Lead"
+        starters={LEAD_STARTERS}
+      />
+    </div>
+  );
+}
+
+/** Chips that each fill the chat's composer with a starter to send or finish. */
+function StarterChips({
+  sessionId,
+  label,
+  starters,
+}: {
+  sessionId: string;
+  label: string;
+  starters: readonly { label: string; text: string }[];
+}) {
+  return (
+    <div role="group" aria-label={label} className="flex flex-wrap justify-center gap-2">
+      {starters.map((starter) => (
+        <Button
+          key={starter.label}
+          type="button"
+          variant="outline"
+          size="sm"
+          className="rounded-full"
+          onClick={() => {
+            const existing = getSessionDraft(sessionId) ?? { text: "", files: [] };
+            setSessionDraft(sessionId, { ...existing, text: starter.text });
+            // Put the cursor at the end so the prompt can be sent or finished.
+            requestAnimationFrame(() => {
+              const composer = document.querySelector<HTMLTextAreaElement>(
+                "[data-project-session-panel] textarea",
+              );
+              if (!composer) return;
+              composer.focus();
+              composer.setSelectionRange(composer.value.length, composer.value.length);
+            });
+          }}
+        >
+          {starter.label}
+        </Button>
+      ))}
     </div>
   );
 }

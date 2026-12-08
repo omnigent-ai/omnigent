@@ -3,6 +3,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as projectsApi from "@/lib/projectsApi";
+import type * as SessionsApi from "@/lib/sessionsApi";
+import { sendUserMessage } from "@/lib/sessionsApi";
+import { leadHiringRequest } from "./askLead";
 import { ProjectTeamDialog, ROLE_TEMPLATES } from "./ProjectTeamDialog";
 
 vi.mock("@/lib/projectsApi", () => ({
@@ -34,8 +37,15 @@ vi.mock("./useProjectIdentities", () => ({
     data: [{ id: "lead", name: "Lead", builtin: true, instructions: "" }, ...identities.extra],
   }),
 }));
+const record = vi.hoisted(() => ({
+  data: { shared: false, config: {} } as Record<string, unknown>,
+}));
 vi.mock("./useProjectAgentSession", () => ({
-  useProjectRecord: () => ({ data: { shared: false, config: {} } }),
+  useProjectRecord: () => ({ data: record.data }),
+}));
+vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionsApi>()),
+  sendUserMessage: vi.fn(async () => ({ queued: false })),
 }));
 vi.mock("./IdentityModelEffortFields", () => ({
   IdentityModelEffortFields: () => <div data-testid="runtime-fields" />,
@@ -47,14 +57,65 @@ vi.mock("./ProjectRoutingSection", () => ({
 afterEach(() => {
   identities.extra = [];
   retiredRoles.rows = [];
+  record.data = { shared: false, config: {} };
 });
 
 describe("ProjectTeamDialog", () => {
+  it("asks the Lead to hire from a plain description, then closes", async () => {
+    record.data = { shared: false, config: {}, main_session_id: "lead-session" };
+    const onClose = vi.fn();
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <ProjectTeamDialog projectId="project" projectName="Shipping" onClose={onClose} />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    const ask = screen.getByTestId("project-team-ask-lead");
+    // It comes before writing a team member by hand.
+    expect(
+      ask.compareDocumentPosition(screen.getByTestId("project-team-name")) &
+        Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+    const send = within(ask).getByRole("button", { name: "Ask the Lead" });
+    expect(send).toBeDisabled();
+    fireEvent.change(within(ask).getByLabelText("Describe who you need"), {
+      target: { value: "  someone to own deploys " },
+    });
+    fireEvent.click(send);
+    await waitFor(() => expect(onClose).toHaveBeenCalledOnce());
+    expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith(
+      "lead-session",
+      leadHiringRequest("someone to own deploys"),
+    );
+    expect(projectsApi.createProjectIdentity).not.toHaveBeenCalled();
+  });
+
+  it("offers no Lead shortcut when the project has no Lead", () => {
+    record.data = {
+      shared: false,
+      config: {},
+      main_session_id: "lead-session",
+      lead_removed: true,
+    };
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <ProjectTeamDialog projectId="project" projectName="Shipping" onClose={vi.fn()} />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    expect(screen.queryByTestId("project-team-ask-lead")).toBeNull();
+    expect(screen.getByTestId("project-team-name")).toBeInTheDocument();
+  });
+
   it("adds a team member from a template, in team-member wording throughout", async () => {
     render(
-      <QueryClientProvider client={new QueryClient()}>
-        <ProjectTeamDialog projectId="project" projectName="Shipping" onClose={vi.fn()} />
-      </QueryClientProvider>,
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <ProjectTeamDialog projectId="project" projectName="Shipping" onClose={vi.fn()} />
+        </QueryClientProvider>
+      </MemoryRouter>,
     );
     const nav = screen.getByRole("navigation", { name: "Team members" });
     expect(within(nav).getByRole("button", { name: "New team member" })).toBeInTheDocument();
@@ -103,9 +164,11 @@ describe("ProjectTeamDialog", () => {
       { id: "role-3", name: "zz Old", retired_at: 0, retired_by: "owner", reason: null },
     ];
     render(
-      <QueryClientProvider client={new QueryClient()}>
-        <ProjectTeamDialog projectId="project" projectName="Shipping" onClose={vi.fn()} />
-      </QueryClientProvider>,
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <ProjectTeamDialog projectId="project" projectName="Shipping" onClose={vi.fn()} />
+        </QueryClientProvider>
+      </MemoryRouter>,
     );
     const retired = await screen.findByTestId("project-team-retired");
     expect(retired).toHaveTextContent("zz Designer");
@@ -133,9 +196,11 @@ describe("ProjectTeamDialog", () => {
 
   it("starts blank and lets Blank clear a role's prefilled fields", () => {
     render(
-      <QueryClientProvider client={new QueryClient()}>
-        <ProjectTeamDialog projectId="project" projectName="Shipping" onClose={vi.fn()} />
-      </QueryClientProvider>,
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <ProjectTeamDialog projectId="project" projectName="Shipping" onClose={vi.fn()} />
+        </QueryClientProvider>
+      </MemoryRouter>,
     );
     const templates = screen.getByRole("group", { name: "Start from a role (optional)" });
     const blank = within(templates).getByRole("button", { name: "Blank" });
@@ -183,9 +248,11 @@ describe("ProjectTeamDialog", () => {
 
   it("keeps agent and model collapsed and routing in its own section", () => {
     render(
-      <QueryClientProvider client={new QueryClient()}>
-        <ProjectTeamDialog projectId="project" projectName="Shipping" onClose={vi.fn()} />
-      </QueryClientProvider>,
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <ProjectTeamDialog projectId="project" projectName="Shipping" onClose={vi.fn()} />
+        </QueryClientProvider>
+      </MemoryRouter>,
     );
     expect(screen.queryByTestId("project-team-bytes")).toBeNull();
     fireEvent.change(screen.getByTestId("project-team-persona"), {
@@ -209,9 +276,11 @@ describe("ProjectTeamDialog", () => {
 
   it("heads the Lead with its identity instead of a disabled name field", () => {
     render(
-      <QueryClientProvider client={new QueryClient()}>
-        <ProjectTeamDialog projectId="project" projectName="Shipping" onClose={vi.fn()} />
-      </QueryClientProvider>,
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <ProjectTeamDialog projectId="project" projectName="Shipping" onClose={vi.fn()} />
+        </QueryClientProvider>
+      </MemoryRouter>,
     );
     fireEvent.click(screen.getByTestId("project-team-lead"));
     expect(screen.getByRole("heading", { name: "Lead" })).toBeInTheDocument();

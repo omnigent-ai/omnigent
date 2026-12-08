@@ -31,6 +31,7 @@ import { IdentityProposalCards, useIdentityProposals } from "./IdentityProposalC
 import { ProjectKpiTiles } from "./ProjectKpis";
 import { ProjectRoutingSection } from "./ProjectRoutingSection";
 import { TicketError } from "./TicketControls";
+import { AskLeadToHire } from "./TeamSetupPrompt";
 import { useProjectRecord } from "./useProjectAgentSession";
 import { projectIdentitiesKey, useProjectIdentities } from "./useProjectIdentities";
 
@@ -384,6 +385,7 @@ export function ProjectTeamDialog({
                 </section>
               ) : (
                 <>
+                  {selected === null && <AskLeadToHire projectId={projectId} onSent={onClose} />}
                   <form onSubmit={onSubmit} className="flex min-w-0 flex-col gap-3">
                     {memberHeader}
                     {selected === null && (

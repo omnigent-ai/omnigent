@@ -71,6 +71,9 @@ import { cardMark, TicketCardMark } from "./TicketCardStatus";
 import { ticketPanelSearch } from "./projectHomeNavigation";
 import { usePhoneLaneStore } from "./phoneLaneStore";
 import { collapsedLanes, useContentWidth, useLanePreferences } from "./boardLaneLayout";
+import { useAskLead } from "./askLead";
+import { SetUpTeamButton } from "./TeamSetupPrompt";
+import { useProjectIdentities } from "./useProjectIdentities";
 import {
   useRelatedTickets,
   useTicketActions,
@@ -1191,7 +1194,7 @@ function TicketColumn({
             (!loadError && (!projectId || query.data !== undefined))) &&
           tickets.length === 0 &&
           (playful && initial && projectEmpty && filteredTickets === undefined && !mine ? (
-            <NewProjectWelcome />
+            <NewProjectWelcome projectId={projectId} />
           ) : (
             <p className="px-2 py-4 text-sm text-muted-foreground">
               {playful ? emptyLaneLine(stage, initial) : "No tickets"}
@@ -1506,7 +1509,16 @@ export function emptyLaneLine(stage: TicketStage, initial: boolean): string {
   return `Nothing in ${stage.name} right now.`;
 }
 
-function NewProjectWelcome() {
+/** The first lane of a new, empty board; offers the Lead's setup while the team is empty. */
+export function NewProjectWelcome({ projectId }: { projectId: string | null }) {
+  const setup = useAskLead(projectId);
+  const identities = useProjectIdentities(projectId);
+  // Offer the Lead's setup while only the Lead is on the team.
+  const offerSetup =
+    setup.available &&
+    setup.owner &&
+    identities.data !== undefined &&
+    identities.data.every((identity) => identity.builtin);
   return (
     <div
       className="flex flex-col items-center gap-2 px-2 pt-4 pb-2 text-center"
@@ -1515,8 +1527,11 @@ function NewProjectWelcome() {
       <TidePoolScene className="w-44" />
       <p className="font-semibold text-foreground">Your factory is ready</p>
       <p className="max-w-56 text-sm text-muted-foreground">
-        Describe the first job, and the factory takes it from there.
+        {offerSetup
+          ? "Describe the first job, or have the Lead set up the team first."
+          : "Describe the first job, and the factory takes it from there."}
       </p>
+      {offerSetup && <SetUpTeamButton setup={setup} className="items-center" />}
     </div>
   );
 }

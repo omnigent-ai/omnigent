@@ -1,12 +1,15 @@
 import { ProjectPanelLayout } from "./ProjectPanelLayout";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { fireEvent, render, screen, within } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as ProjectsApi from "@/lib/projectsApi";
 import type { ProjectIdentity } from "@/lib/projectsApi";
+import type * as SessionsApi from "@/lib/sessionsApi";
+import { sendUserMessage } from "@/lib/sessionsApi";
+import { LEAD_SETUP_REQUEST } from "./askLead";
 import { ProjectIdentityRoster, VISIBLE_ROSTER_LIMIT } from "./ProjectIdentityRoster";
 
 const names = ["Reviewer", "Comms", "Merger", "Designer", "QA Lead", "Docs Writer"];
@@ -24,9 +27,18 @@ const identities: ProjectIdentity[] = names.map((name, index) => ({
   active_session_state: index === names.length - 1 ? "busy" : "idle",
 }));
 
+const project = vi.hoisted(() => ({
+  record: { id: "p1", name: "P", main_session_id: "lead-session" } as Record<string, unknown>,
+}));
 vi.mock("@/lib/projectsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof ProjectsApi>()),
   openProjectIdentitySession: vi.fn(async () => ({ session_id: "s-reviewer" })),
+  getProject: vi.fn(async () => project.record),
+  listIdentityProposals: vi.fn(async () => []),
+}));
+vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof SessionsApi>()),
+  sendUserMessage: vi.fn(async () => ({ queued: false })),
 }));
 
 function LocationProbe() {
@@ -34,9 +46,10 @@ function LocationProbe() {
   return <output data-testid="location">{location.pathname + location.search}</output>;
 }
 
+const roster = vi.hoisted(() => ({ only: null as ProjectIdentity[] | null }));
 vi.mock("./useProjectIdentities", () => ({
   projectIdentitiesKey: (projectId: string | null) => ["project-identities", projectId],
-  useProjectIdentities: () => ({ data: identities }),
+  useProjectIdentities: () => ({ data: roster.only ?? identities }),
 }));
 
 describe("ProjectIdentityRoster", () => {
@@ -129,5 +142,64 @@ describe("ProjectIdentityRoster side chat", () => {
     }
     fireEvent.click(screen.getByRole("button", { name: "Talk to Reviewer" }));
     expect(await screen.findByText(opened)).toBeInTheDocument();
+  });
+});
+
+describe("ProjectIdentityRoster with only the Lead", () => {
+  const lead: ProjectIdentity = {
+    ...identities[0],
+    id: "orchestrator",
+    name: "Lead",
+    builtin: true,
+    active_session_id: "lead-session",
+  };
+  afterEach(() => {
+    roster.only = null;
+    project.record = { id: "p1", name: "P", main_session_id: "lead-session" };
+  });
+
+  function renderPanel() {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter initialEntries={["/projects/p1?tickets=a&panel=team"]}>
+          <TooltipProvider>
+            <ProjectPanelLayout title="Agent team" onClose={() => {}}>
+              <ProjectIdentityRoster
+                projectId="p1"
+                projectName="P"
+                leadPath="/projects/p1/orchestrator?tickets=a"
+                inline
+              />
+            </ProjectPanelLayout>
+          </TooltipProvider>
+          <LocationProbe />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+  }
+
+  it("asks the Lead to set up the team, then opens the Lead's chat", async () => {
+    roster.only = [lead];
+    renderPanel();
+    const card = await screen.findByTestId("team-setup-card");
+    expect(card).toHaveTextContent("No teammates yet");
+    fireEvent.click(within(card).getByRole("button", { name: "Set up the team" }));
+    await waitFor(() =>
+      expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith("lead-session", LEAD_SETUP_REQUEST),
+    );
+    expect(await screen.findByText("/projects/p1/orchestrator?tickets=a")).toBeInTheDocument();
+  });
+
+  it("leaves the setup to the owner", async () => {
+    roster.only = [lead];
+    project.record = { ...project.record, shared: true };
+    renderPanel();
+    expect(await screen.findByRole("link", { name: "Lead" })).toBeVisible();
+    await waitFor(() => expect(screen.queryByTestId("team-setup-card")).toBeNull());
+  });
+
+  it("drops the prompt once the team has roles", () => {
+    renderPanel();
+    expect(screen.queryByTestId("team-setup-card")).toBeNull();
   });
 });

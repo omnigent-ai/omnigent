@@ -1,5 +1,5 @@
 import { useSyncExternalStore, type ComponentProps } from "react";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -20,6 +20,7 @@ import {
 import { addTicketToSessionDraft } from "./projectTicketDraft";
 import { restoreReplyDraft } from "@/lib/replyDraft";
 import { ProjectOrchestrator } from "./ProjectOrchestrator";
+import { LEAD_SETUP_REQUEST } from "./askLead";
 
 const fixture = vi.hoisted(() => ({
   session: {} as Session,
@@ -140,6 +141,21 @@ afterEach(() => {
 });
 
 describe("project Orchestrator navigation", () => {
+  it("offers ways to start an empty Lead chat, including setting up the project", async () => {
+    renderOrchestrator(<ProjectOrchestrator projectName="Shipping" onClose={vi.fn()} />);
+    expect(await screen.findByLabelText("Existing session")).toHaveTextContent("lead");
+    const presentation = vi.mocked(FullSessionChat).mock.calls.at(-1)?.[0].presentation;
+    const { unmount } = render(<div>{presentation?.header?.(true)}</div>);
+    const starters = screen.getByRole("group", { name: "Ways to start with the Lead" });
+    fireEvent.click(within(starters).getByRole("button", { name: "Set up this project" }));
+    expect(getSessionDraft("lead")?.text).toBe(LEAD_SETUP_REQUEST);
+    fireEvent.click(within(starters).getByRole("button", { name: "Hire a team for…" }));
+    expect(getSessionDraft("lead")?.text).toBe("Hire a team for ");
+    unmount();
+    render(<div>{presentation?.header?.(false)}</div>);
+    expect(screen.queryByRole("group", { name: "Ways to start with the Lead" })).toBeNull();
+  });
+
   it("uses the saved session and shared composer in a closable panel with a full-session link", async () => {
     const onClose = vi.fn();
     setSessionDraft("lead", { text: "Keep my draft", files: [] });
