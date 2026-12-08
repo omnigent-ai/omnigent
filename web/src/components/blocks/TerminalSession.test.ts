@@ -1424,6 +1424,29 @@ describe("TerminalSession", () => {
     await write(changed, "build one\r\nother two\r\nbuild three\r\n");
     expect(changed.restoreFind("build", options, anchor!)).toBe(false);
     changed.dispose();
+
+    // An older match across a wide character that wrapped early, leaving an empty last cell.
+    const wideSession = () => {
+      const session = makeSession().session;
+      const { cols } = (session as unknown as { term: Terminal }).term;
+      return { session, output: `${"a".repeat(cols - 2)}x界\r\nx界\r\n` };
+    };
+    const wideBefore = wideSession();
+    await write(wideBefore.session, wideBefore.output);
+    wideBefore.session.find("x界", options, "previous");
+    wideBefore.session.find("x界", options, "previous");
+    const wideAnchor = wideBefore.session.findAnchor();
+    expect(wideAnchor).toMatchObject({ row: 0, text: "x界" });
+    wideBefore.session.dispose();
+
+    const wideAfter = wideSession();
+    const wideResults: { index: number; count: number }[] = [];
+    wideAfter.session.onFindResults((result) => wideResults.push(result));
+    await write(wideAfter.session, wideAfter.output);
+    expect(wideAfter.session.restoreFind("x界", options, wideAnchor!)).toBe(true);
+    expect(wideResults.at(-1)).toEqual({ index: 0, count: 2 });
+    expect(wideAfter.session.findAnchor()).toEqual(wideAnchor);
+    wideAfter.session.dispose();
   });
 
   it("keeps the view's selected match across a reconnect to a new attach", async () => {

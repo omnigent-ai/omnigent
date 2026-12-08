@@ -87,21 +87,17 @@ describe("pageFindScript", () => {
     assert.equal(page.seen.terminal.length, 0);
   });
 
-  it("reports the key unclaimed by an older page with no find of its own", (t) => {
-    const page = renderPage(t, { focus: "other" });
-    assert.equal(page.run(true), false);
-    const composerPage = renderPage(t, { focus: "composer" });
-    assert.equal(composerPage.run(true), false);
-  });
-
-  it("leaves the key to an older page's file find, even with focus in a terminal", (t) => {
-    // An older page's file viewer claims Cmd+F whenever it was the last surface opened or used,
-    // even with focus in a terminal. The menu can't tell, so that page opens the file's find.
-    const page = renderPage(t, {
+  it("handles an older page by what its own finds do with the key", (t) => {
+    // With no find of its own, the menu opens the native bar.
+    assert.equal(renderPage(t, { focus: "other" }).run(true), false);
+    assert.equal(renderPage(t, { focus: "composer" }).run(true), false);
+    // Its file viewer claims Cmd+F whenever it was the last surface opened or used, even with
+    // focus in a terminal. The menu can't tell, so that page opens the file's find.
+    const fileFindPage = renderPage(t, {
       focus: "terminal",
       pageFind: (event) => event.metaKey && event.key === "f",
     });
-    assert.equal(page.run(true), true);
-    assert.equal(page.seen.terminal.length, 0);
+    assert.equal(fileFindPage.run(true), true);
+    assert.equal(fileFindPage.seen.terminal.length, 0);
   });
 });

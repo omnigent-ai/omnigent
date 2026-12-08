@@ -3,6 +3,7 @@
 
 import type { ISearchOptions } from "@xterm/addon-search";
 import type { IBuffer } from "@xterm/xterm";
+import { endsInWideWrapPadding } from "./TerminalLinkProvider";
 import type { FindOptions } from "@/components/FindBar";
 import { isHexColor, mixHexColors } from "@/lib/customTheme";
 import { getStyleRoot } from "@/lib/host";
@@ -24,18 +25,27 @@ export interface TerminalFindAnchor {
   text: string;
 }
 
-/** The `length` characters of `buffer` from `row` and `col`, following soft wraps onto later rows. */
+/**
+ * The `length` characters of `buffer` from `row` and `col`, following soft wraps onto later rows
+ * as a selection reads them: without the padding cell before a wide character that wrapped early.
+ */
 export function bufferTextAt(
-  buffer: Pick<IBuffer, "getLine" | "length">,
+  buffer: Pick<IBuffer, "getLine" | "getNullCell" | "length">,
   row: number,
   col: number,
   length: number,
 ): string {
-  let text = buffer.getLine(row)?.translateToString(false, col) ?? "";
-  for (let next = row + 1; text.length < length && next < buffer.length; next += 1) {
-    const line = buffer.getLine(next);
-    if (!line?.isWrapped) break;
-    text += line.translateToString(false);
+  const cell = buffer.getNullCell();
+  let text = "";
+  let line = buffer.getLine(row);
+  let start = col;
+  for (let index = row; line && text.length < length; index += 1) {
+    const next = index + 1 < buffer.length ? buffer.getLine(index + 1) : undefined;
+    const rowText = line.translateToString(false, start);
+    text += endsInWideWrapPadding(line, next, cell) ? rowText.slice(0, -1) : rowText;
+    if (!next?.isWrapped) break;
+    line = next;
+    start = 0;
   }
   return text.slice(0, length);
 }
