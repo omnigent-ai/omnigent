@@ -115,7 +115,9 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
             if inputs is None:
                 return _error(503, "retry", "Turn delivery is unavailable")
             try:
-                conv = await asyncio.to_thread(inputs.conversations.get_conversation, session_id)
+                conv = await asyncio.to_thread(
+                    inputs.conversations.get_conversation, session_id, label_keys=body.label_keys
+                )
                 if (
                     conv is None
                     or conv.archived
@@ -137,6 +139,8 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                     user_id=body.user_id,
                     stable_id=body.stable_id,
                     automatic=body.automatic,
+                    label_keys=body.label_keys,
+                    delivery_claim=body.delivery_claim,
                 )
             except OmnigentError as exc:
                 if exc.code == ErrorCode.CONFLICT:
