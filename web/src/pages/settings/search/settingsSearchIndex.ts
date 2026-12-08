@@ -48,13 +48,18 @@ export function settingsSearchTargets(
     const sectionLabel = sectionLabels.get(entry.section);
     if (sectionLabel === undefined) return [];
     const keywords = entry.keywords ?? [];
+    // A row on one of the section's pages is placed on it, unless its own name says the page.
+    const place =
+      entry.page && !entry.label.includes(entry.page)
+        ? `${entry.page} · ${sectionLabel}`
+        : sectionLabel;
     const row: SettingsSearchTarget = {
       key: entry.id,
       entry,
       label: entry.label,
       description: entry.description,
       keywords: [...keywords, ...(entry.choices ?? []), sectionLabel],
-      place: sectionLabel,
+      place,
     };
     const parts = Object.entries(entry.parts ?? {}).map(([part, name]): SettingsSearchTarget => {
       // A part reached through another control is placed under that control, by its catalog name.
@@ -69,9 +74,7 @@ export function settingsSearchTargets(
         label: name,
         description: entry.label,
         keywords: [...(entry.partChoices?.[part] ?? [])],
-        place: opener
-          ? `${opener} · ${entry.label} · ${sectionLabel}`
-          : `${entry.label} · ${sectionLabel}`,
+        place: opener ? `${opener} · ${entry.label} · ${place}` : `${entry.label} · ${place}`,
       };
     });
     return [row, ...parts];
