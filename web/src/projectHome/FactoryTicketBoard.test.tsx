@@ -8380,7 +8380,7 @@ it("keeps card status truthful across waits, shared refresh, outages and hidden 
 });
 
 describe("Rules contents", () => {
-  it.each([
+  const rows = [
     { level: LEVEL_READ, owner: false },
     { level: LEVEL_EDIT, owner: false },
     { level: LEVEL_MANAGE, owner: false },
@@ -8390,7 +8390,9 @@ describe("Rules contents", () => {
     { level: LEVEL_MANAGE, owner: false, legacy: true },
     { level: LEVEL_MANAGE, owner: false, sharesDenial: true },
     ...[401, 403, 404].map((denial) => ({ level: LEVEL_MANAGE, owner: false, denial })),
-  ])("keeps Rules truthful and edits permission-gated: %j", async ({ level, owner, ...row }) => {
+  ];
+
+  async function checkRules({ level, owner, ...row }: (typeof rows)[number], editing = false) {
     // Permission, paging and refusal transitions can fail across query observers and open dialogs.
     const legacy = "legacy" in row;
     const manager = level === LEVEL_MANAGE && !owner && Object.keys(row).length === 0;
@@ -8438,10 +8440,15 @@ describe("Rules contents", () => {
               ...page,
               data: url.searchParams.has("after")
                 ? [{ ...page.data[0], id: "helper", name: "Synthetic helper", is_lead: false }]
-                : page.data,
+                : editing
+                  ? [
+                      ...page.data,
+                      { ...page.data[0], id: "helper", name: "Synthetic helper", is_lead: false },
+                    ]
+                  : page.data,
               router_identity_id: "helper",
               ...(legacy ? {} : { reviewer_identity_ids: ["helper"] }),
-              next_cursor: url.searchParams.has("after") ? null : "next",
+              next_cursor: editing || url.searchParams.has("after") ? null : "next",
             },
           ];
         }
@@ -8459,8 +8466,9 @@ describe("Rules contents", () => {
                     : "viewer@example.test",
                   level: "viewer",
                 },
+                ...(editing ? [{ user_id: "second@example.test", level: "viewer" }] : []),
               ],
-              next_cursor: url.searchParams.has("after") ? null : "access-next",
+              next_cursor: editing || url.searchParams.has("after") ? null : "access-next",
             },
           ];
         }
@@ -8482,101 +8490,119 @@ describe("Rules contents", () => {
     });
     const client = renderHome(true, undefined, { sidebar: owner });
     const board = await screen.findByTestId("factory-ticket-board");
+    const navigation = screen.getByRole("navigation", { name: "Project views" });
+    const projectViews = within(navigation);
+    const projectHeader = within(navigation.parentElement!);
+    const ticketPanel = () => within(screen.getByTestId("factory-ticket-panel"));
     expect(recorded.filter(({ path }) => /\/identities|\/shares/.test(path))).toEqual([]);
-    if (manager) {
+    if (manager && editing) {
       fireEvent.click(await within(board).findByRole("link", { name: /Fix the login redirect/ }));
-      fireEvent.change(await screen.findByRole("textbox", { name: "Comment" }), {
+      fireEvent.change(await ticketPanel().findByRole("textbox", { name: "Comment" }), {
         target: { value: "Unsent Rules draft" },
       });
     }
-    fireEvent.click(screen.getByRole("link", { name: "Rules" }));
-    const rules = await screen.findByRole("region", { name: "Rules content" });
-    expect(await within(rules).findByText(mandate)).toBeVisible();
-    const sections = within(screen.getByRole("navigation", { name: "Rules sections" }));
-    const select = (name: string) => fireEvent.click(sections.getByRole("link", { name }));
-    const edits = [
-      "Mandate",
-      "Stages",
-      "Who approves what",
-      "Ownership & access",
-      "Advanced",
-    ].flatMap((name) => {
-      select(name);
-      expect(sections.getByRole("link", { name })).toHaveAttribute("aria-current", "page");
-      expect(within(rules).getByRole("heading", { name })).toBeVisible();
-      return within(rules)
-        .queryAllByRole("button", { name: /^Edit/ })
-        .map((button) => button.textContent);
+    fireEvent.click(projectViews.getByRole("link", { name: "Rules" }));
+    const rules = await within(screen.getByTestId("factory-rules-content")).findByRole("region", {
+      name: "Rules content",
     });
-    expect(edits).toEqual(
-      level >= LEVEL_MANAGE
-        ? ["Edit mandate", "Edit stages", "Edit team and routing", "Edit access"]
-        : level >= LEVEL_EDIT
-          ? ["Edit stages"]
-          : [],
+    expect(await within(rules).findByText(mandate)).toBeVisible();
+    const sections = within(
+      within(rules.parentElement!.parentElement!).getByRole("navigation", {
+        name: "Rules sections",
+      }),
     );
-    expect(within(rules).queryByRole("button", { name: "Session defaults…" }) !== null).toBe(owner);
-    expect(sections.queryByRole("link", { name: "Project tools" })).toBeNull();
-    select("Who approves what");
-    expect(within(rules).getByText(/Effective sign-off policy: Not available yet/)).toBeVisible();
-    if ("invalidRules" in row)
-      expect(
-        within(rules).getByText(
-          "Stored work rules are invalid. Ask the project owner to repair them.",
-        ),
-      ).toBeVisible();
-    else if (legacy)
-      expect(within(rules).getByText("Work rules are not available on this server.")).toBeVisible();
-    else {
-      expect(within(rules).getByText("Discuss scope first")).toBeVisible();
-      expect(
-        within(rules).getByText(/Non-owner landing profile \(configured\): Not configured/),
-      ).toBeVisible();
-    }
-    await within(rules).findByText(/Router: helper/);
-    select("Ownership & access");
-    expect(within(rules).queryByText(/Board readers:/)?.textContent ?? null).toBe(
-      owner ? "Board readers: reader-project" : null,
-    );
-    if (level >= LEVEL_MANAGE) {
-      if (legacy) await within(rules).findByText("Shared access is not available on this server.");
-      else await within(rules).findByText(/viewer@example.test/);
-    }
-    expect(recorded.some(({ path }) => path.includes("/factory/shares"))).toBe(
-      level >= LEVEL_MANAGE,
-    );
-    expect(
-      recorded.filter(
-        ({ method, path }) =>
-          method !== "GET" && (path.includes("/identities") || path.includes("/factory/settings")),
-      ),
-    ).toEqual([]);
-    if (level === LEVEL_EDIT || owner) {
-      select("Stages");
-      fireEvent.click(within(rules).getByRole("button", { name: "Edit stages" }));
-      const dialog = await screen.findByRole("dialog", { name: "Edit stages" });
-      expect(await within(dialog).findByRole("textbox", { name: "Stage name 1" })).toHaveValue(
-        "Open",
+    const select = (name: string) => fireEvent.click(sections.getByRole("link", { name }));
+    if (!editing) {
+      const edits = [
+        "Mandate",
+        "Stages",
+        "Who approves what",
+        "Ownership & access",
+        "Advanced",
+      ].flatMap((name) => {
+        select(name);
+        expect(sections.getByRole("link", { name })).toHaveAttribute("aria-current", "page");
+        expect(within(rules).getByRole("heading", { name })).toBeVisible();
+        return within(rules)
+          .queryAllByRole("button", { name: /^Edit/ })
+          .map((button) => button.textContent);
+      });
+      expect(edits).toEqual(
+        level >= LEVEL_MANAGE
+          ? ["Edit mandate", "Edit stages", "Edit team and routing", "Edit access"]
+          : level >= LEVEL_EDIT
+            ? ["Edit stages"]
+            : [],
       );
-      if (!owner)
-        act(() =>
-          client.setQueryData<FactorySettings>(
-            factoryKeys.settings(PROJECT_ID),
-            (settings) => settings && { ...settings, permission_level: LEVEL_READ },
+      expect(within(rules).queryByRole("button", { name: "Session defaults…" }) !== null).toBe(
+        owner,
+      );
+      expect(sections.queryByRole("link", { name: "Project tools" })).toBeNull();
+      select("Who approves what");
+      expect(within(rules).getByText(/Effective sign-off policy: Not available yet/)).toBeVisible();
+      if ("invalidRules" in row)
+        expect(
+          within(rules).getByText(
+            "Stored work rules are invalid. Ask the project owner to repair them.",
           ),
+        ).toBeVisible();
+      else if (legacy)
+        expect(
+          within(rules).getByText("Work rules are not available on this server."),
+        ).toBeVisible();
+      else {
+        expect(within(rules).getByText("Discuss scope first")).toBeVisible();
+        expect(
+          within(rules).getByText(/Non-owner landing profile \(configured\): Not configured/),
+        ).toBeVisible();
+      }
+      await within(rules).findByText(/Router: helper/);
+      select("Ownership & access");
+      expect(within(rules).queryByText(/Board readers:/)?.textContent ?? null).toBe(
+        owner ? "Board readers: reader-project" : null,
+      );
+      if (level >= LEVEL_MANAGE) {
+        if (legacy)
+          await within(rules).findByText("Shared access is not available on this server.");
+        else await within(rules).findByText(/viewer@example.test/);
+      }
+      expect(recorded.some(({ path }) => path.includes("/factory/shares"))).toBe(
+        level >= LEVEL_MANAGE,
+      );
+      expect(
+        recorded.filter(
+          ({ method, path }) =>
+            method !== "GET" &&
+            (path.includes("/identities") || path.includes("/factory/settings")),
+        ),
+      ).toEqual([]);
+      if (level === LEVEL_EDIT || owner) {
+        select("Stages");
+        fireEvent.click(within(rules).getByRole("button", { name: "Edit stages" }));
+        const dialog = await screen.findByRole("dialog", { name: "Edit stages" });
+        expect(await within(dialog).findByRole("textbox", { name: "Stage name 1" })).toHaveValue(
+          "Open",
         );
-      else fireEvent.keyDown(dialog, { key: "Escape" });
-      await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-      if (owner) {
-        select("Advanced");
-        fireEvent.click(within(rules).getByRole("button", { name: "Session defaults…" }));
-        const settings = await screen.findByRole("dialog", { name: "Project settings" });
-        expect(within(settings).getByTestId("project-settings-host")).toBeVisible();
-        fireEvent.keyDown(settings, { key: "Escape" });
+        if (!owner)
+          act(() =>
+            client.setQueryData<FactorySettings>(
+              factoryKeys.settings(PROJECT_ID),
+              (settings) => settings && { ...settings, permission_level: LEVEL_READ },
+            ),
+          );
+        else fireEvent.keyDown(dialog, { key: "Escape" });
         await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        if (owner) {
+          select("Advanced");
+          fireEvent.click(within(rules).getByRole("button", { name: "Session defaults…" }));
+          const settings = await screen.findByRole("dialog", { name: "Project settings" });
+          expect(within(settings).getByTestId("project-settings-host")).toBeVisible();
+          fireEvent.keyDown(settings, { key: "Escape" });
+          await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+        }
       }
     }
-    if (manager) {
+    if (manager && !editing) {
       await Promise.all(
         (
           [
@@ -8621,6 +8647,8 @@ describe("Rules contents", () => {
         within(rules).findByText(/viewer@example.test/),
         within(rules).findByText(/second@example.test/),
       ]);
+    }
+    if (manager && editing) {
       select("Mandate");
       fireEvent.click(within(rules).getByRole("button", { name: "Edit mandate" }));
       const dialog = await screen.findByRole("dialog", { name: "Mandate" });
@@ -8630,9 +8658,11 @@ describe("Rules contents", () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Save" }));
       await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
       expect(await within(rules).findByText("Updated synthetic mandate")).toBeVisible();
-      expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("Unsent Rules draft");
+      expect(ticketPanel().getByRole("textbox", { name: "Comment" })).toHaveValue(
+        "Unsent Rules draft",
+      );
       // Rules opens sharing itself; the board's toolbar has no Share button to click.
-      expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+      expect(projectHeader.queryByRole("button", { name: "Share" })).toBeNull();
       select("Ownership & access");
       fireEvent.click(within(rules).getByRole("button", { name: "Edit access" }));
       await screen.findByTestId("factory-share-dialog");
@@ -8649,8 +8679,12 @@ describe("Rules contents", () => {
       setLevel(LEVEL_MANAGE);
       expect(await within(rules).findByRole("button", { name: "Edit access" })).toBeVisible();
       expect(screen.queryByTestId("factory-share-dialog")).toBeNull();
+      await Promise.all([
+        within(rules).findByText("Synthetic helper"),
+        within(rules).findByText(/second@example.test/),
+      ]);
     }
-    if ("denial" in row || manager) {
+    if ("denial" in row || (manager && editing)) {
       refused = true;
       if (manager)
         await act(() =>
@@ -8681,5 +8715,10 @@ describe("Rules contents", () => {
       expect(within(rules).getByText(mandate)).toBeVisible();
     }
     client.clear();
-  });
+  }
+
+  it.each(rows)("keeps Rules truthful and edits permission-gated: %j", (row) => checkRules(row));
+
+  it("preserves a manager's comment draft through mandate and access edits and hides refused Rules", () =>
+    checkRules({ level: LEVEL_MANAGE, owner: false }, true));
 });
