@@ -54,6 +54,7 @@ from omnigent.stores.conversation_store import (
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
 )
+from omnigent.stores.project_store import refuse_factory_mandate_write
 from omnigent.stores.project_ticket_store import ProjectTicketStore
 from omnigent.telemetry.surface import ASSISTANT_SIGN_OFF_CLIENT, SignOffClient
 from omnigent.util.uuid import normalize_uuid
@@ -291,6 +292,8 @@ async def resolve_mandate_proposal_for_owner(
         auth_provider=auth_provider,
     )
     proposal_id = normalize_uuid(body.proposal_id.strip()) or body.proposal_id.strip()
+    if body.accept:
+        refuse_factory_mandate_write(project)
     updated = await asyncio.to_thread(
         project_store.resolve_mandate_proposal,
         project.id,

@@ -1247,6 +1247,31 @@ async def test_otto_reads_accepts_and_dismisses_mandate_proposals_in_an_owned_pr
     assert stored.mandate_proposals == []
 
 
+async def test_otto_leaves_a_factory_projects_mandate_to_factory(writes: Writes) -> None:
+    project = await _feature_project(writes.client, ALICE, "Factory board")
+    earlier = await _proposal(writes, ALICE, project, "Run the UI tests before review.")
+    SqlAlchemyFactorySettingsStore(writes.db_uri).update(
+        project, actor_user_id=ALICE, changes={"enabled": True, "mandate": "Ship small."}
+    )
+
+    view = await writes.client.get(
+        "/v1/assistant/agent/project",
+        params={"project": project, "view": "mandate"},
+        headers=_as(ALICE, writes.otto),
+    )
+    accepted = await writes.client.post(
+        AGENT_MANDATE_PATH,
+        json={"project": project, "proposal_id": earlier, "accept": True},
+        headers=_as(ALICE, writes.otto),
+    )
+
+    assert view.status_code == 200, view.text
+    assert "Ship small." in view.json()["content"] and earlier not in view.json()["content"]
+    assert accepted.status_code == 409, accepted.text
+    stored = SqlAlchemyProjectStore(writes.db_uri).get(project, user_id=ALICE)
+    assert stored is not None and stored.mandate is None
+
+
 @pytest.mark.parametrize("share", ["member", "approver", "hidden"])
 async def test_otto_leaves_a_shared_projects_mandate_to_its_owner(
     writes: Writes, share: str

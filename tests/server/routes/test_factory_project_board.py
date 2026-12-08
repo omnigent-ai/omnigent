@@ -11,9 +11,11 @@ from pathlib import Path
 import pytest
 
 from omnigent.server.auth import LEVEL_EDIT
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.routes.test_factory_routes import ALICE, AS_ALICE, AS_BOB, _share
 from tests.server.routes.test_project_share_levels import _board
+from tests.server.test_project_access_provider import _seed_session
 
 FACTORY_STAGES = {
     "stages": [
@@ -87,3 +89,27 @@ async def test_the_board_leaves_stage_and_mandate_edits_to_factory(
             assert (await client.get(project, headers=headers)).json()["mandate"] == "Ship small"
         stored = store.get(project_id, user_id=ALICE)
         assert stored is not None and stored.mandate is None
+
+
+@pytest.mark.asyncio
+async def test_agents_follow_factorys_mandate_and_cant_propose_into_the_board_copy(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    async with _board(db_uri, tmp_path, factory_on=True) as (_, client, project_id, _ticket):
+        project = f"/v1/projects/{project_id}"
+        proposed = await client.post(
+            f"{project}/mandate/proposals", json={"text": "Keep tests green"}, headers=AS_ALICE
+        )
+        assert proposed.status_code == 409, proposed.text
+
+        # A copy left from before Factory reaches no session; Factory's own text brings its.
+        SqlAlchemyProjectStore(db_uri).update(project_id, user_id=ALICE, mandate="Old rules")
+        session_id = _seed_session(db_uri, ALICE)
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(session_id, project_id)
+        snapshot = await client.get(
+            f"/v1/sessions/{session_id}",
+            params={"include_items": "false", "include_project_mandate": "true"},
+            headers=AS_ALICE,
+        )
+        assert snapshot.status_code == 200, snapshot.text
+        assert snapshot.json()["project_mandate"] is None

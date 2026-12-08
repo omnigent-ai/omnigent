@@ -28,6 +28,7 @@ from omnigent.entities.project import (
     ProjectIdentity,
     ProjectShare,
 )
+from omnigent.errors import ErrorCode, OmnigentError
 
 
 @dataclass(frozen=True)
@@ -60,6 +61,26 @@ def factory_opted_in(config: Mapping[str, Any] | None) -> bool:
     """
     settings = (config or {}).get(FACTORY_CONFIG_KEY)
     return isinstance(settings, dict) and settings.get("enabled") is True
+
+
+#: Why a mandate edit or proposal outside Factory refuses a Factory project.
+FACTORY_MANDATE_REFUSAL = "Factory keeps this project's mandate; edit it from the project's Team"
+
+
+def project_mandate(project: Project) -> str | None:
+    """The mandate the project's agents follow: Factory's own, where Factory is on."""
+    if factory_opted_in(project.config):
+        return project.config[FACTORY_CONFIG_KEY].get("mandate") or None
+    return project.mandate
+
+
+def refuse_factory_mandate_write(project: Project | None) -> None:
+    """Keep one mandate for a Factory project: only Factory's settings change it.
+
+    :raises OmnigentError: ``CONFLICT`` for a project with Factory turned on.
+    """
+    if project is not None and factory_opted_in(project.config):
+        raise OmnigentError(FACTORY_MANDATE_REFUSAL, code=ErrorCode.CONFLICT)
 
 
 class ProjectOrderPreference(TypedDict):

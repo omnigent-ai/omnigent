@@ -120,11 +120,11 @@ from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import (
-    FACTORY_CONFIG_KEY,
     ProjectOrderPreference,
     ProjectStore,
     apply_project_order,
-    factory_opted_in,
+    project_mandate,
+    refuse_factory_mandate_write,
 )
 from omnigent.stores.project_store.access import same_user_id
 from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
@@ -139,23 +139,6 @@ _DEFAULT_PROJECT_PAGE = 50
 # Seconds before retrying a failed restore of an identity's session (e.g. no host online).
 _HEAL_RETRY_SECONDS = 60.0
 _MAX_PROJECT_PAGE = 200
-
-
-#: Why the board's own mandate edit refuses a Factory project.
-FACTORY_MANDATE_REFUSAL = "Factory keeps this project's mandate; edit it from the project's Team"
-
-
-def project_mandate(project: Project) -> str | None:
-    """The mandate the project's agents follow: Factory's own, where Factory is on."""
-    if factory_opted_in(project.config):
-        return project.config[FACTORY_CONFIG_KEY].get("mandate") or None
-    return project.mandate
-
-
-def _refuse_factory_mandate_write(project: Project | None) -> None:
-    """Keep one mandate for a Factory project: its board edits Factory's settings instead."""
-    if project is not None and factory_opted_in(project.config):
-        raise OmnigentError(FACTORY_MANDATE_REFUSAL, code=ErrorCode.CONFLICT)
 
 
 def _to_response(project: Project) -> dict[str, Any]:
@@ -963,7 +946,7 @@ def create_projects_router(
             if body.mandate is not None
             else None
         )
-        _refuse_factory_mandate_write(mandate_before)
+        refuse_factory_mandate_write(mandate_before)
         project = await asyncio.to_thread(
             project_store.update,
             project_id,
@@ -1016,6 +999,9 @@ def create_projects_router(
             source_session = uuid_to_bytes(source).hex() if source else None
         except (InvalidUuidError, ValueError):
             source_session = None
+        refuse_factory_mandate_write(
+            await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
+        )
         result = await asyncio.to_thread(
             project_store.propose_mandate_addition,
             project_id,
@@ -1054,7 +1040,7 @@ def create_projects_router(
                 code=ErrorCode.FORBIDDEN,
             )
         if accept:
-            _refuse_factory_mandate_write(
+            refuse_factory_mandate_write(
                 await asyncio.to_thread(project_store.get, project_id, user_id=user_id)
             )
         project = await asyncio.to_thread(

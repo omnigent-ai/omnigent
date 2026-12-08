@@ -34,6 +34,7 @@ from omnigent.server.routes.project_files import (
 from omnigent.server.routes.project_ticket_attachments import PROJECT_METADATA_KEY
 from omnigent.stores import ConversationStore, ProjectStore
 from omnigent.stores.file_store import FileStore
+from omnigent.stores.project_store import factory_opted_in, project_mandate
 from omnigent.stores.project_store.access import can_write
 from omnigent.stores.project_ticket_store import ProjectTicketStore
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
@@ -187,9 +188,10 @@ def fenced_read(payload: Any, source: str = DATA_SOURCE, *, clip: bool = True) -
 
 def _mandate_view(read: ReadProject) -> dict[str, Any]:
     """The project's mandate, and in a project the person owns its pending proposals."""
-    mandate = read.project.mandate or ""
+    mandate = project_mandate(read.project) or ""
     data: dict[str, Any] = {"mandate": mandate}
-    if read.owned:
+    # A Factory project's proposals would change a mandate its agents don't follow.
+    if read.owned and not factory_opted_in(read.project.config):
         data["proposals"] = [
             {
                 "id": proposal.id,

@@ -363,7 +363,7 @@ from omnigent.stores.conversation_store import (
 from omnigent.stores.file_store import FileStore
 from omnigent.stores.host_store import host_is_live
 from omnigent.stores.permission_store import PermissionStore, read_all_grants
-from omnigent.stores.project_store import ProjectStore
+from omnigent.stores.project_store import ProjectStore, project_mandate
 from omnigent.stores.project_store.access import refuse_viewer
 from omnigent.stores.session_pull_request_store import SessionSummary
 from omnigent.telemetry.surface import CLIENT_SURFACE_LABEL_KEY, resolve_session_surface
@@ -3460,7 +3460,14 @@ def register_core_routes(
             )
             snapshot.project_orchestrator = snapshot.project_main_session
             if include_project_mandate and project is not None:
-                snapshot.project_mandate = project.mandate
+                # Factory's session instructions carry its mandate where Factory runs.
+                snapshot.project_mandate = (
+                    None
+                    if await _factory_runs_for_project(
+                        getattr(request.app.state, "factory", None), project.id
+                    )
+                    else project_mandate(project)
+                )
                 if snapshot.project_main_session:
                     snapshot.project_lead_charter = project.lead_charter
             if project is not None and identity_id and not conv.archived:
