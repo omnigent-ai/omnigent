@@ -43,6 +43,7 @@ from omnigent.harness_accounts import HarnessAccounts
 from omnigent.harness_availability import HarnessAvailability
 from omnigent.host.frames import (
     CAP_CODEX_SIDE_CHAT,
+    HostDiskStatusFrame,
     HostHelloFrame,
     HostMcpServersResultFrame,
     HostMcpToolsResultFrame,
@@ -539,6 +540,8 @@ class HostConnection:
     # user machine reusing a managed host's id under ordinary login. Read by the
     # default-public policy so only genuine sandboxes count as managed.
     registered_with_managed_token: bool = False
+    disk_status: HostDiskStatusFrame | None = None
+    disk_checked_at: float | None = None
     recovery_task: asyncio.Task[None] | None = None
     pending_launches: dict[str, asyncio.Future[HostLaunchResult]] = field(
         default_factory=dict,

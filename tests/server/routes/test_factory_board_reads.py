@@ -843,3 +843,61 @@ async def test_project_authentication_hides_project_state(
         assert [response.status_code for response in globally_off] == [404, 404, 404]
         assert globally_off[0].json() == globally_off[1].json() == globally_off[2].json()
     assert statements == []
+
+
+@pytest.mark.parametrize("transport", ["http", "mcp"])
+async def test_an_outstanding_slack_input_refuses_the_otherwise_allowed_intake_read(
+    board: Board,
+    db_uri: str,
+    transport: str,
+) -> None:
+    from omnigent.server.factory_turn_cap import finish_input, reserve_input
+
+    board.client._transport.app.state.factory_forwarded_caps_enabled = lambda: True
+    store = SqlAlchemyConversationStore(db_uri)
+    # The fixture grants both projects and marks this session as the active Lead.
+    _grant(db_uri, board.target, BOB, ALICE, LEVEL_EDIT)
+    if transport == "http":
+        assert (await board.client.get(board.url("get"), headers=board.agent)).status_code == 200
+    else:
+        failed, output = await _call(
+            board.client, board.agent, "project_board_read", project_id=board.target
+        )
+        assert not failed, output
+    reserve_input(store, board.session_id, "a" * 32, LEVEL_EDIT)
+    before = board.factory.tickets.list_tickets(board.target).items
+    intake_url = f"/v1/projects/{board.target}/tickets/intake"
+    if transport == "http":
+        response = await board.client.get(board.url("get"), headers=board.agent)
+        assert response.status_code == 403, response.text
+        filed = await board.client.post(
+            intake_url, headers=board.agent, json={"title": "Must not file"}
+        )
+        assert filed.status_code == 403 and "Capped turns cannot file" in filed.text, filed.text
+        assert board.factory.tickets.list_tickets(board.target).items == before
+    else:
+        failed, output = await _call(
+            board.client, board.agent, "project_board_read", project_id=board.target
+        )
+        assert failed and "active Lead" in output, output
+        failed, output = await _call(
+            board.client,
+            board.agent,
+            "project_ticket_file",
+            project_id=board.target,
+            title="Must not file",
+        )
+        assert failed and "Capped turns cannot file" in output, output
+        assert board.factory.tickets.list_tickets(board.target).items == before
+    finish_input(store, board.session_id, "a" * 32)
+    if transport == "http":
+        assert (await board.client.get(board.url("get"), headers=board.agent)).status_code == 200
+        filed = await board.client.post(
+            intake_url, headers=board.agent, json={"title": "Now file"}
+        )
+        assert filed.status_code == 201, filed.text
+    else:
+        failed, output = await _call(
+            board.client, board.agent, "project_board_read", project_id=board.target
+        )
+        assert not failed, output

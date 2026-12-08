@@ -8837,6 +8837,13 @@ def _build_new_item(
         payload schema for ``body.type``.
     """
     item_data = {"type": body.type, **body.data}
+    if isinstance(item_data.get("startup_options"), dict):
+        item_data["startup_options"] = {
+            key: value
+            for key, value in item_data["startup_options"].items()
+            if key != "factory_level_cap"
+        }
+
     if body.type == "terminal_command":
         # Direct events do not drain a web submission, regardless of producer claims.
         item_data["submission"] = {} if item_data.get("kind") == "input" else None

@@ -293,6 +293,13 @@ async def authorize_role_continuation(
                     code=ErrorCode.INVALID_INPUT,
                 )
             del body.labels[key]
+    from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, FORWARDED_INPUTS_CLOSED_LABEL
+
+    # The copies are never trusted: the create reads only the source's stored entries
+    # (see ``close_for_continuation``), and the continuation starts with none. They are
+    # dropped with the switch off too, since a source keeps them when it is turned off.
+    body.labels.pop(FORWARDED_INPUT_CAP_LABEL, None)
+    body.labels.pop(FORWARDED_INPUTS_CLOSED_LABEL, None)
     return source
 
 

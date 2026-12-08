@@ -687,6 +687,70 @@ describe("SpaceFrame", () => {
         "noopener,noreferrer",
       );
     });
+
+    it("opens an external https URL in a new tab on a click inside the space, and refuses without a gesture or in preview", () => {
+      const opened = vi.spyOn(window, "open").mockImplementation(() => null);
+      const { call, port } = connectAndClick();
+
+      // With a fresh gesture: opens in a new tab with noopener,noreferrer.
+      call("navigation.v1.openUrl", { url: "https://example.com/docs?page=2" });
+      expect(opened).toHaveBeenCalledWith(
+        "https://example.com/docs?page=2",
+        "_blank",
+        "noopener,noreferrer",
+      );
+      expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+        ok: true,
+        result: { opened: true },
+      });
+
+      // Without a fresh gesture: refused and nothing opens.
+      opened.mockClear();
+      call("navigation.v1.openUrl", { url: "https://example.com/second" });
+      expect(opened).not.toHaveBeenCalled();
+      expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      });
+    });
+
+    it("refuses navigation.v1.openUrl in template preview mode", () => {
+      const opened = vi.spyOn(window, "open").mockImplementation(() => null);
+      const view = render(
+        <MemoryRouter>
+          <SpaceFrame app={APP} content={CONTENT} preview onRevisionChanged={() => {}} />
+        </MemoryRouter>,
+      );
+      const frame = view.container.querySelector("iframe") as HTMLIFrameElement;
+      const frameWindow = frame.contentWindow as Window;
+      vi.spyOn(frameWindow, "postMessage").mockImplementation(() => {});
+      greet(frameWindow, { type: SPACE_HELLO_MESSAGE_TYPE, ...mountOf(frame) });
+      // Establish a focused-frame gesture so denial proves preview disables navigation itself.
+      frame.focus();
+      fireEvent.blur(window);
+      const port = FakeMessageChannel.created.at(-1)!.port1;
+      const onMessage = port.addEventListener.mock.calls[0][1] as (event: MessageEvent) => void;
+      act(() => {
+        onMessage(
+          new MessageEvent("message", {
+            data: {
+              v: 1,
+              kind: "request",
+              id: "r-preview",
+              method: "navigation.v1.openUrl",
+              params: { url: "https://example.com/preview" },
+              deadlineMs: 5_000,
+            },
+          }),
+        );
+      });
+      expect(opened).not.toHaveBeenCalled();
+      expect(port.postMessage.mock.calls.at(-1)?.[0]).toMatchObject({
+        id: "r-preview",
+        ok: false,
+        error: { code: "PERMISSION_DENIED" },
+      });
+    });
   });
 
   describe("the viewer's sessions", () => {
