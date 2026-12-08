@@ -208,6 +208,8 @@ async def test_a_snapshot_whose_objects_went_missing_falls_back_to_committed_cha
     assert store is not None
     shutil.rmtree(store.git_directory / "objects")
     (store.git_directory / "objects").mkdir()
+    # A change, so the recapture makes a new commit rather than writing the lost one again.
+    (root / "later.txt").write_text("later\n")
 
     response = await _changes(root)
 
@@ -216,7 +218,7 @@ async def test_a_snapshot_whose_objects_went_missing_falls_back_to_committed_cha
     assert response.base.snapshot.captured_at_unix == 0 and response.base.snapshot.capturing
     recaptured = await _captured(root)
     assert recaptured.base.snapshot.commit and recaptured.base.snapshot.captured_at_unix > 0
-    assert [file.path for file in recaptured.files] == ["new.txt"]
+    assert [file.path for file in recaptured.files] == ["later.txt", "new.txt"]
 
 
 async def test_a_checkout_whose_store_was_evicted_reads_as_pending_then_shows_its_changes(
@@ -431,3 +433,17 @@ async def test_a_snapshot_module_that_cant_import_is_logged_and_shutdown_goes_on
     await connect._close_working_copy_snapshots()
 
     assert "Couldn't remove the working-copy snapshot stores" in caplog.text
+
+
+async def test_a_checkout_under_a_path_with_a_colon_is_listed_from_its_snapshot(
+    snapshots_on: None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = _repository(tmp_path / "work:tree")
+    (root / "a.txt").write_text("edited\n")
+    (root / "new.txt").write_text("new\n")
+    _no_live_listing(monkeypatch)
+
+    response = await _captured(root)
+
+    assert response.base.snapshot.commit
+    assert sorted(file.path for file in response.files) == ["a.txt", "new.txt"]

@@ -93,6 +93,7 @@ function startClimber({
   createHook,
   replaceHook,
   loseDeleteReceipt = false,
+  listedSessions = ["w1"],
 }: {
   preview?: boolean;
   /** Every action request is refused, as when the click that sent it was too long ago. */
@@ -101,6 +102,8 @@ function startClimber({
   fastWalks?: boolean;
   htmlOverride?: string;
   loseDeleteReceipt?: boolean;
+  /** Session IDs returned by sessions.list (the viewer's loaded window). */
+  listedSessions?: string[];
   createHook?: (
     name: string,
     value: unknown,
@@ -205,6 +208,8 @@ function startClimber({
     navigation: { openSession: () => Promise.resolve({ opened: true }) },
     sessions: {
       canList: true,
+      list: () =>
+        Promise.resolve({ items: listedSessions.map((id) => ({ id })), nextCursor: null }),
       onPendingInputChange: (
         listener: (items: { sessionId: string }[]) => void,
         onError: (error: Error) => void,
@@ -219,6 +224,20 @@ function startClimber({
       showPendingInput: (sessionId: string, options: { anchor: Element }) => {
         pendingInput.shown.push({ sessionId, anchor: options.anchor });
         return Promise.resolve({ answered: true });
+      },
+      pendingInputChip: (
+        sessionId: string,
+        options?: { label?: string; onClose?: (r: { answered: boolean }) => void },
+      ) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.setAttribute("data-omnigent-pending-input-chip", "");
+        chip.textContent = options?.label ?? "Needs response";
+        chip.addEventListener("click", () => {
+          pendingInput.shown.push({ sessionId, anchor: chip });
+          options?.onClose?.({ answered: true });
+        });
+        return chip;
       },
     },
     agent: {
@@ -1977,6 +1996,15 @@ describe("hill climber template", () => {
     await load({ climbs: { c1: CLIMBING }, tasks: { t1: { ...WAITING_TASK, session_id: "w1" } } });
 
     await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    // Clicking the SDK-provided Needs approval chip opens the session's answer UI directly.
+    const chip = byId("needs-t1").querySelector<HTMLButtonElement>(
+      "button[data-omnigent-pending-input-chip]",
+    );
+    expect(chip?.textContent).toBe("Needs approval");
+    chip?.click();
+    expect(pendingInput.shown).toEqual([{ sessionId: "w1", anchor: chip }]);
+    pendingInput.shown.length = 0;
+
     // Seeing which sessions wait starts on a click, where Omnigent asks the viewer.
     expect(pendingInput.starts).toBe(0);
     expect(button("Answer")).toBeUndefined();
@@ -2083,7 +2111,7 @@ describe("hill climber template", () => {
   });
 
   it("does not count a task whose record says it needs input when its session asks nothing", async () => {
-    const { load, pendingInput, ready } = startClimber();
+    const { load, pendingInput, ready } = startClimber({ listedSessions: ["w1"] });
     await waitFor(() => expect(ready()).toBe(true));
     await load({
       climbs: { c1: CLIMBING },
@@ -2094,6 +2122,28 @@ describe("hill climber template", () => {
     pendingInput.report([]);
     await waitFor(() => expect(document.body.textContent).not.toContain("Waiting on you (1)"));
     expect(button("Answer")).toBeUndefined();
+  });
+
+  it("keeps a waiting task visible when its session is outside the loaded session window", async () => {
+    const { load, pendingInput, ready } = startClimber({ listedSessions: ["other-session"] });
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: CLIMBING },
+      tasks: { t1: { ...WAITING_TASK, status: "needs_input", session_id: "unloaded-session" } },
+    });
+    await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    button("Show what to answer")?.click();
+    pendingInput.report([]);
+    await waitFor(() =>
+      expect(byId("needs-t1").textContent).toContain("Blocked · open its session to answer"),
+    );
+    expect(document.body.textContent).toContain("Waiting on you (1)");
+    expect(document.getElementById("answer-t1")).toBeNull();
+    expect(
+      [...byId("needs-t1").querySelectorAll("button")].some(
+        (b) => b.textContent === "Open session",
+      ),
+    ).toBe(true);
   });
 
   it("answers in each session once the viewer does not let the space see their sessions", async () => {

@@ -4,7 +4,7 @@ import type { Conversation } from "@/hooks/useConversations";
 import { collectInboxItems, type InboxSource } from "@/lib/inbox";
 
 import {
-  keepUnloadedPendingInput,
+  pendingInputSessionTitle,
   pendingInputTargets,
   retainedItemsBySession,
   spacePendingInputItems,
@@ -134,33 +134,18 @@ describe("spacePendingInputItems", () => {
   });
 });
 
-describe("keepUnloadedPendingInput", () => {
-  const entry = (sessionId: string, rowId = sessionId) => ({
-    item: { sessionId, kind: "question" as const, count: 1, since: 1 },
-    rowId,
-  });
-
-  it("keeps a session whose row is outside the loaded window", () => {
-    const kept = keepUnloadedPendingInput([entry("w1")], [], [row("other", 0, 1)]);
-    expect(kept).toEqual([entry("w1")]);
-  });
-
-  it("drops a session whose row is loaded and has no prompts left, and keeps the listed ones", () => {
-    const kept = keepUnloadedPendingInput(
-      [entry("w1"), entry("w2")],
-      [entry("w2")],
-      [row("w1", 0, 1), row("w2", 1, 1)],
+describe("pendingInputSessionTitle", () => {
+  it("names a titled session by its title", () => {
+    expect(pendingInputSessionTitle(row("s1", 1, 1, { title: "Deploy check" }))).toBe(
+      "Deploy check",
     );
-    expect(kept).toEqual([entry("w2")]);
   });
 
-  it("keeps a child session while its parent's row is outside the loaded window", () => {
-    const kept = keepUnloadedPendingInput([entry("child", "parent")], [], [row("elsewhere", 0, 1)]);
-    expect(kept).toEqual([entry("child", "parent")]);
+  it("keeps a session whose own title is 'New session'", () => {
+    expect(pendingInputSessionTitle(row("s1", 1, 1, { title: "New session" }))).toBe("New session");
   });
 
-  it("drops a child session once its parent's loaded row no longer mirrors its prompt", () => {
-    const kept = keepUnloadedPendingInput([entry("child", "parent")], [], [row("parent", 0, 1)]);
-    expect(kept).toEqual([]);
+  it("calls an untitled session 'Untitled session', not 'New session'", () => {
+    expect(pendingInputSessionTitle(row("s1", 1, 1))).toBe("Untitled session");
   });
 });

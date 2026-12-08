@@ -1143,9 +1143,193 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
   function copyPendingInput(items) {
     return Object.freeze(items.map(function (item) { return Object.freeze(Object.assign({}, item)); }));
   }
+  var pendingInputChips = new Set();
+  var pendingInputChipStyleInstalled = false;
+  function ensurePendingInputChipStyle() {
+    if (pendingInputChipStyleInstalled || typeof document === 'undefined' || !document.head) return;
+    pendingInputChipStyleInstalled = true;
+    var style = document.createElement('style');
+    // :where keeps zero specificity so a space's own stylesheet can override when needed.
+    style.textContent =
+      ':where(button[data-omnigent-pending-input-chip]){display:inline-flex;align-items:center;gap:6px;padding:2px 9px;border-radius:999px;border:1px solid color-mix(in srgb,var(--omni-warning,#d97706) 45%,transparent);background:color-mix(in srgb,var(--omni-warning,#d97706) 14%,transparent);color:var(--omni-warning,#b45309);font:inherit;font-size:12px;font-weight:600;line-height:1.4;cursor:pointer;white-space:nowrap}' +
+      ':where(button[data-omnigent-pending-input-chip]:hover:not(:disabled)){background:color-mix(in srgb,var(--omni-warning,#d97706) 24%,transparent)}' +
+      ':where(button[data-omnigent-pending-input-chip]:focus-visible){outline:2px solid var(--omni-warning,#d97706);outline-offset:2px}' +
+      ':where(button[data-omnigent-pending-input-chip]:disabled){opacity:0.6;cursor:default}' +
+      ':where(button[data-omnigent-pending-input-chip][hidden]){display:none}' +
+      ':where(button[data-omnigent-pending-input-chip])>:where([data-omnigent-pending-input-dot]){width:6px;height:6px;border-radius:50%;background:currentColor;flex-shrink:0}';
+    document.head.appendChild(style);
+  }
+  function pendingInputLabelFor(item, fallback) {
+    if (item && item.kind === 'permission') return 'Needs approval';
+    if (item && item.kind === 'question') return 'Needs answer';
+    return fallback;
+  }
+  var pendingInputChipObserver = null;
+  function nodeWasRemoved(records, target) {
+    for (var i = 0; i < records.length; i += 1) {
+      var removed = records[i].removedNodes;
+      for (var j = 0; j < removed.length; j += 1) {
+        var node = removed[j];
+        if (node === target || (node && typeof node.contains === 'function' && node.contains(target))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  function stopPendingInputChipObserverIfEmpty() {
+    if (pendingInputChips.size === 0 && pendingInputChipObserver !== null) {
+      pendingInputChipObserver.disconnect();
+      pendingInputChipObserver = null;
+    }
+  }
+  function ensurePendingInputChipObserver() {
+    if (pendingInputChipObserver !== null || typeof MutationObserver !== 'function') return;
+    if (typeof document === 'undefined' || !document.documentElement) return;
+    pendingInputChipObserver = new MutationObserver(function (records) {
+      Array.from(pendingInputChips).forEach(function (entry) {
+        var button = chipButtonOf(entry);
+        if (!button) {
+          dropPendingInputChip(entry);
+          return;
+        }
+        if (button.isConnected) {
+          entry.seenConnected = true;
+          return;
+        }
+        if (entry.seenConnected || nodeWasRemoved(records, button)) {
+          dropPendingInputChip(entry);
+        }
+      });
+    });
+    pendingInputChipObserver.observe(document.documentElement, { childList: true, subtree: true });
+  }
+  function chipButtonOf(entry) {
+    return entry.buttonRef ? entry.buttonRef.deref() || null : entry.button;
+  }
+  function dropPendingInputChip(entry) {
+    pendingInputChips.delete(entry);
+    if (entry.unsubscribe) {
+      entry.unsubscribe();
+      entry.unsubscribe = null;
+    }
+    stopPendingInputChipObserverIfEmpty();
+  }
+  function syncPendingInputChip(entry, items) {
+    var button = chipButtonOf(entry);
+    if (!button) {
+      dropPendingInputChip(entry);
+      return;
+    }
+    if (button.isConnected) {
+      entry.seenConnected = true;
+    } else if (entry.seenConnected) {
+      dropPendingInputChip(entry);
+      return;
+    }
+    var match = null;
+    if (Array.isArray(items)) {
+      for (var i = 0; i < items.length; i += 1) {
+        if (items[i] && items[i].sessionId === entry.sessionId) {
+          match = items[i];
+          break;
+        }
+      }
+    }
+    var labelNode = button.lastChild;
+    if (labelNode) {
+      labelNode.textContent = pendingInputLabelFor(match, entry.fallbackLabel);
+    }
+    if (!entry.alwaysShow) {
+      button.hidden = match === null;
+    }
+  }
+  function pruneDisconnectedChips() {
+    Array.from(pendingInputChips).forEach(function (entry) {
+      var button = chipButtonOf(entry);
+      if (!button) {
+        dropPendingInputChip(entry);
+      } else if (button.isConnected) {
+        entry.seenConnected = true;
+      } else if (entry.seenConnected) {
+        dropPendingInputChip(entry);
+      }
+    });
+  }
+  function syncPendingInputChips(items) {
+    Array.from(pendingInputChips).forEach(function (entry) {
+      syncPendingInputChip(entry, items);
+    });
+  }
+  function makePendingInputChip(sessionId, options, interactive) {
+    if (typeof sessionId !== 'string' || !sessionId) {
+      throw new TypeError('pendingInputChip needs a sessionId');
+    }
+    pruneDisconnectedChips();
+    options = options || {};
+    ensurePendingInputChipStyle();
+    var fallbackLabel = typeof options.label === 'string' && options.label.trim() ? options.label.trim() : 'Needs response';
+    var alwaysShow = options.alwaysShow === true;
+    var button = document.createElement('button');
+    button.type = 'button';
+    button.setAttribute('data-omnigent-pending-input-chip', '');
+    button.setAttribute('data-session-id', sessionId);
+    button.setAttribute('aria-haspopup', 'dialog');
+    var dot = document.createElement('span');
+    dot.setAttribute('data-omnigent-pending-input-dot', '');
+    dot.setAttribute('aria-hidden', 'true');
+    var labelNode = document.createElement('span');
+    labelNode.setAttribute('data-omnigent-pending-input-label', '');
+    labelNode.textContent = fallbackLabel;
+    button.appendChild(dot);
+    button.appendChild(labelNode);
+    if (!interactive) {
+      button.disabled = true;
+      button.hidden = !alwaysShow;
+      return button;
+    }
+    var useWeakRef = typeof WeakRef === 'function';
+    var entry = {
+      sessionId: sessionId,
+      fallbackLabel: fallbackLabel,
+      alwaysShow: alwaysShow,
+      buttonRef: useWeakRef ? new WeakRef(button) : null,
+      button: useWeakRef ? null : button,
+      seenConnected: false,
+      unsubscribe: null,
+    };
+    var opening = false;
+    button.addEventListener('click', function () {
+      if (opening || disposed) return;
+      opening = true;
+      showPendingInput(sessionId, { anchor: button }).then(
+        function (result) {
+          opening = false;
+          if (typeof options.onClose === 'function') {
+            try { options.onClose(result); } catch (thrown) { setTimeout(function () { throw thrown; }, 0); }
+          }
+        },
+        function (error) {
+          opening = false;
+          if (typeof options.onError === 'function') {
+            try { options.onError(error); } catch (thrown) { setTimeout(function () { throw thrown; }, 0); }
+          }
+        },
+      );
+    });
+    pendingInputChips.add(entry);
+    ensurePendingInputChipObserver();
+    syncPendingInputChip(entry, pendingInputItems);
+    if (!alwaysShow) {
+      entry.unsubscribe = onPendingInputChange(function () {}, typeof options.onError === 'function' ? options.onError : undefined);
+    }
+    return button;
+  }
+
   function deliverPendingInput(items) {
     pendingInputReports += 1;
     pendingInputItems = copyPendingInput(items);
+    syncPendingInputChips(pendingInputItems);
     pendingInputListeners.slice().forEach(function (entry) {
       try { entry.listener(pendingInputItems); } catch (error) { setTimeout(function () { throw error; }, 0); }
     });
@@ -1213,6 +1397,10 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     Array.from(pendingInputShown.keys()).forEach(function (token) {
       settlePendingInputShown(token, false);
     });
+    Array.from(pendingInputChips).forEach(function (entry) {
+      dropPendingInputChip(entry);
+    });
+    stopPendingInputChipObserverIfEmpty();
     pendingInputListeners = [];
     Array.from(watches).forEach(function (watch) {
       watch.dispose();
@@ -1456,6 +1644,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
         },
         onPendingInputChange: onPendingInputChange,
         showPendingInput: showPendingInput,
+        pendingInputChip: function (sessionId, options) {
+          return makePendingInputChip(sessionId, options, hasCapability('sessions.read') && context.preview !== true);
+        },
       }),
       navigation: Object.freeze({
         newSession: function (params, options) {

@@ -28,7 +28,6 @@ import { withBasePath } from "@/lib/basePath";
 import { getOmnigentSpaceFrame, getThemeRoots } from "@/lib/host";
 import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
 import { collectInboxItems, type InboxItem } from "@/lib/inbox";
-import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { randomUUID } from "@/lib/randomUUID";
 import { useNavigate, useRebasePath } from "@/lib/routing";
 import {
@@ -56,12 +55,11 @@ import {
 } from "./spacePages";
 import { type PreviewRecords, createPreviewRpc } from "./previewRpc";
 import {
-  keepUnloadedPendingInput,
   pendingInputTargets,
   retainedItemsBySession,
   spacePendingInputItems,
-  type PendingInputEntry,
   type PendingInputTarget,
+  pendingInputSessionTitle,
 } from "./spacePendingInput";
 import { SpacePendingInputPopover } from "./SpacePendingInputPopover";
 import { SpaceComposerPopover } from "./SpaceComposerPopover";
@@ -687,31 +685,18 @@ export function SpaceFrame({
   // A row's prompts stay while its snapshot reloads or fails, so its children stay listed. They
   // follow the server's counts: an answer in flight doesn't erase what the server still mirrors.
   const retainedItemsRef = useRef<Record<string, readonly InboxItem[]>>({});
-  const pendingInputRef = useRef<PendingInputEntry[]>([]);
   const retainedItems = retainedItemsBySession(
     sidebar?.serverInboxRows ?? NO_ROWS,
     pendingApprovals.bySession,
     retainedItemsRef.current,
   );
   retainedItemsRef.current = retainedItems;
-  // The server's counts, before answers in flight are subtracted: a confirmed answer.
-  const serverPendingRows = sidebar?.serverInboxRows ?? NO_ROWS;
-  // A session still waiting whose row is outside the loaded window stays listed: its absence from
-  // the rows is not an answer, so the space keeps its waiting state until a loaded row clears it.
-  const pendingTargets = pendingInputTargets(pendingRows, retainedItems);
-  const pendingEntries = keepUnloadedPendingInput(
-    pendingInputRef.current,
-    spacePendingInputItems(pendingRows, retainedItems).map((item) => ({
-      item,
-      rowId: pendingTargets.get(item.sessionId)?.rowId ?? item.sessionId,
-    })),
-    serverPendingRows,
-  );
-  pendingInputRef.current = pendingEntries;
-  const pendingInputItems = pendingEntries.map((entry) => entry.item);
+  const pendingInputItems = spacePendingInputItems(pendingRows, retainedItems);
   const pendingInputKey = JSON.stringify(pendingInputItems);
   const pendingKindsLoading = !pendingApprovals.reported || pendingApprovals.loading;
   const snapshotVersionKey = pendingApprovals.versionKey;
+  // The server's counts, before answers in flight are subtracted: a confirmed answer.
+  const serverPendingRows = sidebar?.serverInboxRows ?? NO_ROWS;
   const pendingLatest = {
     items: pendingInputItems,
     rows: pendingRows,
@@ -1122,6 +1107,7 @@ export function SpaceFrame({
       )}
       {shownPendingInput && (
         <ShownPendingInputPopover
+          spaceName={app.name}
           shown={shownPendingInput}
           rows={pendingRows}
           target={shownTarget}
@@ -1239,12 +1225,14 @@ export function SpaceFrame({
           <DialogFooter>
             <Button
               variant="outline"
+              className="mobile-touch-target"
               componentId="spaces.sessions_access.decline"
               onClick={() => settleSessionsAccess(false)}
             >
               Don’t allow
             </Button>
             <Button
+              className="mobile-touch-target"
               componentId="spaces.sessions_access.allow"
               onClick={() => settleSessionsAccess(true)}
             >
@@ -1259,6 +1247,7 @@ export function SpaceFrame({
 
 /** The answer UI for the session the frame named, with its title and waiting prompts. */
 function ShownPendingInputPopover({
+  spaceName,
   shown,
   rows,
   target,
@@ -1267,6 +1256,7 @@ function ShownPendingInputPopover({
   areaRef,
   onClose,
 }: {
+  spaceName: string;
   shown: ShownPendingInput;
   rows: Conversation[];
   /** Where the session's own waiting prompts are: its row, or the parent row mirroring them. */
@@ -1284,7 +1274,8 @@ function ShownPendingInputPopover({
   return (
     <SpacePendingInputPopover
       key={shown.token}
-      title={row ? conversationDisplayLabel(row) : "Session"}
+      spaceName={spaceName}
+      title={row ? pendingInputSessionTitle(row) : "Session"}
       items={[...(target?.items ?? [])]}
       failed={failed.includes(target?.rowId ?? shown.sessionId)}
       snapshotVersionKey={snapshotVersionKey}

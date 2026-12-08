@@ -151,38 +151,137 @@ def test_local_server_url_if_healthy_none_when_no_pidfile(
     assert local_server.local_server_url_if_healthy() is None
 
 
-def test_ensure_local_omnigent_server_reuses_without_spawning(
-    monkeypatch: pytest.MonkeyPatch,
-    tmp_path: Path,
-) -> None:
-    """A healthy existing server with a matching config sig is reused.
+@pytest.mark.parametrize(
+    "context",
+    [
+        "single",
+        "pair-daemon",
+        "pair-runner",
+        "pair-missing-record",
+        "single-local-optout",
+        "pair-local-optout",
+        "pair-runtime-drift",
+    ],
+)
+def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_path, context):
+    # Real launch context must preserve adoption without stopping or replacing the pair.
+    from omnigent.cli import _build_host_daemon_env
+    from omnigent.host.daemon_lifecycle import DAEMON_CONFIG_SIG_ENV_VAR
+    from omnigent.planes.supervisor import _identity
 
-    Reuse requires both health AND a config signature matching this
-    invocation's. With the matching sig stamped, ``ensure_local_omnigent_server``
-    must return the healthy URL without falling through to
-    ``subprocess.Popen`` (the stub below fails the test if it spawns).
-    """
-    monkeypatch.setattr(
-        local_server, "local_server_url_if_healthy", lambda: "http://127.0.0.1:8123"
+    pair = not context.startswith("single")
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "user"))
+    monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "")
+    monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "header")
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(tmp_path / "config.yaml"))
+    (tmp_path / "config.yaml").write_text("{}\n")
+    for name in ("OMNIGENT_HOST_DAEMON_CONFIG_SIG", "OMNIGENT_PLANE", "OMNIGENT_RUNNER_ID"):
+        monkeypatch.delenv(name, raising=False)
+    for attr, name in (
+        ("_LOCAL_SERVER_PID_PATH", "local_server.pid"),
+        ("_LOCAL_SERVER_SIG_PATH", "local_server.sig"),
+        ("_LOCAL_SERVER_BASE_PATH_PATH", "local_server.base_path"),
+        ("_LOCAL_SERVER_LOG_REF_PATH", "local_server.logpath"),
+    ):
+        monkeypatch.setattr(local_server, attr, tmp_path / name)
+    (tmp_path / "local_server.pid").write_text(f"{os.getpid()}\n8123\n")
+    runtime = (
+        local_server.server_config_signature(two_process=True)
+        if pair
+        else local_server.server_config_signature()
     )
-    # Stamp the sidecar with the signature this invocation will compute, so
-    # the reuse path sees a config match.
-    sig_file = tmp_path / "local_server.sig"
-    sig_file.write_text(local_server.server_config_signature() + "\n")
-    monkeypatch.setattr(local_server, "_LOCAL_SERVER_SIG_PATH", sig_file)
-    monkeypatch.setattr(
-        local_server, "_LOCAL_SERVER_LOG_REF_PATH", tmp_path / "local_server.logpath"
-    )
+    (tmp_path / "local_server.sig").write_text(runtime + "\n")
+    if pair and context != "pair-missing-record":
+        identity = _identity(os.getpid())
+        (tmp_path / "plane-pair.json").write_text(
+            json.dumps(
+                {
+                    "parent": identity,
+                    "children": [identity, identity],
+                    "ready": True,
+                    "url": "http://127.0.0.1:8123",
+                    "runtime_signature": runtime,
+                    "local_signature": runtime,
+                }
+            )
+        )
+    exists = Path.exists
 
-    def _must_not_popen(*_args: object, **_kwargs: object) -> Any:
-        raise AssertionError("spawned a new server despite a healthy one existing")
+    def checked_exists(path):
+        if not pair:
+            assert path.name not in {"plane-pair.json", "plane-signature.key"}, (
+                "single-process reuse touched pair state"
+            )
+        return exists(path)
 
-    monkeypatch.setattr(local_server.subprocess, "Popen", _must_not_popen)
+    monkeypatch.setattr(Path, "exists", checked_exists)
 
-    result = local_server.ensure_local_omnigent_server()
-    assert result.url == "http://127.0.0.1:8123"
-    # Reused an existing healthy server — did not start a new process.
-    assert result.spawned is False
+    def must_not_spawn(*args, **kwargs):
+        raise AssertionError("spawned despite healthy matching server record")
+
+    original_kill = os.kill
+
+    def must_not_stop(pid, signum):
+        if signum == 0:
+            return original_kill(pid, signum)
+        raise AssertionError("stopped despite healthy matching server record")
+
+    monkeypatch.setattr(subprocess, "Popen", must_not_spawn)
+    monkeypatch.setattr(os, "kill", must_not_stop)
+    # HTTP and signals are outside boundaries; configuration and adoption remain real.
+    transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"status": "ok"}))
+    with httpx.Client(transport=transport) as client:
+
+        def health(url, **kwargs):
+            kwargs.pop("trust_env", None)
+            return client.get(url, **kwargs)
+
+        monkeypatch.setattr(httpx, "get", health)
+        monkeypatch.setattr(
+            httpx,
+            "HTTPTransport",
+            lambda **kwargs: httpx.MockTransport(lambda request: httpx.Response(401)),
+        )
+        if context == "pair-daemon":
+            daemon_env = _build_host_daemon_env(server_url=None)
+            daemon_env[DAEMON_CONFIG_SIG_ENV_VAR] = local_server.server_config_signature(
+                include_features=True
+            )
+            with monkeypatch.context() as launch:
+                for name in list(os.environ):
+                    launch.delenv(name)
+                for name, value in daemon_env.items():
+                    launch.setenv(name, value)
+                result = local_server.ensure_local_omnigent_server()
+        elif context == "pair-runner":
+            monkeypatch.setenv("OMNIGENT_PLANE", "session")
+            monkeypatch.setenv("OMNIGENT_RUNNER_ID", "caller-runner")
+            result = local_server.ensure_local_omnigent_server()
+        elif context in {"single-local-optout", "pair-local-optout", "pair-runtime-drift"}:
+            if context == "pair-runtime-drift":
+                from omnigent.server.feature_flags import resolve_feature_flags
+
+                current = "usage_page" in resolve_feature_flags().enabled_names()
+                monkeypatch.setenv("OMNIGENT_FEATURES", "-usage_page" if current else "usage_page")
+            else:
+                monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "0")
+            if context == "pair-runtime-drift":
+                with pytest.raises(click.ClickException, match=r"two-process.*different settings"):
+                    local_server.ensure_local_omnigent_server()
+                assert (tmp_path / "local_server.pid").exists()
+                assert (tmp_path / "plane-pair.json").exists()
+                return
+            result = local_server.ensure_local_omnigent_server()
+        elif context == "pair-missing-record":
+            with pytest.raises(click.ClickException, match=r"pair record|verify"):
+                local_server.ensure_local_omnigent_server(two_process=True)
+            assert (tmp_path / "local_server.pid").exists()
+            return
+        else:
+            result = local_server.ensure_local_omnigent_server()
+    assert result.url == "http://127.0.0.1:8123" and result.spawned is False
 
 
 def test_ensure_local_omnigent_server_respawns_on_config_drift(
@@ -447,18 +546,174 @@ def test_server_config_signature_changes_with_version(
     assert sig_new == local_server.server_config_signature()
 
 
+@pytest.mark.parametrize(
+    "case",
+    [
+        "same-settings",
+        "unrelated-settings",
+        "auth-settings",
+        "bad-record",
+        "not-ready",
+        "session-unavailable",
+        "project-unavailable",
+        "project-success",
+        "project-wrong-401",
+    ],
+)
+def test_pair_adoption_checks_settings_and_both_health_boundaries(
+    tmp_path, monkeypatch, caplog, case
+):
+    # Settings and probe failures form a component contract; no process grid is needed.
+    from omnigent.planes.supervisor import _identity, adoptable
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "0")
+    monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "header")
+    original = local_server.server_config_signature()
+    signature = local_server.server_config_signature(two_process=True)
+    identity = _identity(os.getpid())
+    record = {
+        "ready": case != "not-ready",
+        "parent": identity,
+        "children": [identity, identity],
+        "local_signature": signature,
+        "runtime_signature": signature,
+        "url": "http://127.0.0.1:8123",
+    }
+    (tmp_path / "plane-pair.json").write_text(
+        "invalid JSON" if case == "bad-record" else json.dumps(record)
+    )
+    if case == "unrelated-settings":
+        monkeypatch.setenv("OMNIGENT_ARTIFACT_LOCATION", str(tmp_path / "artifacts"))
+    if case == "auth-settings":
+        monkeypatch.setenv("OMNIGENT_AUTH_ENABLED", "1")
+        monkeypatch.setenv("OMNIGENT_AUTH_PROVIDER", "accounts")
+    assert (local_server.server_config_signature() == original) is (case != "auth-settings")
+
+    def session_health(url, **kwargs):
+        assert url == record["url"] + "/health" and kwargs["trust_env"] is False
+        return httpx.Response(503 if case == "session-unavailable" else 200)
+
+    def project_health(request):
+        assert request.url.path == "/health"
+        assert "X-Omnigent-Plane-Token" not in request.headers
+        if case == "project-unavailable":
+            raise httpx.ReadTimeout("suspended peer", request=request)
+        return httpx.Response(
+            200 if case == "project-success" else 401,
+            content=b"other middleware" if case == "project-wrong-401" else b"",
+        )
+
+    def project_transport(**kwargs):
+        assert kwargs == {"uds": str(tmp_path / "plane-project.sock")}
+        return httpx.MockTransport(project_health)
+
+    monkeypatch.setattr(httpx, "get", session_health)
+    monkeypatch.setattr(httpx, "HTTPTransport", project_transport)
+    result = adoptable(tmp_path)
+    assert result == (record["url"] if case in {"same-settings", "unrelated-settings"} else None)
+    if case in {"auth-settings", "bad-record"}:
+        assert "incompatible local settings" in caplog.text
+    elif result is None:
+        assert "unavailable health" in caplog.text
+
+
+@pytest.mark.parametrize("mismatch", ["parent", "signature", "endpoint"])
+def test_pair_publication_refuses_a_ready_record_from_another_launch(
+    tmp_path, monkeypatch, caplog, mismatch
+):
+    # Ready and healthy are insufficient without the launch identity; never publish a foreign pair.
+    import logging
+    import time
+
+    from omnigent.planes.supervisor import _identity
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", tmp_path / "local_server.pid")
+    signature = local_server.server_config_signature(two_process=True)
+    identity = _identity(os.getpid())
+    record = {
+        "ready": True,
+        "parent": identity,
+        "children": [identity, identity],
+        "local_signature": signature,
+        "runtime_signature": "another-launch" if mismatch == "signature" else signature,
+        "url": "http://127.0.0.1:8124" if mismatch == "endpoint" else "http://127.0.0.1:8123",
+    }
+    (tmp_path / "plane-pair.json").write_text(json.dumps(record))
+    monkeypatch.setattr(httpx, "get", lambda *args, **kwargs: httpx.Response(200))
+    monkeypatch.setattr(
+        httpx,
+        "HTTPTransport",
+        lambda **kwargs: httpx.MockTransport(lambda request: httpx.Response(401)),
+    )
+    caplog.set_level(logging.DEBUG, logger="omnigent.planes.supervisor")
+
+    class Child:
+        # The recorded identity is live but foreign to the simulated spawned child.
+        pid = os.getpid() + 1 if mismatch == "parent" else os.getpid()
+        stopped = False
+
+        def poll(self):
+            return 0 if self.stopped else None
+
+        def terminate(self):
+            self.stopped = True
+
+        def wait(self, timeout):
+            return 0
+
+    # A controlled outside clock guarantees at least one readiness poll, even on a slow host.
+    elapsed = [0.0]
+
+    def advance(seconds):
+        elapsed[0] += seconds
+
+    monkeypatch.setattr(time, "monotonic", lambda: elapsed[0])
+    monkeypatch.setattr(time, "sleep", advance)
+    child = Child()
+    with pytest.raises(click.ClickException, match="failed to start"):
+        local_server._wait_for_local_omnigent_server(
+            "http://127.0.0.1:8123",
+            child,
+            tmp_path / "server.log",
+            timeout=0.5,
+            boot_ceiling=0.5,
+            pair_signature=signature,
+        )
+    assert child.stopped
+    assert not (tmp_path / "local_server.pid").exists()
+    assert not any(
+        entry.levelno >= logging.WARNING
+        for entry in caplog.records
+        if entry.name == "omnigent.planes.supervisor"
+    )
+
+
+@pytest.mark.parametrize("mode", ["single", "pair-readiness", "pair-base-path"])
 def test_ensure_local_omnigent_server_spawns_when_none_healthy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    mode: str,
+    caplog,
 ) -> None:
     """With no healthy server, spawn one on a loopback port and record it.
 
     Verifies the spawn path: a free port is bound, the server subprocess is
     launched as ``omnigent server`` on 127.0.0.1, the pidfile records
     ``pid\\nport``, and the chosen port is returned.
-    The readiness poll is stubbed so the test does not depend on a real boot.
+    The pair row delays readiness after public health, then immediately reuses the pair.
     """
-    monkeypatch.setattr(local_server, "local_server_url_if_healthy", lambda: None)
+    import logging
+
+    caplog.set_level(logging.DEBUG, logger="omnigent.planes.supervisor")
+    two_process = mode != "single"
+    base_path = "/proxy/8765" if mode == "pair-base-path" else ""
+    if not two_process:
+        monkeypatch.setattr(local_server, "local_server_url_if_healthy", lambda: None)
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", "")
     # ensure_local_omnigent_server picks the port via pick_local_port (prefers :8000,
     # falls back to a free one). Stub it to a fixed port so the assertion is
     # deterministic regardless of whether :8000 happens to be free on the box.
@@ -467,6 +722,11 @@ def test_ensure_local_omnigent_server_spawns_when_none_healthy(
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_PID_PATH", pid_file)
     sig_file = tmp_path / "local_server.sig"
     monkeypatch.setattr(local_server, "_LOCAL_SERVER_SIG_PATH", sig_file)
+    base_path_file = tmp_path / "local_server.base_path"
+    monkeypatch.setattr(local_server, "_LOCAL_SERVER_BASE_PATH_PATH", base_path_file)
+    if base_path:
+        base_path_file.write_text(base_path + "\n")
+        monkeypatch.delenv("OMNIGENT_WEB_BASE_PATH")
     monkeypatch.setattr(
         local_server, "_LOCAL_SERVER_LOG_REF_PATH", tmp_path / "local_server.logpath"
     )
@@ -479,30 +739,95 @@ def test_ensure_local_omnigent_server_spawns_when_none_healthy(
     monkeypatch.setenv("DATABRICKS_CONFIG_PROFILE", "ambient")
 
     captured: dict[str, object] = {}
+    spawns = []
+    pair_record = tmp_path / "plane-pair.json"
 
     class _Proc:
-        pid = 9001
+        pid = os.getpid() if two_process else 9001
 
         def __init__(self, args: list[str], *, env: dict[str, str], **_kwargs: object) -> None:
             captured["args"] = args
             captured["env"] = env
+            spawns.append(self)
+            if two_process:
+                from omnigent.planes.supervisor import _identity
+
+                identity = _identity(self.pid)
+                # A restart can remove the sidecar after the launch settings were captured.
+                base_path_file.unlink(missing_ok=True)
+                with monkeypatch.context() as child:
+                    child.setenv("OMNIGENT_WEB_BASE_PATH", env["OMNIGENT_WEB_BASE_PATH"])
+                    signature = local_server.server_config_signature(two_process=True)
+                pair_record.write_text(
+                    json.dumps(
+                        {
+                            "parent": identity,
+                            "children": [identity, identity],
+                            "ready": False,
+                            "url": "http://127.0.0.1:8765",
+                            "local_signature": signature,
+                            "runtime_signature": signature,
+                        }
+                    )
+                )
 
         def poll(self) -> None:
             return None
 
     monkeypatch.setattr(local_server.subprocess, "Popen", _Proc)
     # Skip the real health poll; we assert on spawn wiring, not boot.
-    monkeypatch.setattr(
-        local_server,
-        "_wait_for_local_omnigent_server",
-        lambda base_url, proc, log_path, timeout=45.0: None,
-    )
-    # Ownership probe confirms our own child holds the port (no contention).
-    monkeypatch.setattr(local_server, "_pid_listening_on_port", lambda port: 9001)
+    if not two_process:
+        monkeypatch.setattr(
+            local_server,
+            "_wait_for_local_omnigent_server",
+            lambda base_url, proc, log_path, timeout=45.0: None,
+        )
+    else:
+        # Public health can precede pair readiness; returning early breaks the next caller.
+        probes = 0
 
-    result = local_server.ensure_local_omnigent_server()
+        def health(url, **kwargs):
+            nonlocal probes
+            probes += 1
+            assert probes <= 4 or pid_file.exists(), (
+                "ready pair never accepted after sidecar removal"
+            )
+            record = json.loads(pair_record.read_text())
+            if not record["ready"]:
+                assert not pid_file.exists(), "published registration before pair readiness"
+            if probes >= 2:
+                record["ready"] = True
+                pair_record.write_text(json.dumps(record))
+            return httpx.Response(200)
+
+        monkeypatch.setattr(httpx, "get", health)
+        monkeypatch.setattr(
+            httpx,
+            "HTTPTransport",
+            lambda **kwargs: httpx.MockTransport(lambda request: httpx.Response(401)),
+        )
+
+        def no_stop(pid, signum):
+            assert signum == 0, "stopped the pair during startup or immediate reuse"
+
+        monkeypatch.setattr(os, "kill", no_stop)
+    # Ownership probe confirms our own child holds the port (no contention).
+    monkeypatch.setattr(local_server, "_pid_listening_on_port", lambda port: _Proc.pid)
+
+    result = local_server.ensure_local_omnigent_server(two_process=two_process)
+    if two_process:
+        assert json.loads(pair_record.read_text())["ready"], "returned before pair readiness"
+        reused = local_server.ensure_local_omnigent_server(two_process=True)
+        assert reused.url == result.url and reused.spawned is False
+        assert len(spawns) == 1
+        assert not any(
+            item.levelno >= logging.WARNING
+            for item in caplog.records
+            if item.name == "omnigent.planes.supervisor"
+        )
 
     assert result.url == "http://127.0.0.1:8765"
+    assert base_path_file.read_text().strip() == base_path
     # Spawned a fresh server (none was healthy) — reported as ours.
     assert result.spawned is True
     args = captured["args"]
@@ -512,10 +837,12 @@ def test_ensure_local_omnigent_server_spawns_when_none_healthy(
     assert "8765" in args
     # Pidfile records PID then port — the contract _read_local_server_pid_file
     # parses; a wrong order silently breaks reuse on the next run.
-    assert pid_file.read_text() == "9001\n8765\n"
+    assert pid_file.read_text() == f"{_Proc.pid}\n8765\n"
     # The config-signature sidecar is stamped so a later differently-configured
     # invocation respawns instead of reusing this server.
-    assert sig_file.read_text().strip() == local_server.server_config_signature()
+    assert sig_file.read_text().strip() == local_server.server_config_signature(
+        two_process=two_process
+    )
     env = captured["env"]
     assert isinstance(env, dict)
     # Ambient passthrough, no injection: the spawned server sees the
@@ -523,7 +850,7 @@ def test_ensure_local_omnigent_server_spawns_when_none_healthy(
     assert env["DATABRICKS_CONFIG_PROFILE"] == "ambient"
 
 
-@pytest.mark.parametrize("entrypoint", ["module", "console", "runner"])
+@pytest.mark.parametrize("entrypoint", ["module", "console", "runner", "pair-config"])
 def test_spawn_local_server_preserves_runtime_and_workspace(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, entrypoint: str
 ) -> None:
@@ -543,11 +870,21 @@ def test_spawn_local_server_preserves_runtime_and_workspace(
     for name in ("PYTHONSAFEPATH", "PYTHONPATH", "OMNIGENT_DATABASE_URI"):
         monkeypatch.delenv(name, raising=False)
 
+    if entrypoint == "pair-config":
+        global_config = local_server.global_config_path()
+        global_config.parent.mkdir(parents=True)
+        global_config.write_text("admins: [global-admin]\n")
+        selected_config = tmp_path / "selected.yaml"
+        selected_config.write_text("admins: [explicit-admin]\n")
+        monkeypatch.setenv("OMNIGENT_CONFIG", str(selected_config))
     with patch.object(local_server.subprocess, "Popen") as popen:
-        local_server._spawn_local_server(8765, "")
+        local_server._spawn_local_server(8765, "", two_process=entrypoint == "pair-config")
     popen.assert_called_once()
     args = popen.call_args.args[0]
     kwargs = popen.call_args.kwargs
+    if entrypoint == "pair-config":
+        # Background pair selection matches the existing single-process launcher.
+        assert args[args.index("--config") + 1] == str(global_config)
     module_index = args.index("-m")
     assert args[module_index + 1 : module_index + 3] == ["omnigent.cli", "server"]
     # Exercise the captured interpreter options without starting a server
@@ -617,6 +954,261 @@ def test_spawn_local_server_preserves_runtime_and_workspace(
     assert Path(observed["cwd"]) == workspace.resolve()
     assert Path(observed["config"]) == local_server.global_config_path()
     assert Path(observed["data"]) == local_server._local_data_dir()
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize("operation", ["stop", "stop-without-budget", "recover"])
+def test_legacy_pair_refusal_preserves_live_records_without_signalling(
+    tmp_path, monkeypatch, operation
+):
+    # Refusal depends on record format, not on a child process or shutdown timing.
+    import psutil
+
+    from omnigent.planes.supervisor import PairLease
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    for attr, name in (
+        ("_LOCAL_SERVER_PID_PATH", "local_server.pid"),
+        ("_LOCAL_SERVER_SIG_PATH", "local_server.sig"),
+        ("_LOCAL_SERVER_BASE_PATH_PATH", "local_server.base_path"),
+    ):
+        monkeypatch.setattr(local_server, attr, tmp_path / name)
+    identity = {"pid": os.getpid(), "created": psutil.Process().create_time()}
+    record = {"parent": identity, "children": [identity]}
+    if operation != "stop-without-budget":
+        record["shutdown_grace_s"] = 0
+    path = tmp_path / "plane-pair.json"
+    path.write_text(json.dumps(record))
+    local_server._write_local_server_record(
+        os.getpid(), 8123, local_server.server_config_signature(two_process=True), ""
+    )
+    original_kill = os.kill
+
+    def no_signal(pid, signum):
+        assert signum == 0, "legacy identity must never authorize a signal"
+        return original_kill(pid, signum)
+
+    monkeypatch.setattr(os, "kill", no_signal)
+    with pytest.raises(click.ClickException, match=r"legacy|older|verify"):
+        if operation == "recover":
+            with PairLease(tmp_path, "legacy-contract"):
+                pass
+        else:
+            local_server.stop_local_omnigent_server()
+    assert path.read_text() == json.dumps(record)
+    assert (tmp_path / "local_server.pid").exists()
+
+
+@pytest.mark.posix_only
+@pytest.mark.parametrize(
+    "record_kind",
+    [
+        "absent",
+        "legacy",
+        "pair",
+        "wrong-child",
+        "wrong-parent",
+        "stale-pair-single",
+        "stale-pair-single-survivor",
+        "dead-parent",
+        "zombie-parent",
+        "recovery-drain",
+        "retain-live",
+        "clock-shift",
+        "legacy-wall-clock-dead",
+        "survivor",
+    ],
+)
+def test_managed_stop_respects_recorded_pair_identities(
+    tmp_path, monkeypatch, caplog, record_kind
+):
+    # Real disposable processes reveal unsafe PID reuse and survivors after a supervisor timeout.
+    import contextlib
+    import sys
+
+    import psutil
+
+    from omnigent.planes.supervisor import _identity, _process
+
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    for attr, name in (
+        ("_LOCAL_SERVER_PID_PATH", "local_server.pid"),
+        ("_LOCAL_SERVER_SIG_PATH", "local_server.sig"),
+        ("_LOCAL_SERVER_BASE_PATH_PATH", "local_server.base_path"),
+        ("_LOCAL_SERVER_LOG_REF_PATH", "local_server.logpath"),
+    ):
+        monkeypatch.setattr(local_server, attr, tmp_path / name)
+    processes = []
+
+    def launch(ignore_term=False, drain_s=0):
+        script = "import signal, time\n"
+        if ignore_term:
+            script += "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+        if drain_s:
+            script += (
+                "def drain(*args):\n"
+                f"    time.sleep({drain_s})\n"
+                f"    open({str(tmp_path / 'drained')!r}, 'w').write('complete')\n"
+                "    raise SystemExit(0)\n"
+                "signal.signal(signal.SIGTERM, drain)\n"
+            )
+        script += "print('ready', flush=True)\ntime.sleep(120)\n"
+        process = subprocess.Popen([sys.executable, "-c", script], stdout=subprocess.PIPE)
+        processes.append(process)
+        assert process.stdout.readline() == b"ready\n"
+        return process
+
+    try:
+        parent = launch(record_kind in ("pair", "wrong-child"))
+        child = launch(drain_s=11 if record_kind == "recovery-drain" else 0)
+        parent_identity = _identity(parent.pid)
+        child_identity = _identity(child.pid)
+        if record_kind == "wrong-child":
+            child_identity["started"] -= 1
+        if record_kind == "wrong-parent" or record_kind.startswith("stale-pair-single"):
+            parent_identity["started"] -= 1
+        pair_signature = local_server.server_config_signature(two_process=True)
+        record = {
+            "parent": parent_identity,
+            "children": [child_identity],
+            "shutdown_grace_s": 0,
+            "local_signature": pair_signature,
+        }
+        if record_kind.startswith("legacy-wall-clock"):
+            record["parent"] = {
+                "pid": parent.pid,
+                "created": psutil.Process(parent.pid).create_time(),
+            }
+            record["children"] = [
+                {"pid": child.pid, "created": psutil.Process(child.pid).create_time()}
+            ]
+        if record_kind == "recovery-drain":
+            from omnigent.planes.supervisor import shutdown_grace
+
+            record["shutdown_grace_s"] = shutdown_grace(20)
+        if record_kind == "legacy":
+            del record["shutdown_grace_s"]
+        if record_kind not in ("absent", "retain-live"):
+            (tmp_path / "plane-pair.json").write_text(json.dumps(record))
+        # The current managed registration, not stale metadata, determines ordinary-stop ownership.
+        local_server._write_local_server_record(
+            parent.pid,
+            8123,
+            local_server.server_config_signature()
+            if record_kind.startswith("stale-pair-single")
+            else pair_signature,
+            "",
+        )
+
+        if record_kind in {"survivor", "stale-pair-single-survivor"}:
+            real_kill = os.kill
+
+            # Model the OS accepting signals while owned processes remain uninterruptible.
+            def delayed_signal(pid, signum):
+                protected = (
+                    (child.pid,)
+                    if record_kind.startswith("stale-pair-single")
+                    else (parent.pid, child.pid)
+                )
+                if pid not in protected:
+                    return real_kill(pid, signum)
+                return None
+
+            with monkeypatch.context() as boundary:
+                boundary.setattr(os, "kill", delayed_signal)
+                local_server.stop_local_omnigent_server()
+            if record_kind.startswith("stale-pair-single"):
+                assert parent.wait(timeout=2) is not None
+            else:
+                assert parent.poll() is None
+            assert child.poll() is None
+            assert (tmp_path / "plane-pair.json").exists()
+            assert not (tmp_path / "local_server.pid").exists()
+            assert str(child.pid) in caplog.text and "survived SIGKILL" in caplog.text
+            return
+
+        if record_kind == "clock-shift":
+            if not sys.platform.startswith("linux"):
+                pytest.skip("Boot-time reader adjustment is Linux-only")
+            import psutil._pslinux as pslinux
+
+            original_boot_time = pslinux.boot_time
+            monkeypatch.setattr(pslinux, "boot_time", lambda: original_boot_time() + 3600)
+            assert _process(child_identity) is not None
+        if record_kind == "legacy-wall-clock-dead":
+            parent.kill()
+            child.kill()
+            parent.wait(timeout=5)
+            child.wait(timeout=5)
+            local_server.stop_local_omnigent_server()
+            assert not (tmp_path / "local_server.pid").exists()
+            assert not (tmp_path / "plane-pair.json").exists()
+            return
+
+        if record_kind in ("dead-parent", "zombie-parent", "recovery-drain"):
+            parent.kill()
+            if record_kind == "zombie-parent":
+                from tests._helpers.polling import poll_until
+
+                poll_until(
+                    lambda: psutil.Process(parent.pid).status() == psutil.STATUS_ZOMBIE,
+                    timeout_s=2,
+                    interval_s=0.01,
+                )
+            else:
+                parent.wait(timeout=5)
+        if record_kind in ("dead-parent", "zombie-parent"):
+            import signal
+
+            os.kill(child.pid, signal.SIGSTOP)
+        if record_kind == "retain-live":
+            from omnigent.planes.supervisor import PairLease, reusable
+
+            with PairLease(tmp_path, "retention-contract") as lease:
+                record["parent"] = _identity(os.getpid())
+                (tmp_path / "plane-pair.json").write_text(json.dumps(record))
+                lease.mark_stopping()
+                with pytest.raises(click.ClickException, match="stopping"):
+                    reusable(tmp_path)
+            assert (tmp_path / "plane-pair.json").exists()
+            assert child.poll() is None
+            return
+        if record_kind == "recovery-drain":
+            from omnigent.planes.supervisor import PairLease
+
+            # Recovery must honor the recorded grace rather than the 10-second fallback.
+            with PairLease(tmp_path, "recovery-contract"):
+                assert child.wait(timeout=2) == 0
+                assert (tmp_path / "drained").read_text() == "complete"
+        else:
+            local_server.stop_local_omnigent_server()
+
+        if record_kind == "wrong-parent":
+            assert parent.poll() is None
+        else:
+            assert parent.wait(timeout=2) is not None
+        if record_kind in (
+            "pair",
+            "dead-parent",
+            "zombie-parent",
+            "recovery-drain",
+            "clock-shift",
+            "wrong-parent",
+            "stale-pair-single",
+        ):
+            assert child.wait(timeout=2) is not None
+        else:
+            assert child.poll() is None
+        if record_kind != "recovery-drain":
+            assert not (tmp_path / "local_server.pid").exists()
+        if record_kind in ("dead-parent", "zombie-parent"):
+            assert not (tmp_path / "plane-pair.json").exists()
+    finally:
+        for process in processes:
+            with contextlib.suppress(ProcessLookupError):
+                process.kill()
+            process.wait(timeout=5)
+            process.stdout.close()
 
 
 def test_stop_local_omnigent_server_waits_for_process_exit(

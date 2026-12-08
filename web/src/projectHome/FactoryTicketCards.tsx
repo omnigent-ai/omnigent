@@ -15,6 +15,7 @@ import { Link } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Ticket } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
+import { TicketCardStatusLine, useCardStatus } from "./FactoryTicketCardStatus";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { TicketLabelChips } from "./FactoryTicketLabelControls";
 import { personName } from "./factoryTicketLabels";
@@ -205,6 +206,7 @@ export function TicketCard({
   dragging = false,
   desktopPresentation = false,
 }: TicketCardProps) {
+  const statusContext = useCardStatus();
   const commentLabel = `${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`;
   useEffect(() => {
     onHover?.(refreshing(ticket));
@@ -261,14 +263,15 @@ export function TicketCard({
       {ticket.labels.length > 0 && (
         <TicketLabelChips
           labels={ticket.labels}
-          ask={undefined}
-          viewerId={null}
+          ask={statusContext.enabled ? ticket.ask : undefined}
+          viewerId={statusContext.viewerId}
           compact={desktopPresentation}
         />
       )}
       {ticket.latest_update && (
         <span className="line-clamp-1 text-sm text-muted-foreground">{ticket.latest_update}</span>
       )}
+      <TicketCardStatusLine status={ticket.card_status} ask={ticket.ask} />
       <span className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="flex min-w-0 items-center gap-2">
           <span className="shrink-0 whitespace-nowrap">

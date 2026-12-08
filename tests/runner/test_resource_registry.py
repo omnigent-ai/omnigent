@@ -649,6 +649,7 @@ async def test_terminal_resource_role_is_private_and_cleared_on_close(
     registry = SessionResourceRegistry(terminal_registry=terminal_registry)
     instance = make_test_terminal_instance("codex", "main", tmp_path)
     registry.set_client_surface("conv_codex", "desktop")
+    registry.set_execution_source("conv_codex", "automation")
 
     async def _fake_launch(
         conversation_id: str,
@@ -668,7 +669,11 @@ async def test_terminal_resource_role_is_private_and_cleared_on_close(
         :returns: The fake terminal instance.
         """
         del kwargs
-        assert spec.env == {"OMNIGENT_CLIENT_SURFACE": "desktop", "KEEP_ME": "present"}
+        assert spec.env == {
+            "OMNIGENT_CLIENT_SURFACE": "desktop",
+            "OMNIGENT_EXECUTION_SOURCE": "automation",
+            "KEEP_ME": "present",
+        }
         terminal_registry._by_conversation.setdefault(conversation_id, {})[
             (terminal_name, session_key)
         ] = instance
@@ -723,7 +728,10 @@ async def test_terminal_resource_role_is_private_and_cleared_on_close(
     assert record.attributes["terminal_id"] == view.id
     assert record.attributes["terminal_instance_id"] == instance.diagnostic_id
     await registry.cleanup_session("conv_codex")
-    assert registry.client_surface_env("conv_codex") == {"OMNIGENT_CLIENT_SURFACE": "unknown"}
+    assert registry.client_surface_env("conv_codex") == {
+        "OMNIGENT_CLIENT_SURFACE": "unknown",
+        "OMNIGENT_EXECUTION_SOURCE": "unknown",
+    }
 
 
 @pytest.mark.asyncio
