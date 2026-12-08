@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import builtins
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any, Literal, TypedDict, TypeVar
 
@@ -193,6 +193,21 @@ class ProjectStore(ABC):
 
     def list_main_sessions(self) -> builtins.list[tuple[str, str | None, str]]:
         """Every project in the workspace with a main session: ``(project, owner, session)``."""
+        raise NotImplementedError
+
+    def list_reliability_states(self) -> dict[str, str]:
+        """Each project's saved reliability-check state in the workspace, as JSON text."""
+        raise NotImplementedError
+
+    def save_reliability_states(
+        self, states: Mapping[str, str], removed: Collection[str], *, now: int
+    ) -> None:
+        """Write the given projects' reliability-check states and drop the removed ones.
+
+        :param states: Project id to its state as JSON text, written whole.
+        :param removed: Project ids whose saved state is dropped.
+        :param now: Unix seconds, recorded as each written row's ``updated_at``.
+        """
         raise NotImplementedError
 
     def set_main_session(

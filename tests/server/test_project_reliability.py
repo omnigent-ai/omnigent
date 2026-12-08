@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import time
 from dataclasses import dataclass, field
 from types import SimpleNamespace
@@ -1181,6 +1182,47 @@ async def test_a_restart_only_reports_failures_no_earlier_server_saw(world) -> N
     await world.loop.check_project(project.id, None, now=start + 120)
     await world.new_loop().check_project(project.id, None, now=start + 180)
     assert len(notices()) == 1
+
+
+async def test_a_restart_resumes_from_the_database_when_the_file_is_gone(world) -> None:
+    rows: dict[str, str] = {}
+
+    def save(states: dict[str, str], removed: list[str], *, now: int) -> None:
+        for project_id in removed:
+            rows.pop(project_id, None)
+        rows.update(states)
+
+    world.projects.list_reliability_states = lambda: dict(rows)
+    world.projects.save_reliability_states = save
+    now = time.time()
+    # Failed just now, so only the saved state keeps a restart from reporting it again.
+    run = SimpleNamespace(finished_at=int(now), fired_at=None, scheduled_at=None, error=None)
+    task = SimpleNamespace(id="task1", name="Nightly", project_id="p1")
+    world.loop.app.state.scheduled_task_store = SimpleNamespace(
+        list=lambda **owner_filter: [] if owner_filter else [task],
+        list_latest_run_status_for_tasks=lambda ids: {"task1": "failed"},
+        list_latest_run_error_codes_for_tasks=lambda ids: {"task1": "host_offline"},
+        list_runs=lambda task_id, limit: ([run], None),
+    )
+    first = world.new_loop()
+    await first.check_project("p1", None, now=now)
+    sent = len(world.inputs.sent)
+    # The stalled ticket's ladder and the failure report.
+    assert sent >= 2 and any("just failed to run" in text for _, text in world.inputs.sent)
+    assert json.loads(rows["p1"]) == reliability._dump_ladders(first.state)["p1"]
+
+    # The server restarts on a fresh disk: only the database remembers.
+    reliability._state_path().unlink()
+    restarted = world.new_loop()
+    assert reliability._dump_ladders(restarted.state) == reliability._dump_ladders(first.state)
+    await restarted.check_project("p1", None, now=now)
+    assert len(world.inputs.sent) == sent
+
+    # Without the database, the same restart repeats the reports.
+    reliability._state_path().unlink()
+    del world.projects.list_reliability_states, world.projects.save_reliability_states
+    await world.new_loop().check_project("p1", None, now=now)
+    assert len(world.inputs.sent) > sent
 
 
 async def test_an_automation_streak_waits_for_a_lead_and_ignores_reliability_off(

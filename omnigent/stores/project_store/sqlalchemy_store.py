@@ -7,7 +7,7 @@ import dataclasses
 import json
 import re
 import uuid
-from collections.abc import Mapping, Sequence
+from collections.abc import Collection, Mapping, Sequence
 from typing import Any
 
 import zstandard
@@ -23,6 +23,7 @@ from omnigent.db.db_models import (
     SqlProjectIdentityProposal,
     SqlProjectKpiRevision,
     SqlProjectOwnershipTransfer,
+    SqlProjectReliabilityState,
     SqlProjectRoleKpiRevision,
     SqlProjectShare,
     SqlProjectTicket,
@@ -885,6 +886,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 SqlProjectRoleKpiRevision,
                 SqlProjectIdentityProposal,
                 SqlProjectOwnershipTransfer,
+                SqlProjectReliabilityState,
             ):
                 session.execute(
                     delete(model).where(
@@ -1319,6 +1321,49 @@ class SqlAlchemyProjectStore(ProjectStore):
                 )
             ).all()
             return [(row[0], row[1], row[2]) for row in rows]
+
+    def list_reliability_states(self) -> dict[str, str]:
+        with self._session("list_project_reliability_states") as session:
+            rows = session.execute(
+                select(
+                    SqlProjectReliabilityState.project_id, SqlProjectReliabilityState.state
+                ).where(SqlProjectReliabilityState.workspace_id == current_workspace_id())
+            ).all()
+            return {str(project_id): state for project_id, state in rows}
+
+    def save_reliability_states(
+        self, states: Mapping[str, str], removed: Collection[str], *, now: int
+    ) -> None:
+        if not states and not removed:
+            return
+        workspace_id = current_workspace_id()
+
+        def write(session: Session) -> None:
+            if removed:
+                session.execute(
+                    delete(SqlProjectReliabilityState).where(
+                        SqlProjectReliabilityState.workspace_id == workspace_id,
+                        SqlProjectReliabilityState.project_id.in_(list(removed)),
+                    )
+                )
+            for project_id, state in states.items():
+                row = session.get(
+                    SqlProjectReliabilityState, (workspace_id, project_id), with_for_update=True
+                )
+                if row is None:
+                    session.add(
+                        SqlProjectReliabilityState(
+                            workspace_id=workspace_id,
+                            project_id=project_id,
+                            state=state,
+                            updated_at=now,
+                        )
+                    )
+                else:
+                    row.state = state
+                    row.updated_at = now
+
+        run_write_transaction(self._session_immediate, "save_project_reliability_states", write)
 
     def set_main_session(
         self,

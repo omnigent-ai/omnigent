@@ -1189,6 +1189,22 @@ class SqlProjectTicketRead(OmnigentBase):
     seen_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
 
 
+class SqlProjectReliabilityState(OmnigentBase):
+    """What the project reliability check last saved for one project, so a restart resumes it.
+
+    ``state`` is JSON: the alerts already sent and the ladders in progress. A server
+    rebuilds it from scratch when the row is missing.
+    """
+
+    __tablename__ = "project_reliability_states"
+
+    # Not auto-incrementing, so MySQL stores workspace 0 as given.
+    workspace_id: Mapped[int] = mapped_column(BigInteger, primary_key=True, autoincrement=False)
+    project_id: Mapped[str] = mapped_column(Uuid16(), primary_key=True)
+    state: Mapped[str] = mapped_column(CompressedText, nullable=False)
+    updated_at: Mapped[int] = mapped_column(BigInteger, nullable=False)
+
+
 class SqlProjectMergedPr(OmnigentBase):
     """One counted merge in a project's "PRs merged": a PR, or a PR-less Merged ticket.
 

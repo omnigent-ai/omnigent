@@ -1105,3 +1105,20 @@ def test_get_team_is_kept_until_any_write_and_checks_access_every_call(
     assert len(reads) == reads_before_revoke
     assert store.delete(project.id, user_id=owner)
     assert team(owner) is None
+
+
+def test_reliability_states_round_trip_and_go_with_their_project(
+    store: SqlAlchemyProjectStore,
+) -> None:
+    kept = store.create(_uid("kept"), "Kept", "alice@example.com")
+    gone = store.create(_uid("gone"), "Gone", "alice@example.com")
+    emptied = _uid("emptied")
+    store.save_reliability_states(
+        {kept.id: '{"escalated": ["t1"]}', gone.id: "{}", emptied: "{}"}, [], now=100
+    )
+    store.save_reliability_states({kept.id: '{"escalated": ["t2"]}'}, [emptied], now=200)
+
+    assert store.list_reliability_states() == {kept.id: '{"escalated": ["t2"]}', gone.id: "{}"}
+    # A deleted project's state goes with it.
+    assert store.delete(gone.id, user_id=gone.user_id)
+    assert store.list_reliability_states() == {kept.id: '{"escalated": ["t2"]}'}

@@ -51,6 +51,7 @@ import os
 import re
 import time
 import uuid
+from collections.abc import Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
@@ -510,14 +511,23 @@ def _dump_ladders(state: dict[str, ProjectState]) -> dict[str, Any]:
     }
 
 
-def _load_ladders(now: float) -> dict[str, ProjectState]:
-    """Ticket ladders saved by an earlier server process; empty if absent or unreadable."""
+def _read_ladders_file() -> dict[str, Any]:
+    """The ladders in the local file, by project; empty if absent or unreadable."""
     try:
         raw = json.loads(_state_path().read_text())
     except (OSError, ValueError):
         return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _load_ladders(now: float, saved: Mapping[str, Any] | None = None) -> dict[str, ProjectState]:
+    """Ladders an earlier server process saved: *saved*, from the database, wins over the file.
+
+    The file still fills in projects the database has no row for, as after an upgrade.
+    """
+    raw = {**_read_ladders_file(), **(saved or {})}
     loaded: dict[str, ProjectState] = {}
-    for project_id, entry in raw.items() if isinstance(raw, dict) else []:
+    for project_id, entry in raw.items():
         try:
             tickets = {
                 str(ticket_id): TicketLadder(
@@ -654,8 +664,11 @@ class ReliabilityLoop:
 
     def __init__(self, app: Any) -> None:
         self.app = app
-        self.state: dict[str, ProjectState] = _load_ladders(time.time())
-        self._saved: dict[str, Any] = _dump_ladders(self.state)
+        # What the database holds for each project, as last read or written; None when
+        # the server's store can't keep it, so only the local file does.
+        self._saved_rows: dict[str, Any] | None = self._read_saved_rows()
+        self.state: dict[str, ProjectState] = _load_ladders(time.time(), self._saved_rows)
+        self._saved_file: dict[str, Any] = _read_ladders_file()
         self._lock = asyncio.Lock()
         self._task: asyncio.Task[None] | None = None
         # Every automation filed in a project, grouped by project, read once per pass.
@@ -703,12 +716,40 @@ class ReliabilityLoop:
             listed = {str(project_id) for project_id, _user, _main in projects}
             for project_id in set(self.state) - listed:
                 self.state.pop(project_id, None)
-            self._save()
+            await self._save()
 
-    def _save(self) -> None:
-        """Write the ticket ladders when they changed, so a restart resumes mid-cycle."""
+    def _read_saved_rows(self) -> dict[str, Any] | None:
+        """Each project's state saved in the database; None if the store can't keep it."""
+        store = getattr(self._notifications, "projects", None)
+        if store is None:
+            return None
+        try:
+            texts = store.list_reliability_states()
+        except (AttributeError, NotImplementedError):
+            return None
+        except Exception:
+            # Writing every project again on the next pass repairs the rows.
+            _logger.warning("Reliability: could not read saved state", exc_info=True)
+            return {}
+        rows: dict[str, Any] = {}
+        for project_id, text in texts.items():
+            try:
+                entry = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(entry, dict):
+                rows[project_id] = entry
+        return rows
+
+    async def _save(self) -> None:
+        """Save the ladders that changed, so a restart resumes mid-cycle.
+
+        The database is what a restart reads. The local file is still written, so an
+        older server that only reads the file resumes after a rollback.
+        """
         dumped = _dump_ladders(self.state)
-        if dumped == self._saved:
+        await self._save_rows(dumped)
+        if dumped == self._saved_file:
             return
         path = _state_path()
         try:
@@ -719,7 +760,41 @@ class ReliabilityLoop:
         except OSError:
             _logger.warning("Reliability: could not save ticket ladders", exc_info=True)
             return
-        self._saved = dumped
+        self._saved_file = dumped
+
+    async def _save_rows(self, dumped: dict[str, Any]) -> None:
+        """Write the projects whose state changed to the database, and drop emptied ones."""
+        saved = self._saved_rows
+        if saved is None:
+            return
+        changed = {
+            project_id: entry
+            for project_id, entry in dumped.items()
+            if saved.get(project_id) != entry
+        }
+        removed = [project_id for project_id in saved if project_id not in dumped]
+        if not changed and not removed:
+            return
+        texts = {
+            project_id: json.dumps(entry, sort_keys=True) for project_id, entry in changed.items()
+        }
+        try:
+            await asyncio.to_thread(
+                self._notifications.projects.save_reliability_states,
+                texts,
+                removed,
+                now=int(time.time()),
+            )
+        except (AttributeError, NotImplementedError):
+            self._saved_rows = None
+            return
+        except Exception:
+            # Unchanged here, so the next pass writes them again.
+            _logger.warning("Reliability: could not save state to the database", exc_info=True)
+            return
+        for project_id in removed:
+            saved.pop(project_id, None)
+        saved.update(changed)
 
     async def _session(self, session_id: str) -> SessionView | None:
         from omnigent.server.routes._sessions.common import _session_status_cache
@@ -839,7 +914,7 @@ class ReliabilityLoop:
         try:
             await self._check_project(project_id, user_id, now=now)
         finally:
-            self._save()
+            await self._save()
 
     async def _check_project(
         self, project_id: str, user_id: str | None, *, now: float | None
