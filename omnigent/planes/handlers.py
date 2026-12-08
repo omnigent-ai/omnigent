@@ -23,6 +23,7 @@ from omnigent.planes.api import (
     SessionEventsRequest,
     TurnDeliveryReply,
     TurnDeliveryRequest,
+    turn_delivery_label_keys,
 )
 from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.startup_inputs import deliver_turn_result, session_inputs
@@ -116,7 +117,9 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
                 return _error(503, "retry", "Turn delivery is unavailable")
             try:
                 conv = await asyncio.to_thread(
-                    inputs.conversations.get_conversation, session_id, label_keys=body.label_keys
+                    inputs.conversations.get_conversation,
+                    session_id,
+                    label_keys=turn_delivery_label_keys(body.label_keys),
                 )
                 if (
                     conv is None

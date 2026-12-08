@@ -19,6 +19,7 @@ from omnigent.planes.api import (
     RoleSessionRequest,
     SessionEventsRequest,
     TurnDeliveryRequest,
+    turn_delivery_label_keys,
 )
 from omnigent.planes.http_client import _record_kept_role_session
 from omnigent.server.schemas import ProjectSessionCreateRequest
@@ -67,7 +68,9 @@ class InProcessTurnDelivery:
         if not factory_may_be_enabled(self._app.state.feature_flags):
             return False
         conv = await asyncio.to_thread(
-            self._inputs.conversations.get_conversation, session_id, label_keys=request.label_keys
+            self._inputs.conversations.get_conversation,
+            session_id,
+            label_keys=turn_delivery_label_keys(request.label_keys),
         )
         if conv is None or conv.project_id != request.project_id:
             return False

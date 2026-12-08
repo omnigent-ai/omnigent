@@ -5,11 +5,31 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from omnigent.stores.conversation_store import DeliveryClaim
+from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
+    PROJECT_IDENTITY_ROLLOVER_PREFIX,
+    DeliveryClaim,
+)
 
 PLANE_API_VERSION = "1.1"
 PLANE_API_HEADER = "X-Omnigent-Plane-Api"
 PLANE_TOKEN_HEADER = "X-Omnigent-Plane-Token"
+
+
+def turn_delivery_label_keys(requested: tuple[str, ...] | None) -> tuple[str, ...] | None:
+    """Keep bounded projections complete enough to enforce the role handoff fence."""
+    if requested is None:
+        return None
+    return tuple(
+        dict.fromkeys(
+            (
+                *requested,
+                PROJECT_IDENTITY_LABEL_KEY,
+                PROJECT_IDENTITY_ROLLOVER_PREFIX + "predecessor",
+                PROJECT_IDENTITY_ROLLOVER_PREFIX + "finished",
+            )
+        )
+    )
 
 
 class PlaneError(BaseModel):

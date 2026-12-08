@@ -6184,13 +6184,29 @@ async def test_lead_rollover_crash_and_delivery_contract(
         from omnigent.factory.notifications import TurnActor
 
         session = store.get_conversation(active)
-        assert await app.state.deliver_factory_turn(
-            session,
-            "A ticket needs attention",
-            actor=TurnActor(ALICE),
-            stable_id=uuid.uuid4().hex,
-            automatic="ticket_update",
-        )
+        if phase in {"next-touch", "next-touch-http"}:
+            from omnigent.planes.api import TurnDeliveryRequest
+
+            assert await app.state.turn_delivery.deliver(
+                active,
+                TurnDeliveryRequest(
+                    workspace_id=current_workspace_id(),
+                    project_id=project_id,
+                    stable_id=uuid.uuid4().hex,
+                    user_id=ALICE,
+                    text="A ticket needs attention",
+                    automatic="ticket_update",
+                    label_keys=(),
+                ),
+            )
+        else:
+            assert await app.state.deliver_factory_turn(
+                session,
+                "A ticket needs attention",
+                actor=TurnActor(ALICE),
+                stable_id=uuid.uuid4().hex,
+                automatic="ticket_update",
+            )
         with recorded_statements(db_uri) as statements:
             assert await factory.before_role_delivery(session)
         reads = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
