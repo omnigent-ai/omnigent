@@ -74,6 +74,7 @@ class Feature(StrEnum):
     CHROME_BROWSER = "chrome_browser"
     FLOATING_PANES = "floating_panes"
     SPACES = "spaces"
+    SPACE_SHARING = "space_sharing"
     SHARED_SESSION_UPDATES_SOCKET = "shared_session_updates_socket"
     PULL_REQUESTS_V2 = "pull_requests_v2"
     PULL_REQUEST_OPEN_IN_OMNIGENT = "pull_request_open_in_omnigent"
@@ -436,6 +437,17 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description="Spaces: agent-built web apps beside sessions, their routes and agent tools",
         owner="server",
         review_by_release="0.27.0",
+    ),
+    FeatureDefinition(
+        feature=Feature.SPACE_SHARING,
+        description=(
+            "Sharing spaces and their templates with people and groups. Off refuses new grants "
+            "and hides template links; existing grants, listing and revoking still work"
+        ),
+        owner="server",
+        review_by_release="0.33.0",
+        frontend_visible=False,
+        default_enabled=True,
     ),
     FeatureDefinition(
         feature=Feature.QUICK_PICK_PALETTE,

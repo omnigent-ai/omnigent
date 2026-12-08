@@ -426,9 +426,9 @@ export interface ServerInfo {
   space_sharing?: boolean;
   /** The server makes copies of spaces (``/v1/spaces/{id}/copy``); absent on older servers (off). */
   space_copy?: boolean;
-  /** Spaces can be shared as templates (``/v1/spaces/templates``); absent on older servers (off). */
+  /** The viewer's own templates and those shared with them, under New space (``/v1/spaces/templates``); absent on older servers (off). */
   space_templates?: boolean;
-  /** Share modes and template links (`/v1/spaces/templates/<id>`); absent on older servers. */
+  /** Template links (`/v1/spaces/templates/<id>`); off while space sharing is off. Absent on older servers. */
   space_template_links?: boolean;
   /** `sample_data` on template use; absent on older servers, which always copy the sample records. */
   space_template_sample_data?: boolean;
