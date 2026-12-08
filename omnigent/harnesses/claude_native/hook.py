@@ -22,6 +22,7 @@ from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_ID_LABEL_KEY,
     CLAUDE_FRAMEWORK_CONTEXT_FILE,
     CLAUDE_STARTUP_CONTEXT_FILE,
+    _offset_after_last_main_reply,
     approval_wait_marker_path,
     hold_approval_wait_marker,
     read_active_session_id,
@@ -232,7 +233,17 @@ def record_hook_payload(
     :returns: The hook's output for Claude (the SessionStart banner), or ``None``.
     """
     from omnigent.harnesses.claude_native.lifecycle import record_hook_lifecycle
+    from omnigent.native.input_completion import ARMED_MARKER
 
+    transcript_path = payload.get("transcript_path")
+    if payload.get("hook_event_name") == "Stop" and isinstance(transcript_path, str):
+        try:
+            (bridge_dir / ARMED_MARKER).stat()
+            anchor = _offset_after_last_main_reply(transcript_path)
+        except Exception:  # noqa: BLE001 - instrumentation must not affect Claude.
+            anchor = None
+        if anchor is not None:
+            payload["omnigent_completion_anchor"] = anchor
     record_hook_lifecycle(bridge_dir, payload, time.time(), env, diagnostics)
     if payload.get("hook_event_name") == "SessionEnd":
         # SessionEnd is diagnostic evidence, not a status or transcript change.

@@ -52,7 +52,8 @@ export function CardStatusProvider({
           {
             queryKey: factoryKeys.board(projectId),
             type: "active",
-            predicate: (query) => query.queryKey[9] !== "search",
+            predicate: (query) =>
+              query.queryKey[factoryKeys.boardView(projectId, null, {}).length] !== "search",
           },
           { cancelRefetch: false },
         );

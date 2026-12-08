@@ -11,7 +11,7 @@ import re
 import tarfile
 import time
 import uuid
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
@@ -3164,6 +3164,13 @@ def create_app(
     app.state.inbox_items_available = inbox_items_available
     app.state.inbox_items_enabled_for = inbox_items_enabled_for
     app.state.factory_enabled_for = factory_enabled_for
+    # The forwarded cap switch is read with no user, neither a named owner nor the current
+    # request's, so saving, enforcing and clearing a cap all get the same switch answer.
+    # Factory's own opt-in is still checked per owner. A failed read raises: requests are
+    # refused and a clear keeps the cap, since reading it as off would drop a saved cap.
+    app.state.factory_forwarded_caps_enabled = lambda: app.state.feature_flags.enabled_for(
+        Feature.FACTORY_FORWARDED_TURN_CAPS, None
+    )
     # Factory's stores open lazily, only once a gated path asks for them.
     app.state.factory = (
         FactoryRuntime(
@@ -5702,6 +5709,47 @@ def create_app(
         return conv is not None and await _host_offline(await _routing_host_id([conv])) is True
 
     set_relay_host_offline_probe(_relay_turn_held_for_host)
+
+    from omnigent.server.routes._sessions.orchestration import set_relay_input_terminal_hook
+
+    async def finish_forwarded_input(
+        session_id: str, event: Mapping[str, Any], store: ConversationStore, runner_id: str | None
+    ) -> None:
+        from omnigent.server.factory_turn_cap import enabled, terminal_input
+
+        if app.state.factory is None or not app.state.factory.may_be_enabled():
+            return
+        owner = runner_router.runner_owner(runner_id) if runner_router and runner_id else None
+        if enabled(app, owner):
+            from omnigent.server.routes._sessions.helpers import _resolve_harness
+            from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+
+            labels = await asyncio.to_thread(
+                store.get_labels, session_id, (FORWARDED_INPUT_CAP_LABEL,)
+            )
+            if FORWARDED_INPUT_CAP_LABEL not in labels:
+                return
+            conv = await asyncio.to_thread(store.get_conversation, session_id, label_keys=())
+            harness = await asyncio.to_thread(
+                _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+            )
+            native_end = event.get("type") in {
+                "input.native_turn_ended",
+                "input.native_turn_candidate",
+            }
+            # Native response completion acknowledges injection, not the real end.
+            if native_end and harness not in {"codex-native", "claude-native"}:
+                return
+            if not native_end and harness not in {
+                "omnigent",
+                "claude-sdk",
+                "codex",
+                "openai-agents",
+            }:
+                return
+            await terminal_input(app, store, session_id, event, owner)
+
+    set_relay_input_terminal_hook(finish_forwarded_input)
 
     async def _on_runner_disconnect(runner_id: str, connection: RunnerSession) -> None:
         """Schedule offline-marking for the turns *this* runner interrupted.

@@ -888,6 +888,8 @@ def _attachment_disposition(filename: str) -> str:
 # the bytes can be cached indefinitely. ``private`` keeps the response out of
 # shared caches, since the bytes are readable only by session members.
 FILE_CONTENT_CACHE_CONTROL = "private, max-age=31536000, immutable"
+# Replacement keeps a Factory file's URL, so the browser must revalidate.
+FACTORY_FILE_CONTENT_CACHE_CONTROL = "private, no-cache"
 
 
 def _file_content_etag(file_id: str) -> str:
@@ -8837,6 +8839,13 @@ def _build_new_item(
         payload schema for ``body.type``.
     """
     item_data = {"type": body.type, **body.data}
+    if isinstance(item_data.get("startup_options"), dict):
+        item_data["startup_options"] = {
+            key: value
+            for key, value in item_data["startup_options"].items()
+            if key != "factory_level_cap"
+        }
+
     if body.type == "terminal_command":
         # Direct events do not drain a web submission, regardless of producer claims.
         item_data["submission"] = {} if item_data.get("kind") == "input" else None
@@ -13738,6 +13747,7 @@ async def _load_model_options_from_host(
 
 
 __all__ = [
+    "FACTORY_FILE_CONTENT_CACHE_CONTROL",
     "FILE_CONTENT_CACHE_CONTROL",
     "SessionLiveness",
     "_HostLaunchAttempt",

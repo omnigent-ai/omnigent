@@ -81,21 +81,20 @@ def _source_level_cap(request: Request, source_session_id: str) -> int | None:
 
     :raises OmnigentError: ``FORBIDDEN`` for a cap that can't be read.
     """
-    from omnigent.factory.notifications import read_level_cap
-    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+    from omnigent.server.factory_turn_cap import effective_level_cap
 
     origin = getattr(request.state, "verified_agent_origin", None)
     source = None if origin is None else origin.source
     if source is None or source.id != source_session_id:
         raise OmnigentError("A verified source session is required", code=ErrorCode.FORBIDDEN)
-    written = source.labels.get(TURN_LEVEL_CAP_LABEL)
-    if written is None:
-        return None
     try:
-        return read_level_cap(written)
+        return effective_level_cap(
+            source.labels, forwarded=getattr(request.state, "factory_forwarded_cap_enabled", False)
+        )
     except OmnigentError as exc:
         raise OmnigentError(
-            "This session's level cap can't be read, so it can't work on the project",
+            "This session's level cap can't be read, so it can't work on the project. "
+            f"{exc.message}",
             code=ErrorCode.FORBIDDEN,
         ) from exc
 
@@ -176,6 +175,10 @@ async def require_project(
             raise OmnigentError(
                 "Only a person can do this, not an agent", code=ErrorCode.FORBIDDEN
             )
+        from omnigent.server.factory_turn_cap import enabled
+        from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+
+        request.state.factory_forwarded_cap_enabled = enabled(request.app, user_id)
         # An agent's request must name the session it came from, bound to its runner.
         source = (
             require_agent_origin(
@@ -186,6 +189,9 @@ async def require_project(
                 conversation_store=access.conversation_store,
                 permission_store=access.permission_store,
                 required=True,
+                extra_label_keys=(FORWARDED_INPUT_CAP_LABEL,)
+                if request.state.factory_forwarded_cap_enabled
+                else (),
             )
             if from_agent
             else None
@@ -193,14 +199,26 @@ async def require_project(
         level = caller.level
         level_cap = None if source is None else _source_level_cap(request, source)
         if level_cap is not None:
+            from omnigent.server.factory_turn_cap import REMEDY
+
+            origin = getattr(request.state, "verified_agent_origin", None)
+            forwarded = bool(
+                request.state.factory_forwarded_cap_enabled
+                and origin is not None
+                and origin.source is not None
+                and origin.source.labels.get(FORWARDED_INPUT_CAP_LABEL)
+            )
+            reason = f". {REMEDY}" if forwarded else ""
             # Routes intersect the authenticated account's level with the session cap.
             # Tools also account for the recorded turn actor; neither grants owner powers.
             if owner_only:
-                raise OmnigentError("Only the project owner can do this", code=ErrorCode.FORBIDDEN)
+                raise OmnigentError(
+                    f"Only the project owner can do this{reason}", code=ErrorCode.FORBIDDEN
+                )
             level = min(level, level_cap)
             if level < min_level:
                 raise OmnigentError(
-                    f"This needs {LEVEL_NAMES[min_level]} access to the project",
+                    f"This needs {LEVEL_NAMES[min_level]} access to the project{reason}",
                     code=ErrorCode.FORBIDDEN,
                 )
         return FactoryCaller(user_id, caller.project, level, source, level_cap=level_cap)

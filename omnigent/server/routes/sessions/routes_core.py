@@ -2094,6 +2094,26 @@ def register_core_routes(
         return await _finish_despite_cancellation(create, name="create-session")
 
     async def _create_validated_session(
+        request: Request, user_id: str | None, body: SessionCreateInput, **options: Any
+    ) -> SessionResponse:
+        """Create a session as :func:`_create_validated_session_inner` does.
+
+        A native continuation closes its source's queue to capped inputs while it is
+        created (see ``close_request_for_continuation``). Unless the create returns,
+        whether it was refused, failed or cancelled, the queue is reopened here.
+        """
+        from omnigent.server.factory_turn_cap import release_request_closure
+
+        created = False
+        try:
+            resp = await _create_validated_session_inner(request, user_id, body, **options)
+            created = True
+            return resp
+        finally:
+            if not created:
+                await release_request_closure(request, conversation_store)
+
+    async def _create_validated_session_inner(
         request: Request,
         user_id: str | None,
         body: SessionCreateInput,
