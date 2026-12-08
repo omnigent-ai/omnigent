@@ -39,7 +39,6 @@ class DeliveryClaim:
 
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
-EXPIRED_INPUT_RESPONSE_ID = "expired_input"
 STARTUP_LABEL = "omnigent.startup"
 MAX_PENDING_INPUTS = 100
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
@@ -670,14 +669,8 @@ class ConversationStore(ABC):
         """Compare-and-set delivery state; None discards a canceled, unsent input."""
         raise NotImplementedError
 
-    def record_automatic_expiry(
-        self, conversation_id: str, *, trigger: str, since: int, saved_input: bool = False
-    ) -> bool:
-        """Count an expiry, atomically retaining a saved input as a hidden retry receipt."""
-        raise NotImplementedError
-
     def replace_automatic_expiry(
-        self, conversation_id: str, *, expected: str, value: str | None
+        self, conversation_id: str, *, expected: str | None, value: str | None
     ) -> bool:
         """Compare and replace the private catch-up ledger without exposing it to clients."""
         raise NotImplementedError

@@ -683,16 +683,17 @@ class FactoryNotifications:
 
     async def _settle_digest(
         self, batch: NotificationBatch, state: int, singleton: TicketEvent | None
-    ) -> None:
+    ) -> bool:
         if singleton is None:
-            await asyncio.to_thread(self._runtime.tickets.settle_notification_batch, batch, state)
-        else:
-            await asyncio.to_thread(
-                self._runtime.tickets.set_notification_state,
-                singleton,
-                state,
-                expected=NOTIFICATION_SINGLETON_PENDING,
+            return await asyncio.to_thread(
+                self._runtime.tickets.settle_notification_batch, batch, state
             )
+        return await asyncio.to_thread(
+            self._runtime.tickets.set_notification_state,
+            singleton,
+            state,
+            expected=NOTIFICATION_SINGLETON_PENDING,
+        )
 
     async def _deliver_digest(
         self,
@@ -710,6 +711,7 @@ class FactoryNotifications:
         expired = self._clock() - batch.created_at >= NO_ROUTER_MAX_AGE_SECONDS
         own = singleton is not None and singleton.actor.session_id == batch.session_id
         if access is None or expired or own:
+            saved = True
             if expired:
                 # A saved automatic input keeps its normal queue lifecycle after expiry.
                 try:
@@ -723,9 +725,15 @@ class FactoryNotifications:
                     _logger.warning(
                         "Expired digest receipt unavailable (%d events)", len(batch.members)
                     )
-                    self._defer_batch(input_id)
-                    return True
-                if not saved and access is not None and not own:
+                _logger.warning(
+                    "Digest retry window expired (%d events, %d saved inputs)",
+                    len(batch.members),
+                    int(saved),
+                )
+            settled = await self._settle_digest(batch, NOTIFICATION_SKIPPED, singleton)
+            self._retry_at.pop(input_id, None)
+            if settled and expired and not saved and access is not None and not own:
+                try:
                     session = await asyncio.to_thread(
                         self._runtime.project_session, project, batch.session_id
                     )
@@ -733,25 +741,15 @@ class FactoryNotifications:
                     if session is not None and store is not None:
                         from omnigent.stores.automatic_updates import record_expired_automatic
 
-                        try:
-                            await asyncio.to_thread(
-                                record_expired_automatic,
-                                store,
-                                session.id,
-                                trigger=input_id,
-                                since=batch.created_at,
-                            )
-                        except Exception:
-                            _logger.exception("Unable to count an expired digest")
-                            self._defer_batch(input_id)
-                            return True
-                _logger.warning(
-                    "Digest retry window expired (%d events, %d saved inputs)",
-                    len(batch.members),
-                    int(saved),
-                )
-            await self._settle_digest(batch, NOTIFICATION_SKIPPED, singleton)
-            self._retry_at.pop(input_id, None)
+                        await asyncio.to_thread(
+                            record_expired_automatic,
+                            store,
+                            session.id,
+                            trigger=input_id,
+                            since=batch.created_at,
+                        )
+                except Exception:
+                    _logger.exception("Unable to count an expired digest")
             return False
         if self._clock() < self._retry_at.get(input_id, (0, 0.0))[1]:
             return True

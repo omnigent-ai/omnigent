@@ -158,20 +158,28 @@ async def _create(env: _Env, *, name: str = "startup-probe", **options: Any) -> 
 
 
 @pytest.mark.parametrize("restart_after_save", [False, True])
-async def test_expired_automatic_windows_keep_authored_inputs_and_queue_one_catch_up(
+@pytest.mark.parametrize("previous_failed", [False, True])
+async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catch_up(
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
     restart_after_save: bool,
+    previous_failed: bool,
     scheduled_run_context: ScheduledRunLogContext,
 ) -> None:
     # Real-store windows expose replay and ledger-loss bugs across a save/send crash.
     import time
 
     from sqlalchemy import event
+    from sqlalchemy.orm import Session
 
-    from omnigent.db.utils import get_or_create_engine
     from omnigent.server.host_registry import HostRegistry
     from omnigent.server.startup_inputs import automatic_kind
+    from omnigent.stores.automatic_updates import ExpiredAutomatic, parse_automatic_expiry
+
+    wide_ledger = ExpiredAutomatic(s=2**63 - 1, c=2**63 - 1, t="f" * 32, a=2**63 - 1, p="f" * 32)
+    assert len(wide_ledger.model_dump_json(by_alias=True)) == 151 < 256
+    wide_ledger.count = 10**124 - 1
+    assert len(wide_ledger.model_dump_json(by_alias=True)) == 256
 
     clock = [1_800_000_000]
     monkeypatch.setattr(time, "time", lambda: clock[0])
@@ -181,7 +189,12 @@ async def test_expired_automatic_windows_keep_authored_inputs_and_queue_one_catc
     app = FastAPI()
 
     async def save(
-        text: str, kind: str | None = None, *, origin: str | None = None, first: bool = False
+        text: str,
+        kind: str | None = None,
+        *,
+        origin: str | None = None,
+        first: bool = False,
+        stable_id: str | None = None,
     ):
         return await service.enqueue(
             session.id,
@@ -189,7 +202,7 @@ async def test_expired_automatic_windows_keep_authored_inputs_and_queue_one_catc
                 type="message",
                 data={
                     "role": "user",
-                    "stable_id": uuid4().hex,
+                    "stable_id": stable_id or uuid4().hex,
                     "origin": origin,
                     "content": [{"type": "input_text", "text": text}],
                 },
@@ -211,34 +224,37 @@ async def test_expired_automatic_windows_keep_authored_inputs_and_queue_one_catc
     clock[0] += 60
     with scheduled_run_scope(scheduled_run_context):
         authored.append(await save("Scheduled activity"))
-    await save("More ticket activity", "ticket_update")
+    for item in authored:
+        assert not await service._expire_automatic(session.id, item)
+    more = await save("More ticket activity", "ticket_update")
     clock[0] += 60
-    await save("Stuck tool activity", "stuck_tool_call")
-    clock[0] += 86400
-    await service._expire_stale(session.id)
+    stuck = await save("Stuck tool activity", "stuck_tool_call")
+    for item in (first, more, stuck):
+        assert await service._expire_automatic(session.id, item)
+        assert not await service._expire_automatic(session.id, item)
+        assert store.get_item(session.id, item.id) is None
     assert [item.id for item in store.list_pending_inputs(session.id)] == [
         item.id for item in authored
     ]
 
-    engine = get_or_create_engine(db_uri)
-
-    def lose_process(_connection, _cursor, statement, _parameters, _context, _many):
-        if statement.startswith("DELETE FROM conversation_labels"):
-            raise RuntimeError("Process stopped after saving catch-up")
+    def lose_process(_session):
+        raise RuntimeError("Process stopped after saving catch-up")
 
     if restart_after_save:
-        event.listen(engine, "before_cursor_execute", lose_process)
+        event.listen(Session, "after_commit", lose_process)
         try:
             with pytest.raises(RuntimeError, match="Process stopped after saving catch-up"):
                 await service._catch_up(app, session.id)
         finally:
-            event.remove(engine, "before_cursor_execute", lose_process)
+            event.remove(Session, "after_commit", lose_process)
         await service.shutdown()
         service = ManagedStartupInputs(store, HostRegistry())
         clock[0] += 3600
 
     try:
-        await service._catch_up(app, session.id)
+        await asyncio.gather(
+            service._catch_up(app, session.id), service._catch_up(app, session.id)
+        )
         await service._catch_up(app, session.id)
         pending = store.list_pending_inputs(session.id)
         [note] = [item for item in pending if automatic_kind(item) == "catch_up"]
@@ -247,35 +263,44 @@ async def test_expired_automatic_windows_keep_authored_inputs_and_queue_one_catc
         assert time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(first.created_at)) in text
         assert "source of truth" in text
         assert {item.id for item in authored} < {item.id for item in pending}
+        assert store.get_automatic_expiry(session.id) == note.id
+        assert parse_automatic_expiry(store.get_automatic_expiry(session.id)).count == 0
 
         clock[0] += 60
-        second = await save("A later ticket update", "ticket_update")
-        clock[0] += 86400
-        await service._expire_stale(session.id)
+        second = await save("A later ticket update", "ticket_update", stable_id=first.id)
+        assert await service._expire_automatic(session.id, second)
         await service._catch_up(app, session.id)
         assert len(store.list_pending_inputs(session.id)) == len(authored) + 1
         assert store.get_item(session.id, note.id) is not None
-        store.append(
-            session.id,
-            [
-                NewConversationItem(
-                    type="message",
-                    data=note.data,
-                    stable_id=note.id,
-                    replaces_pending_id=note.id,
-                    response_id="catch-up-receipt",
-                    status="completed",
-                )
-            ],
-        )
+        if previous_failed:
+            assert store.transition_pending_input(
+                session.id, note.id, expected="in_progress", status="failed"
+            )
+        else:
+            store.append(
+                session.id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        data=note.data,
+                        stable_id=note.id,
+                        replaces_pending_id=note.id,
+                        response_id="catch-up-receipt",
+                        status="completed",
+                    )
+                ],
+            )
         await service._catch_up(app, session.id)
         await service._catch_up(app, session.id)
         [later] = [
             item
             for item in store.list_pending_inputs(session.id)
-            if automatic_kind(item) == "catch_up"
+            if automatic_kind(item) == "catch_up" and item.status != "failed"
         ]
         assert later.id != note.id
+        assert store.get_automatic_expiry(session.id) == later.id
+        await service._catch_up(app, session.id)
+        assert parse_automatic_expiry(store.get_automatic_expiry(session.id)).count == 0
         text = later.data.model_dump()["content"][0]["text"]
         assert "1 automatic update " in text
         assert time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(second.created_at)) in text
@@ -377,7 +402,9 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
                 )
             )
     elif fault not in ("refused_scheduled_prompt", "unlisted_kind"):
-        store.record_automatic_expiry(session.id, trigger=uuid4().hex, since=human.created_at)
+        from omnigent.stores.automatic_updates import record_expired_automatic
+
+        record_expired_automatic(store, session.id, trigger=uuid4().hex, since=human.created_at)
         if fault == "full_queue":
             store.append(
                 session.id,

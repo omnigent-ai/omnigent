@@ -41,8 +41,9 @@ from omnigent.server.scheduled.telemetry import (
 )
 from omnigent.server.schemas import SessionEventInput, SessionStartupInput
 from omnigent.stores.automatic_updates import (
-    CatchUp,
-    ExpiredAutomatic,
+    EXPIRED_AUTOMATIC_LABEL,
+    parse_automatic_expiry,
+    record_expired_automatic,
 )
 from omnigent.stores.conversation_store import (
     MAX_PENDING_INPUTS,
@@ -83,7 +84,6 @@ _UNCONFIRMED_INPUT_NOTE = (
 # How many transcript items on each side of an undelivered input its snapshot names.
 # Not every item renders, so clients place the message next to the nearest one they show.
 _NEIGHBOR_ITEM_LIMIT = 20
-_AUTOMATIC_TTL_S = 720.0
 CATCH_UP = "catch_up"
 
 
@@ -95,7 +95,7 @@ def catch_up_message(*, since: int, count: int, now: float, on_board: bool) -> s
         f"Catch-up: this session couldn't receive messages for about {minutes} minute"
         f"{'' if minutes == 1 else 's'} (since {started}), so about {count} automatic update"
         f"{'' if count == 1 else 's'} (ticket digests, ticket updates or similar notices) "
-        "expired instead of being delivered. Messages people typed and messages from "
+        "were dropped instead of being delivered. Messages people typed and messages from "
         "other sessions were kept. "
         + (
             f"Re-read the board for tickets that changed since {started} before acting."
@@ -438,8 +438,8 @@ class ManagedStartupInputs:
         """Save *event* as the session's next input, to be delivered in order.
 
         :param automatic: What sends an input nobody typed, e.g. ``"ticket_update"``.
-            Set it only when what the input says is kept elsewhere: such an input that
-            can't be delivered is summarised instead of shown as undelivered.
+            Allowlisted automatic kinds are counted into a catch-up note;
+            other kinds fail visibly.
         """
         from omnigent.server.background_session_titles import background_session_titles_enabled
         from omnigent.server.routes._sessions.helpers import (
@@ -900,8 +900,13 @@ class ManagedStartupInputs:
                         if not self.drains_here(app, conv):
                             continue
                         await restore_pending_inputs(self.conversations, conv.id)
-                        if await self.has_undelivered(conv.id) or await asyncio.to_thread(
-                            self.conversations.get_automatic_expiry, conv.id
+                        if (
+                            await self.has_undelivered(conv.id)
+                            or parse_automatic_expiry(
+                                await asyncio.to_thread(
+                                    self.conversations.get_automatic_expiry, conv.id
+                                )
+                            ).count
                         ):
                             scan_busy |= await self.deliver_pending(app, conv.id, conv)
                     after = conversations[-1].id if len(conversations) == 32 else None
@@ -1331,105 +1336,109 @@ class ManagedStartupInputs:
 
     async def _housekeeping(self, app: Any, session_id: str) -> None:
         try:
-            await self._expire_stale(session_id)
             await self._catch_up(app, session_id)
         except Exception:
             _logger.exception("Unable to prepare catch-up for session %s", session_id)
 
     async def _expire_automatic(self, session_id: str, item: ConversationItem) -> bool:
-        """Count an unseen automatic input when its saved copy expires."""
+        """Count an allowlisted input only after winning its pre-submission drop."""
         if automatic_kind(item, session_id) not in EXPIRABLE_AUTOMATIC_KINDS:
             return False
-        expired = await asyncio.to_thread(
-            self.conversations.record_automatic_expiry,
+        dropped = await asyncio.to_thread(
+            self.conversations.transition_pending_input,
             session_id,
-            trigger=item.id,
-            since=item.created_at,
-            saved_input=True,
+            item.id,
+            expected="in_progress",
+            status=None,
         )
-        if expired:
+        if dropped:
             pending_inputs.resolve(session_id, pending_inputs.make_pending_id(session_id, item.id))
-        return expired
-
-    async def _expire_stale(self, session_id: str) -> None:
-        """Summarise queued automatic inputs, never a person's or another agent's message."""
-        before = time.time() - _AUTOMATIC_TTL_S
-        for item in await asyncio.to_thread(self.conversations.list_pending_inputs, session_id):
-            if item.status == "in_progress" and item.created_at < before:
-                await self._expire_automatic(session_id, item)
+            try:
+                await asyncio.to_thread(
+                    record_expired_automatic,
+                    self.conversations,
+                    session_id,
+                    trigger=item.id,
+                    since=item.created_at,
+                )
+            except Exception:
+                _logger.exception("Unable to count a dropped input for session %s", session_id)
+        return dropped
 
     async def _catch_up(self, app: Any, session_id: str) -> None:
-        """Freeze one expiry window so a restart reuses its note's identity and text."""
+        """Save a trigger-derived note and reset its count in one append transaction."""
         from omnigent.server.routes._auth_helpers import get_session_owner_id
 
         while True:
-            conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+            conv = await asyncio.to_thread(
+                self.conversations.get_conversation,
+                session_id,
+                label_keys=(STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL),
+            )
             if conv is None or conv.archived or _settled_startup(conv) is not None:
                 return
             raw = await asyncio.to_thread(self.conversations.get_automatic_expiry, session_id)
-            if not raw:
+            if raw is None:
                 return
-            ledger = ExpiredAutomatic.model_validate_json(raw)
-            if ledger.pending is not None:
-                break
-            items = await asyncio.to_thread(self.conversations.list_pending_inputs, session_id)
-            if any(automatic_kind(item) == CATCH_UP and item.status != "failed" for item in items):
+            ledger = parse_automatic_expiry(raw)
+            if not ledger.count:
                 return
-            ledger.pending = CatchUp(
-                **ledger.model_dump(by_alias=True, exclude={"pending"}), a=int(time.time())
-            )
-            ledger.since, ledger.count, ledger.trigger, ledger.last = 0, 0, "", ""
-            if await asyncio.to_thread(
-                self.conversations.replace_automatic_expiry,
-                session_id,
-                expected=raw,
-                value=ledger.model_dump_json(by_alias=True),
-            ):
-                break
-        window = ledger.pending
-        assert window is not None
-        input_id = uuid5(NAMESPACE_URL, f"catch-up:{session_id}:{window.trigger}").hex
-        existing = await asyncio.to_thread(self.conversations.get_item, session_id, input_id)
-        if existing is None:
+            if ledger.previous:
+                previous = await asyncio.to_thread(
+                    self.conversations.get_item, session_id, ledger.previous
+                )
+                if (
+                    previous is not None
+                    and previous.response_id == PENDING_INPUT_RESPONSE_ID
+                    and previous.status != "failed"
+                ):
+                    return
+            input_id = uuid5(NAMESPACE_URL, f"catch-up:{session_id}:{ledger.trigger}").hex
             text = catch_up_message(
-                since=window.since,
-                count=window.count,
-                now=window.at,
+                since=ledger.since,
+                count=ledger.count,
+                now=ledger.at,
                 on_board=conv.project_id is not None,
             )
             user_id = await asyncio.to_thread(
                 get_session_owner_id, session_id, getattr(app.state, "permission_store", None)
             )
-            await self.enqueue(
-                session_id,
-                SessionEventInput(
-                    type="message",
-                    data={
-                        "role": "user",
-                        "stable_id": input_id,
-                        "content": [{"type": "input_text", "text": f"[System: {text}]"}],
-                    },
-                ),
-                user_id=user_id,
-                headers=Headers(),
-                first=False,
-                automatic=CATCH_UP,
-            )
-        while True:
-            raw = await asyncio.to_thread(self.conversations.get_automatic_expiry, session_id)
-            if not raw:
-                return
-            current = ExpiredAutomatic.model_validate_json(raw)
-            if current.pending != window:
-                return
-            current.pending = None
-            if await asyncio.to_thread(
-                self.conversations.replace_automatic_expiry,
-                session_id,
-                expected=raw,
-                value=current.model_dump_json(by_alias=True) if current.count else None,
-            ):
-                return
+            try:
+                with scheduled_run_scope(None):
+                    await self.enqueue(
+                        session_id,
+                        SessionEventInput(
+                            type="message",
+                            data={
+                                "role": "user",
+                                "stable_id": input_id,
+                                "content": [{"type": "input_text", "text": f"[System: {text}]"}],
+                            },
+                        ),
+                        user_id=user_id,
+                        headers=Headers(),
+                        first=False,
+                        automatic=CATCH_UP,
+                        delivery_claim=DeliveryClaim(
+                            session_id, EXPIRED_AUTOMATIC_LABEL, raw, input_id
+                        ),
+                    )
+            except OmnigentError as exc:
+                if exc.code != ErrorCode.CONFLICT:
+                    raise
+                current = await asyncio.to_thread(
+                    self.conversations.get_automatic_expiry, session_id
+                )
+                if (
+                    current == input_id
+                    or await asyncio.to_thread(self.conversations.get_item, session_id, input_id)
+                    is not None
+                ):
+                    return
+                if current == raw:
+                    raise
+                continue
+            return
 
     async def _waits_out_session_move(self, session_id: str, exc: Exception) -> bool:
         """Whether *exc* refused delivery only while ``/clear`` moves the session.

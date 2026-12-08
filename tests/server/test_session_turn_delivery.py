@@ -474,13 +474,17 @@ async def test_a_drain_keeps_ownership_and_wakes_during_its_final_read(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("automatic", [None, "ticket_update"])
 @pytest.mark.parametrize("host_id", [None, "e" * 32], ids=["no-host", "reconnecting-host"])
-async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
+async def test_dropped_automatic_turn_gets_one_note_and_refused_notes_fail_visibly(
     db_uri: str,
     automatic: str | None,
     host_id: str | None,
     client_for: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    # Real delivery and stores distinguish a dropped original from its failed catch-up note.
+    from omnigent.server.startup_inputs import automatic_kind
+    from omnigent.stores.automatic_updates import parse_automatic_expiry
+
     app, client = client_for("factory")
     conversations = SqlAlchemyConversationStore(db_uri)
     agent = await create_test_agent(client)
@@ -511,8 +515,23 @@ async def test_an_undeliverable_automatic_turn_is_dropped_quietly(
         errors = [
             item for item in conversations.list_items(session.id).data if item.type == "error"
         ]
-        assert [item.status for item in left] == ([] if automatic else ["failed"])
-        assert len(errors) == (0 if automatic else 1)
+        assert [item.status for item in left] == ["failed"]
+        assert len(errors) == 1
+        if automatic:
+            assert conversations.get_item(session.id, "c" * 32) is None
+            [note] = left
+            assert automatic_kind(note) == "catch_up"
+            assert "about 1 automatic update " in note.data.model_dump()["content"][0]["text"]
+            assert (
+                parse_automatic_expiry(conversations.get_automatic_expiry(session.id)).count == 0
+            )
+            await inputs._housekeeping(app, session.id)
+            assert [item.id for item in conversations.list_pending_inputs(session.id)] == [note.id]
+            assert await deliver_turn(
+                app, inputs, session, "A person's instruction", user_id=None, stable_id="b" * 32
+            )
+            await _settled(inputs, session.id, sent)
+            assert conversations.get_item(session.id, "b" * 32).status == "failed"
         if automatic is None:
             snapshot = await client.get(f"/v1/sessions/{session.id}")
             assert snapshot.status_code == 200, snapshot.text

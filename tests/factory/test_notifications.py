@@ -2263,20 +2263,14 @@ async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
     def damaged_receipt(*_args):
         raise ValueError("private damaged receipt")
 
-    read_receipt = board.factory.notification_input_saved
     monkeypatch.setattr(board.factory, "notification_input_saved", damaged_receipt)
     replica = FactoryNotifications(
         board.factory, board.sent, clock=lambda: clock[0], batch_writes_enabled=lambda: True
     )
     await replica.run_pass()
-    assert board.states(project, old["id"], "created") == [ticket_store.NOTIFICATION_BATCH_PENDING]
+    assert board.states(project, old["id"], "created") == [NOTIFICATION_SKIPPED]
     assert board.states(project, new["id"], "created") == [NOTIFICATION_QUEUED]
     assert len(board.sent.turns) == 1 and new["id"] in board.sent.turns[0].text
-    monkeypatch.setattr(board.factory, "notification_input_saved", read_receipt)
-    clock[0] += notifications.RETRY_SECONDS
-    await replica.run_pass()
-    assert board.states(project, old["id"], "created") == [NOTIFICATION_SKIPPED]
-    assert len(board.sent.turns) == 1
 
     # Two members in the same window share the oldest member's expiry.
     clock[0] = (
@@ -2304,119 +2298,104 @@ async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("saved", [False, True])
-async def test_expired_digest_joins_saved_input_catch_up_without_queries_when_disabled(
-    board: _Board, monkeypatch: pytest.MonkeyPatch, saved: bool
+@pytest.mark.parametrize("mode", ["saved", "unsaved", "settlement_crash"])
+async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
+    board: _Board, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    # Real outbox reservations guard missing and double-counted catch-up after recovery.
+    # Two real batches expose aggregate-reset races and saved-input double counting.
     from fastapi import FastAPI
+    from sqlalchemy import event
+    from sqlalchemy.orm import Session
     from starlette.datastructures import Headers
 
     from omnigent.server.host_registry import HostRegistry
     from omnigent.server.schemas import SessionEventInput
-    from omnigent.server.startup_inputs import ManagedStartupInputs, automatic_kind, deliver_turn
-    from tests._helpers.statements import recorded_statements
+    from omnigent.server.startup_inputs import ManagedStartupInputs, automatic_kind
+    from omnigent.stores.automatic_updates import parse_automatic_expiry
 
     clock = [1_800_000_001]
     monkeypatch.setattr(time, "time", lambda: clock[0])
     monkeypatch.setattr(ticket_store, "now_epoch", lambda: clock[0])
     project = board.project()
     lead = board.lead(project)
-    first = tickets.create_ticket(board.factory, board.person(project), title="First update")
-    clock[0] += 1
-    second = tickets.create_ticket(board.factory, board.person(project), title="Second update")
-    events = [
-        board.factory.tickets.list_events(project.id, ticket["id"]).items[0]
-        for ticket in (first, second)
-    ]
-    for source in events:
+    batches = []
+    for title in ("First window", "Second batch"):
+        ticket = tickets.create_ticket(board.factory, board.person(project), title=title)
+        [source] = board.factory.tickets.list_events(project.id, ticket["id"]).items
         board.factory.tickets.set_notification_state(
             source, NOTIFICATION_DIGEST_PENDING, expected=NOTIFICATION_PENDING
         )
-    batch = board.factory.tickets.reserve_notification_batch(
-        events, session_id=lead, text=ticket_batch_turn(events)
-    )
-    assert batch is not None
+        batch = board.factory.tickets.reserve_notification_batch(
+            [source], session_id=lead, text=ticket_batch_turn([source])
+        )
+        assert batch is not None
+        batches.append(batch)
+        clock[0] += 1
     inputs = ManagedStartupInputs(board.conversations, HostRegistry())
     app = FastAPI()
-
-    async def save(text: str, stable_id: str, kind: str):
-        await inputs.enqueue(
+    original = None
+    if mode == "saved":
+        original = await inputs.enqueue(
             lead,
             SessionEventInput(
                 type="message",
                 data={
                     "role": "user",
-                    "stable_id": stable_id,
-                    "content": [{"type": "input_text", "text": text}],
+                    "stable_id": batches[1].input_id,
+                    "content": [{"type": "input_text", "text": batches[1].text}],
                 },
             ),
             user_id=OWNER,
             headers=Headers(),
             first=False,
-            automatic=kind,
+            automatic="ticket_update",
         )
+    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
+    worker = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
+    crashed = False
 
-    clock[0] = batch.created_at
-    if saved:
-        await save(batch.text, batch.input_id, "ticket_update")
-    clock[0] += 60
-    await save("Stuck tool activity", uuid.uuid4().hex, "stuck_tool_call")
-    clock[0] += 3600 if saved else notifications.NO_ROUTER_MAX_AGE_SECONDS
-    if saved:
-        await inputs._expire_stale(lead)
-        await inputs.shutdown()
-        inputs = ManagedStartupInputs(board.conversations, HostRegistry())
-        assert board.conversations.list_pending_inputs(lead) == []
-        assert board.conversations.list_items(lead).data == []
-        assert await inputs.snapshot(lead) == ([], [])
+    def lose_process(_session):
+        nonlocal crashed
+        crashed = True
+        raise RuntimeError("Process stopped between settlement and counting")
 
-    async def deliver(session, text, *, actor, stable_id, automatic):
-        return (
-            await deliver_turn(
-                app,
-                inputs,
-                session,
-                text,
-                user_id=actor.user_id,
-                stable_id=stable_id,
-                automatic=automatic,
-            )
-        ) is not None
-
-    worker = FactoryNotifications(
-        board.factory, deliver, clock=lambda: clock[0], batch_writes_enabled=lambda: True
-    )
-    board.flags = resolve_feature_flags({FEATURES_ENV_VAR: ""})
-    worker.start(turn_end_enabled=lambda: board.flags.enabled(Feature.FACTORY))
-    await worker.stop()
     try:
-        with recorded_statements(board.db_uri) as statements:
-            assert await worker.run_pass() is False
-        assert statements == []
-        board.flags = resolve_feature_flags({FEATURES_ENV_VAR: "factory"})
-        await worker.run_pass()
-        state = NOTIFICATION_QUEUED if saved else NOTIFICATION_SKIPPED
-        assert board.states(project, first["id"], "created") == [state]
-        assert board.states(project, second["id"], "created") == [state]
-        if saved:
-            assert board.conversations.list_pending_inputs(lead) == []
-            clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
-            await worker.run_pass()
-            assert board.conversations.list_pending_inputs(lead) == []
-        session = board.conversations.get_conversation(lead)
-        assert session is not None
-        assert board.conversations.get_automatic_expiry(lead) is not None
-        await inputs._expire_stale(lead)
-        await inputs._catch_up(app, lead)
-        await worker.run_pass()
+        assert not await worker._deliver_digest(project, batches[0], batches[0].input_id)
+        if mode == "settlement_crash":
+            event.listen(Session, "after_commit", lose_process)
+        try:
+            await worker._deliver_digest(project, batches[1], batches[1].input_id)
+        except RuntimeError as exc:
+            assert mode == "settlement_crash" and "Process stopped" in str(exc)
+        finally:
+            if mode == "settlement_crash":
+                event.remove(Session, "after_commit", lose_process)
+        assert crashed == (mode == "settlement_crash")
+        if original is not None:
+            assert (
+                parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 1
+            )
+            assert board.conversations.get_item(lead, original.id).status == "in_progress"
+            assert await inputs._expire_automatic(lead, original)
+            assert not await inputs._expire_automatic(lead, original)
         await inputs._catch_up(app, lead)
         [note] = board.conversations.list_pending_inputs(lead)
         assert automatic_kind(note) == "catch_up"
         text = note.data.model_dump()["content"][0]["text"]
-        assert "2 automatic updates" in text
-        assert time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(batch.created_at)) in text
+        count = 1 if mode == "settlement_crash" else 2
+        assert f"about {count} automatic update" in text
+        assert time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(batches[0].created_at)) in text
         assert "Re-read the board" in text
+        assert board.conversations.transition_pending_input(
+            lead, note.id, expected="in_progress", status="failed"
+        )
+        replica = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
+        await replica.run_pass()
+        await inputs._catch_up(app, lead)
+        assert [item.id for item in board.conversations.list_pending_inputs(lead)] == [note.id]
+        assert parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 0
+        for batch in batches:
+            assert board.states(project, batch.members[0][0], "created") == [NOTIFICATION_SKIPPED]
     finally:
         await inputs.shutdown()
 
