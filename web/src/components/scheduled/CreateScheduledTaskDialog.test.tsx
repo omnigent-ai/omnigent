@@ -5601,6 +5601,7 @@ describe("CreateScheduledTaskDialog trigger template", () => {
     } as ReturnType<typeof agentsHook.useAvailableAgents>);
     renderTrigger("jira", {
       scheduled_task_harness_settings: true,
+      scheduled_task_codex_reviewer_modes: true,
       session_create_permission_modes: true,
       scheduled_task_approval_skipping_modes: true,
     });
