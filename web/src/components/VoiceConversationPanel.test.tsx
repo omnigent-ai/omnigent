@@ -932,4 +932,73 @@ describe("VoiceConversationPanel", () => {
       "true",
     );
   });
+
+  it("dismisses pending confirmation cards when cancelling on a disconnected/expired session or when session becomes unavailable", async () => {
+    mocks.voiceSettings = {
+      ...DEFAULT_VOICE_PREFERENCES,
+      cloud_opt_in: true,
+      conversation_mode: "live",
+    };
+    await fetchVoiceCapabilities();
+    await fetchVoiceSettings();
+
+    render(
+      <VoiceConversationPanel
+        sessionId="sess_1"
+        sessionLabel="Test Session Greeting"
+        isAgentRunning={false}
+        onSendTurn={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    fireEvent.click(screen.getByTestId("voice-live-connect"));
+    await waitFor(() => expect(screen.getByTestId("voice-live-mute")).toBeInTheDocument());
+
+    const pendingReceipt = {
+      receipt_id: "rcpt_stale_1",
+      idempotency_key: "idem_stale_1",
+      voice_session_id: "vs_test",
+      target_session_id: "sess_1",
+      action: "submit_user_turn",
+      status: "pending_confirmation" as const,
+      instruction: "Summarize release status",
+      message_preview: "Summarize release status",
+      session_item_id: null,
+      summary: null,
+      created_at: 1,
+      updated_at: 1,
+    };
+
+    // Pending confirmation card appears
+    act(() => mocks.liveCallbacks?.onReceipt?.(pendingReceipt));
+    expect(screen.getByTestId("voice-receipt-confirm-rcpt_stale_1")).toBeInTheDocument();
+
+    // Even if the live session drops to disconnected and cancel returns 404 (expired on server),
+    // clicking Cancel dismisses the card cleanly instead of leaving it stuck.
+    act(() =>
+      mocks.liveCallbacks?.onConnectionState?.({
+        state: "disconnected",
+        sideband_connected: false,
+      }),
+    );
+    expect(screen.getByTestId("voice-live-connect")).toBeInTheDocument();
+    mocks.liveCancel.mockRejectedValueOnce(new VoiceLiveHttpError(404, "Voice session not found."));
+    fireEvent.click(screen.getByTestId("voice-receipt-cancel-rcpt_stale_1"));
+    await waitFor(() =>
+      expect(screen.queryByTestId("voice-receipt-confirm-rcpt_stale_1")).toBeNull(),
+    );
+
+    // And when a session transitions to unavailable, any pending confirmation card is auto-cleared.
+    const pendingReceipt2 = { ...pendingReceipt, receipt_id: "rcpt_stale_2" };
+    act(() => mocks.liveCallbacks?.onReceipt?.(pendingReceipt2));
+    expect(screen.getByTestId("voice-receipt-confirm-rcpt_stale_2")).toBeInTheDocument();
+    act(() =>
+      mocks.liveCallbacks?.onConnectionState?.({
+        state: "unavailable",
+        sideband_connected: false,
+      }),
+    );
+    expect(screen.queryByTestId("voice-receipt-confirm-rcpt_stale_2")).toBeNull();
+  });
 });
