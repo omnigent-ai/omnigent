@@ -1,13 +1,22 @@
+import { UNSAFE_NavigationContext } from "react-router-dom";
 import { isIOSShell } from "@/lib/nativeBridge";
 import { ApiError } from "@/lib/sessionsApi";
 import { FileViewer } from "@/shell/FileViewer";
 import { ProjectFileScopeContext, projectFileScopeId } from "./projectFileViewerScope";
 import { saveProjectFileDraft } from "./projectFileDrafts";
 import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
-import { useParams, useSearchParams, useRebasePath } from "@/lib/routing";
+import { useParams, useSearchParams, useRebasePath, useLocation } from "@/lib/routing";
 import { projectHomePath } from "./projectHomeNavigation";
 import { Maximize2Icon, Minimize2Icon, XIcon } from "lucide-react";
-import { useLayoutEffect, useEffect, useMemo, useState, useRef, useCallback } from "react";
+import {
+  useLayoutEffect,
+  useEffect,
+  useMemo,
+  useState,
+  useRef,
+  useCallback,
+  useContext,
+} from "react";
 import { useIsMutating, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import {
@@ -95,6 +104,125 @@ export function ProjectFileViewer(props: ProjectFileViewerProps) {
   return hosted === false ? <ProjectFileDialog {...props} /> : null;
 }
 
+/** Keep project content mounted until its existing unsaved-changes guard accepts navigation. */
+function useProjectFileRouteGuard(
+  leaveGuard: { current: (() => Promise<"leave" | "cancel">) | null },
+  writePending: boolean,
+) {
+  const context = useContext(UNSAFE_NavigationContext);
+  const location = useLocation();
+  const current = useRef({ leaveGuard, writePending });
+  current.current = { leaveGuard, writePending };
+  const accepted = useRef({ url: window.location.href, state: window.history.state });
+  useLayoutEffect(() => {
+    accepted.current = { url: window.location.href, state: window.history.state };
+  }, [location]);
+
+  useLayoutEffect(() => {
+    if (!context) return;
+    const navigator = context.navigator;
+    const originalPush = navigator.push;
+    const originalReplace = navigator.replace;
+    const originalGo = navigator.go;
+    let disposed = false;
+    let replaying: number | null = null;
+    interface Attempt {
+      apply: () => void;
+      restoring: boolean;
+      asked: boolean;
+      allowed?: boolean;
+    }
+    let attempt: Attempt | null = null;
+    const check = async () =>
+      !current.current.writePending &&
+      (!current.current.leaveGuard.current ||
+        (await current.current.leaveGuard.current()) === "leave");
+    const finish = (request: Attempt) => {
+      if (disposed || attempt !== request || request.restoring || request.allowed === undefined)
+        return;
+      attempt = null;
+      if (request.allowed) request.apply();
+    };
+    const ask = (request: Attempt) => {
+      if (request.asked) {
+        finish(request);
+        return;
+      }
+      request.asked = true;
+      void check().then((allowed) => {
+        request.allowed = allowed;
+        finish(request);
+      });
+    };
+    const run = (apply: () => void) => {
+      if (attempt || disposed) return;
+      if (!current.current.leaveGuard.current && !current.current.writePending) {
+        apply();
+        return;
+      }
+      attempt = { apply, restoring: false, asked: false };
+      ask(attempt);
+    };
+    const push: typeof navigator.push = (...args) => run(() => originalPush.apply(navigator, args));
+    const replace: typeof navigator.replace = (...args) =>
+      run(() => originalReplace.apply(navigator, args));
+    const go: typeof navigator.go = (...args) => run(() => originalGo.apply(navigator, args));
+    navigator.push = push;
+    navigator.replace = replace;
+    navigator.go = go;
+
+    const onPop = (event: PopStateEvent) => {
+      const index = window.history.state?.idx;
+      if (replaying !== null && index === replaying) {
+        replaying = null;
+        return;
+      }
+      if (!attempt && !current.current.leaveGuard.current && !current.current.writePending) return;
+      event.stopImmediatePropagation();
+      const previous = accepted.current;
+      const indexed = typeof index === "number" && typeof previous.state?.idx === "number";
+      if (!attempt) {
+        const destination = new URL(window.location.href);
+        const state = event.state?.usr;
+        const apply = indexed
+          ? () => {
+              replaying = index;
+              window.history.go(index - previous.state.idx);
+            }
+          : () =>
+              originalReplace.call(
+                navigator,
+                {
+                  pathname: destination.pathname,
+                  search: destination.search,
+                  hash: destination.hash,
+                },
+                state,
+              );
+        attempt = { apply, restoring: true, asked: false };
+      }
+      // Every extra Back while a question is open returns to the same accepted entry.
+      // A decision waits for that restoration before replaying its original destination.
+      if (indexed && index !== previous.state.idx) {
+        attempt.restoring = true;
+        window.history.go(previous.state.idx - index);
+      } else {
+        if (!indexed) window.history.pushState(previous.state, "", previous.url);
+        attempt.restoring = false;
+        ask(attempt);
+      }
+    };
+    window.addEventListener("popstate", onPop, true);
+    return () => {
+      disposed = true;
+      window.removeEventListener("popstate", onPop, true);
+      if (navigator.push === push) navigator.push = originalPush;
+      if (navigator.replace === replace) navigator.replace = originalReplace;
+      if (navigator.go === go) navigator.go = originalGo;
+    };
+  }, [context]);
+}
+
 function ProjectFileDialog({
   projectId,
   fileId,
@@ -156,6 +284,7 @@ function ProjectFileDialog({
       mutationKey: [...factoryKeys.file(projectId, fileId), "write"],
       exact: true,
     }) > 0;
+  useProjectFileRouteGuard(leaveGuard, writePending);
   useEffect(() => {
     if (!navigationGuard) return;
     navigationGuard.current = async () =>
@@ -366,6 +495,19 @@ function ProjectDocumentBody({
   link.searchParams.set("artifact", file.id);
   if (file.ticket_id) link.searchParams.set("ticket", file.ticket_id);
   const mime = mimeEssence(file.content_type);
+  // Project uploads are inert unless their served MIME explicitly supports a preview.
+  const textExtension: Record<string, string> = {
+    "text/markdown": "md",
+    "text/x-markdown": "md",
+    "text/csv": "csv",
+    "text/tab-separated-values": "tsv",
+    "application/json": "json",
+    "application/xml": "xml",
+  };
+  const renderPath =
+    mime.startsWith("text/") || mime === "application/json" || mime === "application/xml"
+      ? `${file.id}.${textExtension[mime] ?? "txt"}`
+      : file.filename;
   const supported =
     (mime.startsWith("text/") && mime !== "text/html") ||
     ["application/json", "application/xml", "application/pdf"].includes(mime) ||
@@ -391,7 +533,7 @@ function ProjectDocumentBody({
         syncUrl={false}
         agentId={null}
         conversationId={projectFileScopeId(projectId, file.id)}
-        path={file.filename}
+        path={renderPath}
         title={file.title || file.filename}
         labelledActions
         fileLink={link.toString()}

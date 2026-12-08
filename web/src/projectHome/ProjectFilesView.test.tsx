@@ -4,9 +4,9 @@ import type { Editor } from "@tiptap/core";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { MemoryRouter } from "react-router-dom";
+import { BrowserRouter, MemoryRouter, Routes, Route, useNavigate } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { useEffect } from "react";
+import { useEffect, useLayoutEffect } from "react";
 import type * as IdentityModule from "@/lib/identity";
 import type * as FileContentModule from "@/hooks/useFileContent";
 import { fetchFileContent, downloadApiFile } from "@/hooks/useFileContent";
@@ -1008,140 +1008,262 @@ describe("Factory files", () => {
     expect(screen.queryByRole("link", { name: "Ticket" })).toBeNull();
   });
 
-  it("keeps a newly selected range while the previous comment post finishes", async () => {
-    let finish!: (response: Response) => void;
-    const pending = new Promise<Response>((resolve) => {
-      finish = resolve;
-    });
-    let saved: typeof comment | null = null;
-    let documentText = "Release checklist before publishing";
-    serve((path, init) => {
-      if (path === `${base}/files/file`)
-        return json({ ...file, filename: "notes.md", content_type: "text/markdown" });
-      if (path.endsWith("/content"))
-        return new Response(documentText, { headers: { "Content-Type": "text/markdown" } });
-      if (!path.endsWith("/comments")) return undefined;
-      return init?.method === "POST" ? pending : json(page(saved ? [saved] : []));
-    });
-    const client = show(
-      <ProjectFileViewer
-        projectId="project"
-        fileId="file"
-        level={LEVEL_EDIT}
-        onClose={() => {}}
-        onDeleted={() => {}}
-      />,
-    );
-    const text = await screen.findByText("Release checklist before publishing");
-    const selectRange = (start: number, end: number) => {
-      const range = document.createRange();
-      const walker = document.createTreeWalker(text, NodeFilter.SHOW_TEXT);
-      const nodes: Text[] = [];
-      while (walker.nextNode()) nodes.push(walker.currentNode as Text);
-      const at = (offset: number): [Text, number] => {
-        let remaining = offset;
-        for (const node of nodes) {
-          if (remaining <= node.length) return [node, remaining];
-          remaining -= node.length;
-        }
-        throw new Error("Selection exceeds displayed text");
+  it.each([false, true, "panel"] as const)(
+    "keeps a newly selected range while the previous comment post finishes (reopen=%s)",
+    async (reopen) => {
+      let finish!: (response: Response) => void;
+      const pending = new Promise<Response>((resolve) => {
+        finish = resolve;
+      });
+      let saved: typeof comment | null = null;
+      let documentText = "Release checklist before publishing";
+      serve((path, init) => {
+        if (path === `${base}/files/file`)
+          return json({ ...file, filename: "notes.md", content_type: "text/markdown" });
+        if (path.endsWith("/content"))
+          return new Response(documentText, { headers: { "Content-Type": "text/markdown" } });
+        if (!path.endsWith("/comments")) return undefined;
+        return init?.method === "POST" ? pending : json(page(saved ? [saved] : []));
+      });
+      const client = show(
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={LEVEL_EDIT}
+          onClose={() => {}}
+          onDeleted={() => {}}
+        />,
+      );
+      let text = await screen.findByText("Release checklist before publishing");
+      const selectRange = (start: number, end: number) => {
+        const range = document.createRange();
+        const walker = document.createTreeWalker(text, NodeFilter.SHOW_TEXT);
+        const nodes: Text[] = [];
+        while (walker.nextNode()) nodes.push(walker.currentNode as Text);
+        const at = (offset: number): [Text, number] => {
+          let remaining = offset;
+          for (const node of nodes) {
+            if (remaining <= node.length) return [node, remaining];
+            remaining -= node.length;
+          }
+          throw new Error("Selection exceeds displayed text");
+        };
+        range.setStart(...at(start));
+        range.setEnd(...at(end));
+        range.getBoundingClientRect = () => new DOMRect(0, 0, 50, 20);
+        window.getSelection()!.removeAllRanges();
+        window.getSelection()!.addRange(range);
+        const editor = (text.closest(".tiptap") as HTMLElement & { editor: Editor }).editor;
+        act(() => {
+          editor.commands.setTextSelection({ from: start + 1, to: end + 1 });
+        });
+        const native = window.getSelection()!.getRangeAt(0);
+        native.getBoundingClientRect = () => new DOMRect(0, 0, 50, 20);
+        act(() => {
+          editor.emit("selectionUpdate", { editor, transaction: editor.state.tr });
+        });
+        const add = screen.getByRole("button", { name: "Add comment" });
+        expect(add.closest("[data-project-file-selection-actions]")).not.toBeNull();
+        expect(screen.getByRole("dialog")).toContainElement(add);
+        fireEvent.mouseDown(add);
       };
-      range.setStart(...at(start));
-      range.setEnd(...at(end));
-      range.getBoundingClientRect = () => new DOMRect(0, 0, 50, 20);
+      selectRange(0, 2);
+      fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "First" } });
+      fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+      if (reopen === "panel") {
+        fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+        saved = { ...comment, body: "First", start_index: 0, end_index: 2, anchor_content: "Re" };
+        await act(async () => {
+          finish(json(saved));
+        });
+        fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+        expect(screen.getByLabelText("File comment")).toHaveValue("");
+        selectRange(3, 6);
+        expect(screen.getByLabelText("File comment")).toHaveValue("");
+        return;
+      }
+      if (reopen === true) {
+        cleanup();
+        show(
+          <ProjectFileViewer
+            projectId="project"
+            fileId="file"
+            level={LEVEL_EDIT}
+            onClose={() => {}}
+            onDeleted={() => {}}
+          />,
+          client,
+        );
+        text = await screen.findByText("Release checklist before publishing");
+        expect(screen.getByLabelText("File comment")).toHaveValue("First");
+      }
+      selectRange(3, 6);
+      fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "Second" } });
+      saved = { ...comment, body: "First", start_index: 0, end_index: 2, anchor_content: "Re" };
+      finish(json(saved));
+      expect(await screen.findByText("First")).toBeInTheDocument();
+      await waitFor(() => expect(screen.getByLabelText("File comment")).toHaveValue("Second"));
+      expect(screen.getByText(/Comment on selected range \(3–6\)/)).toBeInTheDocument();
       window.getSelection()!.removeAllRanges();
-      window.getSelection()!.addRange(range);
-      const editor = (text.closest(".tiptap") as HTMLElement & { editor: Editor }).editor;
-      act(() => {
-        editor.commands.setTextSelection({ from: start + 1, to: end + 1 });
+      cleanup();
+      show(
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={LEVEL_EDIT}
+          onClose={() => {}}
+          onDeleted={() => {}}
+        />,
+        client,
+      );
+      expect(await screen.findByText("First")).toBeInTheDocument();
+      expect(screen.getByLabelText("File comment")).toHaveValue("Second");
+      expect(screen.getByText(/Comment on selected range \(3–6\)/)).toBeInTheDocument();
+      documentText = "A new introduction. Release checklist before publishing";
+      cleanup();
+      const refreshed = show(
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={LEVEL_EDIT}
+          onClose={() => {}}
+          onDeleted={() => {}}
+        />,
+      );
+      expect(await screen.findByText(/Draft is unanchored/)).toBeInTheDocument();
+      expect(screen.getByLabelText("File comment")).toHaveValue("Second");
+      expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
+      const postsBefore = vi
+        .mocked(authenticatedFetch)
+        .mock.calls.filter(([, init]) => init?.method === "POST").length;
+      fireEvent.submit(screen.getByLabelText("File comment").closest("form")!);
+      expect(
+        vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "POST"),
+      ).toHaveLength(postsBefore);
+      documentText = "Release checklist before publishing";
+      await refreshed.invalidateQueries({
+        queryKey: [...factoryKeys.file("project", "file"), "content"],
       });
-      const native = window.getSelection()!.getRangeAt(0);
-      native.getBoundingClientRect = () => new DOMRect(0, 0, 50, 20);
-      act(() => {
-        editor.emit("selectionUpdate", { editor, transaction: editor.state.tr });
-      });
-      const add = screen.getByRole("button", { name: "Add comment" });
-      expect(add.closest("[data-project-file-selection-actions]")).not.toBeNull();
-      expect(screen.getByRole("dialog")).toContainElement(add);
-      fireEvent.mouseDown(add);
-    };
-    selectRange(0, 2);
-    fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "First" } });
-    fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
-    selectRange(3, 6);
-    fireEvent.change(screen.getByLabelText("File comment"), { target: { value: "Second" } });
-    saved = { ...comment, body: "First", start_index: 0, end_index: 2, anchor_content: "Re" };
-    finish(json(saved));
-    expect(await screen.findByText("First")).toBeInTheDocument();
-    await waitFor(() => expect(screen.getByLabelText("File comment")).toHaveValue("Second"));
-    expect(screen.getByText(/Comment on selected range \(3–6\)/)).toBeInTheDocument();
-    window.getSelection()!.removeAllRanges();
-    cleanup();
-    show(
-      <ProjectFileViewer
-        projectId="project"
-        fileId="file"
-        level={LEVEL_EDIT}
-        onClose={() => {}}
-        onDeleted={() => {}}
-      />,
-      client,
-    );
-    expect(await screen.findByText("First")).toBeInTheDocument();
-    expect(screen.getByLabelText("File comment")).toHaveValue("Second");
-    expect(screen.getByText(/Comment on selected range \(3–6\)/)).toBeInTheDocument();
-    documentText = "A new introduction. Release checklist before publishing";
-    cleanup();
-    const refreshed = show(
-      <ProjectFileViewer
-        projectId="project"
-        fileId="file"
-        level={LEVEL_EDIT}
-        onClose={() => {}}
-        onDeleted={() => {}}
-      />,
-    );
-    expect(await screen.findByText(/Draft is unanchored/)).toBeInTheDocument();
-    expect(screen.getByLabelText("File comment")).toHaveValue("Second");
-    expect(screen.getByRole("button", { name: "Post comment" })).toBeDisabled();
-    const postsBefore = vi
-      .mocked(authenticatedFetch)
-      .mock.calls.filter(([, init]) => init?.method === "POST").length;
-    fireEvent.submit(screen.getByLabelText("File comment").closest("form")!);
-    expect(
-      vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "POST"),
-    ).toHaveLength(postsBefore);
-    documentText = "Release checklist before publishing";
-    await refreshed.invalidateQueries({
-      queryKey: [...factoryKeys.file("project", "file"), "content"],
-    });
-    await waitFor(() => expect(screen.queryByText(/Draft is unanchored/)).toBeNull());
-    expect(screen.getByText(/Comment on selected range \(3–6\)/)).toBeInTheDocument();
-    fireEvent.click(screen.getByText("First"));
-    expect(screen.getByText(/Comment on selected range \(0–2\)/)).toBeInTheDocument();
-  });
+      await waitFor(() => expect(screen.queryByText(/Draft is unanchored/)).toBeNull());
+      expect(screen.getByText(/Comment on selected range \(3–6\)/)).toBeInTheDocument();
+      fireEvent.click(screen.getByText("First"));
+      expect(screen.getByText(/Comment on selected range \(0–2\)/)).toBeInTheDocument();
+    },
+  );
 
-  it("keeps a new-comment draft when the server refuses the write", async () => {
-    serve((path, init) =>
-      path.endsWith("/comments") && init?.method === "POST"
-        ? json({ error: { code: "forbidden", message: "Comment refused" } }, 403)
-        : undefined,
-    );
-    show(
-      <ProjectFileViewer
-        projectId="project"
-        fileId="file"
-        level={LEVEL_EDIT}
-        onClose={() => {}}
-        onDeleted={() => {}}
-      />,
-    );
-    const draft = await screen.findByLabelText("File comment");
-    fireEvent.change(draft, { target: { value: "Keep this draft" } });
-    fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
-    expect(await screen.findByRole("alert")).toHaveTextContent("Comment refused");
-    expect(draft).toHaveValue("Keep this draft");
-  });
+  it.each(["comment", "content-push", "content-back"])(
+    "keeps a new-comment draft when the server refuses the write (%s)",
+    async (surface) => {
+      if (surface !== "comment") {
+        serve((path, init) => {
+          if (path === `${base}/files/file`)
+            return json({ ...file, filename: "notes.md", content_type: "text/markdown" });
+          if (path.endsWith("/content"))
+            return new Response("# Notes\n\nServer text.\n", {
+              headers: { "Content-Type": "text/markdown" },
+            });
+          if (path === `${base}/files` && init?.method === "POST")
+            return json({ error: { code: "forbidden", message: "Content refused" } }, 403);
+          return undefined;
+        });
+        window.history.replaceState({ idx: 0 }, "", "/earlier");
+        window.history.pushState({ idx: 1 }, "", "/elsewhere");
+        window.history.pushState({ idx: 2 }, "", "/project");
+        let observedPops = 0;
+        function HistoryObserver() {
+          useLayoutEffect(() => {
+            const observe = () => {
+              observedPops += 1;
+            };
+            window.addEventListener("popstate", observe, true);
+            return () => window.removeEventListener("popstate", observe, true);
+          }, []);
+          return null;
+        }
+        let navigate!: ReturnType<typeof useNavigate>;
+        function ProjectRoute() {
+          navigate = useNavigate();
+          return (
+            <ProjectFileViewer
+              projectId="project"
+              fileId="file"
+              level={LEVEL_EDIT}
+              onClose={() => {}}
+              onDeleted={() => {}}
+            />
+          );
+        }
+        const client = new QueryClient({
+          defaultOptions: { queries: { retry: false }, mutations: { retry: false } },
+        });
+        render(
+          <QueryClientProvider client={client}>
+            <BrowserRouter>
+              <HistoryObserver />
+              <SidebarDataProvider identityReady={false}>
+                <Routes>
+                  <Route path="/project" element={<ProjectRoute />} />
+                  <Route path="/elsewhere" element={<p>Other route</p>} />
+                </Routes>
+              </SidebarDataProvider>
+            </BrowserRouter>
+          </QueryClientProvider>,
+        );
+        const text = await screen.findByText("Server text.");
+        const editor = (text.closest(".tiptap") as HTMLElement & { editor: Editor }).editor;
+        act(() => {
+          editor.commands.focus("end", { scrollIntoView: false });
+        });
+        await waitFor(() => expect(editor.isFocused).toBe(true));
+        act(() => {
+          editor.commands.insertContent(" Retain my refused edit.");
+        });
+        await screen.findByText("Retry");
+        const leave = () =>
+          surface === "content-back" ? window.history.back() : act(() => navigate("/elsewhere"));
+        leave();
+        expect(await screen.findByRole("heading", { name: "Unsaved changes" })).toBeInTheDocument();
+        if (surface === "content-back") {
+          const previousPops = observedPops;
+          window.history.back();
+          await waitFor(() => {
+            expect(observedPops).toBeGreaterThan(previousPops);
+            expect(window.location.pathname).toBe("/project");
+          });
+        }
+        fireEvent.click(screen.getByRole("button", { name: "Keep editing" }));
+        expect(screen.queryByText("Other route")).toBeNull();
+        expect(screen.getByText(/Retain my refused edit/)).toBeInTheDocument();
+        await waitFor(() =>
+          expect(screen.queryByRole("heading", { name: "Unsaved changes" })).toBeNull(),
+        );
+        leave();
+        fireEvent.click(await screen.findByRole("button", { name: "Discard changes" }));
+        expect(await screen.findByText("Other route")).toBeInTheDocument();
+        window.history.replaceState({}, "", "/");
+        return;
+      }
+      serve((path, init) =>
+        path.endsWith("/comments") && init?.method === "POST"
+          ? json({ error: { code: "forbidden", message: "Comment refused" } }, 403)
+          : undefined,
+      );
+      show(
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={LEVEL_EDIT}
+          onClose={() => {}}
+          onDeleted={() => {}}
+        />,
+      );
+      const draft = await screen.findByLabelText("File comment");
+      fireEvent.change(draft, { target: { value: "Keep this draft" } });
+      fireEvent.click(screen.getByRole("button", { name: "Post comment" }));
+      expect(await screen.findByRole("alert")).toHaveTextContent("Comment refused");
+      expect(draft).toHaveValue("Keep this draft");
+    },
+  );
 
   it("blocks a text selection that is too long to quote", async () => {
     const content = "x".repeat(2_001);
@@ -1365,19 +1487,28 @@ describe("Factory files", () => {
   );
 
   // A lossy decode followed by autosave silently destroys non-UTF-8 uploads.
-  it.each(["utf8", "bom", "invalid"] as const)(
-    "renders authorized text safely and preserves its encoding (%s)",
-    async (encoding) => {
+  it.each([
+    ["utf8", "notes.txt"],
+    ["bom", "notes.txt"],
+    ["invalid", "notes.txt"],
+    ["utf8", "page.html"],
+  ] as const)(
+    "renders authorized text safely and preserves its encoding (%s, %s)",
+    async (encoding, filename) => {
+      const payload =
+        filename === "page.html"
+          ? "<strong>Literal project text</strong>"
+          : "<script>unsafe()</script>";
       const original =
         encoding === "invalid"
           ? new Uint8Array([0x63, 0x61, 0x66, 0xe9])
-          : new TextEncoder().encode(
-              (encoding === "bom" ? "\ufeff" : "") + "<script>unsafe()</script>",
-            );
+          : new TextEncoder().encode((encoding === "bom" ? "\ufeff" : "") + payload);
       serve((path) =>
-        path.endsWith("/content")
-          ? new Response(original, { headers: { "Content-Type": "text/plain" } })
-          : undefined,
+        path === `${base}/files/file`
+          ? json({ ...file, filename })
+          : path.endsWith("/content")
+            ? new Response(original, { headers: { "Content-Type": "text/plain" } })
+            : undefined,
       );
       const client = show(
         <ProjectFileViewer
@@ -1398,7 +1529,7 @@ describe("Factory files", () => {
         });
         expect(screen.getByRole("menuitem", { name: "Source" })).toBeInTheDocument();
         expect(screen.queryByRole("menuitem", { name: "Edit" })).toBeNull();
-      } else expect(await screen.findByText("<script>unsafe()</script>")).toBeInTheDocument();
+      } else expect(await screen.findByText(payload)).toBeInTheDocument();
       const cached = client.getQueryData<FileContentModule.FileContentResponse>([
         ...factoryKeys.file("project", "file"),
         "content",
@@ -1414,12 +1545,11 @@ describe("Factory files", () => {
       for (const data of [cached, fresh]) {
         expect(data.encoding).toBe(encoding === "invalid" ? "base64" : "utf-8");
         if (encoding !== "invalid")
-          expect(data.content).toBe(
-            (encoding === "bom" ? "\ufeff" : "") + "<script>unsafe()</script>",
-          );
+          expect(data.content).toBe((encoding === "bom" ? "\ufeff" : "") + payload);
       }
       if (rawBytes) for (const bytes of rawBytes) expect(bytes).toEqual(original);
       expect(document.querySelector("script")).toBeNull();
+      expect(document.querySelector("iframe[srcdoc]")).toBeNull();
       if (encoding !== "invalid") expect(screen.queryByLabelText("File comment")).toBeNull();
     },
   );
@@ -1534,16 +1664,27 @@ describe("Factory files", () => {
     },
   );
 
-  it.each([{ viewerId: null, createdBy: null }])(
+  it.each([
+    { viewerId: null, createdBy: null, concurrent: false },
+    { viewerId: "owner@example.test", createdBy: "owner@example.test", concurrent: true },
+    { viewerId: "owner@example.test", createdBy: "owner@example.test", concurrent: "reopen" },
+  ])(
     "keeps newly posted comments visible beyond loaded pages through edit, resolve and deletion: %j",
-    async ({ viewerId, createdBy }) => {
+    async ({ viewerId, createdBy, concurrent }) => {
       vi.mocked(getCurrentUserId).mockReturnValue(viewerId);
       let saved = { ...comment, id: "new-comment", body: "Fresh comment", created_by: createdBy };
       let finishEdit: (() => void) | undefined;
       let delayEdit = true;
+      let otherLoaded = false;
+      const other = {
+        ...comment,
+        id: "other-comment",
+        body: "Other comment",
+        created_by: createdBy,
+      };
       serve(async (path, init) => {
         if (path.endsWith("/comments"))
-          return json(init?.method === "POST" ? saved : page([], "later"));
+          return json(init?.method === "POST" ? saved : page(otherLoaded ? [other] : [], "later"));
         if (path.endsWith("/comments/new-comment")) {
           if (init?.method === "PATCH") {
             const changes = JSON.parse(init.body as string);
@@ -1584,6 +1725,39 @@ describe("Factory files", () => {
       });
       fireEvent.click(screen.getByRole("button", { name: "Save comment" }));
       await waitFor(() => expect(finishEdit).toBeTypeOf("function"));
+      if (concurrent === "reopen") {
+        fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+        fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+        fireEvent.change(screen.getByLabelText("Edit file comment"), {
+          target: { value: "Keep reopened edit" },
+        });
+        await act(async () => {
+          finishEdit!();
+        });
+        fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+        fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+        expect(screen.getByLabelText("Edit file comment")).toHaveValue("Keep reopened edit");
+        return;
+      }
+      if (concurrent) {
+        otherLoaded = true;
+        await client.invalidateQueries({
+          queryKey: [...factoryKeys.file("project", "file"), "comments"],
+        });
+        const otherCard = (await screen.findByText("Other comment")).closest(".rounded-lg")!;
+        fireEvent.click(
+          within(otherCard as HTMLElement).getByRole("button", { name: "Edit comment" }),
+        );
+        fireEvent.change(within(otherCard as HTMLElement).getByLabelText("Edit file comment"), {
+          target: { value: "Keep the other draft" },
+        });
+        finishEdit!();
+        await waitFor(() => expect(screen.getByText("Edited comment")).toBeInTheDocument());
+        fireEvent.click(screen.getByRole("button", { name: "Hide comments" }));
+        fireEvent.click(screen.getByRole("button", { name: "Show comments" }));
+        expect(screen.getByLabelText("Edit file comment")).toHaveValue("Keep the other draft");
+        return;
+      }
       fireEvent.change(screen.getByLabelText("Edit file comment"), {
         target: { value: "Newer comment draft" },
       });

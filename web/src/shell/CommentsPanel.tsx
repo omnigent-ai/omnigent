@@ -151,6 +151,12 @@ export function CommentsPanel({
   const activeAnchor = activeSelection?.anchor_content;
   // Counts selections, so a save that finishes after the viewer moved on leaves the new text.
   const selectionGeneration = useRef(0);
+  useEffect(
+    () => () => {
+      selectionGeneration.current += 1;
+    },
+    [],
+  );
   // While a save is in flight the draft is read-only, so its completion can't erase newer text.
   const [saving, setSaving] = useState(false);
 
@@ -593,6 +599,13 @@ function CommentCard({
   const [editing, setEditing] = useState(editDraft !== undefined);
   const [editSaving, setEditSaving] = useState(false);
   const [editBody, setEditBody] = useState(editDraft ?? c.body);
+  const editGeneration = useRef(0);
+  useEffect(
+    () => () => {
+      editGeneration.current += 1;
+    },
+    [],
+  );
   const editBodyRef = useRef(editBody);
   editBodyRef.current = editBody;
   // Display only: editing still shows the body as typed.
@@ -653,7 +666,9 @@ function CommentCard({
     const result = onEdit?.(editBody.trim());
     if (result instanceof Promise) {
       setEditSaving(true);
+      const generation = editGeneration.current;
       void result.then((saved) => {
+        if (generation !== editGeneration.current) return;
         setEditSaving(false);
         if (saved && editBodyRef.current === editBody) {
           setEditing(false);

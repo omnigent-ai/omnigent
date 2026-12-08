@@ -45,20 +45,21 @@ export function saveProjectFileDraft(
 export function updateProjectFileDraft(
   projectId: string,
   fileId: string,
-  value: Partial<ProjectFileDraft>,
+  value: Partial<ProjectFileDraft> | ((current: ProjectFileDraft) => Partial<ProjectFileDraft>),
   owner = draftOwner(),
 ) {
-  const next = {
+  const current: ProjectFileDraft = {
     body: "",
     selection: null,
     edits: {},
     ...readProjectFileDraft(projectId, fileId, owner),
-    ...value,
   };
+  const next = { ...current, ...(typeof value === "function" ? value(current) : value) };
   saveProjectFileDraft(
     projectId,
     fileId,
     next.body || Object.keys(next.edits).length ? next : null,
     owner,
   );
+  return next;
 }

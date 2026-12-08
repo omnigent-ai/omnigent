@@ -491,10 +491,7 @@ export function useFileContent(
               content_type: project.file.content_type,
               encoding: content === null ? "base64" : "utf-8",
               content: content ?? "",
-              blob:
-                content === null
-                  ? new Blob([blob], { type: project.file.content_type })
-                  : undefined,
+              blob: content === null ? blob : undefined,
               bytes: blob.size,
             };
           },

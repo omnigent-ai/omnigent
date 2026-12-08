@@ -664,10 +664,15 @@ function FileViewerBody({
     project ? readProjectFileDraft(project.projectId, project.file.id, project.owner) : null,
   );
   const saveDraft = useCallback(
-    (patch: Partial<ProjectFileDraft>) => {
+    (
+      patch: Partial<ProjectFileDraft> | ((current: ProjectFileDraft) => Partial<ProjectFileDraft>),
+    ) => {
       if (!project) return;
       updateProjectFileDraft(project.projectId, project.file.id, patch, project.owner);
-      setSavedDraft((current) => ({ body: "", selection: null, edits: {}, ...current, ...patch }));
+      setSavedDraft((current) => {
+        const latest: ProjectFileDraft = { body: "", selection: null, edits: {}, ...current };
+        return { ...latest, ...(typeof patch === "function" ? patch(latest) : patch) };
+      });
     },
     [project],
   );
@@ -693,6 +698,14 @@ function FileViewerBody({
   // Tracks the in-progress comment textarea body. Used by MarkdownCommentPlugin
   // to decide whether to preserve the pending mark when the user clicks away.
   const pendingBodyRef = useRef(savedDraft?.body ?? "");
+  // A completion from a closed viewer cannot clear forms in its replacement.
+  const draftGeneration = useRef(0);
+  useEffect(
+    () => () => {
+      draftGeneration.current += 1;
+    },
+    [],
+  );
   const selectionRef = useRef(activeSelection);
   selectionRef.current = activeSelection;
   const [isEditorDirty, setIsEditorDirty] = useState(false);
@@ -2590,15 +2603,15 @@ function FileViewerBody({
                       draftBody: savedDraft?.body ?? "",
                       editDrafts: savedDraft?.edits ?? {},
                       onEditDraftChange: (id, text) => {
-                        const edits = {
-                          ...savedDraft?.edits,
-                        };
-                        if (text === null) {
-                          const { [id]: _removed, ...remaining } = edits;
-                          saveDraft({ edits: remaining });
-                          return;
-                        } else edits[id] = text;
-                        saveDraft({ edits });
+                        saveDraft((current) => {
+                          const edits = { ...current.edits };
+                          if (text === null) {
+                            const { [id]: _removed, ...remaining } = edits;
+                            return { edits: remaining };
+                          }
+                          edits[id] = text;
+                          return { edits };
+                        });
                       },
                       onDraftChange: persistDraft,
                       onReply: (comment) =>
@@ -2625,6 +2638,7 @@ function FileViewerBody({
                     return Promise.resolve(false);
                   const selection = viewerSelection;
                   if ((selection?.anchor_content.length ?? 0) > 2000) return Promise.resolve(false);
+                  const generation = draftGeneration.current;
                   return addComment
                     .mutateAsync({
                       path,
@@ -2635,11 +2649,14 @@ function FileViewerBody({
                     })
                     .then(
                       () => {
+                        if (draftGeneration.current !== generation) return true;
                         if (
                           pendingBodyRef.current.trim() === body &&
                           selectionRef.current === selection
-                        )
+                        ) {
+                          pendingBodyRef.current = "";
                           persistDraft("");
+                        }
                         setActiveSelection((current) => (current === selection ? null : current));
                         return true;
                       },
