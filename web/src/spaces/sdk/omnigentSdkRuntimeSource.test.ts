@@ -2016,36 +2016,39 @@ describe("omnigent SDK pending input", () => {
     chip.remove();
   });
 
-  it("pendingInputChip prunes chips removed before any pending-state scan", async () => {
+  it("pendingInputChip prunes chips removed after mounting while keeping chips mounted asynchronously", async () => {
     const doc = document.implementation.createHTMLDocument("space");
-    const runtime = loadRuntime({ document: doc });
+    const runtime = loadRuntime({ document: doc, MutationObserver });
     const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
 
-    // Mount and remove an alwaysShow chip before any second chip or pending-input event arrives.
+    // 1. Mount and remove an alwaysShow chip in the same tick, before any scan.
     const detached = client.sessions.pendingInputChip("s1", {
       label: "Needs response",
       alwaysShow: true,
     });
     doc.body.appendChild(detached);
     detached.remove();
-    // Yield past the mount-settlement microtask, then create a live chip and deliver an update.
-    await Promise.resolve();
-    const live = client.sessions.pendingInputChip("s1", {
-      label: "Needs response",
-      alwaysShow: true,
-    });
-    doc.body.appendChild(live);
 
-    hostPort.postMessage({
-      v: 1,
-      kind: "event",
-      event: "sessions.pendingInput",
-      items: [{ sessionId: "s1", kind: "question", count: 1, since: 30 }],
+    // 2. Create a default chip, wait across microtasks/timers before mounting it.
+    const delayed = client.sessions.pendingInputChip("s1");
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
     });
-    await vi.waitFor(() => expect(live.textContent).toBe("Needs answer"));
-    // The detached chip was pruned and no longer receives updates.
+    doc.body.appendChild(delayed);
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.pendingInput" }),
+    );
+    respond(hostPort, {
+      id: lastRequestId(hostPort),
+      ok: true,
+      result: { items: [{ sessionId: "s1", kind: "question", count: 1, since: 30 }] },
+    });
+
+    // The delayed-mount chip still receives live updates; the removed chip was pruned.
+    await vi.waitFor(() => expect(delayed.hidden).toBe(false));
+    expect(delayed.textContent).toBe("Needs answer");
     expect(detached.textContent).toBe("Needs response");
-    live.remove();
+    delayed.remove();
   });
 
   it("pendingInputChip disables itself in preview or without sessions.read capability", async () => {

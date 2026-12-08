@@ -1164,6 +1164,46 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     if (item && item.kind === 'question') return 'Needs answer';
     return fallback;
   }
+  var pendingInputChipObserver = null;
+  function nodeWasRemoved(records, target) {
+    for (var i = 0; i < records.length; i += 1) {
+      var removed = records[i].removedNodes;
+      for (var j = 0; j < removed.length; j += 1) {
+        var node = removed[j];
+        if (node === target || (node && typeof node.contains === 'function' && node.contains(target))) {
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+  function stopPendingInputChipObserverIfEmpty() {
+    if (pendingInputChips.size === 0 && pendingInputChipObserver !== null) {
+      pendingInputChipObserver.disconnect();
+      pendingInputChipObserver = null;
+    }
+  }
+  function ensurePendingInputChipObserver() {
+    if (pendingInputChipObserver !== null || typeof MutationObserver !== 'function') return;
+    if (typeof document === 'undefined' || !document.documentElement) return;
+    pendingInputChipObserver = new MutationObserver(function (records) {
+      Array.from(pendingInputChips).forEach(function (entry) {
+        var button = chipButtonOf(entry);
+        if (!button) {
+          dropPendingInputChip(entry);
+          return;
+        }
+        if (button.isConnected) {
+          entry.seenConnected = true;
+          return;
+        }
+        if (entry.seenConnected || nodeWasRemoved(records, button)) {
+          dropPendingInputChip(entry);
+        }
+      });
+    });
+    pendingInputChipObserver.observe(document.documentElement, { childList: true, subtree: true });
+  }
   function chipButtonOf(entry) {
     return entry.buttonRef ? entry.buttonRef.deref() || null : entry.button;
   }
@@ -1173,6 +1213,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       entry.unsubscribe();
       entry.unsubscribe = null;
     }
+    stopPendingInputChipObserverIfEmpty();
   }
   function syncPendingInputChip(entry, items) {
     var button = chipButtonOf(entry);
@@ -1181,8 +1222,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       return;
     }
     if (button.isConnected) {
-      entry.settled = true;
-    } else if (entry.settled) {
+      entry.seenConnected = true;
+    } else if (entry.seenConnected) {
       dropPendingInputChip(entry);
       return;
     }
@@ -1209,8 +1250,8 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       if (!button) {
         dropPendingInputChip(entry);
       } else if (button.isConnected) {
-        entry.settled = true;
-      } else if (entry.settled) {
+        entry.seenConnected = true;
+      } else if (entry.seenConnected) {
         dropPendingInputChip(entry);
       }
     });
@@ -1254,7 +1295,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       alwaysShow: alwaysShow,
       buttonRef: useWeakRef ? new WeakRef(button) : null,
       button: useWeakRef ? null : button,
-      settled: false,
+      seenConnected: false,
       unsubscribe: null,
     };
     var opening = false;
@@ -1277,18 +1318,11 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       );
     });
     pendingInputChips.add(entry);
+    ensurePendingInputChipObserver();
     syncPendingInputChip(entry, pendingInputItems);
     if (!alwaysShow) {
       entry.unsubscribe = onPendingInputChange(function () {}, typeof options.onError === 'function' ? options.onError : undefined);
     }
-    // After the caller's synchronous mount turn, any unmounted or removed chip can be pruned.
-    Promise.resolve().then(function () {
-      entry.settled = true;
-      if (pendingInputChips.has(entry)) {
-        var current = chipButtonOf(entry);
-        if (!current || !current.isConnected) dropPendingInputChip(entry);
-      }
-    });
     return button;
   }
 
@@ -1364,9 +1398,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       settlePendingInputShown(token, false);
     });
     Array.from(pendingInputChips).forEach(function (entry) {
-      if (entry.unsubscribe) entry.unsubscribe();
+      dropPendingInputChip(entry);
     });
-    pendingInputChips.clear();
+    stopPendingInputChipObserverIfEmpty();
     pendingInputListeners = [];
     Array.from(watches).forEach(function (watch) {
       watch.dispose();

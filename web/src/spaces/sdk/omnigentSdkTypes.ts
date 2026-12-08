@@ -163,11 +163,12 @@ export interface OmnigentSessionListPage {
 }
 
 export interface OmnigentPendingInputChipOptions {
-  /** Label shown when the pending kind is unknown (for example before consent). Default: "Needs response". */
+  /** Label shown when live pending state has not reported a kind for this session. Default: "Needs response". */
   label?: string;
   /**
-   * Keep the chip visible even when the space hasn't subscribed to live pending state yet
-   * (clicking it asks Omnigent for access and opens the answer popover). Default: false.
+   * Keep the chip visible without subscribing to live pending state (clicking asks Omnigent for
+   * access and opens the answer popover; the chip keeps `label` unless a live listener is active).
+   * Default: false.
    */
   alwaysShow?: boolean;
   /** Called when clicking the chip fails to open the answer UI (for example permission denied). */
