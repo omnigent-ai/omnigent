@@ -1263,10 +1263,16 @@ export function useUpdateSessionPr(conversationId: string) {
         // Only the list changed, so no PR's details are read again; a new PR's own query reads
         // its details, and the removed PR's entry stays until the panel switches selection.
         const prs = info.prs;
-        queryClient.setQueriesData<PullRequestInfo>(
-          { queryKey: infoKey, predicate: keepsRemovedEntry },
-          (previous) => (previous ? withListedPullRequests(previous, prs) : previous),
-        );
+        for (const query of queryClient
+          .getQueryCache()
+          .findAll({ queryKey: infoKey, predicate: keepsRemovedEntry })) {
+          const previous = query.state.data as PullRequestInfo | undefined;
+          if (!previous) continue;
+          // The details are as old as before; a newer stored state must still win over them.
+          queryClient.setQueryData(query.queryKey, withListedPullRequests(previous, prs), {
+            updatedAt: query.state.dataUpdatedAt,
+          });
+        }
         if (interrupted.size > 0) {
           void queryClient.invalidateQueries({
             queryKey: infoKey,

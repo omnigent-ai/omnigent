@@ -435,6 +435,76 @@ describe("a short link answer and the panel's own reads", () => {
     expect(reads).toBe(3);
   });
 
+  it("restarts a PR's first read that the link interrupted", async () => {
+    let releaseFirst: () => void = () => {};
+    let detailReads = 0;
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+        if (init?.method === "POST") return new Response(JSON.stringify(short), { status: 200 });
+        const prUrl = new URL(String(input), "http://localhost").searchParams.get("pr_url");
+        if (prUrl === first) {
+          detailReads += 1;
+          // The row's first read is still out when the link answers.
+          if (detailReads === 1) {
+            await new Promise<void>((resolve) => {
+              releaseFirst = resolve;
+              init?.signal?.addEventListener("abort", () => resolve());
+            });
+          }
+        }
+        return new Response(JSON.stringify(details(`Read ${detailReads}`)), { status: 200 });
+      }),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const { result } = renderHook(
+      () => ({
+        row: usePullRequestInfo("conv", { prUrl: first }),
+        update: useUpdateSessionPr("conv"),
+      }),
+      {
+        wrapper: ({ children }) => (
+          <QueryClientProvider client={client}>{children}</QueryClientProvider>
+        ),
+      },
+    );
+    await waitFor(() => expect(detailReads).toBe(1));
+    expect(client.getQueryData(["github-info", "conv", first])).toBeUndefined();
+
+    await act(() => result.current.update.mutateAsync({ url: second, action: "attach" }));
+    releaseFirst();
+    await waitFor(() =>
+      expect(
+        client.getQueryData<{ pr: { title: string } }>(["github-info", "conv", first])?.pr.title,
+      ).toBe("Read 2"),
+    );
+  });
+
+  it("keeps when each entry's details were read", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => new Response(JSON.stringify(short), { status: 200 })),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const readAt = Date.now() - 60_000;
+    client.setQueryData(["github-info", "conv"], details("Old"), { updatedAt: readAt });
+    client.setQueryData(["github-info", "conv", first], details("Old"), { updatedAt: readAt });
+    const { result } = renderHook(() => useUpdateSessionPr("conv"), {
+      wrapper: ({ children }) => (
+        <QueryClientProvider client={client}>{children}</QueryClientProvider>
+      ),
+    });
+    await act(() => result.current.mutateAsync({ url: second, action: "attach" }));
+    for (const key of [
+      ["github-info", "conv"],
+      ["github-info", "conv", first],
+    ]) {
+      expect(client.getQueryData(key)).toMatchObject({ prs: short.prs });
+      // A stored state checked since then still supersedes these details.
+      expect(client.getQueryState(key)?.dataUpdatedAt).toBe(readAt);
+    }
+  });
+
   it("reads the panel again when a short answer lists no PRs", async () => {
     vi.stubGlobal(
       "fetch",
