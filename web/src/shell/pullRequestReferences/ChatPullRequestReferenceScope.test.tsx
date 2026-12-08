@@ -243,6 +243,12 @@ describe("a chat PR link's hover card", () => {
       queryClient.setQueryData(["pr-page-github-info", "conv_1"], overview("OPEN", 1_000));
     });
     await settle();
+    expect(queryClient.getQueryData(referenceQueryKey(PR_URL, "conv_1"))).toMatchObject({
+      pr: { state: "MERGED" },
+      readAt: 2_000,
+    });
+    // The cache tells the link in a later tick; once it has, the link still says Merged.
+    await settle();
     expect(screen.getByRole("link", { name: /the fix, Merged/ })).toBeInTheDocument();
     // One sent later replaces it.
     act(() => {
