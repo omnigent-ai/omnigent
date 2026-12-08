@@ -2130,12 +2130,12 @@ describe("NewChatLandingScreen create flow", () => {
       expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(corrected);
       expect(hydrateLocalConversationMock).not.toHaveBeenCalled();
 
-      // Editing the recovered draft and reloading never brings the link's text back.
+      // A reload keeps the edited draft and never brings the link's text back.
       typeMessage(`${corrected} edited`);
       cleanup();
       resetLandingDraft();
       renderLanding();
-      expect(screen.getByTestId("new-chat-landing-input")).toHaveValue("");
+      expect(screen.getByTestId("new-chat-landing-input")).toHaveValue(`${corrected} edited`);
     },
   );
 

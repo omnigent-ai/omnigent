@@ -367,6 +367,7 @@ beforeEach(() => {
   searchParams = new URLSearchParams("project=Alpha");
   resetLandingDraft();
   localStorage.clear();
+  sessionStorage.clear();
   localStorage.setItem(RECENT_KEY, JSON.stringify({ host_1: [RECENT_WORKSPACE] }));
   vi.mocked(useHosts).mockClear();
   vi.mocked(useHosts).mockReturnValue({ data: [host()] } as ReturnType<typeof useHosts>);
