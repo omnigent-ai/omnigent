@@ -2391,6 +2391,9 @@ async def test_a_run_fails_when_its_host_stays_offline_through_the_wait(
     assert time.monotonic() - started >= 0.3
     assert launched == [] and deps.conversation_store.created == []
     assert [(run["status"], run["error_code"]) for run in store.runs] == [("failed", error_code)]
+    # The run says it waited, so its alert can say so; one that didn't wait doesn't.
+    assert fire_mod.run_waited_for_host(store.runs[0]["error"])
+    assert not fire_mod.run_waited_for_host("connected host 'host_1' is not online")
 
 
 @pytest.mark.asyncio

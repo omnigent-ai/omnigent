@@ -46,6 +46,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -597,23 +598,55 @@ def _load_ladders(now: float) -> dict[str, ProjectState]:
     return loaded
 
 
+_KEEP_HOST_RUNNING = (
+    "to keep it running across reboots, run `omni host enable` on that machine "
+    "(and `loginctl enable-linger` on Linux)"
+)
 # What a failed automation run's error code means for the person fixing it.
 _AUTOMATION_FAILURE_REASONS = {
-    # A run waits a few minutes for its host to reconnect before failing with these.
-    "host_offline": "its host stayed offline through the few minutes the run waited for it "
-    "to reconnect. Start the host; to keep it running across reboots, run `omni host enable` "
-    "on that machine (and `loginctl enable-linger` on Linux)",
-    "no_online_host": "none of the owner's hosts came online within the few minutes the run "
-    "waited for one. Start one",
+    "host_offline": "its host was offline when it was due. If the host is online now, the "
+    f"next run should go through; otherwise start the host, and {_KEEP_HOST_RUNNING}",
+    "no_online_host": "none of the owner's hosts was online when it was due. Start one",
     "host_not_found": "its pinned host no longer exists. Pick another host for it",
 }
+# The same codes for a run that waited a few minutes for a host to reconnect first.
+_WAITED_FAILURE_REASONS = {
+    "host_offline": "its host stayed offline through the few minutes the run waited for it "
+    f"to reconnect. Start the host; {_KEEP_HOST_RUNNING}",
+    "no_online_host": "none of the owner's hosts came online within the few minutes the run "
+    "waited for one. Start one",
+}
+# A failure that ended this long before the check began watching its project was seen by
+# an earlier server process. The reported ones are kept in a local file, which a server
+# with ephemeral disk (such as a hosted app) loses on every restart.
+_UNSEEN_FAILURE_WINDOW_S = 10 * 60
 
 
-def automation_failure_reason(error_code: str | None) -> str:
+def automation_failure_reason(error_code: str | None, *, waited: bool = False) -> str:
     """A plain sentence for why an automation run failed, from its error code."""
+    if waited and error_code in _WAITED_FAILURE_REASONS:
+        return _WAITED_FAILURE_REASONS[error_code]
     if error_code in _AUTOMATION_FAILURE_REASONS:
         return _AUTOMATION_FAILURE_REASONS[error_code]
     return f"it failed to start ({error_code})" if error_code else "it failed"
+
+
+async def _latest_run(store: Any, task_id: str) -> Any | None:
+    """A task's newest run, or ``None`` when it has none or the read fails."""
+    try:
+        runs, _cursor = await asyncio.to_thread(store.list_runs, task_id, limit=1)
+    except Exception:
+        _logger.warning("Could not read the latest run of automation %s", task_id, exc_info=True)
+        return None
+    return runs[0] if runs else None
+
+
+def _run_ended(run: Any | None) -> float:
+    """When a run ended; unknown counts as now, so its failure is still reported."""
+    when = None
+    if run is not None:
+        when = run.finished_at or run.fired_at or run.scheduled_at
+    return float(when) if when else math.inf
 
 
 class ReliabilityLoop:
@@ -1841,6 +1874,15 @@ class ReliabilityLoop:
         # A streak or spell that ended is forgotten; a new one counts as told once sent.
         state.failing_automations &= failing
         state.overdue_automations &= set(quiet)
+        latest_runs = {task_id: await _latest_run(store, task_id) for task_id in new_failing}
+        seen_before = {
+            task_id
+            for task_id, run in latest_runs.items()
+            if _run_ended(run) < state.started_at - _UNSEEN_FAILURE_WINDOW_S
+        }
+        # An earlier server process already saw these, so they aren't news.
+        state.failing_automations |= seen_before
+        new_failing = [task_id for task_id in new_failing if task_id not in seen_before]
         if not new_failing and not new_quiet:
             return
         router = await router_session_id(self.app, project)
@@ -1848,9 +1890,14 @@ class ReliabilityLoop:
             return
         sections: list[str] = []
         if new_failing:
+            from omnigent.server.scheduled.fire import run_waited_for_host
+
             lines = [
                 f'- "{tasks[task_id].name}" (`{task_id}`): '
-                + automation_failure_reason(reasons.get(task_id))
+                + automation_failure_reason(
+                    reasons.get(task_id),
+                    waited=run_waited_for_host(getattr(latest_runs[task_id], "error", None)),
+                )
                 for task_id in new_failing
             ]
             sections.append(

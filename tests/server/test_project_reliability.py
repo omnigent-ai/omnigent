@@ -1123,7 +1123,10 @@ async def test_the_lead_hears_once_when_a_project_automation_starts_failing(worl
 
     await world.loop.check_project(project.id, None, now=MINUTE)
     assert len(notices()) == 1 and world.inputs.sent[-1][0] == "lead"
-    assert '"Weekly refresh"' in notices()[0] and "its host stayed offline through" in notices()[0]
+    assert (
+        '"Weekly refresh"' in notices()[0]
+        and "its host was offline when it was due" in notices()[0]
+    )
     assert "omni host enable" in notices()[0] and "Elsewhere" not in notices()[0]
     # Still failing, even after a restart: no second notice for the same streak.
     await world.new_loop().check_project(project.id, None, now=2 * MINUTE)
@@ -1134,6 +1137,50 @@ async def test_the_lead_hears_once_when_a_project_automation_starts_failing(worl
     latest["task1"] = ("failed", None)
     await world.loop.check_project(project.id, None, now=4 * MINUTE)
     assert len(notices()) == 2 and "it failed" in notices()[1]
+
+
+async def test_a_restart_only_reports_failures_no_earlier_server_saw(world) -> None:
+    from omnigent.server.scheduled.fire import HOST_WAIT_NOTE
+
+    project = world.projects.get()
+    world.tickets.tickets.clear()
+    start = 1_800_000_000.0
+    offline = "connected host 'host_1' is not online on this server"
+    names = {"old": "Nightly", "waited": "Hourly", "brief": "Weekly"}
+    runs = {
+        # Failed a day before this server started; the record of reporting it was lost.
+        "old": SimpleNamespace(finished_at=int(start - 86_400), error=offline),
+        # Failed after the restart, having waited for its host.
+        "waited": SimpleNamespace(finished_at=int(start + 30), error=offline + HOST_WAIT_NOTE),
+        # Failed after the restart without waiting, such as a host that dropped mid-start.
+        "brief": SimpleNamespace(finished_at=int(start + 40), error=offline),
+    }
+    for run in runs.values():
+        run.fired_at = run.scheduled_at = run.finished_at
+    tasks = [SimpleNamespace(id=task_id, name=names[task_id], project_id="p1") for task_id in runs]
+    world.loop.app.state.scheduled_task_store = SimpleNamespace(
+        list=lambda **owner_filter: [] if owner_filter else tasks,
+        list_latest_run_status_for_tasks=lambda ids: dict.fromkeys(ids, "failed"),
+        list_latest_run_error_codes_for_tasks=lambda ids: dict.fromkeys(ids, "host_offline"),
+        list_runs=lambda task_id, limit: ([runs[task_id]], None),
+    )
+
+    def notices() -> list[str]:
+        return [text for sid, text in world.inputs.sent if "automation" in text]
+
+    await world.loop.check_project(project.id, None, now=start + 60)
+    [notice] = notices()
+    assert '"Nightly"' not in notice
+    lines = {line.split('"')[1]: line for line in notice.splitlines() if line.startswith("- ")}
+    assert set(lines) == {"Hourly", "Weekly"}
+    hourly, weekly = lines["Hourly"], lines["Weekly"]
+    assert "stayed offline through the few minutes" in hourly
+    assert "was offline when it was due" in weekly
+    assert "waited" not in weekly
+    # The old one counts as told, so neither this server nor the next brings it up.
+    await world.loop.check_project(project.id, None, now=start + 120)
+    await world.new_loop().check_project(project.id, None, now=start + 180)
+    assert len(notices()) == 1
 
 
 async def test_an_automation_streak_waits_for_a_lead_and_ignores_reliability_off(
