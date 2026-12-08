@@ -1026,10 +1026,15 @@ async def test_the_profile_status_follows_the_page() -> None:
     # Unchanged state is not sent again.
     chrome.emit("Page.navigatedWithinDocument", {})
     await _settle()
+    # Back on a usable page, the overlay clears.
+    chrome.history = _history_at("https://docs.example.com/home")
+    chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
 
     assert viewer.of_type("profile") == [
         {"type": "profile", "status": "ready"},
         {"type": "profile", "status": "needs_setup"},
+        {"type": "profile", "status": "ready"},
     ]
     await _finish(viewer, task)
 

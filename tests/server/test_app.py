@@ -1118,17 +1118,27 @@ def test_generic_credentials_route_does_not_shadow_detected(
 
 
 _PROFILE_SETUP_JSON = '{"setup_start_url": "https://sso.example.com/start"}'
+_EXPLICIT_START_URL = "https://explicit.example.com/start"
 
 
 @pytest.mark.parametrize(
-    ("features", "env_value", "expected"),
+    ("features", "env_value", "explicit", "expected"),
     [
-        ("chrome_browser", _PROFILE_SETUP_JSON, "https://sso.example.com/start"),
-        ("chrome_browser", None, None),
-        ("chrome_browser", "{not json", None),
-        ("", _PROFILE_SETUP_JSON, None),
+        ("chrome_browser", _PROFILE_SETUP_JSON, False, "https://sso.example.com/start"),
+        ("chrome_browser", None, False, None),
+        ("chrome_browser", "{not json", False, None),
+        ("", _PROFILE_SETUP_JSON, False, None),
+        ("chrome_browser", _PROFILE_SETUP_JSON, True, _EXPLICIT_START_URL),
+        ("", _PROFILE_SETUP_JSON, True, None),
     ],
-    ids=["env-fallback", "unset", "invalid", "feature-off"],
+    ids=[
+        "env-fallback",
+        "unset",
+        "invalid",
+        "feature-off",
+        "explicit-wins",
+        "explicit-feature-off",
+    ],
 )
 def test_create_app_sends_the_env_chrome_profile_setup_only_while_the_feature_is_on(
     db_uri: str,
@@ -1136,10 +1146,14 @@ def test_create_app_sends_the_env_chrome_profile_setup_only_while_the_feature_is
     monkeypatch: pytest.MonkeyPatch,
     features: str,
     env_value: str | None,
+    explicit: bool,
     expected: str | None,
 ) -> None:
-    """Without an explicit setting the server reads its env var; off sends nothing."""
-    from omnigent.runner.chrome_browser_profile import parse_profile_setup
+    """An explicit setting wins over the server's env var; feature off sends nothing."""
+    from omnigent.runner.chrome_browser_profile import (
+        ChromeBrowserProfileSetup,
+        parse_profile_setup,
+    )
     from omnigent.server.app import create_app
     from omnigent.server.feature_flags import resolve_feature_flags
     from omnigent.server.routes import host_tunnel
@@ -1168,6 +1182,9 @@ def test_create_app_sends_the_env_chrome_profile_setup_only_while_the_feature_is
         host_store=HostStore(db_uri),
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+        chrome_browser_profile_setup=(
+            ChromeBrowserProfileSetup(setup_start_url=_EXPLICIT_START_URL) if explicit else None
+        ),
     )
 
     assert len(sent) == 1

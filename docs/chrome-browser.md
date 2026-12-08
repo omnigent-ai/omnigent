@@ -140,7 +140,9 @@ showing a sign-in page that cannot succeed. The setting is JSON:
 
 Patterns are Python regular expressions matched against the whole page
 address (`re.fullmatch`), so escape dots and end with `.*` to allow a query
-string. While a setting is present, Chrome's own managed-profile prompt
+string. Patterns run against every page address the tab shows, so keep them
+simple and avoid ones that backtrack heavily, such as nested repeats like
+`(a+)+`. While a setting is present, Chrome's own managed-profile prompt
 (`chrome://managed-user-profile-notice`) is recognized too; without one, the tab
 never covers a page.
 
@@ -154,8 +156,9 @@ itself:
 export OMNIGENT_CHROME_BROWSER_PROFILE_SETUP='{"setup_start_url": "https://sso.example.com/start"}'
 ```
 
-When both are set, the server's value wins. A server-side setting takes effect
-on a host's next connection, for sessions started after it. On the server, an
+When both are set, the server's value wins. The server reads its variable when
+it starts, so restart it after changing the value; the new value then reaches
+each host on its next connection, for sessions started after it. On the server, an
 empty or invalid value sends nothing, so each host falls back to its own
 variable; to turn the check off everywhere, unset it on the hosts too or turn
 off the `chrome_browser` feature. On a host, an empty value turns the check
