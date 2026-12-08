@@ -1,5 +1,6 @@
 import { Code, ConnectError } from "@connectrpc/connect";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { NestedRepositoryHandling } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
 
 import {
   ChangedFileProblem,
@@ -604,14 +605,18 @@ describe("comparison fetchers", () => {
   it("asks the host for the branch point, or exactly the typed base and head", async () => {
     const asked = vi.fn(async () => listing([]));
     serving({ listWorkingCopyChanges: asked });
-    await expect(fetchBranchPointListing(SESSION, { refresh: true })).resolves.toMatchObject({
-      kind: "comparison",
-    });
+    await expect(
+      fetchBranchPointListing(SESSION, {
+        refresh: true,
+        nestedRepositories: NestedRepositoryHandling.AS_MULTIPLE_REPOSITORIES,
+      }),
+    ).resolves.toMatchObject({ kind: "comparison" });
     expect(asked).toHaveBeenLastCalledWith(
       SESSION,
       { kind: ComparisonKind.BRANCH_POINT },
       undefined,
       "",
+      NestedRepositoryHandling.AS_MULTIPLE_REPOSITORIES,
     );
     asked.mockResolvedValue(listing([], { kind: ComparisonKind.REVISIONS }));
     const spec = { base: "v1 & more", head: "feature" };
@@ -621,6 +626,7 @@ describe("comparison fetchers", () => {
       { kind: ComparisonKind.REVISIONS, baseRevision: "v1 & more", headRevision: "feature" },
       undefined,
       "",
+      undefined,
     );
   });
 
@@ -775,6 +781,7 @@ describe("comparison fetchers", () => {
       { kind: ComparisonKind.BRANCH_POINT },
       undefined,
       ".worktrees/feature",
+      undefined,
     );
     const folderId = folder.kind === "comparison" ? folder.comparison.id : "";
     const workspaceId = workspace.kind === "comparison" ? workspace.comparison.id : "";

@@ -1,6 +1,7 @@
 // The workspace API methods the workspace sidebar reads through, with the signatures of
 // the workspace API client. Each answers null when no route serves it for the session.
 
+import type { NestedRepositoryHandling } from "@/gen/omnigent/api/workspace/v1alpha1/workspace_pb";
 import type { FileContentResponse } from "@/hooks/useFileContent";
 import type { ContentSearchResult } from "@/lib/contentSearch";
 import type { RevisionSpec } from "@/lib/customComparison";
@@ -298,6 +299,8 @@ export interface WorkspaceSidebarApi {
     signal?: AbortSignal,
     /** A folder relative to the workspace, such as a worktree; empty for the workspace. */
     repository?: string,
+    /** How a snapshot holding a nested repository answers; as one entry by default. */
+    nestedRepositories?: NestedRepositoryHandling,
   ) => Promise<ListWorkingCopyChangesResponse | null>;
   /** Whether the host lists the working copy from snapshot commits. */
   servesWorkingCopySnapshots: (sessionId: string, signal?: AbortSignal) => Promise<boolean>;

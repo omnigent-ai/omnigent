@@ -65,9 +65,7 @@ async def _changes(  # type: ignore[no-untyped-def]
     kind: int = COMPARISON_KIND_LAST_COMMIT,
     *,
     from_snapshot: bool = True,
-    nested_repositories: NestedRepositoryHandling = (
-        NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES
-    ),
+    nested_repositories: NestedRepositoryHandling = NESTED_REPOSITORY_HANDLING_UNSPECIFIED,
 ):
     return await list_working_copy_changes(
         root,
@@ -470,10 +468,16 @@ async def test_a_snapshot_holding_a_nested_repository_answers_as_the_live_listin
     _repository(root / "nested")
 
     await _captured(root)
-    response = await _changes(root)
-    live = await _changes(root, from_snapshot=False)
+    response = await _changes(
+        root, nested_repositories=NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES
+    )
+    live = await _changes(
+        root,
+        from_snapshot=False,
+        nested_repositories=NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES,
+    )
     # An older client sends no handling; one may also ask for the gitlink entry.
-    older_client = await _changes(root, nested_repositories=NESTED_REPOSITORY_HANDLING_UNSPECIFIED)
+    older_client = await _changes(root)
     as_gitlink = await _changes(root, nested_repositories=NESTED_REPOSITORY_HANDLING_AS_GITLINK)
 
     assert response.base.unavailable.problem == COMPARISON_PROBLEM_MULTIPLE_REPOSITORIES
@@ -502,7 +506,9 @@ async def test_a_folder_answers_several_repositories_only_for_one_nested_inside_
     _repository(root / nested)
     await _captured(root)
 
-    response = await _changes(root / "src")
+    response = await _changes(
+        root / "src", nested_repositories=NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES
+    )
 
     if refused:
         assert response.base.unavailable.problem == COMPARISON_PROBLEM_MULTIPLE_REPOSITORIES
