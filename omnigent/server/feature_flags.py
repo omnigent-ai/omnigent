@@ -82,6 +82,7 @@ class Feature(StrEnum):
     FACTORY_DIGEST_WRITES = "factory_digest_writes"
     FACTORY_FORWARDED_TURN_CAPS = "factory_forwarded_turn_caps"
     FACTORY_OWNER_HANDOFFS = "factory_owner_handoffs"
+    TWO_PLANE = "two_plane"
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
@@ -517,6 +518,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         follows=Feature.FACTORY,
     ),
     FeatureDefinition(
+        feature=Feature.TWO_PLANE,
+        description="Run separate project and session planes",
+        owner="server",
+        review_by_release="0.30.0",
+        frontend_visible=False,
+    ),
+    FeatureDefinition(
         feature=Feature.FACTORY_OWNER_HANDOFFS,
         description=(
             "Allow ticket ownership handoffs only after every writer sharing the database "
@@ -640,6 +648,11 @@ def factory_enabled(features: FeatureFlags) -> bool:
     read, so call this inside the scope of the user it is for.
     """
     return deployment_gate_enabled(lambda: features.enabled(Feature.FACTORY), "factory")
+
+
+def two_plane_enabled(features: FeatureFlags) -> bool:
+    """Read the deployment's two-plane gate at the point of use, failing closed."""
+    return deployment_gate_enabled(lambda: features.enabled(Feature.TWO_PLANE), "two_plane")
 
 
 def factory_may_be_enabled(features: FeatureFlags) -> bool:
