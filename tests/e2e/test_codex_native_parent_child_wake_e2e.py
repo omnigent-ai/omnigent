@@ -47,7 +47,8 @@ _CHILD_MODEL = "mock-wake-child"
 # auto-wake-specific signal.
 _WAKE_NOTICE_SIGNATURE = "waiting in inbox"
 _CHILD_MARKER = "CODEX_CHILD_DONE_8842"
-_CHILD_TASK = "Produce the completion marker."
+# A forked child also sends the dispatch prompt, so its longer task token must win routing.
+_CHILD_TASK = "Produce the worker completion marker and report it to the parent."
 # Reachable only via the auto-wake continuation turn (the third parent reply).
 _CONTINUATION_MARKER = "PARENT_CONTINUATION_8842"
 _DISPATCH_PROMPT = "Dispatch the worker and wait."
@@ -337,7 +338,13 @@ def test_codex_native_parent_woken_by_finished_child(
             description="the parent going idle after its continuation",
             deadline=deadline,
         )
-        blob = _items_blob(client, parent_id)
+        # A duplicate wake lands after the first continuation settles, so keep watching.
+        quiet_until = min(deadline, time.monotonic() + 10)
+        while time.monotonic() < quiet_until:
+            blob = _items_blob(client, parent_id)
+            if blob.count(_WAKE_NOTICE_SIGNATURE) > 1 or _EXTRA_TURN_MARKER in blob:
+                break
+            time.sleep(1.0)
         assert blob.count(_WAKE_NOTICE_SIGNATURE) == 1
         assert _EXTRA_TURN_MARKER not in blob
     finally:
