@@ -1,13 +1,7 @@
 /**
- * Best-of-N: start one task on several agents at once, each in its own git
- * worktree, then keep one attempt and archive the rest.
- *
- * Attempts are ordinary sessions created as nested agents of the session the
- * run started from, so the sidebar groups them with it. The group label decides
- * which sessions are attempts of a run: the server accepts it only when a nested
- * session is created and never lets it change. The attempts label lists the
- * ids "Keep this attempt" looks up; anyone with edit access can rewrite it, so
- * it is only a hint.
+ * Launch independent worktree attempts and verify membership before keeping one.
+ * Only the server-set group label proves membership; the editable attempts
+ * label is just a lookup hint.
  */
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { nativeDisplayNameForAgent, nativeWrapperLabelsForAgent } from "@/lib/nativeCodingAgents";
@@ -204,11 +198,8 @@ function confirmsExclusion(error: unknown): boolean {
 }
 
 /**
- * The run "Keep this attempt" acts on: the other owned, active sessions that
- * carry the kept attempt's group label, read from the server. The attempts
- * label only names the ids to look up, so every one is checked for that label.
- * A lookup that fails for another reason than missing or forbidden rejects, so
- * a caller never treats a partial list as the whole run.
+ * Resolve owned, active peers carrying the kept attempt's group label; reject
+ * inconclusive lookups so a partial list is never treated as the whole run.
  *
  * @param keptId - The attempt being kept.
  * @param fetchSession - Reads one session, e.g. `getSessionSlim`.

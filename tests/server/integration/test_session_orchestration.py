@@ -4637,8 +4637,6 @@ async def test_best_of_n_attempt_keeps_the_run_it_was_created_in(
         json={"labels": {"omnigent.best_of_n.attempts": f"{attempt_id},{target['id']}"}},
     )
     assert linked.status_code == 200, linked.text
-    # A fork of an attempt is a session of its own, outside the run.
-    assert BEST_OF_N_GROUP_LABEL_KEY not in store.fork_conversation(attempt_id).labels
 
 
 @pytest.mark.parametrize(

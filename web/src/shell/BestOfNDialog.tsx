@@ -401,8 +401,30 @@ export function KeepAttemptDialog({
   const count = others.length;
   const keep = async () => {
     if (run === null || count === 0) return;
-    const ids = others.map((attempt) => attempt.id);
     setArchiving(true);
+    // Check again on confirm: another tab may have kept a different attempt since this opened.
+    let fresh: KeepableRun | null;
+    try {
+      fresh = await keepableRun(sessionId, (id) => getSessionSlim(id));
+    } catch {
+      setArchiving(false);
+      setCheck("failed");
+      return;
+    }
+    const ids = fresh === null || fresh.keptArchived ? [] : fresh.others.map(({ id }) => id);
+    if (
+      fresh?.groupId !== run.groupId ||
+      ids.length === 0 ||
+      ids.join() !== others.map(({ id }) => id).join()
+    ) {
+      setArchiving(false);
+      setCheck(fresh);
+      // A changed list needs a fresh opt-in before its worktrees can be deleted.
+      setRemoveWorktrees(false);
+      if (ids.length > 0)
+        toast.error("The attempts changed since this opened. Check them and confirm again.");
+      return;
+    }
     try {
       await bulkArchive.mutateAsync({
         ids,
@@ -415,7 +437,9 @@ export function KeepAttemptDialog({
       return;
     }
     onOpenChange(false);
-    toast.success(`Kept ${title}. Archived ${count} other attempt${count === 1 ? "" : "s"}.`);
+    toast.success(
+      `Kept ${title}. Archived ${ids.length} other attempt${ids.length === 1 ? "" : "s"}.`,
+    );
     // Drop the grid this run opened (never one the user built), then open the kept attempt.
     grids?.deleteRunGrids(run.groupId);
     navigate(`/c/${sessionId}`);

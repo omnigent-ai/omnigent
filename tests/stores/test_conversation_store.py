@@ -247,8 +247,9 @@ def test_overlapping_run_attempts_preserve_the_last_sent_run(
 def test_fork_drops_the_automation_run_label(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """A fork serves no automation run, so its journal entries are not the run's,
-    and the automation doesn't share the sessions it launches."""
+    """A fork serves no automation or best-of-N run, so its journal entries are
+    not the run's, and the automation doesn't share the sessions it launches."""
+    from omnigent.entities.conversation import BEST_OF_N_GROUP_LABEL_KEY
     from omnigent.stores.conversation_store import (
         SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
         SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
@@ -265,6 +266,7 @@ def test_fork_drops_the_automation_run_label(
             SCHEDULED_TASK_ACTIVITY_LABEL_KEY: "older-run",
             SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: "older-run",
             SCHEDULED_TASK_LAUNCH_LABEL_KEY: "st_1",
+            BEST_OF_N_GROUP_LABEL_KEY: "1a2b3c4d",
         },
     )
     conversation_store.update_scheduled_run_label(source.id, "1" * 32, action="begin")
@@ -276,6 +278,7 @@ def test_fork_drops_the_automation_run_label(
     assert SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY not in fork.labels
     assert SCHEDULED_TASK_LAUNCH_LABEL_KEY not in fork.labels
     assert not any(key.startswith(SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX) for key in fork.labels)
+    assert BEST_OF_N_GROUP_LABEL_KEY not in fork.labels
 
 
 def test_worker_finds_its_creator_run_by_the_stored_creator_id(db_uri: str) -> None:

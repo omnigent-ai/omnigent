@@ -142,7 +142,10 @@ describe("launchBestOfN", () => {
       if (id === "conv_ag_cursor") return { queued: false, denied: true };
       return { queued: true };
     });
-    vi.mocked(updateSession).mockResolvedValue({} as Session);
+    vi.mocked(updateSession).mockImplementation(async (id) => {
+      if (id === "conv_ag_claude") throw new Error("label write refused");
+      return {} as Session;
+    });
 
     const result = await launchBestOfN({
       sourceSessionId: "conv_source",
@@ -152,10 +155,14 @@ describe("launchBestOfN", () => {
       attempts: [claude, codex, polly, cursor].map((agent) => ({ agent })),
     });
 
-    // A denied attempt stays in the run; nothing retries around the policy.
+    // A denied or unlinked attempt stays in the run; nothing retries around the policy.
     expect(result.sessionIds).toEqual(["conv_ag_claude", "conv_ag_polly", "conv_ag_cursor"]);
     expect(result.failures).toEqual([
       { agentName: "Codex", message: "branch already exists" },
+      {
+        agentName: "Claude Code",
+        message: "It isn't linked to the other attempts: label write refused",
+      },
       { agentName: "Polly", message: "The task wasn't sent: runner offline" },
       { agentName: "Cursor", message: "A policy blocked the task, so no turn started." },
     ]);

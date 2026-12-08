@@ -336,6 +336,67 @@ describe("KeepAttemptDialog", () => {
     ).toBeVisible();
     expect(screen.queryByTestId("keep-attempt-others")).toBeNull();
     expect(screen.getByTestId("keep-attempt-confirm")).toBeDisabled();
+
+    // A dialog checked before another tab kept a different attempt checks again on confirm.
+    cleanup();
+    vi.mocked(getSessionSlim).mockImplementation(async (id) => attempt(id));
+    renderKeep({ archive_worktree_cleanup: true });
+    await screen.findByTestId("keep-attempt-others");
+    fireEvent.click(screen.getByTestId("keep-attempt-remove-worktrees"));
+    vi.mocked(getSessionSlim).mockImplementation(async (id) =>
+      attempt(id, { archived: id === "conv_a" }),
+    );
+    fireEvent.click(screen.getByTestId("keep-attempt-confirm"));
+    expect(
+      await screen.findByText("This attempt is archived, so it can't be kept. Unarchive it first."),
+    ).toBeVisible();
+    expect(screen.getByTestId("keep-attempt-confirm")).toBeDisabled();
+    expect(toast.error).not.toHaveBeenCalled();
+    expect(mutateAsync).not.toHaveBeenCalled();
+    expect(deleteRunGrids).not.toHaveBeenCalled();
+    expect(navigateMock).not.toHaveBeenCalled();
+  });
+
+  it("asks again when the run changed or can't be rechecked on confirm", async () => {
+    vi.mocked(getSessionSlim).mockImplementation(async (id) => attempt(id));
+    renderKeep({ archive_worktree_cleanup: true });
+    await screen.findByTestId("keep-attempt-others");
+    fireEvent.click(screen.getByTestId("keep-attempt-remove-worktrees"));
+
+    vi.mocked(getSessionSlim).mockImplementation(async (id) =>
+      attempt(id, { archived: id === "conv_c" }),
+    );
+    fireEvent.click(screen.getByTestId("keep-attempt-confirm"));
+    await waitFor(() =>
+      expect(screen.getByTestId("keep-attempt-others")).toHaveTextContent(/^Title conv_b$/),
+    );
+    expect(screen.getByTestId("keep-attempt-remove-worktrees")).not.toBeChecked();
+    expect(toast.error).toHaveBeenCalledWith(
+      "The attempts changed since this opened. Check them and confirm again.",
+    );
+    expect(mutateAsync).not.toHaveBeenCalled();
+
+    vi.mocked(getSessionSlim).mockRejectedValue(new ApiError("Internal Server Error", 500, null));
+    fireEvent.click(screen.getByTestId("keep-attempt-confirm"));
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "Couldn't check the other attempts.",
+    );
+    expect(screen.getByTestId("keep-attempt-confirm")).toBeDisabled();
+    expect(mutateAsync).not.toHaveBeenCalled();
+
+    vi.mocked(getSessionSlim).mockImplementation(async (id) =>
+      attempt(id, { archived: id === "conv_c" }),
+    );
+    fireEvent.click(screen.getByTestId("keep-attempt-recheck"));
+    await screen.findByTestId("keep-attempt-others");
+    fireEvent.click(screen.getByTestId("keep-attempt-confirm"));
+    await waitFor(() => expect(navigateMock).toHaveBeenCalledWith("/c/conv_a"));
+    expect(mutateAsync).toHaveBeenCalledExactlyOnceWith({
+      ids: ["conv_b"],
+      archived: true,
+      deleteWorktreeIds: undefined,
+    });
+    expect(toast.success).toHaveBeenCalledWith("Kept Attempt 1 · Codex. Archived 1 other attempt.");
   });
 
   it("stays on the grid when archiving fails", async () => {
