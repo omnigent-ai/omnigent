@@ -2591,6 +2591,20 @@ class ConversationStore(ABC):
         """
         ...
 
+    def release_external_session_id(self, conversation_id: str, value: str) -> bool:
+        """
+        Clear the conversation's external session id if it is still *value*.
+
+        Lets a replacement become the only conversation matching that
+        external session before the one it replaces is deleted.
+
+        :param conversation_id: Conversation to update, e.g. ``"conv_abc123"``.
+        :param value: The external session id to release.
+        :returns: ``True`` if the id was cleared, ``False`` if the conversation
+            is gone or holds a different id.
+        """
+        raise NotImplementedError
+
     @abstractmethod
     def create_session_with_agent(
         self,

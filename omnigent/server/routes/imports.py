@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import hashlib
 import json
 import logging
@@ -497,6 +498,14 @@ def create_imports_router(
             await conversation_store.delete_conversation(conversation.id)
             raise
         if replace_conversation_id is not None and replace_conversation_id != conversation.id:
+            # Released first, so a failed delete can't leave the replaced session
+            # winning the external-session dedupe over this import.
+            with contextlib.suppress(NotImplementedError):
+                await asyncio.to_thread(
+                    conversation_store.release_external_session_id,
+                    replace_conversation_id,
+                    external_session_id,
+                )
             await conversation_store.delete_conversation(replace_conversation_id)
         return conversation.id, title
 

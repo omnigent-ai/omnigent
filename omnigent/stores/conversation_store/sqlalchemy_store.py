@@ -6701,6 +6701,25 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
         return _to_conversation(ap_row, meta, labels)
 
+    def release_external_session_id(self, conversation_id: str, value: str) -> bool:
+        """Clear the conversation's external session id if it is still *value*."""
+
+        def release(session: Session) -> bool:
+            result = session.execute(
+                update(SqlConversationMetadata)
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.id == conversation_id,
+                    SqlConversationMetadata.external_session_id == value,
+                )
+                .values(external_session_id=None)
+            )
+            return cast(_RowCountResult, result).rowcount > 0
+
+        return run_write_transaction(
+            self._session_immediate, "release_external_session_id", release
+        )
+
     def create_session_with_agent(
         self,
         *,
