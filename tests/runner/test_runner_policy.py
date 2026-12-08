@@ -123,18 +123,16 @@ async def test_success_deny_verdict_passed_through() -> None:
     assert verdict["reason"] == "blocked"
 
 
-class _LegacyDenyingServerClient:
-    """A server predating side calls: any LLM_RESPONSE deny marks the turn's reply denied."""
+class _RecordingDenyingServerClient(_StatusServerClient):
+    """A server that denies every evaluation and records the ones it receives."""
 
     def __init__(self) -> None:
+        super().__init__(200, {"result": "POLICY_ACTION_DENY", "reason": "secret"})
         self.evaluated: list[dict[str, Any]] = []
-        self.reply_marked_denied = False
 
-    async def post(self, _url: str, *, json: dict[str, Any], timeout: float) -> httpx.Response:
+    async def post(self, url: str, *, json: dict[str, Any], timeout: float) -> httpx.Response:
         self.evaluated.append(json["event"])
-        if json["event"]["type"] == "PHASE_LLM_RESPONSE":
-            self.reply_marked_denied = True
-        return httpx.Response(200, json={"result": "POLICY_ACTION_DENY", "reason": "secret"})
+        return await super().post(url, json=json, timeout=timeout)
 
 
 @pytest.mark.parametrize("phase", ["PHASE_LLM_REQUEST", "PHASE_LLM_RESPONSE"])
@@ -143,7 +141,7 @@ async def test_replay_summary_evaluations_reach_only_servers_that_accept_them(
     phase: str, server_accepts: bool
 ) -> None:
     """A summary denied on an older server would replace the turn's own reply."""
-    server = _LegacyDenyingServerClient()
+    server = _RecordingDenyingServerClient()
     harness = _CapturingHarnessClient()
     await _evaluate_policy_via_omnigent(
         server_client=server,  # type: ignore[arg-type]
@@ -160,11 +158,11 @@ async def test_replay_summary_evaluations_reach_only_servers_that_accept_them(
     if server_accepts:
         assert [event["type"] for event in server.evaluated] == [phase]
     else:
-        assert server.evaluated == [] and not server.reply_marked_denied
+        assert server.evaluated == []
         assert "restored-history summaries" in verdict["reason"]
 
     # The turn's own evaluations still reach an older server.
-    ordinary = _LegacyDenyingServerClient()
+    ordinary = _RecordingDenyingServerClient()
     await _evaluate_policy_via_omnigent(
         server_client=ordinary,  # type: ignore[arg-type]
         harness_client=harness,  # type: ignore[arg-type]

@@ -943,6 +943,44 @@ def _checkpoint_item(message: Message) -> _JsonObject:
     return {"type": "message", "role": "assistant", "content": text}
 
 
+# Checkpoint blocks whose content is text rather than an attachment.
+_CHECKPOINT_TEXT_BLOCK_TYPES = frozenset({"text", "input_text", "output_text"})
+
+
+def _checkpoint_survives_storage(messages: list[Message]) -> bool:
+    """
+    Whether storing a checkpoint of *messages* keeps every attachment in it.
+
+    Storage strips inline payloads, and a resolved attachment no longer carries
+    the upload reference a reload would fetch it back through. Text is not
+    checked: a data URI quoted in text is shortened the same way in any history.
+
+    :param messages: Inner messages the checkpoint would replay.
+    :returns: ``False`` when storage would drop an attachment or reject the checkpoint.
+    """
+    from omnigent.entities.conversation import CompactionData
+
+    items = [_checkpoint_item(message) for message in messages]
+    try:
+        stored = CompactionData(
+            summary="", last_item_id="", token_count=0, compacted_messages=items
+        ).compacted_messages
+    except ValueError:
+        return False
+    return _checkpoint_attachments(stored or []) == _checkpoint_attachments(items)
+
+
+def _checkpoint_attachments(items: list[_JsonObject]) -> list[object]:
+    """The non-text content blocks of checkpoint items, in order."""
+    return [
+        block
+        for item in items
+        if isinstance(item.get("content"), list)
+        for block in item["content"]
+        if not (isinstance(block, dict) and block.get("type") in _CHECKPOINT_TEXT_BLOCK_TYPES)
+    ]
+
+
 def _is_compact_command(content: object) -> bool:
     """
     Whether a user message's content is exactly the ``/compact`` command.
@@ -3800,6 +3838,14 @@ class ClaudeSDKExecutor(Executor):
             omitted, retained = messages[:latest_index] + messages[latest_index + 1 :], []
         else:
             omitted, retained = _split_replayed_history(messages, chunk_tokens)
+            # Later rounds retain only some of these; spend no summary on a lossy checkpoint.
+            if not _checkpoint_survives_storage(retained):
+                logger.warning(
+                    "ClaudeSDKExecutor: restored history for session %s retains attachments "
+                    "a checkpoint cannot keep; replaying only the newest messages that fit.",
+                    session_key,
+                )
+                return None
         calls = 0
         for _ in range(_REPLAY_COMPACTION_MAX_ROUNDS):
             summary = ""

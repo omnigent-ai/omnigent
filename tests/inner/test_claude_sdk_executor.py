@@ -29,6 +29,7 @@ from omnigent.inner.executor import (
     TurnCancelled,
     TurnComplete,
 )
+from omnigent.inner.native_attachments import framework_notice_block
 from tests._helpers.live_server import terminate_process
 from tests._helpers.managed_mcp import expand_entry_value
 from tests._helpers.stdio_jsonrpc import read_json_line, write_json_line
@@ -8379,6 +8380,8 @@ def _make_recovery_fake_sdk(summaries=()):
                 self.prompts = []
                 self._query = None
                 self._transport = _make_transport_with_process(None)
+                # Kept after a force close detaches the transport.
+                self.process = self._transport._process
                 summarizer = getattr(options, "system_prompt", None) == summary_prompt
                 self.reply = scripted.pop(0) if summarizer and scripted else None
                 self.disconnected = False
@@ -8729,6 +8732,83 @@ async def test_restored_history_over_budget_is_summarized_before_the_first_turn(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("kind", ["image", "text_file"])
+@pytest.mark.parametrize("position", ["latest", "retained", "summarized"])
+async def test_restored_history_attachments_survive_the_stored_checkpoint(kind, position) -> None:
+    """A checkpoint is stored only if a reload can still recover every retained attachment."""
+    import httpx
+
+    from omnigent.entities.conversation import CompactionData
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.executor import CompactionComplete, CompactionFailed
+    from omnigent.inner.native_attachments import resolve_session_item_file_references
+
+    payload = b"The vault code is HERON-7. " * 8
+    content_type, block_type = (
+        ("image/png", "input_image") if kind == "image" else ("text/plain", "input_file")
+    )
+
+    def serve_upload(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/content"):
+            return httpx.Response(200, content=payload)
+        return httpx.Response(200, json={"content_type": content_type, "name": "upload"})
+
+    def message(role, text, attached=False):
+        blocks = [{"type": "input_text", "text": text}]
+        if attached:
+            blocks.insert(0, {"type": block_type, "file_id": "file_upload"})
+        return {"type": "message", "role": role, "content": blocks}
+
+    # Stored items keep the upload's file_id; the runner inlines its bytes.
+    stored = [
+        message("user", "Here is the upload.", attached=position == "summarized"),
+        message("assistant", "Noted."),
+        *({"type": "message", **prior} for prior in _long_prior_messages() * 2),
+        message("user", "Look at this.", attached=position == "retained"),
+        message("assistant", "Seen."),
+        message("user", "What is the vault code?", attached=position == "latest"),
+    ]
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(serve_upload), base_url="https://example.test"
+    ) as server:
+        resolved = await resolve_session_item_file_references(
+            server, session_id="s1", items=[dict(item) for item in stored]
+        )
+    messages = [{"role": item["role"], "content": item["content"]} for item in resolved]
+    fake_sdk = _make_recovery_fake_sdk()
+    # Room to retain an image, which the replay counts as 2,000 tokens.
+    executor = ClaudeSDKExecutor(model="claude-sonnet-4-5", context_window=8_400)
+    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
+        events = [event async for event in executor.run_turn(messages, [], "")]
+
+    assert isinstance(events[-1], TurnComplete)
+    checkpoints = [event for event in events if isinstance(event, CompactionComplete)]
+    if position == "summarized":
+        # A summarized attachment reaches the summarizer and leaves nothing to restore.
+        [completed] = checkpoints
+        if kind == "text_file":
+            assert "HERON-7" in fake_sdk.summarizers[0].prompts[0]
+        persisted = CompactionData(
+            summary=completed.summary,
+            last_item_id="item_1",
+            token_count=completed.token_count,
+            compacted_messages=completed.compacted_messages,
+        )
+        assert persisted.compacted_messages == completed.compacted_messages
+        return
+    # Stored, the checkpoint would lose the inlined bytes and their upload reference,
+    # so the turn trims instead and the stored items keep the file_id for reloads.
+    assert checkpoints == []
+    assert any(isinstance(event, CompactionFailed) for event in events)
+    assert fake_sdk.summarizers == []
+    [[prompt]] = [client.prompts for client in fake_sdk.turn_clients]
+    sent = json.dumps([frame async for frame in prompt]) if not isinstance(prompt, str) else prompt
+    assert "[Earlier messages omitted to fit" in sent
+    # An image is sent as its bytes; a text file as its decoded text.
+    assert (base64.b64encode(payload).decode() if kind == "image" else "HERON-7") in sent
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "summarizer_reply",
     [
@@ -8768,8 +8848,6 @@ async def test_restored_history_summarizer_failure_falls_back_to_trimming(
     assert "turn-0" in summarizer.prompts[0]
     # Only the turn's own client remains; the summarizer's is closed and unregistered.
     assert set(executor._clients) == {"default"} and executor._replay_compactions == {}
-    if not deadline:
-        assert summarizer.disconnected
     [turn_client] = fake_sdk.turn_clients
     [prompt] = turn_client.prompts
     assert "[Earlier messages omitted to fit the model's context window: 2.]" in prompt
@@ -8779,6 +8857,13 @@ async def test_restored_history_summarizer_failure_falls_back_to_trimming(
     assert events[-1].usage["input_tokens"] == billed
     assert events[-1].usage["context_tokens"] == 15
     await executor.close()
+    if deadline:
+        # A summarizer cut off by the deadline has its CLI stopped in the background.
+        async with asyncio.timeout(5):
+            while not summarizer.process.terminate.called:
+                await asyncio.sleep(0.01)
+    else:
+        assert summarizer.disconnected
 
 
 @pytest.mark.asyncio
@@ -8792,6 +8877,7 @@ async def test_restored_history_too_large_to_summarize_is_trimmed_without_calls(
     with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
         events = [event async for event in executor.run_turn(messages, [], "")]
 
+    assert isinstance(events[-1], TurnComplete)
     assert any(isinstance(event, CompactionFailed) for event in events)
     assert fake_sdk.summarizers == []
     [turn_client] = fake_sdk.turn_clients
@@ -8913,7 +8999,7 @@ async def test_summary_that_still_overflows_the_replay_is_summarized_again(round
 @pytest.mark.asyncio
 @pytest.mark.parametrize("pinned_model", ["claude-sonnet-4-5", None])
 async def test_cold_compact_command_summarizes_the_whole_restored_history(pinned_model) -> None:
-    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+    from omnigent.inner.claude_sdk_executor import _REPLAY_SUMMARY_HEADING, ClaudeSDKExecutor
     from omnigent.inner.executor import CompactionComplete
 
     fake_sdk = _make_recovery_fake_sdk(
@@ -8928,11 +9014,17 @@ async def test_cold_compact_command_summarizes_the_whole_restored_history(pinned
     executor = ClaudeSDKExecutor(model=pinned_model)
     evaluated = []
 
-    async def allow(phase, data):
+    async def deny_summary_bearing_turns(phase, data):
         evaluated.append((phase, data))
-        return SimpleNamespace(action="POLICY_ACTION_ALLOW", reason=None)
+        # A cold /compact never sends the rebuilt turn, so this check must not veto it.
+        summary_turn = not data.get("replay_summary") and _REPLAY_SUMMARY_HEADING in data.get(
+            "last_user_message", ""
+        )
+        return SimpleNamespace(
+            action="POLICY_ACTION_DENY" if summary_turn else "POLICY_ACTION_ALLOW", reason="no"
+        )
 
-    executor._policy_evaluator = allow
+    executor._policy_evaluator = deny_summary_bearing_turns
     fact = base64.b64encode(b"Deploy key is OSPREY-42.").decode()
     messages = [
         {
@@ -9126,35 +9218,6 @@ async def test_close_while_a_rebuilt_turn_starts_launches_no_summarizer() -> Non
 
 
 @pytest.mark.asyncio
-async def test_cold_compact_sends_no_turn_request_so_none_is_checked() -> None:
-    """A cold /compact never sends the turn's rebuilt prompt, so no request check vetoes it."""
-    from omnigent.inner.claude_sdk_executor import _REPLAY_SUMMARY_HEADING, ClaudeSDKExecutor
-    from omnigent.inner.executor import CompactionComplete
-
-    fake_sdk = _make_recovery_fake_sdk(["Everything so far."])
-    executor = ClaudeSDKExecutor(model="claude-sonnet-4-5")
-
-    async def deny_summary_bearing_turns(phase, data):
-        summary_turn = not data.get("replay_summary") and _REPLAY_SUMMARY_HEADING in data.get(
-            "last_user_message", ""
-        )
-        return SimpleNamespace(
-            action="POLICY_ACTION_DENY" if summary_turn else "POLICY_ACTION_ALLOW", reason="no"
-        )
-
-    executor._policy_evaluator = deny_summary_bearing_turns
-    messages = [
-        *_long_prior_messages(),
-        {"role": "user", "content": [{"type": "input_text", "text": "/compact"}]},
-    ]
-    with patch("omnigent.inner.claude_sdk_executor._ensure_sdk", return_value=fake_sdk):
-        events = [event async for event in executor.run_turn(messages, [], "")]
-
-    assert any(isinstance(event, CompactionComplete) for event in events)
-    assert isinstance(events[-1], TurnComplete)
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("rounds", ["refit", "exhausted"])
 async def test_cold_compact_summary_must_fit_the_replay(rounds) -> None:
     from omnigent.inner.claude_sdk_executor import _REPLAY_SUMMARY_HEADING, ClaudeSDKExecutor
@@ -9270,6 +9333,44 @@ def test_checkpoint_keeps_tool_history_as_assistant_text() -> None:
         "role": "assistant",
         "content": "tool result: print('hi')",
     }
+
+
+_QUOTED_DATA_URI = "url(data:font/woff2;base64," + "A" * 400 + ")"
+_INLINE_IMAGE = {"type": "input_image", "image_url": "data:image/png;base64," + "A" * 400}
+_RESIZE_NOTICE = framework_notice_block({"width": 9, "height": 9})
+
+
+@pytest.mark.parametrize(
+    ("message", "survives"),
+    [
+        ({"role": "assistant", "content": f"The CSS has {_QUOTED_DATA_URI}."}, True),
+        ({"role": "tool_result", "content": _QUOTED_DATA_URI}, True),
+        ({"role": "user", "content": [{"type": "input_text", "text": _QUOTED_DATA_URI}]}, True),
+        ({"role": "user", "content": [{"type": "input_image", "file_id": "file_1"}]}, True),
+        ({"role": "user", "content": [_INLINE_IMAGE]}, False),
+        (
+            {
+                "role": "user",
+                "content": [
+                    {"type": "input_file", "file_data": "data:text/plain;base64," + "A" * 400}
+                ],
+            },
+            False,
+        ),
+        (
+            {
+                "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}, _RESIZE_NOTICE],
+            },
+            False,
+        ),
+    ],
+)
+def test_checkpoint_survives_storage_only_with_its_attachments(message, survives) -> None:
+    """Storage may shorten quoted text, but not drop an attachment a reload cannot fetch."""
+    from omnigent.inner.claude_sdk_executor import _checkpoint_survives_storage
+
+    assert _checkpoint_survives_storage([message]) is survives
 
 
 @pytest.mark.asyncio
