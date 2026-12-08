@@ -795,10 +795,13 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     drawn_line = sidebar.locator("diffs-container").get_by_text("return text.split()")
     expect(drawn_line.first).to_be_visible(timeout=60_000)
 
-    # The toolbar's first item, its file count, is a ring of the PR's files marked viewed,
-    # and counts down once a mark is cleared.
+    # The toolbar leads with its filters; the file count after them is a ring of the PR's files
+    # marked viewed, and counts down once a mark is cleared.
     toolbar = sidebar.get_by_role("toolbar", name="Diff review")
-    expect(toolbar.locator(":scope > :first-child")).to_have_attribute(
+    expect(toolbar.locator(":scope > :first-child")).to_have_accessible_name(
+        "Filter changed files"
+    )
+    expect(toolbar.locator('[data-slot="separator"] + *')).to_have_attribute(
         "data-testid", "diff-review-file-count"
     )
     viewed_count = toolbar.get_by_test_id("diff-review-file-count").get_by_role("progressbar")

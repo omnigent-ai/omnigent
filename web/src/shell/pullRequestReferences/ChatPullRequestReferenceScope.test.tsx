@@ -2,6 +2,8 @@
 // read through the session's host, around the chat's own PR menu. Rendered through the real chat
 // markdown and reference scope; the host's lookup and method check are stubbed.
 
+import type * as IdentityModule from "@/lib/identity";
+import type * as PullRequestRpcModule from "@/lib/pullRequestRpc";
 import type * as SessionPullRequestsModule from "@/newPullRequestPage/hooks/useSessionPullRequests";
 import type * as LinkBehaviorModule from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -19,6 +21,28 @@ const host = vi.hoisted(() => ({
   lookups: [] as { session: string; url: string; answer: (data: unknown) => void }[],
 }));
 
+// Counts every read of a session's PR overview, the classic REST one and Pull Requests v2's.
+const overviewReads = vi.hoisted(() => ({ count: 0 }));
+vi.mock("@/lib/pullRequestRpc", async (importOriginal) => {
+  const actual = await importOriginal<typeof PullRequestRpcModule>();
+  return {
+    ...actual,
+    readPullRequestRpc: ((...args: Parameters<typeof actual.readPullRequestRpc>) => {
+      if (args[1] === "getPullRequest") overviewReads.count += 1;
+      return actual.readPullRequestRpc(...args);
+    }) as typeof actual.readPullRequestRpc,
+  };
+});
+vi.mock("@/lib/identity", async (importOriginal) => {
+  const actual = await importOriginal<typeof IdentityModule>();
+  return {
+    ...actual,
+    authenticatedFetch: (...args: Parameters<typeof actual.authenticatedFetch>) => {
+      if (String(args[0]).includes("/resources/github")) overviewReads.count += 1;
+      return actual.authenticatedFetch(...args);
+    },
+  };
+});
 vi.mock("@/lib/workspaceSurfaces", () => ({ usePullRequestsV2: () => host.pullRequestsV2 }));
 vi.mock("@/pullRequestPage/pullRequestPageRoute", async (importOriginal) => ({
   ...(await importOriginal<Record<string, unknown>>()),
@@ -59,9 +83,11 @@ vi.mock("@/newPullRequestPage/hooks/useSessionPullRequests", async (importOrigin
 
 import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
 import { ConversationScopeContext } from "@/components/chat/conversationScope";
+import { sessionPullRequestsKey } from "@/newPullRequestPage/hooks/useSessionPullRequests";
 import { FileViewerContext } from "@/shell/FileViewerContext";
 
 import { PULL_REQUEST_OPEN_DESTINATION_STORAGE_KEY } from "@/lib/pullRequestOpenDestination";
+import { referenceQueryKey } from "@/lib/pullRequestReferences/useReferencedPullRequest";
 
 import { ChatPullRequestReferenceScope } from "./ChatPullRequestReferenceScope";
 
@@ -130,6 +156,7 @@ async function answer(data: unknown) {
 }
 
 beforeEach(() => {
+  overviewReads.count = 0;
   queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   Object.assign(host, {
     pullRequestsV2: true,
@@ -168,6 +195,115 @@ describe("a chat PR link's hover card", () => {
     expect(within(card).getByLabelText("Pull request status: Open")).toBeInTheDocument();
     // Without pull request tabs in this chat's sidebar, a click already opens it on GitHub.
     expect(within(card).queryByRole("button")).toBeNull();
+  });
+
+  /** The session's PR as its overview read it, sent at `dispatchedAt`. */
+  const overview = (state: string, dispatchedAt: number) => ({
+    object: "session.github.info",
+    available: true,
+    dispatched_at: dispatchedAt,
+    pr: { url: PR_URL, number: 12, title: FOUND.title, state, is_draft: false, head_ref: "fix" },
+  });
+  /** The session's stored list, its PR's state fetched `checkedAgoMs` ago. */
+  const stored = (state: string, checkedAgoMs = 60_000) => ({
+    synced: true,
+    prs: [
+      {
+        url: PR_URL,
+        host: "github.com",
+        repository: "acme/app",
+        number: 12,
+        title: FOUND.title,
+        relationship: "attached",
+        state,
+        is_draft: false,
+        state_checked_at: (Date.now() - checkedAgoMs) / 1000,
+      },
+    ],
+  });
+  /** Waits out a tick, so a lookup or read that would go out has. */
+  const settle = () =>
+    act(async () => {
+      await new Promise((resolve) => {
+        setTimeout(resolve, 50);
+      });
+    });
+
+  it.each([
+    ["the main chat's overview", "conv_1", undefined],
+    ["a side chat's overview", "side_1", "side_1"],
+  ])(
+    "shows a PR %s already has, with no lookup and no read of its own",
+    async (_name, session, sideChat) => {
+      const user = userEvent.setup();
+      queryClient.setQueryData(
+        ["pr-page-github-info", session],
+        overview("MERGED", Date.now() - 5_000),
+      );
+      renderChat({ sideChat });
+      const link = await screen.findByRole("link", { name: `the fix, Merged: ${FOUND.title}` });
+      expect(link).toHaveAttribute("data-pull-request-state", "merged");
+      await user.tab();
+      const card = await screen.findByTestId("pull-request-reference-card");
+      expect(within(card).getByLabelText("Pull request status: Merged")).toBeInTheDocument();
+      await settle();
+      expect(host.lookups).toHaveLength(0);
+      expect(queryClient.isFetching()).toBe(0);
+      expect(overviewReads.count).toBe(0);
+    },
+  );
+
+  it("keeps a newer answer over an overview read sent before it, however late it arrives", async () => {
+    // A lookup sent 2 s ago said MERGED; an overview sent 3 s ago, saying OPEN, arrives after it.
+    const now = Date.now();
+    queryClient.setQueryData(referenceQueryKey(PR_URL, "conv_1"), {
+      kind: "found",
+      pr: { ...FOUND, state: "MERGED" },
+      readAt: now - 2_000,
+    });
+    renderChat();
+    expect(await screen.findByRole("link", { name: /the fix, Merged/ })).toBeInTheDocument();
+    act(() => {
+      queryClient.setQueryData(["pr-page-github-info", "conv_1"], overview("OPEN", now - 3_000));
+    });
+    await settle();
+    expect(queryClient.getQueryData(referenceQueryKey(PR_URL, "conv_1"))).toMatchObject({
+      pr: { state: "MERGED" },
+      readAt: now - 2_000,
+    });
+    // The cache tells the link in a later tick; once it has, the link still says Merged.
+    await settle();
+    expect(screen.getByRole("link", { name: /the fix, Merged/ })).toBeInTheDocument();
+    // One sent later replaces it.
+    act(() => {
+      queryClient.setQueryData(["pr-page-github-info", "conv_1"], overview("CLOSED", now - 1_000));
+    });
+    expect(await screen.findByRole("link", { name: /the fix, Closed/ })).toBeInTheDocument();
+  });
+
+  it("keeps a newer lookup over the stored list, even with the server's clock ahead", async () => {
+    // A lookup said MERGED; the stored list still says OPEN, checked "later" by a clock a minute fast.
+    queryClient.setQueryData(referenceQueryKey(PR_URL, "conv_1"), {
+      kind: "found",
+      pr: { ...FOUND, state: "MERGED" },
+      readAt: Date.now() - 1_000,
+    });
+    renderChat();
+    expect(await screen.findByRole("link", { name: /the fix, Merged/ })).toBeInTheDocument();
+    act(() => {
+      queryClient.setQueryData(sessionPullRequestsKey("conv_1"), stored("OPEN", -60_000));
+    });
+    await settle();
+    await settle();
+    expect(screen.getByRole("link", { name: /the fix, Merged/ })).toBeInTheDocument();
+  });
+
+  it("looks up a PR only the stored list knows, since its check time is on the server's clock", async () => {
+    queryClient.setQueryData(sessionPullRequestsKey("conv_1"), stored("OPEN"));
+    renderChat();
+    await answer({ ...FOUND, state: "MERGED" });
+    expect(host.lookups.map(({ url }) => url)).toEqual([PR_URL]);
+    expect(await screen.findByRole("link", { name: /the fix, Merged/ })).toBeInTheDocument();
   });
 
   it("keeps the chat's PR menu on the link, before and after its status arrives", async () => {

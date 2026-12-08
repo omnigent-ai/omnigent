@@ -144,6 +144,7 @@ function serve({
   level = OWNER,
   identities = [LEAD, REVIEWER, DESIGNER],
   reviewerIds: initialReviewerIds,
+  reviewStage,
   override,
   projectConfig = {},
   betaAvailable = false,
@@ -158,6 +159,7 @@ function serve({
   level?: number;
   identities?: unknown[];
   reviewerIds?: string[];
+  reviewStage?: string | null;
   override?: (
     method: string,
     path: string,
@@ -180,6 +182,7 @@ function serve({
     enabled: true,
     mandate: "Keep payments safe.",
     stages: { stages: [{ id: "open", name: "Open" }], initial_stage_id: "open" },
+    ...(reviewStage !== undefined && { review_stage: reviewStage }),
     permission_level: owned ? MANAGER : level,
     beta_available: betaAvailable,
   };
@@ -331,7 +334,12 @@ function LocationProbe() {
   return <output data-testid="location">{location.pathname}</output>;
 }
 
-function renderHome(factory = true, showSettings = false, factoryAvailable = factory) {
+function renderHome(
+  factory = true,
+  showSettings = false,
+  factoryAvailable = factory,
+  onSettingsSubmit?: () => void,
+) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   render(
     <QueryClientProvider client={client}>
@@ -349,7 +357,20 @@ function renderHome(factory = true, showSettings = false, factoryAvailable = fac
               element={
                 <>
                   <ProjectHomePage />
-                  {showSettings && <FactoryOptInField projectId={PROJECT_ID} />}
+                  {showSettings &&
+                    (onSettingsSubmit ? (
+                      <form
+                        aria-label="Project settings"
+                        onSubmit={(event) => {
+                          event.preventDefault();
+                          onSettingsSubmit();
+                        }}
+                      >
+                        <FactoryOptInField projectId={PROJECT_ID} />
+                      </form>
+                    ) : (
+                      <FactoryOptInField projectId={PROJECT_ID} />
+                    ))}
                 </>
               }
             />
@@ -1653,6 +1674,172 @@ function OwnershipProbe() {
 }
 
 describe("Factory routing and opt-in", () => {
+  it.each(["ordered", "scalar"] as const)(
+    "shows and repairs a missing reviewer across the board, setup and Team (%s)",
+    async (mode) => {
+      const ordered = mode === "ordered";
+      const recorded = serve({
+        owned: true,
+        ...(ordered
+          ? { reviewerIds: [] }
+          : { identities: [LEAD, { ...REVIEWER, reviewer: false }, DESIGNER] }),
+        reviewStage: "open",
+      });
+      renderHome(true, true);
+
+      const boardStatus = await screen.findByRole("region", { name: "Agent review" });
+      const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
+      expect(within(boardStatus).getByText("No reviewer set")).toBeInTheDocument();
+      expect(within(boardStatus).queryByRole("combobox")).not.toBeInTheDocument();
+      expect(within(setupStatus).getByText("No reviewer set")).toBeInTheDocument();
+
+      const initialDialog = await openTeam();
+      pick(initialDialog, "Routing");
+      expect(within(initialDialog).getByText("No reviewer set")).toBeInTheDocument();
+      fireEvent.click(within(initialDialog).getByRole("button", { name: "Close" }));
+
+      fireEvent.change(within(setupStatus).getByRole("combobox", { name: "Choose reviewer" }), {
+        target: { value: REVIEWER_ID },
+      });
+      await waitFor(() =>
+        expect(within(boardStatus).queryByText("No reviewer set")).not.toBeInTheDocument(),
+      );
+      expect(within(boardStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
+      expect(within(setupStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
+      expect(writes(recorded).at(-1)).toEqual({
+        method: "PUT",
+        path: `${PROJECT}/factory/reviewer`,
+        body: JSON.stringify(
+          ordered ? { identity_ids: [REVIEWER_ID] } : { identity_id: REVIEWER_ID },
+        ),
+      });
+
+      const dialog = await openTeam();
+      pick(dialog, "Routing");
+      if (ordered) expect(within(dialog).getByText("Reviewer (first)")).toBeInTheDocument();
+      else
+        expect(within(dialog).getByRole("combobox", { name: "Reviews changes" })).toHaveValue(
+          REVIEWER_ID,
+        );
+    },
+  );
+
+  it("keeps a project without a review workflow in its manual owner-only state", async () => {
+    serve({ owned: true, reviewerIds: [], reviewStage: null });
+    renderHome(true, true);
+
+    const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
+    expect(await within(setupStatus).findByText("Project owner only")).toBeInTheDocument();
+    await screen.findByRole("button", { name: "Team" });
+    expect(screen.queryByRole("region", { name: "Agent review" })).not.toBeInTheDocument();
+    expect(
+      within(setupStatus).queryByText("Automatic review handoffs need a configured role."),
+    ).not.toBeInTheDocument();
+    expect(within(setupStatus).queryByRole("combobox")).not.toBeInTheDocument();
+  });
+
+  it("keeps reviewer-status retries from submitting project settings", async () => {
+    const submit = vi.fn();
+    const recorded = serve({
+      owned: true,
+      reviewerIds: [],
+      reviewStage: "open",
+      override: (method, path) =>
+        method === "GET" && path === `${PROJECT}/identities`
+          ? [503, { error: { message: "Temporary failure" } }]
+          : undefined,
+    });
+    renderHome(true, true, true, submit);
+
+    const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
+    const retry = await within(setupStatus).findByRole("button", { name: "Try again" });
+    const identityReadCount = () =>
+      recorded.filter(
+        ({ method, path }) => method === "GET" && path.split("?")[0] === `${PROJECT}/identities`,
+      ).length;
+    expect(retry).toHaveAttribute("type", "button");
+
+    const readsBeforeRetry = identityReadCount();
+    fireEvent.click(retry);
+    await waitFor(() => expect(identityReadCount()).toBeGreaterThan(readsBeforeRetry));
+    expect(submit).not.toHaveBeenCalled();
+    expect(writes(recorded)).toEqual([]);
+  });
+
+  it("keeps cached reviewer details visible when refresh fails and retries from setup only", async () => {
+    let failIdentityReads = false;
+    const recorded = serve({
+      owned: true,
+      reviewerIds: [REVIEWER_ID],
+      reviewStage: "open",
+      override: (method, path) =>
+        failIdentityReads && method === "GET" && path === `${PROJECT}/identities`
+          ? [503, { error: { message: "Temporary failure" } }]
+          : undefined,
+    });
+    const client = renderHome(true, true);
+
+    const boardStatus = await screen.findByRole("region", { name: "Agent review" });
+    const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
+    expect(within(boardStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
+    expect(within(setupStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
+
+    failIdentityReads = true;
+    await act(() => client.invalidateQueries({ queryKey: factoryKeys.identities(PROJECT_ID) }));
+
+    expect(await within(setupStatus).findByRole("alert")).toHaveTextContent(
+      "Reviewer details may be out of date.",
+    );
+    expect(within(setupStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
+    expect(within(boardStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
+    expect(
+      within(boardStatus).queryByRole("button", { name: "Try again" }),
+    ).not.toBeInTheDocument();
+
+    const readsBeforeRetry = recorded.filter(
+      ({ method, path }) => method === "GET" && path.split("?")[0] === `${PROJECT}/identities`,
+    ).length;
+    failIdentityReads = false;
+    fireEvent.click(within(setupStatus).getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(within(setupStatus).queryByRole("alert")).not.toBeInTheDocument());
+    expect(
+      recorded.filter(
+        ({ method, path }) => method === "GET" && path.split("?")[0] === `${PROJECT}/identities`,
+      ),
+    ).toHaveLength(readsBeforeRetry + 1);
+  });
+
+  it.each(["ordered", "scalar"] as const)(
+    "keeps a missing reviewer repair usable after a rejected %s write",
+    async (mode) => {
+      const ordered = mode === "ordered";
+      serve({
+        owned: true,
+        ...(ordered
+          ? { reviewerIds: [] }
+          : { identities: [LEAD, { ...REVIEWER, reviewer: false }, DESIGNER] }),
+        reviewStage: "open",
+        override: (method, path) =>
+          method === "PUT" && path === `${PROJECT}/factory/reviewer`
+            ? [403, { error: { message: "Reviewer selection was rejected" } }]
+            : undefined,
+      });
+      renderHome(true, true);
+
+      const boardStatus = await screen.findByRole("region", { name: "Agent review" });
+      const setupStatus = await screen.findByRole("region", { name: "Reviewer setup" });
+      const picker = within(setupStatus).getByRole("combobox", { name: "Choose reviewer" });
+      fireEvent.change(picker, { target: { value: REVIEWER_ID } });
+
+      expect(await within(setupStatus).findByRole("alert")).toHaveTextContent(
+        "Reviewer selection was rejected",
+      );
+      expect(within(boardStatus).getByText("No reviewer set")).toBeInTheDocument();
+      expect(within(setupStatus).getByText("No reviewer set")).toBeInTheDocument();
+      expect(picker).not.toBeDisabled();
+    },
+  );
+
   it("retains cached ownership after a failed project-list refresh", async () => {
     let failed = false;
     serve({

@@ -8591,6 +8591,9 @@ describe("Rules contents", () => {
     const projectHeader = within(navigation.parentElement!);
     const ticketPanel = () => within(screen.getByTestId("factory-ticket-panel"));
     expect(recorded.filter(({ path }) => /\/identities|\/shares/.test(path))).toEqual([]);
+    expect(screen.getByRole("region", { name: "Agent review" })).toHaveTextContent(
+      "Reviewer details in Team",
+    );
     if (manager && editing) {
       fireEvent.click(await within(board).findByRole("link", { name: /Fix the login redirect/ }));
       fireEvent.change(await ticketPanel().findByRole("textbox", { name: "Comment" }), {
