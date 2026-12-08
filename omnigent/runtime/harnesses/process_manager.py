@@ -40,7 +40,7 @@ import httpx
 from omnigent._platform import IS_WINDOWS
 from omnigent.acp_cli_harnesses import ACP_CLI_HARNESSES
 from omnigent.debug_logging import debug_event
-from omnigent.harness_aliases import canonicalize_harness
+from omnigent.harness_aliases import canonicalize_harness, is_acp_harness
 from omnigent.harness_plugins import missing_install_packages
 from omnigent.inner import _proc
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task, close_subprocess_transport
@@ -531,7 +531,11 @@ def _model_env_key(harness: str) -> str:
     :returns: The env-var key, e.g. ``"HARNESS_CLAUDE_SDK_MODEL"`` for
         ``"claude-sdk"`` or ``"HARNESS_CODEX_MODEL"`` for ``"codex"``.
     """
-    return f"HARNESS_{harness.upper().replace('-', '_')}_MODEL"
+    return (
+        "HARNESS_ACP_MODEL"
+        if is_acp_harness(harness)
+        else f"HARNESS_{harness.upper().replace('-', '_')}_MODEL"
+    )
 
 
 _LIVE_MODEL_CONFIG_HARNESSES = frozenset({"qwen"})
@@ -951,7 +955,7 @@ class HarnessProcessManager:
                 respawn_reason = "harness_respawn_policy_change"
             elif (
                 entry is not None
-                and harness == "acp"
+                and is_acp_harness(harness)
                 and env is not None
                 and entry.acp_config != _acp_startup_config(env)
             ):
@@ -962,7 +966,7 @@ class HarnessProcessManager:
                 respawn_reason = "harness_respawn_agent_switch"
             elif entry is not None and not (
                 harness in _LIVE_MODEL_CONFIG_HARNESSES
-                or (harness == "acp" and entry.acp_config.get("HARNESS_ACP_MODEL_LIST"))
+                or (is_acp_harness(harness) and entry.acp_config.get("HARNESS_ACP_MODEL_LIST"))
             ):
                 # Most harnesses bake the model into the subprocess env. A
                 # later model change respawns them; curated ACP and harnesses
@@ -1106,6 +1110,14 @@ class HarnessProcessManager:
         :returns: ``True`` if a subprocess entry exists.
         """
         return conversation_id in self._entries
+
+    def note_applied_model(
+        self, conversation_id: str, client: httpx.AsyncClient, model: str | None
+    ) -> None:
+        """Keep a confirmed live switch from restarting the same worker on its next turn."""
+        entry = self._entries.get(conversation_id)
+        if entry is not None and entry.client is client:
+            entry.model = model
 
     def registered_client(self, conversation_id: str) -> httpx.AsyncClient | None:
         """Snapshot the registered client without spawning or refreshing its lease.
@@ -1466,7 +1478,7 @@ class HarnessProcessManager:
                 # triggers a respawn in ``get_client`` — the model is a fixed
                 # process env var, not re-read per turn.
                 model=(env or {}).get(_model_env_key(harness)),
-                acp_config=_acp_startup_config(env) if harness == "acp" else None,
+                acp_config=_acp_startup_config(env) if is_acp_harness(harness) else None,
                 os_env_config=effective_env.get(_os_env_key(harness)),
             )
         except BaseException:

@@ -514,6 +514,7 @@ function ScheduledTaskDialogContent({
     }
   }
   const [agentMenuOpen, setAgentMenuOpen] = useState(false);
+  const [modelMenuOpen, setModelMenuOpen] = useState(false);
   function changeAgentMenuOpen(next: boolean) {
     setAgentMenuOpen(next);
     handleSelectOpenChange(next);
@@ -996,6 +997,7 @@ function ScheduledTaskDialogContent({
     workerSandboxMode,
     workerModel,
     open && (editedWorkerSettings !== null || creatingTriggerWorkers),
+    false,
   );
   const harnessSettings = useScheduledHarnessSettings(
     agents?.find((agent) => agent.id === effectiveAgentId),
@@ -1003,6 +1005,7 @@ function ScheduledTaskDialogContent({
     sandboxMode,
     pickedModel,
     open,
+    modelMenuOpen,
   );
   const supportsModel = harnessSettings.supportsModel;
   const supportsPermission = harnessSettings.permissions.length > 0;
@@ -2426,6 +2429,7 @@ function ScheduledTaskDialogContent({
                           allowCreateCustomAgent={false}
                           open={agentMenuOpen}
                           onOpenChange={changeAgentMenuOpen}
+                          onConfigOpenChange={setModelMenuOpen}
                           dropdownModal={false}
                           contentClassName="w-80"
                           contentAlign="end"

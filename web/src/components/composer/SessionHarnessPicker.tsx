@@ -14,6 +14,8 @@ import { useSessionModelLabel } from "@/hooks/useSessionModelLabel";
 import { MODEL_PICKER_KEYS } from "@/hooks/useModelPickerHotkey";
 import { codexEffortLevelsForModel, findNativeModelOption } from "@/lib/codexNativeModels";
 import { modelConfigurationSourceRows } from "@/lib/modelConfigurationSource";
+import { useQuery } from "@tanstack/react-query";
+import { getSessionSlim } from "@/lib/sessionsApi";
 import { useChatStore } from "@/store/chatStore";
 import { nativeCodingAgentForHarness } from "@/lib/nativeCodingAgents";
 import { nativeModelLabel } from "@/components/HarnessConfigControls";
@@ -35,6 +37,7 @@ import {
 } from "@/lib/composerModelLabel";
 import { ComposerAgentIcon } from "@/components/ComposerAgentIcon";
 import {
+  acpEffortLevelsForModel,
   effortAfterModelChange,
   selectedModelForPicker,
   type NativeModelPickerKind,
@@ -147,6 +150,16 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   const currentConversationId = () => sessionId ?? useChatStore.getState().conversationId;
   // Store calls for the active conversation keep their exact arguments; a fixed session adds its id.
   const target: [] | [string] = sessionId === undefined ? [] : [sessionId];
+  useQuery({
+    queryKey: ["session-acp-model-options", conversationId],
+    queryFn: ({ signal }) => getSessionSlim(conversationId!, { listAcpModels: true, signal }),
+    enabled: Boolean(
+      conversationId && configOpen && modelPickerKind === "acp" && !inferenceConfigured,
+    ),
+    staleTime: 0,
+    refetchOnWindowFocus: false,
+    refetchOnReconnect: false,
+  });
   const sessionHarness = useSessionField(sessionId, (state) => state.sessionHarness);
   const subAgentName = useSessionField(sessionId, (state) => state.subAgentName);
   const pendingModelChange = useSessionField(sessionId, (state) => state.pendingModelChange);
@@ -205,9 +218,11 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
       : compactModelTriggerLabel(
           modelSummary ?? nativeAgent?.displayName ?? harnessLabel ?? "Session",
         );
+  const modelEfforts =
+    modelPickerKind === "acp" ? acpEffortLevelsForModel : codexEffortLevelsForModel;
   const availableEfforts =
-    modelPickerKind === "codex"
-      ? codexEffortLevelsForModel(codexModelOptions, pickerSelectedModel)
+    modelPickerKind === "codex" || modelPickerKind === "acp"
+      ? modelEfforts(codexModelOptions, pickerSelectedModel)
       : effortLevels;
   useEffect(() => {
     if (!openNonce || openNonce === appliedOpenNonce.current) return;
@@ -251,11 +266,9 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
       selectedEffort !== null &&
       (isFusionModelUid(modelId) ||
         (nextEffort === undefined &&
-          modelPickerKind === "codex" &&
-          effortAfterModelChange(
-            selectedEffort,
-            codexEffortLevelsForModel(codexModelOptions, modelId),
-          ) === null))
+          (modelPickerKind === "codex" || modelPickerKind === "acp") &&
+          effortAfterModelChange(selectedEffort, modelEfforts(codexModelOptions, modelId)) ===
+            null))
     )
       await store.setEffort(null, ...target);
     if (costRoutingEligible && routingOn && currentConversationId() === sourceSessionId)
@@ -379,8 +392,8 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   const cycleModel = staged?.model ? staged.model.id : pickerSelectedModel;
   const cycleRoutingOn = routingOn && staged?.model === undefined;
   const cycleEffortLevels =
-    modelPickerKind === "codex" || modelPickerKind === "devin"
-      ? codexEffortLevelsForModel(codexModelOptions, cycleModel)
+    modelPickerKind === "codex" || modelPickerKind === "devin" || modelPickerKind === "acp"
+      ? modelEfforts(codexModelOptions, cycleModel)
       : availableEfforts;
   const stageModel = (
     key: string,
@@ -388,8 +401,8 @@ export const SessionHarnessPicker = memo(function SessionHarnessPicker({
   ) => {
     const previous = cycleDraftRef.current;
     const levels =
-      modelPickerKind === "codex" || modelPickerKind === "devin"
-        ? codexEffortLevelsForModel(codexModelOptions, id)
+      modelPickerKind === "codex" || modelPickerKind === "devin" || modelPickerKind === "acp"
+        ? modelEfforts(codexModelOptions, id)
         : availableEfforts;
     const effort = previous?.sessionId === conversationId ? previous.effort : undefined;
     const next = {

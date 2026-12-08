@@ -7929,6 +7929,18 @@
             "description": "Reasoning configuration, e.g. `{\"effort\": \"medium\"}`.",
             "title": "Reasoning"
           },
+          "reported_model": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Reported Model"
+          },
           "status": {
             "description": "Lifecycle status, one of `\"queued\"`, `\"in_progress\"`, `\"completed\"`, `\"failed\"`, `\"incomplete\"`, `\"cancelled\"`.",
             "title": "Status",
@@ -24068,6 +24080,16 @@
             "schema": {
               "default": true,
               "title": "Include Live Status",
+              "type": "boolean"
+            }
+          },
+          {
+            "in": "query",
+            "name": "list_acp_models",
+            "required": false,
+            "schema": {
+              "default": false,
+              "title": "List Acp Models",
               "type": "boolean"
             }
           },

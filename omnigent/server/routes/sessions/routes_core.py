@@ -265,6 +265,7 @@ from omnigent.server.routes._sessions.orchestration import (
     _persist_model_change_note,
     _publish_runner_recovered_status,
     _read_session_snapshot_inputs,
+    _resolve_harness_impl_is_acp,
     _run_managed_launch,
     _session_is_moving,
     _session_is_starting,
@@ -740,13 +741,20 @@ def _codex_update_unconfirmed(result: _RunnerForwardResult) -> bool:
 
 
 def _unsupported_model_detail(result: _RunnerForwardResult | None) -> str | None:
-    """Return the runner's reason when the terminal has no way to select the requested model."""
-    if result is None or _runner_reply_field(result.body, "error") != (
-        "claude_native_model_unsupported"
-    ):
+    """Return the runner's reason when the runtime rejected the requested model."""
+    if result is None:
+        return None
+    err = _runner_reply_field(result.body, "error")
+    if err not in ("claude_native_model_unsupported", "session_settings_rejected"):
         return None
     detail = _runner_reply_field(result.body, "detail")
-    return detail if isinstance(detail, str) and detail else "This terminal cannot use that model."
+    if isinstance(detail, str) and detail:
+        return detail
+    return (
+        "This terminal cannot use that model."
+        if err == "claude_native_model_unsupported"
+        else "This session cannot use that model."
+    )
 
 
 @dataclasses.dataclass(frozen=True)
@@ -3069,6 +3077,7 @@ def register_core_routes(
         include_items: bool = Query(default=True),
         include_liveness: bool = Query(default=True),
         include_live_status: bool = Query(default=True),
+        list_acp_models: bool = Query(default=False),
         refresh_state: bool = Query(default=False),
         include_usage: bool = Query(default=True),
     ) -> SessionResponse:
@@ -3138,6 +3147,7 @@ def register_core_routes(
             liveness_lookup=liveness_lookup if include_liveness else None,
             include_items=include_items,
             include_live_status=include_live_status,
+            list_acp_models=list_acp_models,
             include_usage=include_usage,
             runner_exit_reports=runner_exit_reports,
             refresh_state=refresh_state,
@@ -5325,6 +5335,41 @@ def register_core_routes(
         )
         combined_model_forward = False
         _model_forward = None
+        acp_model_first = (
+            live_model_change
+            and effort_changed
+            and not codex_native
+            and await asyncio.to_thread(_resolve_harness_impl_is_acp, updated, agent_store)
+        )
+        if acp_model_first:
+            _model_forward = await _forward_session_change_to_runner(
+                session_id,
+                runner_router,
+                {"type": "model_change", "model": updated.model_override},
+                timeout_s=settings_forward_timeout,
+            )
+            if (
+                _model_forward is not None
+                and _model_forward.status_code >= 400
+                and conv is not None
+            ):
+                await _restore_refused_settings(
+                    conversation_store,
+                    session_id,
+                    previous=conv,
+                    attempted=updated,
+                    restore_model=True,
+                    live_change=live_change,
+                    began=began,
+                    saved=saved,
+                )
+                raise OmnigentError(
+                    _unsupported_model_detail(_model_forward)
+                    or "The runner did not confirm the model change.",
+                    code=ErrorCode.INVALID_INPUT
+                    if _model_forward.status_code == 400
+                    else ErrorCode.RUNNER_UNAVAILABLE,
+                )
         if (
             live_forward
             and (effort is not None or clear_effort)
@@ -5371,6 +5416,33 @@ def register_core_routes(
                         effort_event,
                         timeout_s=settings_forward_timeout,
                     )
+            if effort_forward is not None and conv is not None:
+                refusal = _unsupported_model_detail(effort_forward)
+                if (
+                    refusal
+                    and _runner_reply_field(effort_forward.body, "error")
+                    == "session_settings_rejected"
+                ):
+                    await _restore_refused_settings(
+                        conversation_store,
+                        session_id,
+                        previous=conv,
+                        attempted=updated,
+                        restore_model=live_model_change and not acp_model_first,
+                        live_change=live_change,
+                        began=began,
+                        saved=saved,
+                    )
+                    raise OmnigentError(refusal, code=ErrorCode.INVALID_INPUT)
+                actual = _runner_reply_field(effort_forward.body, "acp_active_effort")
+                if effort and isinstance(actual, str) and actual != effort:
+                    await asyncio.to_thread(
+                        conversation_store.restore_session_settings_if_matches,
+                        session_id,
+                        previous=dataclasses.replace(updated, reasoning_effort=actual),
+                        attempted=updated,
+                    )
+                    updated = dataclasses.replace(updated, reasoning_effort=actual)
             if codex_native and (
                 (effort_forward is None and model_applied)
                 or (
@@ -5409,7 +5481,7 @@ def register_core_routes(
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 )
         if live_model_change:
-            if not combined_model_forward:
+            if not combined_model_forward and not acp_model_first:
                 _model_forward = await _forward_session_change_to_runner(
                     session_id,
                     runner_router,
@@ -5479,6 +5551,25 @@ def register_core_routes(
                         code=ErrorCode.RUNNER_UNAVAILABLE,
                     )
             else:
+                unsupported = (
+                    _unsupported_model_detail(_model_forward)
+                    if _model_forward is not None and _model_forward.status_code == 400
+                    else None
+                )
+                if unsupported is not None:
+                    if conv is not None:
+                        await _restore_refused_settings(
+                            conversation_store,
+                            session_id,
+                            previous=conv,
+                            attempted=updated,
+                            restore_model=True,
+                            restore_effort=False,
+                            live_change=live_change,
+                            began=began,
+                            saved=saved,
+                        )
+                    raise OmnigentError(unsupported, code=ErrorCode.INVALID_INPUT)
                 await _persist_model_change_note(
                     session_id,
                     updated.model_override,

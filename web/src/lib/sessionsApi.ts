@@ -1618,6 +1618,7 @@ export async function fetchSessionRepositoryBranches(
  * cached slim snapshot serve a caller that expected items.
  */
 export interface GetSessionSlimOptions {
+  listAcpModels?: boolean;
   /**
    * Ask the AP server to refresh runner-backed session state before
    * returning the snapshot. Used by page-load/bind paths so a browser
@@ -1637,6 +1638,7 @@ export async function getSessionSlim(
     include_liveness: "false",
     include_usage: "false",
   });
+  if (options.listAcpModels) params.set("list_acp_models", "true");
   if (options.refreshState === true) params.set("refresh_state", "true");
   const readMarker = muteReadMarker();
   const res = await authenticatedFetch(
