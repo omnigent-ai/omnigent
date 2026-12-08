@@ -53,19 +53,20 @@ answer, how a pending review is finished or discarded, and the commit history.
   **Open <sub-agent>** opens that sub-agent's session, where the pull request
   shows in full, and **Open on GitHub** opens the pull request there. The list
   row's menu offers the same **Open <sub-agent>**.
-- `changes-toolbar`: The Changes tab's toolbar leads with its filters: the filter
+- `changes-toolbar`: At 440 px and wider, the Changes tab's toolbar leads with its filters: the filter
   menu, the test-file toggle and **Collapse all files**, then a divider and the
   counts, so the buttons keep their place as the counts change. **Diff options** (the
   sliders button), find, the conversation arrows and the tree toggle stay at the
-  right. **Diff options** opens a panel with segmented controls for **Diff layout**
+  right. There, **Diff options** opens a panel with segmented controls for **Diff layout**
   and **Sort changed files** and a **Wrap long lines** switch; the Diffs review adds a
   **Hide whitespace changes** switch, which a pull request's patch can't offer. Each
   control runs the same command as ⌘K, and the layout, whitespace and wrapping
   follow at once in every open review, tab, window and file viewer.
 - `changes-viewed-filter`: The filter menu's **Show viewed files** row, on by default,
   shows how many files are viewed; turning it off hides them, and ⌘K offers the same
-  as the **Viewed files** setting. A file marked viewed while it's off stays listed,
-  folded, until a filter changes.
+  as the **Viewed files** setting. A file marked viewed while it's off, one at a time
+  or through ⌘K's **Mark all files as viewed**, stays listed, folded, until a filter
+  changes.
 - `changes-viewed-progress`: After the toolbar's filters, the Changes tab shows how
   many of the pull request's files are viewed, in place of its file count: a ring
   that fills as files are marked **Viewed**, and **3 / 6 viewed**. It counts every file whatever the
@@ -76,7 +77,7 @@ answer, how a pending review is finished or discarded, and the commit history.
 - `changes-narrow-toolbar`: With `pull_requests_v2` on, a Changes or Diffs review under
   440 px wide keeps only its counts, **Diff options**, find, the conversation arrows
   and the tree toggle in its toolbar. **Diff options** lists the filters (languages,
-  test files, generated and owned files, **Clear filters**), then the whitespace and
+  test files, generated, viewed and owned files, **Clear filters**), then the whitespace and
   collapse toggles, sorting and **Wrap long lines**, and lights up while any of them
   is on. ⌘K's **Filter changed files** opens it. With the flag off, the narrow toolbar
   keeps its filter button and **More view options** menu.
