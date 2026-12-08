@@ -7977,7 +7977,7 @@ async def _forward_native_terminal_message(
     agent_revision: str | None = None,
     native_shell_authorized: bool = False,
     factory_capped_input: bool = False,
-) -> None:
+) -> str | None:
     """
     Forward one Omnigent web-chat message to the native terminal harness.
 
@@ -8003,7 +8003,7 @@ async def _forward_native_terminal_message(
     :param input_delivery: Queued input identifiers and original enqueue time.
     :param agent_revision: Effective spec revision used to invalidate runner caches.
     :param native_shell_authorized: Owner authorization for this shell delivery.
-    :returns: None.
+    :returns: The original delivery attempt when the runner acknowledges a duplicate.
     :raises HTTPException: 502 when the runner or harness rejects
         the injection request.
     """
@@ -8139,6 +8139,15 @@ async def _forward_native_terminal_message(
             input_delivery,
         ),
     )
+    try:
+        acknowledgement = resp.json()
+    except ValueError:
+        return None
+    if isinstance(acknowledgement, dict) and acknowledgement.get("status") == "duplicate":
+        attempt = acknowledgement.get("accepted_delivery_attempt_id")
+        if isinstance(attempt, str) and re.fullmatch(r"[0-9a-f]{32}", attempt):
+            return attempt
+    return None
 
 
 async def _persist_session_event(
@@ -9924,7 +9933,7 @@ async def _dispatch_session_event_to_runner_impl(
             )
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_requested")
-            await _forward_native_terminal_message(
+            accepted_attempt = await _forward_native_terminal_message(
                 runner_client,
                 session_id,
                 conv,
@@ -9946,6 +9955,20 @@ async def _dispatch_session_event_to_runner_impl(
                 ),
             )
             forwarded = True
+            fresh_attempt = input_delivery.get("delivery_attempt_id")
+            # Older runners omit the original attempt: keep their pending entry as before.
+            if (
+                pending_id is not None
+                and isinstance(fresh_attempt, str)
+                and accepted_attempt is not None
+                and accepted_attempt != fresh_attempt
+            ):
+                # This attempt injected nothing. Preserve an entry replaced during the forward.
+                removed = pending_inputs.resolve(
+                    session_id, pending_id, delivery_attempt_id=fresh_attempt
+                )
+                if removed is not None:
+                    pending_id = None
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_accepted")
             log_input_event(

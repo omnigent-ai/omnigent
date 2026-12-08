@@ -1,3 +1,5 @@
+// Guards Factory Team editing, permissions and role-session navigation.
+import type * as NewChatModule from "@/shell/NewChatDialog";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
@@ -17,7 +19,10 @@ import { FactoryOptInField } from "./FactoryOptInField";
 import { ROLE_TEMPLATES, SETTINGS_NOTE, SNAPSHOT_NOTE, teamAccess } from "./FactoryTeamDialog";
 
 vi.mock("@/shell/Sidebar", () => ({ useProjectFolderMenu: vi.fn() }));
-vi.mock("@/shell/NewChatDialog", () => ({ NewChatLandingScreen: () => null }));
+vi.mock("@/shell/NewChatDialog", async (importOriginal) => ({
+  ...(await importOriginal<typeof NewChatModule>()),
+  NewChatLandingScreen: () => null,
+}));
 vi.mock("@/projectHome/ProjectKanbanBoard", () => ({
   ProjectKanbanBoard: () => <p data-testid="sessions-board">Sessions</p>,
 }));
@@ -1350,16 +1355,43 @@ describe("the Factory Team", () => {
   });
 
   it("starts a role's session through its start route, with no body, and opens it", async () => {
-    const recorded = serve({ owned: true });
+    let waiting = true;
+    const recorded = serve({
+      owned: true,
+      override: (method, path) =>
+        waiting && method === "POST" && path === `${PROJECT}/identities/${DESIGNER_ID}/session`
+          ? [
+              400,
+              {
+                error: {
+                  code: "factory_role_agent_required",
+                  message: "Connect a host to start the Designer",
+                },
+              },
+            ]
+          : undefined,
+    });
     renderHome();
     const dialog = await openTeam();
     pick(dialog, "Designer");
+    fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
+
+    fireEvent.click(
+      await within(dialog).findByRole("button", {
+        name: "Connect a host to start the Designer",
+      }),
+    );
+    const connect = await screen.findByRole("dialog", { name: "Connect a host" });
+    expect(within(connect).getByText(/omni host --server/)).toBeVisible();
+    fireEvent.click(within(connect).getByRole("button", { name: "Close" }));
+    waiting = false;
     fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
 
     await waitFor(() =>
       expect(screen.getByTestId("location")).toHaveTextContent(`/c/${NEW_SESSION}`),
     );
     expect(writes(recorded)).toEqual([
+      { method: "POST", path: `${PROJECT}/identities/${DESIGNER_ID}/session`, body: undefined },
       { method: "POST", path: `${PROJECT}/identities/${DESIGNER_ID}/session`, body: undefined },
     ]);
   });

@@ -1776,6 +1776,81 @@ describe("omnigent SDK pending input", () => {
     expect(first).toHaveBeenCalledTimes(1);
   });
 
+  describe("while the viewer decides whether to let the space see their sessions", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("holds a session call's deadline until the decision, then runs it from a full deadline", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      let outcome = "pending";
+      client.sessions.list({ limit: 5 }, { timeoutMs: 1_000 }).then(
+        () => {
+          outcome = "listed";
+        },
+        (error: { code: string }) => {
+          outcome = error.code;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(0);
+
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(outcome).toBe("pending");
+
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: false });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(outcome).toBe("pending");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(outcome).toBe("DEADLINE_EXCEEDED");
+    });
+
+    it("keeps a session call that starts meanwhile without a deadline until the decision", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+      let outcome = "pending";
+      client.sessions.list({ limit: 5 }, { timeoutMs: 1_000 }).then(
+        () => {
+          outcome = "listed";
+        },
+        (error: { code: string }) => {
+          outcome = error.code;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(outcome).toBe("pending");
+
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: false });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(outcome).toBe("DEADLINE_EXCEEDED");
+    });
+
+    it("does not hold a data call's deadline", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+      let outcome = "pending";
+      client.data
+        .collection("cards")
+        .get("c1", { timeoutMs: 1_000 })
+        .then(
+          () => {
+            outcome = "read";
+          },
+          (error: { code: string }) => {
+            outcome = error.code;
+          },
+        );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(outcome).toBe("DEADLINE_EXCEEDED");
+    });
+  });
+
   it("never hands a listener an older report after a newer one", async () => {
     const runtime = loadRuntime();
     const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
