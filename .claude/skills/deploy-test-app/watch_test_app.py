@@ -411,7 +411,8 @@ def command_watch_status(_args: argparse.Namespace) -> int:
     deploy.check_app_identity(app)
     server = app["url"].rstrip("/")
     config = yaml.safe_load((REGULAR_STATE_DIR / "config.yaml").read_text()) or {}
-    host_id = (config.get("host") or {}).get("host_id")
+    # Config stores "host_<hex>"; the API lists the bare hex id.
+    host_id = str((config.get("host") or {}).get("host_id") or "").removeprefix("host_")
     status, _, body = deploy.http_get(f"{server}/v1/hosts", deploy.bearer_token())
     hosts = json.loads(body).get("hosts", []) if status == 200 else []
     listed = next((h for h in hosts if h.get("host_id") == host_id), {})
