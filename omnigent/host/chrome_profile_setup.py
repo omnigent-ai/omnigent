@@ -816,7 +816,11 @@ class ChromeProfileSetup:
                     if ended(state, session_id):
                         continue
                     for url in urls:
-                        created = await cdp.command("Target.createTarget", {"url": url})
+                        # Its own window: Chrome paints only the front tab of a
+                        # window, so tabs sharing one would freeze each other's view.
+                        created = await cdp.command(
+                            "Target.createTarget", {"url": url, "newWindow": True}
+                        )
                         opened.setdefault(session_id, []).append(str(created["targetId"]))
                 if opened:
                     for target_id in startup:

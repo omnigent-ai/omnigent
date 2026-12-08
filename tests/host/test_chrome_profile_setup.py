@@ -659,13 +659,17 @@ class _ScriptedCdp:
 
     def __init__(self, snapshots: list[list[dict[str, Any]]], events: list[dict[str, Any]]):
         self._snapshots = snapshots
+        self.calls: list[tuple[str, Any]] = []
         self.events: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         for event in events:
             self.events.put_nowait(event)
 
     async def command(self, method: str, params: Any = None) -> dict[str, Any]:
+        self.calls.append((method, params))
         if method == "Target.getTargets":
             return {"targetInfos": self._snapshots.pop(0) if self._snapshots else []}
+        if method == "Target.createTarget":
+            return {"targetId": f"T{len(self.calls)}"}
         return {}
 
 
@@ -706,3 +710,23 @@ async def test_a_stop_signal_during_setup_closes_the_setup_window(host: ChromeBr
     await poll_until_async(lambda: not window.is_running() or window.status() == "zombie")
     assert (await _finished(outcomes)).reason == REASON_CHROME_EXITED
     await setup.close()
+
+
+async def test_each_reopened_page_opens_in_its_own_window(tmp_path: Path) -> None:
+    host = _new_host(tmp_path)
+    host.state_file.parent.mkdir(parents=True, exist_ok=True)
+    setup = _setup(host, [])
+    cdp = _ScriptedCdp([[_page("startup", "about:blank", "default")]], [])
+
+    @contextlib.asynccontextmanager
+    async def browser() -> AsyncIterator[Any]:
+        yield cdp
+
+    setup._browser = browser  # type: ignore[method-assign]
+    pages = {"session-a": ["https://a.example.com/1", "https://a.example.com/2"]}
+    await setup._reopen({**pages, "session-b": ["https://b.example.com/mail"]}, {})
+
+    # Chrome paints only a window's front tab, so each page needs its own window.
+    created = [params for method, params in cdp.calls if method == "Target.createTarget"]
+    assert len(created) == 3
+    assert all(params["newWindow"] is True for params in created)
