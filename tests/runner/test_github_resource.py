@@ -2292,7 +2292,7 @@ def test_commit_fallback_fetch_retries_without_forbidden_checks_field(
     ]
 
 
-@pytest.mark.parametrize("failure", [None, "api", "enterprise_auth", "invalid_json"])
+@pytest.mark.parametrize("failure", [None, "api", "enterprise_host", "invalid_json"])
 def test_busy_pr_reads_latest_comments_without_losing_feed_on_failure(monkeypatch, failure):
     old = [{"body": f"old-{i}", "createdAt": "2026-01-01"} for i in range(100)]
     latest = [
@@ -2300,7 +2300,7 @@ def test_busy_pr_reads_latest_comments_without_losing_feed_on_failure(monkeypatc
         for i in range(100)
     ]
     calls = []
-    host = "ghe.example.com" if failure == "enterprise_auth" else "github.com"
+    host = "ghe.example.com" if failure == "enterprise_host" else "github.com"
     monkeypatch.setattr(github_resource, "_list_accounts", lambda _root: (False, []))
 
     def gh(argv, **kwargs):
@@ -2353,10 +2353,11 @@ def test_busy_pr_reads_latest_comments_without_losing_feed_on_failure(monkeypatc
     payload = github_resource._comments_payload(data)
     assert payload["timeline_events"] == []
     assert payload["timeline_partial"] is True
-    assert len(calls) == 2
-    if failure == "enterprise_auth":
-        assert calls[1][0] == ["auth", "status", "-h", "ghe.example.com"]
+    if failure == "enterprise_host":
+        # gh named another host than the chosen github.com account's, so nothing more is read.
+        assert len(calls) == 1
         return
+    assert len(calls) == 2
     assert calls[1][0][:4] == ["api", "--hostname", "github.com", "graphql"]
     assert "--cache" not in calls[1][0]
     assert "number=17" in calls[1][0]

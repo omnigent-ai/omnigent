@@ -47,7 +47,7 @@ import {
   useQuery,
   useQueryClient,
 } from "@tanstack/react-query";
-import { useCallback, useEffect, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useReducer, useSyncExternalStore } from "react";
 import {
   appendReviewReply,
   type ReviewComment,
@@ -1687,6 +1687,9 @@ const reviewCommentDestination = createStoredChoicePreference(
 
 function usePullRequestCommentDraft(key: readonly string[]) {
   const queryClient = useQueryClient();
+  // React Query re-renders a moment after a write. A field showing the draft must re-render
+  // within its input event, or React resets the field and the caret jumps to the end.
+  const [, showWrite] = useReducer((writes: number) => writes + 1, 0);
   const initialDraft: PullRequestCommentDraft = { body: "", pending: false, error: null };
   const { data: draft = initialDraft } = useQuery<PullRequestCommentDraft>({
     queryKey: key,
@@ -1695,10 +1698,12 @@ function usePullRequestCommentDraft(key: readonly string[]) {
     enabled: false,
     gcTime: 24 * 60 * 60 * 1000,
   });
-  const updateDraft = (update: Partial<PullRequestCommentDraft>) =>
+  const updateDraft = (update: Partial<PullRequestCommentDraft>) => {
     queryClient.setQueryData<PullRequestCommentDraft>(key, (current) =>
       current ? { ...current, ...update } : current,
     );
+    showWrite();
+  };
   return { draft, updateDraft };
 }
 

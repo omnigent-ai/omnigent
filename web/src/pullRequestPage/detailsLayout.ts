@@ -38,6 +38,8 @@ export interface PullRequestDetailsState {
     reviewers?: readonly PullRequestReviewer[];
     headRef?: string | null;
     baseRef?: string | null;
+    /** Where the head branch's commits live, such as a fork; null when unknown or deleted. */
+    headRepositoryUrl?: string | null;
   };
   /** The GitHub account the session's host acts as on this PR, where it reports one. */
   hostAccount?: string | null;

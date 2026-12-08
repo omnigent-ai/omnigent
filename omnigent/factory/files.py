@@ -45,10 +45,10 @@ from omnigent.factory.ticket_store import (
 from omnigent.factory.tickets import require_level
 from omnigent.runtime.content_resolver import (
     MAX_ATTACHMENT_UPLOAD_BYTES,
-    _is_text_like_attachment,
     _resolve_content_type,
     attachment_text_type_for_extension,
     attachment_upload_limit,
+    is_text_like_attachment,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
 from omnigent.stores.file_store.sqlalchemy_store import merge_file_metadata
@@ -71,6 +71,7 @@ ATTACHMENT_PAGE_DEFAULT = 20
 FILENAME_MAX_CHARS = 255
 CONTENT_TYPE_MAX_CHARS = 256
 LINK_URL_MAX_CHARS = 2_048
+VIDEO_TYPES = frozenset({"video/mp4", "video/webm", "video/quicktime", "video/ogg", "video/x-m4v"})
 TITLE_MAX_CHARS = 200
 DESCRIPTION_MAX_CHARS = 2_000
 #: File rows each transaction of a project delete removes.
@@ -108,17 +109,20 @@ def upload_type(filename: str, declared: str | None) -> tuple[str, int]:
 
     The limits are the ones session attachments use: each type's limit from
     :func:`~omnigent.runtime.content_resolver.attachment_upload_limit`, capped by
-    ``MAX_ATTACHMENT_UPLOAD_BYTES``. Images, PDFs and text are accepted.
+    ``MAX_ATTACHMENT_UPLOAD_BYTES``. Factory also accepts allowlisted video at
+    that same overall cap; session attachment policy is unchanged.
 
     :raises OmnigentError: ``INVALID_INPUT`` for any other type.
     """
     content_type = _resolve_content_type(declared, filename)
     limit = attachment_upload_limit(content_type)
+    if content_type in VIDEO_TYPES:
+        limit = MAX_ATTACHMENT_UPLOAD_BYTES
     if limit is None and (by_extension := attachment_text_type_for_extension(filename)):
         content_type, limit = by_extension, attachment_upload_limit(by_extension)
     if limit is None:
         raise OmnigentError(
-            f"Project files can be images, PDFs or text, not {content_type}",
+            f"Project files can be images, PDFs or text, or supported videos, not {content_type}",
             code=ErrorCode.INVALID_INPUT,
         )
     if len(content_type) > CONTENT_TYPE_MAX_CHARS:
@@ -244,11 +248,14 @@ def save_file(
     description: str | None = None,
     ticket_id: str | None = None,
     folder: str | None = None,
+    replace_id: str | None = None,
 ) -> dict[str, Any]:
     """Save a file to the project and, with *ticket_id*, attach it to that ticket.
 
     Every ticket output is written here. An agent's file is an ``artifact`` and a
     person's an ``upload``. With *folder* it goes in that folder, which is registered.
+    With *replace_id*, update that file while keeping its identity, provenance and
+    ticket association. Omitted title, description and folder fields are preserved.
     The caller checks the upload's size against :func:`upload_type`'s limit before
     reading it.
     """
@@ -269,6 +276,7 @@ def save_file(
         description=description,
         ticket_id=ticket_id,
         folder=folder,
+        replace_id=replace_id,
     )
 
 
@@ -319,6 +327,7 @@ def save_link(
     description: str | None = None,
     ticket_id: str | None = None,
     folder: str | None = None,
+    replace_id: str | None = None,
 ) -> dict[str, Any]:
     """Save a web link in the project's files scope, optionally attached to a ticket."""
     require_level(caller, LEVEL_EDIT)
@@ -335,6 +344,7 @@ def save_link(
         description=description,
         ticket_id=ticket_id,
         folder=folder,
+        replace_id=replace_id,
         destination=_saved_link_url(caller, link_url),
     )
 
@@ -351,6 +361,7 @@ def _save(
     ticket_id: str | None,
     folder: str | None,
     destination: str | None = None,
+    replace_id: str | None = None,
 ) -> dict[str, Any]:
     require_level(caller, LEVEL_EDIT)
     _file_store, artifact_store = _stores(factory)
@@ -381,6 +392,39 @@ def _save(
     if len(json.dumps(metadata).encode("utf-8")) > MAX_STORED_VALUE_BYTES:
         raise _invalid("The file title and description are too large to store")
     lifecycle = factory.file_lifecycle
+    if replace_id is not None:
+        existing = _scoped_file(factory, caller.project.id, replace_id)
+
+        def check(stored: StoredFile) -> None:
+            _require_agent_artifact(caller, stored, "replace")
+            if is_link(stored) != (destination is not None):
+                raise _invalid("Replace a saved link with a link, or a file with a file")
+
+        check(existing)
+        # Replacements preserve provenance and ticket association.
+        changes = {
+            key: fields.get(key)
+            for key, supplied in (("title", title), ("description", description))
+            if supplied is not None
+        }
+        if folder is not None:
+            changes[FOLDER_KEY] = fields.get(FOLDER_KEY)
+        if destination is not None:
+            changes["link_url"] = destination
+        stored = lifecycle.replace(
+            caller.project.id,
+            existing.id,
+            filename=filename,
+            content_type=content_type,
+            content=content,
+            changes=changes,
+            check=check,
+            artifacts=artifact_store,
+        )
+        redaction.log_stored_redactions(caller.project.id, found)
+        if folder is not None:
+            _register_saved_folder(factory, caller, fields.get(FOLDER_KEY) or "")
+        return file_view(caller.project.id, stored)
     try:
         lifecycle.recover(caller.project.id, artifact_store)
     except Exception as exc:  # noqa: BLE001
@@ -435,11 +479,11 @@ def save_text(
 ) -> dict[str, Any]:
     """Save *text* as a file named *filename*, which must name a text type such as ``.md``.
 
-    :param fields: ``title``, ``description``, ``ticket_id`` and ``folder``, as
+    :param fields: ``title``, ``description``, ``ticket_id``, ``folder`` and ``replace_id``, as
         :func:`save_file` takes.
     """
     content_type, _limit = upload_type(filename, None)
-    if not _is_text_like_attachment(content_type, filename):
+    if not is_text_like_attachment(content_type, filename):
         raise _invalid("Name the file with a text extension, such as .md, .txt or .json")
     return save_file(factory, caller, Upload(filename, content_type, text.encode()), **fields)
 
@@ -558,9 +602,26 @@ def file_bytes(factory: FactoryRuntime, stored: StoredFile) -> bytes:
         raise _file_not_found() from exc
 
 
+def read_file(
+    factory: FactoryRuntime, caller: FactoryCaller, stored: StoredFile
+) -> tuple[StoredFile, bytes]:
+    """Refresh a missing blob up to three times through the authorized project scope."""
+    for attempt in range(4):
+        if attempt:
+            stored = stored_file(factory, caller, stored.id)
+        try:
+            return stored, file_bytes(factory, stored)
+        except OmnigentError as exc:
+            if exc.code != ErrorCode.NOT_FOUND:
+                raise
+    raise OmnigentError(
+        "The file changed during the read. Retry the request.", code=ErrorCode.STORAGE_UNAVAILABLE
+    )
+
+
 def is_text(stored: StoredFile) -> bool:
     """Whether a file is text an agent can read."""
-    return _is_text_like_attachment(stored.content_type or "", stored.filename)
+    return is_text_like_attachment(stored.content_type or "", stored.filename)
 
 
 def _require_agent_artifact(caller: FactoryCaller, stored: StoredFile, action: str) -> None:

@@ -40,6 +40,7 @@ from omnigent.runner.identity import strip_runner_auth_secrets
 from omnigent.util.tmux_compat import tmux_unavailable_reason
 
 if TYPE_CHECKING:
+    from omnigent.terminals.file_staging import StagingArea
     from omnigent.terminals.program_status import ProgramStatusReader
     from omnigent.terminals.shell_inspection import ShellInspection
 
@@ -1262,6 +1263,8 @@ class TerminalInstance:
     _tcp_egress_tmpdir: Path | None = field(default=None, repr=False)
     _exec_launcher_path: Path | None = field(default=None, init=False, repr=False)
     _launch_command_tmpdir: Path | None = field(default=None, init=False, repr=False)
+    # Wall time of the last launch's tmux subprocess, for launch stage timings.
+    tmux_exec_ms: int | None = field(default=None, init=False, repr=False)
     _launch_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
     _resource_cleanup_task: asyncio.Task[None] | None = field(default=None, init=False, repr=False)
     _clipboard_bridge: TerminalClipboardBridge | None = field(default=None, init=False, repr=False)
@@ -2021,6 +2024,7 @@ class TerminalInstance:
         try:
             if self._clipboard_bridge is not None:
                 self._clipboard_bridge.start()
+            tmux_started_at = time.monotonic()
             proc = await asyncio.create_subprocess_exec(
                 *cmd,
                 stdout=asyncio.subprocess.PIPE,
@@ -2028,6 +2032,7 @@ class TerminalInstance:
                 env=env,
             )
             stdout, stderr = await proc.communicate()
+            self.tmux_exec_ms = round((time.monotonic() - tmux_started_at) * 1000)
             if proc.returncode != 0:
                 # tmux can report launch failures on either stream.
                 reason = "; ".join(
@@ -2325,6 +2330,48 @@ class TerminalInstance:
                 )
             await asyncio.shield(self._resource_cleanup_task)
 
+    def staging_area(self) -> StagingArea:
+        """Where files sent to this terminal are staged; see :func:`staging_area_for`.
+
+        :raises StagingRefused: When this terminal can't take staged files.
+        """
+        from omnigent.process_logging import data_dir
+        from omnigent.terminals.file_staging import staging_area_for
+
+        policy = self.sandbox_policy
+        sandboxed = policy is not None and policy.active
+        return staging_area_for(
+            key=self.private_dir.name,
+            sandboxed=sandboxed,
+            write_roots=list(policy.write_roots) if policy is not None and sandboxed else [],
+            copy_on_write_roots=policy.copy_on_write_roots if policy is not None else None,
+            workspace=Path(self.launch_cwd) if self.launch_cwd else None,
+            private_dir=self.private_dir,
+            data_dir=data_dir(),
+        )
+
+    def _remove_staged_files(self) -> None:
+        """Remove files staged for this terminal, wherever they were staged; never raises."""
+        try:
+            from omnigent.process_logging import data_dir
+            from omnigent.terminals.file_staging import (
+                StagingArea,
+                staging_supported,
+                terminal_file_staging,
+            )
+
+            if not staging_supported():
+                return
+            staging = terminal_file_staging()
+            areas = {StagingArea(anchor=data_dir(), key=self.private_dir.name)}
+            with contextlib.suppress(Exception):
+                areas.add(self.staging_area())
+            for area in areas:
+                staging.remove(area)
+        except Exception as exc:  # noqa: BLE001 - cleanup must not fail the close
+            # The error's type only: its text may name a staged file.
+            logger.warning("Could not remove a terminal's staged files: %s", type(exc).__name__)
+
     def _close_resources(self) -> None:
         """Finish revocation and file cleanup even if the async owner times out."""
         try:
@@ -2337,6 +2384,7 @@ class TerminalInstance:
                     if self.os_env is not None:
                         self.os_env.close()
             finally:
+                self._remove_staged_files()
                 if self.private_dir.exists():
                     shutil.rmtree(self.private_dir, ignore_errors=True)
 

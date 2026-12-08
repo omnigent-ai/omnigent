@@ -11,10 +11,11 @@ import {
 } from "react";
 import { useDraggable } from "@dnd-kit/core";
 import { MessageSquareIcon } from "lucide-react";
-import { Link } from "@/lib/routing";
+import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import type { Ticket } from "@/lib/factoryApi";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
+import { TicketCardStatusLine, useCardStatus } from "./FactoryTicketCardStatus";
 import { FactoryAvatar } from "./FactoryAvatar";
 import { TicketLabelChips } from "./FactoryTicketLabelControls";
 import { personName } from "./factoryTicketLabels";
@@ -205,6 +206,9 @@ export function TicketCard({
   dragging = false,
   desktopPresentation = false,
 }: TicketCardProps) {
+  const [searchParams] = useSearchParams();
+  const statusContext = useCardStatus();
+  const commentLabel = `${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`;
   useEffect(() => {
     onHover?.(refreshing(ticket));
     onFocus?.(refreshing(ticket));
@@ -221,7 +225,7 @@ export function TicketCard({
     <Link
       {...linkProps}
       ref={linkRef}
-      to={projectTicketPanelSearch(ticket.id)}
+      to={projectTicketPanelSearch(ticket.id, searchParams)}
       aria-current={selected ? "true" : undefined}
       data-testid="factory-ticket-card"
       data-cancelled={cancelled ? "" : undefined}
@@ -231,7 +235,7 @@ export function TicketCard({
       onFocus={() => onFocus?.(relationOf(ticket))}
       onBlur={() => onFocus?.(releasing(ticket.id))}
       className={cn(
-        "group/ticket-card flex flex-col gap-2 rounded-xl border bg-card p-3 text-left shadow-xs outline-none transition-colors",
+        "flex flex-col gap-2 rounded-xl border bg-card p-3 text-left shadow-xs outline-none transition-colors",
         "hover:border-primary/60 hover:bg-primary/5 hover:ring-2 hover:ring-primary/15",
         "focus-visible:border-primary/60 focus-visible:bg-primary/5 focus-visible:ring-2 focus-visible:ring-ring",
         related && "border-muted-foreground/50 bg-muted/30",
@@ -260,14 +264,15 @@ export function TicketCard({
       {ticket.labels.length > 0 && (
         <TicketLabelChips
           labels={ticket.labels}
-          ask={undefined}
-          viewerId={null}
+          ask={statusContext.enabled ? ticket.ask : undefined}
+          viewerId={statusContext.viewerId}
           compact={desktopPresentation}
         />
       )}
       {ticket.latest_update && (
         <span className="line-clamp-1 text-sm text-muted-foreground">{ticket.latest_update}</span>
       )}
+      <TicketCardStatusLine status={ticket.card_status} ask={ticket.ask} />
       <span className="flex min-w-0 items-center justify-between gap-2 text-xs text-muted-foreground">
         <span className="flex min-w-0 items-center gap-2">
           <span className="shrink-0 whitespace-nowrap">
@@ -288,20 +293,15 @@ export function TicketCard({
           )}
         </span>
         {ticket.comment_count > 0 && (
-          <span
-            className="flex shrink-0 items-center gap-1 tabular-nums"
-            title={`${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`}
-          >
+          <span className="flex shrink-0 items-center gap-1 tabular-nums" title={commentLabel}>
             {desktopPresentation ? (
               <>
                 <MessageSquareIcon aria-hidden className="size-3.5" />
                 <span aria-hidden>{ticket.comment_count}</span>
-                <span className="sr-only">
-                  {`${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`}
-                </span>
+                <span className="sr-only">{commentLabel}</span>
               </>
             ) : (
-              `${ticket.comment_count} ${ticket.comment_count === 1 ? "comment" : "comments"}`
+              commentLabel
             )}
           </span>
         )}

@@ -13,7 +13,7 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/routing";
-import { createContext, useContext, useMemo, useState } from "react";
+import { cloneElement, createContext, useContext, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   BotIcon,
@@ -81,11 +81,12 @@ import {
 import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
-import { ChatPullRequestLinkMenu } from "@/shell/pullRequestLinks/ChatPullRequestLinkMenu";
 import { useChatPullRequestLinkBehavior } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
 import {
   type PlainReferenceLook,
   PullRequestReferenceLink,
+  type PullRequestReferenceLinkBehavior,
+  usePullRequestClickDescription,
 } from "@/shell/pullRequestReferences/PullRequestReferenceLink";
 import { usePullRequestReferenceScope } from "@/lib/pullRequestReferences/scope";
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
@@ -684,7 +685,8 @@ interface ChatPullRequestReferenceLook {
  * With Pull Requests v2, a pull request link in a session's chat opens the chat's PR menu: link it
  * to the session, open it, or copy it. Given the link's `reference` look in a chat that reads its
  * PRs, it also shows the PR's status and a hover card with its title, state and an action. A
- * side chat's links act for the side chat's own session.
+ * plain click opens the PR where the user chose; a side chat's links act for the side chat's own
+ * session, which reaches the sidebar on screen through the opener its menu registers.
  */
 function WithChatPullRequestMenu({
   href,
@@ -696,7 +698,7 @@ function WithChatPullRequestMenu({
   /** The PR as the session's own stored PR has it, for a reference resolved from one. */
   resolved?: CodeHostPullRequest | null;
   reference?: ChatPullRequestReferenceLook;
-  children: React.ReactElement;
+  children: React.ReactElement<React.ComponentProps<"a">>;
 }) {
   const scopedConversationId = useContext(ConversationScopeContext);
   const viewerConversationId = useFileViewerConversationId();
@@ -711,12 +713,13 @@ function WithChatPullRequestMenu({
     return typeof href === "string" ? parseCodeHostPullRequestUrl(href, githubHosts) : null;
   }, [pullRequestsV2, resolved, href, githubHosts]);
   if (!pullRequest || !sessionId || isTempConvId(sessionId)) return children;
-  const plainLink = (
-    <ChatPullRequestLinkMenu sessionId={sessionId} url={pullRequest.url} pullRequest={pullRequest}>
-      {children}
-    </ChatPullRequestLinkMenu>
-  );
-  if (!reference || !referenceScope?.hostSession || typeof href !== "string") return plainLink;
+  if (!reference || !referenceScope?.hostSession || typeof href !== "string") {
+    return (
+      <ChatPullRequestPlainLink sessionId={sessionId} pullRequest={pullRequest}>
+        {children}
+      </ChatPullRequestPlainLink>
+    );
+  }
   return (
     <ChatPullRequestReferenceLink
       sessionId={sessionId}
@@ -725,6 +728,45 @@ function WithChatPullRequestMenu({
       href={href}
       reference={reference}
     />
+  );
+}
+
+/** The link's own click, after the PR opens where the user chose on a plain click. */
+function openedFirst(
+  behavior: PullRequestReferenceLinkBehavior,
+  pullRequest: CodeHostPullRequest,
+  onClick: React.MouseEventHandler<HTMLAnchorElement> | undefined,
+): React.MouseEventHandler<HTMLAnchorElement> {
+  return (event) => {
+    behavior.onClick(pullRequest, event);
+    onClick?.(event);
+  };
+}
+
+/** A chat PR link with no status to show: the chat's menu around it, and its click. */
+function ChatPullRequestPlainLink({
+  sessionId,
+  pullRequest,
+  children,
+}: {
+  sessionId: string;
+  pullRequest: CodeHostPullRequest;
+  children: React.ReactElement<React.ComponentProps<"a">>;
+}) {
+  const behavior = useChatPullRequestLinkBehavior(sessionId);
+  const click = usePullRequestClickDescription(behavior, pullRequest, children.props.title);
+  return (
+    <>
+      {behavior.wrapTrigger(
+        pullRequest,
+        cloneElement(children, {
+          onClick: openedFirst(behavior, pullRequest, children.props.onClick),
+          title: click.title,
+          "aria-describedby": click.describedBy,
+        }),
+      )}
+      {click.description}
+    </>
   );
 }
 
@@ -748,17 +790,27 @@ function ChatPullRequestReferenceLink({
 }) {
   const looksUp = usePullRequestMethodServed(hostSession, "lookupPullRequest");
   const behavior = useChatPullRequestLinkBehavior(sessionId);
+  const click = usePullRequestClickDescription(behavior, pullRequest, reference.plain.title);
   return (
-    <PullRequestReferenceLink
-      reference={{ target: pullRequest, label: shortPullRequestLabel(pullRequest) }}
-      href={href}
-      linkProps={reference.linkProps}
-      plain={reference.plain}
-      wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
-      cardAction={looksUp ? behavior.cardAction(pullRequest) : undefined}
-    >
-      {reference.written}
-    </PullRequestReferenceLink>
+    <>
+      <PullRequestReferenceLink
+        reference={{ target: pullRequest, label: shortPullRequestLabel(pullRequest) }}
+        href={href}
+        linkProps={{
+          ...reference.linkProps,
+          onClick: openedFirst(behavior, pullRequest, reference.linkProps.onClick),
+          // Both looks carry it, so the status arriving keeps the destination hint.
+          title: click.title,
+          "aria-describedby": click.describedBy,
+        }}
+        plain={{ ...reference.plain, title: click.title }}
+        wrapTrigger={(trigger) => behavior.wrapTrigger(pullRequest, trigger)}
+        cardAction={looksUp ? behavior.cardAction(pullRequest) : undefined}
+      >
+        {reference.written}
+      </PullRequestReferenceLink>
+      {click.description}
+    </>
   );
 }
 
@@ -1165,9 +1217,10 @@ function remarkHtmlAsText() {
  * block rendering too, stripping `<pre>` and collapsing whitespace.
  *
  * When `breaks` is set, single newlines render as `<br>` (remark-breaks)
- * instead of collapsing to spaces per CommonMark. Used for user bubbles,
- * where people type multi-line messages without blank-line paragraph
- * separators and expect their line breaks preserved. NOTE: Streamdown's
+ * instead of collapsing to spaces per CommonMark. Used for user bubbles
+ * (people type multi-line messages without blank-line paragraph separators)
+ * and assistant text (terminal-style harnesses emit •-bullet lines single-
+ * newline separated). NOTE: Streamdown's
  * `remarkPlugins` prop *replaces* its defaults rather than merging, so we
  * extend `defaultRemarkPlugins` (which carries remark-gfm) — passing
  * `[remarkBreaks]` alone would silently drop GFM tables / strikethrough.
@@ -1188,6 +1241,7 @@ export function FilePathAwareMessageResponse({
   leadingCommand,
   isStreaming = false,
   linkPullRequestRefs = false,
+  components: componentOverrides,
   ...props
 }: React.ComponentProps<typeof MessageResponse> & {
   breaks?: boolean;
@@ -1195,8 +1249,11 @@ export function FilePathAwareMessageResponse({
   linkPullRequestRefs?: boolean;
   leadingCommand?: string;
 }) {
-  const components =
-    leadingCommand === undefined ? FILE_PATH_AWARE_COMPONENTS : LEADING_COMMAND_COMPONENTS;
+  const components = useMemo(() => {
+    const defaults =
+      leadingCommand === undefined ? FILE_PATH_AWARE_COMPONENTS : LEADING_COMMAND_COMPONENTS;
+    return componentOverrides ? { ...defaults, ...componentOverrides } : defaults;
+  }, [leadingCommand, componentOverrides]);
   const [videoRow, setVideoRow] = useState<HTMLElement | null>(null);
 
   // Extend (don't replace) Streamdown's defaults so remark-gfm survives. With
@@ -1280,12 +1337,24 @@ const PROSE_MARKDOWN_CLASS =
  * size, its line breaks stay, and raw HTML, such as a `<date>` placeholder,
  * shows as written.
  */
-export function ProseMarkdown({ children, className }: { children: string; className?: string }) {
+export function ProseMarkdown({
+  children,
+  className,
+  components,
+  allowWorkspaceImages,
+}: {
+  children: string;
+  className?: string;
+  components?: React.ComponentProps<typeof MessageResponse>["components"];
+  allowWorkspaceImages?: boolean;
+}) {
   return (
     <FilePathAwareMessageResponse
       mode="static"
       breaks
       literalHtml
+      components={components}
+      allowWorkspaceImages={allowWorkspaceImages}
       className={cn(PROSE_MARKDOWN_CLASS, className)}
     >
       {children}

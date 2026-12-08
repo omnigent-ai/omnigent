@@ -36,7 +36,9 @@ Every `poll_seconds`, each server does the following:
 1. Starts a recovery pass in the background, unless one is still running.
 2. Fills in a missing `next_run_at` for up to one page of tasks.
 3. Finds active tasks that are due. For each page, it asks once which hosts it
-   owns, and claims the owned tasks while it has startup capacity.
+   owns, and claims the owned tasks while it has startup capacity. A task whose
+   [fire-stagger](#fire-stagger) offset has not elapsed stays due for a later
+   poll.
 4. Reads one page of pending Run now requests and claims the ones it owns.
 
 The claim creates a `starting` run with a lease and, for a scheduled occurrence,
@@ -724,6 +726,7 @@ it leaves out use the defaults:
 | `fire_identity(task)` | An async context manager the built-in executor enters to act as the task's owner, for example by assuming a stored delegation. | None |
 | `dispatch_enabled()` | Whether this replica may dispatch. Checked at the start of each poll and before Run now starts a run here. See [Pausing dispatch](#pausing-dispatch). | Always on |
 | `poll_interval()` | Seconds to wait before the next poll, read before each wait. Overrides `poll_seconds` without a restart. | `poll_seconds` |
+| `fire_stagger()` | Seconds past its scheduled time over which a task's fire is spread, read at each poll. See [Fire stagger](#fire-stagger). | No stagger |
 
 Replace `on_fire` and `on_expired` together or not at all. `fire_identity` only
 works with the built-in executor; a replacement executor acts as the owner itself.
@@ -773,6 +776,38 @@ first poll after the check returns true again.
 
 A `poll_interval()` that raises, or returns a value that is not a positive
 finite number, is logged and the scheduler waits `poll_seconds` instead.
+
+### Fire stagger
+
+Tasks scheduled for the same moment are otherwise all claimed by the first poll
+after it, up to `max_startups` concurrent startups that each call the same
+downstream services. With a `fire_stagger()` window above 0, each task gets a
+deterministic offset in `[0, window)` derived from a stable hash of its ID, so
+every replica agrees on it, and an occurrence is claimed only once
+`next_run_at + offset` has passed.
+
+- The window is clamped to half the gap to the following occurrence, so a
+  short-interval task is never staggered past its next run.
+- The occurrence's recorded time, the `next_run_at` advance and the trigger keys
+  are unchanged: only the moment of claiming moves.
+- An occurrence already later than its offset, after a restart for example, is
+  claimed at the first poll.
+- Only scheduled automations are staggered. Run now requests, retries and
+  queued occurrences are pending runs and start at once. Reminders and session
+  timers (`kind: "reminder"`, `kind: "timer"`) were asked for at one moment, and
+  a trigger automation's next check is a poll the scheduler sets itself, so none
+  of them is delayed.
+- A deferred occurrence stays due for its window. Each server remembers when it
+  becomes claimable, so later polls skip it without validating it, checking its
+  ownership or searching its schedule again. The task as read at each poll still
+  decides: one edited into a trigger automation, or a window turned off, is
+  claimed at the next poll.
+- The remembered deferrals save the schedule searches, not the reads: every poll
+  still lists each deferred task as due, so a longer window means more repeated
+  database reads. A server remembers 4,096 deferrals; past that, the oldest are
+  searched again.
+- A `fire_stagger()` that raises, or returns a value that is not a positive
+  finite number, means no stagger for that poll.
 
 ### Writing an executor
 

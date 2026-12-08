@@ -27,7 +27,7 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.session_overlay import identity_create_fields
 from omnigent.native.native_coding_agents import CLAUDE_NATIVE_AGENT_NAME
 from omnigent.native.permission_modes import APPROVAL_SKIPPING_PERMISSION_MODES
-from omnigent.planes.api import RoleSessionRequest
+from omnigent.planes.api import PLANE_API_VERSION, RoleSessionRequest
 from omnigent.planes.handlers import SharedTokenAuth, create_session_plane_app
 from omnigent.planes.http_client import HttpRoleSessions
 from omnigent.runner.identity import (
@@ -116,7 +116,10 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
         conversations: SqlAlchemyConversationStore | None = None,
         permissions: SqlAlchemyPermissionStore | None = None,
         plane: str = "all",
+        authenticated: bool = True,
     ) -> httpx.AsyncClient:
+        """A server with *features*. Without *authenticated*, it has no sign-in, like a
+        local server for one person."""
         artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
         agents = SqlAlchemyAgentStore(db_uri)
         for agent_id, (name, executor) in AGENT_SPECS.items():
@@ -134,10 +137,12 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             conversation_store=conversations or SqlAlchemyConversationStore(db_uri),
             artifact_store=artifacts,
             agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
-            permission_store=permissions or SqlAlchemyPermissionStore(db_uri),
+            permission_store=(
+                (permissions or SqlAlchemyPermissionStore(db_uri)) if authenticated else None
+            ),
             project_store=SqlAlchemyProjectStore(db_uri),
             host_store=HostStore(db_uri),
-            auth_provider=UnifiedAuthProvider(source="header"),
+            auth_provider=UnifiedAuthProvider(source="header") if authenticated else None,
             feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
             plane=plane,
         )
@@ -456,7 +461,9 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
         ]
         for form in ("inprocess", "http")
         if (state, form) != ("deadline-cancel", "http")
-    ],
+    ]
+    + [("placed-lead-no-runner", form) for form in ("inprocess", "http")]
+    + [("placed-lead-other-replica", "inprocess"), ("placed-lead-managed-offline", "inprocess")],
 )
 async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     client_for: Any,
@@ -471,6 +478,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         pytest.skip("HTTP archival is a counted no-op")
     two_processes = state.startswith("two-processes")
     archive_failure = state == "two-processes-archive-failure"
+    split_plane = state == "placed-lead-no-runner" and form == "http"
     first = client_for("factory")
     second = client_for("factory") if two_processes else first
     _use_role_form(first, form)
@@ -479,6 +487,119 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     claimed = None
+    if state.startswith("placed-lead-"):
+        # Absent local tunnels can mean a healthy remote role or a stopped managed sandbox.
+        from omnigent.host.frames import (
+            HostLaunchRunnerFrame,
+            HostRunnerStatusFrame,
+            decode_host_frame,
+        )
+        from tests.server.helpers import register_test_runner
+        from tests.server.integration.test_session_orchestration import (
+            _answer_workspace_and_launch,
+        )
+
+        app = first._transport.app
+        if split_plane:
+            remote = client_for("factory")._transport.app
+            await app.state.role_sessions.aclose()
+            app.state.role_sessions = HttpRoleSessions(
+                token="role-test-token",
+                transport=httpx.ASGITransport(
+                    app=create_session_plane_app(remote, auth=SharedTokenAuth("role-test-token"))
+                ),
+            )
+        else:
+            remote = (
+                client_for("factory")._transport.app
+                if state == "placed-lead-other-replica"
+                else app
+            )
+        identity_id = LEAD_IDENTITY_UUID
+        started = await _start(first, project_id, identity_id)
+        assert started.status_code == 200, started.text
+        session_id = started.json()["session_id"]
+        if state == "placed-lead-managed-offline":
+            from omnigent.server.managed_hosts import (
+                ManagedSandboxConfig,
+                ManagedSandboxDeployment,
+            )
+            from tests.server.helpers import FakeSandboxLauncher
+            from tests.server.integration.test_sessions_permissions import _register_online_host
+
+            host_id = uuid.uuid4().hex
+            hosts = HostStore(db_uri)
+            hosts.register_managed_host(
+                host_id=host_id,
+                name="role-sandbox",
+                user_id=ALICE,
+                token="sandbox-token",
+                provider="modal",
+                sandbox_id="sb-stopped-role",
+                token_expires_at=2**31 - 1,
+            )
+            loop = asyncio.get_running_loop()
+            launcher = FakeSandboxLauncher(
+                on_host_start=lambda invocation: loop.call_soon_threadsafe(
+                    _register_online_host, app, invocation.host_id, ALICE
+                )
+            )
+            app.state.sandbox_config = ManagedSandboxDeployment.single(
+                ManagedSandboxConfig(
+                    server_url="https://sandbox.example.test",
+                    launcher_factory=lambda: launcher,
+                    token_ttl_s=3600,
+                    provider="modal",
+                )
+            )
+            assert not hosts.is_online(host_id)
+        else:
+            host_id = _online_host(remote, monkeypatch)
+        store = SqlAlchemyConversationStore(db_uri)
+        store.set_host_id(session_id, host_id, workspace="/work/p")
+        remote_role = remote is not app
+        if remote_role:
+            store.set_runner_id(session_id, "remote-lead-runner")
+            register_test_runner(remote, "remote-lead-runner", owner=ALICE)
+            assert app.state.host_registry.get(host_id) is None
+            if not split_plane:
+                from omnigent.server.routes import _host_launch
+
+                monkeypatch.setattr(_host_launch, "_host_sharded", True)
+                assert app.state.runner_router.host_is_on_another_replica(host_id)
+        launches = []
+
+        def answer(connection, payload):
+            frame = decode_host_frame(payload)
+            if isinstance(frame, HostRunnerStatusFrame):
+                connection.pending_runner_status[frame.request_id].set_result({"status": "alive"})
+                return
+            if isinstance(frame, HostLaunchRunnerFrame):
+                launches.append(frame)
+                register_test_runner(
+                    remote, token_bound_runner_id(frame.binding_token), owner=ALICE
+                )
+            _answer_workspace_and_launch(connection, payload)
+
+        monkeypatch.setattr(remote.state.host_registry, "send_text", answer)
+        resumed = await _start(first, project_id, identity_id)
+        assert resumed.status_code == 200, resumed.text
+        assert (resumed.json()["session_id"], resumed.json()["created"]) == (session_id, False)
+        assert len(launches) == (0 if remote_role else 1), resumed.json()
+        session = store.get_conversation(session_id)
+        assert session is not None and not session.archived
+        assert session.runner_id == (
+            "remote-lead-runner"
+            if remote_role
+            else token_bound_runner_id(launches[0].binding_token)
+        )
+        assert remote.state.tunnel_registry.get(session.runner_id) is not None
+        if state == "placed-lead-managed-offline":
+            assert hosts.is_online(host_id)
+            assert hosts.get_host(host_id).sandbox_id != "sb-stopped-role"
+            assert session.host_id == host_id
+        assert identities.get_identity(project_id, identity_id).active_session_id == session_id
+        return
     if state.startswith("deadline-"):
         # A delayed host reply must still end in adoption or safe disposal without another start.
         from omnigent.factory import identity_sessions, runtime
@@ -1359,7 +1480,7 @@ async def test_role_session_golden_requests_and_replies(client_for: Any, db_uri:
                 )
                 assert response.status_code == 200, response.text
                 assert {**response.json(), "session_id": "<allocated>"} == reply
-                assert response.headers["X-Omnigent-Plane-Api"] == "1.1"
+                assert response.headers["X-Omnigent-Plane-Api"] == PLANE_API_VERSION
                 retried = await client.create(body)
                 assert retried.session_id == response.json()["session_id"] and retried.joined
             assert not [sql for sql in statements if "project_identities" in sql.lower()]
@@ -3508,3 +3629,149 @@ async def test_role_starts_and_deleted_claims_keep_deployment_session_ids(
         assert again.status_code == 200 and again.json()["session_id"] == started_id
     finally:
         app.state.factory.close()
+
+
+@pytest.mark.parametrize("form", ["inprocess", "http"])
+@pytest.mark.parametrize(
+    "offline_hosts", [0, 1, 21], ids=["no-history", "offline-first", "overflow"]
+)
+async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
+    client_for: Any, db_uri: str, form: str, offline_hosts: int, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A real first-run journey guards role starts without saved agents or placement changes.
+    client = client_for("factory")
+    app = client._transport.app
+    created = await client.post("/v1/projects", json={"name": "First project"}, headers=HEADERS)
+    assert created.status_code == 200, created.text
+    pid = created.json()["id"]
+    roster = f"/v1/projects/{pid}/identities"
+    enabled = await client.put(
+        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    role = await client.post(roster, json={"name": "Developer"}, headers=HEADERS)
+    assert role.status_code == 200, role.text
+    _use_role_form(client, form)
+    for identity_id, name in [("orchestrator", "Lead"), (role.json()["id"], "Developer")]:
+        refused = await _start(client, pid, identity_id)
+        assert refused.status_code == 400, refused.text
+        assert refused.json()["error"]["code"] == "factory_role_agent_required", refused.text
+        assert refused.json()["error"]["message"] == f"Connect a host to start the {name}"
+    assert app.state.factory.conversation_store.list_conversations().data == []
+    for index in range(offline_hosts):
+        host_id = uuid.uuid4().hex
+        app.state.host_store.upsert_on_connect(host_id, f"000-offline-{index:02}", ALICE)
+        app.state.host_store.set_offline(host_id)
+    if offline_hosts > 20:
+        # An incomplete scan must preserve main's ordinary session creation.
+        uncertain = await _start(client, pid, "orchestrator")
+        assert uncertain.status_code == 200, uncertain.text
+    _online_host(app, monkeypatch)
+    for identity_id in ["orchestrator", role.json()["id"]]:
+        started = await _start(client, pid, identity_id)
+        assert started.status_code == 200, started.text
+        session = app.state.factory.conversation_store.get_conversation(
+            started.json()["session_id"]
+        )
+        assert session is not None and session.agent_id == NATIVE_AGENT_ID
+        assert session.host_id is None and session.workspace is None
+        again = await _start(client, pid, identity_id)
+        assert again.status_code == 200 and again.json()["session_id"] == session.id
+    ticket = await client.post(
+        f"/v1/projects/{pid}/tickets", json={"title": "Our first task"}, headers=HEADERS
+    )
+    assert ticket.status_code == 200 and ticket.json()["title"] == "Our first task", ticket.text
+
+
+@pytest.mark.parametrize("placement", [{"host_type": "managed"}, {"host_id": "__sandbox__"}])
+async def test_a_sandbox_role_without_a_default_agent_requests_agent_selection(
+    client_for: Any,
+    placement: dict[str, str],
+) -> None:
+    """A sandbox role's missing default is repaired by agent selection, not host connection."""
+    from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
+
+    client = client_for("factory")
+    app = client._transport.app
+    app.state.suppressed_agent_names = frozenset(
+        native.agent_name for native in NATIVE_CODING_AGENTS
+    )
+    created = await client.post(
+        "/v1/projects",
+        json={"name": "Sandbox defaults", "config": placement},
+        headers=HEADERS,
+    )
+    assert created.status_code == 200, created.text
+    pid = created.json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    started = await _start(client, pid, "orchestrator")
+    assert started.status_code == 400, started.text
+    assert started.json()["error"] == {
+        "code": "factory_role_agent_required",
+        "message": "Choose an agent for the Lead",
+    }
+    assert app.state.factory.conversation_store.list_conversations().data == []
+
+
+@pytest.mark.parametrize("saved_agent", [False, True], ids=["absent", "deleted"])
+@pytest.mark.parametrize(
+    "project_default", [False, True], ids=["native-default", "project-default"]
+)
+async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection(
+    client_for: Any, monkeypatch: pytest.MonkeyPatch, saved_agent: bool, project_default: bool
+) -> None:
+    """A deleted saved selection requires repair while existing project defaults still apply."""
+    client = client_for("factory")
+    app = client._transport.app
+    config = {"agent_id": PROJECT_AGENT_ID} if project_default else {}
+    created = await client.post(
+        "/v1/projects", json={"name": "Role choices", "config": config}, headers=HEADERS
+    )
+    assert created.status_code == 200, created.text
+    pid = created.json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    fields: dict[str, Any] = {"name": "Developer"}
+    if saved_agent:
+        agent_id = uuid.uuid4().hex
+        artifacts = app.state.factory.artifact_store
+        assert artifacts is not None
+        artifacts.put(
+            f"{agent_id}/bundle",
+            bundle_files(
+                {
+                    "config.yaml": _spec(
+                        "unused-role", "harness: claude-sdk\n    permission_mode: default"
+                    )
+                }
+            ),
+        )
+        app.state.agent_store.create_user_agent(
+            agent_id, "unused-role", f"{agent_id}/bundle", owner=ALICE
+        )
+        fields["agent_id"] = agent_id
+    role = await client.post(f"/v1/projects/{pid}/identities", json=fields, headers=HEADERS)
+    assert role.status_code == 200, role.text
+    if saved_agent:
+        assert app.state.agent_store.delete(agent_id)
+    _online_host(app, monkeypatch)
+    started = await _start(client, pid, role.json()["id"])
+    if saved_agent and not project_default:
+        assert started.status_code == 400, started.text
+        assert started.json()["error"] == {
+            "code": "factory_role_agent_required",
+            "message": "Choose an agent for the Developer",
+        }
+        assert app.state.factory.conversation_store.list_conversations().data == []
+    else:
+        assert started.status_code == 200, started.text
+        session = app.state.factory.conversation_store.get_conversation(
+            started.json()["session_id"]
+        )
+        assert session is not None
+        assert session.agent_id == (PROJECT_AGENT_ID if project_default else NATIVE_AGENT_ID)

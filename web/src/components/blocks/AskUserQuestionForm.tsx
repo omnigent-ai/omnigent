@@ -1,8 +1,8 @@
 // Question carousel for structured elicitation, with single- or multi-select answers.
 // isOther controls custom input; submit requires an answer to every question.
 //
-// Keyboard: Enter advances or submits, 1-9 pick options, Esc cancels. Keys pressed
-// outside the form reach it only when keyboardActive is set.
+// Keyboard: Enter advances or submits, 1-9 pick options. Keys act only from inside the
+// form, and Escape never declines. Enter submits only after the user chose every answer.
 //
 // Unsent answers are restored on remount (see ``@/lib/askUserQuestionDrafts``).
 
@@ -12,7 +12,6 @@ import { DisabledActionTooltip } from "@/components/DisabledActionTooltip";
 import { ENTER_KEY } from "@/components/KeyboardShortcut";
 import { Button } from "@/components/ui/button";
 import { CompactShortcutKeys } from "@/components/ui/kbd";
-import { isDraftingTarget } from "@/hooks/useApproveHotkey";
 import { useRequestedComposerEngine } from "@/components/composer/engine/composerEnginePolicy";
 import { useComposerEngineHandoff } from "@/components/composer/engine/useComposerEngineHandoff";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
@@ -24,21 +23,10 @@ import {
   getAskUserQuestionDraft,
   saveAskUserQuestionDraft,
 } from "@/lib/askUserQuestionDrafts";
-import { readSubmitWithModEnter } from "@/lib/composerSendShortcutPreferences";
-import { useIsEmbedded } from "@/lib/embedded";
-import { getEmbedRoot } from "@/lib/host";
-import {
-  isEscapeOwnerOpen,
-  isFocusInDialogOrMenu,
-  isKeyOwningOverlayOpen,
-  isTextEntry,
-} from "@/lib/hotkeys";
+import { isFocusInDialogOrMenu, isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { presentTaggedMentions, type SessionMention } from "@/lib/composerMentions";
-import {
-  type ComposerTextTarget,
-  isComposerInput,
-} from "@/components/composer/engine/composerInput";
+import type { ComposerTextTarget } from "@/components/composer/engine/composerInput";
 import {
   AnswerMentionScope,
   AskUserQuestionAnswerEditor,
@@ -57,11 +45,6 @@ interface AskUserQuestionFormProps {
   questions: ClaudeQuestion[];
   onSubmit: (answers: AskUserQuestionAnswers) => void;
   onReject: () => void;
-  /**
-   * Whether keys pressed outside the form drive it. Only the question the user
-   * is answering sets this; other forms respond only while focus is inside them.
-   */
-  keyboardActive?: boolean;
 }
 
 /**
@@ -104,13 +87,10 @@ function questionKey(question: ClaudeQuestion): string {
 // Digit keys 1-9 pick the first nine rows: the options, then the custom row.
 const DIGIT_SHORTCUT_COUNT = 9;
 const DIGIT_KEY = /^[1-9]$/;
-// Focused controls that keep Enter for their own activation or typing.
-const ENTER_OWNING_SELECTOR =
-  "a[href], button, input, select, textarea, summary, [contenteditable]:not([contenteditable='false']), [role='button'], [role='link'], [role='checkbox'], [role='radio'], [role='switch'], [role='tab'], [role='menuitem'], [role='option'], [role='combobox'], [role='textbox'], [role='searchbox'], [role='slider']";
-// A live dictation take, which commits on Enter and discards on Escape.
-const DICTATION_ACTIVE = "[data-dictating]";
 // Buttons and links inside the form, which Enter activates natively.
 const NATIVE_CLICK_SELECTOR = "button, a[href], [role='button'], [role='link']";
+// A live dictation take, which commits on Enter.
+const DICTATION_ACTIVE = "[data-dictating]";
 /** Answers on a freshly opened card, before the user touches it. */
 function initialAnswers(questions: ClaudeQuestion[]): Omit<AskUserQuestionDraft, "currentIndex"> {
   const answers: Omit<AskUserQuestionDraft, "currentIndex"> = {
@@ -128,12 +108,30 @@ function initialAnswers(questions: ClaudeQuestion[]): Omit<AskUserQuestionDraft,
   return answers;
 }
 
+/** Questions whose restored draft differs from the defaults, so the user chose them before. */
+function pickedKeysFromDraft(
+  questions: ClaudeQuestion[],
+  draft: AskUserQuestionDraft | null | undefined,
+  initial: Omit<AskUserQuestionDraft, "currentIndex">,
+): Set<string> {
+  const picked = new Set<string>();
+  if (!draft) return picked;
+  for (const question of questions) {
+    const key = questionKey(question);
+    const changed =
+      JSON.stringify(draft.selections[key]) !== JSON.stringify(initial.selections[key]) ||
+      draft.customSelected[key] !== initial.customSelected[key] ||
+      draft.customInputs[key] !== initial.customInputs[key];
+    if (changed) picked.add(key);
+  }
+  return picked;
+}
+
 export function AskUserQuestionForm({
   elicitationId,
   questions,
   onSubmit,
   onReject,
-  keyboardActive = false,
 }: AskUserQuestionFormProps) {
   // Form state belongs to the first questions; ApprovalCard remounts the form for new ones.
   // The same question can show twice at once (in the chat and in a space's answer popover), so
@@ -169,7 +167,6 @@ export function AskUserQuestionForm({
   const handleKeyRef = useRef<(event: KeyboardEvent) => void>(() => {});
   // Arrow keys check each radio they pass, which doesn't mean the custom row was chosen.
   const radioArrowKeyRef = useRef(false);
-  const isEmbedded = useIsEmbedded();
 
   // Currently-visible question (carousel index).
   const [currentIndex, setCurrentIndex] = useState(draft?.currentIndex ?? 0);
@@ -192,6 +189,13 @@ export function AskUserQuestionForm({
     draft?.customSelected ?? initial.customSelected,
   );
   const [customInputs, setCustomInputs] = useState(draft?.customInputs ?? initial.customInputs);
+  // Questions the user chose an answer for. A preselected default is not a choice, so Enter
+  // never sends it.
+  const [pickedKeys, setPickedKeys] = useState<ReadonlySet<string>>(() =>
+    pickedKeysFromDraft(questions, draft, initial),
+  );
+  const markPicked = (key: string) =>
+    setPickedKeys((previous) => (previous.has(key) ? previous : new Set(previous).add(key)));
   // Session tags per question: each question's scope reads its entry and writes it back here.
   const currentQuestionKey = questions[currentIndex] ? questionKey(questions[currentIndex]) : "";
   const [sessionMentionsByKey, setSessionMentionsByKey] = useState<
@@ -274,6 +278,7 @@ export function AskUserQuestionForm({
     // Single-select mutex: clicking a real option clears the
     // custom row selection so the radio group exposes exactly one
     // chosen value.
+    markPicked(key);
     setSelections((prev) => ({ ...prev, [key]: label }));
     setCustomSelected((prev) => ({ ...prev, [key]: false }));
   };
@@ -281,11 +286,13 @@ export function AskUserQuestionForm({
   const handleCustomToggleSingle = (key: string) => {
     // Selecting the custom row clears the real-option selection
     // for the same single-select mutex reason.
+    markPicked(key);
     setCustomSelected((prev) => ({ ...prev, [key]: true }));
     setSelections((prev) => ({ ...prev, [key]: "" }));
   };
 
   const handleMultiToggle = (key: string, label: string) => {
+    markPicked(key);
     setSelections((prev) => {
       const current = prev[key];
       const set = new Set(Array.isArray(current) ? current : []);
@@ -299,10 +306,12 @@ export function AskUserQuestionForm({
   };
 
   const handleCustomToggleMulti = (key: string) => {
+    markPicked(key);
     setCustomSelected((prev) => ({ ...prev, [key]: !prev[key] }));
   };
 
   const handleCustomInput = (key: string, text: string) => {
+    markPicked(key);
     setCustomInputs((prev) => ({ ...prev, [key]: text }));
     // Typing implies intent to use the custom answer — auto-check
     // the custom radio/checkbox so the user doesn't have to click
@@ -334,6 +343,11 @@ export function AskUserQuestionForm({
   };
   const firstUnansweredIndex = questions.findIndex((question) => !isAnswered(question));
   const allAnswered = firstUnansweredIndex === -1;
+  // Enter needs a choice the user made, not a preselected default.
+  const isChosen = (question: ClaudeQuestion) =>
+    isAnswered(question) && pickedKeys.has(questionKey(question));
+  const firstUnchosenIndex = questions.findIndex((question) => !isChosen(question));
+  const allChosen = firstUnchosenIndex === -1;
   // Says which question keeps Submit disabled; it can be on another page.
   const firstUnanswered = questions[firstUnansweredIndex];
   const submitBlockedReason = firstUnanswered
@@ -356,34 +370,23 @@ export function AskUserQuestionForm({
     onSubmit(finalAnswers);
   };
 
-  // Inside the form every key is handled here. Outside it, only the keyboardActive
-  // form takes Enter, Escape, and digits.
+  // Keys act only from inside the form. Escape is never claimed here, so it reaches
+  // whatever owns it (an open panel, the sheet that closes on it) and never declines.
   const handleKey = (event: KeyboardEvent) => {
     const target = event.target;
     const activeQuestion = questions[currentIndex];
     if (!activeQuestion || !(target instanceof HTMLElement)) return;
-    const inside = rootRef.current?.contains(target) === true;
-    if (!inside && !keyboardActive) return;
-    if (!inside) {
-      // Keys pressed in another question form, or in a side chat this form isn't
-      // part of, belong there.
-      if (target.closest("[data-ask-user-question-form]")) return;
-      const sideChat = target.closest("[data-side-chat-pane]");
-      if (sideChat && !sideChat.contains(rootRef.current)) return;
-      // Embedded, keys from the host page around the app aren't the app's.
-      const embedRoot = getEmbedRoot();
-      if (isEmbedded && (!embedRoot || !event.composedPath().includes(embedRoot))) return;
-    }
-    // An open @ menu in the custom answer takes its keys, Escape included, before the form does.
-    if (inside && rootRef.current?.querySelector("[data-suggestions-open='true']")) return;
+    if (rootRef.current?.contains(target) !== true) return;
+    if (event.key === "Escape") return;
+    // An open @ menu in the custom answer takes its keys before the form does.
+    if (rootRef.current?.querySelector("[data-suggestions-open='true']")) return;
     // An open overlay keeps the keys even when focus wandered back into the form behind it.
     if (isKeyOwningOverlayOpen(rootRef.current)) return;
     if (event.defaultPrevented || event.ctrlKey || event.metaKey || event.altKey) return;
-    if (isImeCompositionKeyEvent({ nativeEvent: event }) || isFocusInDialogOrMenu()) return;
-    // An open /btw side answer is dismissed by Escape, so it keeps every key.
+    if (isImeCompositionKeyEvent({ nativeEvent: event }) || isFocusInDialogOrMenu(rootRef.current))
+      return;
+    // An open /btw side answer keeps every key.
     if (document.querySelector("[data-btw-overlay]") !== null) return;
-    const enterOrEscape = event.key === "Enter" || event.key === "Escape";
-    if (enterOrEscape && document.querySelector(DICTATION_ACTIVE) !== null) return;
 
     // Consumes the key so the composer and page handlers do not act on it too.
     const claim = (action: () => void) => {
@@ -392,52 +395,28 @@ export function AskUserQuestionForm({
       // Auto-repeat is consumed without repeating the action.
       if (!event.repeat) action();
     };
-    // The chat composer. Side-chat composers are excluded and count as other inputs.
-    const composer =
-      !inside && isComposerInput(target)
-        ? target.closest<HTMLElement>("[data-composer-card]:not([data-side-chat])")
-        : null;
-    const suggestionsOpen = composer?.dataset.suggestionsOpen === "true";
 
     if (event.key === "Enter") {
       if (event.shiftKey || preventsKeyboardSubmit) return;
-      if (inside) {
-        if (target.matches(NATIVE_CLICK_SELECTOR)) return;
-      } else if (composer) {
-        // The composer keeps Enter for sending, or for a newline under the Mod+Enter setting.
-        if (suggestionsOpen || isDraftingTarget(target) || readSubmitWithModEnter()) return;
-      } else if (target.matches(ENTER_OWNING_SELECTOR)) {
-        return;
-      }
+      if (target.matches(NATIVE_CLICK_SELECTOR)) return;
+      // A live dictation take commits on Enter.
+      if (document.querySelector(DICTATION_ACTIVE) !== null) return;
       claim(() => {
         const firstUnseenIndex = questions.findIndex((_question, index) => !seenIndexes.has(index));
-        if (allAnswered && allSeen) {
+        if (allChosen && allSeen) {
           handleSubmit();
           return;
         }
         const nextIndex =
           currentIndex === questions.length - 1
-            ? firstUnansweredIndex === -1
+            ? firstUnchosenIndex === -1
               ? firstUnseenIndex
-              : firstUnansweredIndex
+              : firstUnchosenIndex
             : currentIndex + 1;
         if (nextIndex === currentIndex) return;
-        focusQuestionOnMoveRef.current = inside;
+        focusQuestionOnMoveRef.current = true;
         setCurrentIndex(nextIndex);
       });
-      return;
-    }
-
-    if (event.key === "Escape") {
-      // Outside the form Escape declines only from the page or an empty composer; open
-      // composer menus, drafts, and other focused controls keep it.
-      const ownedOutside = composer
-        ? suggestionsOpen || isDraftingTarget(target)
-        : target.closest(ENTER_OWNING_SELECTOR) !== null;
-      // An open panel that closes on Escape keeps it, even from inside the form.
-      if (isEscapeOwnerOpen()) return;
-      if (!inside && ownedOutside) return;
-      claim(onReject);
       return;
     }
 
@@ -447,8 +426,6 @@ export function AskUserQuestionForm({
       const customDigit = activeQuestion.isOther !== false ? optionCount + 1 : null;
       if (digit > optionCount && digit !== customDigit) return;
       if (isTextEntry(target)) return;
-      // Outside the form, a focused control (a tab strip's numbered tabs) keeps its digits.
-      if (!inside && target.closest(ENTER_OWNING_SELECTOR)) return;
       claim(() => {
         const activeKey = questionKey(activeQuestion);
         const option = activeQuestion.options[digit - 1];
@@ -458,6 +435,7 @@ export function AskUserQuestionForm({
           return;
         }
         // The digit after the last option picks the custom row and focuses its input.
+        markPicked(activeKey);
         if (!(customSelected[activeKey] ?? false)) {
           if (activeQuestion.multiSelect) {
             setCustomSelected((prev) => ({ ...prev, [activeKey]: true }));
@@ -584,6 +562,8 @@ export function AskUserQuestionForm({
                     name={groupName}
                     checked={checked}
                     onChange={() => handleSingleSelect(currentKey, opt.label)}
+                    // Clicking the preselected option fires no change, but it is still a choice.
+                    onClick={() => markPicked(currentKey)}
                     className="mt-1 mobile-app:mt-0 mobile-app:justify-self-center"
                   />
                   <span className="flex flex-col">
@@ -620,6 +600,8 @@ export function AskUserQuestionForm({
                       customInputRef.current?.focus();
                     }
                   }}
+                  // Choosing the already-selected custom row fires no change, but it is still a choice.
+                  onClick={() => markPicked(currentKey)}
                   aria-label="Select custom answer"
                   className="mt-1 mobile-app:mt-0"
                   data-testid="ask-user-question-custom-toggle"
@@ -717,7 +699,7 @@ export function AskUserQuestionForm({
           >
             Next
             <ChevronRightIcon className="ml-1 size-3.5" />
-            {showKeyHints && !(allAnswered && allSeen) && (
+            {showKeyHints && !(allChosen && allSeen) && (
               <CompactShortcutKeys keys={[ENTER_KEY]} className="ml-1.5" />
             )}
           </Button>
@@ -734,7 +716,7 @@ export function AskUserQuestionForm({
             >
               <CheckIcon className="mr-1 size-3.5" />
               Submit
-              {showKeyHints && allAnswered && allSeen && (
+              {showKeyHints && allChosen && allSeen && (
                 <CompactShortcutKeys keys={[ENTER_KEY]} className="ml-1.5" />
               )}
             </Button>
@@ -749,7 +731,6 @@ export function AskUserQuestionForm({
         >
           <XIcon className="mr-1 size-3.5" />
           Cancel
-          {showKeyHints && <CompactShortcutKeys keys={["Esc"]} className="ml-1.5" />}
         </Button>
       </div>
     </div>
