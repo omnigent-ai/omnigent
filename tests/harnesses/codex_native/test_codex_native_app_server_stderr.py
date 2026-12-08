@@ -186,15 +186,34 @@ sys.stderr.flush()
     ],
     ids=["mcp-client", "model-client"],
 )
+@pytest.mark.parametrize("core_hardening", [False, True], ids=["off", "on"])
 async def test_stderr_certificate_failure_is_recorded_only_for_the_model_client(
-    server: CodexNativeAppServer, tmp_path: Path, line: str, recorded: bool
+    server: CodexNativeAppServer,
+    tmp_path: Path,
+    line: str,
+    recorded: bool,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    core_hardening: bool,
 ) -> None:
     """An MCP server's expired certificate must not be mirrored as a model-egress failure."""
+    flag = "core_hardening" if core_hardening else "-core_hardening"
+    monkeypatch.setenv("OMNIGENT_FEATURES", f"gadgets,{flag}")
     stderr = asyncio.StreamReader()
-    stderr.feed_data(f"{line}\n".encode())
+    # Ordinary MCP diagnostics must not re-resolve the flag for each line.
+    prefix = "INFO codex_rmcp_client::stdio_server_launcher: MCP server stderr: ready\n"
+    stderr.feed_data((prefix * 5 + f"{line}\n").encode())
     stderr.feed_eof()
     server.proc = cast(asyncio.subprocess.Process, SimpleNamespace(stderr=stderr, pid=4242))
     await asyncio.wait_for(server._stderr_loop(), 5)
 
     assert (server.certificate_failure is not None) is recorded
     assert (read_certificate_failure(tmp_path) is not None) is recorded
+    assert (
+        sum(
+            record.name == "omnigent.server.feature_flags"
+            and "gadgets has been retired" in record.getMessage()
+            for record in caplog.records
+        )
+        == 1
+    )

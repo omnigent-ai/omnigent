@@ -75,6 +75,7 @@ from omnigent.models.model_override import is_databricks_model_id
 from omnigent.native import _native_forwarder_health as native_forwarder_health
 from omnigent.onboarding.ambient import codex_config_uses_databricks_gateway
 from omnigent.runtime.mcp_tool_result import decode_mcp_image_result
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.spec.repo_scope import repo_scope_dirs
 from omnigent.spec.types import RetryPolicy
 from omnigent.telemetry.surface import harness_client_surface
@@ -4878,6 +4879,7 @@ class _CodexAppServerSession:
 
     async def _stderr_loop(self) -> None:
         assert self._proc is not None and self._proc.stderr is not None
+        core_hardening_enabled = resolve_feature_flags().enabled(Feature.CORE_HARDENING)
         try:
             async for line in self._iter_stream_lines(self._proc.stderr):
                 text = line.decode("utf-8", errors="replace").rstrip()
@@ -4889,11 +4891,15 @@ class _CodexAppServerSession:
                 if len(self._recent_stderr) > 20:
                     self._recent_stderr.pop(0)
                 logger.debug("codex app-server stderr: %s", text)
-                self._note_stderr_gateway_error(text)
+                self._note_stderr_gateway_error(
+                    text, core_hardening_enabled=core_hardening_enabled
+                )
         except asyncio.CancelledError:
             raise
 
-    def _note_stderr_gateway_error(self, text: str) -> None:
+    def _note_stderr_gateway_error(
+        self, text: str, *, core_hardening_enabled: bool | None = None
+    ) -> None:
         """Attribute (and, when fatal, arm fast-fail for) a gateway rejection.
 
         The gateway cause is recorded into the shared watchdog slot the moment
@@ -4907,7 +4913,9 @@ class _CodexAppServerSession:
         separately; it arms fast-fail once Codex reports a connection retry.
         """
         if self._certificate_failure is None:
-            failure = detect_certificate_failure(text)
+            failure = detect_certificate_failure(
+                text, core_hardening_enabled=core_hardening_enabled
+            )
             if failure is not None:
                 self._certificate_failure = failure
                 logger.warning(

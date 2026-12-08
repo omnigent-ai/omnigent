@@ -2658,13 +2658,14 @@ class TestForwardLoopPostFailures:
         ids=["default-off", "explicit-off", "on"],
     )
     async def test_pending_failed_edge_routes_failed_after_quiescence(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str | None
+        self,
+        tmp_path: Path,
+        monkeypatch: pytest.MonkeyPatch,
+        flag: str | None,
+        caplog: pytest.LogCaptureFixture,
     ) -> None:
         """Only enabled retention carries a failed edge through an early fallback."""
-        if flag is None:
-            monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
-        else:
-            monkeypatch.setenv("OMNIGENT_FEATURES", flag)
+        monkeypatch.setenv("OMNIGENT_FEATURES", f"gadgets,{flag or ''}")
         posted: list[tuple[str, str]] = []
         edge_attempts = 0
 
@@ -2687,6 +2688,15 @@ class TestForwardLoopPostFailures:
         await _drive_loop_until(tmp_path, rows, lambda: bool(posted), quiescence_s=0.0)
         assert edge_attempts == 4
         assert posted == ([("failed", "boom")] if flag == "core_hardening" else [("idle", "")])
+
+        assert (
+            sum(
+                record.name == "omnigent.server.feature_flags"
+                and "gadgets has been retired" in record.getMessage()
+                for record in caplog.records
+            )
+            == 1
+        )
 
     async def test_redelivered_prompt_keeps_one_fallback_sequence(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

@@ -1571,6 +1571,7 @@ async def forward_kimi_wire_to_session(
     # time it was alerted on (both monotonic).
     edge_failing_since: float | None = None
     last_edge_alert = 0.0
+    core_hardening_enabled = resolve_feature_flags().enabled(Feature.CORE_HARDENING)
     async with httpx.AsyncClient(timeout=15.0, auth=auth) as client:
 
         def _persist() -> None:
@@ -1891,10 +1892,7 @@ async def forward_kimi_wire_to_session(
                         usage_sync.note_turn_boundary()
                         _advance_past(item)
                         continue
-                    if item.kind in (
-                        "turn_end",
-                        "turn_failed",
-                    ) and resolve_feature_flags().enabled(Feature.CORE_HARDENING):
+                    if item.kind in ("turn_end", "turn_failed") and core_hardening_enabled:
                         # Fallbacks must retain the known outcome during retries,
                         # even before the edge reaches the poison-drop limit.
                         dropped_edge_status = "idle" if item.kind == "turn_end" else "failed"

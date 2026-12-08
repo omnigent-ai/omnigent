@@ -82,7 +82,9 @@ class CertificateFailure:
         return "the TLS certificate was rejected"
 
 
-def detect_certificate_failure(text: str | None) -> CertificateFailure | None:
+def detect_certificate_failure(
+    text: str | None, *, core_hardening_enabled: bool | None = None
+) -> CertificateFailure | None:
     """Return the TLS certificate failure a stderr line reports, if any.
 
     Only lines naming a certificate problem count; an expired token or a
@@ -90,6 +92,8 @@ def detect_certificate_failure(text: str | None) -> CertificateFailure | None:
     client logs describe an MCP server's connection and never count.
 
     :param text: One stderr line.
+    :param core_hardening_enabled: Flag snapshot for a stderr stream. If omitted,
+        resolve the process environment for this classification.
     :returns: The failure, or ``None`` for ordinary output.
     """
     if not text:
@@ -99,10 +103,11 @@ def detect_certificate_failure(text: str | None) -> CertificateFailure | None:
         target_name = target.group("target")
         if target_name.startswith(_NON_MODEL_TARGET_PREFIXES):
             return None
-        if target_name.startswith("codex_rmcp_client") and resolve_feature_flags().enabled(
-            Feature.CORE_HARDENING
-        ):
-            return None
+        if target_name.startswith("codex_rmcp_client"):
+            if core_hardening_enabled is None:
+                core_hardening_enabled = resolve_feature_flags().enabled(Feature.CORE_HARDENING)
+            if core_hardening_enabled:
+                return None
     expired = _CERTIFICATE_EXPIRED.search(text) is not None
     if not expired and _CERTIFICATE_REJECTED.search(text) is None:
         return None

@@ -128,6 +128,7 @@ from omnigent.process_logging import (
     log_once,
     redact_log_text,
 )
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.util.reasoning_effort import (
     CODEX_NATIVE_EFFORTS,
     EFFORT_ORDER,
@@ -3435,6 +3436,7 @@ class CodexNativeAppServer:
         assert self.proc is not None and self.proc.stderr is not None
         diagnostics = None
         capture_enabled = harness_stderr_capture_enabled()
+        core_hardening_enabled = resolve_feature_flags().enabled(Feature.CORE_HARDENING)
         self.stderr_capture_error_type = None
         if capture_enabled:
             try:
@@ -3462,7 +3464,9 @@ class CodexNativeAppServer:
                 if len(self.recent_stderr) > 20:
                     self.recent_stderr.pop(0)
             if self.certificate_failure is None:
-                failure = detect_certificate_failure(text)
+                failure = detect_certificate_failure(
+                    text, core_hardening_enabled=core_hardening_enabled
+                )
                 if failure is not None:
                     self.certificate_failure = failure
                     record_certificate_failure(self.bridge_dir, failure)

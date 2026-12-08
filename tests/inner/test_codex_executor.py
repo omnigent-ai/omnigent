@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, cast
 from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
@@ -7817,3 +7817,34 @@ async def test_disabled_mcp_restarts_plan_from_original_baseline(disabled_mcp_se
         ("base=true",),
     ]
     assert harness.session._codex_config_overrides == ["base=true"]
+
+
+@pytest.mark.parametrize("core_hardening", [False, True], ids=["off", "on"])
+async def test_stderr_loop_warns_about_retired_features_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    core_hardening: bool,
+) -> None:
+    """Executor stderr streams must not repeat retired-flag warnings per line."""
+    flag = "core_hardening" if core_hardening else "-core_hardening"
+    monkeypatch.setenv("OMNIGENT_FEATURES", f"gadgets,{flag}")
+    session = _CodexAppServerSession(
+        codex_path=sys.executable, cwd=str(tmp_path), env={}, tool_executor=None
+    )
+    stderr = asyncio.StreamReader()
+    prefix = "INFO codex_rmcp_client::stdio_server_launcher: MCP server stderr: ready\n"
+    stderr.feed_data((prefix * 5 + _CERTIFICATE_STDERR_LINE + "\n").encode())
+    stderr.feed_eof()
+    session._proc = cast(asyncio.subprocess.Process, SimpleNamespace(stderr=stderr))
+    await session._stderr_loop()
+
+    assert session._certificate_failure is not None
+    assert (
+        sum(
+            record.name == "omnigent.server.feature_flags"
+            and "gadgets has been retired" in record.getMessage()
+            for record in caplog.records
+        )
+        == 1
+    )

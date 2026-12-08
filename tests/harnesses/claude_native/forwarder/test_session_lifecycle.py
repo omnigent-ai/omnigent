@@ -24,6 +24,7 @@ from omnigent.harnesses.claude_native.bridge import (
     write_active_session_id,
 )
 from tests.harnesses.claude_native.forwarder._support import (
+    _get_recorded_item_request,
     _get_recorded_request,
     _start_recording_server,
 )
@@ -1238,6 +1239,69 @@ async def test_forwarder_backs_off_external_session_id_mirror_after_transient_fa
     assert 2 <= len(patch_times) <= 5, patch_times
     gaps = [later - earlier for earlier, later in itertools.pairwise(patch_times)]
     assert min(gaps) >= 0.25, gaps
+
+
+@pytest.mark.asyncio
+async def test_forwarder_warns_about_retired_features_once_across_polls(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """Retired launch flags must not produce a warning on every idle poll."""
+    monkeypatch.setenv("OMNIGENT_FEATURES", "gadgets,-core_hardening")
+    bridge_dir = tmp_path / "bridge"
+    transcript = tmp_path / "session.jsonl"
+    transcript.write_text("", encoding="utf-8")
+    record_hook_event(
+        bridge_dir,
+        {
+            "hook_event_name": "SessionStart",
+            "session_id": "claude-retired-flags",
+            "transcript_path": str(transcript),
+        },
+    )
+    server, thread, base_url = _start_recording_server()
+    task = asyncio.create_task(
+        forwarder.forward_claude_transcript_to_session(
+            base_url=base_url,
+            headers={},
+            session_id="conv_retired_flags",
+            bridge_dir=bridge_dir,
+            agent_name="claude-native-ui",
+            start_at_end=False,
+            poll_interval_s=0.01,
+        )
+    )
+    try:
+        for index in range(3):
+            with transcript.open("a", encoding="utf-8") as stream:
+                stream.write(
+                    json.dumps(
+                        {
+                            "type": "assistant",
+                            "uuid": f"assistant-{index}",
+                            "message": {
+                                "role": "assistant",
+                                "content": [{"type": "text", "text": f"reply {index}"}],
+                            },
+                        }
+                    )
+                    + "\n"
+                )
+            # Each new row is appended only after the preceding row was forwarded.
+            await _get_recorded_item_request(server)
+        assert not task.done()
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5.0)
+    warnings = [
+        record
+        for record in caplog.records
+        if record.name == "omnigent.server.feature_flags"
+        and "gadgets has been retired" in record.getMessage()
+    ]
+    assert len(warnings) == 1
 
 
 @pytest.mark.asyncio

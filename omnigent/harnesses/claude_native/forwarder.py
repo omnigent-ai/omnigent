@@ -1496,11 +1496,12 @@ async def forward_claude_transcript_to_session(
     ):
         loop_failures = 0
         loop_failure_logged_at = 0.0
+        core_hardening_enabled = resolve_feature_flags().enabled(Feature.CORE_HARDENING)
         while True:
             try:
                 # A transport cancel scope can consume CancelledError while
                 # leaving the caller's cancellation request pending.
-                if resolve_feature_flags().enabled(Feature.CORE_HARDENING):
+                if core_hardening_enabled:
                     forward_task = asyncio.current_task()
                     if forward_task is not None and forward_task.cancelling():
                         raise asyncio.CancelledError
