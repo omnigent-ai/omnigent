@@ -1573,7 +1573,7 @@ async def test_hook_outage_grid(
         for fault in ["held_504", "single_hold"]
         for kind in ["relay", "claude", "kimi"]
     ]
-    + [("trickle", kind) for kind in ["claude", "kimi"]],
+    + [(fault, kind) for fault in ["trickle", "refresh_lock"] for kind in ["claude", "kimi"]],
 )
 async def test_policy_hook_absolute_deadline(
     tmp_path: Path,
@@ -1591,6 +1591,8 @@ async def test_policy_hook_absolute_deadline(
     now = 0.0
     bodies: list[dict[str, object]] = []
     disconnected = threading.Event()
+    release_lock = threading.Event()
+    lock_thread: threading.Thread | None = None
     if fault == "held_504":
 
         def sleep(seconds: float) -> None:
@@ -1612,7 +1614,21 @@ async def test_policy_hook_absolute_deadline(
 
         def do_POST(self) -> None:
             nonlocal now
-            bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            raw = self.rfile.read(int(self.headers["Content-Length"]))
+            if fault == "refresh_lock":
+                if self.path == "/oauth/token":
+                    encoded = b'{"access_token":"fresh","expires_in":3600}'
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(encoded)))
+                    self.end_headers()
+                    self.wfile.write(encoded)
+                    return
+                bodies.append(json.loads(raw))
+                self.send_response(401)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return
+            bodies.append(json.loads(raw))
             if fault == "trickle":
                 # Bytes arriving inside each read timeout must not extend the total deadline.
                 encoded = b'{"result":"POLICY_ACTION_ALLOW","reason":"slow response"}'
@@ -1653,6 +1669,34 @@ async def test_policy_hook_absolute_deadline(
     started = time.monotonic()
     try:
         url = f"http://127.0.0.1:{server.server_port}"
+        if fault == "refresh_lock":
+            # A real credential lock must not let reauthentication outlast the hook.
+            fcntl = pytest.importorskip("fcntl")
+            from omnigent import cli_auth
+
+            monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path / "auth"))
+            monkeypatch.delenv("OMNIGENT_RUNNER_INITIAL_AUTH_TOKEN", raising=False)
+            monkeypatch.delenv("OMNIGENT_RUNNER_DELEGATED_AUTH", raising=False)
+            cli_auth.store_token(
+                url,
+                token="expired",
+                user_id="user",
+                expires_at=time.time() + 30,
+                refresh_token="refresh",
+            )
+            lock_path = cli_auth._token_file_path().with_suffix(".lock")
+            acquired = threading.Event()
+
+            def hold_lock() -> None:
+                with lock_path.open("w") as locked:
+                    fcntl.flock(locked, fcntl.LOCK_EX)
+                    acquired.set()
+                    release_lock.wait(1.5)
+                    fcntl.flock(locked, fcntl.LOCK_UN)
+
+            lock_thread = threading.Thread(target=hold_lock, daemon=True)
+            lock_thread.start()
+            assert await asyncio.to_thread(acquired.wait, 1.0)
         if kind == "relay":
             monkeypatch.setattr(pi_bridge, "_BRIDGE_ROOT", tmp_path / "pi")
             root = pi_bridge.prepare_bridge_dir("conv_deadline")
@@ -1720,16 +1764,23 @@ async def test_policy_hook_absolute_deadline(
             assert (
                 await asyncio.to_thread(entry, ["evaluate-policy", "--bridge-dir", str(root)]) == 0
             )
+            if fault == "refresh_lock":
+                assert time.monotonic() - started < 0.8, (
+                    "credential refresh missed the hook deadline"
+                )
             output = json.loads(capsys.readouterr().out)
         decision = output["hookSpecificOutput"]
         assert decision["permissionDecision"] == ("deny" if kind == "kimi" else "ask")
         assert "server decision" not in decision["permissionDecisionReason"]
         if fault == "held_504":
             assert now <= 540.0
-        else:
+        elif fault != "refresh_lock":
             assert time.monotonic() - started < (0.8 if fault == "trickle" else 1.5)
             assert await asyncio.to_thread(disconnected.wait, 1.0), "the held HTTP call leaked"
         assert len({body["_omnigent_elicitation_id"] for body in bodies}) == 1
     finally:
+        release_lock.set()
+        if lock_thread is not None:
+            lock_thread.join(timeout=2.0)
         server.shutdown()
         server.server_close()

@@ -27,8 +27,11 @@ import os
 import secrets
 import shlex
 import sys
+import threading
 import time
 from collections.abc import Callable, Mapping
+from concurrent.futures import Future
+from functools import partial
 from typing import NotRequired, TypedDict
 from urllib.parse import urlsplit
 
@@ -232,14 +235,19 @@ class PolicyHookReauth:
         self._headers = headers
         self.failure_reason = None
 
-    def __call__(self) -> dict[str, str] | None:
+    def __call__(self, *, absolute_deadline: float | None = None) -> dict[str, str] | None:
         # Lazy import: paid only on the rare re-auth path, off the hot path.
         try:
             from omnigent.runner._entry import _make_auth_token_factory
         except Exception as exc:  # noqa: BLE001 — best-effort; fail closed if unavailable
             self.failure_reason = f"auth factory unavailable: {exc}"
             return None
-        factory = _make_auth_token_factory(self._server_url)
+        if absolute_deadline is None:
+            factory = _make_auth_token_factory(self._server_url)
+        else:
+            factory = _make_auth_token_factory(
+                self._server_url, credential_deadline=absolute_deadline
+            )
         if factory is None:
             self.failure_reason = (
                 "no credential resolved "
@@ -686,6 +694,33 @@ def _post_evaluate_request(
     return anyio.run(post_before_deadline)
 
 
+def _reauth_before_deadline(
+    reauth: Callable[[], dict[str, str] | None], absolute_deadline: float | None
+) -> dict[str, str] | None:
+    """Bound credential discovery and refresh without waiting for a blocked worker."""
+    if absolute_deadline is None:
+        return reauth()
+    refresh = (
+        partial(reauth, absolute_deadline=absolute_deadline)
+        if isinstance(reauth, PolicyHookReauth)
+        else reauth
+    )
+
+    if time.monotonic() >= absolute_deadline:
+        raise TimeoutError("hook deadline exhausted")
+    result: Future[dict[str, str] | None] = Future()
+
+    def refresh_in_worker() -> None:
+        try:
+            result.set_result(refresh())
+        except Exception as exc:  # noqa: BLE001 — propagate to the hook's fail-closed handling
+            result.set_exception(exc)
+
+    # A blocked credential provider must not keep the hook interpreter alive.
+    threading.Thread(target=refresh_in_worker, name="policy-hook-reauth", daemon=True).start()
+    return result.result(timeout=max(0.0, absolute_deadline - time.monotonic()))
+
+
 def post_evaluate_with_retry(
     url: str,
     headers: dict[str, str],
@@ -796,7 +831,7 @@ def post_evaluate_with_retry(
                 # runner's own callbacks. Without this, every tool call on a
                 # session older than the token lifetime fails CLOSED while
                 # chat (refresh-capable) keeps working.
-                refreshed = reauth()
+                refreshed = _reauth_before_deadline(reauth, absolute_deadline)
                 if refreshed:
                     headers = refreshed
                     reauthed = True

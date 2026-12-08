@@ -2610,7 +2610,7 @@ def test_evaluate_policy_reauths_on_expired_token_instead_of_failing_closed(
     # The hook re-mints through the runner's token factory; stub a fresh token.
     monkeypatch.setattr(
         "omnigent.runner._entry._make_auth_token_factory",
-        lambda server_url=None: lambda: "fresh-token",
+        lambda server_url=None, **_kwargs: lambda: "fresh-token",
     )
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -2682,7 +2682,7 @@ def test_evaluate_policy_reauths_on_403_invalid_token(
     )
     monkeypatch.setattr(
         "omnigent.runner._entry._make_auth_token_factory",
-        lambda server_url=None: lambda: "fresh-token",
+        lambda server_url=None, **_kwargs: lambda: "fresh-token",
     )
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -2755,7 +2755,7 @@ def test_evaluate_policy_fails_closed_when_reauth_unavailable(
     )
     monkeypatch.setattr(
         "omnigent.runner._entry._make_auth_token_factory",
-        lambda server_url=None: None,
+        lambda server_url=None, **_kwargs: None,
     )
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
