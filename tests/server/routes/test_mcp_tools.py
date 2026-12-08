@@ -120,14 +120,14 @@ async def test_owner_gets_mcp_tools(
     assert not conn.pending_mcp_tools
 
 
-@pytest.mark.parametrize(
-    "accepts_forbidden,connection",
-    [(None, "unreachable"), (False, "unreachable"), (True, "forbidden")],
-)
+@pytest.mark.parametrize("accepts_forbidden", [None, False])
 async def test_forbidden_reaches_only_clients_that_render_it(
-    tools_app, accepts_forbidden: bool | None, connection: str
+    tools_app, accepts_forbidden: bool | None
 ) -> None:
-    """A client that predates ``forbidden`` gets the ``unreachable`` it can explain."""
+    """A client that predates ``forbidden`` gets the ``unreachable`` it can explain.
+
+    ``test_owner_gets_mcp_tools`` covers a client that opts in.
+    """
     app, registry, _ = tools_app
     conn = _register(registry, CAP_MCP_TOOLS)
     body = dict(_REQUEST)
@@ -141,7 +141,7 @@ async def test_forbidden_reaches_only_clients_that_render_it(
         )
         response = await task
     assert response.status_code == 200
-    assert response.json()["connection"] == connection
+    assert response.json()["connection"] == "unreachable"
 
 
 @pytest.mark.parametrize("user,status", [("stranger", 403), (None, 401)])

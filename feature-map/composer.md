@@ -1083,8 +1083,9 @@ composer with its prompt`).
   `test_claude_sdk_host_mcp_servers.py::test_claude_sdk_mcp_panel_shows_live_state_and_reconnects`,
   with the row and merge cases in `SlashCommandMenu.test.tsx` and
   `ChatPage.composer.test.tsx`. For **Signed in, no access**, point a Claude
-  HTTP MCP server at an endpoint that initializes but answers `tools/call` with
-  403, ask the agent to use it, and expect the agent to say the account lacks
+  SSE MCP server at an endpoint that initializes but answers its `tools/call`
+  POST with 403 (a streamable-HTTP 403 loses its status in the CLI and stays
+  **Connected**), ask the agent to use it, and expect the agent to say the account lacks
   access and `/mcp` to show the row with the server's reason; the executor
   path is covered by
   `tests/inner/test_claude_sdk_executor.py::test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden`.

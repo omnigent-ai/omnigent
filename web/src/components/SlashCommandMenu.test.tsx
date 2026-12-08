@@ -673,6 +673,15 @@ describe("/mcp panel connection state", () => {
           liveName: "crm",
         },
         { name: "wiki", live: { status: "forbidden" }, liveName: "wiki" },
+        // The account report and the session's state arrive separately and can disagree;
+        // an account that needs signing in wins.
+        {
+          name: "tracker",
+          connection: "sign-in-required",
+          signIn: { kind: "url", url: "https://auth.example.com/start" },
+          live: { status: "forbidden" },
+          liveName: "tracker",
+        },
       ],
       onMcpSignIn: vi.fn(),
       onMcpReconnect: vi.fn(),
@@ -688,9 +697,19 @@ describe("/mcp panel connection state", () => {
     expect(screen.getByTestId("mcp-live-status-wiki")).toHaveTextContent(
       "In this session: Signed in, no access",
     );
+    const tracker = screen.getByTestId("mcp-server-row-tracker");
+    expect(within(tracker).getByRole("link", { name: "Sign in" })).toBeInTheDocument();
+    expect(screen.getByTestId("mcp-live-status-tracker")).toHaveTextContent(
+      "In this session: Connected",
+    );
+    expect(screen.queryByTestId("mcp-forbidden-hint-tracker")).toBeNull();
+    expect(tracker).not.toHaveTextContent("no access");
     // The server accepts the connection and refuses calls, so neither sign-in nor Reconnect helps.
-    expect(screen.queryByRole("button", { name: /Sign in/ })).toBeNull();
-    expect(screen.queryByRole("link", { name: /Sign in/ })).toBeNull();
+    for (const name of ["crm", "wiki"]) {
+      const forbiddenRow = within(screen.getByTestId(`mcp-server-row-${name}`));
+      expect(forbiddenRow.queryByRole("button", { name: /Sign in/ })).toBeNull();
+      expect(forbiddenRow.queryByRole("link", { name: /Sign in/ })).toBeNull();
+    }
     expect(screen.queryByRole("button", { name: "Reconnect" })).toBeNull();
   });
 

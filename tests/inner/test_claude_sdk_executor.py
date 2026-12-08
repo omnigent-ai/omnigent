@@ -4751,6 +4751,13 @@ async def test_mcp_servers_signed_in_mid_session_reconnect_before_the_next_turn(
         assert await turn("q5") is first
         assert len(reconnects) == 5
 
+        # An unusable report signs nobody in, so jira isn't taken for newly signed in after it.
+        status_file.write_text("not json")
+        assert await turn("q5a") is first
+        report()
+        assert await turn("q5b") is first
+        assert len(reconnects) == 5
+
         report(drive="connected", calendar="connected")
         assert await turn("/compact") is first
         assert len(reconnects) == 5
@@ -5112,6 +5119,12 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
         await turn()
         assert (await statuses())["plugin:tools:search"].status == "connected"
 
+        # A server the report names for the first time, e.g. once signed in through the
+        # host, has a new account; the panel sees it without waiting for a turn.
+        assert (await statuses())["claude.ai Acme. Inc"].status == "forbidden"
+        report(**{"claude.ai Acme. Inc": "connected"})
+        assert (await statuses())["claude.ai Acme. Inc"].status == "connected"
+
         # Another server's account change leaves a refusal alone, even when its name
         # begins this server's tool names.
         await turn(("mcp__crm__eu__lookup", forbidden, True))
@@ -5122,8 +5135,8 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
         await turn()
         assert (await statuses())["crm__eu"].status == "connected"
 
-        # An init without a server list keeps the known names and refusals; one that no
-        # longer lists a server drops its refusal and ignores its later 403s.
+        # An init without a server list, or one that leaves a server out, is no sign of
+        # access: the refusal stays until the server is listed again.
         await turn(("mcp__crm__eu__lookup", forbidden, True))
         init_data = {"mcp_servers": "malformed"}
         await turn()
@@ -5131,15 +5144,39 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
         without_eu = [{"name": n, "status": s} for n, s in live.items() if n != "crm__eu"]
         init_data = {"mcp_servers": without_eu}
         await turn()
-        assert "crm__eu" not in executor._clients["mcp"].mcp_server_refusals
-        init_data = {"mcp_servers": without_eu}
-        await turn(("mcp__crm__eu__lookup", forbidden, True))
-        assert "crm__eu" not in executor._clients["mcp"].mcp_server_refusals
+        assert executor._clients["mcp"].mcp_server_refusals["crm__eu"] == "Forbidden"
+        await turn()
+        assert (await statuses())["crm__eu"].status == "forbidden"
 
         # A reconnect succeeds for a refused account, so it proves nothing about access.
         await turn(("mcp__crm__lookup", forbidden, True))
         await executor.reconnect_live_mcp_server("mcp", "crm")
         assert (await statuses())["crm"].status == "forbidden"
+
+        # An unavailable account report is no account change, nor is the same state
+        # reported again once it is back.
+        status_file.write_text("not json")
+        await turn()
+        report()
+        await turn()
+        assert (await statuses())["crm"].status == "forbidden"
+
+        # A server still connecting when it signed in is retried next turn; a refusal it
+        # meets meanwhile stays, as its account has not changed since.
+        live["wiki"] = "pending"
+        report(wiki="sign_in_required")
+        await turn()
+        report(wiki="connected")
+        await turn(("mcp__wiki__read", forbidden, True))
+        live["wiki"] = "connected"
+        await turn()
+        assert (await statuses())["wiki"].status == "forbidden"
+        # Its own success still clears it.
+        await turn(("mcp__wiki__read", "ok", False))
+        assert (await statuses())["wiki"].status == "connected"
+        # An account change ends the refusal when the panel reads it, without a turn.
+        report(crm="connected")
+        assert (await statuses())["crm"].status == "connected"
 
         # The forbidden mark belongs to this session's CLI, not to other sessions.
         await turn(("mcp__crm__lookup", forbidden, True))
@@ -5152,10 +5189,12 @@ async def test_mcp_panel_reports_a_server_that_refuses_this_account_as_forbidden
         assert (await statuses())["crm"].status == "forbidden"
 
 
-def test_mcp_refusal_outlives_other_servers_successes_at_the_outcome_cap() -> None:
-    """Only refusals are kept, so successes on any number of other servers never evict one."""
+def test_mcp_refusal_memory_is_bounded_without_losing_refusals_to_other_outcomes() -> None:
+    """Other servers' successes never evict a refusal, and refusals are capped."""
     from omnigent.inner.claude_sdk_executor import (
+        _MAX_MCP_SERVER_REFUSALS,
         _ClaudeClientState,
+        _clear_refusals_on_account_change,
         _note_mcp_tool_outcome,
         _set_mcp_server_names,
         _with_forbidden,
@@ -5190,13 +5229,86 @@ def test_mcp_refusal_outlives_other_servers_successes_at_the_outcome_cap() -> No
     # The refused server's own success still clears it.
     _note_mcp_tool_outcome(state, "mcp__crm__lookup", False, "")
     assert shown()["crm"] == "connected"
-    # A refusal for a server the CLI no longer lists is dropped with it.
+    # A server list that leaves a refused server out keeps its refusal...
     _note_mcp_tool_outcome(state, "mcp__crm__lookup", True, refused)
-    _set_mcp_server_names(state, ["docs", "wiki"])
-    assert state.mcp_server_refusals == {}
-    # A gone server's later 403 isn't recorded either.
+    _set_mcp_server_names(state, ["docs", "wiki", *others])
+    assert state.mcp_server_refusals == {"crm": "Forbidden"}
+    # ...but an unlisted server's later 403 isn't recorded.
+    _note_mcp_tool_outcome(state, "mcp__ghost__lookup", True, refused)
+    assert state.mcp_server_refusals == {"crm": "Forbidden"}
+    # Refusals on more servers than the cap forget the least recently refused.
+    _set_mcp_server_names(state, ["crm", *others])
+    for name in others[: _MAX_MCP_SERVER_REFUSALS - 1]:
+        _note_mcp_tool_outcome(state, f"mcp__{name}__read", True, refused)
     _note_mcp_tool_outcome(state, "mcp__crm__lookup", True, refused)
-    assert state.mcp_server_refusals == {}
+    _note_mcp_tool_outcome(state, f"mcp__{others[-1]}__read", True, refused)
+    assert len(state.mcp_server_refusals) == _MAX_MCP_SERVER_REFUSALS
+    assert "crm" in state.mcp_server_refusals
+    assert others[0] not in state.mcp_server_refusals
+
+    # Account states are kept for reported, listed or refused servers only.
+    state = _ClaudeClientState(client=SimpleNamespace(), model=None)
+    _set_mcp_server_names(state, ["plugin:tools:crm", "docs"])
+    _note_mcp_tool_outcome(state, "mcp__plugin_tools_crm__lookup", True, refused)
+    _clear_refusals_on_account_change(
+        state, {"crm": "connected", "docs": "connected", "gone": "connected"}
+    )
+    _set_mcp_server_names(state, ["docs"])
+    _clear_refusals_on_account_change(state, {"other": "connected"})
+    assert state.mcp_account_states == {
+        "crm": "connected",
+        "docs": "connected",
+        "other": "connected",
+    }
+    # An unavailable report changes and drops nothing.
+    _clear_refusals_on_account_change(state, None)
+    assert len(state.mcp_account_states) == 3
+    assert state.mcp_server_refusals == {"plugin:tools:crm": "Forbidden"}
+
+
+@pytest.mark.parametrize(
+    "report,first_appearance_clears",
+    [
+        # No report yet, or one naming only other harnesses' servers, still reports
+        # that no Claude server has an account state.
+        (None, True),
+        ({"servers": [{"harness": "codex", "name": "crm", "status": "connected"}]}, True),
+        ({"servers": []}, True),
+        # A report that can't be read says nothing, so a later state is no change.
+        ("not json", False),
+        ({"servers": "malformed"}, False),
+    ],
+)
+def test_mcp_refusal_clears_when_the_account_report_first_names_its_server(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+    report: object,
+    first_appearance_clears: bool,
+) -> None:
+    """A server first named by a report after an earlier usable one has a new account."""
+    from omnigent.inner.claude_sdk_executor import (
+        _claude_mcp_auth_statuses,
+        _ClaudeClientState,
+        _clear_refusals_on_account_change,
+        _note_mcp_tool_outcome,
+        _set_mcp_server_names,
+    )
+
+    status_file = tmp_path / "mcp-auth-status.json"
+    monkeypatch.setenv("OMNIGENT_MCP_AUTH_STATUS_FILE", str(status_file))
+    if report is not None:
+        status_file.write_text(report if isinstance(report, str) else json.dumps(report))
+    state = _ClaudeClientState(client=SimpleNamespace(), model=None)
+    _set_mcp_server_names(state, ["crm"])
+    refused = "Error POSTing to endpoint (HTTP 403): Forbidden"
+    _note_mcp_tool_outcome(state, "mcp__crm__lookup", True, refused)
+    _clear_refusals_on_account_change(state, _claude_mcp_auth_statuses())
+    assert state.mcp_server_refusals == {"crm": "Forbidden"}
+    status_file.write_text(
+        json.dumps({"servers": [{"harness": "claude", "name": "crm", "status": "connected"}]})
+    )
+    _clear_refusals_on_account_change(state, _claude_mcp_auth_statuses())
+    assert ("crm" not in state.mcp_server_refusals) is first_appearance_clears
 
 
 @pytest.mark.asyncio

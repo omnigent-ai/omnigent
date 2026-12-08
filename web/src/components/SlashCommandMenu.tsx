@@ -446,7 +446,13 @@ function McpServerRows({
     <>
       {servers?.map((server) => {
         const needsSignIn = server.connection === "sign-in-required";
-        const live = server.live;
+        // An account that needs signing in outranks a refusal of the account it held,
+        // so the row offers Sign in rather than advice for the old account.
+        const live: McpLiveConnection | undefined =
+          needsSignIn && server.live?.status === "forbidden"
+            ? { status: "connected" }
+            : server.live;
+        const forbidden = live?.status === "forbidden";
         const liveTrouble = live !== undefined && MCP_RECONNECTABLE.has(live.status);
         const rowReconnectError =
           // Once the row recovers, an old failure no longer describes it.
@@ -490,8 +496,7 @@ function McpServerRows({
                     In this session: {mcpLiveLabel(live)}
                   </div>
                 )}
-                {/* Signing in again can't grant access, so the row offers no Sign in. */}
-                {live?.status === "forbidden" && (
+                {forbidden && (
                   <div
                     data-testid={`mcp-forbidden-hint-${server.name}`}
                     className="text-xs leading-4 text-muted-foreground"
