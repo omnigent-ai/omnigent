@@ -23,6 +23,7 @@ from sqlalchemy.exc import StatementError
 from omnigent.db.envelope import EnvelopeCipherUnavailableError
 from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.access import available_factory
 from omnigent.factory.beta.memory import (
     MemoryList,
     MemorySearch,
@@ -93,8 +94,8 @@ class BetaGate:
 
         async def caller(request: Request, project_id: str) -> BetaCaller:
             user_id = require_user(request, self.auth_provider)
-            factory = getattr(request.app.state, "factory", None)
-            if factory is None or not factory.may_be_enabled() or not factory.beta_ready():
+            factory = available_factory(request)
+            if not factory.beta_ready():
                 raise _not_found()
             if request_from_agent(request):
                 raise OmnigentError(
@@ -103,7 +104,11 @@ class BetaGate:
 
             def resolve() -> BetaCaller:
                 project = factory.project(project_id)
-                if project is None or not factory.project_active(project):
+                if (
+                    project is None
+                    or not factory.enabled_for(project.user_id)
+                    or not factory.project_active(project)
+                ):
                     raise _not_found()
                 if project.user_id == user_id:
                     level: int | None = LEVEL_MANAGE

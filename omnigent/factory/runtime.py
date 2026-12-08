@@ -525,7 +525,7 @@ class FactoryRuntime:
     ) -> None:
         """Record optional usage without failing the caller; runs no query while off."""
         try:
-            if not self.may_be_enabled() or not self.beta_ready():
+            if not self.may_be_enabled() or not self.background_enabled() or not self.beta_ready():
                 return
             from omnigent.factory.beta.usage import record
 
@@ -554,7 +554,7 @@ class FactoryRuntime:
     ) -> None:
         """Queue optional usage without waiting for beta storage on the request path."""
         try:
-            if not self.may_be_enabled() or not self.beta_ready():
+            if not self.may_be_enabled() or not self.background_enabled() or not self.beta_ready():
                 return
             from omnigent.factory.beta.usage import EVENT_PROPERTIES, UsageDelivery, count_dropped
 
@@ -648,6 +648,8 @@ class FactoryRuntime:
         gate at once. A reserved scope's gate is open while Factory is on for the caller
         in scope and beta storage is ready.
         """
+        if not self.may_be_enabled():
+            return False
         from omnigent.factory.beta.store import is_reserved_scope
 
         if is_reserved_scope(scope_id):

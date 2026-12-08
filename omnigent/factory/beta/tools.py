@@ -224,6 +224,8 @@ class BetaToolProvider:
         request: Request | None = None,
     ) -> dict[str, Any]:
         del request  # Beta tools use the verified actor and do not issue session requests.
+        if not self._runtime.may_be_enabled():
+            return _result("Factory is off for this session's project", error=True)
         tool = TOOLS.get(name)
         if tool is None:
             return _result(f"Unknown Factory tool {name!r}", error=True)

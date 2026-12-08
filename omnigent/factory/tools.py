@@ -734,6 +734,8 @@ class FactoryTools:
         *,
         request: Request | None = None,
     ) -> dict[str, Any]:
+        if not self._factory.may_be_enabled():
+            return _error("Project not found")
         tool = _BY_NAME.get(name)
         if tool is None:
             return _error(f"Unknown Factory tool {name!r}")
@@ -792,7 +794,7 @@ class FactoryTools:
         """
         turn = tool_turn((actor or {}).get("run_as") or None, actor)
         factory = self._factory
-        if not conversation.project_id:
+        if not conversation.project_id or not factory.may_be_enabled():
             raise not_found()
         project = factory.project(conversation.project_id)
         if project is None or not factory.project_active(project):

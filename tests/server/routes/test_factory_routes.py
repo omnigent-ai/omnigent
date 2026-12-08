@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
+import threading
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -11,6 +13,7 @@ from typing import Any
 import httpx
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
 from fastapi import FastAPI
 from fastapi.routing import APIRoute
 
@@ -27,7 +30,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
-from omnigent.server.feature_flags import FeatureFlags
+from omnigent.server.feature_flags import FeatureFlags, resolve_feature_flags
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests._helpers.statements import recorded_statements
@@ -122,7 +125,7 @@ def _counted(statements: list[str]) -> list[str]:
 
 @pytest.mark.asyncio
 async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db_uri: str) -> None:
-    """Every factory route is dark while the flag is off."""
+    # The route grid guards queries and lazy work across independently registered families.
     client, provider, app = await server("")
     assert (await client.get("/v1/info", headers=AS_ALICE)).json()["factory_available"] is False
     project_id = await _project(client, db_uri)
@@ -144,22 +147,38 @@ async def test_every_factory_route_is_dark_while_the_flag_is_off(server: Any, db
             else ("",)
         )
         for query in filters:
-            with recorded_statements(db_uri) as statements:
+            tasks = asyncio.all_tasks()
+            # FastAPI may initialize its shared AnyIO pool for request validation.
+            threads = {
+                thread for thread in threading.enumerate() if thread.name.startswith("factory")
+            }
+            with recorded_statements(engines=[sa.Engine]) as statements:
                 response = await client.request(
                     method, _url(path, project_id), params=query, json={}, headers=AS_ALICE
                 )
             assert response.status_code == 404, (method, path, response.text)
             assert _counted(statements) == [], (method, path)
+            assert asyncio.all_tasks() == tasks, (method, path)
+            assert {
+                thread for thread in threading.enumerate() if thread.name.startswith("factory")
+            } == threads, (method, path)
     assert provider.calls == []
+
+    # The same router must become usable without rebuilding the app or its providers.
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    enabled = await client.get(f"/v1/projects/{project_id}/factory", headers=AS_ALICE)
+    assert enabled.status_code == 200, enabled.text
+    assert enabled.json()["enabled"] is True
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("owner_enabled", [True, False], ids=["project-off", "owner-off"])
 async def test_a_project_that_has_not_turned_factory_on_reads_only_its_own_row(
-    server: Any, db_uri: str
+    server: Any, db_uri: str, owner_enabled: bool
 ) -> None:
-    """A project that has not turned factory on reads only its own row."""
-    client, provider, app = await server("factory")
-    project_id = await _project(client, db_uri, opted_in=False)
+    # The owner gate must precede every family's feature reads, even on opted-in projects.
+    client, provider, app = await server("factory" if owner_enabled else _PilotOnlyFlags())
+    project_id = await _project(client, db_uri, opted_in=not owner_enabled)
     _share(db_uri, project_id, LEVEL_EDIT)
     provider.calls.clear()
     for method, path in _factory_routes(app):

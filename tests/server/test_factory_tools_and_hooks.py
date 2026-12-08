@@ -7,6 +7,7 @@ import json
 import logging
 import queue
 import threading
+import time
 import uuid
 from collections.abc import AsyncIterator
 from concurrent.futures import ThreadPoolExecutor
@@ -17,6 +18,7 @@ from typing import Any, cast
 import httpx
 import pytest
 import pytest_asyncio
+import sqlalchemy as sa
 from fastapi import FastAPI
 
 from omnigent.db.account_authority import account_authority_scope, current_account_user
@@ -856,3 +858,61 @@ async def test_notification_worker_delivers_for_a_scoped_owner_and_obeys_backgro
                     json=refused.model_dump(),
                 )
                 assert response.status_code == 404 and response.json()["code"] == "gone"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "background_enabled", [False, True], ids=["background-off", "factory-off"]
+)
+async def test_live_factory_gate_stops_recorders_tools_and_instructions(
+    make: Any, db_uri: str, background_enabled: bool
+) -> None:
+    # A dynamic deployment gate must stop lazy stores and timer creation before owner lookup.
+    from omnigent.factory.beta import cost, usage
+    from omnigent.factory.board_reads import core_project
+    from omnigent.factory.instructions import FactoryInstructionsProvider
+    from omnigent.factory.runtime import SessionCostDelta
+    from omnigent.factory.tools import FactoryTools
+
+    app, _client, session_id = await make("factory", opted_in=True)
+    runtime = app.state.factory
+    conversation = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
+    assert conversation is not None and conversation.project_id is not None
+    project_id = conversation.project_id
+    provider = FactoryInstructionsProvider(runtime)
+    tools = FactoryTools(runtime)
+    app.state.factory_background_gate = background_enabled
+    if background_enabled:
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    cost_buffer = cost.CostBuffer(runtime, start=False)
+    operations = {
+        "usage": lambda: runtime.record_usage("turn.ended", project_id=project_id),
+        "queued usage": lambda: runtime.queue_usage("turn.ended", project_id=project_id),
+        "usage callback": lambda: usage.record(runtime, "turn.ended", project_id=project_id),
+        "cost callback": lambda: cost.record(runtime, SessionCostDelta(conversation, None, 1.0)),
+        "cost flush": lambda: cost_buffer._write(
+            current_workspace_id(),
+            project_id,
+            {cost.total_key(cost.day_of(time.time()), conversation.root_conversation_id): 1},
+        ),
+    }
+    for name, operation in operations.items():
+        tasks = asyncio.all_tasks()
+        threads = threading.enumerate()
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            operation()
+        assert statements == [], name
+        assert asyncio.all_tasks() == tasks, name
+        assert threading.enumerate() == threads, name
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+    with recorded_statements(engines=[sa.Engine]) as statements:
+        assert provider.current_instructions(conversation) is None
+        assert runtime.beta_open(project_id) is False
+        assert runtime.session_events_open(project_id) is False
+        with pytest.raises(OmnigentError):
+            core_project(runtime, project_id)
+        assert (await tools.call(conversation, "ticket_list", {}, None))["isError"]
+    assert statements == []
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    app.state.factory_background_gate = True
+    assert provider.current_instructions(conversation) is not None

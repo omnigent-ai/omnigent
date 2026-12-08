@@ -25,7 +25,7 @@ it is and drops that key's amount, and the spend view reports that it left total
 out.
 
 Only Factory sessions' costs reach the buffer. Before a flush reads anything, it
-checks that Factory may be on anywhere on this server and that beta storage is
+checks that the live Factory deployment flag is on and that beta storage is
 ready, and then asks the project's gate, which checks the project owner's
 ``factory`` flag and the project's opt-in. The session's own owner isn't asked, so
 the costs of a member the project is shared with count toward its total. With
@@ -254,6 +254,7 @@ class CostBuffer:
                 # costs count toward the project they worked in.
                 if not (
                     runtime.may_be_enabled()
+                    and runtime.background_enabled()
                     and runtime.beta_ready()
                     and runtime.beta_open(project)
                 ):
@@ -308,7 +309,11 @@ def record(runtime: "FactoryRuntime", event: "SessionCostDelta") -> None:
     It runs only after the event passed its gate. The buffer starts with the first cost
     and never after the runtime has started closing.
     """
-    if runtime._cost_buffer_closed:
+    if (
+        not runtime.may_be_enabled()
+        or not runtime.background_enabled()
+        or runtime._cost_buffer_closed
+    ):
         return
     buffer = runtime._store(
         "cost_buffer", lambda: None if runtime._cost_buffer_closed else CostBuffer(runtime)

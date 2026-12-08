@@ -150,7 +150,11 @@ def record(
 ) -> None:
     """Record an allowlisted event; no recording failure reaches the caller."""
     try:
-        if name not in EVENT_PROPERTIES or not runtime.may_be_enabled():
+        if (
+            name not in EVENT_PROPERTIES
+            or not runtime.may_be_enabled()
+            or not runtime.background_enabled()
+        ):
             return
         if not runtime.beta_ready() or not runtime.beta_open(project_id):
             return
@@ -184,6 +188,7 @@ def record_turn_end(runtime: FactoryRuntime, event: SessionTurnEnd) -> None:
         return
     if (
         not runtime.may_be_enabled()
+        or not runtime.background_enabled()
         or not runtime.beta_ready()
         or not runtime.beta_open(conversation.project_id)
     ):
