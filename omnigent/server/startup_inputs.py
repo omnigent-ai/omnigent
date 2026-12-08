@@ -120,8 +120,14 @@ def input_content(item: ConversationItem) -> list[dict[str, Any]]:
     return data.get("content", [])
 
 
-async def restore_pending_inputs(store: ConversationStore, session_id: str) -> None:
-    """Restore native receipt matching after an AP restart, without submitting again."""
+async def restore_pending_inputs(
+    store: ConversationStore, session_id: str, *, native_only: bool = False
+) -> None:
+    """Restore receipt correlation with database reads only; never submit an input.
+
+    Cold mirrors without a startup label use ``native_only`` to recover existing
+    native admissions, including after rollover writes have been disabled.
+    """
     for item in await asyncio.to_thread(store.list_pending_inputs, session_id):
         if (
             item.status == "incomplete"
@@ -132,6 +138,8 @@ async def restore_pending_inputs(store: ConversationStore, session_id: str) -> N
                 if isinstance(item.data, (MessageData, SlashCommandData))
                 else None
             )
+            if native_only and not (options and options.native_admission):
+                continue
             pending_id = pending_inputs.record(
                 session_id,
                 input_content(item),
@@ -150,7 +158,9 @@ async def restore_pending_inputs(store: ConversationStore, session_id: str) -> N
             ):
                 pending_inputs.resolve(session_id, pending_id)
                 continue
-            conv = await asyncio.to_thread(store.get_conversation, session_id)
+            conv = await asyncio.to_thread(
+                store.get_conversation, session_id, label_keys=(STARTUP_LABEL,)
+            )
             if conv is not None and conv.labels.get(STARTUP_LABEL) == "cancelled":
                 pending_inputs.mark_interrupted(session_id, [pending_id])
 

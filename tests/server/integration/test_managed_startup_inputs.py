@@ -1911,6 +1911,128 @@ async def test_refused_input_does_not_hold_back_the_next_one(
         await runner.aclose()
 
 
+@pytest.mark.parametrize("gates", ["writes-on", "writes-off", "factory-off"])
+async def test_cold_native_echo_precedes_recovery_without_startup_label(
+    startup_env: _Env, db_uri: str, monkeypatch: pytest.MonkeyPatch, gates: str
+) -> None:
+    # A crash can put transcript ingestion before recovery; attachments and receipts must survive.
+    from sqlalchemy import event
+
+    from omnigent.db.query_context import current_query_name
+    from omnigent.server import startup_inputs
+
+    env = startup_env
+    session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
+    env.conv_store.set_host_id(session_id, uuid4().hex, "/tmp/managed-workspace")
+    env.conv_store.delete_label(session_id, STARTUP_LABEL)
+    env.app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,factory_lead_rollover_writes"}
+    )
+    file = SqlAlchemyFileStore(db_uri).create(
+        "receipt-context.txt", 7, "text/plain", session_id=session_id
+    )
+    stable_id = uuid4().hex
+    content = [*_INPUT["data"]["content"], {"type": "input_file", "file_id": file.id}]
+    admitted = await env.app.state.startup_inputs.enqueue(
+        session_id,
+        SessionEventInput(
+            type="message",
+            data={
+                "role": "user",
+                "content": content,
+                "stable_id": stable_id,
+            },
+        ),
+        user_id="local",
+        headers=Headers(),
+        first=False,
+        submitted=True,
+    )
+    assert STARTUP_LABEL not in env.conv_store.get_labels(session_id, (STARTUP_LABEL,))
+    assert admitted.status == "incomplete" and admitted.position is not None
+    pending_inputs.record(session_id, content, created_by="local", stable_id=stable_id)
+    await env.app.state.startup_inputs.shutdown()
+    pending_inputs.reset_for_tests()
+    env.app.state.feature_flags = resolve_feature_flags(
+        {
+            "OMNIGENT_FEATURES": "factory,factory_lead_rollover_writes"
+            if gates == "writes-on"
+            else "factory"
+            if gates == "writes-off"
+            else ""
+        }
+    )
+    statements = []
+    discoveries = []
+
+    def capture(_conn, _cursor, statement, _parameters, context, _many):
+        statements.append((statement, context.compiled_parameters))
+        if (current_query_name() or "").endswith(".list_pending_inputs"):
+            discoveries.append(statement)
+
+    event.listen(env.conv_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        # No worker or explicit restore runs before this production mirror ingress.
+        response = await env.client.post(
+            f"/v1/sessions/{session_id}/events",
+            json={
+                "type": "external_conversation_item",
+                "data": {
+                    "item_type": "message",
+                    "item_data": _INPUT["data"],
+                    "response_id": "cold-native-echo",
+                    "source_id": "cold-native-echo:1",
+                },
+            },
+            headers={"x-omnigent-background-session-titles": "off"},
+        )
+        assert response.status_code == 202, response.text
+    finally:
+        event.remove(env.conv_store._conv_engine, "before_cursor_execute", capture)
+    echo = env.conv_store.get_item(session_id, response.json()["item_id"])
+    assert echo is not None
+    assert STARTUP_LABEL not in env.conv_store.get_labels(session_id, (STARTUP_LABEL,))
+    # Restoration may read existing admissions; it must never insert another one.
+    assert not any(
+        sql.lstrip().upper().startswith("INSERT")
+        and "conversation_items" in sql
+        and any(
+            parameters.get("response_id") == PENDING_INPUT_RESPONSE_ID
+            for parameters in bound or []
+        )
+        for sql, bound in statements
+    )
+    if gates == "factory-off":
+        assert discoveries == []
+        assert [item.id for item in env.conv_store.list_pending_inputs(session_id)] == [
+            admitted.id
+        ]
+        return
+    assert env.conv_store.list_pending_inputs(session_id) == []
+    assert {block.get("file_id") for block in echo.data.content} >= {file.id}
+    assert echo.created_by == "local"
+    assert discoveries
+    monkeypatch.setattr(startup_inputs, "_RECEIPT_TIMEOUT_S", 0.001)
+    recovered = ManagedStartupInputs(env.conv_store, env.app.state.host_registry)
+    try:
+        # A later recovery deadline for the original generation cannot brand this echo unconfirmed.
+        await recovered._expire_unconfirmed(
+            session_id,
+            admitted.id,
+            pending_inputs.make_pending_id(session_id, admitted.id),
+            native_admission=True,
+            admission_position=admitted.position,
+        )
+        assert env.conv_store.list_pending_inputs(session_id) == []
+        assert not [
+            item
+            for item in env.conv_store.list_items(session_id).data
+            if item.type == "error" and item.data.code == "input_unconfirmed"
+        ]
+    finally:
+        await recovered.shutdown()
+
+
 @pytest.mark.parametrize("same_item_id", [False, True])
 async def test_restore_does_not_requeue_an_input_received_after_listing(
     db_uri: str, monkeypatch: pytest.MonkeyPatch, same_item_id: bool

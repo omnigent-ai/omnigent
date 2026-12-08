@@ -3534,6 +3534,7 @@ async def _persist_external_conversation_item(
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
+    recover_native_admissions: Callable[[], bool] | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3559,6 +3560,7 @@ async def _persist_external_conversation_item(
             background_title_coordinator=background_title_coordinator,
             enabled=enabled,
             on_direct_input=on_direct_input,
+            recover_native_admissions=recover_native_admissions,
         )
     )
     try:
@@ -3597,6 +3599,7 @@ async def _persist_external_conversation_item_serialized(
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
+    recover_native_admissions: Callable[[], bool] | None = None,
 ) -> str:
     """
     Run :func:`_persist_external_conversation_item_unlocked` under the mirror lock.
@@ -3613,6 +3616,7 @@ async def _persist_external_conversation_item_serialized(
             background_title_coordinator=background_title_coordinator,
             enabled=enabled,
             on_direct_input=on_direct_input,
+            recover_native_admissions=recover_native_admissions,
         )
 
 
@@ -3625,6 +3629,7 @@ async def _persist_external_conversation_item_unlocked(
     background_title_coordinator: BackgroundSessionTitleCoordinator | None = None,
     enabled: bool = True,
     on_direct_input: Callable[[], Awaitable[None]] | None = None,
+    recover_native_admissions: Callable[[], bool] | None = None,
 ) -> str:
     """
     Persist and broadcast a conversation item produced outside AP.
@@ -3648,6 +3653,8 @@ async def _persist_external_conversation_item_unlocked(
         directly in the native terminal (no pending-input entry exists
         for those). ``None`` in single-user / unauthenticated mode —
         no label is stamped in that case.
+    :param recover_native_admissions: Lazy Factory gate for read-only cold receipt
+        recovery. It is independent of the rollover write gate.
     :returns: Store-assigned conversation item id.
     """
     item = _new_external_conversation_item(session_id, body)
@@ -3674,8 +3681,12 @@ async def _persist_external_conversation_item_unlocked(
         existing = await asyncio.to_thread(conversation_store.get_item, session_id, item.stable_id)
         if existing is not None:
             return existing.id
-    if drains_pending_inputs and STARTUP_LABEL in conv.labels:
-        await restore_pending_inputs(conversation_store, session_id)
+    if drains_pending_inputs:
+        if STARTUP_LABEL in conv.labels:
+            await restore_pending_inputs(conversation_store, session_id)
+        elif recover_native_admissions is not None and recover_native_admissions():
+            # Existing receipts survive disabling rollover writes; this restore only reads them.
+            await restore_pending_inputs(conversation_store, session_id, native_only=True)
     # A native user message round-tripping back from the transcript:
     # drain its optimistic pending-input entry and fold the entry's file
     # blocks (image / file) into the item BEFORE persisting. The transcript
