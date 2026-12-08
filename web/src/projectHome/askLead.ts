@@ -4,6 +4,7 @@ import { skillInvocationPrefix } from "@/lib/harnessSetup";
 import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
 import { getSessionSlim, postEvent, sendUserMessage } from "@/lib/sessionsApi";
 import { useNavigate, useSearchParams } from "@/lib/routing";
+import { conversationRegistry } from "@/store/conversationRegistry";
 import { projectOrchestratorPath, withoutProjectTool } from "./projectHomeNavigation";
 import { useProjectRecord } from "./useProjectAgentSession";
 
@@ -30,15 +31,57 @@ export function leadStarters(
 /** A setup request to a Lead: on its way, or accepted by the server. */
 type ProjectSetupSend = "sending" | "accepted";
 
+/** How long an accepted setup hides the prompts while the Lead chat shows nothing new. */
+export const SETUP_ACCEPTED_HOLD_MS = 60_000;
+
 /** Setup requests by Lead session, while the app is open; a failed send leaves none. */
 const useProjectSetupSends = create<{ sends: Record<string, ProjectSetupSend> }>(() => ({
   sends: {},
 }));
 
-function markProjectSetup(sessionId: string, send: ProjectSetupSend | null): void {
+/** Stops the timer and chat watch holding each accepted setup. */
+const holdReleases = new Map<string, () => void>();
+
+function markProjectSetup(
+  sessionId: string,
+  send: ProjectSetupSend | null,
+  release?: () => void,
+): void {
+  holdReleases.get(sessionId)?.();
+  holdReleases.delete(sessionId);
+  if (release) holdReleases.set(sessionId, release);
   useProjectSetupSends.setState(({ sends }) => {
     const others = Object.fromEntries(Object.entries(sends).filter(([id]) => id !== sessionId));
     return { sends: send === null ? others : { ...others, [sessionId]: send } };
+  });
+}
+
+/** What the Lead chat shows of sends: messages, pending or failed inputs, and errors. */
+function leadChatSendMarks(sessionId: string): number {
+  const state = conversationRegistry.peek(sessionId)?.getState();
+  if (state === undefined) return 0;
+  const marks = state.blocks.filter(
+    (block) =>
+      block.type === "user_message" || block.type === "error" || block.type === "policy_denied",
+  );
+  return marks.length + state.pendingUserMessages.length + state.failedInputs.length;
+}
+
+/**
+ * Holds the prompts back until the Lead chat shows the request or its failure, then lets
+ * the chat's own state decide. If the chat shows nothing, they come back after a minute.
+ */
+function holdAcceptedSetup(sessionId: string): void {
+  const before = leadChatSendMarks(sessionId);
+  const timer = setTimeout(() => markProjectSetup(sessionId, null), SETUP_ACCEPTED_HOLD_MS);
+  const unsubscribe = conversationRegistry.subscribe((changedId) => {
+    if (changedId === sessionId && leadChatSendMarks(sessionId) > before) {
+      markProjectSetup(sessionId, null);
+    }
+  });
+  markProjectSetup(sessionId, "accepted", () => {
+    clearTimeout(timer);
+    unsubscribe();
   });
 }
 
@@ -51,6 +94,8 @@ function useProjectSetupSend(sessionId: string | null): ProjectSetupSend | null 
 
 /** Forgets every setup request, for tests. */
 export function resetProjectSetupSends(): void {
+  for (const release of holdReleases.values()) release();
+  holdReleases.clear();
   useProjectSetupSends.setState({ sends: {} });
 }
 
@@ -75,7 +120,7 @@ export async function runProjectSetup(sessionId: string): Promise<void> {
     throw error;
   }
   // The Lead has it, though its chat may not show the message yet.
-  markProjectSetup(sessionId, "accepted");
+  holdAcceptedSetup(sessionId);
 }
 
 /**
@@ -111,7 +156,7 @@ export function useAskLead(projectId: string | null) {
     available: leadSessionId !== null,
     /** Setting up the team is the owner's call, so only the owner sees the setup prompts. */
     owner: project !== undefined && project.shared !== true,
-    /** The Lead accepted a setup request, so the setup prompts step aside. */
+    /** The Lead accepted a setup request its chat doesn't show yet; the prompts step aside. */
     setupStarted: setupSend === "accepted",
     /** A setup request is on its way from here or elsewhere in the app, e.g. a new project. */
     setupSending: setUp.isPending || setupSend === "sending",

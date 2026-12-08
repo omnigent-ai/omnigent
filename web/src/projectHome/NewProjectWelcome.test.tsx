@@ -1,11 +1,13 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import type { AnyBlock } from "@/lib/blocks";
 import type { ProjectIdentity } from "@/lib/projectsApi";
 import type * as SessionsApi from "@/lib/sessionsApi";
 import { postEvent, sendUserMessage } from "@/lib/sessionsApi";
-import { resetProjectSetupSends, runProjectSetup } from "./askLead";
+import { conversationRegistry } from "@/store/conversationRegistry";
+import { resetProjectSetupSends, runProjectSetup, SETUP_ACCEPTED_HOLD_MS } from "./askLead";
 import { NewProjectWelcome } from "./ProjectTicketBoard";
 
 const state = vi.hoisted(() => ({
@@ -28,6 +30,8 @@ vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
 vi.mock("@/components/TidePool", () => ({ TidePoolScene: () => null }));
 
 const lead = { id: "orchestrator", name: "Lead", builtin: true };
+const ctx = { agent: null, depth: 0, turn: 0, timestamp: 0, responseId: "r1", itemId: null };
+const greeting: AnyBlock = { type: "text_done", ctx, fullText: "Hi", hasCodeBlocks: false };
 
 function LocationProbe() {
   const location = useLocation();
@@ -48,7 +52,9 @@ function renderWelcome() {
 afterEach(() => {
   cleanup();
   vi.clearAllMocks();
+  vi.useRealTimers();
   resetProjectSetupSends();
+  conversationRegistry.clear();
   state.project = { id: "p1", name: "P", main_session_id: "lead-session" };
   state.team = [];
   state.harness = "claude-native";
@@ -138,6 +144,42 @@ describe("a new project's welcome", () => {
       expect(screen.queryByRole("button", { name: "Set up the team" })).toBeNull(),
     );
   });
+
+  it("brings the offer back when the Lead chat still shows nothing after the hold", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    state.team = [lead];
+    renderWelcome();
+    fireEvent.click(screen.getByRole("button", { name: "Set up the team" }));
+    await waitFor(() =>
+      expect(screen.queryByRole("button", { name: "Set up the team" })).toBeNull(),
+    );
+    // A greeting alone isn't the request: the turn may have failed before rendering it.
+    act(() => conversationRegistry.acquire("lead-session").setState({ blocks: [greeting] }));
+    act(() => vi.advanceTimersByTime(SETUP_ACCEPTED_HOLD_MS - 1_000));
+    expect(screen.queryByRole("button", { name: "Set up the team" })).toBeNull();
+    act(() => vi.advanceTimersByTime(1_000));
+    expect(screen.getByRole("button", { name: "Set up the team" })).toBeEnabled();
+  });
+
+  it.each([
+    ["the request", { type: "user_message", ctx, content: [{ type: "input_text", text: "/x" }] }],
+    ["a turn error", { type: "error", ctx, message: "Skill failed", source: "runner", code: "" }],
+  ] satisfies [string, AnyBlock][])(
+    "hands back to the team's own state once the Lead chat shows %s",
+    async (_case, block) => {
+      state.team = [lead];
+      const chat = conversationRegistry.acquire("lead-session");
+      chat.setState({ blocks: [greeting] });
+      renderWelcome();
+      fireEvent.click(screen.getByRole("button", { name: "Set up the team" }));
+      await waitFor(() =>
+        expect(screen.queryByRole("button", { name: "Set up the team" })).toBeNull(),
+      );
+      act(() => chat.setState({ blocks: [greeting, block] }));
+      // The team is still only the Lead, so the offer is back, ready to use.
+      expect(screen.getByRole("button", { name: "Set up the team" })).toBeEnabled();
+    },
+  );
 
   it.each([
     ["the team has roles", () => (state.team = [lead, { id: "pm", name: "PM", builtin: false }])],
