@@ -72,7 +72,7 @@ export function IconSegmentedControl<T extends string>({
                     refs.current.get(next)?.focus();
                   }}
                   className={cn(
-                    "flex size-9 items-center justify-center rounded-md text-muted-foreground transition-colors",
+                    "flex size-9 cursor-pointer items-center justify-center rounded-md text-muted-foreground transition-colors",
                     selected
                       ? "bg-background text-foreground shadow-sm ring-1 ring-border"
                       : "hover:bg-background/60 hover:text-foreground",
