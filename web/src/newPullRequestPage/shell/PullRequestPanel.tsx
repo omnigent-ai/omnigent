@@ -24,6 +24,7 @@
 // PR each render their own empty state, and an associated PR falls through to
 // the header + stacked diff.
 
+import { pullRequestInfoFreshnessSource } from "@/lib/pullRequestInfoLastGood";
 import {
   invalidateSessionPullRequestReads,
   isSessionPullRequestRead,
@@ -4274,12 +4275,7 @@ export function PullRequestPanelDetails({
     updatingToLatestPush: shownPair.outdated,
     // The oldest data kept on this device that the page shows, until GitHub answers again.
     freshness: pullRequestFreshness([
-      {
-        updatedAt: info.dataUpdatedAt,
-        restored: info.data?.restored === true,
-        refreshing: info.isFetching,
-        failed: info.isError,
-      },
+      pullRequestInfoFreshnessSource(info),
       ...(reviewThreadsWanted ? [reviews.freshness] : []),
     ]),
     tabs: {

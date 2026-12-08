@@ -35,6 +35,7 @@
 //
 // An offline runner fails as `RunnerOfflineError`, and a missing workspace reads as `no_os_env`.
 
+import { pullRequestInfoKeptThroughFailedCheck } from "@/lib/pullRequestInfoLastGood";
 import { resetPullRequestInfoOnUserSwitch } from "@/pullRequestPage/pullRequestInfoUserSwitch";
 import type { TimedThreadsPage } from "@/lib/reviewThreadsReadAt";
 import { withWrittenThread } from "@/lib/reviewThreadsHistory";
@@ -455,6 +456,12 @@ export interface PullRequestInfo {
   dispatched_at?: number;
   /** Set by this client on an overview restored from this device, until GitHub answers again. */
   restored?: true;
+  /**
+   * Set by this client on a PR's last good answer, kept while the host's polls couldn't check
+   * gh's sign-in; its `dispatched_at` stays that answer's own. See
+   * {@link pullRequestInfoKeptThroughFailedCheck}.
+   */
+  kept_after_failed_check?: true;
   /**
    * The list's batched snapshot of this PR that was newest when this read began, which the
    * read's answer now covers. Absent where no batch had one, as on older shells.
@@ -940,7 +947,16 @@ export function pullRequestInfoQueryOptions(
           });
         return options?.prUrl ? readSettlingMerge(options.prUrl, read) : read();
       });
-      return { ...info, dispatched_at: dispatchedAt };
+      const answered = { ...info, dispatched_at: dispatchedAt };
+      // A poll that couldn't check gh's sign-in doesn't replace a PR's last good answer.
+      return options?.prUrl
+        ? pullRequestInfoKeptThroughFailedCheck(
+            answered,
+            client.getQueryData<PullRequestInfo>(queryKey),
+            options.prUrl,
+            Date.now(),
+          )
+        : answered;
     },
     enabled: readable && !!readSession && mayAskHost,
     retry: (failureCount, error) =>
