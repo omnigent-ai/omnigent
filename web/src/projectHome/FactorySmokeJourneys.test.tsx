@@ -149,6 +149,15 @@ function serve({
   links = [] as SlackLink[],
   repairFails = false,
   routingRefusals = 0,
+  config = { host_type: "managed" },
+}: {
+  enabled?: boolean;
+  betaAvailable?: boolean;
+  headerControls?: boolean;
+  links?: SlackLink[];
+  repairFails?: boolean;
+  routingRefusals?: number;
+  config?: Record<string, unknown>;
 } = {}) {
   let remainingRoutingRefusals = routingRefusals;
   const state = {
@@ -250,7 +259,7 @@ function serve({
       return json({
         id: PROJECT_ID,
         name: "Payments",
-        config: { factory: { enabled: state.enabled } },
+        config: { ...config, factory: { enabled: state.enabled } },
       });
     if (path === `${PROJECT}/factory`) {
       if (state.settingsGate) await state.settingsGate;
@@ -527,6 +536,36 @@ function SettingsView() {
     </>
   );
 }
+
+it("requires connected-host runtime defaults before enabling Factory", async () => {
+  const server = serve({ enabled: false, config: { host_id: "host-1" } });
+  await resolveIdentity();
+  mount(<SettingsView />);
+  const toggle = await screen.findByRole("switch", { name: "Factory" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+
+  fireEvent.click(toggle);
+
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Choose and save a working directory on the selected host before turning on Factory.",
+  );
+  expect(server.enabled).toBe(false);
+  expect(server.requests.filter((request) => request === `PUT ${PROJECT}/factory`)).toEqual([]);
+});
+
+it("keeps disabling Factory available for an incomplete legacy project", async () => {
+  const server = serve({ enabled: true, config: { host_id: "host-1" } });
+  await resolveIdentity();
+  mount(<SettingsView />);
+  const toggle = await screen.findByRole("switch", { name: "Factory" });
+  await waitFor(() => expect(toggle).toBeEnabled());
+
+  fireEvent.click(toggle);
+
+  await waitFor(() => expect(toggle).not.toBeChecked());
+  expect(server.enabled).toBe(false);
+  expect(screen.queryByRole("alert")).toBeNull();
+});
 
 beforeEach(() => {
   unhandled = [];

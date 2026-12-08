@@ -304,6 +304,8 @@ export interface ServerInfo {
    * the client offers Mute project only when this is set. Fails to ``false``.
    */
   project_mute?: boolean;
+  /** Project create accepts Factory intent and validates its runtime target. */
+  factory_project_runtime_validation?: boolean;
   /**
    * True when scheduled tasks accept ``session_mode`` and ``session_id``.
    * Older servers reject the fields, so the automation dialog hides its
@@ -652,6 +654,7 @@ export const FALLBACK_SERVER_INFO: ServerInfo = {
   session_search_scope: false,
   session_mute: false,
   project_mute: false,
+  factory_project_runtime_validation: false,
   scheduled_task_session_modes: false,
   session_create_permission_modes: false,
   session_create_workflow_id: false,
@@ -861,6 +864,7 @@ export async function resolveServerInfo(): Promise<ServerInfo> {
           session_search_scope: data.session_search_scope === true,
           session_mute: data.session_mute === true,
           project_mute: data.project_mute === true,
+          factory_project_runtime_validation: data.factory_project_runtime_validation === true,
           scheduled_task_session_modes: data.scheduled_task_session_modes === true,
           session_create_permission_modes: data.session_create_permission_modes === true,
           session_create_workflow_id: data.session_create_workflow_id === true,

@@ -10,6 +10,18 @@ import {
 } from "@/lib/projectLaunchPreferences";
 import { TooltipProvider } from "@/components/ui/tooltip";
 
+const { factoryEnabledMock } = vi.hoisted(() => ({ factoryEnabledMock: { value: false } }));
+
+vi.mock("@/projectHome/FactoryOptInField", async () => {
+  const { createElement, useEffect } = await import("react");
+  return {
+    FactoryOptInField: ({ onEnabledChange }: { onEnabledChange?: (enabled: boolean) => void }) => {
+      useEffect(() => onEnabledChange?.(factoryEnabledMock.value), [onEnabledChange]);
+      return createElement("div", { "data-testid": "factory-opt-in" });
+    },
+  };
+});
+
 vi.mock("@/lib/projectsApi", () => ({
   getProject: vi.fn(),
   updateProjectConfig: vi.fn(),
@@ -20,7 +32,12 @@ vi.mock("@/lib/projectsApi", () => ({
 // Claude static-alias fallback is what populates the picker).
 const { hostModelOptionsMock } = vi.hoisted(() => ({ hostModelOptionsMock: vi.fn() }));
 vi.mock("@/hooks/useHosts", () => ({
-  useHosts: () => ({ data: [{ host_id: "h1", name: "Laptop", owner: "me", status: "online" }] }),
+  useHosts: () => ({
+    data: [
+      { host_id: "h1", name: "Laptop", owner: "me", status: "online" },
+      { host_id: "h2", name: "Desktop", owner: "me", status: "online" },
+    ],
+  }),
   useHostModelOptions: hostModelOptionsMock,
 }));
 // Hoisted so the vi.mock factory below can reference it; per-test overrides
@@ -80,6 +97,7 @@ function renderDialog(projectId: string | null = "p_1") {
 }
 
 beforeEach(() => {
+  factoryEnabledMock.value = false;
   getProjectMock.mockReset();
   updateMock.mockReset();
   createMock.mockReset();
@@ -282,6 +300,79 @@ describe("ProjectSettingsDialog", () => {
     await waitFor(() =>
       expect(updateMock).toHaveBeenCalledWith("p_1", { host_id: "h1", workspace: "/picked/dir" }),
     );
+  });
+
+  it("allows unrelated edits on an incomplete legacy Factory runtime", async () => {
+    factoryEnabledMock.value = true;
+    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: { host_id: "h1" } });
+    renderDialog();
+    await waitFor(() =>
+      expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("project-settings-worktree"));
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    await waitFor(() =>
+      expect(updateMock).toHaveBeenCalledWith("p_1", { host_id: "h1", use_worktree: true }),
+    );
+  });
+
+  it("preserves mixed managed placement during an unrelated edit", async () => {
+    factoryEnabledMock.value = true;
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: {
+        host_type: "managed",
+        host_id: "h1",
+        workspace: "/work/repo",
+      },
+    });
+    renderDialog();
+    await waitFor(() =>
+      expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("project-settings-worktree"));
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    await waitFor(() =>
+      expect(updateMock).toHaveBeenCalledWith("p_1", {
+        host_type: "managed",
+        host_id: "h1",
+        workspace: "/work/repo",
+        use_worktree: true,
+      }),
+    );
+  });
+
+  it("clears a host-relative path when the Factory runtime host changes", async () => {
+    factoryEnabledMock.value = true;
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { host_id: "h1", workspace: "/old-host/repo" },
+    });
+    renderDialog();
+    await waitFor(() => expect(screen.getByText("/old-host/repo")).toBeInTheDocument());
+
+    fireEvent.pointerDown(screen.getByTestId("project-settings-host"), {
+      button: 0,
+      pointerType: "mouse",
+    });
+    fireEvent.click(screen.getByRole("option", { name: "Desktop" }));
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Choose a working directory on the selected host.",
+    );
+    expect(screen.queryByText("/old-host/repo")).toBeNull();
+    expect(updateMock).not.toHaveBeenCalled();
   });
 
   it("blocks Save (does not clear defaults) when the config load fails", async () => {
@@ -718,6 +809,25 @@ describe("ProjectSettingsDialog", () => {
         effort: "high",
       }),
     );
+  });
+
+  it("validates a last-start runtime that differs from the stored Factory target", async () => {
+    factoryEnabledMock.value = true;
+    getProjectMock.mockResolvedValue({ id: "p_1", name: "Work", config: { agent_id: "ag_1" } });
+    writeProjectLaunchDefaults("p_1", { agentId: "ag_1", hostId: "h1" }, { agent_id: "ag_1" });
+    renderDialog();
+    await waitFor(() =>
+      expect((screen.getByTestId("project-settings-save") as HTMLButtonElement).disabled).toBe(
+        false,
+      ),
+    );
+
+    fireEvent.click(screen.getByTestId("project-settings-save"));
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "Choose a working directory on the selected host.",
+    );
+    expect(updateMock).not.toHaveBeenCalled();
   });
 
   it("keeps the stored agent when the last start's agent no longer exists", async () => {
