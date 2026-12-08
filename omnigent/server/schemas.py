@@ -42,6 +42,8 @@ from omnigent.entities import (
     TerminalCommandData,
 )
 from omnigent.entities.conversation import StartupInputOptions
+from omnigent.harness_accounts import HarnessAccounts
+from omnigent.harness_availability import HarnessAvailability
 from omnigent.inner.native_attachments import reject_authored_framework_notices
 from omnigent.onboarding.sandboxes.profiles import SandboxProfileSummary
 
@@ -6705,3 +6707,60 @@ class UpdateProjectRequest(BaseModel):
         if len(trimmed) > 100:
             raise ValueError("name must be at most 100 characters")
         return trimmed
+
+
+class HostSummary(BaseModel):
+    """
+    One host in ``GET /v1/hosts``.
+
+    :param host_id: Host identifier, e.g. ``"host_a1b2c3d4..."``.
+    :param name: Human-readable host name, e.g. ``"corey-macbook"``.
+    :param owner: User id that owns the host, e.g. ``"alice@example.com"``
+        (``"local"`` on a single-user server).
+    :param status: ``"online"`` when the host was seen within the
+        liveness window, otherwise ``"offline"``.
+    :param sandbox_provider: Non-null marks a server-managed sandbox host,
+        e.g. ``"modal"``; clients hide these from manual host pickers.
+    :param configured_harnesses: Per-harness readiness from the host's last
+        handshake, e.g. ``{"claude-sdk": true, "codex": "needs-auth"}``.
+        ``None`` when the host never reported it (unknown, not "nothing
+        configured").
+    :param gateway_inference: Per-harness gateway-inference map the host
+        reported to this replica, or ``None`` when this replica has no report
+        yet (unknown, not "not gateway-backed").
+    :param interactive_shells: Ordered shell inventory the host reported,
+        e.g. ``["zsh", "bash"]``, or ``None`` when unreported.
+    :param long_session_messages_supported: Whether the host's tunnel on this
+        replica advertised long session messages. ``False`` also when another
+        replica holds the tunnel (unverified).
+    :param harness_accounts: Per-harness account summary from the host's
+        handshake. Present only when harness setup is enabled and the host
+        reported it.
+    :param harness_accounts_supported: Whether the host can report harness
+        accounts. Present only when harness setup is enabled.
+    :param harness_login_supported: Whether the host supports harness login.
+        Present only when harness setup is enabled.
+    """
+
+    host_id: str
+    name: str
+    owner: str
+    status: Literal["online", "offline"]
+    sandbox_provider: str | None
+    configured_harnesses: dict[str, HarnessAvailability] | None
+    gateway_inference: dict[str, bool] | None
+    interactive_shells: list[str] | None
+    long_session_messages_supported: bool
+    harness_accounts: HarnessAccounts | None = None
+    harness_accounts_supported: bool | None = None
+    harness_login_supported: bool | None = None
+
+
+class HostList(BaseModel):
+    """
+    Response body for ``GET /v1/hosts``.
+
+    :param hosts: Hosts owned by the caller, online and offline.
+    """
+
+    hosts: list[HostSummary]
