@@ -12157,7 +12157,9 @@ def configure_subagent_block_notifier(
     :func:`_wake_parent_for_blocked_child`). Top-level sessions (no
     parent) are no-ops; multi-user safety is inherent because the wake
     is delivered to the recorded ``parent_conversation_id`` only, never
-    fanned out to collaborators or unrelated sessions.
+    fanned out to collaborators or unrelated sessions. The same observer
+    lets the terminal-prompt tracker withdraw a prompt once the harness's
+    own card for it arrives.
 
     :param conversation_store: Store used to resolve a child's
         ``parent_conversation_id`` and to persist the wake message.
@@ -12197,7 +12199,14 @@ def configure_subagent_block_notifier(
         wake_dispatch=_wake_dispatch,
         loop=loop,
     )
-    _pending_elicitations.set_elicitation_observer(notifier.observe)
+    from omnigent.server.terminal_prompts import terminal_prompts
+
+    def _observe(conversation_id: str, event: dict[str, Any]) -> None:
+        # The one observer slot also lets a harness card take over from a terminal prompt.
+        terminal_prompts.observe(conversation_id, event)
+        notifier.observe(conversation_id, event)
+
+    _pending_elicitations.set_elicitation_observer(_observe)
 
     def _uninstall() -> None:
         """Remove the observer and cancel any outstanding wake futures."""
