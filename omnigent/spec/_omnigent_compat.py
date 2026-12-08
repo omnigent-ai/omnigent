@@ -95,6 +95,7 @@ OMNIGENT_HARNESSES = frozenset(
         "codex-native",
         "copilot",
         "copilot-native",
+        "genie-native",
         "cursor",
         "kimi",
         "kimi-native",
@@ -129,9 +130,11 @@ OMNIGENT_HARNESS_ALIASES = frozenset(
         "opencode",
         "native-opencode",
         "native-hermes",
+        "genie-code",
         "github-copilot",
         "github-copilot-native",
         "native-copilot",
+        "native-genie",
         "native-kimi",
     }
 )

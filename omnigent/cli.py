@@ -8896,6 +8896,12 @@ _NATIVE_TERMINAL_DISPATCH_SPECS: dict[str, _NativeTerminalDispatchSpec] = {
         args_param="extra_args",
         model_strategy="explicit_passthrough",
     ),
+    "genie": _NativeTerminalDispatchSpec(
+        module="omnigent.harnesses.genie_native.main",
+        function="run_genie_native",
+        args_param="extra_args",
+        model_strategy="passthrough",
+    ),
     "hermes": _NativeTerminalDispatchSpec(
         module="omnigent.harnesses.hermes_native.main",
         function="run_hermes_native",

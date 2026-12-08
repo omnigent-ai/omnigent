@@ -68,6 +68,7 @@ This branch extends Omnigent’s harness support in two directions:
 - **Qoder CLI harness (ACP).** Adds `qoder` (alias `qodercli`) as a built-in ACP harness (`qoder --acp`), with install/login metadata, `QODER_PERSONAL_ACCESS_TOKEN` env passthrough, and docs/spec updates (`omnigent/acp_cli_harnesses.py`, `docs/AGENT_YAML_SPEC.md`).
 - **Community native harness plugin support.** Hardens the harness plugin/provider seam so community packages can register native terminal harnesses via entry points (`native_harnesses`/`native_agents`/`native_providers`), with load-time validation (one-to-one agent↔provider, required native hooks, community-namespace import paths, and declared harness ids) (`omnigent/harness_plugins.py`, `designs/harness-plugin-interface.md`).
 - **GitHub Copilot native TUI harness.** Adds `copilot-native` (aliases `native-copilot`, `github-copilot-native`), embedding the interactive `copilot` CLI in a runner-owned tmux terminal: turns injected via tmux paste, transcript mirrored from `session-state/<id>/events.jsonl`, deterministic `--session-id` resume, Omnigent tools via `--additional-mcp-config` (`omnigent/harnesses/copilot_native/`, `docs/COPILOT_NATIVE_DESIGN.md`).
+- **Databricks Genie Code native TUI harness.** Adds `genie-native` (aliases `native-genie`, `genie-code`), embedding the interactive `genie` CLI in a runner-owned tmux terminal: turns injected via tmux paste, transcript mirrored from the codex-format `sessions/*/rollout-*.jsonl`, vendor session id discovered post-launch and reused via `genie resume`, profile-picker auto-answer (`omnigent/harnesses/genie_native/`, `docs/GENIE_NATIVE_DESIGN.md`).
 - **Docker harness install image support (local).** Extends the optional extra-harness installer to include `qoder` and `copilot` (`deploy/docker/install-harness-cli.sh`, `deploy/docker/README.md`), and adds `HOST_OMNIGENT_EXTRAS` so host images can bake in SDK-harness extras such as `omnigent[copilot]`.
 
 ---
@@ -815,7 +816,8 @@ executor:
                                # goose-native, kiro-native, antigravity,
                                # antigravity-native, copilot, devin-native,
                                # qwen, qwen-native, kimi, kimi-native, hermes,
-                               # hermes-native, pi, pi-native, grok, jcode,
+                               # hermes-native, genie-native, pi, pi-native,
+                               # grok, jcode,
                                # qoder, openai-agents, open-responses,
                                # acp:<slug>
 
