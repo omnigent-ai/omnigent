@@ -230,6 +230,11 @@ async def start_identity_session(
         fields = dict(start.fields)
         configured = fields.get("agent_id") or project.config.get("agent_id")
         if not configured:
+            if identity.agent_id is not None:
+                raise OmnigentError(
+                    f"Choose an agent for the {identity.name}",
+                    code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+                )
             saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
             sandbox = saved_host == "__sandbox__" or project.config.get("host_type") == "managed"
             hosts = request.app.state.host_store

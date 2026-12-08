@@ -3562,8 +3562,10 @@ async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
     assert ticket.status_code == 200 and ticket.json()["title"] == "Our first task", ticket.text
 
 
+@pytest.mark.parametrize("placement", [{"host_type": "managed"}, {"host_id": "__sandbox__"}])
 async def test_a_sandbox_role_without_a_default_agent_requests_agent_selection(
     client_for: Any,
+    placement: dict[str, str],
 ) -> None:
     """A sandbox role's missing default is repaired by agent selection, not host connection."""
     from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
@@ -3575,7 +3577,7 @@ async def test_a_sandbox_role_without_a_default_agent_requests_agent_selection(
     )
     created = await client.post(
         "/v1/projects",
-        json={"name": "Sandbox defaults", "config": {"host_type": "managed"}},
+        json={"name": "Sandbox defaults", "config": placement},
         headers=HEADERS,
     )
     assert created.status_code == 200, created.text
@@ -3591,3 +3593,64 @@ async def test_a_sandbox_role_without_a_default_agent_requests_agent_selection(
         "message": "Choose an agent for the Lead",
     }
     assert app.state.factory.conversation_store.list_conversations().data == []
+
+
+@pytest.mark.parametrize("saved_agent", [False, True], ids=["absent", "deleted"])
+@pytest.mark.parametrize(
+    "project_default", [False, True], ids=["native-default", "project-default"]
+)
+async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection(
+    client_for: Any, monkeypatch: pytest.MonkeyPatch, saved_agent: bool, project_default: bool
+) -> None:
+    """A deleted saved selection requires repair while existing project defaults still apply."""
+    client = client_for("factory")
+    app = client._transport.app
+    config = {"agent_id": PROJECT_AGENT_ID} if project_default else {}
+    created = await client.post(
+        "/v1/projects", json={"name": "Role choices", "config": config}, headers=HEADERS
+    )
+    assert created.status_code == 200, created.text
+    pid = created.json()["id"]
+    enabled = await client.put(
+        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
+    )
+    assert enabled.status_code == 200, enabled.text
+    fields: dict[str, Any] = {"name": "Developer"}
+    if saved_agent:
+        agent_id = uuid.uuid4().hex
+        artifacts = app.state.factory.artifact_store
+        assert artifacts is not None
+        artifacts.put(
+            f"{agent_id}/bundle",
+            bundle_files(
+                {
+                    "config.yaml": _spec(
+                        "unused-role", "harness: claude-sdk\n    permission_mode: default"
+                    )
+                }
+            ),
+        )
+        app.state.agent_store.create_user_agent(
+            agent_id, "unused-role", f"{agent_id}/bundle", owner=ALICE
+        )
+        fields["agent_id"] = agent_id
+    role = await client.post(f"/v1/projects/{pid}/identities", json=fields, headers=HEADERS)
+    assert role.status_code == 200, role.text
+    if saved_agent:
+        assert app.state.agent_store.delete(agent_id)
+    _online_host(app, monkeypatch)
+    started = await _start(client, pid, role.json()["id"])
+    if saved_agent and not project_default:
+        assert started.status_code == 400, started.text
+        assert started.json()["error"] == {
+            "code": "factory_role_agent_required",
+            "message": "Choose an agent for the Developer",
+        }
+        assert app.state.factory.conversation_store.list_conversations().data == []
+    else:
+        assert started.status_code == 200, started.text
+        session = app.state.factory.conversation_store.get_conversation(
+            started.json()["session_id"]
+        )
+        assert session is not None
+        assert session.agent_id == (PROJECT_AGENT_ID if project_default else NATIVE_AGENT_ID)
