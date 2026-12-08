@@ -114,6 +114,7 @@ from omnigent.factory.ticket_store import (
     ticket_cursor,
     ticket_filter,
 )
+from omnigent.factory.work_rules import project_work_rules
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
 
 logger = logging.getLogger(__name__)
@@ -1428,6 +1429,7 @@ def _board_mark(
     mode: str,
     stage_id: str | None,
     owner: str | None,
+    kind: str | None = None,
 ) -> str:
     scope = [
         current_workspace_id(),
@@ -1439,6 +1441,8 @@ def _board_mark(
         stage_id,
         owner,
     ]
+    if kind is not None:
+        scope.extend(["kind", kind])
     return hashlib.sha256(json.dumps(scope, separators=(",", ":")).encode()).hexdigest()[:16]
 
 
@@ -1474,6 +1478,7 @@ def _board_scan(
     after: str | None,
     limit: int,
     budget: list[int],
+    kind: str | None = None,
 ) -> tuple[list[tuple[Ticket, dict[str, str]]], str | None]:
     """Filter bounded source pages, resuming at the last candidate actually examined.
 
@@ -1488,9 +1493,10 @@ def _board_scan(
             page = factory.tickets.list_tickets(
                 caller.project.id,
                 stage_id=stage_id,
-                owner=owner,
+                owner=owner if kind is None else None,
+                kind=kind,
                 stage_ids=[stage.id for stage in _stages(caller.project).stages]
-                if owner is not None
+                if owner is not None or kind is not None
                 else (),
                 after=cursor,
                 limit=source_limit,
@@ -1506,6 +1512,8 @@ def _board_scan(
         more = page.next_cursor is not None
         for index, ticket in enumerate(page.items):
             cursor = ticket_cursor(ticket)
+            if kind is not None and owner is not None and ticket.owner_id != (owner or None):
+                continue
             hit = _board_hit(ticket, caller, selected, asks)
             if hit is not None:
                 found.append((ticket, hit))
@@ -1525,10 +1533,16 @@ def _board_listing(
     after: str | None,
     limit: int,
     mode: str,
+    kind: str | None = None,
 ) -> dict[str, Any]:
+    if kind is not None:
+        with _store_errors():
+            ticket_filter(kind=kind)
+            ticket_filter(owner=owner)
+        _require_exact(factory, "kind")
     if owner is not None:
         _require_exact(factory, "owner")
-    mark = _board_mark(caller, selected, mode, stage_id, owner)
+    mark = _board_mark(caller, selected, mode, stage_id, owner, kind)
     found, cursor = _board_scan(
         factory,
         caller,
@@ -1538,6 +1552,7 @@ def _board_listing(
         after=_store_cursor(after, mark),
         limit=_page(limit),
         budget=[SCAN_MAX],
+        kind=kind,
     )
     roles = _roles_for(factory, caller.project, [ticket.labels for ticket, _ in found])
     return {
@@ -1556,13 +1571,14 @@ def _board_counts(
     owners: Sequence[str | None],
     *,
     owner_filter: str | None = None,
+    field: str = "owner",
 ) -> dict[tuple[str | None, str], dict[str, Any]]:
     """Count cells with one shared candidate budget; unknown is never zero or a guess."""
     budget = [SCAN_MAX]
     result: dict[tuple[str | None, str], dict[str, Any]] = {}
     for owner in owners:
         for stage in _stages(caller.project).stages:
-            if owner_filter is not None and owner != owner_filter:
+            if field == "owner" and owner_filter is not None and owner != owner_filter:
                 n, exhausted = 0, True
             elif budget[0] > 1:
                 found, cursor = _board_scan(
@@ -1570,7 +1586,8 @@ def _board_counts(
                     caller,
                     selected,
                     stage_id=stage.id,
-                    owner=owner,
+                    owner=owner if field == "owner" else owner_filter,
+                    kind=owner if field == "kind" else None,
                     after=None,
                     limit=FILTER_COUNT_MAX + 1,
                     budget=budget,
@@ -1593,13 +1610,14 @@ def list_tickets(
     *,
     stage_id: str | None = None,
     owner: str | None = None,
+    kind: str | None = None,
     after: str | None = None,
     limit: int = 50,
     completed_since: int | None = None,
     needs: str | None = None,
 ) -> dict[str, Any]:
     """One page of the project's tickets, newest first, optionally in one stage and
-    either finished since *completed_since* or with one owner.
+    either finished since *completed_since* or narrowed by owner or kind.
 
     With *completed_since*, only tickets that finished at or after it (see
     :func:`completed_at`), each with its ``completed_at``, still newest filed first. A
@@ -1612,9 +1630,10 @@ def list_tickets(
     Otherwise *owner* (the canonical user id of whoever filed the ticket, matched exactly)
     narrows it, an empty value selecting tickets without an owner; it doesn't combine
     with *completed_since*. A filtered page's ``next_cursor`` resumes only the same owner
-    and stage.
+    and stage. *kind* selects an indexed kind ID, with an empty value selecting the
+    No kind lane. Kind combines with owner and action filters through the same bounded scan.
 
-    :raises OmnigentError: ``INVALID_INPUT`` for an owner with *completed_since*, or
+    :raises OmnigentError: ``INVALID_INPUT`` for an indexed filter with *completed_since*, or
         ``CONFLICT`` where this database can't compare owner ids exactly.
     """
     require_level(caller, LEVEL_READ)
@@ -1624,10 +1643,12 @@ def list_tickets(
             raise _invalid("completed_since doesn't combine with board action filters")
         if owner is not None:
             raise _invalid("completed_since doesn't combine with an owner filter")
+        if kind is not None:
+            raise _invalid("completed_since doesn't combine with a kind filter")
         return _finished_since(
             factory, caller, completed_since, stage_id=stage_id, after=after, limit=limit
         )
-    if selected.active:
+    if selected.active or (kind is not None and owner is not None):
         return _board_listing(
             factory,
             caller,
@@ -1637,9 +1658,10 @@ def list_tickets(
             after=after,
             limit=limit,
             mode="list",
+            kind=kind,
         )
     with _store_errors():
-        lane = ticket_filter(owner=owner)
+        lane = ticket_filter(owner=owner, kind=kind)
     fingerprint, stage_ids = None, []
     if lane is not None:
         _require_exact(factory, lane.field)
@@ -1650,6 +1672,7 @@ def list_tickets(
         query: dict[str, Any] = {
             "stage_id": stage_id,
             "owner": owner,
+            "kind": kind,
             "stage_ids": stage_ids,
             "after": _store_cursor(after, fingerprint),
             "limit": _page(limit),
@@ -1881,7 +1904,7 @@ def ticket_lanes(
     factory: FactoryRuntime, caller: FactoryCaller, field: str, *, after: str | None = None
 ) -> dict[str, Any]:
     """One page of the values the project's tickets hold for filter *field*: the board's
-    lanes when it groups by owner.
+    lanes when it groups by owner or kind.
 
     Lists at most :data:`~omnigent.factory.ticket_store.FILTER_LANES_MAX` values in index
     order; past them ``next_cursor`` resumes the listing. The last page ends with the lane
@@ -1896,6 +1919,10 @@ def ticket_lanes(
     with _store_errors():
         found = factory.tickets.filter_lanes(caller.project.id, field, after=last)
     lanes: list[dict[str, Any]] = [{"value": value} for value in found.values]
+    if field == "kind":
+        rules = project_work_rules(factory_settings(caller.project.config))
+        names = {kind.id: kind.name for kind in rules.kinds}
+        lanes = [{**lane, "label": names.get(lane["value"], lane["value"])} for lane in lanes]
     if found.has_none:
         lanes.append({"value": FILTER_NULL, "no_value": True})
     next_cursor = _lane_cursor(field, found.values[-1]) if found.has_more else None
@@ -1923,10 +1950,17 @@ def ticket_counts(
     lanes = list(dict.fromkeys(values))
     if not 1 <= len(lanes) <= FILTER_COUNT_LANES_MAX:
         raise _invalid(f"Count between 1 and {FILTER_COUNT_LANES_MAX} lanes at once")
+    if field == "kind":
+        with _store_errors():
+            for value in lanes:
+                ticket_filter(kind=value)
+            ticket_filter(owner=owner)
     stages = _stages(caller.project).stages
     selected = _board_filter(caller, needs, query)
     if selected.active or owner is not None:
-        counted = _board_counts(factory, caller, selected, lanes, owner_filter=owner)
+        if owner is not None:
+            _require_exact(factory, "owner")
+        counted = _board_counts(factory, caller, selected, lanes, owner_filter=owner, field=field)
         return {
             "group": field,
             "lanes": [

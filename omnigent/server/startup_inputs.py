@@ -6,6 +6,7 @@ import asyncio
 import contextlib
 import logging
 import re
+import time
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
@@ -164,6 +165,9 @@ class StartupInputContext:
     user_id: str | None
     input_id: str
     submitted: bool = False
+    factory_level_cap: int | None = None
+    #: Set when a native continuation had closed the session's queue at the claim.
+    deferred: bool = False
 
     async def is_disconnected(self) -> bool:
         return False
@@ -171,17 +175,59 @@ class StartupInputContext:
     async def claim(self, store: ConversationStore, session_id: str) -> bool:
         # Leave the row queued throughout launch, authorization and policy checks.
         # A submitted native input is never replayed without its transcript receipt.
+        from omnigent.server.factory_turn_cap import enabled, inputs_closed, reserve_input
+
         start_fire_stage("input_claim", session_id=session_id)
-        self.submitted = await to_thread_joined(
+        # Read before the transition, so a switch that can't be read leaves the input queued.
+        capped = self.factory_level_cap is not None and enabled(self.app, self.user_id)
+        won = await to_thread_joined(
             store.transition_pending_input,
             session_id,
             self.input_id,
             expected="in_progress",
             status="incomplete",
         )
+        # ``capped`` implies a cap; the repeated check narrows its type.
+        if won and capped and self.factory_level_cap is not None:
+            # Only the claim's winner reserves, and before the prompt is sent: a claimant
+            # that lost to an input which has since ended would save its cap again for good.
+            # The input's save reserved the cap already; this keeps a retried input capped.
+            try:
+                await to_thread_joined(
+                    reserve_input, store, session_id, self.input_id, self.factory_level_cap
+                )
+                # Read after the transition, as a continuation reads the inputs after
+                # closing the queue, so one of them always sees the other.
+                self.deferred = await to_thread_joined(inputs_closed, store, session_id)
+            except BaseException:
+                self.deferred = False
+                await self._unclaim(store, session_id)
+                raise
+            if self.deferred:
+                # The terminal is moving to a new session, which this input must not
+                # reach uncapped: it stays queued, capped, in this session.
+                _logger.warning(
+                    "Capped input %s for session %s waits: the session is moving to a "
+                    "new conversation",
+                    self.input_id,
+                    session_id,
+                )
+                await self._unclaim(store, session_id)
+                won = False
+        self.submitted = won
         if self.submitted:
             start_fire_stage("prompt_send", session_id=session_id)
         return self.submitted
+
+    async def _unclaim(self, store: ConversationStore, session_id: str) -> None:
+        """Put the unsent input back in the queue, so it fails or waits as if never claimed."""
+        await to_thread_joined(
+            store.transition_pending_input,
+            session_id,
+            self.input_id,
+            expected="incomplete",
+            status="in_progress",
+        )
 
 
 StartupDispatch = Callable[
@@ -311,6 +357,9 @@ class ManagedStartupInputs:
         #: The session access the server's projects confer. Saved inputs are delivered
         #: with it, as requests are, since their senders may be projects' members.
         self.session_access: ProjectSessionAccess | None = None
+        # Sessions whose capped input waited on a continuation's closure: when to try
+        # again and the current back-off, doubling up to a minute.
+        self._closed_retries: dict[tuple[int, str], tuple[float, float]] = {}
 
     async def enqueue(
         self,
@@ -321,6 +370,7 @@ class ManagedStartupInputs:
         headers: Headers,
         first: bool = True,
         automatic: str | None = None,
+        factory_level_cap: int | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
@@ -363,15 +413,42 @@ class ManagedStartupInputs:
                     background_titles_enabled=background_session_titles_enabled(headers),
                     scheduled_run=current_scheduled_run(),
                     automatic=automatic,
+                    factory_level_cap=factory_level_cap,
                 )
             }
         )
-        # Joined, so a create undone after a cancellation deletes this input too.
-        saved = await to_thread_joined(self.conversations.append, session_id, [item])
-        if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
-            raise OmnigentError(
-                "This input id already belongs to a different message", code=ErrorCode.CONFLICT
-            )
+        try:
+            if factory_level_cap is not None:
+                from omnigent.server.factory_turn_cap import reserve_unsaved_input
+
+                await to_thread_joined(
+                    reserve_unsaved_input,
+                    self.conversations,
+                    session_id,
+                    input_id,
+                    factory_level_cap,
+                )
+            # Joined, so a create undone after a cancellation deletes this input too.
+            saved = await to_thread_joined(self.conversations.append, session_id, [item])
+            if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
+                raise OmnigentError(
+                    "This input id already belongs to a different message",
+                    code=ErrorCode.CONFLICT,
+                )
+            if factory_level_cap is not None:
+                from omnigent.server.factory_turn_cap import confirm_saved_input
+
+                await to_thread_joined(
+                    confirm_saved_input,
+                    self.conversations,
+                    session_id,
+                    input_id,
+                    factory_level_cap,
+                )
+        except BaseException:
+            if factory_level_cap is not None:
+                await self._release_unsaved_input(session_id, input_id)
+            raise
         if first:
             await to_thread_joined(
                 self.conversations.set_labels, session_id, {STARTUP_LABEL: "pending"}
@@ -402,6 +479,20 @@ class ManagedStartupInputs:
                     self.conversations.set_labels, session_id, {STARTUP_LABEL: "ready"}
                 )
         return saved[0]
+
+    async def _release_unsaved_input(self, session_id: str, input_id: str) -> None:
+        """Remove an enqueue's reservation unless its input was saved, even if cancelled."""
+        from omnigent.server.factory_turn_cap import release_unsaved_input
+
+        try:
+            await to_thread_joined(release_unsaved_input, self.conversations, session_id, input_id)
+        except Exception:
+            # The enqueue's own error matters more; the reservation stays, which is logged.
+            _logger.exception(
+                "Could not release the cap reserved for unsaved input %s in session %s",
+                input_id,
+                session_id,
+            )
 
     async def record_launch_failure(
         self,
@@ -763,9 +854,11 @@ class ManagedStartupInputs:
                         if not await self.has_undelivered(session_id) and not wake.is_set():
                             return
                         continue
-                    if head.status == "in_progress" and key not in self._deliveries:
+                    if head.status == "in_progress" and (wait := self._closed_retry_wait(key)):
+                        delay = wait
+                    elif head.status == "in_progress" and key not in self._deliveries:
                         await self._deliver(app, session_id, head)
-                        delay = 0.25
+                        delay = self._closed_retry_wait(key) or 0.25
                     else:
                         # Submitted and waiting for its receipt, or being delivered.
                         if head.status == "incomplete":
@@ -813,6 +906,9 @@ class ManagedStartupInputs:
             # Delivered even without the label: a message saved while the label
             # was being cleared still belongs to this session's startup.
             key = (current_workspace_id(), session_id)
+            if head.status == "in_progress" and self._closed_retry_wait(key):
+                # A continuation closed the queue; its back-off decides the next try.
+                return False
             if head.status == "in_progress" and key not in self._deliveries:
                 task = asyncio.create_task(
                     self._deliver(app, session_id, head), name=f"startup-input-{session_id}"
@@ -903,6 +999,7 @@ class ManagedStartupInputs:
                 ),
                 item.created_by,
                 item.id,
+                factory_level_cap=options.factory_level_cap if options else None,
             )
             event = SessionEventInput(
                 type=item.type,
@@ -1015,6 +1112,17 @@ class ManagedStartupInputs:
             )
         finally:
             self._deliveries.pop(key, None)
+            if context is not None and context.deferred:
+                _, previous = self._closed_retries.get(key, (0.0, 0.0))
+                backoff = min(max(previous * 2, 1.0), 60.0)
+                self._closed_retries[key] = (time.monotonic() + backoff, backoff)
+            else:
+                self._closed_retries.pop(key, None)
+
+    def _closed_retry_wait(self, key: tuple[int, str]) -> float:
+        """Seconds before a session whose queue a continuation closed is tried again."""
+        retry = self._closed_retries.get(key)
+        return 0.0 if retry is None else max(retry[0] - time.monotonic(), 0.0)
 
     async def _waits_out_session_move(self, session_id: str, exc: Exception) -> bool:
         """Whether *exc* refused delivery only while ``/clear`` moves the session.

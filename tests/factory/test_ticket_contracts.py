@@ -511,12 +511,13 @@ def test_singleton_recipient_on_retry(
         ("bug", None, "bug"),
         ("private prose", None, None),
         ("private prose", ["private prose"], None),
+        ("bug", ["private prose"], None),
         ("Bug", None, None),
         (" bug ", None, None),
         ("a" * 65, None, None),
         ("incident", ["incident"], "incident"),
         ("b" * 64, ["b" * 64], "b" * 64),
-        ("bug", ["incident"], None),
+        ("unlisted", ["incident"], None),
         ("none", ["none"], "none"),
         ("none", ["incident"], None),
     ],
@@ -532,16 +533,17 @@ def test_safe_filter_projections(
     """Guards the critical writer-by-kind privacy grid across encrypted tags and ORM hooks."""
     from omnigent.db.db_models import SqlProject, SqlProjectTicket
     from omnigent.factory.session_ids import UUID_SESSION_IDS
+    from omnigent.factory.work_rules import default_work_rules
     from omnigent.stores.project_store.sqlalchemy_store import encode_config
 
     role = "a" * 32
     labels = [{"key": "assignee", "value": "identity:" + role}, {"key": "kind", "value": kind}]
     if custom is not None:
+        rules = default_work_rules().document()
+        rules["kinds"].extend({"id": value, "name": value} for value in custom)
         with store._session_immediate("configure_test_kinds") as session:
             row = session.get(SqlProject, (0, project))
-            row.config = encode_config(
-                {"factory": {"kinds": [{"id": value, "name": value} for value in custom]}}
-            )
+            row.config = encode_config({"factory": {"work_rules": rules}})
     ticket = None
     if writer != "create":
         ticket = _create(store, project, labels=labels, requested_by="BuildBot")
