@@ -24,7 +24,7 @@ import { resolveIdentity } from "@/lib/identity";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { FactoryOptInField } from "./FactoryOptInField";
-import { FactoryShareButton } from "./FactoryShareDialog";
+import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactorySlackLinksSettings } from "./FactorySlackLinksSettings";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
@@ -371,15 +371,30 @@ function BoardView() {
   );
 }
 
+/** Opens the share dialog as the project menu's Share does, for its own journeys. */
+function ShareOpener() {
+  const [open, setOpen] = useState(false);
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)}>
+        Share
+      </button>
+      {open && (
+        <FactoryShareDialog
+          projectId={PROJECT_ID}
+          projectName="Payments"
+          owner
+          onClose={() => setOpen(false)}
+        />
+      )}
+    </>
+  );
+}
+
 function SettingsView() {
   return (
     <>
-      <FactoryShareButton
-        projectId={PROJECT_ID}
-        projectName="Payments"
-        owner
-        level={LEVEL_MANAGE}
-      />
+      <ShareOpener />
       <FactoryOptInField projectId={PROJECT_ID} />
       <FactorySlackLinksSettings projectId={PROJECT_ID} />
     </>

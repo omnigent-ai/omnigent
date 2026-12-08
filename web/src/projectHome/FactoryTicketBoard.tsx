@@ -41,6 +41,7 @@ import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import {
   canEditBoard,
+  canManageShares,
   factoryKeys,
   formatTicketCount,
   sumTicketCounts,
@@ -61,7 +62,7 @@ import {
 import { endStages, finishedSummary, stageOutcome } from "@/lib/factoryStages";
 import { useScrollRestore } from "@/shell/useScrollRestore";
 import { CardStatusProvider } from "./FactoryTicketCardStatus";
-import { FactoryShareButton } from "./FactoryShareDialog";
+import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactoryProjectSpend } from "./FactoryProjectSpend";
 import { ProjectSettingsDialog } from "@/shell/ProjectSettingsDialog";
 import { FactoryStagesDialog } from "./FactoryStagesDialog";
@@ -238,8 +239,9 @@ function FactoryProjectHome({
     settings.data?.beta_available === true && searchParams.get("tab") === "rules" && !composerOpen;
   const selectedView = summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
   const teamButton = useRef<HTMLButtonElement>(null);
-  const shareButton = useRef<HTMLButtonElement>(null);
-  const [rulesDialog, setRulesDialog] = useState<"stages" | "settings" | "mandate" | null>(null);
+  const [rulesDialog, setRulesDialog] = useState<
+    "stages" | "settings" | "mandate" | "share" | null
+  >(null);
   if (
     rulesDialog !== null &&
     (settings.data?.beta_available === false ||
@@ -249,7 +251,10 @@ function FactoryProjectHome({
         !teamAccess(owner, settings.data.permission_level).canManage) ||
       (rulesDialog === "stages" &&
         settings.data !== undefined &&
-        !canEditBoard(settings.data.permission_level)))
+        !canEditBoard(settings.data.permission_level)) ||
+      (rulesDialog === "share" &&
+        settings.data !== undefined &&
+        !canManageShares(settings.data.permission_level)))
   )
     setRulesDialog(null);
   const mainAreaVisible = !expanded && !(phone && (ticketId !== null || filesOpen));
@@ -484,7 +489,7 @@ function FactoryProjectHome({
                     owner={owner}
                     onTeam={() => teamButton.current?.click()}
                     onMandate={() => setRulesDialog("mandate")}
-                    onShare={() => shareButton.current?.click()}
+                    onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
                     onSettings={owner ? () => setRulesDialog("settings") : undefined}
                   />
@@ -532,15 +537,6 @@ function FactoryProjectHome({
                   <FolderIcon className="size-4" />
                   Files
                 </Button>
-              }
-              shareButton={
-                <FactoryShareButton
-                  buttonRef={shareButton}
-                  projectId={projectId}
-                  projectName={projectName}
-                  owner={owner}
-                  level={level}
-                />
               }
               overlayClearance={overlayClearance}
             />
@@ -649,6 +645,16 @@ function FactoryProjectHome({
           onClose={() => setRulesDialog(null)}
         />
       )}
+      {rulesDialog === "share" &&
+        settings.data.beta_available === true &&
+        canManageShares(level) && (
+          <FactoryShareDialog
+            projectId={projectId}
+            projectName={projectName}
+            owner={owner}
+            onClose={() => setRulesDialog(null)}
+          />
+        )}
       {rulesDialog === "settings" && settings.data.beta_available === true && owner && (
         <ProjectSettingsDialog
           open
@@ -669,7 +675,6 @@ const DRAG_CLICK_SUPPRESS_MS = 250;
 export function FactoryTicketBoard({
   teamButton,
   filesButton,
-  shareButton,
   betaViews,
   viewNavigation,
   summaryOpen,
@@ -698,7 +703,6 @@ export function FactoryTicketBoard({
   canEdit: boolean;
   teamButton: ReactNode;
   filesButton: ReactNode;
-  shareButton: ReactNode;
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
@@ -871,7 +875,6 @@ export function FactoryTicketBoard({
       )}
       {teamButton}
       {filesButton}
-      {shareButton}
       {betaViews}
       {move.isError && (
         <p role="alert" className="text-sm text-destructive">
