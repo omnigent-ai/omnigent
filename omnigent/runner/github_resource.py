@@ -408,17 +408,15 @@ def _known_github_host(host: str) -> bool:
     return GitHubProvider().matches_host(host, EnvInstances())
 
 
-def _gh_signed_in_to_host(root: str, host: str) -> bool:
-    """Whether ``gh`` reports a login on ``host``.
+def unknown_github_host_message(host: str) -> str:
+    """The refusal for a host :func:`_known_github_host` doesn't know.
 
-    Some setups sign ``gh`` in to an enterprise host only when a command names that host,
-    so a host missing from the global listing is asked about directly.
+    It names no command: the host may come from a URL someone else chose.
     """
-    _, accounts = _list_accounts(root)
-    if host in {account.get("host") for account in accounts}:
-        return True
-    rc, _, _ = _gh(["auth", "status", "-h", host], cwd=root)
-    return rc == 0
+    return (
+        f"This pull request is on {host}, which isn't set up for GitHub here. If it's your GitHub "
+        "Enterprise host, sign in to it with gh or set GH_HOST."
+    )
 
 
 def _resolved_base_nwo(root: str) -> str | None:
@@ -457,7 +455,13 @@ def _workspace_key(root: str) -> str | None:
 
 
 def _gh_auth_token(root: str, login: str, host: str = "github.com") -> str | None:
-    """Return *login*'s GitHub token via ``gh auth token --user`` (never logged)."""
+    """Return *login*'s GitHub token via ``gh auth token --user`` (never logged).
+
+    ``None`` for a host that isn't set up for GitHub, where gh would answer with an
+    environment token.
+    """
+    if not _known_github_host(host):
+        return None
     rc, out, _ = _gh(["auth", "token", "--user", login, "-h", host], cwd=root)
     if rc != 0:
         return None
@@ -465,7 +469,13 @@ def _gh_auth_token(root: str, login: str, host: str = "github.com") -> str | Non
 
 
 def _gh_active_token(root: str, host: str = "github.com") -> str | None:
-    """Return the token of ``gh``'s active account on *host* (never logged)."""
+    """Return the token of ``gh``'s active account on *host* (never logged).
+
+    ``None`` for a host that isn't set up for GitHub, where gh would answer with an
+    environment token.
+    """
+    if not _known_github_host(host):
+        return None
     rc, out, _ = _gh(["auth", "token", "-h", host], cwd=root)
     if rc != 0:
         return None
@@ -972,13 +982,24 @@ def _refused_pr_fields(stderr: str) -> set[str]:
 
 
 def _gh_pr_view(
-    args: list[str], fields: str, *, cwd: str, token: str | None = None
+    args: list[str],
+    fields: str,
+    *,
+    cwd: str,
+    token: str | None = None,
+    expected_host: str | None = None,
 ) -> dict[str, Any] | None:
     """Return ``gh pr view <args> --json <fields>`` as a dict, or ``None``.
 
     Retry without optional checks, reviewer, or merge fields only when the error
     names them. Each retry removes fields, so unrelated failures never retry here.
+
+    :param expected_host: The host the PR and *token* are for. The conversation is read
+        only there; ``None`` reads it on any known host, which only an untokened call may.
     """
+    if token is not None and expected_host is None:
+        # A workspace's chosen account is a github.com login.
+        expected_host = "github.com"
     rc, out, err = _gh(["pr", "view", *args, "--json", fields], cwd=cwd, token=token)
     while rc != 0:
         refused = _refused_pr_fields(err) & set(fields.split(","))
@@ -997,7 +1018,7 @@ def _gh_pr_view(
     if not isinstance(data, dict):
         return None
     if "comments" in fields.split(","):
-        _refresh_conversation(data, cwd=cwd, token=token)
+        _refresh_conversation(data, cwd=cwd, token=token, expected_host=expected_host)
     return data
 
 
@@ -1033,13 +1054,21 @@ def _conversation_changed_recently(pr_url: str) -> bool:
         return False
 
 
-def _refresh_conversation(data: dict[str, Any], *, cwd: str, token: str | None) -> None:
-    """Read recent comments and activity, preserving gh's comments if this read fails."""
+def _refresh_conversation(
+    data: dict[str, Any], *, cwd: str, token: str | None, expected_host: str | None
+) -> None:
+    """Read recent comments and activity, preserving gh's comments if this read fails.
+
+    The PR's URL comes from gh's answer, so the read is skipped when it names another
+    host than *expected_host*: the token was looked up for that one.
+    """
     url = data.get("url")
     if not isinstance(url, str):
         return
     try:
         reference = PullRequestRef.from_url(url)
+        if expected_host is not None and reference.host != expected_host.lower():
+            return
         host = _host_args(cwd, reference)
     except ValueError:
         return
@@ -1394,6 +1423,8 @@ def _one_pr_account(root: str, reference: PullRequestRef, *, timed_out: str) -> 
     login chosen, the active account's token is bound, so switching it mid-action can't
     split one either. Only a sandbox, which has a single identity, runs without a token.
     """
+    if not _known_github_host(reference.host):
+        raise ValueError(unknown_github_host_message(reference.host))
     bound = _bound_pr_token.get()
     if bound is not None and bound[0] == reference.url:
         yield
@@ -1415,13 +1446,14 @@ def _one_pr_account(root: str, reference: PullRequestRef, *, timed_out: str) -> 
 
 
 def _pr_json(root: str, reference: PullRequestRef, fields: str) -> dict[str, Any] | None:
-    if reference.host != "github.com" and not _gh_signed_in_to_host(root, reference.host):
+    if not _known_github_host(reference.host):
         return None
     return _gh_pr_view(
         [str(reference.number), "-R", _repo_argument(reference)],
         fields,
         cwd=root,
         token=_pr_token(root, reference),
+        expected_host=reference.host,
     )
 
 
@@ -1447,7 +1479,8 @@ def _reference_info(root: str, reference: PullRequestRef) -> dict[str, Any]:
     }
     if not info["gh_available"]:
         return info
-    _, accounts = _list_accounts(root)
+    # Listing accounts runs gh, so a host that isn't set up reads as signed out.
+    accounts = _list_accounts(root)[1] if _known_github_host(reference.host) else []
     info["accounts"], info["selected_account"] = _reported_accounts(
         [a for a in accounts if a.get("host") == reference.host],
         _config.github_account_preference(_repo_argument(reference)),
@@ -1715,12 +1748,12 @@ def _pr_changed_files(root: str, reference: PullRequestRef | None) -> dict[str, 
         / ``status`` / ``lines_added`` / ``lines_removed``.
     """
     empty: dict[str, Any] = {"object": "list", "data": [], "has_more": False}
+    host_args = _host_args(root, reference) if reference else []
     token = _pr_token(root, reference) if reference else _account_token_for(root)
     number = reference.number if reference else _pr_number(root, token=token)
     if number is None:
         return empty
     repository = reference.repository if reference else "{owner}/{repo}"
-    host_args = _host_args(root, reference) if reference else []
     rc, out, _ = _gh(
         [
             "api",
@@ -1881,12 +1914,12 @@ def _pr_patch(root: str, reference: PullRequestRef | None) -> dict[str, Any]:
         (empty when there's no PR / no changes).
     """
     empty: dict[str, Any] = {"object": "session.github.pr_diff", "patch": ""}
+    if reference:
+        _host_args(root, reference)
     token = _pr_token(root, reference) if reference else _account_token_for(root)
     number = reference.number if reference else _pr_number(root, token=token)
     if number is None:
         return empty
-    if reference:
-        _host_args(root, reference)
     repo_args = ["-R", _repo_argument(reference)] if reference else []
     rc, out, _ = _gh(["pr", "diff", str(number), *repo_args], cwd=root, token=token)
     if rc != 0:
@@ -2112,8 +2145,10 @@ def _pr_compare(
 
 
 def _host_args(root: str, reference: PullRequestRef) -> list[str]:
-    if reference.host != "github.com" and not _gh_signed_in_to_host(root, reference.host):
-        raise ValueError("Sign in to this GitHub host with gh before viewing its PRs")
+    """``--hostname`` for the PR's host; refuses a host that isn't set up for GitHub."""
+    del root
+    if not _known_github_host(reference.host):
+        raise ValueError(unknown_github_host_message(reference.host))
     return ["--hostname", reference.host]
 
 
@@ -2687,6 +2722,7 @@ def _apply_reviewer_edit(
         ",".join(sorted(_PR_REVIEW_FIELDS)),
         cwd=root,
         token=token,
+        expected_host=reference.host,
     )
     if data is None or not _PR_REVIEW_FIELDS.issubset(data):
         raise ValueError(
