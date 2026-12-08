@@ -485,16 +485,27 @@ async def test_a_snapshot_holding_a_nested_repository_answers_as_the_live_listin
     assert list(as_gitlink.files) == list(older_client.files)
 
 
-async def test_a_folder_whose_nested_repository_lies_elsewhere_lists_from_the_snapshot(
-    snapshots_on: None, tmp_path: Path
+@pytest.mark.parametrize(
+    ("nested", "refused"),
+    [
+        ("nested", False),  # elsewhere in the checkout
+        ("src-old/nested", False),  # under a folder whose name starts the same
+        ("src/inner", True),  # inside the folder compared
+    ],
+)
+async def test_a_folder_answers_several_repositories_only_for_one_nested_inside_it(
+    snapshots_on: None, tmp_path: Path, nested: str, refused: bool
 ) -> None:
     root = _repository(tmp_path / "repo")
     (root / "src").mkdir()
     (root / "src" / "b.txt").write_text("new\n")
-    _repository(root / "nested")
+    _repository(root / nested)
     await _captured(root)
 
     response = await _changes(root / "src")
 
-    assert not response.base.HasField("unavailable") and response.base.snapshot.commit
-    assert [file.path for file in response.files] == ["b.txt"]
+    if refused:
+        assert response.base.unavailable.problem == COMPARISON_PROBLEM_MULTIPLE_REPOSITORIES
+    else:
+        assert not response.base.HasField("unavailable") and response.base.snapshot.commit
+        assert [file.path for file in response.files] == ["b.txt"]
