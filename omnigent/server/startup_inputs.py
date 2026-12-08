@@ -26,7 +26,7 @@ from omnigent.entities.conversation import (
     StartupInputOptions,
 )
 from omnigent.errors import ErrorCode, OmnigentError, StaleCursorError
-from omnigent.inner._subprocess_lifecycle import to_thread_joined
+from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
 from omnigent.runtime import pending_inputs
 from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.host_registry import HostConnection, HostRegistry
@@ -41,10 +41,12 @@ from omnigent.server.scheduled.telemetry import (
 )
 from omnigent.server.schemas import SessionEventInput, SessionStartupInput
 from omnigent.stores.conversation_store import (
+    MAX_PENDING_INPUTS,
     PENDING_INPUT_RESPONSE_ID,
     STARTUP_LABEL,
     ConversationNotFoundError,
     ConversationStore,
+    DeliveryClaim,
     runner_seen_is_fresh,
 )
 from omnigent.stores.host_store import host_is_live
@@ -261,10 +263,20 @@ async def deliver_turn(
     user_id: str | None,
     stable_id: str,
     automatic: str | None = None,
+    label_keys: tuple[str, ...] | None = None,
+    delivery_claim: DeliveryClaim | None = None,
 ) -> bool | None:
     """Accept a turn, preserving the delivered/saved, drop and retry results."""
     result = await deliver_turn_result(
-        app, inputs, conv, text, user_id=user_id, stable_id=stable_id, automatic=automatic
+        app,
+        inputs,
+        conv,
+        text,
+        user_id=user_id,
+        stable_id=stable_id,
+        automatic=automatic,
+        label_keys=label_keys,
+        delivery_claim=delivery_claim,
     )
     return True if isinstance(result, str) else result
 
@@ -278,6 +290,8 @@ async def deliver_turn_result(
     user_id: str | None,
     stable_id: str,
     automatic: str | None = None,
+    label_keys: tuple[str, ...] | None = None,
+    delivery_claim: DeliveryClaim | None = None,
 ) -> Literal["delivering", "saved", False] | None:
     """Save *text* as the session's next user turn and start delivering it.
 
@@ -324,7 +338,13 @@ async def deliver_turn_result(
     )
     try:
         await inputs.enqueue(
-            conv.id, event, user_id=user_id, headers=Headers(), first=False, automatic=automatic
+            conv.id,
+            event,
+            user_id=user_id,
+            headers=Headers(),
+            first=False,
+            automatic=automatic,
+            delivery_claim=delivery_claim,
         )
     except OmnigentError as exc:
         if exc.code != ErrorCode.CONFLICT:
@@ -335,7 +355,10 @@ async def deliver_turn_result(
             return None
     if not local:
         return "saved"
-    return "delivering" if await inputs.deliver_pending(app, conv.id) else None
+    started = await inputs.deliver_pending(
+        app, conv.id, conv if label_keys is not None else None, label_keys=label_keys
+    )
+    return "delivering" if started else None
 
 
 class ManagedStartupInputs:
@@ -371,6 +394,7 @@ class ManagedStartupInputs:
         first: bool = True,
         automatic: str | None = None,
         factory_level_cap: int | None = None,
+        delivery_claim: DeliveryClaim | None = None,
     ) -> ConversationItem:
         """Save *event* as the session's next input, to be delivered in order.
 
@@ -429,7 +453,12 @@ class ManagedStartupInputs:
                     factory_level_cap,
                 )
             # Joined, so a create undone after a cancellation deletes this input too.
-            saved = await to_thread_joined(self.conversations.append, session_id, [item])
+            saved = await to_thread_joined(
+                self.conversations.append,
+                session_id,
+                [item],
+                **({"delivery_claim": delivery_claim} if delivery_claim is not None else {}),
+            )
             if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
                 raise OmnigentError(
                     "This input id already belongs to a different message",
@@ -454,7 +483,11 @@ class ManagedStartupInputs:
                 self.conversations.set_labels, session_id, {STARTUP_LABEL: "pending"}
             )
         else:
-            conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+            conv = await asyncio.to_thread(
+                self.conversations.get_conversation,
+                session_id,
+                label_keys=(STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL),
+            )
             settled = _settled_startup(conv) if conv is not None else None
             if settled is not None:
                 # Settled after this was admitted, possibly after the settlement
@@ -576,6 +609,74 @@ class ManagedStartupInputs:
             await self._report_failure(
                 session_id, "launch_withdrawn", message, publish_status=False
             )
+
+    async def drop_unclaimed(
+        self,
+        session_id: str,
+        dropped: Callable[[ConversationItem], bool],
+        *,
+        note_id: str,
+        note: Callable[[int], str],
+    ) -> int:
+        """Discard the session's unclaimed saved inputs that *dropped* picks.
+
+        One pass over one page of the queue, which holds at most ``MAX_PENDING_INPUTS``.
+        Each input still waiting is removed by a compare-and-set from that state, so an
+        input a claim has taken is never touched. A failed input is left too: its claim
+        may have sent it before its receipt timed out. A removed input's cap entry goes
+        after it. A single transcript note, *note* of the count, says what was dropped,
+        even when a later step of the pass fails or the pass is cancelled.
+
+        :param note_id: Names the note, so a repeated pass doesn't add another.
+        :returns: How many inputs were dropped.
+        """
+        from omnigent.server.factory_turn_cap import finish_input
+
+        count = 0
+
+        async def drop(item: ConversationItem) -> None:
+            nonlocal count
+            if not await asyncio.to_thread(
+                self.conversations.transition_pending_input,
+                session_id,
+                item.id,
+                expected="in_progress",
+                status=None,
+            ):
+                return
+            count += 1
+            options = (
+                item.data.startup_options
+                if isinstance(item.data, (MessageData, SlashCommandData))
+                else None
+            )
+            if options is not None and options.factory_level_cap is not None:
+                try:
+                    await asyncio.to_thread(finish_input, self.conversations, session_id, item.id)
+                except Exception:
+                    # The entry stays, so the session stays capped until /clear or a
+                    # restart of the Lead removes it.
+                    _logger.exception(
+                        "Could not release the cap of dropped input %s in session %s",
+                        item.id,
+                        session_id,
+                    )
+
+        try:
+            items, _ = await asyncio.to_thread(
+                self.conversations.list_pending_inputs_page, session_id, limit=MAX_PENDING_INPUTS
+            )
+            for item in items:
+                if item.status == "in_progress" and dropped(item):
+                    # Joined, so a cancellation lets a removal commit, be counted and
+                    # release its cap before it passes on.
+                    await await_joined(drop(item))
+        finally:
+            if count:
+                await await_joined(
+                    self._report_failure(session_id, note_id, note(count), publish_status=False)
+                )
+        return count
 
     async def accepts(self, conv: Conversation, app: Any) -> bool:
         """Whether a new message must wait behind the session's startup."""
@@ -788,7 +889,12 @@ class ManagedStartupInputs:
         )
 
     async def deliver_pending(
-        self, app: Any, session_id: str, conv: Conversation | None = None
+        self,
+        app: Any,
+        session_id: str,
+        conv: Conversation | None = None,
+        *,
+        label_keys: tuple[str, ...] | None = None,
     ) -> bool:
         """Start delivering the session's saved inputs, in order; whether it started.
 
@@ -803,7 +909,9 @@ class ManagedStartupInputs:
             drain[1].set()
             return True
         if conv is None:
-            conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+            conv = await asyncio.to_thread(
+                self.conversations.get_conversation, session_id, label_keys=label_keys
+            )
         if conv is None:
             return False
         if conv.host_id is not None:
@@ -817,12 +925,22 @@ class ManagedStartupInputs:
             return False
         wake = asyncio.Event()
         task = asyncio.create_task(
-            self._drain(app, key, wake), name=f"session-inputs-{session_id}"
+            self._drain(
+                app, key, wake, label_keys=(STARTUP_LABEL,) if label_keys is not None else None
+            ),
+            name=f"session-inputs-{session_id}",
         )
         self._drains[key] = (task, wake)
         return True
 
-    async def _drain(self, app: Any, key: tuple[int, str], wake: asyncio.Event) -> None:
+    async def _drain(
+        self,
+        app: Any,
+        key: tuple[int, str],
+        wake: asyncio.Event,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> None:
         session_id = key[1]
         task = asyncio.current_task()
         assert task is not None
@@ -831,7 +949,9 @@ class ManagedStartupInputs:
             while True:
                 wake.clear()
                 try:
-                    conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+                    conv = await asyncio.to_thread(
+                        self.conversations.get_conversation, session_id, label_keys=label_keys
+                    )
                     if conv is None or not self.drains_here(app, conv):
                         return
                     items = await asyncio.to_thread(
@@ -857,7 +977,7 @@ class ManagedStartupInputs:
                     if head.status == "in_progress" and (wait := self._closed_retry_wait(key)):
                         delay = wait
                     elif head.status == "in_progress" and key not in self._deliveries:
-                        await self._deliver(app, session_id, head)
+                        await self._deliver(app, session_id, head, label_keys=label_keys)
                         delay = self._closed_retry_wait(key) or 0.25
                     else:
                         # Submitted and waiting for its receipt, or being delivered.
@@ -942,7 +1062,14 @@ class ManagedStartupInputs:
         """Clear a drained session's startup state so later reads skip it."""
         await to_thread_joined(self.conversations.settle_pending_inputs, session_id)
 
-    async def _deliver(self, app: Any, session_id: str, item: ConversationItem) -> None:
+    async def _deliver(
+        self,
+        app: Any,
+        session_id: str,
+        item: ConversationItem,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> None:
         options = (
             item.data.startup_options
             if isinstance(item.data, (MessageData, SlashCommandData))
@@ -958,9 +1085,16 @@ class ManagedStartupInputs:
             scheduled_run_scope(options.scheduled_run if options else None, session_id=session_id),
         ):
             start_fire_stage("input_validation", session_id=session_id)
-            await self._deliver_scoped(app, session_id, item)
+            await self._deliver_scoped(app, session_id, item, label_keys=label_keys)
 
-    async def _deliver_scoped(self, app: Any, session_id: str, item: ConversationItem) -> None:
+    async def _deliver_scoped(
+        self,
+        app: Any,
+        session_id: str,
+        item: ConversationItem,
+        *,
+        label_keys: tuple[str, ...] | None = None,
+    ) -> None:
         if self.dispatch is None:
             return
         key = (current_workspace_id(), session_id)
@@ -973,7 +1107,9 @@ class ManagedStartupInputs:
         sent = False
         dispatch_id = uuid4().hex
         try:
-            conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
+            conv = await asyncio.to_thread(
+                self.conversations.get_conversation, session_id, label_keys=label_keys
+            )
             current = await asyncio.to_thread(self.conversations.get_item, session_id, item.id)
             if (
                 conv is None
@@ -1231,7 +1367,10 @@ class ManagedStartupInputs:
             _publish_status,
         )
 
-        if await asyncio.to_thread(self.conversations.get_conversation, session_id) is None:
+        if (
+            await asyncio.to_thread(self.conversations.get_conversation, session_id, label_keys=())
+            is None
+        ):
             return
 
         persisted = await asyncio.to_thread(

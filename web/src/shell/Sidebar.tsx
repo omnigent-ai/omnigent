@@ -12,7 +12,7 @@ import {
   isSessionPinned,
   sessionFamilyGroups,
 } from "@/lib/sessionFamilies";
-import { filterSessionScope } from "@/lib/sessionVisibility";
+import { filterSessionScope, sessionVisibility } from "@/lib/sessionVisibility";
 import {
   forkSourceRegistrations,
   hasPendingForkSources,
@@ -43,6 +43,7 @@ import { useStableArray } from "@/hooks/useStableArray";
 import { useSidebarWorkingIds } from "@/hooks/useSidebarWorkingIds";
 import { useSidebarData, useSidebarView, type SidebarListQuery } from "@/hooks/useSidebarData";
 import { useArchivedSessions } from "@/hooks/useScopeCache";
+import { useSidebarSharedProjects } from "@/hooks/useSidebarSharedProjects";
 import { InfiniteScrollSentinel, type AutoLoadBudget } from "@/components/InfiniteScrollSentinel";
 import {
   type ComponentType,
@@ -189,7 +190,6 @@ import { HoverCard, HoverCardContent, HoverCardTrigger } from "@/components/ui/h
 import {
   DropdownMenu,
   DropdownMenuCheckboxItem,
-  DropdownMenuLabel,
   DropdownMenuContent,
   DropdownMenuItem,
   DropdownMenuRadioGroup,
@@ -265,7 +265,6 @@ import {
   GROUPING_LABELS,
   ORDERING_LABELS,
   SHOW_LABELS,
-  sidebarFilters,
   sidebarViewChoices,
   sidebarViewCommands,
 } from "./sidebarViewCommands";
@@ -334,12 +333,14 @@ import {
   isIOSShell,
   isMacElectronShell,
 } from "@/lib/nativeBridge";
-import { isCurrentServerLocal } from "@/lib/serverOrigin";
 import { isTextEntry } from "@/lib/hotkeys";
 import {
   type SessionFilter,
   readSessionFilter,
   writeSessionFilter,
+  readSidebarOwnerFilter,
+  writeSidebarOwnerFilter,
+  type SidebarOwnerFilter,
 } from "@/lib/sessionFilterPreferences";
 import {
   SIDEBAR_GROUPINGS,
@@ -435,7 +436,11 @@ import {
   SIDEBAR_FAMILY_LINE,
 } from "./sidebarStyles";
 import { isCanvasPathname } from "@/canvas/canvasNavigation";
-import { projectHomePath, projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
+import {
+  PROJECT_ID_PARAM,
+  projectHomePath,
+  projectNameFromHomePath,
+} from "@/projectHome/projectHomeNavigation";
 import { getEmbedRoot } from "../lib/host";
 import { canCreateProject, projectsMatching } from "./projectChoices";
 import {
@@ -722,7 +727,10 @@ function useActiveNavItem(): {
     resolveExtensionPageFromPath(extensions, location.pathname)?.page.id ?? null;
   const projectKanban = useProjectKanbanEnabled();
   const projectHomeName =
-    !isExtensionRoute && projectKanban ? projectNameFromHomePath(location.pathname) : null;
+    !isExtensionRoute &&
+    (projectKanban || new URLSearchParams(location.search).has(PROJECT_ID_PARAM))
+      ? projectNameFromHomePath(location.pathname)
+      : null;
   const isNewSessionRoute =
     activeConversationId == null &&
     projectHomeName == null &&
@@ -933,13 +941,20 @@ function SidebarImpl({
   // (from the Sessions header or the Projects header kebab, respectively).
   const [selectionScope, setSelectionScope] = useState<SelectionScope>("sessions");
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
-  // A loopback-only server has one user, so "Shared" is meaningless there —
-  // the filter menu drops that option. Mirrors AppShell's `shareDisabled`.
-  // Read before the filter state, which validates a stored "shared" against it.
-  const multiUser = !isCurrentServerLocal() && sidebarData.sharedAvailable;
+  // Sharing follows backend configuration: a localhost frontend may proxy it.
+  // Read before validating a saved Others-only preference.
+  const multiUser = sidebarData.sharedAvailable;
   // Active filter from the Sessions heading's menu, seeded from the persisted
   // preference so a reload keeps the slice the viewer was last on.
-  const [activeTab, setActiveTab] = useState<SidebarTab>(() => readSessionFilter(multiUser));
+  const [ownerFilter, setOwnerFilter] = useState(() => readSidebarOwnerFilter(multiUser));
+  const [showArchived, setShowArchived] = useState(
+    () => readSessionFilter(multiUser) === "archived",
+  );
+  const activeTab: SidebarTab = showArchived
+    ? "archived"
+    : ownerFilter === "none"
+      ? "mine"
+      : ownerFilter;
 
   const lastSelectedIdRef = useRef<string | null>(null);
   const getVisibleIdsRef = useRef<() => string[]>(() => []);
@@ -1002,10 +1017,34 @@ function SidebarImpl({
   const switchTab = useCallback(
     (tab: SidebarTab) => {
       if (selectionMode) exitSelectionMode();
-      setActiveTab(tab);
+      setShowArchived(tab === "archived");
+      if (tab !== "archived") {
+        setOwnerFilter(tab);
+        writeSidebarOwnerFilter(tab);
+      }
       writeSessionFilter(tab);
     },
     [selectionMode, exitSelectionMode],
+  );
+
+  const changeOwnerFilter = useCallback(
+    (owner: SidebarOwnerFilter) => {
+      if (selectionMode) exitSelectionMode();
+      setOwnerFilter(owner);
+      writeSidebarOwnerFilter(owner);
+      if (!showArchived && owner !== "none") writeSessionFilter(owner);
+    },
+    [selectionMode, exitSelectionMode, showArchived],
+  );
+  const changeArchived = useCallback(
+    (show: boolean) => {
+      if (selectionMode) exitSelectionMode();
+      setShowArchived(show);
+      // Preserve the resolved owner before changing the legacy migration input.
+      writeSidebarOwnerFilter(ownerFilter);
+      writeSessionFilter(show ? "archived" : ownerFilter === "none" ? "mine" : ownerFilter);
+    },
+    [selectionMode, exitSelectionMode, ownerFilter],
   );
 
   const availableTab = activeTab === "shared" && !sidebarData.sharedAvailable ? "mine" : activeTab;
@@ -1192,8 +1231,11 @@ function SidebarImpl({
   const isNewChatPage = isNewChatRoute && fullScreenSpaceId === null;
   const navigate = useNavigate();
   const projectKanban = useProjectKanbanEnabled();
-  const openProjectHome = useStableCallback((projectName: string) => {
-    if (projectName !== projectHomeName) navigate(projectHomePath(projectName));
+  const location = useLocation();
+  const openProjectHome = useStableCallback((projectName: string, projectId?: string) => {
+    const target = projectHomePath(projectName, projectId);
+    const currentId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
+    if (projectName !== projectHomeName || currentId !== (projectId ?? null)) navigate(target);
     if (isMobileViewport() && !isSideBySideSidebarViewport()) onClose();
   });
   const automationsEnabled = useAutomationsEnabled();
@@ -1911,6 +1953,9 @@ function SidebarImpl({
                     onOpenProjectHome={projectKanban ? openProjectHome : undefined}
                     activeTab={availableTab}
                     onActiveTabChange={switchTab}
+                    ownerFilter={ownerFilter}
+                    onOwnerFilterChange={changeOwnerFilter}
+                    onArchivedChange={changeArchived}
                     multiUser={multiUser}
                     pinnedConversationIds={pinnedConversationIds}
                     pinnedConversations={pinnedFamilyRows}
@@ -2051,7 +2096,7 @@ function ProjectFolder({
   selectedIds: Set<string>;
   onToggleSelected: (conversationId: string, shiftKey?: boolean) => void;
   onProjectAssigned?: (projectName: string) => void;
-  onProjectRenamed?: (oldName: string, newName: string) => void;
+  onProjectRenamed?: (oldName: string, newName: string, projectId?: string | null) => void;
   /** Report this folder's own loaded sessions to the parent, and how many of
       them it lists above "Show more". The folder paginates independently of the
       global window, so bulk-selection in the projects scope must resolve
@@ -2218,11 +2263,14 @@ function ProjectFolder({
     disabled: placeholder,
   });
 
+  const projectRenamed = useStableCallback((oldName: string, newName: string) =>
+    onProjectRenamed?.(oldName, newName, projectId),
+  );
   const { actions: menuActions, dialogs: menuDialogs } = useProjectFolderMenu(
     name,
     projectId,
     icon,
-    onProjectRenamed,
+    projectRenamed,
   );
   // Double-clicking the name renames it inline, as a session row does. The
   // header shows the committed name until the renamed folder replaces this one.
@@ -2237,12 +2285,12 @@ function ProjectFolder({
     setPendingName(newName);
     try {
       await renameProject.mutateAsync({ id: projectId, oldName: name, newName });
-      onProjectRenamed?.(name, newName);
+      projectRenamed(name, newName);
     } catch (error) {
       if (error instanceof ProjectMembersNotMovedError) {
         // The unmoved sessions keep this folder alive under its old name.
         setPendingName(null);
-        onProjectRenamed?.(name, newName);
+        projectRenamed(name, newName);
         showToast(error.message);
         return;
       }
@@ -2534,9 +2582,12 @@ interface ConversationListProps {
   /** Project whose home page is open, if any. */
   projectHomeName: string | null;
   /** Opens a project's home; when set, clicking a project row opens it instead of toggling. */
-  onOpenProjectHome?: (projectName: string) => void;
+  onOpenProjectHome?: (projectName: string, projectId?: string) => void;
   activeTab: SidebarTab;
   onActiveTabChange: (tab: SidebarTab) => void;
+  ownerFilter: SidebarOwnerFilter;
+  onOwnerFilterChange: (value: SidebarOwnerFilter) => void;
+  onArchivedChange: (value: boolean) => void;
   /** Multi-user server; gates the "Shared" filter option. */
   multiUser: boolean;
   pinnedConversationIds: string[];
@@ -2585,6 +2636,9 @@ function ConversationList({
   onOpenProjectHome,
   activeTab,
   onActiveTabChange,
+  ownerFilter,
+  onOwnerFilterChange,
+  onArchivedChange,
   multiUser,
   pinnedConversationIds,
   pinnedConversations,
@@ -2649,7 +2703,7 @@ function ConversationList({
   } = useSidebarData();
   const updateView = useStableCallback((patch: Partial<SidebarViewPreferences>) => {
     // Regrouping swaps which sections (and selection scopes) exist, so leave
-    // selection the way a Display switch does.
+    // selection the way an Owner switch does.
     if (patch.grouping !== undefined && patch.grouping !== view.grouping && selectionMode) {
       onExitSelectionMode();
     }
@@ -2664,13 +2718,24 @@ function ConversationList({
   const viewChoices = useMemo(
     () =>
       sidebarViewChoices({
-        filter: activeTab,
+        filter: ownerFilter,
         multiUser,
+        archived: activeTab === "archived",
+        onArchivedChange,
         view: groupingUi ? view : null,
-        onFilterChange: onActiveTabChange,
+        onFilterChange: onOwnerFilterChange,
         onViewChange: updateView,
       }),
-    [activeTab, multiUser, groupingUi, view, onActiveTabChange, updateView],
+    [
+      ownerFilter,
+      activeTab,
+      multiUser,
+      groupingUi,
+      view,
+      onOwnerFilterChange,
+      onArchivedChange,
+      updateView,
+    ],
   );
   const viewCommands = useMemo(() => sidebarViewCommands(viewChoices), [viewChoices]);
   useQuickPickPaletteCommands("sidebar-view", "Session list", viewCommands);
@@ -2814,6 +2879,9 @@ function ConversationList({
   // Project folders ({ id, name }) for grouping sessions — first-class id
   // and/or the legacy omni_project label, unioned server-side.
   const { data: projects = [] } = useProjects();
+  const sharedProjects = useSidebarSharedProjects(
+    multiUser && (ownerFilter === "shared" || ownerFilter === "all"),
+  );
   const projectOrder = useProjectOrder();
   const saveOrder = useSaveProjectOrder();
   const [draggedProject, setDraggedProject] = useState<string | null>(null);
@@ -2951,13 +3019,19 @@ function ConversationList({
     // The filter picks the slice; the Pinned / Projects / Sessions structure is
     // then built from it, so every filter reuses the same layout.
     const tabScoped =
-      activeTab === "archived"
-        ? allWithPinned.filter((c) => c.archived === true)
-        : activeTab === "shared"
-          ? listed.filter((c) => !isOwnedByViewer(c, viewerId))
-          : activeTab === "mine"
-            ? listed.filter((c) => isOwnedByViewer(c, viewerId))
-            : listed;
+      ownerFilter === "none"
+        ? []
+        : activeTab === "archived"
+          ? allWithPinned.filter(
+              (c) =>
+                c.archived === true &&
+                (ownerFilter === "all" || sessionVisibility(c, viewerId) === ownerFilter),
+            )
+          : activeTab === "shared"
+            ? listed.filter((c) => !isOwnedByViewer(c, viewerId))
+            : activeTab === "mine"
+              ? listed.filter((c) => isOwnedByViewer(c, viewerId))
+              : listed;
 
     // Pinned takes precedence over Project: pinning a session moves it OUT of
     // its project into the flat global Pinned section (no nested pins). Ordered
@@ -2986,7 +3060,7 @@ function ConversationList({
       includeSharedRuns &&
       folderCandidates.some((c) => isSharedAutomationRun(c, viewerId) && !pinnedIdSet.has(c.id));
     const folders =
-      grouped || activeTab === "shared"
+      grouped || ownerFilter === "shared" || ownerFilter === "none"
         ? []
         : withAutomationFolder(
             projects,
@@ -3122,6 +3196,7 @@ function ConversationList({
     projects,
     projectOrder.data?.sort_mode,
     activeTab,
+    ownerFilter,
     includeSharedRuns,
     mineSharedRuns,
     viewerId,
@@ -3288,11 +3363,15 @@ function ConversationList({
   // keeping the query (an open session panel).
   const navigate = useNavigate();
   const location = useLocation();
-  const handleProjectRenamed = useStableCallback((oldName: string, newName: string) => {
-    renameExpandedProject(oldName, newName);
-    if (projectHomeName !== oldName) return;
-    navigate({ pathname: projectHomePath(newName), search: location.search }, { replace: true });
-  });
+  const projectHomeId = new URLSearchParams(location.search).get(PROJECT_ID_PARAM);
+  const handleProjectRenamed = useStableCallback(
+    (oldName: string, newName: string, projectId?: string | null) => {
+      renameExpandedProject(oldName, newName);
+      if (projectHomeName !== oldName || (projectHomeId !== null && projectHomeId !== projectId))
+        return;
+      navigate({ pathname: projectHomePath(newName), search: location.search }, { replace: true });
+    },
+  );
   // A rename from ⌘K carries the expansion over too, once.
   const quickPickRenames = useQuickPickPaletteEnabled();
   const hostRename = useProjectActionStore((state) => state.lastRename);
@@ -4061,8 +4140,10 @@ function ConversationList({
   );
   const sessionsFilterMenu = (
     <SessionFilterMenu
-      value={activeTab}
-      onChange={onActiveTabChange}
+      value={ownerFilter}
+      onChange={onOwnerFilterChange}
+      archived={activeTab === "archived"}
+      onArchivedChange={onArchivedChange}
       multiUser={multiUser}
       view={groupingUi ? view : null}
       onViewChange={updateView}
@@ -4074,12 +4155,13 @@ function ConversationList({
   // counts itself (not just its loaded chats) so an empty project still
   // renders its "Projects" header + "No sessions" folder rather than the global
   // empty-state message. `sections` is tab-scoped, so this counts the active
-  // tab only (Projects is empty on the Shared tab).
+  // tab only (owned folders are hidden on Others).
   const totalVisible =
     sections.pinned.length +
     sections.shared.length +
     sections.sessions.length +
     sections.projectGroups.length +
+    sharedProjects.projects.length +
     sections.projectGroups.reduce((sum, g) => sum + g.conversations.length, 0);
 
   // Section structure comes from the muted micro-headers + whitespace
@@ -4245,7 +4327,7 @@ function ConversationList({
                       scopeKey={activeTab}
                       budgetRef={autoLoadBudget}
                       maxAutoLoads={displayPagination.maxAutoLoads}
-                      hasMore={hasMorePages}
+                      hasMore={ownerFilter !== "none" && hasMorePages}
                       isFetching={isFetchingNextPage}
                       fetchMore={fetchNextPage}
                       scrollRoot={scrollContainerRef}
@@ -4283,7 +4365,7 @@ function ConversationList({
                   {/* Projects: one collapsible folder per project. With sidebar_grouping_ui on
               it holds the one filter menu; Shared and grouped views hide it, and the
               first list section takes its place. */}
-                  {!grouped && !showShared && (
+                  {!grouped && (
                     <SectionGroup
                       title="Projects"
                       collapsed={effectiveCollapsedSections.includes("Projects")}
@@ -4366,7 +4448,10 @@ function ConversationList({
                               activeConversationId={displayedActiveId}
                               expanded={expandedProjects.includes(group.name)}
                               active={newSessionProjectName === group.name}
-                              homeActive={projectHomeName === group.name}
+                              homeActive={
+                                projectHomeName === group.name &&
+                                (projectHomeId === null || projectHomeId === group.id)
+                              }
                               onToggleCollapsed={() => toggleProjectExpanded(group.name)}
                               onActivate={
                                 onOpenProjectHome && !group.placeholder
@@ -4392,7 +4477,61 @@ function ConversationList({
                           );
                         })}
                       </SortableContext>
+                      {!effectiveCollapsedSections.includes("Projects") && (
+                        <>
+                          {sharedProjects.projects.map((project) => (
+                            <Link
+                              key={project.id}
+                              to={projectHomePath(project.name, project.id)}
+                              componentId="sidebar.shared_project"
+                              title={`Shared project: ${project.name}`}
+                              aria-current={projectHomeId === project.id ? "page" : undefined}
+                              className={cn(
+                                SIDEBAR_ROW,
+                                SIDEBAR_HOVER_HIGHLIGHT,
+                                "flex items-center text-foreground",
+                              )}
+                              onClick={(event) => {
+                                if (!isPlainPrimaryClick(event)) return;
+                                if (onOpenProjectHome) {
+                                  event.preventDefault();
+                                  onOpenProjectHome(project.name, project.id);
+                                } else onRowClick(event);
+                              }}
+                            >
+                              <FolderIcon aria-hidden className="size-4 shrink-0" />
+                              <span className="truncate">{project.name}</span>
+                              <UsersIcon
+                                aria-label="Shared project"
+                                className="ml-auto size-3.5 shrink-0 text-muted-foreground"
+                              />
+                            </Link>
+                          ))}
+                          {sharedProjects.hasNextPage && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              disabled={sharedProjects.isFetchingNextPage}
+                              onClick={() => void sharedProjects.fetchNextPage()}
+                            >
+                              Show more projects
+                            </Button>
+                          )}
+                          {sharedProjects.isError && (
+                            <Button
+                              variant="ghost"
+                              size="sm"
+                              onClick={() => void sharedProjects.refetch()}
+                            >
+                              Retry shared projects
+                            </Button>
+                          )}
+                        </>
+                      )}
                       {sections.projectGroups.length === 0 &&
+                        sharedProjects.projects.length === 0 &&
+                        !sharedProjects.hasNextPage &&
+                        !sharedProjects.isFetching &&
                         !effectiveCollapsedSections.includes("Projects") && (
                           <p className="px-2 py-1 text-ui text-muted-foreground">No projects</p>
                         )}
@@ -4412,7 +4551,9 @@ function ConversationList({
                       onToggleCollapsed={() => effectiveToggleSectionCollapsed("Shared")}
                       afterHeader={sharedListOnly ? sessionsBulkBar : undefined}
                       headerAction={sharedListOnly ? sessionsHeaderActions : undefined}
-                      persistentHeaderAction={sharedListOnly ? sessionsFilterMenu : undefined}
+                      persistentHeaderAction={
+                        sharedListOnly && !groupingUi ? sessionsFilterMenu : undefined
+                      }
                       headerStatus={sharedListOnly ? importStatus : undefined}
                       {...sessionRowProps}
                     />
@@ -4492,7 +4633,7 @@ function ConversationList({
                       scopeKey={activeTab}
                       budgetRef={autoLoadBudget}
                       maxAutoLoads={displayPagination.maxAutoLoads}
-                      hasMore={hasMorePages}
+                      hasMore={ownerFilter !== "none" && hasMorePages}
                       isFetching={isFetchingNextPage}
                       fetchMore={fetchNextPage}
                       scrollRoot={scrollContainerRef}
@@ -4988,13 +5129,17 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
   value,
   onChange,
   multiUser,
+  archived,
+  onArchivedChange,
   view,
   onViewChange,
 }: {
-  value: SidebarTab;
-  onChange: (value: SidebarTab) => void;
+  value: SidebarOwnerFilter;
+  onChange: (value: SidebarOwnerFilter) => void;
+  archived: boolean;
+  onArchivedChange: (value: boolean) => void;
   multiUser: boolean;
-  /** Null while the sidebar_grouping_ui release flag is off: only Display is offered. */
+  /** Null while the sidebar_grouping_ui release flag is off: only Owner and archived sessions are offered. */
   view: SidebarViewPreferences | null;
   onViewChange: (patch: Partial<SidebarViewPreferences>) => void;
 }) {
@@ -5004,20 +5149,69 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
   const isMobile = useIsMobileViewport();
   const pages = isMobile ? { open: openPage, setOpen: setOpenPage } : undefined;
   const tooltip = useMenuGuardedTooltip(menuOpen);
-  const filters = sidebarFilters(multiUser);
-  const displayOptions = (
-    <DropdownMenuRadioGroup value={value} onValueChange={(next) => onChange(next as SidebarTab)}>
-      {filters.map((filter) => (
-        <DropdownMenuRadioItem
-          className="mobile-touch-target"
-          key={filter.value}
-          value={filter.value}
-          data-testid={`session-filter-${filter.value}`}
-        >
-          {filter.label}
-        </DropdownMenuRadioItem>
-      ))}
-    </DropdownMenuRadioGroup>
+  const owners = multiUser ? (["mine", "shared"] as const) : (["mine"] as const);
+  const selected = (owner: "mine" | "shared") =>
+    (owner === "mine" || multiUser) && (value === "all" || value === owner);
+  const ownerOptions = owners.map((owner) => (
+    <DropdownMenuCheckboxItem
+      key={owner}
+      className="mobile-touch-target"
+      data-testid={`session-owner-${owner}`}
+      checked={selected(owner)}
+      onSelect={(event) => event.preventDefault()}
+      onCheckedChange={(checked) => {
+        const mine = owner === "mine" ? checked : selected("mine");
+        const shared = owner === "shared" ? checked : selected("shared");
+        onChange(mine && shared ? "all" : mine ? "mine" : shared ? "shared" : "none");
+      }}
+    >
+      {owner === "mine" ? "Me" : "Others"}
+    </DropdownMenuCheckboxItem>
+  ));
+  const ownerSummary =
+    value === "all"
+      ? multiUser
+        ? "Me and Others"
+        : "Me"
+      : value === "mine"
+        ? "Me"
+        : value === "shared"
+          ? "Others"
+          : "None";
+  const ownerOptionsMenu = (
+    <FilterMenuSub label="Owner" value={ownerSummary} testId="session-display-menu" pages={pages}>
+      {ownerOptions}
+    </FilterMenuSub>
+  );
+  const archivedOption = !pages?.open && (
+    <DropdownMenuItem
+      role="menuitemcheckbox"
+      aria-checked={archived}
+      data-testid="session-filter-archived"
+      className="mobile-touch-target justify-between gap-4"
+      onSelect={(event) => {
+        event.preventDefault();
+        onArchivedChange(!archived);
+      }}
+    >
+      Archived
+      <span
+        aria-hidden
+        className={cn(
+          "inline-flex h-3.5 w-6 shrink-0 items-center rounded-full border border-transparent transition-colors",
+          archived ? "bg-primary" : "bg-input",
+        )}
+      >
+        <span
+          className={cn(
+            "size-3 rounded-full bg-background shadow-sm transition-transform",
+            archived
+              ? "translate-x-2.5 dark:bg-primary-foreground"
+              : "translate-x-0 dark:bg-foreground",
+          )}
+        />
+      </span>
+    </DropdownMenuItem>
   );
   return (
     <DropdownMenu
@@ -5052,8 +5246,8 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
       {view === null ? (
         // Remove with the sidebar_grouping_ui flag (review by 0.19.0).
         <DropdownMenuContent align="end" className="min-w-44 [&_[role=menuitemradio]]:text-ui">
-          <DropdownMenuLabel className="text-muted-foreground text-sm">Display</DropdownMenuLabel>
-          {displayOptions}
+          {ownerOptionsMenu}
+          {archivedOption}
         </DropdownMenuContent>
       ) : (
         <DropdownMenuContent align="end" className="min-w-56">
@@ -5079,14 +5273,7 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
               ))}
             </DropdownMenuRadioGroup>
           </FilterMenuSub>
-          <FilterMenuSub
-            label="Display"
-            value={filters.find((filter) => filter.value === value)?.label}
-            testId="session-display-menu"
-            pages={pages}
-          >
-            {displayOptions}
-          </FilterMenuSub>
+          {ownerOptionsMenu}
           <FilterMenuSub
             label="Ordering"
             value={ORDERING_LABELS[view.ordering]}
@@ -5110,7 +5297,11 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
             </DropdownMenuRadioGroup>
           </FilterMenuSub>
           {!pages?.open && <DropdownMenuSeparator />}
-          <FilterMenuSub label="Show" testId="session-show-menu" pages={pages}>
+          <FilterMenuSub
+            label="Property visibility"
+            testId="session-property-visibility-menu"
+            pages={pages}
+          >
             {SIDEBAR_SHOW_FIELDS.map((field) => (
               <DropdownMenuCheckboxItem
                 className="mobile-touch-target"
@@ -5131,6 +5322,7 @@ const SessionFilterMenu = memo(function SessionFilterMenu({
               </DropdownMenuCheckboxItem>
             ))}
           </FilterMenuSub>
+          {archivedOption}
         </DropdownMenuContent>
       )}
     </DropdownMenu>

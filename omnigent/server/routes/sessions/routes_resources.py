@@ -96,6 +96,7 @@ from omnigent.server.routes._auth_helpers import (
 )
 from omnigent.server.routes._content_type import (
     require_json_content_type,
+    require_octet_stream_content_type,
 )
 from omnigent.server.routes._errors import session_not_found as _session_not_found
 from omnigent.server.routes._gzip_route import GZipFileContentRoute, skip_gzip
@@ -5001,6 +5002,138 @@ def register_resources_routes(
             raise HTTPException(
                 status_code=502, detail="runner resource endpoint unavailable"
             ) from exc
+
+    @router.post(
+        "/sessions/{session_id}/resources/terminals/{terminal_id}/files",
+        response_model=None,
+        # Raw bytes aren't CORS-safelisted, and the Origin check covers what's left.
+        dependencies=[
+            Depends(require_trusted_origin),
+            Depends(require_octet_stream_content_type),
+        ],
+    )
+    async def stage_session_terminal_file(
+        request: Request, session_id: str, terminal_id: str
+    ) -> dict[str, Any]:
+        """Send one file to the host of a session's terminal; answer where it was staged.
+
+        Owner only, and never typed: the page types the path into the terminal its
+        own drop or paste is bound to. Every header check runs before the body is
+        read, and the bytes are held in memory only while they go to the session's
+        own runner, which looks the terminal up under this session again.
+
+        :param request: The file's bytes as ``application/octet-stream``, its name
+            percent-encoded in ``X-Omnigent-Filename``.
+        :param session_id: Session/conversation identifier.
+        :param terminal_id: Terminal resource id, e.g. ``"terminal_bash_s1"``.
+        :returns: ``{"path"}``, the staged file's absolute path on the host.
+        """
+        from omnigent.runner.transports.ws_tunnel.transport import CANCEL_ON_ABANDON
+        from omnigent.server import terminal_file_upload
+        from omnigent.server.routes._agent_origin import is_agent_connection
+        from omnigent.server.terminal_file_upload import (
+            RUNNER_REFUSALS,
+            declared_length,
+            read_body,
+            refused,
+            runner_stage_deadline_s,
+            terminal_file_cap,
+            upload_slots,
+        )
+        from omnigent.terminals.file_names import parse_filename_header
+
+        flags = getattr(request.app.state, "feature_flags", FeatureFlags())
+        if not flags.enabled(Feature.TERMINAL_FILE_UPLOAD):
+            raise refused(404, "feature_off")
+        conv = await _validate_session(session_id, request, LEVEL_OWNER)
+        # Defense in depth only: an agent acting as the owner gains nothing here.
+        if is_agent_connection(request):
+            raise refused(403, "agent_request")
+        if _TERMINAL_RESOURCE_ID_RE.fullmatch(terminal_id) is None:
+            raise refused(404, "not_found")
+        encoded_name = request.headers.get("x-omnigent-filename", "")
+        name = parse_filename_header(encoded_name)
+        if name is None:
+            raise refused(400, "invalid_name")
+        cap = terminal_file_cap(name, _filesystem_attachment_policy(request.app.state))
+        if cap is None:
+            raise refused(415, "unsupported_type")
+        length = declared_length(request, cap)
+        runner_path = f"/v1/sessions/{session_id}/resources/terminals/{terminal_id}/files"
+        try:
+            # Control routing, as the other terminal routes: an old runner then gets the probe.
+            runner_client = await _get_runner_client_for_resource_access(
+                session_id, conversation=conv, for_control=True
+            )
+        except WrongReplicaError:
+            # Its host id tells the client where to resend the file.
+            raise
+        except OmnigentError as exc:
+            raise refused(503, "runner_unavailable") from exc
+        if runner_client is None:
+            raise refused(503, "runner_unavailable")
+
+        def runner_refusal(resp: httpx.Response) -> HTTPException:
+            try:
+                error = resp.json().get("error")
+            except (ValueError, AttributeError):
+                error = None
+            code = error.get("code") if isinstance(error, dict) else None
+            if resp.status_code == 404 and code is None:
+                return refused(404, "runner_outdated")
+            if isinstance(code, str) and code in RUNNER_REFUSALS:
+                return refused(resp.status_code if resp.status_code >= 400 else 502, code)
+            return refused(502, "failed")
+
+        with upload_slots().hold(session_id, _get_user_id(request, auth_provider)):
+            probe_deadline = terminal_file_upload.RUNNER_PROBE_DEADLINE_S
+            # Past a deadline the file is dropped from the tunnel, not delivered late.
+            abandonable = {CANCEL_ON_ABANDON: True}
+            try:
+                # Asked before any body byte is read: an old runner has no such route.
+                async with asyncio.timeout(probe_deadline):
+                    probe = await runner_client.get(
+                        runner_path, timeout=probe_deadline, extensions=abandonable
+                    )
+            except (httpx.HTTPError, ConnectionError, TimeoutError) as exc:
+                raise refused(503, "runner_unavailable") from exc
+            if probe.status_code != 200:
+                raise runner_refusal(probe)
+            content = await read_body(request, length)
+            stage_deadline = runner_stage_deadline_s(length)
+            try:
+                async with asyncio.timeout(stage_deadline):
+                    resp = await runner_client.post(
+                        runner_path,
+                        content=content,
+                        headers={
+                            "Content-Type": "application/octet-stream",
+                            "X-Omnigent-Filename": encoded_name,
+                        },
+                        timeout=stage_deadline,
+                        extensions=abandonable,
+                    )
+            except (TimeoutError, httpx.TimeoutException) as exc:
+                raise refused(504, "runner_timeout") from exc
+            except (httpx.HTTPError, ConnectionError) as exc:
+                raise refused(503, "runner_unavailable") from exc
+            finally:
+                del content
+        _logger.info(
+            "terminal file sent to runner: session=%s bytes=%d status=%d",
+            session_id,
+            length,
+            resp.status_code,
+        )
+        if resp.status_code != 200:
+            raise runner_refusal(resp)
+        try:
+            path = resp.json().get("path")
+        except (ValueError, AttributeError):
+            path = None
+        if not isinstance(path, str) or not path.startswith("/"):
+            raise refused(502, "failed")
+        return {"path": path}
 
     # Generic single-resource lookup — registered AFTER typed
     # collections so "environments", "terminals", "files" are not

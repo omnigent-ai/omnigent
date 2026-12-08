@@ -11,6 +11,7 @@ from contextlib import contextmanager
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 import pytest_asyncio
 import sqlalchemy as sa
@@ -727,12 +728,214 @@ async def test_manual_run_requires_an_active_current_binding(manager: Any) -> No
         env.app.state.scheduled_task_scheduler = previous_scheduler
 
 
+def _fake_runner(monkeypatch: pytest.MonkeyPatch, sent: list[dict[str, Any]]) -> httpx.AsyncClient:
+    """Answer as a runner at its HTTP boundary, recording each event body in *sent*."""
+
+    def runner_api(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/stream"):
+            # The runner's event stream opens with the heartbeat the server waits for.
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=b'data: {"type": "session.heartbeat"}\n\n',
+            )
+        sent.append(json.loads(request.content or b"{}"))
+        return httpx.Response(202, json={"queued": True})
+
+    runner = httpx.AsyncClient(transport=httpx.MockTransport(runner_api), base_url="http://runner")
+
+    async def runner_client(*_: Any, **__: Any) -> httpx.AsyncClient:
+        return runner
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", runner_client)
+    return runner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch_at_unlink", ["on", "off"])
+async def test_removing_a_link_drops_only_its_queued_forwards(
+    manager: Any, monkeypatch: pytest.MonkeyPatch, switch_at_unlink: str
+) -> None:
+    """A forward still queued behind a busy Lead turn must not run once its Slack link is
+    removed. A claimed forward, a forward from another manager that's still linked, and an
+    ordinary message that imitates a forward are left alone, and the Lead's transcript
+    says what was dropped."""
+    from starlette.datastructures import Headers
+
+    from omnigent.server.factory_turn_cap import entries, terminal_input
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.server.startup_inputs import session_inputs
+    from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+    from tests._helpers.polling import poll_until_async
+    from tests.server.helpers import register_test_runner
+
+    env = manager
+    env.app.state.factory_forwarded_caps_enabled = lambda: True
+    linked = await env.client.post(
+        f"/v1/projects/{env.project}/slack/links", json={"channel_id": "C0STILLLINKED"}
+    )
+    assert linked.status_code == 200, linked.text
+    other = env.tasks.get(linked.json()["manager_task_id"]).session_id
+    other_headers = {**_bind_runner(env.db_uri, other), ORCHESTRATION_SOURCE_HEADER: other}
+    sent: list[dict[str, Any]] = []
+    runner = _fake_runner(monkeypatch, sent)
+
+    async def forward(headers: dict[str, str], text: str) -> str:
+        response = await env.client.post(
+            "/v1/sessions/lead/events",
+            headers=headers,
+            json={"type": "session_message", "data": {"message": text}},
+        )
+        assert response.is_success, response.text
+        [saved] = [
+            item
+            for item in env.conversations.list_pending_inputs(env.router)
+            if text in json.dumps(item.data.model_dump())
+        ]
+        return saved.id
+
+    def queued() -> dict[str, str | None]:
+        return {item.id: item.status for item in env.conversations.list_pending_inputs(env.router)}
+
+    def caps() -> dict[str, int]:
+        written = env.conversations.get_labels(env.router, (FORWARDED_INPUT_CAP_LABEL,))
+        return entries(written.get(FORWARDED_INPUT_CAP_LABEL))
+
+    try:
+        busy = await forward(env.headers, "First request")
+        # The Lead's current turn is this forward: claimed, and waiting for its end.
+        assert env.conversations.transition_pending_input(
+            env.router, busy, expected="in_progress", status="incomplete"
+        )
+        waiting = await forward(env.headers, "Second request")
+        still_linked = await forward(other_headers, "Other channel request")
+        inputs = session_inputs(env.app)
+        assert inputs is not None
+        # Another session's ordinary message, saved for the Lead, written to look like one.
+        imitation = await inputs.enqueue(
+            env.router,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": f"[Message from session {other}]\nSlack request for "
+                            f"project {env.project}, binding {env.binding}, channel C0FORWARD.",
+                        }
+                    ],
+                },
+            ),
+            user_id=ALICE,
+            headers=Headers(),
+            first=False,
+        )
+        assert queued() == {
+            busy: "incomplete",
+            waiting: "in_progress",
+            still_linked: "in_progress",
+            imitation.id: "in_progress",
+        }
+        if switch_at_unlink == "off":
+            env.app.state.factory_forwarded_caps_enabled = lambda: False
+        with recorded_statements(env.db_uri) as statements:
+            removed = await env.client.delete(
+                f"/v1/projects/{env.project}/slack/links/{env.binding}"
+            )
+        assert removed.status_code == 200, removed.text
+        # Reading the Lead and writing the note load only the labels they need.
+        label_reads = [
+            " ".join(sql.lower().split()).replace('"', "").replace("`", "")
+            for sql in statements
+            if sql.lstrip().upper().startswith("SELECT") and "conversation_labels" in sql
+        ]
+        assert label_reads, statements
+        assert all("conversation_labels.key in (" in sql for sql in label_reads), label_reads
+
+        assert queued() == {
+            busy: "incomplete",
+            still_linked: "in_progress",
+            imitation.id: "in_progress",
+        }
+        assert set(caps()) == {busy, still_linked}
+        notes = [
+            item.data.message
+            for item in env.conversations.list_items(env.router, type="error").data
+        ]
+        assert notes == ["A queued Slack request wasn't sent: its Slack link was removed."]
+
+        # The Lead's turn ends; the queue then sends the still-linked manager's forward,
+        # and never the dropped one.
+        assert env.conversations.transition_pending_input(
+            env.router, busy, expected="incomplete", status=None
+        )
+        await terminal_input(
+            env.app,
+            env.conversations,
+            env.router,
+            {"type": "response.completed", "input_stable_id": busy},
+            ALICE,
+        )
+        runner_id = env.conversations.get_conversation(env.router).runner_id or "router-runner"
+        env.conversations.set_runner_id(env.router, runner_id)
+        register_test_runner(env.app, runner_id)
+        assert await inputs.deliver_pending(env.app, env.router)
+        await poll_until_async(
+            lambda: any("Other channel request" in json.dumps(body) for body in sent),
+            timeout_s=5,
+        )
+        assert not any("Second request" in json.dumps(body) for body in sent)
+    finally:
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_removing_a_link_works_with_a_session_plane_that_cant_withdraw(
+    manager: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A session plane released before withdrawing forwards answers 404 for the request.
+    Removing the link must still succeed, leaving the queued forward as before."""
+    from omnigent.planes.api import PLANE_API_HEADER
+    from omnigent.planes.http_client import HttpTurnDelivery
+
+    env = manager
+    env.app.state.factory_forwarded_caps_enabled = lambda: True
+    runner = _fake_runner(monkeypatch, [])
+
+    def older_session_plane(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            headers={PLANE_API_HEADER: "1.1"},
+            json={"code": "not_found", "message": "Plane route not found"},
+        )
+
+    plane = HttpTurnDelivery(token="plane", transport=httpx.MockTransport(older_session_plane))
+    try:
+        response = await env.client.post(
+            "/v1/sessions/lead/events",
+            headers=env.headers,
+            json={"type": "session_message", "data": {"message": "Queued request"}},
+        )
+        assert response.is_success, response.text
+        monkeypatch.setattr(env.app.state, "turn_delivery", plane)
+        removed = await env.client.delete(f"/v1/projects/{env.project}/slack/links/{env.binding}")
+        assert removed.status_code == 200, removed.text
+        assert len(env.conversations.list_pending_inputs(env.router)) == 1
+        assert "can't withdraw queued forwards" in caplog.text
+        listed = await env.client.get(f"/v1/projects/{env.project}/slack/links")
+        assert env.binding not in json.dumps(listed.json())
+    finally:
+        await plane.aclose()
+        await runner.aclose()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("reply_permalink", [False, True], ids=["root", "reply"])
 async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limits(
     manager: Any, reply_permalink: bool
 ) -> None:
-    """Real tools preserve root destinations, duplicate checks and quotas across sessions."""
+    """Saved labels and caller roles must be rechecked when reserving, not just when filed."""
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
     from omnigent.factory.instructions import FactoryInstructionsProvider
     from tests.factory._beta_helpers import FakeClock
@@ -811,19 +1014,37 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
     assert failed and "limit" in limited and "10" in limited and "20" in limited, limited
     assert len(posts) == 10 and sum(post[2] == text for post in posts) == 1
     old_headers = {**_bind_runner(env.db_uri, previous), ORCHESTRATION_SOURCE_HEADER: previous}
-    for tool, arguments in (
-        ("slack_thread_reply_slot", {"ticket_id": ticket_id, "text": "From an old Lead"}),
-        ("slack_thread_reply_record", {"reservation": slot["reservation"], "ok": False}),
-    ):
-        failed, refused = await _call(env.client, old_headers, tool, **arguments)
-        assert failed and "current router" in refused, refused
+    ordinary = (await create_test_session(env.client))["id"]
+    env.conversations.set_conversation_project(ordinary, env.project)
+    ordinary_headers = {
+        **_bind_runner(env.db_uri, ordinary),
+        ORCHESTRATION_SOURCE_HEADER: ordinary,
+    }
+    for caller in (old_headers, ordinary_headers):
+        for tool, arguments in (
+            ("slack_thread_reply_slot", {"ticket_id": ticket_id, "text": "Not the current Lead"}),
+            ("slack_thread_reply_record", {"reservation": slot["reservation"], "ok": False}),
+        ):
+            failed, refused = await _call(env.client, caller, tool, **arguments)
+            assert failed and "current router" in refused, refused
+    clock.now += 3600
+    failed, live = await _call(
+        env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text="Before unlink"
+    )
+    assert not failed, live
+    unlinked = await env.client.delete(f"/v1/projects/{env.project}/slack/links/{env.binding}")
+    assert unlinked.is_success, unlinked.text
+    failed, refused = await _call(
+        env.client, headers, "slack_thread_reply_slot", ticket_id=ticket_id, text="After unlink"
+    )
+    assert failed and "linked channel" in refused, refused
 
 
 @pytest.mark.asyncio
 async def test_a_slack_answer_becomes_a_capped_lead_comment(
     manager: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """A forwarded answer stays fenced and Editor-capped when recorded on the ticket."""
+    """Keep this cross-tool journey: a saved forward's cap must also constrain ticket writes."""
     from omnigent.server.feature_flags import resolve_feature_flags
     from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
     from tests.server.test_factory_tools import _call, _with_tools

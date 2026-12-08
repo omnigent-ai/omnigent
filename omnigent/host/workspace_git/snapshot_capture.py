@@ -41,8 +41,15 @@ _logger = logging.getLogger(__name__)
 
 SNAPSHOT_REF = "refs/omnigent/working-copy"
 SNAPSHOT_MESSAGE = "Uncommitted changes"
-# One capture's whole budget, every Git call included.
-CAPTURE_BUDGET_S = 270.0
+# One capture's whole budget, every Git call included. On a cold disk, `git status` of a
+# very large checkout alone can take minutes; captures hold background slots, not requests.
+CAPTURE_BUDGET_S = 900.0
+# Times a capture runs again because HEAD moved or the index changed while it ran.
+MAX_RERUNS = 3
+# After a capture runs out of time, the wait before the next doubles up to this.
+MAX_TIMEOUT_BACKOFF_S = 1800.0
+# Doublings counted at most, far past where the wait reaches its cap.
+_MAX_DOUBLINGS = 32
 # Per file, and per capture in bytes and in paths, past which files are left out.
 MAX_FILE_BYTES = 16 * 1024 * 1024
 MAX_CAPTURE_BYTES = 256 * 1024 * 1024
@@ -418,6 +425,7 @@ class _Checkout:
     # Objects went missing: refs the store keeps may name them, so it's made again.
     objects_missing: bool = False
     failures: int = 0
+    timeouts: int = 0  # captures in a row that ran out of time
     retry_after: float = 0.0  # after a failed capture, none starts before this
     store: GitRepository | None = field(default=None, repr=False)
     # The store the snapshot lives in; when it's made again, the snapshot is gone with it.
@@ -430,6 +438,15 @@ class _Checkout:
         self.store = None
         self.store_record = None
         self.kept = []
+
+
+def _retry_wait(timeouts: int) -> float:
+    """The wait before the next capture: a refresh interval, doubled for each timeout in a row."""
+    if timeouts == 0:
+        return REFRESH_AFTER_S
+    # Saturated before the power, which overflows a float after about 1,000 timeouts.
+    doublings = min(timeouts - 1, _MAX_DOUBLINGS)
+    return min(REFRESH_AFTER_S * 2**doublings, MAX_TIMEOUT_BACKOFF_S)
 
 
 class WorkingCopySnapshots:
@@ -535,6 +552,13 @@ class WorkingCopySnapshots:
     async def _capture(self, state: _Checkout, checkout: GitRepository, workspace: Path) -> None:
         # Status covers the whole working tree, whichever folder the request compared.
         checkout = dataclasses.replace(checkout, working_directory=checkout.top_level, prefix="")
+        with self._stores.in_use(checkout.top_level):
+            await self._capture_in_use(state, checkout, workspace)
+
+    async def _capture_in_use(
+        self, state: _Checkout, checkout: GitRepository, workspace: Path
+    ) -> None:
+        reruns = 0
         while True:
             deadline = Deadline(CAPTURE_BUDGET_S)
             try:
@@ -557,7 +581,9 @@ class WorkingCopySnapshots:
                     state.snapshot = snapshot
                     state.store = repository
                     state.stale = False
-                    state.failures = 0
+                # Finished, with or without a first commit to capture: no failure in a row.
+                state.failures = 0
+                state.timeouts = 0
             except HeadMoved:
                 state.again = True
             except (GitError, StoreUnavailable, OSError) as exc:
@@ -566,10 +592,20 @@ class WorkingCopySnapshots:
                 if isinstance(exc, GitError) and snapshot_store.is_missing_object_error(exc):
                     await self._stores.forget(checkout.top_level)
                     state.drop_snapshot()
-                # The last snapshot stays; the next capture waits a refresh interval.
-                state.retry_after = self._clock() + REFRESH_AFTER_S
+                timed_out = isinstance(exc, GitError) and exc.problem is GitProblem.TIMEOUT
+                state.timeouts = state.timeouts + 1 if timed_out else 0
+                # The last snapshot stays; the next capture waits, longer after each timeout.
+                state.retry_after = self._clock() + _retry_wait(state.timeouts)
                 return
             if not state.again:
                 return
+            if reruns == MAX_RERUNS:
+                # Still changing: leave it to a later request, not a slot held for as long.
+                # It ran to the end without timing out, so the timeouts in a row end too.
+                state.again = False
+                state.timeouts = 0
+                state.retry_after = self._clock() + REFRESH_AFTER_S
+                return
+            reruns += 1
             state.again = False
             state.started_index = _index_state(checkout.git_directory)

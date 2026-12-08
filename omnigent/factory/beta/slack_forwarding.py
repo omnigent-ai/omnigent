@@ -6,7 +6,8 @@ side of the association stops delivery until the owner associates it again.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+import logging
+from typing import TYPE_CHECKING, Any
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.identities import router_identity
@@ -15,6 +16,7 @@ from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.session_messaging import (
     MANAGER_TARGET_LABEL,
     ForwardingDestination,
+    link_context,
 )
 from omnigent.factory.slack_trigger import factory_target
 from omnigent.factory.slack_trigger import trigger_config as trigger_config
@@ -28,6 +30,38 @@ if TYPE_CHECKING:
     from omnigent.entities import Conversation, Project
     from omnigent.factory.runtime import FactoryRuntime
     from omnigent.stores.scheduled_task_store import ScheduledTaskStore
+
+_logger = logging.getLogger(__name__)
+
+
+async def drop_queued_forwards(app: Any, project: Project, binding_id: str) -> int:
+    """Ask the session plane to drop the Lead's queued forwards through a removed link.
+
+    The Lead session is resolved here, on the project plane. Forwards that a claim has
+    taken, forwards through other links, forwards waiting in an earlier Lead session and
+    one saved after the session plane reads its queue still run.
+
+    :returns: How many forwards were dropped; ``0`` when the deployment's session plane
+        can't withdraw them, which is logged.
+    """
+    import asyncio
+
+    from omnigent.db.db_models import current_workspace_id
+
+    withdraw = getattr(getattr(app.state, "turn_delivery", None), "withdraw_forwards", None)
+    if withdraw is None:
+        _logger.warning("The session plane can't withdraw queued forwards; skipped")
+        return 0
+    factory = app.state.factory
+
+    def lead() -> Conversation | None:
+        identity = project_router(factory, project)
+        return factory.live_identity_session(project, identity) if identity is not None else None
+
+    router = await asyncio.to_thread(lead)
+    if router is None:
+        return 0
+    return await withdraw(router.id, current_workspace_id(), project.id, binding_id)
 
 
 def project_router(factory: FactoryRuntime, project: Project) -> ProjectIdentity | None:
@@ -160,9 +194,5 @@ def forwarding_destination(
             manager_task_id=task.id,
         )
     # Only validated ids from the binding belong outside the untrusted fence.
-    context = (
-        f"Slack request for project {project.id}, binding {binding_id}, "
-        f"channel {binding['channel_id']}.\n"
-        "This request comes from a channel member, not the project owner."
-    )
+    context = link_context(project.id, binding_id, binding["channel_id"])
     return ForwardingDestination(router.id, context)
