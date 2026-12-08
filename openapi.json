@@ -17036,7 +17036,15 @@
             "anyOf": [
               {
                 "additionalProperties": {
-                  "type": "string"
+                  "anyOf": [
+                    {
+                      "type": "string"
+                    },
+                    {
+                      "format": "int64",
+                      "type": "integer"
+                    }
+                  ]
                 },
                 "type": "object"
               },

@@ -135,6 +135,7 @@ from omnigent.server.role_session_modes import (
     refuse_role_session_start,
     with_auto_mode_default,
 )
+from omnigent.server.role_session_settings import role_session_settings
 from omnigent.server.routes._auth_helpers import SessionAccess
 from omnigent.server.routes._auth_helpers import (
     get_permission_level as _get_permission_level,
@@ -2948,6 +2949,10 @@ def register_core_routes(
                         # Runners compose the persona with the mandate.
                         # A role's stored scope stays in the API but no longer steers it.
                         snapshot.project_identity["instructions"] = identity.instructions
+                        compact_tokens = role_session_settings(project, identity).compact_tokens
+                        # The runner compacts the role's session at this size; the Lead keeps its own.
+                        if compact_tokens is not None and not snapshot.project_main_session:
+                            snapshot.project_identity["compact_tokens"] = compact_tokens
             if project is not None and conv.side_chat_parent_id and not conv.archived:
                 side_role = await _side_chat_project_role(
                     project, conv.side_chat_parent_id, include_project_mandate

@@ -815,6 +815,52 @@ async def test_a_roles_compaction_size_saves_within_bounds_and_clears(
     assert lead.status_code == 400
 
 
+async def test_a_role_session_is_told_its_compaction_size_and_the_lead_never_is(
+    project_client: httpx.AsyncClient,
+) -> None:
+    for outside in (19_999, "200k", True):
+        refused = await project_client.post(
+            "/v1/projects", json={"name": "Bad", "config": {"role_compact_tokens": outside}}
+        )
+        assert refused.status_code == 422, outside
+    created = (
+        await project_client.post(
+            "/v1/projects", json={"name": "P", "config": {"role_compact_tokens": 200_000}}
+        )
+    ).json()
+    identities = f"/v1/projects/{created['id']}/identities"
+    pm = (
+        await project_client.post(identities, json={"name": "PM", "instructions": "Plan."})
+    ).json()
+    qa = (
+        await project_client.post(
+            identities, json={"name": "QA", "instructions": "Test.", "compact_tokens": 50_000}
+        )
+    ).json()
+
+    async def told(session_id: str) -> object:
+        body = (
+            await project_client.get(
+                f"/v1/sessions/{session_id}", params={"include_project_mandate": "true"}
+            )
+        ).json()
+        return (body["project_identity"] or {}).get("compact_tokens")
+
+    # The project's default, then a role's own value; the Lead keeps its harness's.
+    assert await told(pm["active_session_id"]) == 200_000
+    assert await told(qa["active_session_id"]) == 50_000
+    assert await told(created["main_session_id"]) is None
+    viewer = (await project_client.get(f"/v1/sessions/{pm['active_session_id']}")).json()
+    assert "compact_tokens" not in viewer["project_identity"]
+    # null clears the project's default, so only the role that sets one keeps it.
+    cleared = await project_client.patch(
+        f"/v1/projects/{created['id']}", json={"config": {"role_compact_tokens": None}}
+    )
+    assert cleared.status_code == 200, cleared.text
+    assert await told(pm["active_session_id"]) is None
+    assert await told(qa["active_session_id"]) == 50_000
+
+
 async def test_the_polled_team_listing_reads_each_role_in_a_batch(
     multi_user_client: httpx.AsyncClient,
 ) -> None:

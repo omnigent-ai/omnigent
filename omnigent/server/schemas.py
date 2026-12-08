@@ -2804,8 +2804,9 @@ class SessionResponse(BaseModel):
     # requested with ``include_project_mandate``.
     project_lead_charter: str | None = None
     # The identity this session works for, when it is that identity's active
-    # session: ``{"id", "name"}``, plus ``instructions`` for runner requests.
-    project_identity: dict[str, str] | None = None
+    # session: ``{"id", "name"}``, plus ``instructions`` and any ``compact_tokens``
+    # for runner requests.
+    project_identity: dict[str, str | int] | None = None
     # Whether this session is the project's router (the Lead by default), which
     # receives routed ticket events and coordinates the board.
     project_router: bool = False
@@ -6883,6 +6884,11 @@ class CreateProjectRequest(BaseModel):
     mandate: str | None = None
     description: str | None = None
 
+    @field_validator("config")
+    @classmethod
+    def _validate_config(cls, value: dict[str, Any]) -> dict[str, Any]:
+        return _checked_project_config(value) or {}
+
     @field_validator("name")
     @classmethod
     def _validate_name(cls, value: str) -> str:
@@ -6898,6 +6904,32 @@ class CreateProjectRequest(BaseModel):
         if len(trimmed) > 100:
             raise ValueError("name must be at most 100 characters")
         return trimmed
+
+
+def _checked_project_config(config: dict[str, Any] | None) -> dict[str, Any] | None:
+    """Refuse a project default compaction size outside the roles' range; null drops it."""
+    from omnigent.entities.project import (
+        PROJECT_IDENTITY_COMPACT_TOKENS_MAX,
+        PROJECT_IDENTITY_COMPACT_TOKENS_MIN,
+    )
+    from omnigent.server.role_session_settings import ROLE_COMPACT_TOKENS_CONFIG_KEY
+
+    if config is None or ROLE_COMPACT_TOKENS_CONFIG_KEY not in config:
+        return config
+    value = config[ROLE_COMPACT_TOKENS_CONFIG_KEY]
+    if value is None:
+        return {key: item for key, item in config.items() if key != ROLE_COMPACT_TOKENS_CONFIG_KEY}
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, int)
+        or not PROJECT_IDENTITY_COMPACT_TOKENS_MIN <= value <= PROJECT_IDENTITY_COMPACT_TOKENS_MAX
+    ):
+        raise ValueError(
+            f"{ROLE_COMPACT_TOKENS_CONFIG_KEY} must be a whole number of tokens from "
+            f"{PROJECT_IDENTITY_COMPACT_TOKENS_MIN:,} to {PROJECT_IDENTITY_COMPACT_TOKENS_MAX:,}, "
+            "or null to clear it"
+        )
+    return config
 
 
 class UpdateProjectRequest(BaseModel):
@@ -6939,6 +6971,11 @@ class UpdateProjectRequest(BaseModel):
         elif "expected_main_session_id" in self.model_fields_set:
             raise ValueError("expected_main_session_id requires main_session_id")
         return self
+
+    @field_validator("config")
+    @classmethod
+    def _validate_config(cls, value: dict[str, Any] | None) -> dict[str, Any] | None:
+        return _checked_project_config(value)
 
     @field_validator("name")
     @classmethod

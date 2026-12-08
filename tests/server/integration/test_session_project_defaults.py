@@ -298,3 +298,20 @@ async def test_a_persona_session_prefers_its_identitys_model_and_effort(identity
     request = SimpleNamespace(app=SimpleNamespace(state=SimpleNamespace(host_registry=None)))
     payload = await project_session_payload(request, project, {"project_id": "p1", **identity})
     assert (payload["model_override"], payload["reasoning_effort"]) == expected
+
+
+def test_a_persona_made_the_router_keeps_its_harnesss_compaction_size():
+    from omnigent.entities import Project
+    from omnigent.entities.project import ProjectIdentity
+    from omnigent.server.role_session_settings import role_session_settings
+
+    config = {"role_compact_tokens": 200_000}
+    role = ProjectIdentity(
+        id="r1", project_id="p1", name="Planner", instructions="Plan.", created_at=0
+    )
+    project = Project(id="p1", name="P", user_id="alice", created_at=0, config=config)
+    assert role_session_settings(project, role).compact_tokens == 200_000
+    router = Project(
+        id="p1", name="P", user_id="alice", created_at=0, config=config, router_identity_id="r1"
+    )
+    assert role_session_settings(router, role).compact_tokens is None

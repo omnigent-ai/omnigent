@@ -14,6 +14,9 @@ if TYPE_CHECKING:
     from omnigent.entities import Project
     from omnigent.entities.project import ProjectIdentity
 
+# The project's default for its roles' compaction size, in its config; each role may override it.
+ROLE_COMPACT_TOKENS_CONFIG_KEY = "role_compact_tokens"
+
 
 @dataclass(frozen=True)
 class RoleSessionSettings:
@@ -43,6 +46,21 @@ def _config_text(config: dict[str, Any], *keys: str) -> str | None:
     return None
 
 
+def project_role_compact_tokens(config: dict[str, Any]) -> int | None:
+    """The project's default compaction size for its roles, when one is set and in range."""
+    from omnigent.entities.project import (
+        PROJECT_IDENTITY_COMPACT_TOKENS_MAX,
+        PROJECT_IDENTITY_COMPACT_TOKENS_MIN,
+    )
+
+    value = config.get(ROLE_COMPACT_TOKENS_CONFIG_KEY)
+    if isinstance(value, bool) or not isinstance(value, int):
+        return None
+    if not PROJECT_IDENTITY_COMPACT_TOKENS_MIN <= value <= PROJECT_IDENTITY_COMPACT_TOKENS_MAX:
+        return None
+    return value
+
+
 def role_own_settings(identity: ProjectIdentity) -> RoleSessionSettings:
     """What the role sets itself, without the project's defaults."""
     return RoleSessionSettings(
@@ -53,13 +71,20 @@ def role_own_settings(identity: ProjectIdentity) -> RoleSessionSettings:
 
 
 def role_session_settings(project: Project, identity: ProjectIdentity) -> RoleSessionSettings:
-    """What the role's sessions start with: its own settings, else the project's defaults."""
+    """What the role's sessions start with: its own settings, else the project's defaults.
+
+    A persona the owner made the project's router stands in for the Lead, so it keeps
+    its harness's own compaction size.
+    """
     own = role_own_settings(identity)
     config = project.config
+    is_router = identity.id == project.router_identity_id
     return RoleSessionSettings(
         model=own.model or _config_text(config, "model", "model_override"),
         effort=own.effort or _config_text(config, "effort", "reasoning_effort"),
-        compact_tokens=own.compact_tokens,
+        compact_tokens=None
+        if is_router
+        else own.compact_tokens or project_role_compact_tokens(config),
     )
 
 
