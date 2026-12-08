@@ -4857,8 +4857,8 @@ describe("Sidebar collapsed marker", () => {
 
 it("caps Shared display independently of Mine while revealing cached rows", async () => {
   isServerLocalMock.mockReturnValue(false);
-  const owned = Array.from({ length: 40 }, (_, i) => conv(`owned-${i}`, "agent"));
-  const shared = Array.from({ length: 70 }, (_, i) =>
+  const owned = Array.from({ length: 4 }, (_, i) => conv(`owned-${i}`, "agent"));
+  const shared = Array.from({ length: 7 }, (_, i) =>
     conv(`shared-${i}`, "agent", {
       owner: "other@example.com",
       permission_level: 1,
@@ -4868,20 +4868,30 @@ it("caps Shared display independently of Mine while revealing cached rows", asyn
   mockConversations([...owned, ...shared]);
   renderSidebar(true, "/", undefined, undefined, [], vi.fn(), {
     ...sidebarConfig,
-    sharedDisplayPageSize: 30,
+    sharedDisplayPageSize: 3,
   });
   selectSessionFilter("mine");
-  expect(screen.getByText("owned-39", { exact: true })).toBeInTheDocument();
+  expect(screen.getByText("owned-3", { exact: true })).toBeInTheDocument();
+  expect(
+    within(screen.getByTestId("sidebar-conversation-list")).getAllByText(/^owned-/),
+  ).toHaveLength(owned.length);
   showSharedTab();
-  expect(screen.getByText("shared-29", { exact: true })).toBeInTheDocument();
-  expect(screen.queryByText("shared-30", { exact: true })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Load more" }));
-  await waitFor(() => expect(screen.getByText("shared-59", { exact: true })).toBeInTheDocument());
-  expect(screen.queryByText("shared-60", { exact: true })).toBeNull();
+  expect(screen.getByText("shared-2", { exact: true })).toBeInTheDocument();
+  expect(screen.queryByText("shared-3", { exact: true })).toBeNull();
+  fireEvent.click(
+    within(screen.getByTestId("sidebar-conversation-list")).getByRole("button", {
+      name: "Load more",
+    }),
+  );
+  await waitFor(() => expect(screen.getByText("shared-5", { exact: true })).toBeInTheDocument());
+  expect(screen.queryByText("shared-6", { exact: true })).toBeNull();
   selectSessionFilter("mine");
-  expect(screen.getByText("owned-39", { exact: true })).toBeInTheDocument();
+  expect(screen.getByText("owned-3", { exact: true })).toBeInTheDocument();
+  expect(
+    within(screen.getByTestId("sidebar-conversation-list")).getAllByText(/^owned-/),
+  ).toHaveLength(owned.length);
   showSharedTab();
-  expect(screen.queryByText("shared-30", { exact: true })).toBeNull();
+  expect(screen.queryByText("shared-3", { exact: true })).toBeNull();
 });
 
 /** Render the sidebar with the sidebar_grouping_ui release flag on. */
