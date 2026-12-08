@@ -13,8 +13,8 @@ identity/share pages; edits remain in the existing dialogs.
   select Mandate. There is no Project tools tab. This key is independent of
   Summary's `section`. View and section links push normal browser history and
   preserve unrelated query parameters.
-  Header ticket search leaves Rules for Board, removes `tab`, and keeps the other
-  URL parameters, including an open ticket and chat.
+  Ticket search in the board controls row leaves Rules for Board, removes `tab`,
+  and keeps the other URL parameters, including an open ticket and chat.
 - `mounted-state`: Board and Summary stay mounted; Rules contents mount on the first
   Rules visit and then stay mounted. Desktop switches retain ticket/chat, unsent
   chat messages and ticket drafts, Summary window and board scroll. Phone ticket overlays

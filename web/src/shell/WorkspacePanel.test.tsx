@@ -99,6 +99,19 @@ vi.mock("./ContentSearchPanel", () => ({
     return <input data-testid="content-search-stub" ref={inputRef} />;
   },
 }));
+vi.mock("@/components/ChromeBrowserPane/ChromeBrowserPane", () => ({
+  ChromeBrowserPane: ({
+    conversationId,
+    readOnly,
+  }: {
+    conversationId: string;
+    readOnly: boolean;
+  }) => (
+    <div data-testid="chrome-browser-pane-stub" data-read-only={String(readOnly)}>
+      {conversationId}
+    </div>
+  ),
+}));
 vi.mock("@/components/BrowserPane/BrowserPane", () => ({
   BrowserPane: ({
     conversationId,
@@ -186,9 +199,11 @@ vi.mock("@/components/chat/SideChatPane", () => ({
   ),
 }));
 const canEditMock = vi.hoisted(() => vi.fn(() => true));
+const isSessionOwnerMock = vi.hoisted(() => vi.fn((): boolean | null => true));
 vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
   ...(await importOriginal<typeof UsePermissionsModule>()),
   useCanEdit: () => canEditMock(),
+  useIsSessionOwner: () => isSessionOwnerMock(),
 }));
 const isMobileMock = vi.hoisted(() => vi.fn(() => false));
 vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => isMobileMock() }));
@@ -214,6 +229,7 @@ afterEach(() => {
   isMobileMock.mockReturnValue(false);
   floatingPanesMock.mockReturnValue(false);
   canEditMock.mockReturnValue(true);
+  isSessionOwnerMock.mockReturnValue(true);
   Reflect.deleteProperty(window, "omnigentDesktop");
   useTerminalsMock.mockReturnValue({ terminals: [], isLoading: false, error: null });
   useCreateTerminalMock.mockReturnValue({
@@ -269,6 +285,8 @@ function renderWorkspace(
     showContentSearch?: boolean;
     showFilesPanel?: boolean;
     showBrowserTab?: boolean;
+    showChromeBrowser?: boolean;
+    chromeBrowserPending?: boolean;
     openTerminals?: string[];
     selectedTerminalKey?: string | null;
     maximized?: boolean;
@@ -345,6 +363,8 @@ function renderWorkspace(
           showContentSearch={overrides.showContentSearch}
           showGithubTab={overrides.showGithubTab ?? false}
           showBrowserTab={overrides.showBrowserTab ?? false}
+          showChromeBrowser={overrides.showChromeBrowser}
+          chromeBrowserPending={overrides.chromeBrowserPending}
           onReveal={onReveal}
           onHide={overrides.withHide === false ? undefined : onHide}
           changedCount={overrides.changedCount ?? 0}
@@ -1414,6 +1434,99 @@ describe('WorkspacePanel "+" new-tab menu', () => {
     // No declared terminals (default mock: data undefined) → nothing to open.
     renderWorkspace({ showBrowserTab: false });
     expect(screen.queryByRole("button", { name: "Open new" })).toBeNull();
+  });
+
+  it("leaves the Chrome browser out of the menu where the server doesn't offer it", async () => {
+    declaresShell();
+    renderWorkspace({});
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+    await screen.findByRole("menuitem", { name: /shell \(zsh\)/i });
+
+    expect(screen.queryByRole("menuitem", { name: "Chrome browser" })).toBeNull();
+  });
+
+  it("opens the Chrome browser as a tab from the menu", async () => {
+    const { onRightRailTabChange } = renderWorkspace({ showChromeBrowser: true });
+
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Chrome browser" }));
+
+    expect(onRightRailTabChange).toHaveBeenCalledWith("chrome-browser");
+    expect(await screen.findByRole("tab", { name: "Chrome browser" })).toBeInTheDocument();
+  });
+
+  it("closes the Chrome browser's restored tab", async () => {
+    writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true });
+    const { onRightRailTabChange } = renderWorkspace({
+      showChromeBrowser: true,
+      rightRailTab: "chrome-browser",
+    });
+
+    expect(screen.getByTestId("chrome-browser-pane-stub")).toHaveAttribute(
+      "data-read-only",
+      "false",
+    );
+
+    fireEvent.click(screen.getByRole("button", { name: "Close Chrome browser" }));
+
+    await waitFor(() =>
+      expect(screen.queryByRole("tab", { name: "Chrome browser" })).not.toBeInTheDocument(),
+    );
+    expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
+    expect(onRightRailTabChange).toHaveBeenCalledWith("files");
+  });
+
+  it("keeps the restored Chrome browser tab while the server's offer loads", async () => {
+    writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true });
+    const { onRightRailTabChange, rerender } = renderWorkspace({
+      showChromeBrowser: false,
+      chromeBrowserPending: true,
+      rightRailTab: "chrome-browser",
+    });
+
+    rerender({ showChromeBrowser: true, chromeBrowserPending: false });
+
+    expect(await screen.findByTestId("chrome-browser-pane-stub")).toBeInTheDocument();
+    expect(onRightRailTabChange).not.toHaveBeenCalled();
+  });
+
+  it("keeps an owner's restored Chrome browser tab while ownership loads", async () => {
+    isSessionOwnerMock.mockReturnValue(null);
+    writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true });
+    const { onRightRailTabChange, rerender } = renderWorkspace({
+      showChromeBrowser: true,
+      rightRailTab: "chrome-browser",
+    });
+    expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
+
+    isSessionOwnerMock.mockReturnValue(true);
+    rerender({});
+
+    expect(await screen.findByTestId("chrome-browser-pane-stub")).toBeInTheDocument();
+    expect(onRightRailTabChange).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    { viewer: "a reader", permissionLevel: 1, sessionOwner: false },
+    { viewer: "an admin without the owner grant", permissionLevel: 4, sessionOwner: false },
+    { viewer: "an admin whose ownership is loading", permissionLevel: 4, sessionOwner: null },
+    { viewer: "a viewer whose access is loading", permissionLevel: null, sessionOwner: null },
+  ])("offers $viewer no Chrome browser entry or tab", async ({ permissionLevel, sessionOwner }) => {
+    isSessionOwnerMock.mockReturnValue(sessionOwner);
+    declaresShell();
+    writeSessionWorkspaceState("conv_ws", { chromeBrowserOpen: true });
+    renderWorkspace({
+      showChromeBrowser: true,
+      rightRailTab: "chrome-browser",
+      permissionLevel,
+    });
+
+    expect(screen.queryByRole("tab", { name: "Chrome browser" })).toBeNull();
+    expect(screen.queryByTestId("chrome-browser-pane-stub")).toBeNull();
+    fireEvent.pointerDown(screen.getByRole("button", { name: "Open new" }), { button: 0 });
+    await screen.findByRole("menuitem", { name: /shell \(zsh\)/i });
+    expect(screen.queryByRole("menuitem", { name: "Chrome browser" })).toBeNull();
   });
 
   it("shows the Shell shortcut, and no Browser chord without the desktop menu's ⌘T", async () => {

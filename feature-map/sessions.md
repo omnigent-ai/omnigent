@@ -701,7 +701,9 @@ the header menu), and each place is a separate entry point.
   Shared boards remain accessible when personal session boards are disabled;
   the server still checks access to the selected project on every request.
   Select a ticket card to open `?ticket=<ticket-id>`, search tickets from the
-  header, or choose **New ticket**.
+  board controls row, or choose **New ticket**. The same row holds view navigation
+  and the **All tickets**, **Needs you**, **Needs input** and **Yours** filters;
+  **All tickets** clears the needs and Yours filters.
   In the ungrouped board, Editors can also choose **New ticket** from the empty
   first lane on desktop or a phone; Viewers do not see that lane action.
   When available, select the spend control marked **Beta** to open its seven-day
@@ -756,8 +758,9 @@ the header menu), and each place is a separate entry point.
   entered its end stages, and reopening clears that. Several end stages fold
   into one **Finished** strip that opens them together, cards in a cancelled
   stage are muted, and Editors change stages, end stages and their Done or
-  Cancelled outcomes from the project menu's **Edit stages**, which also sets
-  each stage's color and icon and, for the owner, the **Review stage**. The same
+  Cancelled outcomes from **Edit stages** at the right of the board controls row
+  or in the project menu. Both entry points also set each stage's color and icon
+  and, for the owner, the **Review stage**. The project
   menu's **Edit mandate** (owner and Managers) opens the project's mandate on
   **Write**, beside a rendered **Preview**, and **Save** stores it; a long
   mandate shows its size against the 32,000-byte limit. Everyone else who can

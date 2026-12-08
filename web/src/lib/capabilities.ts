@@ -87,6 +87,7 @@ export type FeatureKey =
   | "floating_composer"
   | "workspace_sidebar_v2"
   | "sidebar_saved_views"
+  | "chrome_browser"
   | "floating_panes"
   | "spaces"
   | "pull_requests_v2"
