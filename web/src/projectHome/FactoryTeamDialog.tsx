@@ -1061,8 +1061,8 @@ function IdentitySessionAction({
   const startNeedsAgent =
     start.error instanceof ApiError && start.error.code === "factory_role_agent_required";
   const needsAgent =
-    !live &&
-    (startNeedsAgent || identity.session_start?.error?.code === "factory_role_agent_required");
+    startNeedsAgent ||
+    (!live && identity.session_start?.error?.code === "factory_role_agent_required");
   const agentMessage =
     start.error instanceof ApiError && start.error.code === "factory_role_agent_required"
       ? start.error.message
@@ -1140,7 +1140,7 @@ function IdentitySessionAction({
             : `Connect a host to start the ${identity.name}`}
         </Button>
       )}
-      <InlineError error={startNeedsAgent ? null : start.error} />
+      <InlineError error={needsAgent && startNeedsAgent ? null : start.error} />
       <InlineError error={stop.error} />
       <Dialog open={connectOpen} onOpenChange={setConnectOpen}>
         <DialogContent className="sm:max-w-lg">

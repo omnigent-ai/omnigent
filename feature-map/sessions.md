@@ -182,7 +182,12 @@ the header menu), and each place is a separate entry point.
   `web/src/shell/NewProjectButton.test.tsx`).
 - `factory-project-home`: when the server advertises `factory_available` and
   the project has opted in, project home shows stage lanes and ticket search in
-  place of session Kanban. With beta availability, **Summary → KPIs** lets
+  place of session Kanban. In **Team**, **Connect a host to start the Lead**
+  opens host connection instructions, and **Choose an agent for the Lead**
+  opens the role's agent settings when its connected host has no eligible agent.
+  Failed replacements show the same guidance even while an archived session remains bound
+  (`web/src/projectHome/FactoryTeamDialog.test.tsx`).
+  With beta availability, **Summary → KPIs** lets
   Viewers read project values, server target results and daily values for the
   last 7 or 30 completed UTC days. Unavailable or unmeasured values stay distinct
   from zero; collection limits are shown and permission refusals hide cached

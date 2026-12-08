@@ -62,7 +62,6 @@ class FactoryRoleKeepalive:
     ) -> None:
         self.app, self.runtime, self.owner_scope = app, runtime, owner_scope
         self._wall_clock = time.time
-        self._host_cursors: OrderedDict[tuple[int, str, str], str] = OrderedDict()
         self._cursor: tuple[int, str] | None = None
         self._discover_next = False
         self._role_cursors: OrderedDict[tuple[int, str], str | None] = OrderedDict()
@@ -108,24 +107,6 @@ class FactoryRoleKeepalive:
                 self._trim(self._pending)
         self._wake()
 
-    def host_for_owner(self, owner_id: str, project_id: str) -> str | None:
-        """Continue the canonical owner walk without starting from a local tunnel list."""
-        key = (current_workspace_id(), owner_id, project_id)
-        with self._lock:
-            after = self._host_cursors.get(key)
-        selected = self.app.state.host_store.first_online_owned_host(owner_id, after=after)
-        with self._lock:
-            # A concurrent start or availability event may already have advanced/reset it.
-            if self._host_cursors.get(key) == after:
-                if selected.next_after is not None:
-                    self._host_cursors[key] = selected.next_after
-                    self._trim(self._host_cursors)
-                else:
-                    self._host_cursors.pop(key, None)
-        if selected.next_after is not None:
-            raise HostDiscoveryPending()
-        return selected.host.host_id if selected.host else None
-
     def owner_available(self, owner_id: str | None) -> None:
         """Queue a bounded owner-project walk, without borrowing a request's authority."""
         if not self.open():
@@ -133,10 +114,8 @@ class FactoryRoleKeepalive:
         workspace = current_workspace_id()
         if not self.runtime.authenticated and owner_id == RESERVED_USER_LOCAL:
             owner_id = None
+        self.runtime.role_host_discovery.reset_owner(owner_id or RESERVED_USER_LOCAL)
         with self._lock:
-            for key in list(self._host_cursors):
-                if key[:2] == (workspace, owner_id or RESERVED_USER_LOCAL):
-                    self._host_cursors.pop(key, None)
             self._owner_wakes[(workspace, owner_id)] = None
             self._trim(self._owner_wakes)
             for key, state in self._retry.items():
@@ -287,32 +266,9 @@ class FactoryRoleKeepalive:
             request = Request(
                 {"type": "http", "app": self.app, "headers": [], "method": "POST", "path": "/"}
             )
-            try:
-                host_id = await asyncio.to_thread(role_host_id, request, project, identity)
-            except HostDiscoveryPending:
-                self._role_cursors[key] = previous_role
-                return
-            if host_id is None:
-                sandbox = identity.session_overrides.get("host_id") or project.config.get(
-                    "host_id"
-                )
-                if sandbox != "__sandbox__" and project.config.get("host_type") != "managed":
-                    self._state((*key, identity.id)).error = {
-                        "code": "factory_role_agent_required",
-                        "message": f"Connect a host to start the {identity.name}",
-                    }
-                continue
-            # Background work cannot redirect a create to a different pod or create an unbound row.
-            if self.app.state.host_registry.get(host_id) is None:
-                continue
-            host = self.app.state.host_registry.get(host_id)
-            if (
-                host.owner not in (project.user_id, project.user_id or RESERVED_USER_LOCAL)
-                or host.registered_with_managed_token
-            ):
-                continue
             state_key = (*key, identity.id)
-            state = self._state(state_key)
+            with self._lock:
+                state = self._retry.get(state_key, _Retry())
             session = (
                 await asyncio.to_thread(store.get_conversation, identity.active_session_id)
                 if identity.active_session_id
@@ -351,6 +307,8 @@ class FactoryRoleKeepalive:
                 continue
             if session is not None and not live:
                 self.ended(session)
+            with self._lock:
+                state = self._retry.get(state_key, state)
             if session is not None and session.archived:
                 try:
                     archived_at = float(session.labels.get(ARCHIVED_AT_LABEL_KEY, ""))
@@ -361,18 +319,75 @@ class FactoryRoleKeepalive:
                     continue
             if self.runtime._monotonic() < state.not_before:
                 continue
-            attempts += 1
-            state.starting = True
             try:
-                with self.owner_scope(project.user_id):
-                    async with asyncio.timeout(START_SECONDS):
-                        if live and session is not None and session.id == crashed:
+                host_id = await asyncio.to_thread(role_host_id, request, project, identity)
+            except HostDiscoveryPending:
+                self._role_cursors[key] = previous_role
+                return
+            if host_id is None:
+                sandbox = identity.session_overrides.get("host_id") or project.config.get(
+                    "host_id"
+                )
+                if sandbox != "__sandbox__" and project.config.get("host_type") != "managed":
+                    self._state((*key, identity.id)).error = {
+                        "code": "factory_role_agent_required",
+                        "message": f"Connect a host to start the {identity.name}",
+                    }
+                continue
+            stored_host = (
+                await asyncio.to_thread(self.app.state.host_store.get_host, host_id)
+                if self.app.state.host_store is not None
+                else None
+            )
+            if (
+                stored_host is None
+                or stored_host.user_id != (project.user_id or RESERVED_USER_LOCAL)
+                or stored_host.sandbox_provider is not None
+                or (
+                    project.config.get("host_type") == "managed"
+                    and not identity.session_overrides.get("host_id")
+                )
+            ):
+                continue
+            start_deadline = asyncio.get_running_loop().time() + START_SECONDS
+            archived_crash = False
+            if live and session is not None and session.id == crashed:
+                attempts += 1
+                # Teardown follows the old binding, independently of replacement placement.
+                from omnigent.errors import WrongReplicaError
+
+                try:
+                    with self.owner_scope(project.user_id):
+                        async with asyncio.timeout_at(start_deadline):
                             archived = await self.app.state.session_archive(
                                 request, project.user_id, session.id, expected_runner=session
                             )
-                            if not archived:
-                                self._crashed.pop(state_key, None)
-                                continue
+                    if not archived:
+                        self._crashed.pop(state_key, None)
+                        continue
+                    archived_crash = True
+                except WrongReplicaError:
+                    continue
+                except Exception:
+                    self._failure(state)
+                    _logger.warning("Could not archive crashed Factory role", exc_info=True)
+                    continue
+            # Background work cannot redirect a create to a different pod or create an unbound row.
+            if self.app.state.host_registry.get(host_id) is None:
+                continue
+            host = self.app.state.host_registry.get(host_id)
+            if (
+                host.owner not in (project.user_id, project.user_id or RESERVED_USER_LOCAL)
+                or host.registered_with_managed_token
+            ):
+                continue
+            state = self._state(state_key)
+            if not archived_crash:
+                attempts += 1
+            state.starting = True
+            try:
+                with self.owner_scope(project.user_id):
+                    async with asyncio.timeout_at(start_deadline):
                         await start_identity_session(
                             request,
                             self.runtime,

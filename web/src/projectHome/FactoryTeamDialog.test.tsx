@@ -1400,13 +1400,44 @@ describe("the Factory Team", () => {
     expect(within(dialog).getByRole("textbox", { name: "Charter" })).toHaveValue("Keep this draft");
   });
 
-  it("starts a role's session through its start route, with no body, and opens it", async () => {
-    let waiting = true;
-    const recorded = serve({
-      owned: true,
-      override: (method, path) =>
-        waiting && method === "POST" && path === `${PROJECT}/identities/${DESIGNER_ID}/session`
-          ? [
+  it.each([null, LIVE_SESSION])(
+    "starts a role's session through its start route, with no body, and opens it (retained binding: %s)",
+    async (binding) => {
+      let waiting = true;
+      let unavailable = false;
+      const recorded = serve({
+        owned: true,
+        identities: [
+          LEAD,
+          {
+            ...DESIGNER,
+            active_session_id: binding,
+            session_start: {
+              state: "waiting",
+              error: {
+                code: "factory_role_agent_required",
+                message: "Connect a host to start the Designer",
+              },
+            },
+          },
+        ],
+        override: (method, path) => {
+          if (
+            unavailable &&
+            method === "POST" &&
+            path === `${PROJECT}/identities/${DESIGNER_ID}/session`
+          ) {
+            return [
+              503,
+              { error: { code: "runner_unavailable", message: "Temporary server failure" } },
+            ];
+          }
+          if (
+            waiting &&
+            method === "POST" &&
+            path === `${PROJECT}/identities/${DESIGNER_ID}/session`
+          ) {
+            return [
               400,
               {
                 error: {
@@ -1414,33 +1445,40 @@ describe("the Factory Team", () => {
                   message: "Connect a host to start the Designer",
                 },
               },
-            ]
-          : undefined,
-    });
-    renderHome();
-    const dialog = await openTeam();
-    pick(dialog, "Designer");
-    fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
-
-    fireEvent.click(
-      await within(dialog).findByRole("button", {
-        name: "Connect a host to start the Designer",
-      }),
-    );
-    const connect = await screen.findByRole("dialog", { name: "Connect a host" });
-    expect(within(connect).getByText(/omni host --server/)).toBeVisible();
-    fireEvent.click(within(connect).getByRole("button", { name: "Close" }));
-    waiting = false;
-    fireEvent.click(within(dialog).getByRole("button", { name: "Start session" }));
-
-    await waitFor(() =>
-      expect(screen.getByTestId("location")).toHaveTextContent(`/c/${NEW_SESSION}`),
-    );
-    expect(writes(recorded)).toEqual([
-      { method: "POST", path: `${PROJECT}/identities/${DESIGNER_ID}/session`, body: undefined },
-      { method: "POST", path: `${PROJECT}/identities/${DESIGNER_ID}/session`, body: undefined },
-    ]);
-  });
+            ];
+          }
+          return undefined;
+        },
+      });
+      renderHome();
+      const dialog = await openTeam();
+      pick(dialog, "Designer");
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: binding ? "Open session" : "Start session" }),
+      );
+      expect(
+        await within(dialog).findByRole("button", { name: "Connect a host to start the Designer" }),
+      ).toBeInTheDocument();
+      waiting = false;
+      unavailable = true;
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: binding ? "Open session" : "Start session" }),
+      );
+      expect(await within(dialog).findByText("Temporary server failure")).toBeVisible();
+      unavailable = false;
+      fireEvent.click(
+        within(dialog).getByRole("button", { name: binding ? "Open session" : "Start session" }),
+      );
+      await waitFor(() =>
+        expect(screen.getByTestId("location")).toHaveTextContent(`/c/${NEW_SESSION}`),
+      );
+      expect(writes(recorded)).toEqual([
+        { method: "POST", path: `${PROJECT}/identities/${DESIGNER_ID}/session`, body: undefined },
+        { method: "POST", path: `${PROJECT}/identities/${DESIGNER_ID}/session`, body: undefined },
+        { method: "POST", path: `${PROJECT}/identities/${DESIGNER_ID}/session`, body: undefined },
+      ]);
+    },
+  );
 
   it("opens the Lead's live session instead of starting another", async () => {
     const recorded = serve({

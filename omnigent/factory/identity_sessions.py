@@ -200,10 +200,9 @@ def role_host_id(request: Request, project: Any, identity: ProjectIdentity) -> s
     store = request.app.state.host_store
     if store is None:
         return None
-    keeper = request.app.state.factory.role_keepalive
-    if keeper is not None:
-        return keeper.host_for_owner(project.user_id or RESERVED_USER_LOCAL, project.id)
-    selected = store.first_online_owned_host(project.user_id or RESERVED_USER_LOCAL)
+    selected = request.app.state.factory.role_host_discovery.select(
+        store, project.user_id or RESERVED_USER_LOCAL, project.id
+    )
     if selected.next_after is not None:
         raise HostDiscoveryPending()
     return selected.host.host_id if selected.host else None
@@ -380,6 +379,45 @@ async def _start_identity_session(
         return identity
 
     snapshot = await asyncio.to_thread(check_existing_start)
+
+    def join_live(identity: ProjectIdentity) -> RoleSessionReply | None:
+        factory.check_identity_start(
+            project,
+            identity,
+            source_session_id=caller.source_session_id,
+            from_agent=caller.source_session_id is not None,
+        )
+        session = (
+            factory._sessions.get_conversation(identity.active_session_id)
+            if factory._sessions is not None and identity.active_session_id
+            else None
+        )
+        if (
+            session is not None
+            and not session.archived
+            and not is_session_closed(session.labels, session.title)
+            and session.project_id == project.id
+            and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity.id
+            and not unplaced_native_role_session(factory, session)
+        ):
+            return RoleSessionReply(session_id=session.id, joined=True)
+        return None
+
+    joined = (
+        await asyncio.to_thread(
+            factory.identities.prepare_session_start, project.id, identity_id, join_live
+        )
+        if snapshot.active_session_id
+        else None
+    )
+    if joined is not None:
+        ready = await _ready_role_session(factory, project.id, snapshot.id, joined)
+        return {
+            "object": "project.identity.session",
+            "identity_id": api_identity_id(snapshot.id),
+            "session_id": ready.session_id,
+            "created": False,
+        }
 
     saved_host = snapshot.session_overrides.get("host_id") or project.config.get("host_id")
     host_id = (
