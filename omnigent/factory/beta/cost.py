@@ -137,6 +137,7 @@ class CostBuffer:
         self._last_log = float("-inf")
         self._automatic = start
         self._thread: threading.Thread | None = None
+        self._revision = 0
 
     def add(self, event: "SessionCostDelta") -> None:
         """Add a priced turn's cost to its total. The caller has already passed the gate."""
@@ -171,11 +172,28 @@ class CostBuffer:
                 if not held:
                     self._held += 1
                 self._totals[total] = self._totals.get(total, 0) + micros
-                if (
-                    self._automatic
-                    and self._thread is None
-                    and self._workspace_enabled(total.workspace)
-                ):
+                self._revision += 1
+        if accepted:
+            self._start_timer(total.workspace)
+        else:
+            self._drop(1)
+
+    def _start_timer(self, workspace: int) -> None:
+        while True:
+            with self._lock:
+                if not self._automatic or self._closed or self._thread is not None:
+                    return
+                revision = self._revision
+                workspaces = {total.workspace for total in (*self._totals, *self._in_flight)}
+            if workspace not in workspaces:
+                return
+            enabled = self._workspace_enabled(workspace)
+            with self._lock:
+                if self._closed or self._thread is not None:
+                    return
+                if revision != self._revision:
+                    continue
+                if enabled:
                     thread = threading.Thread(target=self._run, name="factory-cost", daemon=True)
                     self._thread = thread
                     try:
@@ -183,8 +201,7 @@ class CostBuffer:
                     except Exception:
                         self._thread = None
                         raise
-        if not accepted:
-            self._drop(1)
+                return
 
     def flush(self) -> int:
         """Write every buffered total, and return how many were written.
@@ -196,6 +213,7 @@ class CostBuffer:
             with self._lock:
                 taken, self._totals = self._totals, {}
                 self._in_flight = taken
+                self._revision += 1
                 final = self._closed
             groups: dict[tuple[int, str], list[_Total]] = {}
             for total in taken:
@@ -248,6 +266,7 @@ class CostBuffer:
                     lost += 1
             self._in_flight = {}
             self._held = len(self._totals)
+            self._revision += 1
         if lost:
             self._drop(lost)
 
@@ -310,15 +329,23 @@ class CostBuffer:
             return False
 
     def _park_if_idle(self) -> bool:
-        with self._lock:
-            workspaces = {total.workspace for total in (*self._totals, *self._in_flight)}
-            if not self._closed and any(
+        while True:
+            with self._lock:
+                closed = self._closed
+                revision = self._revision
+                workspaces = {total.workspace for total in (*self._totals, *self._in_flight)}
+            enabled = not closed and any(
                 self._workspace_enabled(workspace) for workspace in workspaces
-            ):
-                return False
-            # Clear ownership under the add lock so a concurrent accepted cost can restart it.
-            self._thread = None
-            return True
+            )
+            with self._lock:
+                if not self._closed:
+                    if enabled:
+                        return False
+                    if revision != self._revision:
+                        continue
+                # A slow gate must not park over a record accepted during its read.
+                self._thread = None
+                return True
 
     def _run(self) -> None:
         thread = threading.current_thread()

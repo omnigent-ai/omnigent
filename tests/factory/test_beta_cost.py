@@ -189,8 +189,11 @@ def test_cost_timer_parks_without_losing_totals_and_restarts(
             buffer._flush_lock.release()
 
 
-def test_cost_timer_park_racing_a_different_workspace_record(timer_runtime: Any) -> None:
-    # A record blocked behind a parking timer must restart it in its own workspace scope.
+@pytest.mark.parametrize("slow_gate", [False, True], ids=["record-race", "slow-gate"])
+def test_cost_timer_park_racing_a_different_workspace_record(
+    timer_runtime: Any, slow_gate: bool
+) -> None:
+    # A slow gate must neither block another workspace's record nor lose its timer restart.
     import threading
 
     from omnigent.db.db_models import workspace_scope
@@ -213,6 +216,9 @@ def test_cost_timer_park_racing_a_different_workspace_record(timer_runtime: Any)
 
     recorder = threading.Thread(target=record)
     recorder.start()
+    if slow_gate:
+        recorder.join(1)
+        assert not recorder.is_alive()
     pause.clear()
     release.set()
     recorder.join(2)
