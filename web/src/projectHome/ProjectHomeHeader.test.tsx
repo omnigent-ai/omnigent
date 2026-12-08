@@ -116,6 +116,7 @@ vi.mock("./ProjectMandateDialog", () => ({
   useProjectMandate: () => ({ data: { mandate_proposals: mocks.mandateProposals } }),
   canEditMandate: () => true,
   canEditStages: () => true,
+  useProjectRulesEditing: () => ({ factoryProjectId: null, mandate: true, stages: true }),
   ProjectMandateDialog: ({ projectName }: { projectName: string }) => (
     <Dialog open>
       <DialogContent aria-describedby={undefined}>

@@ -24,10 +24,13 @@ import {
   type Project,
 } from "@/lib/projectsApi";
 import { projectQueryKey } from "@/lib/projectQueryKey";
+import { factoryKeys, updateMandate } from "@/lib/factoryApi";
+import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { TextLineDiff } from "./TextLineDiff";
 import { TicketError } from "./TicketControls";
+import { useFactoryProject } from "./useFactoryProject";
 import { useTicketProject } from "./useProjectTickets";
 
 const encoder = new TextEncoder();
@@ -71,6 +74,27 @@ export function canEditMandate(project: Project | undefined, viewerId: string | 
 /** Stages follow the mandate's rule: the owner and product approvers change them. */
 export const canEditStages = canEditMandate;
 
+/**
+ * Who changes the project's mandate and stages. Where Factory runs the project, its levels
+ * decide: the owner and Managers edit the mandate, Editors and up the stages. Elsewhere the
+ * owner and product approvers change both.
+ *
+ * :returns: ``factoryProjectId``, set when Factory keeps them, with each permission.
+ */
+export function useProjectRulesEditing(projectName: string, project: Project | undefined) {
+  const viewerId = useViewerId();
+  const factory = useFactoryProject(projectName);
+  if (factory.projectId === null) {
+    const editable = canEditMandate(project, viewerId);
+    return { factoryProjectId: null, mandate: editable, stages: editable };
+  }
+  return {
+    factoryProjectId: factory.projectId,
+    mandate: factory.owner || (factory.permissionLevel ?? 0) >= LEVEL_MANAGE,
+    stages: factory.canEdit,
+  };
+}
+
 /** The project's mandate and pending proposals; agents' proposals refresh it live. */
 export function useProjectMandate(projectId: string | null, enabled = true) {
   return useQuery<Project>({
@@ -106,6 +130,8 @@ export function ProjectMandateDialog({
 }) {
   const { projectId, projects, ensure } = useTicketProject(projectName);
   const query = useProjectMandate(projectId);
+  const rules = useProjectRulesEditing(projectName, query.data);
+  const factoryProjectId = rules.factoryProjectId;
   // The text the draft started from, to tell unsaved edits apart from server changes.
   const [loaded, setLoaded] = useState<string | null>(null);
   const [draft, setDraft] = useState<string | null>(null);
@@ -125,6 +151,12 @@ export function ProjectMandateDialog({
   const remember = (project: Project) => client.setQueryData(projectQueryKey(project.id), project);
   const save = useMutation({
     mutationFn: async (mandate: string) => {
+      if (factoryProjectId !== null) {
+        // Factory keeps this project's mandate; the project then reads it back.
+        await updateMandate(factoryProjectId, mandate);
+        void client.invalidateQueries({ queryKey: factoryKeys.settings(factoryProjectId) });
+        return getProject(factoryProjectId);
+      }
       const id = projectId ?? (await ensure.mutateAsync());
       return updateProjectMandate(id, mandate);
     },
@@ -153,9 +185,9 @@ export function ProjectMandateDialog({
       setDraft(next);
     },
   });
-  const proposals = query.data?.mandate_proposals ?? [];
-  const viewerId = useViewerId();
-  const readOnly = !canEditMandate(query.data, viewerId);
+  // Agents' proposals change the board's own mandate, which a Factory project doesn't use.
+  const proposals = factoryProjectId === null ? (query.data?.mandate_proposals ?? []) : [];
+  const readOnly = !rules.mandate;
   const busy = save.isPending || resolve.isPending;
   const bytes = draft === null ? 0 : mandateBytes(draft);
   const tooLarge = bytes > PROJECT_MANDATE_MAX_BYTES;
@@ -180,7 +212,9 @@ export function ProjectMandateDialog({
           <DialogDescription>
             {readOnly && (
               <span className="mb-1 block font-medium" data-testid="project-mandate-read-only">
-                Only the project owner or a product approver can change the Mandate.{" "}
+                {factoryProjectId === null
+                  ? "Only the project owner or a product approver can change the Mandate."
+                  : "Only the project owner or a Manager can change the Mandate."}{" "}
               </span>
             )}
             Bounds every agent in <span className="font-medium">{projectName}</span> follows,

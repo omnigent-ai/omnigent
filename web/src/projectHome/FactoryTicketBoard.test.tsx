@@ -558,6 +558,14 @@ describe("Factory project home gate", () => {
     },
   );
 
+  it("shows a Factory project on the project board where the server has one", async () => {
+    serve({ owned: true, level: LEVEL_MANAGE });
+    renderHome(true, undefined, { info: { project_tickets: true } });
+    expect(await screen.findByTestId("project-main-section")).toBeInTheDocument();
+    expect(screen.queryByTestId("factory-ticket-board")).toBeNull();
+    expect(screen.queryByRole("region", { name: "Board controls" })).toBeNull();
+  });
+
   it("keeps the sessions board and makes no Factory request while the flag is off", async () => {
     const recorded = serve({ owned: true, level: LEVEL_MANAGE });
     renderHome(false);

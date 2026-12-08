@@ -2,6 +2,7 @@ import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-li
 import userEvent from "@testing-library/user-event";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import * as factoryApi from "@/lib/factoryApi";
 import * as api from "@/lib/projectsApi";
 import { ProjectMandateDialog } from "./ProjectMandateDialog";
 
@@ -21,6 +22,28 @@ vi.mock("@/lib/projectsApi", async (importOriginal) => ({
   updateProjectMandate: vi.fn(),
   acceptMandateProposal: vi.fn(),
   dismissMandateProposal: vi.fn(),
+}));
+
+// The caller's Factory access; no project ID where Factory doesn't run the project.
+const factory = vi.hoisted(() => ({
+  projectId: null as string | null,
+  level: null as number | null,
+}));
+vi.mock("./useFactoryProject", () => ({
+  useFactoryProject: () => ({
+    projectId: factory.projectId,
+    owner: false,
+    permissionLevel: factory.level,
+    canEdit: (factory.level ?? 0) >= 2,
+    canCreateSession: true,
+    pending: false,
+    error: null,
+    retry: () => undefined,
+  }),
+}));
+vi.mock("@/lib/factoryApi", async (importOriginal) => ({
+  ...(await importOriginal<typeof factoryApi>()),
+  updateMandate: vi.fn(),
 }));
 
 const PROPOSAL = { id: "proposal", text: "Attach a video to every change.", created_at: 1 };
@@ -48,6 +71,8 @@ async function openEditor() {
 
 beforeEach(() => {
   vi.resetAllMocks();
+  factory.projectId = null;
+  factory.level = null;
   projects.data = [{ id: "project", name: "Shipping" }];
   projects.isLoading = false;
   projects.error = null;
@@ -349,5 +374,33 @@ describe("Project mandate for a shared member", () => {
     renderDialog();
     expect(await screen.findByText("No mandate yet.")).toBeTruthy();
     expect(screen.queryByLabelText("Project mandate")).toBeNull();
+  });
+
+  it("saves a Factory project's mandate through Factory, for its Managers only", async () => {
+    factory.projectId = "project";
+    factory.level = 3;
+    vi.mocked(api.getProject).mockResolvedValue({
+      id: "project",
+      name: "Shipping",
+      mandate: "Only edit docs/.",
+      mandate_proposals: [PROPOSAL],
+    });
+    renderDialog();
+    const input = await openEditor();
+    // Agents' proposals change the board's own mandate, which a Factory project doesn't use.
+    expect(screen.queryByTestId("project-mandate-proposals")).toBeNull();
+    fireEvent.change(input, { target: { value: "Ship small." } });
+    await userEvent.click(screen.getByTestId("project-mandate-save"));
+    await waitFor(() =>
+      expect(factoryApi.updateMandate).toHaveBeenCalledWith("project", "Ship small."),
+    );
+    expect(api.updateProjectMandate).not.toHaveBeenCalled();
+    cleanup();
+
+    factory.level = 2;
+    renderDialog();
+    expect(await screen.findByTestId("project-mandate-read-only")).toHaveTextContent(
+      "Only the project owner or a Manager can change the Mandate.",
+    );
   });
 });

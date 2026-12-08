@@ -7,7 +7,6 @@ import { type MouseEvent, type ReactNode, useState } from "react";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
 import { Button } from "@/components/ui/button";
 import { Spinner } from "@/components/ui/spinner";
-import { useViewerId } from "@/hooks/useViewerId";
 import { isCancelledStage, type TicketStage } from "@/lib/projectTicketsApi";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { cn } from "@/lib/utils";
@@ -20,12 +19,14 @@ import {
 } from "@/shell/ProjectSharing";
 import { ProjectTransferSection } from "@/shell/ProjectTransfer";
 import {
-  canEditMandate,
-  canEditStages,
   ProjectMandateDialog,
   useProjectMandate,
+  useProjectRulesEditing,
 } from "./ProjectMandateDialog";
 import { ProjectTicketStagesDialog } from "./ProjectTicketStagesDialog";
+import { FactoryShareDialog } from "./FactoryShareDialog";
+import { canManageShares } from "@/lib/factoryApi";
+import { useFactoryProject } from "./useFactoryProject";
 import { TicketLoadError } from "./TicketControls";
 import { TicketMarkdown } from "./ticketImages";
 import { useProjectIdentities } from "./useProjectIdentities";
@@ -154,9 +155,9 @@ function RulesNav({ sections }: { sections: SectionKey[] }) {
 
 function MandateRules({ projectName, projectId }: { projectName: string; projectId: string }) {
   const project = useProjectMandate(projectId);
-  const viewerId = useViewerId();
   const [open, setOpen] = useState(false);
-  const canEdit = canEditMandate(project.data, viewerId);
+  const rules = useProjectRulesEditing(projectName, project.data);
+  const canEdit = rules.mandate;
   const mandate = (project.data?.mandate ?? "").trim();
   const pending = project.data?.mandate_proposals?.length ?? 0;
   return (
@@ -180,7 +181,9 @@ function MandateRules({ projectName, projectId }: { projectName: string; project
         Bounds every agent in the project follows, including the Lead and its workers.{" "}
         {canEdit
           ? "You can change it."
-          : "Only the owner or a product approver can change it; agents can only propose changes."}
+          : rules.factoryProjectId !== null
+            ? "Only the owner or a Manager can change it."
+            : "Only the owner or a product approver can change it; agents can only propose changes."}
       </p>
       {pending > 0 &&
         (canEdit ? (
@@ -232,8 +235,8 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
   const stages = useTicketStages(projectId);
   const project = useProjectMandate(projectId);
   const identities = useProjectIdentities(projectId);
-  const viewerId = useViewerId();
-  const canEdit = canEditStages(project.data, viewerId);
+  const rules = useProjectRulesEditing(projectName, project.data);
+  const canEdit = rules.stages;
   const [open, setOpen] = useState(false);
   const reviewStageId = stages.data?.review_stage_id;
   // Older servers don't report a review stage, so only a known gap warns.
@@ -263,7 +266,10 @@ function StageRules({ projectName, projectId }: { projectName: string; projectId
       <p className="text-sm text-muted-foreground">
         The board's columns, in order. Tickets start in the first, and moving one into an end stage
         finishes it; only Done ones count as delivered. Agents follow each stage's instructions.
-        {!canEdit && " Only the owner or a product approver can change them."}
+        {!canEdit &&
+          (rules.factoryProjectId !== null
+            ? " Only the owner, a Manager or an Editor can change them."
+            : " Only the owner or a product approver can change them.")}
       </p>
       {reviewerUnreachable && (
         <Alert data-testid="project-rules-review-warning">
@@ -450,13 +456,51 @@ export function ProjectRules({ projectName }: { projectName: string }) {
           {stagesEnabled && <StageRules projectName={projectName} projectId={projectId} />}
           <ApprovalRules projectId={projectId} />
           <RulesSection title="People" section="people" testId="project-rules-people">
-            <ProjectSharingSection projectId={projectId} />
+            <ProjectPeopleSharing projectName={projectName} projectId={projectId} />
             <ProjectTransferSection projectId={projectId} />
             <ProjectBoardReadersSection projectId={projectId} />
           </RulesSection>
           <AdvancedRules projectName={projectName} projectId={projectId} />
         </div>
       </div>
+    </div>
+  );
+}
+
+/**
+ * Who the project is shared with. Where Factory runs the project its Viewer, Editor and
+ * Manager levels apply, so Factory's own sharing edits them; elsewhere the board's does.
+ */
+function ProjectPeopleSharing({
+  projectName,
+  projectId,
+}: {
+  projectName: string;
+  projectId: string;
+}) {
+  const factory = useFactoryProject(projectName);
+  const [open, setOpen] = useState(false);
+  if (factory.projectId === null) return <ProjectSharingSection projectId={projectId} />;
+  const manages = factory.permissionLevel !== null && canManageShares(factory.permissionLevel);
+  return (
+    <div className="space-y-2" data-testid="project-rules-factory-sharing">
+      <p className="text-sm text-muted-foreground">
+        Factory shares this project at Viewer, Editor or Manager level.
+        {manages ? "" : " Only the owner or a Manager changes who it's shared with."}
+      </p>
+      {manages && (
+        <Button variant="outline" size="sm" onClick={() => setOpen(true)}>
+          Share
+        </Button>
+      )}
+      {open && manages && (
+        <FactoryShareDialog
+          projectId={factory.projectId}
+          projectName={projectName}
+          owner={factory.owner}
+          onClose={() => setOpen(false)}
+        />
+      )}
     </div>
   );
 }

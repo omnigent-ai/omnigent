@@ -43,23 +43,42 @@ import {
   type TicketStages,
 } from "@/lib/projectTicketsApi";
 import { cn } from "@/lib/utils";
+import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { TicketError } from "./TicketControls";
 import { TicketStageAppearancePicker, TicketStageIcon } from "./TicketStageAppearance";
+import { useFactoryProject } from "./useFactoryProject";
 import { useTicketProject, useTicketStages } from "./useProjectTickets";
 
 const stageToken = customAlphabet("abcdefghijklmnopqrstuvwxyz0123456789", 12);
 const NO_MOVE_DESTINATION = "__none__";
 const AUTOMATIC_REVIEW_STAGE = "__automatic__";
 
-export function ProjectTicketStagesDialog({
-  projectName,
-  onClose,
-  onCloseAutoFocus,
-}: {
+interface StagesDialogProps {
   projectName: string;
   onClose: () => void;
   onCloseAutoFocus?: ComponentProps<typeof DialogContent>["onCloseAutoFocus"];
-}) {
+}
+
+/** Edits the board's stages; Factory's own editor and rules where Factory runs the project. */
+export function ProjectTicketStagesDialog(props: StagesDialogProps) {
+  const factory = useFactoryProject(props.projectName);
+  const client = useQueryClient();
+  if (factory.projectId === null) return <BoardStagesDialog {...props} />;
+  const factoryProjectId = factory.projectId;
+  return (
+    <FactoryStagesDialog
+      projectId={factoryProjectId}
+      owner={factory.owner}
+      onClose={() => {
+        // The board reads the same stages and may have had tickets moved.
+        void client.invalidateQueries({ queryKey: ["project-tickets", factoryProjectId] });
+        props.onClose();
+      }}
+    />
+  );
+}
+
+function BoardStagesDialog({ projectName, onClose, onCloseAutoFocus }: StagesDialogProps) {
   const { projectId, projects, ensure } = useTicketProject(projectName);
   const query = useTicketStages(projectId, true);
   const [loaded, setLoaded] = useState<TicketStages | null>(null);

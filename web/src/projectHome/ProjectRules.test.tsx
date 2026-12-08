@@ -18,6 +18,8 @@ const mocks = vi.hoisted(() => ({
     { id: string; name: string; instructions: string; is_complete: boolean }[] | undefined,
   reviewStageId: undefined as string | null | undefined,
   identities: [] as { name: string }[],
+  // The caller's Factory access, or null where Factory doesn't run the project.
+  factory: null as { owner: boolean; level: number } | null,
 }));
 
 vi.mock("@/hooks/useViewerId", () => ({ useViewerId: () => mocks.viewer }));
@@ -32,6 +34,21 @@ vi.mock("./useProjectTickets", () => ({
       review_stage_id: mocks.reviewStageId,
     },
   }),
+}));
+vi.mock("./useFactoryProject", () => ({
+  useFactoryProject: () => ({
+    projectId: mocks.factory === null ? null : "project",
+    owner: mocks.factory?.owner ?? false,
+    permissionLevel: mocks.factory?.level ?? null,
+    canEdit: (mocks.factory?.level ?? 0) >= 2,
+    canCreateSession: true,
+    pending: false,
+    error: null,
+    retry: () => undefined,
+  }),
+}));
+vi.mock("./FactoryShareDialog", () => ({
+  FactoryShareDialog: () => <div role="dialog">Factory sharing</div>,
 }));
 vi.mock("./useProjectIdentities", () => ({
   useProjectIdentities: () => ({ data: mocks.identities }),
@@ -73,6 +90,7 @@ beforeEach(() => {
   mocks.stages = undefined;
   mocks.reviewStageId = undefined;
   mocks.identities = [];
+  mocks.factory = null;
   mocks.project = {
     id: "project",
     name: "Payments",
@@ -235,5 +253,32 @@ describe("ProjectRules", () => {
     mocks.project = { ...mocks.project!, config: { product_approvers: [mocks.viewer!] } };
     renderRules();
     expect(screen.getByTestId("project-rules-stages-edit")).toBeTruthy();
+  });
+
+  it.each([
+    { name: "Manager", level: 3, mandate: true, stages: true },
+    { name: "Editor", level: 2, mandate: false, stages: true },
+    { name: "Viewer", level: 1, mandate: false, stages: false },
+  ])("applies Factory's levels for a Factory project's $name", ({ level, mandate, stages }) => {
+    // A product approver gets no say where Factory runs the project.
+    mocks.project = { ...mocks.project!, config: { product_approvers: [mocks.viewer!] } };
+    mocks.factory = { owner: false, level };
+    renderRules();
+    expect(screen.getByTestId("project-rules-mandate-open")).toHaveTextContent(
+      mandate ? "Edit mandate" : "View",
+    );
+    if (!mandate)
+      expect(screen.getByTestId("project-rules-mandate")).toHaveTextContent(
+        "Only the owner or a Manager can change it.",
+      );
+    expect(screen.queryByTestId("project-rules-stages-edit") !== null).toBe(stages);
+    // Factory shares at its own levels, so its sharing stands in for the board's.
+    expect(screen.queryByTestId("sharing-section")).toBeNull();
+    const sharing = screen.getByTestId("project-rules-factory-sharing");
+    const share = within(sharing).queryByRole("button", { name: "Share" });
+    expect(share !== null).toBe(level >= 3);
+    if (share === null) return;
+    fireEvent.click(share);
+    expect(screen.getByRole("dialog")).toHaveTextContent("Factory sharing");
   });
 });

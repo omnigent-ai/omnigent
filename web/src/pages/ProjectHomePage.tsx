@@ -239,8 +239,8 @@ function ProjectNameChooser({
 }
 
 /**
- * A Factory project shows its ticket board, as main has it; every other project shows the
- * feature's project home.
+ * Every project shows the project home and its board, Factory projects included. A server
+ * without that board shows a Factory project's ticket board as main has it.
  */
 function ProjectHomeBoard({
   orchestrator,
@@ -253,6 +253,7 @@ function ProjectHomeBoard({
 }) {
   const isMobile = useIsMobileViewport();
   const factory = useFactoryProject(projectName);
+  const projectBoard = useProjectTicketsEnabled();
   const composerOpen =
     useProjectComposerStore((state) => state.open) && !isMobile && factory.canCreateSession;
   const setComposerOpen = useProjectComposerStore((state) => state.setOpen);
@@ -295,8 +296,10 @@ function ProjectHomeBoard({
   const featureBoard = (
     <ProjectHomeContent orchestrator={orchestrator} projectName={projectName} linkRef={linkRef} />
   );
-  // Pending and failed lookups also stay on main's gate, which shows a spinner or an error.
-  const factoryOn = factory.pending || factory.error !== null || factory.projectId !== null;
+  // Without the project board, pending and failed lookups stay on main's gate, which shows
+  // a spinner or an error.
+  const factoryOn =
+    !projectBoard && (factory.pending || factory.error !== null || factory.projectId !== null);
   if (!factoryOn) return featureBoard;
 
   return (

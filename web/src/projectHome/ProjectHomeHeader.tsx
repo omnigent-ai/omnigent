@@ -33,7 +33,6 @@ import { useProjectConfig, useProjects } from "@/hooks/useConversations";
 import { useProjectIdForName } from "@/projectHome/projectRoute";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useIsPhoneViewport } from "@/hooks/useIsPhoneViewport";
-import { useViewerId } from "@/hooks/useViewerId";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { canManageShares } from "@/lib/factoryApi";
 import { useNavigate, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
@@ -53,10 +52,9 @@ import { ProjectBoardActions, ProjectViewTools } from "./ProjectBoardActions";
 import { ProjectDescriptionDialog } from "./ProjectDescriptionDialog";
 import { PROJECT_PANELS, PROJECT_TOOL_PARAM } from "./ProjectSidebar";
 import {
-  canEditMandate,
-  canEditStages,
   ProjectMandateDialog,
   useProjectMandate,
+  useProjectRulesEditing,
 } from "./ProjectMandateDialog";
 import { ProjectTicketStagesDialog } from "./ProjectTicketStagesDialog";
 
@@ -136,11 +134,14 @@ function useProjectHomeConfig(projectName: string) {
   return { projectId, config, projectsLoading, projectsError };
 }
 
-/** Whether the header shows the Factory board: Factory is on, or capabilities are loading. */
+/**
+ * Whether the header shows the Factory board: Factory is on and this server has no project
+ * board to show Factory projects on, or capabilities are loading.
+ */
 function useFactoryPath(): boolean {
   const factoryFeature = useFactoryFeature();
   const serverInfo = useServerInfo();
-  return serverInfo === "loading" || factoryFeature;
+  return serverInfo === "loading" || (factoryFeature && serverInfo.project_tickets !== true);
 }
 
 /**
@@ -360,10 +361,9 @@ function ProjectHomeActionsMenu({
   // whose save creates the project.
   const rulesPage = ticketsEnabled && projectId !== null;
   const settingsLabel = rulesPage ? "Project rules and settings" : "Project settings";
-  // Members other than the owner and product approvers only read the mandate.
-  const viewerId = useViewerId();
+  // Members who may not change the mandate only read it.
   const mandate = useProjectMandate(projectId, mandateEnabled || stagesEnabled).data;
-  const mandateReadOnly = !canEditMandate(mandate, viewerId);
+  const mandateReadOnly = !useProjectRulesEditing(projectName, mandate).mandate;
   const { actions, dialogs } = useProjectFolderMenu(
     projectName,
     projectId,
@@ -606,11 +606,11 @@ function ProjectHomeActionsMenu({
 export function ProjectEditStagesButton({ projectName }: { projectName: string }) {
   const enabled = useTicketStagesEnabled();
   const { projectId } = useProjectHomeConfig(projectName);
-  const viewerId = useViewerId();
   const mandate = useProjectMandate(projectId, enabled).data;
+  const canEdit = useProjectRulesEditing(projectName, mandate).stages;
   const [editing, setEditing] = useState(false);
   const trigger = useRef<HTMLButtonElement>(null);
-  if (!enabled || !canEditStages(mandate, viewerId)) return null;
+  if (!enabled || !canEdit) return null;
   return (
     <>
       <Tooltip>

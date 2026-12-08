@@ -3,10 +3,15 @@ import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { CalendarClockIcon, FolderOpenIcon, UsersIcon } from "lucide-react";
 import { useId, useRef } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { Spinner } from "@/components/ui/spinner";
+import { factoryKeys, getFactorySettings } from "@/lib/factoryApi";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { useSearchParams, useReplaceSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
+import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
 import { ProjectIdentityRoster } from "./ProjectIdentityRoster";
+import { useFactoryProject } from "./useFactoryProject";
 import { useProjectRecord } from "./useProjectAgentSession";
 import {
   PROJECT_TOOL_PARAM,
@@ -44,6 +49,7 @@ export function ProjectSidebar({ projectName }: { projectName: string }) {
     "projectToolsPanelWidthPx",
   );
   const teamProject = useProjectRecord(active?.id === "team" ? projectId : null).data;
+  const factory = useFactoryProject(projectName);
   // A phone has no room for the rail: its menu opens a tool, which then fills the screen.
   const phone = useIsMobileViewport();
   function selectPanel(panel: ProjectPanel | null) {
@@ -100,7 +106,15 @@ export function ProjectSidebar({ projectName }: { projectName: string }) {
             title={active.label}
             onClose={() => selectPanel(null)}
           >
+            {active.id === "team" && factory.projectId !== null && (
+              <FactoryTeamPanel
+                projectId={factory.projectId}
+                projectName={projectName}
+                owner={factory.owner}
+              />
+            )}
             {active.id === "team" &&
+              factory.projectId === null &&
               (projectId ? (
                 <ProjectIdentityRoster
                   projectId={projectId}
@@ -175,5 +189,46 @@ export function ProjectSidebar({ projectName }: { projectName: string }) {
         ))}
       </div>
     </aside>
+  );
+}
+
+/** Where Factory runs the project, its own Team holds the Lead, the roles and the mandate. */
+function FactoryTeamPanel({
+  projectId,
+  projectName,
+  owner,
+}: {
+  projectId: string;
+  projectName: string;
+  owner: boolean;
+}) {
+  // Same query as useFactoryProject's, so the page shares one settings read.
+  const settings = useQuery({
+    queryKey: factoryKeys.settings(projectId),
+    queryFn: () => getFactorySettings(projectId),
+    retry: false,
+    staleTime: 30_000,
+  });
+  if (settings.data === undefined)
+    return settings.isError ? (
+      <p role="alert" className="text-sm text-muted-foreground">
+        Couldn&apos;t load this project&apos;s team.
+      </p>
+    ) : (
+      <Spinner aria-label="Loading the team" className="text-muted-foreground" />
+    );
+  return (
+    <div className="flex flex-col items-start gap-3">
+      <p className="text-sm text-muted-foreground">
+        Factory runs this project&apos;s agents. Open its Team for the Lead, the roles and the
+        mandate.
+      </p>
+      <FactoryTeamButton
+        projectId={projectId}
+        projectName={projectName}
+        settings={settings.data}
+        access={teamAccess(owner, settings.data.permission_level)}
+      />
+    </div>
   );
 }
