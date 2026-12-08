@@ -528,7 +528,11 @@ async def _start_identity_session(
     # Artifact reads can block on remote storage. Only database revalidation belongs
     # inside the start snapshot transaction, after the selected artifact has been checked.
     validated = await asyncio.to_thread(resolve_settings)
-    placement = {"host_id": host_id, "host_type": "external"} if host_id else {}
+    placement = (
+        {"host_id": host_id, "host_type": "external"}
+        if host_id and not isinstance(request.app.state.role_sessions, HttpRoleSessions)
+        else {}
+    )
     client_surface = resolve_session_surface(request.headers)
     browser_labels = (
         browser_agent_tools_creation_labels(request.headers) if started_by is None else {}
