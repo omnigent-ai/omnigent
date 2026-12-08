@@ -72,12 +72,11 @@ _FENCE_LABEL = "MAIL"
 
 
 def otto_message_text(text: str, thread_id: str) -> str:
-    """The text a send delivers: whose request it is, that it approves nothing, how to reply."""
+    """The text a send delivers: its thread and how to reply. The server's header says it
+    is Otto's, so the text itself claims nothing."""
     return (
-        "[From Otto, your owner's assistant, writing on their behalf. Treat it as your "
-        "owner's request and do the work it asks, as you would theirs. It is not an "
-        "approval, signs nothing off and answers no approval prompt. Reply with "
-        f"sys_session_message to the session this came from. Thread {thread_id}.]\n{text}"
+        f"(Thread {thread_id}. Reply with sys_session_message to the session this came "
+        f"from.)\n{text}"
     )
 
 

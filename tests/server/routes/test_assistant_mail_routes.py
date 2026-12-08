@@ -272,11 +272,9 @@ async def test_a_queued_send_records_its_thread_deadline_and_sender(
     ((target, event),) = calls
     assert target == lead and event.type == "session_message"
     message = event.data["message"]
-    assert message.startswith("[From Otto, your owner's assistant")
-    # The Lead does the work as its owner's request, and still takes it as no approval.
-    assert "Treat it as your owner's request and do the work it asks" in message
-    assert "not an approval" in message and "answers no approval prompt" in message
-    assert message.endswith("Status?")
+    # The server's header says it's Otto's; the text itself claims nothing.
+    assert message.startswith(f"(Thread {sent['thread_id']}.")
+    assert "From Otto" not in message and message.endswith("Status?")
     row = stores.mail.get(_OWNER, sent["seq"])
     assert row is not None and row.kind == "sent" and row.pending_id == sent["pending_id"]
     assert row.reply_by == sent["reply_by"] and row.sender.name == "acme Lead"

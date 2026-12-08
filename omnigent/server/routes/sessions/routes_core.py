@@ -2231,7 +2231,13 @@ def register_core_routes(
                     raise OmnigentError(
                         "The first task must be text", code=ErrorCode.INVALID_INPUT
                     )
-                body.initial_input = orchestration_message(source.id, content[0].get("text"))
+                from omnigent.server.assistant_source import assistant_source
+
+                body.initial_input = orchestration_message(
+                    source.id,
+                    content[0].get("text"),
+                    from_assistant=await asyncio.to_thread(assistant_source, request) is not None,
+                )
             if body.host_type == "external":
                 placement = await asyncio.to_thread(
                     routing_host_session, source, conversation_store

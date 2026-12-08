@@ -1804,11 +1804,15 @@ def register_events_routes(
             open_channel = responder is not None and await asyncio.to_thread(
                 responder_channel_is_open, cast(Request, request), responder, project_store
             )
+            from omnigent.server.assistant_source import assistant_source
+
             body = orchestration_message(
                 source.id,
                 body.data.get("message"),
                 slack_thread=responder.thread_ts if responder is not None else None,
                 open_channel=open_channel,
+                # Only the owner's verified Otto gets the server's Otto header.
+                from_assistant=await asyncio.to_thread(assistant_source, request) is not None,
             )
         if peer_message or (human_input and body.type == "message"):
             # Over its cap, the send is refused while the sender still holds the text.
