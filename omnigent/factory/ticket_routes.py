@@ -290,7 +290,10 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         )
         factory = factory_for(request, caller.project.user_id)
         page = await asyncio.to_thread(enrich_ticket_page, factory, caller, access, page)
-        return _listing(page)
+        listing = _listing(page)
+        if kind is not None:
+            listing.update(group="kind", value=kind)
+        return listing
 
     @router.post(tickets_path)
     async def create_ticket(

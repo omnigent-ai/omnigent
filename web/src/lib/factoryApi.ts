@@ -852,7 +852,7 @@ const CELL_PAGE = 10;
  * One page of a board cell, a stage's tickets in one lane, newest first. Its cursor
  * continues only this cell, and a page can be short while more remain.
  */
-export function listCellTickets(
+export async function listCellTickets(
   projectId: string,
   stageId: string,
   filter: TicketFilter,
@@ -862,7 +862,7 @@ export function listCellTickets(
 ): Promise<Page<Ticket>> {
   // An Owner lane and Yours intersect only when their exact owner ids match.
   if (filter.group === "owner" && actions.owner !== undefined && filter.value !== actions.owner) {
-    return Promise.resolve({ data: [], next_cursor: null });
+    return { data: [], next_cursor: null };
   }
   const params = {
     stage_id: stageId,
@@ -871,7 +871,13 @@ export function listCellTickets(
     limit: CELL_PAGE,
     ...actionParams(actions),
   };
-  return ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal);
+  const page = await ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal);
+  if (filter.group === "kind") {
+    const applied = page as Page<Ticket> & { group?: unknown; value?: unknown };
+    if (applied.group !== "kind" || applied.value !== filter.value)
+      throw new ApiError("This server does not support grouping by Kind.", 409, null);
+  }
+  return page;
 }
 
 /** One page of the lanes the board splits into when grouped by *group*. */

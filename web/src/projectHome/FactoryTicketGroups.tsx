@@ -87,11 +87,15 @@ function groupKey(
   return [...factoryKeys.boardView(projectId, viewerId, actions), "group", group] as const;
 }
 
-/** Reports a 409: the server no longer offers this grouping, so settings need a fresh read. */
-function useReportRefusal(error: Error | null, onRefused: () => void) {
+/** Unsupported grouping responses require a fresh settings read. */
+function useReportRefusal(error: Error | null, onRefused: () => void, group: TicketGroup) {
   useEffect(() => {
-    if (error instanceof ApiError && error.status === 409) onRefused();
-  }, [error, onRefused]);
+    if (
+      error instanceof ApiError &&
+      (error.status === 409 || (group === "kind" && error.status === 422))
+    )
+      onRefused();
+  }, [error, onRefused, group]);
 }
 
 function laneLabel(group: TicketGroup, lane: TicketGroupLane): string {
@@ -256,8 +260,8 @@ export function FactoryTicketGroups({
       .invalidateQueries({ queryKey: factoryKeys.settings(projectId) })
       .finally(() => setRefused(false));
   }, [refused, projectId, queryClient]);
-  useReportRefusal(lanePages.error, onRefused);
-  useReportRefusal(sharedCounts.error, onRefused);
+  useReportRefusal(lanePages.error, onRefused, group);
+  useReportRefusal(sharedCounts.error, onRefused, group);
   const columns: CSSProperties = {
     gridTemplateColumns: `repeat(${stages.length}, minmax(13rem, 1fr))${finished ? " 8rem" : ""}`,
   };
@@ -429,7 +433,7 @@ function GroupLane({
     enabled: open && sharedCounts === undefined,
     ...GROUP_QUERY,
   });
-  useReportRefusal(ownCounts.error, onRefused);
+  useReportRefusal(ownCounts.error, onRefused, group);
   const countsSource = sharedCounts ?? ownCounts;
   const counts = countsFor(countsSource.data, lane.value);
   const byStage = new Map((counts ?? []).map((count) => [count.id, count]));
@@ -560,7 +564,7 @@ function GroupCell({
     enabled: !countsPending && !empty,
     ...GROUP_QUERY,
   });
-  useReportRefusal(cell.error, onRefused);
+  useReportRefusal(cell.error, onRefused, group);
   let content: ReactNode = renderCards(
     empty ? [] : (cell.data?.pages ?? []).flatMap((page) => page.data),
     // A page can come back short while the cell has more.

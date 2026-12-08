@@ -877,6 +877,7 @@ async def test_kind_grouping_pages_counts_and_gates(
             assert (stage["count"], stage["more"]) == (expected, False)
     params = {"stage_id": "open", "kind": "bug", "limit": 2, **action}
     first = await call("GET", "?" + urlencode(params), user=user)
+    assert (first["group"], first["value"]) == ("kind", "bug")
     assert first["next_cursor"] is not None
     await call(
         "GET",
@@ -892,6 +893,7 @@ async def test_kind_grouping_pages_counts_and_gates(
         page = await call(
             "GET", "?" + urlencode({**params, "after": page["next_cursor"]}), user=user
         )
+        assert (page["group"], page["value"]) == ("kind", "bug")
     expected = sorted(
         (t for t, kind in eligible if kind == "bug" and t.stage_id == "open"),
         key=lambda t: (t.created_at, t.id),
@@ -899,6 +901,7 @@ async def test_kind_grouping_pages_counts_and_gates(
     )
     assert ids == [t.id for t in expected] and len(set(ids)) == len(ids)
     no_kind = await call("GET", "?" + urlencode({**params, "kind": "", "limit": 100}), user=user)
+    assert (no_kind["group"], no_kind["value"]) == ("kind", "")
     assert {r["id"] for r in no_kind["data"]} == {
         t.id for t, kind in eligible if kind is None and t.stage_id == "open"
     }
