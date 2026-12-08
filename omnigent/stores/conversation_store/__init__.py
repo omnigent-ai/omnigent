@@ -2489,7 +2489,8 @@ class ConversationStore(ABC):
         The roll-up sums the whole tree, so unlike :meth:`list_spawn_tree_usage`
         this pages rather than capping. It serves callers that have already
         authorized the session whose subtree they sum, so members are returned
-        without per-member access checks. Pages must cover every member the
+        without per-member access checks, though still only from the current
+        workspace, like every other read. Pages must cover every member the
         full-row listing returns, archived sessions and every kind included, or
         the roll-up undercounts. A store whose listing does per-member work the
         sums don't need (hydrating payloads, checking access) overrides this to

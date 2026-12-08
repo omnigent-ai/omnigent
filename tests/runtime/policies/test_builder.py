@@ -2361,14 +2361,7 @@ class _UsagePageStore(SqlAlchemyConversationStore):
             self.stale_cursor_once = False
             raise StaleCursorError(after)
         rows = self.list_spawn_tree_usage(root_conversation_id, limit=1000).data
-        start = 0 if after is None else [row.id for row in rows].index(after) + 1
-        window = rows[start : start + limit]
-        return PagedList(
-            data=window,
-            first_id=window[0].id if window else None,
-            last_id=window[-1].id if window else None,
-            has_more=start + limit < len(rows),
-        )
+        return paginate_in_memory(rows, lambda row: row.id, limit=limit, after=after, order="asc")
 
     def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:
         if kwargs.get("root_conversation_id") is not None:
@@ -2499,6 +2492,23 @@ def test_session_usage_restarts_when_a_usage_page_cursor_goes_stale(
     assert store.cursors[0] is None
     assert store.cursors[2] is None
     assert store.full_tree_listings == 0
+
+
+@pytest.mark.parametrize("usage_read", [False, True], ids=["full-rows", "usage-read"])
+def test_session_usage_reads_through_the_project_planes_guarded_store(
+    db_uri: str, usage_read: bool
+) -> None:
+    """The project plane's read-only conversation store still serves the usage roll-up."""
+    from omnigent.planes.guards import CONVERSATION_READS, guard_store
+    from omnigent.runtime.policies.builder import load_session_usage
+
+    store = _UsagePageStore(db_uri) if usage_read else SqlAlchemyConversationStore(db_uri)
+    root = _seed_usage_page_tree(store)[0]
+    guarded = guard_store(store, name="conversation", plane="project", reads=CONVERSATION_READS)
+
+    assert load_session_usage(root.id, guarded) == load_session_usage(
+        root.id, SqlAlchemyConversationStore(db_uri)
+    )
 
 
 def test_session_usage_from_the_usage_read_resolves_a_stale_root(db_uri: str) -> None:
