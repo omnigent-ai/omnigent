@@ -387,6 +387,20 @@ describe("a row kept because the host couldn't check its sign-in", () => {
     expect(entry.detailsReadAt).toBe(500);
   });
 
+  it("marks nothing on a row whose details are current and only its accounts were kept", () => {
+    const loaded = loadedRow();
+    reads.of = () => ({
+      ...loaded,
+      data: { ...loaded.data!, accounts_good_at: 500 },
+      dataUpdatedAt: 2_000,
+    });
+
+    const { entry } = renderList().view();
+
+    expect(entry.keptDetailsReadAt).toBeUndefined();
+    expect(entry.detailsReadAt).toBe(2_000);
+  });
+
   it("marks nothing on a row whose answer is current", () => {
     reads.of = () => loadedRow();
 
