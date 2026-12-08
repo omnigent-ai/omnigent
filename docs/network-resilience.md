@@ -57,14 +57,14 @@ runs at 120 s because it must outlast Claude Code's request timeout.
 | S3 blackhole | idle, tool running, approval pending | 10 s / 45 s / 120 s | pass | pass, [R8](#r8-codex-status-sticks-on-running-after-a-reconnect) intermittent |
 | S3 reset | idle, tool running | 10 s / 45 s / 120 s | pass | pass, R8 intermittent |
 | S3 reset | approval pending | 10 s | pass | pass, R8 intermittent |
-| S3 reset | approval pending | 45 s / 120 s | gap: R1 / [R2](#r2-long-outage-moves-the-approval-to-the-terminal) | pass, R8 intermittent |
+| S3 reset | approval pending | 45 s / 120 s | gap: [R1](#r1-approval-card-missing-after-the-link-returns); retries: [R2](#r2-hooks-wait-through-a-server-outage) | pass, R8 intermittent |
 | S3 flap (full mode only) | idle; tool running, approval pending | 40 s | pass | pass, R8 intermittent |
 | S3 flap (full mode only) | idle | 120 s | pass | pass, R8 intermittent |
 | S3 flap (full mode only) | tool running, approval pending | 120 s | gap: [R6](#r6-repeated-blips-add-up-to-a-disconnect-failure) | gap: R6 |
 | S4 | idle, tool running, approval pending | 10 s / 60 s / 300 s | pass | pass |
 | S4 | model call unanswered | 120 s | pass | not covered |
 | S5 | approve | 20 s | pass | pass |
-| S5 | approve | 150 s | gap: R2 | pass |
+| S5 | approve | 150 s | retries: [R2](#r2-hooks-wait-through-a-server-outage); full lab recheck pending | pass |
 | S5 | send | 20 s / 150 s | pass | pass |
 | S5 | stop | 20 s / 150 s | pass | pass |
 | S6 | tool ends during outage, approval pending (half-open and refused) | 20 s / 120 s | gap: [R5](#r5-the-page-never-says-it-is-offline) | gap: R5 |

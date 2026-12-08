@@ -9493,13 +9493,9 @@ def _tool_relay_handler_factory(
                             fallback=backoff_s,
                             max_delay=_EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
                         )
-                    elif resp.status_code >= 500 or resp.status_code == 499:
-                        held_poll_severed = (
-                            time.monotonic() - attempt_started
-                            >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
-                        )
-                    else:
+                    elif resp.status_code < 500 and resp.status_code != 499:
                         break
+                    # A slow HTTP error alone does not establish a healthy held poll.
                 finally:
                     # Cancelling the upstream HTTP coroutine closes its held connection.
                     future.cancel()

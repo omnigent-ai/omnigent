@@ -1883,6 +1883,26 @@ def test_build_hook_settings_omits_policy_hooks_without_omnigent_server_url(
         )
 
 
+def _async_policy_client(sync_client: type) -> type:
+    """Expose the existing scripted HTTP boundary through the cancellable client API."""
+
+    class AsyncPolicyClient:
+        def __init__(self, **kwargs: object) -> None:
+            self.client = sync_client(**kwargs)
+
+        async def __aenter__(self) -> AsyncPolicyClient:
+            self.client.__enter__()
+            return self
+
+        async def __aexit__(self, *args: object) -> None:
+            self.client.__exit__(*args)
+
+        async def post(self, *args: object, **kwargs: object) -> httpx.Response:
+            return self.client.post(*args, **kwargs)
+
+    return AsyncPolicyClient
+
+
 def test_evaluate_policy_pre_tool_use_converts_and_returns_deny(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1954,7 +1974,9 @@ def test_evaluate_policy_pre_tool_use_converts_and_returns_deny(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(_FakeHttpxClient)
+    )
     bridge_dir = prepare_bridge_dir(
         "conv_abc",
         bridge_id="bridge_shared",
@@ -2017,8 +2039,10 @@ def test_evaluate_policy_answer_for_a_switched_session_opens_no_window(
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setattr(
         native_policy_hook.httpx,
-        "Client",
-        make_verdict_client({"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60.0}),
+        "AsyncClient",
+        _async_policy_client(
+            make_verdict_client({"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60.0})
+        ),
     )
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_switch", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_old")
@@ -2055,8 +2079,10 @@ def test_evaluate_policy_no_policy_allow_lets_installed_command_answer_in_shell(
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     monkeypatch.setattr(
         native_policy_hook.httpx,
-        "Client",
-        make_verdict_client({"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60.0}),
+        "AsyncClient",
+        _async_policy_client(
+            make_verdict_client({"result": "POLICY_ACTION_ALLOW", "allow_cache_seconds": 60.0})
+        ),
     )
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_allow", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -2123,7 +2149,9 @@ def test_evaluate_policy_stamps_live_model_from_context_json(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(_FakeHttpxClient)
+    )
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
     build_hook_settings(bridge_dir, ap_server_url="http://127.0.0.1:8787")
@@ -2213,7 +2241,9 @@ def test_evaluate_policy_post_tool_use_converts_and_returns_context(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FakeHttpxClient)
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(_FakeHttpxClient)
+    )
     bridge_dir = prepare_bridge_dir(
         "conv_abc",
         bridge_id="bridge_shared",
@@ -2303,7 +2333,9 @@ def test_evaluate_policy_pre_tool_use_fails_closed_when_verdict_unavailable(
     """
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client(mode))
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(make_failing_client(mode))
+    )
     monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.0)
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -2338,7 +2370,11 @@ def test_evaluate_policy_user_prompt_submit_fails_closed_on_error(
     """
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client("connect_error"))
+    monkeypatch.setattr(
+        native_policy_hook.httpx,
+        "AsyncClient",
+        _async_policy_client(make_failing_client("connect_error")),
+    )
     monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.0)
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -2370,7 +2406,11 @@ def test_evaluate_policy_post_tool_use_fails_open_on_error(
     """
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", make_failing_client("connect_error"))
+    monkeypatch.setattr(
+        native_policy_hook.httpx,
+        "AsyncClient",
+        _async_policy_client(make_failing_client("connect_error")),
+    )
     monkeypatch.setattr(native_policy_hook, "_EVALUATE_POLICY_RETRY_BUDGET_S", 0.0)
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
@@ -2500,7 +2540,9 @@ def test_evaluate_policy_retries_transient_server_errors_and_succeeds(
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
     # Sleep is a no-op so retries are instant.
     monkeypatch.setattr(native_policy_hook.time, "sleep", lambda _: None)
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _FlakyThenOkClient)
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(_FlakyThenOkClient)
+    )
     bridge_dir = prepare_bridge_dir("conv_abc", bridge_id="bridge_shared", workspace=tmp_path)
     write_active_session_id(bridge_dir, "conv_active")
     build_hook_settings(bridge_dir, ap_server_url="http://127.0.0.1:8787")
@@ -2562,7 +2604,9 @@ def test_evaluate_policy_reauths_on_expired_token_instead_of_failing_closed(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _RedirectThenOkClient)
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(_RedirectThenOkClient)
+    )
     # The hook re-mints through the runner's token factory; stub a fresh token.
     monkeypatch.setattr(
         "omnigent.runner._entry._make_auth_token_factory",
@@ -2633,7 +2677,9 @@ def test_evaluate_policy_reauths_on_403_invalid_token(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _ForbiddenThenOkClient)
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(_ForbiddenThenOkClient)
+    )
     monkeypatch.setattr(
         "omnigent.runner._entry._make_auth_token_factory",
         lambda server_url=None: lambda: "fresh-token",
@@ -2704,7 +2750,9 @@ def test_evaluate_policy_fails_closed_when_reauth_unavailable(
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._TRUSTED_PARENT", tmp_path)
     monkeypatch.setattr("omnigent.harnesses.claude_native.bridge._BRIDGE_ROOT", tmp_path / "root")
-    monkeypatch.setattr(native_policy_hook.httpx, "Client", _RedirectClient)
+    monkeypatch.setattr(
+        native_policy_hook.httpx, "AsyncClient", _async_policy_client(_RedirectClient)
+    )
     monkeypatch.setattr(
         "omnigent.runner._entry._make_auth_token_factory",
         lambda server_url=None: None,
@@ -3048,7 +3096,10 @@ def test_reattach_held_poll_sever_resets_backoff(monkeypatch: pytest.MonkeyPatch
     """
     floor = claude_native_hook._PERMISSION_HELD_POLL_FLOOR_S
     client = _scripted_client(
-        script=[("connect", 0.0)] * 3 + [("severed", floor + 290.0)] * 2 + [("ok", 0.0)],
+        script=[("connect", 0.0)] * 3
+        + [("severed", floor + 290.0)] * 2
+        + [("severed", 0.0)] * 3
+        + [("ok", 0.0)],
         monkeypatch=monkeypatch,
     )
     sleeps: list[float] = []
@@ -3064,8 +3115,8 @@ def test_reattach_held_poll_sever_resets_backoff(monkeypatch: pytest.MonkeyPatch
 
     assert resp is not None and resp.status_code == 200
     initial = claude_native_hook._PERMISSION_RETRY_INITIAL_BACKOFF_S
-    # Only the three fast failures sleep; healthy held severs retry immediately.
-    assert sleeps == [initial, initial * 2, initial * 4]
+    # Fast connects and instant torn connections back off; healthy held severs reset it.
+    assert sleeps == [initial, initial * 2, initial * 4] * 2
 
 
 @pytest.mark.parametrize("answer_window_s", [None, 270.0], ids=["approval", "question"])

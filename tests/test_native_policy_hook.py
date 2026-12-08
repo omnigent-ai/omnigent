@@ -1402,8 +1402,10 @@ def test_documented_tool_response_takes_precedence() -> None:
             ("relay", "held"),
         ]
         for fault in ["drop", "503"]
+        # Only a torn connection proves the relay had a healthy held poll.
+        if (kind, scenario, fault) != ("relay", "held", "503")
     ]
-    + [("policy", "exhausted", "proxy")],
+    + [("policy", "exhausted", "proxy"), ("relay", "slow", "502")],
 )
 async def test_hook_outage_grid(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, failure: str, hook_kind: str, scenario: str
@@ -1414,12 +1416,20 @@ async def test_hook_outage_grid(
 
     now = 0.0
     attempts: list[tuple[float, dict[str, object]]] = []
+    sleeps: list[float] = []
     held_ended_at: float | None = None
-    recovery_at = {"short": 60.0, "exhausted": 200.0, "long": 1800.0, "held": 120.0}[scenario]
+    recovery_at = {
+        "short": 60.0,
+        "exhausted": 200.0,
+        "long": 1800.0,
+        "held": 120.0,
+        "slow": 2000.0,
+    }[scenario]
 
     def sleep(seconds: float) -> None:
         nonlocal now
         now += seconds
+        sleeps.append(seconds)
 
     clock = SimpleNamespace(monotonic=lambda: now, sleep=sleep, time=time.time)
     monkeypatch.setattr(native_policy_hook, "time", clock)
@@ -1456,12 +1466,15 @@ async def test_hook_outage_grid(
                 failed = True
             else:
                 failed = now < recovery_at
+            if scenario == "slow":
+                # A gateway can spend twenty seconds failing to connect upstream.
+                now += 20.0
             if failed and failure == "drop":
                 self.connection.shutdown(socket.SHUT_RDWR)
                 self.connection.close()
                 return
             encoded = json.dumps(verdict).encode() if not failed else b"unavailable"
-            self.send_response(503 if failed else 200)
+            self.send_response((502 if failure == "502" else 503) if failed else 200)
             self.send_header("Content-Length", str(len(encoded)))
             self.end_headers()
             self.wfile.write(encoded)
@@ -1523,7 +1536,12 @@ async def test_hook_outage_grid(
         server.server_close()
         thread.join(timeout=5)
 
-    if scenario == "exhausted" and hook_kind == "relay":
+    if scenario == "slow":
+        assert response is not None
+        assert response.json()["hookSpecificOutput"]["permissionDecision"] == "ask"
+        assert 140.0 <= now <= 200.0, "slow 502s must consume the continuous-outage budget"
+        assert len(sleeps) >= 3 and sleeps[2] > sleeps[0], "failed connects must back off"
+    elif scenario == "exhausted" and hook_kind == "relay":
         assert response is not None
         assert response.json()["hookSpecificOutput"]["permissionDecision"] == "ask"
         assert 170.0 <= now <= 180.0
@@ -1548,8 +1566,15 @@ async def test_hook_outage_grid(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("kind", ["relay", "claude", "kimi"])
-@pytest.mark.parametrize("fault", ["held_504", "single_hold"])
+@pytest.mark.parametrize(
+    ("fault", "kind"),
+    [
+        (fault, kind)
+        for fault in ["held_504", "single_hold"]
+        for kind in ["relay", "claude", "kimi"]
+    ]
+    + [("trickle", kind) for kind in ["claude", "kimi"]],
+)
 async def test_policy_hook_absolute_deadline(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1588,6 +1613,20 @@ async def test_policy_hook_absolute_deadline(
         def do_POST(self) -> None:
             nonlocal now
             bodies.append(json.loads(self.rfile.read(int(self.headers["Content-Length"]))))
+            if fault == "trickle":
+                # Bytes arriving inside each read timeout must not extend the total deadline.
+                encoded = b'{"result":"POLICY_ACTION_ALLOW","reason":"slow response"}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(encoded)))
+                self.end_headers()
+                try:
+                    for byte in encoded:
+                        self.wfile.write(bytes([byte]))
+                        self.wfile.flush()
+                        time.sleep(0.025)
+                except (BrokenPipeError, ConnectionResetError):
+                    disconnected.set()
+                return
             if fault == "single_hold":
                 self.connection.settimeout(2.0)
                 try:
@@ -1688,7 +1727,7 @@ async def test_policy_hook_absolute_deadline(
         if fault == "held_504":
             assert now <= 540.0
         else:
-            assert time.monotonic() - started < 1.5
+            assert time.monotonic() - started < (0.8 if fault == "trickle" else 1.5)
             assert await asyncio.to_thread(disconnected.wait, 1.0), "the held HTTP call leaked"
         assert len({body["_omnigent_elicitation_id"] for body in bodies}) == 1
     finally:

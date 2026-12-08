@@ -32,6 +32,7 @@ from collections.abc import Callable, Mapping
 from typing import NotRequired, TypedDict
 from urllib.parse import urlsplit
 
+import anyio
 import httpx
 
 from omnigent.util.http_retry import bounded_retry_after_seconds
@@ -662,6 +663,29 @@ def policy_hook_deadline(hook_timeout_s: float, started_at: float | str | None =
     return time.monotonic() + max(0.0, remaining)
 
 
+def _post_evaluate_request(
+    url: str,
+    headers: dict[str, str],
+    request_body: dict[str, object],
+    timeout: httpx.Timeout,
+    trust_env: bool,
+    absolute_deadline: float | None,
+) -> httpx.Response:
+    """Close the request and its body stream when the harness deadline expires."""
+    if absolute_deadline is None:
+        with httpx.Client(headers=headers, timeout=timeout, trust_env=trust_env) as client:
+            return client.post(url, json=request_body)
+
+    async def post_before_deadline() -> httpx.Response:
+        with anyio.fail_after(max(0.0, absolute_deadline - time.monotonic())):
+            async with httpx.AsyncClient(
+                headers=headers, timeout=timeout, trust_env=trust_env
+            ) as client:
+                return await client.post(url, json=request_body)
+
+    return anyio.run(post_before_deadline)
+
+
 def post_evaluate_with_retry(
     url: str,
     headers: dict[str, str],
@@ -758,56 +782,50 @@ def post_evaluate_with_retry(
         attempt_started = time.monotonic()
         held_poll_severed = False
         try:
-            with httpx.Client(
-                headers=headers,
-                timeout=timeout,
-                trust_env=trust_env,
-            ) as client:
-                resp = client.post(url, json=request_body)
-                if absolute_deadline is not None and time.monotonic() >= absolute_deadline:
-                    return None, "hook deadline exhausted"
-                if (
-                    reauth is not None
-                    and not reauthed
-                    and _is_login_redirect_or_unauthorized(resp)
-                ):
-                    # The one-shot ``ap_auth_headers`` token lapsed (~1h
-                    # Databricks OAuth lifetime): the Apps front door bounces
-                    # an expired bearer with a 302→/oidc/ (or a 401). Re-mint
-                    # and retry once with the fresh token instead of failing
-                    # closed — exactly as ``_RunnerDatabricksAuth`` does for the
-                    # runner's own callbacks. Without this, every tool call on a
-                    # session older than the token lifetime fails CLOSED while
-                    # chat (refresh-capable) keeps working.
-                    refreshed = reauth()
-                    if refreshed:
-                        headers = refreshed
-                        reauthed = True
-                        print(
-                            f"omnigent {hook_label}: Omnigent auth expired "
-                            "(login redirect/401); re-minted token and retrying",
-                            file=sys.stderr,
-                        )
-                        continue
-                # A login redirect we could not re-mint through (no reauth,
-                # already retried, or the factory returned nothing) must fail
-                # closed with a clear reason. A 302→/oidc bounce is not a 4xx/5xx,
-                # so leaning on raise_for_status() / downstream JSON parsing to
-                # reject it is brittle across httpx versions and only surfaces a
-                # cryptic "empty/malformed response".
-                if resp.is_redirect:
-                    location = resp.headers.get("location", "")
-                    last_error = (
-                        f"Omnigent auth expired: HTTP {resp.status_code} login redirect"
-                        + (f" to {location}" if location else "")
-                    )
+            resp = _post_evaluate_request(
+                url, headers, request_body, timeout, trust_env, absolute_deadline
+            )
+            if absolute_deadline is not None and time.monotonic() >= absolute_deadline:
+                return None, "hook deadline exhausted"
+            if reauth is not None and not reauthed and _is_login_redirect_or_unauthorized(resp):
+                # The one-shot ``ap_auth_headers`` token lapsed (~1h
+                # Databricks OAuth lifetime): the Apps front door bounces
+                # an expired bearer with a 302→/oidc/ (or a 401). Re-mint
+                # and retry once with the fresh token instead of failing
+                # closed — exactly as ``_RunnerDatabricksAuth`` does for the
+                # runner's own callbacks. Without this, every tool call on a
+                # session older than the token lifetime fails CLOSED while
+                # chat (refresh-capable) keeps working.
+                refreshed = reauth()
+                if refreshed:
+                    headers = refreshed
+                    reauthed = True
                     print(
-                        f"omnigent {hook_label}: {last_error}; failing closed",
+                        f"omnigent {hook_label}: Omnigent auth expired "
+                        "(login redirect/401); re-minted token and retrying",
                         file=sys.stderr,
                     )
-                    return None, last_error
-                resp.raise_for_status()
-                return resp, None
+                    continue
+            # A login redirect we could not re-mint through (no reauth,
+            # already retried, or the factory returned nothing) must fail
+            # closed with a clear reason. A 302→/oidc bounce is not a 4xx/5xx,
+            # so leaning on raise_for_status() / downstream JSON parsing to
+            # reject it is brittle across httpx versions and only surfaces a
+            # cryptic "empty/malformed response".
+            if resp.is_redirect:
+                location = resp.headers.get("location", "")
+                last_error = f"Omnigent auth expired: HTTP {resp.status_code} login redirect" + (
+                    f" to {location}" if location else ""
+                )
+                print(
+                    f"omnigent {hook_label}: {last_error}; failing closed",
+                    file=sys.stderr,
+                )
+                return None, last_error
+            resp.raise_for_status()
+            return resp, None
+        except TimeoutError:
+            return None, "hook deadline exhausted"
         except httpx.HTTPStatusError as exc:
             status = exc.response.status_code
             body_preview = exc.response.text[:200] if exc.response.content else ""
