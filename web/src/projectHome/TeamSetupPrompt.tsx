@@ -3,9 +3,9 @@ import { SparklesIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
-import { LEAD_SETUP_REQUEST, leadHiringRequest, useAskLead } from "./askLead";
+import { leadHiringRequest, useAskLead } from "./askLead";
 
-/** Asks the Lead to set up the project; its chat opens beside the board. Align with *className*. */
+/** Runs the Lead's setup skill; its chat opens beside the board. Align with *className*. */
 export function SetUpTeamButton({
   setup,
   className,
@@ -13,16 +13,16 @@ export function SetUpTeamButton({
   setup: ReturnType<typeof useAskLead>;
   className?: string;
 }) {
-  const { ask } = setup;
+  const { setUp } = setup;
   return (
     <div className={cn("flex flex-col gap-1", className)}>
-      <Button size="sm" disabled={ask.isPending} onClick={() => ask.mutate(LEAD_SETUP_REQUEST)}>
+      <Button size="sm" disabled={setUp.isPending} onClick={() => setUp.mutate()}>
         <SparklesIcon />
         Set up the team
       </Button>
-      {ask.error && (
+      {setUp.error && (
         <p role="alert" className="text-xs text-destructive">
-          Couldn't reach the Lead: {ask.error.message}
+          Couldn't reach the Lead: {setUp.error.message}
         </p>
       )}
     </div>

@@ -1,24 +1,30 @@
 import { useMutation } from "@tanstack/react-query";
-import { sendUserMessage } from "@/lib/sessionsApi";
+import { skillInvocationPrefix } from "@/lib/harnessSetup";
+import { isNativeTerminalSession } from "@/lib/nativeCodingAgents";
+import { getSessionSlim, postEvent, sendUserMessage } from "@/lib/sessionsApi";
 import { useNavigate, useSearchParams } from "@/lib/routing";
 import { projectOrchestratorPath, withoutProjectTool } from "./projectHomeNavigation";
 import { useProjectRecord } from "./useProjectAgentSession";
 
-/** What "Set up the team" sends the Lead; its project-setup skill runs the interview. */
-export const LEAD_SETUP_REQUEST =
-  "Set up this project for me. Ask me what you need to know, then show me the team, " +
-  "mandate, stages and description you'd create, and wait for my go before creating anything.";
+/** The built-in skill the Lead runs to interview the owner and set up the team. */
+export const PROJECT_SETUP_SKILL = "project-setup";
+
+/** What runs the setup skill in the Lead's harness, e.g. `/project-setup`, `$project-setup` on Codex. */
+export function projectSetupCommand(harness: string | null | undefined): string {
+  return `${skillInvocationPrefix(harness)}${PROJECT_SETUP_SKILL}`;
+}
 
 /** A staffing request in the person's own words, e.g. "someone to own deploys". */
 export function leadHiringRequest(need: string): string {
   return `Help me staff this project: ${need.trim()}`;
 }
 
-/** Ways to start an empty Lead chat; each fills the composer to send or finish. */
-export const LEAD_STARTERS: readonly { label: string; text: string }[] = [
-  { label: "Set up this project", text: LEAD_SETUP_REQUEST },
-  { label: "Hire a team for…", text: "Hire a team for " },
-];
+/** Ways to start an empty Lead chat in *harness*; each fills the composer to send or finish. */
+export function leadStarters(
+  harness: string | null | undefined,
+): readonly { label: string; text: string }[] {
+  return [{ label: "Set up this project", text: projectSetupCommand(harness) }];
+}
 
 /**
  * Sends the project's Lead a message, then opens the Lead's chat beside the board.
@@ -29,20 +35,44 @@ export function useAskLead(projectId: string | null) {
   const [search] = useSearchParams();
   const project = useProjectRecord(projectId).data;
   const leadSessionId = project?.lead_removed ? null : (project?.main_session_id ?? null);
+  const openLead = () => {
+    if (projectId) navigate(projectOrchestratorPath(projectId, withoutProjectTool(search)));
+  };
+  const send = async (text: string, sessionId: string) => {
+    const sent = await sendUserMessage(sessionId, text);
+    if (sent.denied) throw new Error("You can't message this project's Lead.");
+  };
+  const requireLead = (): string => {
+    if (leadSessionId === null) throw new Error("The Lead isn't available right now.");
+    return leadSessionId;
+  };
   const ask = useMutation({
-    mutationFn: async (text: string) => {
-      if (leadSessionId === null) throw new Error("The Lead isn't available right now.");
-      const sent = await sendUserMessage(leadSessionId, text);
+    mutationFn: async (text: string) => send(text, requireLead()),
+    onSuccess: openLead,
+  });
+  // Runs the setup skill directly, in the invocation the Lead's harness understands: a
+  // native terminal reads `/project-setup` itself; an in-process harness needs the event.
+  const setUp = useMutation({
+    mutationFn: async () => {
+      const sessionId = requireLead();
+      const session = await getSessionSlim(sessionId);
+      if (isNativeTerminalSession(session)) {
+        await send(projectSetupCommand(session.harness), sessionId);
+        return;
+      }
+      const sent = await postEvent(sessionId, {
+        type: "slash_command",
+        data: { kind: "skill", name: PROJECT_SETUP_SKILL, arguments: "" },
+      });
       if (sent.denied) throw new Error("You can't message this project's Lead.");
     },
-    onSuccess: () => {
-      if (projectId) navigate(projectOrchestratorPath(projectId, withoutProjectTool(search)));
-    },
+    onSuccess: openLead,
   });
   return {
     available: leadSessionId !== null,
     /** Setting up the team is the owner's call, so only the owner sees the setup prompts. */
     owner: project !== undefined && project.shared !== true,
     ask,
+    setUp,
   };
 }

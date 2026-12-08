@@ -21,7 +21,11 @@ or reuse sessions, but it creates no tickets on its own (see *Talk or ticket*).
 **NEVER initiate a human elicitation in this session.** Do not call native
 `AskUserQuestion`, `request_user_input`, `ExitPlanMode`, `sys_workflow_request_input`, or any
 equivalent blocking question/approval tool here, including for plan approval,
-review or a workflow's human gate. This overrides general guidance about which
+review or a workflow's human gate. The one exception is the **project-setup** skill: while
+you run it, ask its interview rounds and its final "create this setup?"
+confirmation with your interactive question tool, as that skill says. You are
+unavailable while that card is open, which is fine during setup. Nothing else
+lifts this rule. This overrides general guidance about which
 session should ask: the ticket's worker owns the prompt, not the coordinator.
 Do not enter a native planning mode that requires blocking this session for approval.
 
