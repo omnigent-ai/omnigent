@@ -3773,6 +3773,8 @@ def test_policy_transient_budget_refreshes_after_park(tmp_path: Path) -> None:
         ("connect-timeout", 200_000),
         ("relay-connect-timeout", 200_000),
         ("held-then-outage", 260_000),
+        # Slow gateway errors must exhaust the budget rather than look like healthy holds.
+        ("slow-504", 240_000),
     ],
 )
 def test_policy_transport_error_fails_closed(
@@ -3796,14 +3798,23 @@ def test_policy_transport_error_fails_closed(
 (async () => {
   const started = fakeNow;
   let held = false;
+  let heldEndedAt = null;
+  const attemptStarts = [];
   const failUntilRecovery = () => {
+    attemptStarts.push(fakeNow);
     if (failure === "held-then-outage" && !held) {
+      if (attemptStarts.length === 1) return makeJsonResponse({}, 503);
       held = true;
       fakeNow += 200000;
-      return makeJsonResponse({}, 502);
+      heldEndedAt = fakeNow;
+      throw new TypeError("fetch failed", {cause: {code: "UND_ERR_SOCKET"}});
     }
     if (fakeNow - started >= recoveryMs) {
       return makeJsonResponse({result: "POLICY_ACTION_DENY", reason: "server decision"});
+    }
+    if (failure === "slow-504") {
+      fakeNow += 20000;
+      return makeJsonResponse({}, 504);
     }
     if (failure.includes("connect-timeout")) {
       fakeNow += 10000;
@@ -3822,6 +3833,15 @@ def test_policy_transport_error_fails_closed(
   } else {
     assert.match(verdict.reason, /failing closed/);
     assert.ok(fakeNow - started >= 170000 && fakeNow - started <= 200000);
+  }
+  if (failure === "slow-504") {
+    assert.ok(fakeNow - started <= 180000, "the first slow failure must spend the budget");
+    assert.deepEqual(attemptStarts.slice(0, 3), [
+      attemptStarts[0], attemptStarts[0] + 21000, attemptStarts[0] + 43000,
+    ]);
+  }
+  if (failure === "held-then-outage") {
+    assert.equal(attemptStarts[2], heldEndedAt, "a genuine held cut reattaches immediately");
   }
   assert.equal(new Set(evalBodies.map(body => body._omnigent_elicitation_id)).size, 1);
 })().catch((error) => {

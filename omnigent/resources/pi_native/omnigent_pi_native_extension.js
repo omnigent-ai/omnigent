@@ -247,7 +247,7 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
         transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
         continue;
       }
-      if (transientDeadline === null) transientDeadline = Date.now() + transientBudgetMs;
+      if (transientDeadline === null) transientDeadline = attemptStart + transientBudgetMs;
       if (Date.now() + transientBackoff >= transientDeadline) return null;
       await sleep(transientBackoff, signal);
       transientBackoff = Math.min(
@@ -264,13 +264,8 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
     if (!resp.ok) {
       if (resp.status === 404 || resp.status === 405) return _UNSUPPORTED_ENDPOINT;
       if (resp.status >= 500) {
-        // A relay's 502 can be a slow upstream connect failure, not a held poll.
-        if (resp.status === 504 && Date.now() - attemptStart >= _PARK_REATTACH_MIN_ELAPSED_MS) {
-          transientDeadline = null;
-          transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
-          continue;
-        }
-        if (transientDeadline === null) transientDeadline = Date.now() + transientBudgetMs;
+        // An HTTP error alone does not prove the server held the request.
+        if (transientDeadline === null) transientDeadline = attemptStart + transientBudgetMs;
         if (Date.now() + transientBackoff >= transientDeadline) return null;
         await sleep(transientBackoff, signal);
         transientBackoff = Math.min(
