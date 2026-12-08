@@ -7,6 +7,7 @@ import uuid
 from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 import pytest_asyncio
 
@@ -30,17 +31,14 @@ from tests.server.test_factory_beta import ALICE
 from tests.server.test_factory_beta import make as make
 
 
-@pytest_asyncio.fixture
-async def manager(make: Any, db_uri: str) -> Any:
-    app, client, project, _ = await make("factory", opted_in=True, people=True)
+async def _associate_manager(
+    app: Any, client: Any, db_uri: str, project: str, channel: str
+) -> tuple[str, str, str, str]:
+    """Link *channel* and associate a new private manager; its binding, source and task."""
     source = (await create_test_session(client))["id"]
-    router = (await create_test_session(client))["id"]
     conversations = SqlAlchemyConversationStore(db_uri)
-    conversations.set_conversation_project(router, project)
-    conversations.set_labels(router, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
-    app.state.factory.identities.set_active_session(project, LEAD_IDENTITY_UUID, router)
     binding = slack_link.link(
-        app.state.factory.beta, project, "C0FORWARD", team_id=None, channel_name=None, actor=ALICE
+        app.state.factory.beta, project, channel, team_id=None, channel_name=None, actor=ALICE
     )["id"]
     task_id = uuid.uuid4().hex
     target = {"projectId": project, "bindingId": binding}
@@ -49,7 +47,7 @@ async def manager(make: Any, db_uri: str) -> Any:
         + json.dumps({"source": "slack", "factoryTarget": target})
         + " -->\nWatch Slack"
     )
-    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    tasks = app.state.scheduled_task_store
     tasks.create(
         task_id,
         "Slack manager",
@@ -61,11 +59,26 @@ async def manager(make: Any, db_uri: str) -> Any:
         session_mode="continue",
         session_id=source,
     )
-    app.state.scheduled_task_store = tasks
     conversations.set_labels(source, {SCHEDULED_TASK_ORIGIN_LABEL_KEY: task_id})
     route = f"/v1/projects/{project}/slack/links/{binding}/manager"
     response = await client.put(route, json={"task_id": task_id})
     assert response.status_code == 200, response.text
+    return binding, source, task_id, route
+
+
+@pytest_asyncio.fixture
+async def manager(make: Any, db_uri: str) -> Any:
+    app, client, project, _ = await make("factory", opted_in=True, people=True)
+    router = (await create_test_session(client))["id"]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversations.set_conversation_project(router, project)
+    conversations.set_labels(router, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
+    app.state.factory.identities.set_active_session(project, LEAD_IDENTITY_UUID, router)
+    tasks = SqlAlchemyScheduledTaskStore(db_uri)
+    app.state.scheduled_task_store = tasks
+    binding, source, task_id, route = await _associate_manager(
+        app, client, db_uri, project, "C0FORWARD"
+    )
     headers = {**_bind_runner(db_uri, source), ORCHESTRATION_SOURCE_HEADER: source}
     return SimpleNamespace(
         app=app,
@@ -312,6 +325,206 @@ async def test_a_seventh_forward_retries_after_an_earlier_input_ends(
         retry = await env.client.post("/v1/sessions/lead/events", headers=env.headers, json=event)
         assert retry.is_success, retry.text
     finally:
+        await runner.aclose()
+
+
+def _fake_runner(monkeypatch: pytest.MonkeyPatch, sent: list[dict[str, Any]]) -> httpx.AsyncClient:
+    """Answer as a runner at its HTTP boundary, recording each event body in *sent*."""
+
+    def runner_api(request: httpx.Request) -> httpx.Response:
+        if request.method == "GET" and request.url.path.endswith("/stream"):
+            # The runner's event stream opens with the heartbeat the server waits for.
+            return httpx.Response(
+                200,
+                headers={"content-type": "text/event-stream"},
+                content=b'data: {"type": "session.heartbeat"}\n\n',
+            )
+        sent.append(json.loads(request.content or b"{}"))
+        return httpx.Response(202, json={"queued": True})
+
+    runner = httpx.AsyncClient(transport=httpx.MockTransport(runner_api), base_url="http://runner")
+
+    async def runner_client(*_: Any, **__: Any) -> httpx.AsyncClient:
+        return runner
+
+    monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", runner_client)
+    return runner
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("switch_at_unlink", ["on", "off"])
+async def test_removing_a_link_drops_only_its_queued_forwards(
+    manager: Any, monkeypatch: pytest.MonkeyPatch, switch_at_unlink: str
+) -> None:
+    """A forward still queued behind a busy Lead turn must not run once its Slack link is
+    removed. A claimed forward, a forward from another manager that's still linked, and an
+    ordinary message that imitates a forward are left alone, and the Lead's transcript
+    says what was dropped."""
+    from starlette.datastructures import Headers
+
+    from omnigent.server.factory_turn_cap import entries, terminal_input
+    from omnigent.server.schemas import SessionEventInput
+    from omnigent.server.startup_inputs import session_inputs
+    from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+    from tests._helpers.polling import poll_until_async
+    from tests.server.helpers import register_test_runner
+
+    env = manager
+    env.app.state.factory_forwarded_caps_enabled = lambda: True
+    _, other, _, _ = await _associate_manager(
+        env.app, env.client, env.db_uri, env.project, "C0STILLLINKED"
+    )
+    other_headers = {**_bind_runner(env.db_uri, other), ORCHESTRATION_SOURCE_HEADER: other}
+    sent: list[dict[str, Any]] = []
+    runner = _fake_runner(monkeypatch, sent)
+
+    async def forward(headers: dict[str, str], text: str) -> str:
+        response = await env.client.post(
+            "/v1/sessions/lead/events",
+            headers=headers,
+            json={"type": "session_message", "data": {"message": text}},
+        )
+        assert response.is_success, response.text
+        [saved] = [
+            item
+            for item in env.conversations.list_pending_inputs(env.router)
+            if text in json.dumps(item.data.model_dump())
+        ]
+        return saved.id
+
+    def queued() -> dict[str, str | None]:
+        return {item.id: item.status for item in env.conversations.list_pending_inputs(env.router)}
+
+    def caps() -> dict[str, int]:
+        written = env.conversations.get_labels(env.router, (FORWARDED_INPUT_CAP_LABEL,))
+        return entries(written.get(FORWARDED_INPUT_CAP_LABEL))
+
+    try:
+        busy = await forward(env.headers, "First request")
+        # The Lead's current turn is this forward: claimed, and waiting for its end.
+        assert env.conversations.transition_pending_input(
+            env.router, busy, expected="in_progress", status="incomplete"
+        )
+        waiting = await forward(env.headers, "Second request")
+        still_linked = await forward(other_headers, "Other channel request")
+        inputs = session_inputs(env.app)
+        assert inputs is not None
+        # Another session's ordinary message, saved for the Lead, written to look like one.
+        imitation = await inputs.enqueue(
+            env.router,
+            SessionEventInput(
+                type="message",
+                data={
+                    "role": "user",
+                    "content": [
+                        {
+                            "type": "input_text",
+                            "text": f"[Message from session {other}]\nSlack request for "
+                            f"project {env.project}, binding {env.binding}, channel C0FORWARD.",
+                        }
+                    ],
+                },
+            ),
+            user_id=ALICE,
+            headers=Headers(),
+            first=False,
+        )
+        assert queued() == {
+            busy: "incomplete",
+            waiting: "in_progress",
+            still_linked: "in_progress",
+            imitation.id: "in_progress",
+        }
+        if switch_at_unlink == "off":
+            env.app.state.factory_forwarded_caps_enabled = lambda: False
+        with recorded_statements(env.db_uri) as statements:
+            removed = await env.client.delete(
+                f"/v1/projects/{env.project}/slack/links/{env.binding}"
+            )
+        assert removed.status_code == 200, removed.text
+        # Reading the Lead and writing the note load only the labels they need.
+        label_reads = [
+            " ".join(sql.lower().split()).replace('"', "").replace("`", "")
+            for sql in statements
+            if sql.lstrip().upper().startswith("SELECT") and "conversation_labels" in sql
+        ]
+        assert label_reads, statements
+        assert all("conversation_labels.key in (" in sql for sql in label_reads), label_reads
+
+        assert queued() == {
+            busy: "incomplete",
+            still_linked: "in_progress",
+            imitation.id: "in_progress",
+        }
+        assert set(caps()) == {busy, still_linked}
+        notes = [
+            item.data.message
+            for item in env.conversations.list_items(env.router, type="error").data
+        ]
+        assert notes == ["A queued Slack request wasn't sent: its Slack link was removed."]
+
+        # The Lead's turn ends; the queue then sends the still-linked manager's forward,
+        # and never the dropped one.
+        assert env.conversations.transition_pending_input(
+            env.router, busy, expected="incomplete", status=None
+        )
+        await terminal_input(
+            env.app,
+            env.conversations,
+            env.router,
+            {"type": "response.completed", "input_stable_id": busy},
+            ALICE,
+        )
+        runner_id = env.conversations.get_conversation(env.router).runner_id or "router-runner"
+        env.conversations.set_runner_id(env.router, runner_id)
+        register_test_runner(env.app, runner_id)
+        assert await inputs.deliver_pending(env.app, env.router)
+        await poll_until_async(
+            lambda: any("Other channel request" in json.dumps(body) for body in sent),
+            timeout_s=5,
+        )
+        assert not any("Second request" in json.dumps(body) for body in sent)
+    finally:
+        await runner.aclose()
+
+
+@pytest.mark.asyncio
+async def test_removing_a_link_works_with_a_session_plane_that_cant_withdraw(
+    manager: Any, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    """A session plane released before withdrawing forwards answers 404 for the request.
+    Removing the link must still succeed, leaving the queued forward as before."""
+    from omnigent.planes.api import PLANE_API_HEADER
+    from omnigent.planes.http_client import HttpTurnDelivery
+
+    env = manager
+    env.app.state.factory_forwarded_caps_enabled = lambda: True
+    runner = _fake_runner(monkeypatch, [])
+
+    def older_session_plane(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            404,
+            headers={PLANE_API_HEADER: "1.1"},
+            json={"code": "not_found", "message": "Plane route not found"},
+        )
+
+    plane = HttpTurnDelivery(token="plane", transport=httpx.MockTransport(older_session_plane))
+    try:
+        response = await env.client.post(
+            "/v1/sessions/lead/events",
+            headers=env.headers,
+            json={"type": "session_message", "data": {"message": "Queued request"}},
+        )
+        assert response.is_success, response.text
+        monkeypatch.setattr(env.app.state, "turn_delivery", plane)
+        removed = await env.client.delete(f"/v1/projects/{env.project}/slack/links/{env.binding}")
+        assert removed.status_code == 200, removed.text
+        assert len(env.conversations.list_pending_inputs(env.router)) == 1
+        assert "can't withdraw queued forwards" in caplog.text
+        listed = await env.client.get(f"/v1/projects/{env.project}/slack/links")
+        assert env.binding not in json.dumps(listed.json())
+    finally:
+        await plane.aclose()
         await runner.aclose()
 
 
