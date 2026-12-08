@@ -2402,9 +2402,9 @@ async def test_confirmed_native_submission_is_not_failed_by_its_receipt_watch(
     ]
 
 
-@pytest.mark.parametrize("failed_reads", [False, True])
+@pytest.mark.parametrize("failed_reads", [False, True, "blocked_catch_up"])
 async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect(
-    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, failed_reads: bool
+    startup_env: _Env, monkeypatch: pytest.MonkeyPatch, failed_reads: bool | str, caplog
 ) -> None:
     from dataclasses import replace
     from types import SimpleNamespace
@@ -2419,6 +2419,55 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
     conversation = env.conv_store.get_conversation(session_id)
     assert conversation is not None
     startup = env.app.state.startup_inputs
+    if failed_reads == "blocked_catch_up":
+        # Admission refusal must not turn a failed-only queue into busy-looping work.
+        from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
+        from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
+        from omnigent.stores.automatic_updates import record_expired_automatic
+        from omnigent.stores.conversation_store import MAX_PENDING_INPUTS
+
+        conversation = env.conv_store.create_conversation(agent_id=conversation.agent_id)
+        runner_id = "blocked-catch-up"
+        env.conv_store.set_runner_id(conversation.id, runner_id)
+        env.conv_store.append(
+            conversation.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=PENDING_INPUT_RESPONSE_ID,
+                    data=MessageData(role="user", content=[]),
+                    status="failed",
+                )
+                for _ in range(MAX_PENDING_INPUTS)
+            ],
+        )
+        record_expired_automatic(env.conv_store, conversation.id, trigger=uuid4().hex, since=1)
+        original_count = env.conv_store.get_automatic_expiry(conversation.id)
+        tunnels = TunnelRegistry()
+        connection = tunnels.register(
+            runner_id, AsyncMock(), HelloFrame(runner_version="0.0.0", frame_protocol_version=1)
+        )
+        env.app.state.tunnel_registry = tunnels
+        blocked_delays: list[float] = []
+
+        async def idle_sleep(delay: float) -> None:
+            blocked_delays.append(delay)
+            await poll_until_async(lambda: not startup._drains)
+            if len(blocked_delays) == 8:
+                tunnels.deregister(runner_id, connection)
+
+        monkeypatch.setattr(
+            startup_inputs, "asyncio", SimpleNamespace(**{**vars(asyncio), "sleep": idle_sleep})
+        )
+        startup.runner_changed(env.app, runner_id)
+        [(_, worker)] = startup._runner_workers.values()
+        await asyncio.wait_for(worker, timeout=10)
+        assert blocked_delays == [0.5, 1, 2, 4, 8, 16, 30, 30]
+        assert env.conv_store.get_automatic_expiry(conversation.id) == original_count
+        assert len(env.conv_store.list_pending_inputs(conversation.id)) == MAX_PENDING_INPUTS
+        assert len([record for record in caplog.records if "catch-up" in record.getMessage()]) == 1
+        assert not startup._runner_workers
+        return
     tunnels = Mock()
     tunnels.get.return_value = object()
     monkeypatch.setattr(env.app.state, "tunnel_registry", tunnels)

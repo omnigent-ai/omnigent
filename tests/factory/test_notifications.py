@@ -2298,11 +2298,22 @@ async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["saved", "unsaved", "settlement_crash"])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "saved",
+        "unsaved",
+        "settlement_crash",
+        "saved_then_dropped",
+        "timeout",
+        "uncertain",
+        "restart",
+    ],
+)
 async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
     board: _Board, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    # Real batches expose accounting races and unbounded destination label reads.
+    # Real batches expose crash double-counting, ambiguous saves and unbounded label reads.
     from fastapi import FastAPI
     from sqlalchemy import event
     from sqlalchemy.orm import Session
@@ -2335,15 +2346,18 @@ async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
     inputs = ManagedStartupInputs(board.conversations, HostRegistry())
     app = FastAPI()
     original = None
-    if mode == "saved":
+    first_counted_since = batches[0].created_at
+
+    async def save_batch(session, text, **options):
+        nonlocal original
         original = await inputs.enqueue(
             lead,
             SessionEventInput(
                 type="message",
                 data={
                     "role": "user",
-                    "stable_id": batches[1].input_id,
-                    "content": [{"type": "input_text", "text": batches[1].text}],
+                    "stable_id": options["stable_id"],
+                    "content": [{"type": "input_text", "text": text}],
                 },
             ),
             user_id=OWNER,
@@ -2351,8 +2365,47 @@ async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
             first=False,
             automatic="ticket_update",
         )
-    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
+        event.listen(Session, "before_commit", crash_before_settlement)
+        return True
+
+    def crash_before_settlement(_session):
+        raise RuntimeError("Process stopped after saving before settlement")
+
+    async def uncertain_delivery(session, text, **options):
+        if mode == "timeout":
+            raise TimeoutError("Plane response lost")
+
+    board.sent.refused.add(lead)
     worker = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
+    if mode != "saved_then_dropped":
+        assert await worker._deliver_digest(project, batches[0], batches[0].input_id)
+    if mode not in ("saved", "saved_then_dropped", "restart"):
+        assert await worker._deliver_digest(project, batches[1], batches[1].input_id)
+    if mode in ("timeout", "uncertain"):
+        worker._deliver = uncertain_delivery
+        worker._attempted_batches.clear()
+        clock[0] += 60
+        if mode == "timeout":
+            with pytest.raises(TimeoutError, match="Plane response lost"):
+                await worker._deliver_digest(project, batches[1], batches[1].input_id)
+        else:
+            assert await worker._deliver_digest(project, batches[1], batches[1].input_id)
+    elif mode in ("saved", "saved_then_dropped"):
+        worker._deliver = save_batch
+        with pytest.raises(RuntimeError, match="after saving before settlement"):
+            await worker._deliver_digest(project, batches[1], batches[1].input_id)
+        event.remove(Session, "before_commit", crash_before_settlement)
+        if mode == "saved_then_dropped":
+            assert original is not None and await inputs._expire_automatic(lead, original)
+            assert (
+                parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 1
+            )
+            first_counted_since = original.created_at
+            original = None
+    if mode == "restart":
+        worker = FactoryNotifications(board.factory, board.sent, clock=lambda: clock[0])
+    worker._attempted_batches.clear()
+    clock[0] += notifications.NO_ROUTER_MAX_AGE_SECONDS
     crashed = False
 
     def lose_process(_session):
@@ -2390,12 +2443,19 @@ async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
             assert await inputs._expire_automatic(lead, original)
             assert not await inputs._expire_automatic(lead, original)
         await inputs._catch_up(app, lead)
+        if mode == "restart":
+            assert board.conversations.list_pending_inputs(lead) == []
+            assert (
+                parse_automatic_expiry(board.conversations.get_automatic_expiry(lead)).count == 0
+            )
+            return
         [note] = board.conversations.list_pending_inputs(lead)
         assert automatic_kind(note) == "catch_up"
         text = note.data.model_dump()["content"][0]["text"]
-        count = 1 if mode == "settlement_crash" else 2
+        count = 2 if mode in ("saved", "unsaved") else 1
         assert f"about {count} automatic update" in text
-        assert time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(batches[0].created_at)) in text
+        assert time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(first_counted_since)) in text
+        assert board.sent.turns == []
         assert "Re-read the board" in text
         assert board.conversations.transition_pending_input(
             lead, note.id, expected="in_progress", status="failed"

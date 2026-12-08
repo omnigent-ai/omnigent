@@ -422,6 +422,7 @@ class ManagedStartupInputs:
         # Sessions whose capped input waited on a continuation's closure: when to try
         # again and the current back-off, doubling up to a minute.
         self._closed_retries: dict[tuple[int, str], tuple[float, float]] = {}
+        self._catch_up_refusals: dict[tuple[int, str], str | None] = {}
 
     async def enqueue(
         self,
@@ -900,14 +901,18 @@ class ManagedStartupInputs:
                         if not self.drains_here(app, conv):
                             continue
                         await restore_pending_inputs(self.conversations, conv.id)
+                        undelivered = await self.has_undelivered(conv.id)
                         if (
-                            await self.has_undelivered(conv.id)
-                            or parse_automatic_expiry(
+                            not undelivered
+                            and parse_automatic_expiry(
                                 await asyncio.to_thread(
                                     self.conversations.get_automatic_expiry, conv.id
                                 )
                             ).count
                         ):
+                            await self._housekeeping(app, conv.id)
+                            undelivered = await self.has_undelivered(conv.id)
+                        if undelivered:
                             scan_busy |= await self.deliver_pending(app, conv.id, conv)
                     after = conversations[-1].id if len(conversations) == 32 else None
                 except Exception:
@@ -1369,6 +1374,7 @@ class ManagedStartupInputs:
         """Save a trigger-derived note and reset its count in one append transaction."""
         from omnigent.server.routes._auth_helpers import get_session_owner_id
 
+        key = (current_workspace_id(), session_id)
         while True:
             conv = await asyncio.to_thread(
                 self.conversations.get_conversation,
@@ -1376,12 +1382,15 @@ class ManagedStartupInputs:
                 label_keys=(STARTUP_LABEL, STARTUP_SETTLED_BY_LABEL),
             )
             if conv is None or conv.archived or _settled_startup(conv) is not None:
+                self._catch_up_refusals.pop(key, None)
                 return
             raw = await asyncio.to_thread(self.conversations.get_automatic_expiry, session_id)
             if raw is None:
+                self._catch_up_refusals.pop(key, None)
                 return
             ledger = parse_automatic_expiry(raw)
             if not ledger.count:
+                self._catch_up_refusals.pop(key, None)
                 return
             if ledger.previous:
                 previous = await asyncio.to_thread(
@@ -1424,20 +1433,31 @@ class ManagedStartupInputs:
                         ),
                     )
             except OmnigentError as exc:
-                if exc.code != ErrorCode.CONFLICT:
-                    raise
-                current = await asyncio.to_thread(
-                    self.conversations.get_automatic_expiry, session_id
-                )
+                if exc.code == ErrorCode.CONFLICT:
+                    current = await asyncio.to_thread(
+                        self.conversations.get_automatic_expiry, session_id
+                    )
+                    if (
+                        current == input_id
+                        or await asyncio.to_thread(
+                            self.conversations.get_item, session_id, input_id
+                        )
+                        is not None
+                    ):
+                        self._catch_up_refusals.pop(key, None)
+                        return
+                    if current != raw:
+                        continue
                 if (
-                    current == input_id
-                    or await asyncio.to_thread(self.conversations.get_item, session_id, input_id)
-                    is not None
+                    key not in self._catch_up_refusals
+                    or self._catch_up_refusals[key] != ledger.previous
                 ):
-                    return
-                if current == raw:
-                    raise
-                continue
+                    _logger.warning(
+                        "Admission refused catch-up for session %s: %s", session_id, exc
+                    )
+                    self._catch_up_refusals[key] = ledger.previous
+                return
+            self._catch_up_refusals.pop(key, None)
             return
 
     async def _waits_out_session_move(self, session_id: str, exc: Exception) -> bool:
@@ -1593,3 +1613,4 @@ class ManagedStartupInputs:
         await asyncio.gather(*tasks, return_exceptions=True)
         self._workers.clear()
         self._runner_workers.clear()
+        self._catch_up_refusals.clear()
