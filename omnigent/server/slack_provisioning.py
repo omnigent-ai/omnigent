@@ -178,8 +178,7 @@ class SlackAutomationConfig:
             relay_url = app_url
         services = os.environ.get("OMNIGENT_SLACK_AUTOMATION_MCP_SERVICES")
         return cls(
-            api_url=os.environ.get("OMNIGENT_SLACK_AUTOMATION_API_URL", "").strip().rstrip("/")
-            or HACK_DEFAULT_AUTOMATION_API_URL,
+            api_url=os.environ.get("OMNIGENT_SLACK_AUTOMATION_API_URL", "").strip().rstrip("/"),
             relay_url=relay_url,
             agent=os.environ.get("OMNIGENT_SLACK_AUTOMATION_AGENT", "").strip() or DEFAULT_AGENT,
             model=os.environ.get("OMNIGENT_SLACK_AUTOMATION_MODEL", "").strip()
@@ -198,10 +197,6 @@ class SlackAutomationConfig:
             bot_user_id=os.environ.get("OMNIGENT_SLACK_BOT_USER_ID", "").strip(),
         )
 
-
-# HACK: this branch's shared deployment, hard-coded so its Slack links work without deploy
-# config. The reference policy rejects it on any pull request; remove before merging to main.
-HACK_DEFAULT_AUTOMATION_API_URL = "https://dbc-a5d4177a-49dc.cloud.databricks.com/api/2.0/omnigent"
 
 #: Shown on a link while the app has no automation service; names the exact setting.
 MISSING_AUTOMATION_URL = (
