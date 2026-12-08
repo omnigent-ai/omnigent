@@ -314,6 +314,9 @@ _MCP_PROTOCOL_VERSION = "2024-11-05"
 # on its MCP stdout. Standard MCP notification — unrelated to the
 # experimental Claude Channels feature that this module no longer
 # uses.
+# Match Claude's default until an explicit evaluate-policy timeout is configured.
+# If that timeout changes, use this same constant for it and the deadline.
+_CLAUDE_POLICY_HOOK_TIMEOUT_S = 600.0
 TOOLS_CHANGED_READY_TIMEOUT_S = 30.0
 _TOOLS_CHANGED_POST_TIMEOUT_S = 10.0
 # The control POST carries an empty JSON object; anything larger is not ours.
@@ -2890,14 +2893,21 @@ def build_hook_settings(
                 str(bridge_dir),
             ]
         )
+        from omnigent.native.native_policy_hook import POLICY_HOOK_DEADLINE_MARGIN_S
+
+        policy_wait_s = int(_CLAUDE_POLICY_HOOK_TIMEOUT_S - POLICY_HOOK_DEADLINE_MARGIN_S)
         evaluate_policy_command = (
-            "p=$(cat); "
+            "hook_started=$(date +%s); p=$(cat); "
             f"if [ -r {relay_env_quoted} ] && command -v curl >/dev/null 2>&1; then "
             f". {relay_env_quoted}; "
             "out=$(printf '%s' \"$p\" | "
-            + relay_curl("/hook/claude/evaluate-policy", max_time=86400, options="-sf")
+            + relay_curl(
+                "/hook/claude/evaluate-policy",
+                max_time=policy_wait_s,
+                options='-sf -H "X-Omnigent-Policy-Started-At: $hook_started"',
+            )
             + ") && { printf '%s' \"$out\"; exit 0; }; fi; "
-            f"printf '%s' \"$p\" | {evaluate_policy_python}"
+            f'printf \'%s\' "$p" | {evaluate_policy_python} --hook-started-at "$hook_started"'
         )
         evaluate_policy_hook: _JsonObject = {
             "type": "command",
@@ -9382,15 +9392,18 @@ def _tool_relay_handler_factory(
             # Heavy policy imports stay off this module's import path (hook
             # subprocesses import it); the relay runs inside the runner
             # process where these modules are already loaded.
-            import httpx
 
             from omnigent.native.native_policy_hook import (
+                _EVALUATE_POLICY_HELD_POLL_FLOOR_S,
                 _EVALUATE_POLICY_RETRY_BUDGET_S,
                 _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S,
                 _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                _HELD_POLL_SEVER_ERRORS,
+                _UNREACHABLE_OR_TORN_ERRORS,
                 evaluation_response_to_hook_output,
                 fail_ask_hook_output,
                 hook_payload_to_evaluation_request,
+                policy_hook_deadline,
             )
 
             raw_event = payload.get("hook_event_name")
@@ -9429,40 +9442,79 @@ def _tool_relay_handler_factory(
             verdict: object = None
             last_error: str | None = None
             attempts = 0
-            non_connect_failures = 0
+            from omnigent.util.http_retry import (
+                bounded_retry_after_seconds,
+                jittered_retry_delay,
+            )
+
+            absolute_deadline = policy_hook_deadline(
+                _CLAUDE_POLICY_HOOK_TIMEOUT_S,
+                self.headers.get("X-Omnigent-Policy-Started-At"),
+            )
             deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
             backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
-            retry_delay = 0.4
-            while non_connect_failures < 3:
-                if attempts:
-                    time.sleep(retry_delay)
+            while True:
+                remaining = absolute_deadline - time.monotonic()
+                if remaining <= 0:
+                    last_error = "hook deadline exhausted"
+                    break
                 attempts += 1
-                retry_delay = 0.4
+                attempt_started = time.monotonic()
+                held_poll_severed = False
+                retry_delay = backoff_s
                 future = asyncio.run_coroutine_threadsafe(
                     policy_client.post(url, json=request_body), loop
                 )
                 try:
-                    resp = future.result(timeout=86400.0)
+                    resp = future.result(timeout=remaining)
                 except Exception as exc:  # noqa: BLE001 — shaped fail-closed below
                     last_error = str(exc).strip() or type(exc).__name__
-                    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-                        # Resolver failures can outlast three quick attempts.
-                        if time.monotonic() + backoff_s >= deadline:
-                            break
-                        retry_delay = backoff_s
-                        backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
-                    else:
-                        non_connect_failures += 1
-                    continue
-                if resp.status_code != HTTPStatus.OK:
+                    held_poll_severed = (
+                        isinstance(exc, _HELD_POLL_SEVER_ERRORS)
+                        and time.monotonic() - attempt_started
+                        >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
+                    )
+                    if not isinstance(exc, _UNREACHABLE_OR_TORN_ERRORS):
+                        break
+                else:
+                    if time.monotonic() >= absolute_deadline:
+                        last_error = "hook deadline exhausted"
+                        break
+                    if resp.status_code == HTTPStatus.OK:
+                        try:
+                            verdict = json.loads(resp.content)
+                        except (ValueError, TypeError):
+                            last_error = "malformed EvaluationResponse body"
+                        break
                     last_error = f"server returned HTTP {resp.status_code}"
-                    non_connect_failures += 1
+                    if resp.status_code == 429:
+                        retry_delay = bounded_retry_after_seconds(
+                            resp,
+                            fallback=backoff_s,
+                            max_delay=_EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                        )
+                    elif resp.status_code < 500 and resp.status_code != 499:
+                        break
+                    # A slow HTTP error alone does not establish a healthy held poll.
+                finally:
+                    # Cancelling the upstream HTTP coroutine closes its held connection.
+                    future.cancel()
+                if held_poll_severed:
+                    deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
+                    backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
                     continue
-                try:
-                    verdict = json.loads(resp.content)
-                except (ValueError, TypeError):
-                    last_error = "malformed EvaluationResponse body"
-                break
+                retry_delay = (
+                    jittered_retry_delay(
+                        None,
+                        backoff=retry_delay,
+                        max_delay=_EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                    )
+                    or backoff_s
+                )
+                if time.monotonic() + retry_delay >= min(deadline, absolute_deadline):
+                    break
+                time.sleep(retry_delay)
+                backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
             if not isinstance(verdict, dict) or not verdict.get("result"):
                 _logger.warning(
                     "policy_eval_relay_failure: session=%s hook_event=%s "
