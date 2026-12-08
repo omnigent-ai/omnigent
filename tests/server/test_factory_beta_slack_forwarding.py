@@ -437,8 +437,19 @@ async def test_removing_a_link_drops_only_its_queued_forwards(
         }
         if switch_at_unlink == "off":
             env.app.state.factory_forwarded_caps_enabled = lambda: False
-        removed = await env.client.delete(f"/v1/projects/{env.project}/slack/links/{env.binding}")
+        with recorded_statements(env.db_uri) as statements:
+            removed = await env.client.delete(
+                f"/v1/projects/{env.project}/slack/links/{env.binding}"
+            )
         assert removed.status_code == 200, removed.text
+        # Reading the Lead and writing the note load only the labels they need.
+        label_reads = [
+            " ".join(sql.lower().split()).replace('"', "").replace("`", "")
+            for sql in statements
+            if sql.lstrip().upper().startswith("SELECT") and "conversation_labels" in sql
+        ]
+        assert label_reads, statements
+        assert all("conversation_labels.key in (" in sql for sql in label_reads), label_reads
 
         assert queued() == {
             busy: "incomplete",

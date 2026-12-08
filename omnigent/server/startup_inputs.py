@@ -1367,7 +1367,10 @@ class ManagedStartupInputs:
             _publish_status,
         )
 
-        if await asyncio.to_thread(self.conversations.get_conversation, session_id) is None:
+        if (
+            await asyncio.to_thread(self.conversations.get_conversation, session_id, label_keys=())
+            is None
+        ):
             return
 
         persisted = await asyncio.to_thread(
