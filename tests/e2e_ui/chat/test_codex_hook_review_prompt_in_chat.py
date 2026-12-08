@@ -108,8 +108,4 @@ def test_chat_surfaces_codex_hook_review_prompt(
             timeout_s=90.0,
             interval_s=2.0,
         )
-        _open_terminal_view(page)
-        _wait_terminal_connected(page)
-
-        _ensure_chat_view(page)
         expect(chat_notice.first).to_be_visible(timeout=_NOTICE_TIMEOUT_MS)

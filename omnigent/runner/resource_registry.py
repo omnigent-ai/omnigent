@@ -664,7 +664,7 @@ class SessionResourceRegistry:
         # or stop outliving its turn. Set via
         # :meth:`set_session_background_publisher`.
         self._session_background_publisher: Callable[[str, bool], None] | None = None
-        self._codex_hooks_review_publisher: Callable[[str], None] | None = None
+        self._codex_hooks_review_publisher: Callable[[str, Callable[[], bool]], None] | None = None
         # Latest PTY-derived status (running/idle) per session. Lets
         # :meth:`_handle_terminal_exit` tell a clean shutdown (idle) from a
         # mid-turn crash. Written from the watcher thread and the turn-start
@@ -791,12 +791,15 @@ class SessionResourceRegistry:
         """
         self._session_background_publisher = publisher
 
-    def set_codex_hooks_review_publisher(self, publisher: Callable[[str], None]) -> None:
+    def set_codex_hooks_review_publisher(
+        self, publisher: Callable[[str, Callable[[], bool]], None]
+    ) -> None:
         """Install the callback that tells a session's chat its Codex TUI awaits a hooks review.
 
         Invoked on the event loop each time Codex's "Hooks need review" screen appears.
 
-        :param publisher: Callable ``(session_id) -> None``.
+        :param publisher: Callable ``(session_id, still_showing) -> None``; ``still_showing``
+            reports whether that appearance of the screen is still current.
         """
         self._codex_hooks_review_publisher = publisher
 
@@ -2208,23 +2211,28 @@ class SessionResourceRegistry:
             ):
                 _publish_inferred_running(edge, turn, None)
 
-        hooks_review_shown = False
+        # A fresh token per appearance of Codex's hooks review; None while it is hidden.
+        hooks_review_appearance: object | None = None
 
-        def _publish_hooks_review() -> None:
-            if hooks_review_publisher is not None and _owns_terminal():
-                hooks_review_publisher(session_id)
+        def _publish_hooks_review(appearance: object) -> None:
+            def _still_showing() -> bool:
+                return hooks_review_appearance is appearance and _owns_terminal()
+
+            if hooks_review_publisher is not None and _still_showing():
+                hooks_review_publisher(session_id, _still_showing)
 
         def _check_codex_hooks_review() -> None:
-            nonlocal hooks_review_shown
+            nonlocal hooks_review_appearance
             from omnigent.harnesses.codex_native.bridge import codex_hooks_review_visible
 
             pane = instance.last_pane_text()
             if pane is None:
                 return
-            visible = codex_hooks_review_visible(pane)
-            if visible and not hooks_review_shown:
-                loop.call_soon_threadsafe(_publish_hooks_review)
-            hooks_review_shown = visible
+            if not codex_hooks_review_visible(pane):
+                hooks_review_appearance = None
+            elif hooks_review_appearance is None:
+                appearance = hooks_review_appearance = object()
+                loop.call_soon_threadsafe(_publish_hooks_review, appearance)
 
         def _on_tick() -> None:
             nonlocal native_input_ready

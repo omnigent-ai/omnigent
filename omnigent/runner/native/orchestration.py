@@ -3355,7 +3355,8 @@ async def _post_native_launch_notice(
     code: str,
     notice: str,
     title: str | None = None,
-) -> None:
+    source_id: str | None = None,
+) -> bool:
     """Surface an informational launch notice (e.g. an ignored effort setting).
 
     Posts an ``error`` item with ``level: "info"`` so the web UI renders a
@@ -3367,9 +3368,11 @@ async def _post_native_launch_notice(
     :param code: Stable notice code, e.g. ``"pi_native_effort_ignored"``.
     :param notice: The user-facing notice text to surface.
     :param title: Optional headline the collapsed notice shows instead of "Notice".
+    :param source_id: Optional idempotency key; reposting it never adds a second notice.
+    :returns: ``True`` when the server accepted the notice.
     """
     if server_client is None:
-        return
+        return False
     item_data: dict[str, str] = {
         "source": "execution",
         "code": code,
@@ -3378,13 +3381,13 @@ async def _post_native_launch_notice(
     }
     if title is not None:
         item_data["title"] = title
+    data: dict[str, object] = {"item_type": "error", "item_data": item_data}
+    if source_id is not None:
+        data["source_id"] = source_id
     try:
         resp = await server_client.post(
             f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/events",
-            json={
-                "type": "external_conversation_item",
-                "data": {"item_type": "error", "item_data": item_data},
-            },
+            json={"type": "external_conversation_item", "data": data},
             timeout=30.0,
         )
         resp.raise_for_status()
@@ -3395,6 +3398,8 @@ async def _post_native_launch_notice(
             session_id,
             exc_info=True,
         )
+        return False
+    return True
 
 
 _CODEX_HOOKS_REVIEW_NOTICE_TITLE = "Codex's terminal is waiting for you to review hooks"
@@ -3404,21 +3409,44 @@ _CODEX_HOOKS_REVIEW_NOTICE = (
 )
 
 
+_CODEX_HOOKS_REVIEW_RETRY_DELAYS_S: tuple[float, ...] = (2.0, 5.0, 10.0, 30.0)
+
+
+async def _codex_hooks_review_retry_sleep(delay: float) -> None:
+    """Sleep between hooks-review notice attempts (patched to a no-op in tests)."""
+    await asyncio.sleep(delay)
+
+
 async def _post_codex_hooks_review_notice(
-    session_id: str, server_client: httpx.AsyncClient | None
+    session_id: str,
+    server_client: httpx.AsyncClient | None,
+    still_showing: Callable[[], bool],
 ) -> None:
     """Tell the chat that Codex's terminal is waiting on its startup hooks review.
 
+    Retries a notice the server did not accept for as long as the review stays on screen.
+
     :param session_id: Session whose Codex TUI shows the review, e.g. ``"conv_abc123"``.
     :param server_client: Runner Omnigent server client (``None`` in tests).
+    :param still_showing: Returns whether this appearance of the review is still on screen.
     """
-    await _post_native_launch_notice(
-        session_id=session_id,
-        server_client=server_client,
-        code="codex_hooks_review_pending",
-        notice=_CODEX_HOOKS_REVIEW_NOTICE,
-        title=_CODEX_HOOKS_REVIEW_NOTICE_TITLE,
-    )
+    if server_client is None:
+        return
+    source_id = f"codex-hooks-review:{uuid.uuid4().hex}"
+    for retry_delay_s in (*_CODEX_HOOKS_REVIEW_RETRY_DELAYS_S, None):
+        if not still_showing():
+            return
+        if await _post_native_launch_notice(
+            session_id=session_id,
+            server_client=server_client,
+            code="codex_hooks_review_pending",
+            notice=_CODEX_HOOKS_REVIEW_NOTICE,
+            title=_CODEX_HOOKS_REVIEW_NOTICE_TITLE,
+            source_id=source_id,
+        ):
+            return
+        if retry_delay_s is not None:
+            await _codex_hooks_review_retry_sleep(retry_delay_s)
 
 
 _CODEX_THREAD_RESET_NOTICE = (
