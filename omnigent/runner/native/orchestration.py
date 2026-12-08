@@ -6712,7 +6712,10 @@ async def _record_agent_startup_pending(
         session_id,
         waited_seconds,
         code,
-        " (a sign-in prompt is on screen)" if prompt_kind == "sign_in" else "",
+        {
+            "sign_in": " (a sign-in prompt is on screen)",
+            "hook_review": " (a hook review is on screen)",
+        }.get(prompt_kind or "", ""),
         extra=pending_event,
     )
     return prompt_kind

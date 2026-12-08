@@ -4900,34 +4900,51 @@ _LATE_SIGN_IN_SCREEN = (
 
 
 @pytest.mark.parametrize(
-    ("late_screens", "records_while_waiting", "record_at_plan_setup", "state_published_at_clear"),
+    (
+        "login_required",
+        "late_screens",
+        "records_while_waiting",
+        "record_at_plan_setup",
+        "state_published_at_clear",
+    ),
     [
-        ((), ["agent_startup_pending"], "agent_startup_pending", [True]),
+        (False, (), ["agent_startup_pending"], "agent_startup_pending", [True]),
         (
+            False,
             (_LATE_SIGN_IN_SCREEN,),
             ["agent_startup_pending", "databricks_sign_in_pending"],
             None,
             [False, True],
         ),
         (
+            False,
             (_HOOK_REVIEW_SCREEN,),
             ["agent_startup_pending", "codex_hook_review_pending"],
             None,
             [False, True],
         ),
         (
+            False,
             (_LATE_SIGN_IN_SCREEN, _HOOK_REVIEW_SCREEN),
             ["agent_startup_pending", "databricks_sign_in_pending", "codex_hook_review_pending"],
             None,
             [False, True],
         ),
+        (True, (_HOOK_REVIEW_SCREEN,), ["", "codex_hook_review_pending"], None, [False, True]),
     ],
-    ids=["still-starting", "late-sign-in", "late-hook-review", "sign-in-then-hook-review"],
+    ids=[
+        "still-starting",
+        "late-sign-in",
+        "late-hook-review",
+        "sign-in-then-hook-review",
+        "login-wait-then-hook-review",
+    ],
 )
 @pytest.mark.asyncio
 async def test_codex_discover_thread_and_forward_hands_a_waiting_turn_over_at_thread_start(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    login_required: bool,
     late_screens: tuple[str, ...],
     records_while_waiting: list[str],
     record_at_plan_setup: str | None,
@@ -4939,7 +4956,7 @@ async def test_codex_discover_thread_and_forward_hands_a_waiting_turn_over_at_th
     A chat turn waits on the still-starting record rather than failing, so a
     launcher that only later asks for a sign-in, or Codex reviewing its hooks
     only later, must still replace the record with that prompt's card, and a
-    review after a completed sign-in replaces the sign-in card. When the
+    review after a completed sign-in or during a login wait replaces that card. When the
     thread starts, what a turn arriving during Plan setup sees depends on the
     record: a still-starting record stays until the bridge state is up, so that
     turn keeps waiting; a prompt record is already resolved and is cleared
@@ -4962,14 +4979,15 @@ async def test_codex_discover_thread_and_forward_hands_a_waiting_turn_over_at_th
 
     def _record_code() -> str | None:
         failure = codex_native_bridge.read_bridge_startup_failure(tmp_path)
-        return failure.code if failure is not None else None
+        # The login wait's up-front record has no code and reads as "".
+        return (failure.code or "") if failure is not None else None
 
     async def _fake_wait(*_args: object, **kwargs: object) -> str:
         wait_calls.append(kwargs)
-        if len(wait_calls) == 1:
+        if len(wait_calls) == 1 and not login_required:
             raise TimeoutError
         records_seen.append(_record_code())
-        step = len(wait_calls) - 2
+        step = len(wait_calls) - (1 if login_required else 2)
         if step < len(late_screens):
             # The previous screen stays up for several polls first; a prompt already
             # recorded is not recorded again.
@@ -5023,13 +5041,15 @@ async def test_codex_discover_thread_and_forward_hands_a_waiting_turn_over_at_th
                 terminal_instance=pane,  # type: ignore[arg-type]
                 thread_start_timeout_seconds=120.0,
                 apply_plan_mode=_plan_setup,
+                login_required=login_required,
             ),
             timeout=10.0,
         )
     finally:
         _AUTO_CODEX_APP_SERVERS.pop(session_id, None)
 
-    expected_waits = [{"timeout": 120.0}] + [{"timeout": None}] * len(records_while_waiting)
+    budget_wait = [] if login_required else [{"timeout": 120.0}]
+    expected_waits = budget_wait + [{"timeout": None}] * len(records_while_waiting)
     assert wait_calls == expected_waits
     # The record each open-ended wait began with, then none once forwarding starts.
     assert records_seen == [*records_while_waiting, None]
