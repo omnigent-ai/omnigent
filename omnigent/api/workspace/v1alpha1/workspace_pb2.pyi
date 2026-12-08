@@ -97,6 +97,12 @@ class ChangedFileProblem(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     CHANGED_FILE_PROBLEM_FILTERED: _ClassVar[ChangedFileProblem]
     CHANGED_FILE_PROBLEM_MISSING_OBJECT: _ClassVar[ChangedFileProblem]
 
+class NestedRepositoryHandling(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
+    __slots__ = ()
+    NESTED_REPOSITORY_HANDLING_UNSPECIFIED: _ClassVar[NestedRepositoryHandling]
+    NESTED_REPOSITORY_HANDLING_AS_GITLINK: _ClassVar[NestedRepositoryHandling]
+    NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES: _ClassVar[NestedRepositoryHandling]
+
 class RepositoryContextProblem(int, metaclass=_enum_type_wrapper.EnumTypeWrapper):
     __slots__ = ()
     REPOSITORY_CONTEXT_PROBLEM_UNSPECIFIED: _ClassVar[RepositoryContextProblem]
@@ -172,6 +178,9 @@ GIT_ENTRY_KIND_SUBMODULE: GitEntryKind
 CHANGED_FILE_PROBLEM_UNSPECIFIED: ChangedFileProblem
 CHANGED_FILE_PROBLEM_FILTERED: ChangedFileProblem
 CHANGED_FILE_PROBLEM_MISSING_OBJECT: ChangedFileProblem
+NESTED_REPOSITORY_HANDLING_UNSPECIFIED: NestedRepositoryHandling
+NESTED_REPOSITORY_HANDLING_AS_GITLINK: NestedRepositoryHandling
+NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES: NestedRepositoryHandling
 REPOSITORY_CONTEXT_PROBLEM_UNSPECIFIED: RepositoryContextProblem
 REPOSITORY_CONTEXT_PROBLEM_NOT_A_REPOSITORY: RepositoryContextProblem
 REPOSITORY_CONTEXT_PROBLEM_UNSUPPORTED_CONFIG: RepositoryContextProblem
@@ -520,14 +529,16 @@ class WorkingFileMetadata(_message.Message):
     def __init__(self, size: _Optional[int] = ..., modified_unix_nanos: _Optional[int] = ..., changed_unix_nanos: _Optional[int] = ..., inode: _Optional[int] = ..., device: _Optional[int] = ...) -> None: ...
 
 class ListWorkingCopyChangesRequest(_message.Message):
-    __slots__ = ("comparison", "repository", "from_snapshot")
+    __slots__ = ("comparison", "repository", "from_snapshot", "nested_repositories")
     COMPARISON_FIELD_NUMBER: _ClassVar[int]
     REPOSITORY_FIELD_NUMBER: _ClassVar[int]
     FROM_SNAPSHOT_FIELD_NUMBER: _ClassVar[int]
+    NESTED_REPOSITORIES_FIELD_NUMBER: _ClassVar[int]
     comparison: Comparison
     repository: str
     from_snapshot: bool
-    def __init__(self, comparison: _Optional[_Union[Comparison, _Mapping]] = ..., repository: _Optional[str] = ..., from_snapshot: _Optional[bool] = ...) -> None: ...
+    nested_repositories: NestedRepositoryHandling
+    def __init__(self, comparison: _Optional[_Union[Comparison, _Mapping]] = ..., repository: _Optional[str] = ..., from_snapshot: _Optional[bool] = ..., nested_repositories: _Optional[_Union[NestedRepositoryHandling, str]] = ...) -> None: ...
 
 class ListWorkingCopyChangesResponse(_message.Message):
     __slots__ = ("base", "files", "unrepresentable_names")
