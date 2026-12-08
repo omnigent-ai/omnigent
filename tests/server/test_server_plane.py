@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import FastAPI, Request
 
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.planes.guards import CONVERSATION_READS, PlaneWriteError
@@ -74,11 +74,13 @@ def test_default_and_all_mount_the_same_routes(plane_app, monkeypatch) -> None:
     assert any(path == FACTORY_PATH and "GET" in methods for path, methods, _ in _routes(default))
 
 
+@pytest.mark.asyncio
 @pytest.mark.parametrize("plane", ["all", "session", "project"])
-def test_plane_store_write_contract(plane_app, db_uri: str, plane: str) -> None:
+async def test_plane_store_write_contract(plane_app, db_uri: str, plane: str) -> None:
     # App wiring can retain an unguarded store even when a standalone wrapper looks correct.
     seeded = SqlAlchemyConversationStore(db_uri).create_conversation(title="Existing session")
-    factory = plane_app(plane).state.factory
+    app = plane_app(plane)
+    factory = app.state.factory
     store = factory.conversation_store
     assert store is not None
     assert store.get_conversation(seeded.id).title == "Existing session"
@@ -97,6 +99,34 @@ def test_plane_store_write_contract(plane_app, db_uri: str, plane: str) -> None:
     project = SqlAlchemyProjectStore(db_uri).create(uuid.uuid4().hex, "Write contract", ALICE)
     updated = factory.settings.update(project.id, actor_user_id=ALICE, changes={"enabled": True})
     assert updated.config["factory"]["enabled"] is True
+    from omnigent.errors import ErrorCode, OmnigentError
+    from omnigent.factory.access import FactoryCaller
+    from omnigent.factory.identity_sessions import start_identity_session
+    from omnigent.server.auth import LEVEL_MANAGE
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    identity = factory.identities.create_identity(project.id, actor_user_id=ALICE, name="Reviewer")
+    if plane == "project":
+        # A future route move must refuse a missing transport, not create in the read-only process.
+        with pytest.raises(OmnigentError) as error:
+            await start_identity_session(
+                Request({"type": "http", "app": app, "headers": []}),
+                factory,
+                FactoryCaller(ALICE, updated, LEVEL_MANAGE),
+                identity.id,
+            )
+        assert error.value.code == ErrorCode.RUNNER_UNAVAILABLE
+        assert "session-plane client" in str(error.value)
+    else:
+        role_session = store.create_conversation(
+            project_id=project.id,
+            labels={PROJECT_IDENTITY_LABEL_KEY: identity.id},
+        )
+        assert factory.identities.set_active_session(
+            project.id, identity.id, role_session.id, expected=None
+        )
+        assert await store.delete_conversation(role_session.id)
+        assert factory.identities.get_identity(project.id, identity.id).active_session_id is None
 
 
 @pytest.mark.asyncio

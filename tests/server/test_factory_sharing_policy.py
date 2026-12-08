@@ -99,6 +99,8 @@ def test_a_deployment_s_wider_read_only_set_is_the_cap(
 
     assert policy.level(project, BOB) == LEVEL_EDIT
     assert policy.levels([project.id], BOB) == {project.id: LEVEL_EDIT}
+    with shares._session_immediate("check_locked_project_access") as session:
+        assert policy.level_in_transaction(project, BOB, session=session) == LEVEL_EDIT
     assert _granted(policy, project, LEVEL_EDIT) and not _granted(policy, project, LEVEL_MANAGE)
 
 
@@ -279,6 +281,11 @@ def test_an_unknown_project_level_gives_nothing_in_any_mode(
     assert policy.level(project, BOB) is None
     assert policy.levels([project.id], BOB) == {}
     assert policy.level(project, ALICE) == LEVEL_MANAGE
+    with SqlProjectShareProvider(db_uri)._session_immediate(
+        "check_locked_project_access"
+    ) as session:
+        assert policy.level_in_transaction(project, BOB, session=session) is None
+        assert policy.level_in_transaction(project, ALICE, session=session) == LEVEL_MANAGE
     if mode != "on":
         # Read-only modes give READ only for a level that reaches it.
         assert policy.session_levels(BOB, sessions) == {}

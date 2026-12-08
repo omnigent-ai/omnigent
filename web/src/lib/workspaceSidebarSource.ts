@@ -75,6 +75,8 @@ export interface WorkspaceSidebarSource {
   ) => Promise<ContentSearchResult>;
   /** Whether the session's host serves Git comparisons; false until a route serves them. */
   servesGitComparisons: (sessionId: string, signal?: AbortSignal) => Promise<boolean>;
+  /** Whether the host lists the working copy from snapshot commits; false when unsure. */
+  servesWorkingCopySnapshots: (sessionId: string, signal?: AbortSignal) => Promise<boolean>;
   resolveWorkingCopyBase: (
     sessionId: string,
     comparison: ComparisonInit,
@@ -305,6 +307,16 @@ export const DEFAULT_WORKSPACE_SIDEBAR_SOURCE: WorkspaceSidebarSource = {
       rethrowIfAborted(signal);
       // The host answered, so it serves the method; the listing shows its answer.
       if (error instanceof Error && error.name === "ConnectError") return true;
+      throw error;
+    }
+  },
+  servesWorkingCopySnapshots: async (sessionId, signal) => {
+    try {
+      return await workspaceSidebarApi().servesWorkingCopySnapshots(sessionId, signal);
+    } catch (error) {
+      rethrowIfAborted(signal);
+      // Without an answer the runner keeps listing the working copy, as before.
+      if (error instanceof Error) return false;
       throw error;
     }
   },

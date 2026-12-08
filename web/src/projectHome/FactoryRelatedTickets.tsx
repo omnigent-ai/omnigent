@@ -5,7 +5,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { copyText } from "@/lib/clipboard";
 import { factoryKeys, listRelatedTickets, type FactoryStage } from "@/lib/factoryApi";
-import { Link, useLocation, useRebasePath } from "@/lib/routing";
+import { Link, useLocation, useRebasePath, useSearchParams } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
 import { PROJECT_PANEL_TICKET_PARAM, projectTicketPanelSearch } from "./projectHomeNavigation";
 
@@ -21,6 +21,7 @@ export function FactoryRelatedTickets({
   relatedIds: readonly string[];
   stages: readonly FactoryStage[];
 }) {
+  const [search] = useSearchParams();
   const related = useInfiniteQuery({
     // Keyed by the ids, so linking or unlinking one reads the list again.
     queryKey: [...factoryKeys.ticket(projectId, ticketId), "related", ...relatedIds],
@@ -41,7 +42,7 @@ export function FactoryRelatedTickets({
         {tickets.map((ticket) => (
           <li key={ticket.id}>
             <Link
-              to={projectTicketPanelSearch(ticket.id)}
+              to={projectTicketPanelSearch(ticket.id, search)}
               className="flex min-w-0 items-center gap-2 rounded-md py-0.5 underline-offset-2 hover:underline"
             >
               <span className="min-w-0 flex-1 truncate" title={ticket.title}>

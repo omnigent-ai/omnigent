@@ -105,4 +105,37 @@ describe("useBranchCommits", () => {
     await waitFor(() => expect(ranges()).toEqual([TYPED, BRANCH_RANGE]));
     expect(vi.mocked(fetchBranchCommits).mock.calls[1][3]).toBe(".worktrees/other");
   });
+
+  it("asks again while the host captures the working copy, until its entry is there", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    try {
+      vi.mocked(fetchBranchCommits)
+        .mockResolvedValueOnce({
+          kind: "listed",
+          commits: [],
+          truncated: false,
+          workingCopy: null,
+          capturingWorkingCopy: true,
+          baseDisplay: "v1",
+        })
+        .mockResolvedValueOnce({
+          kind: "listed",
+          commits: [],
+          truncated: false,
+          workingCopy: { capturedAtMs: 1 },
+          capturingWorkingCopy: false,
+          baseDisplay: "v1",
+        });
+      const { result } = renderCommits(null);
+      await waitFor(() => expect(fetchBranchCommits).toHaveBeenCalledTimes(1));
+      await vi.advanceTimersByTimeAsync(2_500);
+      await waitFor(() =>
+        expect(result.current.view).toMatchObject({ workingCopy: { capturedAtMs: 1 } }),
+      );
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(fetchBranchCommits).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

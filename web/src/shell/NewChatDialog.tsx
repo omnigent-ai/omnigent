@@ -2388,6 +2388,9 @@ export function NewChatLandingScreen({
   );
 }
 
+/** Stands in for the custom agent a draft is still creating. */
+const PENDING_AGENT_ID = "__pending_custom_agent__";
+
 function NewChatLandingContent({
   siblingSourceId,
   siblingSource,
@@ -2538,18 +2541,47 @@ function NewChatLandingContent({
     projectLaunch,
   ]);
 
+  // The remembered agent a visit seeds from, read per visit (mount and project reset)
+  // rather than per render, so the lookup pins and the selection share one source and
+  // another tab's later pick doesn't change which agent this visit waits on.
+  const [rememberedAgentId, setRememberedAgentId] = useState(readLastAgentId);
   // Preserve a configured agent through name deduplication when it is in the
   // catalog or first 30 Mine sessions. Templates render while Mine is loading.
+  // The draft's selection this visit restored; a project reset discards it with the pick.
+  const [restoredPickedAgentId, setRestoredPickedAgentId] = useState(() =>
+    landingDraft?.project === projectParam ? landingDraft.pickedAgentId : null,
+  );
   const {
     data: agents,
     isLoading: agentsLoading,
     isError: agentsError,
-    isPlaceholderData: agentsArePlaceholder,
+    isPlaceholderData: agentsAreCatalogOnly,
+    pinnedAgentsResolved,
+    pinnedAgentStatus,
   } = useAvailableAgents({
-    pinnedAgentIds: [prefillConfig?.agentId, prefillConfig?.launchAgentId].filter(
-      (id): id is string => id != null,
-    ),
+    pinnedAgentIds: [
+      prefillConfig?.agentId,
+      prefillConfig?.launchAgentId,
+      rememberedAgentId,
+      // Only a draft this visit restores; another project's selection is discarded.
+      restoredPickedAgentId,
+    ].filter((id): id is string => id != null && id !== "" && id !== PENDING_AGENT_ID),
   });
+  // Wait only for the highest-priority unresolved choice, skipping absent hints. An absent
+  // explicit project agent remains unavailable instead of being replaced.
+  const startingAgentIds = [
+    restoredPickedAgentId,
+    prefillConfig?.launchAgentId,
+    prefillConfig?.agentId,
+    rememberedAgentId,
+  ].filter((id): id is string => id != null && id.trim() !== "" && id !== PENDING_AGENT_ID);
+  const startingAgentStatus = startingAgentIds
+    .map((id) => ({ id, status: pinnedAgentStatus?.[id] }))
+    .find(({ id, status }) => status !== "absent" || id === prefillConfig?.agentId)?.status;
+  const hasStartingAgent = startingAgentIds.length > 0;
+  const agentsArePlaceholder = hasStartingAgent
+    ? startingAgentStatus === "pending"
+    : agentsAreCatalogOnly && !pinnedAgentsResolved;
   const info = useServerInfo();
   // refetchOnFocus: returning from a terminal `omni setup` must clear the
   // readiness badge even if the live push was missed while the tab was hidden.
@@ -2622,7 +2654,6 @@ function NewChatLandingContent({
   const [createAgentOpen, setCreateAgentOpen] = useState(false);
   const [pendingAgent, setPendingAgent] = useState<AgentBundleInput | null>(null);
   // Sentinel id for the pending custom agent in the picker dropdown.
-  const PENDING_AGENT_ID = "__pending_custom_agent__";
 
   // Surface element backing the iOS native server switcher overlay, which
   // the in-session view shows too — the picker stays reachable while starting
@@ -2947,7 +2978,7 @@ function NewChatLandingContent({
   // project-driven visit defers to the project-prefill effect instead
   // (which falls back to the same last pick).
   const [pickedAgentId, setPickedAgentId] = useState<string | null>(
-    () => restoredDraft?.pickedAgentId ?? (projectParam !== "" ? null : readLastAgentId()),
+    () => restoredDraft?.pickedAgentId ?? (projectParam !== "" ? null : rememberedAgentId),
   );
   const agentExplicitlySelectedRef = useRef(false);
   const [selectedHostId, setSelectedHostId] = useState<string | null>(
@@ -3435,7 +3466,10 @@ function NewChatLandingContent({
     setSandboxSelected(false);
     setSandboxProfile(null);
     setSelectedHostId(null);
-    setPickedAgentId(projectParam !== "" ? null : readLastAgentId());
+    const remembered = readLastAgentId();
+    setRememberedAgentId(remembered);
+    setRestoredPickedAgentId(null);
+    setPickedAgentId(projectParam !== "" ? null : remembered);
     agentExplicitlySelectedRef.current = false;
     setWorkspace("");
     setBranchName("");
@@ -5398,7 +5432,7 @@ function NewChatLandingContent({
       sandboxSelected,
       managedSandboxesEnabled,
       selectedHostId,
-      lastAgentId: readLastAgentId(),
+      lastAgentId: rememberedAgentId,
       config: prefillConfig,
     });
     if (step === null) return;
@@ -5448,6 +5482,7 @@ function NewChatLandingContent({
     hosts,
     agents,
     agentsArePlaceholder,
+    rememberedAgentId,
     agentList,
     sandboxSelected,
     managedSandboxesEnabled,

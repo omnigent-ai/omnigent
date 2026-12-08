@@ -9713,7 +9713,7 @@ async def _post_turn_status_edge(
         elif output == _CODEX_OUTPUT_LIMIT_ERROR:
             output = f"{output}\n\n{_CODEX_OUTPUT_LIMIT_HINT}"
     with _turn_status_publication_scope(session_id, edge, phase="status_post"):
-        return await _post_status(
+        posted = await _post_status(
             client,
             session_id,
             edge.status,
@@ -9723,6 +9723,11 @@ async def _post_turn_status_edge(
             compaction_model=edge.compaction_model,
             selected_model=edge.selected_model,
         )
+    if posted and edge.source.split(":", 1)[0] in {"turn/completed", "turn/failed"}:
+        from omnigent.native.input_completion import observe
+
+        observe(session_id, "codex_end", {"status": edge.status, "response_id": response_id})
+    return posted
 
 
 @contextlib.contextmanager
