@@ -650,10 +650,9 @@ _BEDROCK_ANTHROPIC_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Databricks Unity Catalog model names (``<catalog>.<schema>.<model>``, such as
-# ``system.ai.<model>``): the model the workspace serves as ``databricks-<model>``.
-# Outside ``system.ai``, a ``:<n>`` suffix marks a Bedrock inference profile
-# (``us.amazon.nova-pro-v1:0``).
+# Unity Catalog model names (``<catalog>.<schema>.<model>``, e.g. ``system.ai.<model>``) are
+# served as ``databricks-<model>``. Outside ``system.ai``, a ``:<n>`` suffix marks a Bedrock
+# inference profile (``us.amazon.nova-pro-v1:0``).
 _DATABRICKS_SYSTEM_AI_PREFIX = "system.ai."
 _UNITY_CATALOG_MODEL_PATTERN = re.compile(
     r"^[a-z_][a-z0-9_-]*\.(?P<schema>[a-z_][a-z0-9_-]*)\.(?P<model>[^/:]+)$",
