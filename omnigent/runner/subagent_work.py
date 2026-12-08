@@ -152,6 +152,9 @@ class _SubagentWorkEntry:
     :param awaiting_child_start_since: Unix timestamp when runner delivery
         finalization first recorded a validated native receipt, or ``None``
         when no turn-start report is awaited.
+    :param follow_up: Whether this turn was started directly in the child
+        session after the parent's own dispatch had already returned, so its
+        result reaches the parent as a follow-up rather than a dispatch reply.
     """
 
     parent_session_id: str
@@ -173,6 +176,7 @@ class _SubagentWorkEntry:
     child_start_response_id: str | None = None
     awaiting_child_start_since: float | None = None
     native_acceptance: NativeTurnAcceptance | None = None
+    follow_up: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -506,6 +510,137 @@ def apply_child_start_evidence(entry: _SubagentWorkEntry) -> None:
         entry.child_start_reported = True
         entry.child_start_response_id = _children_reporting_start[child_id]
         entry.awaiting_child_start_since = None
+
+
+@dataclasses.dataclass(frozen=True)
+class SubagentFollowUpTarget:
+    """
+    Where a turn started directly in a sub-agent session reports its result.
+
+    :param parent_session_id: Parent session id, e.g. ``"conv_parent123"``.
+    :param child_session_id: Child session id, e.g. ``"conv_child456"``.
+    :param agent: Sub-agent name, e.g. ``"researcher"``.
+    :param title: Sub-agent instance title, e.g. ``"auth"``.
+    :param wrapper_label: Optional child ``omnigent.wrapper`` label.
+    :param created_by: Person who sent the message, if known.
+    :param resumed_dispatch_id: An outstanding dispatch id this turn continues
+        (the runner lost it, e.g. across a restart), or ``None`` for a new
+        follow-up.
+    :param native: Whether the child runs a native harness.
+    """
+
+    parent_session_id: str
+    child_session_id: str
+    agent: str
+    title: str
+    wrapper_label: str | None = None
+    created_by: str | None = None
+    resumed_dispatch_id: str | None = None
+    native: bool = False
+
+
+def subagent_follow_up_can_start(child_session_id: str, *, native: bool = False) -> bool:
+    """
+    Whether a turn starting in a child now belongs to no parent dispatch.
+
+    A parent dispatch registers its work before posting to the child, so a live
+    entry means the turn is that dispatch's. A result still awaiting delivery,
+    a launch-timeout guess the child's own edge must replace, or a native
+    optimistic cancellation a surviving turn may still correct, is kept.
+
+    :param child_session_id: Child session id, e.g. ``"conv_child456"``.
+    :param native: Whether the child runs a native harness.
+    :returns: ``True`` when the child has no dispatch that would carry the turn.
+    """
+    entry = _subagent_work_by_child.get(child_session_id)
+    if entry is None:
+        return not (native and child_session_id in _provisional_cancelled_subagent_work)
+    if native and entry.status == "cancelled" and not entry.cancellation_confirmed:
+        return False
+    return (
+        entry.status in _SUBAGENT_TERMINAL_STATUSES
+        and entry.delivered
+        and not entry.launch_timed_out
+    )
+
+
+def start_subagent_follow_up(target: SubagentFollowUpTarget) -> _SubagentWorkEntry | None:
+    """
+    Track an accepted turn started directly in a child whose dispatch returned.
+
+    The entry is delivered to the parent inbox through the same terminal path as
+    a dispatch, once. A new follow-up is marked so the parent reads it as one;
+    a resumed outstanding dispatch keeps its id and reads as that dispatch.
+
+    :param target: The resolved parent and identity for the child's turn.
+    :returns: The registered entry, or ``None`` when a dispatch now carries the
+        turn or the session is its own parent.
+    """
+    child_id = target.child_session_id
+    if target.parent_session_id == child_id:
+        return None
+    if not subagent_follow_up_can_start(child_id, native=target.native):
+        return None
+    entry = register_subagent_work(
+        parent_session_id=target.parent_session_id,
+        child_session_id=child_id,
+        agent=target.agent,
+        title=target.title,
+        wrapper_label=target.wrapper_label,
+        created_by=target.created_by,
+        work_id=target.resumed_dispatch_id,
+    )
+    # The turn starts with this message, so the launch reaper has nothing to bound.
+    entry.status = "running"
+    entry.follow_up = target.resumed_dispatch_id is None
+    apply_child_start_evidence(entry)
+    meta = _child_session_parents.get(child_id)
+    if meta is None or meta.parent_id != target.parent_session_id:
+        register_child_session(
+            child_id,
+            parent_session_id=target.parent_session_id,
+            title=f"{target.agent}:{target.title}",
+            tool=target.agent,
+            session_name=target.title,
+        )
+    return entry
+
+
+def is_framework_message(body: Mapping[str, object]) -> bool:
+    """
+    Whether a message was posted by Omnigent itself rather than a person.
+
+    Wake notices, timer firings and other framework notices are marked meta or
+    open with ``[System:``; a relayed answer from a person to the child's
+    question is not one.
+
+    :param body: Runner message body, e.g. ``{"content": [...], "is_meta": True}``.
+    :returns: ``True`` for a framework-originated message.
+    """
+    if body.get("is_meta") is True:
+        return True
+    content = body.get("content")
+    if isinstance(content, list):
+        content = next(
+            (
+                block.get("text")
+                for block in content
+                if isinstance(block, dict) and isinstance(block.get("text"), str)
+            ),
+            None,
+        )
+    # A person's late answer to the child's own question is relayed as a notice.
+    return (
+        isinstance(content, str)
+        and content.startswith("[System:")
+        and not content.startswith(_PERSON_ANSWER_NOTICE_PREFIXES)
+    )
+
+
+_PERSON_ANSWER_NOTICE_PREFIXES = (
+    "[System: the user answered your question",
+    "[System: the user dismissed your question",
+)
 
 
 def arm_subagent_child_start_timeout(
@@ -1165,6 +1300,8 @@ def _deliver_subagent_completion(entry: _SubagentWorkEntry) -> _SubagentDelivery
     }
     if entry.corrected_status is not None:
         item["corrected_status"] = entry.corrected_status
+    if entry.follow_up:
+        item["follow_up"] = True
     inbox.put_nowait(item)
     entry.delivered = True
     return _SubagentDeliveryAck(
@@ -1468,7 +1605,7 @@ def _subagent_delivery_not_confirmed_response(
 
 
 def _format_subagent_wake_notice(
-    *, agent: str, title: str, status: str, pending: int | None
+    *, agent: str, title: str, status: str, pending: int | None, follow_up: bool = False
 ) -> str:
     """
     Build the framework notice that wakes a parent after a child finishes.
@@ -1478,14 +1615,17 @@ def _format_subagent_wake_notice(
     :param status: Terminal child status, e.g. ``"completed"``, ``"failed"``,
         or ``"cancelled"``.
     :param pending: Undrained result count, or ``None`` for retry-stable notice text.
+    :param follow_up: Whether the finished turn was started directly in the
+        child's own session rather than dispatched by the parent.
     :returns: A ``[System: ...]`` notice string, e.g. ``"[System: sub-agent
         researcher/auth finished (completed) — 1 result waiting in inbox. Call
         sys_read_inbox to collect.]"``.
     """
     noun = "result" if pending == 1 else "results"
     waiting = noun if pending is None else f"{pending} {noun}"
+    turn = " a follow-up turn started in its own session" if follow_up else ""
     return (
-        f"[System: sub-agent {agent}/{title} finished ({status}) — "
+        f"[System: sub-agent {agent}/{title} finished{turn} ({status}) — "
         f"{waiting} waiting in inbox. Call sys_read_inbox to collect.]"
     )
 

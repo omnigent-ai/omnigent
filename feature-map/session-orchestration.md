@@ -208,6 +208,15 @@ MCP independent creation.
   `::test_the_tool_archives_sub_agents_in_any_of_the_owners_trees`
   and the browser journeys in
   `tests/e2e_ui/sessions/test_agent_files_sessions_into_projects.py`.
+- `subagent-follow-up`: after a `sys_session_send` sub-agent has returned (for
+  example with a question), a message a person sends in the sub-agent's own
+  session starts a follow-up turn whose result reaches the parent's inbox once
+  and wakes it, like a dispatched result. The parent's `sys_read_inbox` line and
+  wake notice say it was a follow-up turn started in the sub-agent's own
+  session. Each later turn reports separately; a message sent while the parent's
+  dispatch is still running is not reported on its own. An archived or deleted
+  parent is not woken, and a turn the framework starts in the sub-agent (its own
+  sub-agent's result, a timer) is not reported upward.
 - `refusal`: disabled orchestration, a destination the caller neither owns
   nor can edit, edit-shared sender or wrong runner binding
   refuses the operation. Unsupported servers reject independent creation without
@@ -240,6 +249,10 @@ MCP independent creation.
   accepted, not again when the saved forward is delivered.
 - In a native session's Chat or agent terminal, ask for the same operation;
   the native MCP relay supplies the tools.
+- For `subagent-follow-up`, ask an SDK or native agent to start a sub-agent on a
+  task that needs clarification. When the sub-agent asks, open its session
+  (transcript link or Agents row) and answer in its composer. The parent wakes
+  with the sub-agent's new result.
 - In a session with creation tools enabled, ask for a worker with
   `sys_session_create` and `placement="same_host"` or `placement="managed"`.
   Pass `sandbox_provider`, `sandbox_profile_id`, and `sandbox_profile_revision`
@@ -404,6 +417,13 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
   `tests/runner/test_session_orchestration.py`, and
   `tests/server/integration/test_session_orchestration.py`; persisted settings and
   storage failures are covered by `tests/server/routes/test_sessions_sharing_mode.py`.
+- For `subagent-follow-up`: `uv run --no-sync pytest
+tests/runner/test_subagent_follow_up_delivery.py --reruns 0` drives a claude-sdk
+  and a cursor-native child through the runner: the parent receives one
+  follow-up result and wake, later turns report separately, an open dispatch
+  keeps its own result, and archived/deleted parents and inbox wake notices
+  report nothing, as do framework wakes and timers. By hand, answer a sub-agent's question in its own session and
+  check that the parent's Chat shows a new turn reading the follow-up result.
 - Live sandbox provisioning and native terminal-entered prompts require separate
   verification; local process checks do not cover them.
 - Admin/UI component tests cover all three destination modes; server integration
@@ -412,6 +432,12 @@ tests/server/integration/test_session_orchestration.py --reruns 0` checks the
 
 ## Gotchas
 
+- A follow-up result is only tracked for a message sent through Omnigent
+  (Chat, the API, or an answer to the sub-agent's question card). A prompt typed
+  straight into a native sub-agent's terminal, or a Chat message queued while a
+  native sub-agent is still busy, is not reported to the parent as a follow-up.
+- While a person runs a follow-up turn in a sub-agent, a parent that ends its own
+  turn shows waiting rather than idle, because a result is on its way.
 - "Created by" records origin only: workers remain independent and have their own
   permissions and lifecycle. Sharing a worker does not share its creator; only
   the opaque creator ID remains in worker metadata, never the creator's title.

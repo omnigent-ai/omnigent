@@ -1955,11 +1955,19 @@ async def _send_to_in_flight_child(
         )
     async with _subagent_work.in_flight_send_lock(child_session_id):
         entry = _subagent_work.get_subagent_work(child_session_id)
-        if entry is not None and entry.status in ("running", "waiting"):
+        adopts_entry = (
+            entry is not None
+            and entry.status in ("running", "waiting")
+            # A follow-up tracked for another parent must report to this sender.
+            and not (entry.follow_up and entry.parent_session_id != conversation_id)
+        )
+        if entry is not None and adopts_entry:
             # The tracked turn is still active, so the post was buffered into it.
             # Reuse the one entry so its single completion delivers under it;
             # re-stamping/replacing here is what would orphan that completion.
             work_id = entry.work_id
+            # A steered follow-up turn now answers this parent's send as well.
+            entry.follow_up = False
         else:
             # No active tracked turn: the old turn ended and a fresh one started,
             # or the in-flight turn was untracked locally (post-restart). Track
@@ -10416,6 +10424,9 @@ def _format_async_task_item(payload: _JsonObject) -> str:
         agent = payload.get("agent") or payload.get("tool_name", "sub_agent")
         title = payload.get("title", "")
         target = f"{agent}:{title}" if title else str(agent)
+        if payload.get("follow_up") is True:
+            # Not a reply to a send: someone continued the child in its own session.
+            target += " (follow-up turn started in its own session)"
         if status == "completed":
             # A confirmed completion can overturn an optimistic cancellation the
             # parent was already told about; note the correction so the earlier

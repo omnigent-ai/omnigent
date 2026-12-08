@@ -5934,6 +5934,7 @@ def create_runner_app(
                 title=entry.title,
                 status=entry.status,
                 pending=None,
+                follow_up=entry.follow_up,
             ),
             source_id=entry.child_session_id,
             trigger_id=f"subagent:{entry.work_id}:{entry.status}",
@@ -6128,6 +6129,8 @@ def create_runner_app(
     _recover_sub_agent_name = _subagent_recovery.recover_sub_agent_name
     _recover_undrained_subagent_results = _subagent_recovery.recover_undrained_subagent_results
     _start_subagent_recovery = _subagent_recovery.start_subagent_recovery
+    _resolve_subagent_follow_up = _subagent_recovery.resolve_subagent_follow_up
+    _start_subagent_follow_up = _subagent_recovery.start_subagent_follow_up
 
     def _subagent_work_id_for_session(conv_id: str) -> str | None:
         entry = get_subagent_work(conv_id)
@@ -8680,6 +8683,17 @@ def create_runner_app(
                         session_id=conversation_id,
                         server_client=server_client,
                     )
+                # Tracked only once the message is taken into a turn below.
+                follow_up = (
+                    await _resolve_subagent_follow_up(
+                        conversation_id,
+                        message_body,
+                        native=_is_native_harness(conversation_id),
+                    )
+                    if _is_sub_agent_session(conversation_id)
+                    or conversation_id in _session_sub_agent_names
+                    else None
+                )
 
                 if conversation_id in _active_turns:
                     _native = _is_native_harness(conversation_id)
@@ -8699,6 +8713,9 @@ def create_runner_app(
                         _awaiting_approval,
                         extra={"session_id": conversation_id},
                     )
+                    if not _native:
+                        # A native pane's running turn may not be this message's turn.
+                        _start_subagent_follow_up(follow_up)
                     _session_message_buffers.setdefault(
                         conversation_id,
                         [],
@@ -8796,6 +8813,7 @@ def create_runner_app(
                     loaded.append(new_item)
                     _session_histories[conversation_id] = loaded
 
+                _start_subagent_follow_up(follow_up)
                 _begin_turn_slot(conversation_id, message_body)
                 turn_started = True
                 _logger.info(
