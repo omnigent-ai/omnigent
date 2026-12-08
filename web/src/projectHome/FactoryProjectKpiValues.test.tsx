@@ -57,6 +57,25 @@ function values(kpis = [metric()]): FactoryKpiValues {
   };
 }
 
+/** Renders one role's KPIs, answered by *reply*, beside the project's lazily read Summary. */
+function renderRole(reply: (url: URL) => Reply | Promise<Reply>) {
+  const { client } = setup(reply);
+  render(
+    <QueryClientProvider client={client}>
+      <FactoryRoleKpiValues projectId={PROJECT} identityId="role-1" />
+    </QueryClientProvider>,
+  );
+  return client;
+}
+
+/** A role's read as the server scopes it: the project's shape plus what the scope counts. */
+function roleValues(kpis = [metric()]): FactoryKpiValues {
+  return {
+    ...values(kpis),
+    role_scope: "Current assignee identity IDs and root-session role labels",
+  };
+}
+
 function WindowedValues() {
   const [days, setDays] = useState(7);
   return (
@@ -485,7 +504,7 @@ it("retries a role's read after a transient failure", async () => {
       failures -= 1;
       return [503, { error: { message: "Try later" } }];
     }
-    return [200, values([metric({ name: "Role value" })])];
+    return [200, roleValues([metric({ name: "Role value" })])];
   });
   render(
     <QueryClientProvider client={client}>
@@ -498,4 +517,96 @@ it("retries a role's read after a transient failure", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Try again" }));
   expect(await screen.findByRole("region", { name: "Role value" })).toBeInTheDocument();
   expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it.each([
+  ["without a role scope", {}],
+  ["with a null role scope", { role_scope: null }],
+])("shows no project values as a role's when the server answers %s", async (_case, scope) => {
+  // An older server ignores identity_id and sends the project's own KPIs back.
+  const { client } = setup(() => [200, { ...values(), ...scope }]);
+  render(
+    <QueryClientProvider client={client}>
+      <FactoryRoleKpiValues projectId={PROJECT} identityId="role-1" />
+    </QueryClientProvider>,
+  );
+  expect(await screen.findByText("This server can't show a role's own KPIs.")).toBeInTheDocument();
+  expect(screen.queryByRole("region", { name: "Shipped" })).toBeNull();
+  // The project's own values still show in the Summary.
+  fireEvent.click(screen.getByRole("button", { name: "KPI values · Beta" }));
+  expect(await screen.findByRole("region", { name: "Shipped" })).toBeInTheDocument();
+  expect(client.getQueryData(factoryKeys.kpiValuesRefusal(PROJECT))).toBeNull();
+});
+
+it("keeps only the caveats that bear on a role's measures, and its partial-read notice", async () => {
+  renderRole(() => [
+    200,
+    {
+      ...roleValues([metric({ name: "Merged work", metric: "merged_prs" })]),
+      partial: true,
+      approximation_reasons: ["lossy_spend_collection", "cached_pr_snapshot", "a_new_reason"],
+    },
+  ]);
+  await screen.findByRole("region", { name: "Merged work" });
+  expect(screen.getByRole("status")).toHaveTextContent("Values may be incomplete.");
+  expect(
+    screen.getByText(
+      "Counts work by the role’s current assignees; past ownership isn’t reconstructed.",
+    ),
+  ).toBeInTheDocument();
+  expect(screen.getByText("Merged PRs come from saved records.")).toBeInTheDocument();
+  expect(screen.queryByText("Spend may miss usage.")).toBeNull();
+  // A reason this client doesn't know may still apply, so it's shown.
+  expect(screen.getByText("a new reason")).toBeInTheDocument();
+});
+
+it("tells apart a role's KPIs that share a name", async () => {
+  renderRole(() => [
+    200,
+    roleValues([
+      metric({ name: "Shipped", value: 1 }),
+      metric({ name: "Shipped", value: 2 }),
+      metric({ name: "Reviewed", metric: "tickets_reviewed" }),
+    ]),
+  ]);
+  expect(await screen.findByRole("region", { name: "Shipped (KPI 1)" })).toBeInTheDocument();
+  expect(screen.getByRole("region", { name: "Shipped (KPI 2)" })).toBeInTheDocument();
+  expect(screen.getByRole("region", { name: "Reviewed" })).toBeInTheDocument();
+});
+
+it.each([
+  { partial: true, shown: "No readable KPIs for this role.", hidden: "No KPIs for this role yet." },
+  {
+    partial: false,
+    shown: "No KPIs for this role yet.",
+    hidden: "No readable KPIs for this role.",
+  },
+])("says what an empty role read means (partial: $partial)", async ({ partial, shown, hidden }) => {
+  renderRole(() => [200, { ...roleValues([]), partial }]);
+  expect(await screen.findByText(shown)).toBeInTheDocument();
+  expect(screen.queryByText(hidden)).toBeNull();
+  // Only a partial read says values may be incomplete; neither is an error.
+  if (partial) expect(screen.getByRole("status")).toHaveTextContent("Values may be incomplete.");
+  else expect(screen.queryByText(/Values may be incomplete/)).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("says when a role's saved definitions can't be read", async () => {
+  renderRole(() => [200, { ...roleValues([]), readable: false }]);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Saved KPI definitions cannot be read.",
+  );
+  expect(screen.queryByText("No KPIs for this role yet.")).toBeNull();
+});
+
+it("says when the project's history is too large for a role's values", async () => {
+  const client = renderRole(() => [
+    409,
+    { error: { code: "kpi_history_limit", message: "Project history exceeds the budget" } },
+  ]);
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "This project's history is too large to calculate KPI values yet.",
+  );
+  // The role's refusal isn't the project's.
+  expect(client.getQueryData(factoryKeys.kpiValuesRefusal(PROJECT))).toBeNull();
 });

@@ -143,15 +143,12 @@ function serve({
   projectConfig = {},
   betaAvailable = false,
   roleKpis = {},
-  roleValues = {},
 }: {
   owned: boolean;
   projectConfig?: Record<string, unknown>;
   betaAvailable?: boolean;
   /** Each role's own KPI values, by identity id; a role left out has none. */
   roleKpis?: Record<string, FactoryKpiValue[]>;
-  /** Other fields of a role's values response, such as `partial`, by identity id. */
-  roleValues?: Record<string, Partial<FactoryKpiValues>>;
   optedIn?: boolean;
   level?: number;
   identities?: unknown[];
@@ -205,7 +202,6 @@ function serve({
             "undated_prs_excluded",
           ],
           role_scope: "Current assignee identity IDs and root-session role labels",
-          ...roleValues[identityId],
         },
       ];
     }
@@ -2533,84 +2529,6 @@ describe("a role's KPIs in the Team", () => {
       `${PROJECT}/kpis/values?days=7&identity_id=${DESIGNER_ID}`,
       `${PROJECT}/kpis/values?days=7&identity_id=${REVIEWER_ID}`,
     ]);
-  });
-
-  it("keeps the caveats that apply to a role's measures, and its partial-read notice", async () => {
-    serve({
-      owned: true,
-      betaAvailable: true,
-      roleKpis: { [DESIGNER_ID]: [kpi("Merged work", 2, "merged_prs")] },
-      roleValues: {
-        [DESIGNER_ID]: {
-          partial: true,
-          approximation_reasons: ["lossy_spend_collection", "cached_pr_snapshot", "a_new_reason"],
-        },
-      },
-    });
-    renderHome();
-    const dialog = await openTeam();
-    pick(dialog, "Designer");
-    const tiles = await within(dialog).findByRole("region", { name: "Designer KPIs" });
-    await within(tiles).findByText("Merged work");
-    expect(within(tiles).getByRole("status")).toHaveTextContent("Values may be incomplete.");
-    expect(tiles).toHaveTextContent("Merged PRs come from saved records.");
-    expect(tiles).not.toHaveTextContent("Spend may miss usage.");
-    // A reason this client doesn't know may still apply, so it's shown.
-    expect(tiles).toHaveTextContent("a new reason");
-  });
-
-  it("tells apart a role's KPIs that share a name", async () => {
-    serve({
-      owned: true,
-      betaAvailable: true,
-      roleKpis: { [DESIGNER_ID]: [kpi("Shipped", 1), kpi("Shipped", 2), kpi("Reviewed", 3)] },
-    });
-    renderHome();
-    const dialog = await openTeam();
-    pick(dialog, "Designer");
-    const tiles = await within(dialog).findByRole("region", { name: "Designer KPIs" });
-    expect(
-      await within(tiles).findByRole("region", { name: "Shipped (KPI 1)" }),
-    ).toBeInTheDocument();
-    expect(within(tiles).getByRole("region", { name: "Shipped (KPI 2)" })).toBeInTheDocument();
-    expect(within(tiles).getByRole("region", { name: "Reviewed" })).toBeInTheDocument();
-  });
-
-  it("says an empty, partial read couldn't read the role's KPIs", async () => {
-    serve({ owned: true, betaAvailable: true, roleValues: { [DESIGNER_ID]: { partial: true } } });
-    renderHome();
-    const dialog = await openTeam();
-    pick(dialog, "Designer");
-    const tiles = await within(dialog).findByRole("region", { name: "Designer KPIs" });
-    expect(await within(tiles).findByText("No readable KPIs for this role.")).toBeInTheDocument();
-    expect(within(tiles).getByRole("status")).toHaveTextContent("Values may be incomplete.");
-    expect(tiles).not.toHaveTextContent("No KPIs for this role yet.");
-  });
-
-  it("says quietly when a role has no KPIs yet", async () => {
-    serve({ owned: true, betaAvailable: true });
-    renderHome();
-    const dialog = await openTeam();
-    pick(dialog, "Designer");
-    const tiles = await within(dialog).findByRole("region", { name: "Designer KPIs" });
-    expect(await within(tiles).findByText("No KPIs for this role yet.")).toBeInTheDocument();
-    expect(within(tiles).queryByRole("alert")).toBeNull();
-  });
-
-  it("says when a role's KPIs are refused", async () => {
-    serve({
-      owned: true,
-      betaAvailable: true,
-      override: (_method, path) =>
-        path === `${PROJECT}/kpis/values`
-          ? [403, { error: { code: "forbidden", message: "No access" } }]
-          : undefined,
-    });
-    renderHome();
-    const dialog = await openTeam();
-    pick(dialog, "Designer");
-    const tiles = await within(dialog).findByRole("region", { name: "Designer KPIs" });
-    expect(await within(tiles).findByText("This role's KPIs are unavailable.")).toBeInTheDocument();
   });
 
   it("shows no role KPIs, and asks for none, without beta features", async () => {

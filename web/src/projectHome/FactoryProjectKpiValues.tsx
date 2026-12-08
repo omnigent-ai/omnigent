@@ -429,18 +429,12 @@ function RoleValuesBody({ data }: { data: FactoryKpiValues }) {
           ))}
         </div>
       </div>
-      {(data.role_scope || reasons.length > 0) && (
-        <ul className="list-disc pl-4 text-xs text-muted-foreground">
-          {data.role_scope && (
-            <li>
-              Counts work by the role’s current assignees; past ownership isn’t reconstructed.
-            </li>
-          )}
-          {reasons.map((reason) => (
-            <li key={reason}>{APPROXIMATION_REASONS.get(reason) ?? reason.replaceAll("_", " ")}</li>
-          ))}
-        </ul>
-      )}
+      <ul className="list-disc pl-4 text-xs text-muted-foreground">
+        <li>Counts work by the role’s current assignees; past ownership isn’t reconstructed.</li>
+        {reasons.map((reason) => (
+          <li key={reason}>{APPROXIMATION_REASONS.get(reason) ?? reason.replaceAll("_", " ")}</li>
+        ))}
+      </ul>
     </>
   );
 }
@@ -485,5 +479,10 @@ export function FactoryRoleKpiValues({
       </div>
     );
   }
+  // A server that ignores identity_id answers with the project's KPIs; never show those as the role's.
+  if (!values.data.role_scope)
+    return (
+      <p className="text-sm text-muted-foreground">This server can't show a role's own KPIs.</p>
+    );
   return <RoleValuesBody data={values.data} />;
 }
