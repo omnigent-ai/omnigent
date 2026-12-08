@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -31,6 +32,7 @@ from omnigent.runner.github_resource import (
     github_pr_diff,
 )
 from omnigent.runner.session_prs import PullRequestRef
+from tests._helpers.polling import poll_until
 from tests.budgets import budget
 
 
@@ -1726,8 +1728,10 @@ class _ScriptedAuthGh:
 
 
 def _listing(*logins: str, host: str = "github.com") -> tuple[int, str]:
-    entries = [{"login": login, "active": i == 0, "state": "success", "host": host}
-               for i, login in enumerate(logins)]
+    entries = [
+        {"login": login, "active": i == 0, "state": "success", "host": host}
+        for i, login in enumerate(logins)
+    ]
     return 0, json.dumps({"hosts": {host: entries}} if entries else {"hosts": {}})
 
 
@@ -1762,9 +1766,10 @@ def test_a_check_with_no_answer_keeps_the_last_listing_until_it_is_too_old(
 ) -> None:
     gh = _ScriptedAuthGh(_listing("octo"), _NO_ANSWER)
     monkeypatch.setattr(github_resource, "_gh", gh)
-    assert github_resource._list_accounts("/root") == (True, [
-        {"login": "octo", "active": True, "state": "success", "host": "github.com"}
-    ])
+    assert github_resource._list_accounts("/root") == (
+        True,
+        [{"login": "octo", "active": True, "state": "success", "host": "github.com"}],
+    )
 
     accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
     authenticated, accounts = github_resource._list_accounts("/root")
@@ -1791,10 +1796,21 @@ def test_a_listed_account_keeps_only_its_login_host_and_state(
     monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
 ) -> None:
     del accounts_clock
-    listing = {"hosts": {"github.com": [{
-        "login": "octo", "active": True, "state": "success", "host": "github.com",
-        "token": "not-a-real-token", "tokenSource": "keyring", "scopes": "repo",
-    }]}}
+    listing = {
+        "hosts": {
+            "github.com": [
+                {
+                    "login": "octo",
+                    "active": True,
+                    "state": "success",
+                    "host": "github.com",
+                    "token": "not-a-real-token",
+                    "tokenSource": "keyring",
+                    "scopes": "repo",
+                }
+            ]
+        }
+    }
     monkeypatch.setattr(github_resource, "_gh", _ScriptedAuthGh((0, json.dumps(listing))))
 
     github_resource._list_accounts("/root")
@@ -1824,6 +1840,120 @@ def test_a_host_gh_just_confirmed_isnt_asked_again_or_lost_to_one_failed_check(
 
     accounts_clock[0] += github_resource._ACCOUNTS_LAST_GOOD_SECONDS
     assert github_resource._gh_signed_in_to_host("/root", host) is False
+
+
+def test_a_confirmation_that_expires_during_a_failed_check_signs_the_host_out(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"))
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    host = "github.example.com"
+    assert github_resource._gh_signed_in_to_host("/root", host) is True
+    accounts_clock[0] += github_resource._ACCOUNTS_LAST_GOOD_SECONDS - 1
+
+    def check_outlasting_the_confirmation(
+        argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        if "-h" in argv:
+            # The check starts a second before the confirmation expires and ends after.
+            accounts_clock[0] += 2
+            return (*_NO_ANSWER, "")
+        return gh(argv, cwd=cwd, token=token)
+
+    monkeypatch.setattr(github_resource, "_gh", check_outlasting_the_confirmation)
+
+    assert github_resource._gh_signed_in_to_host("/root", host) is False
+
+
+class _CountingLock:
+    """A lock that counts the callers who started waiting for it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.waiting = 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if blocking:
+            self.waiting += 1
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+
+class _HeldAuthGh:
+    """A gh whose account listing gives no answer, and the first one only once released."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.calls: list[list[str]] = []
+        self._lock = threading.Lock()
+
+    def __call__(
+        self, argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        del cwd, token
+        with self._lock:
+            self.calls.append(list(argv))
+            first = len(self.calls) == 1
+        if first:
+            assert self.release.wait(budget(10))
+        return (*_NO_ANSWER, "")
+
+
+def test_reads_waiting_on_a_failed_refresh_share_its_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh = _HeldAuthGh()
+    lock = _CountingLock()
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    monkeypatch.setattr(github_resource, "_accounts_refresh_lock", lock)
+    results: list[tuple[bool, list[dict[str, object]]]] = []
+
+    def read() -> None:
+        results.append(github_resource._list_accounts("/root"))
+
+    readers = [threading.Thread(target=read) for _ in range(6)]
+    for reader in readers:
+        reader.start()
+    # One reader holds the refresh; the other five wait on it.
+    poll_until(lambda: lock.waiting == 5, timeout_s=budget(5))
+    gh.release.set()
+    for reader in readers:
+        reader.join(budget(10))
+
+    # One listing and its old-gh fallback answered all six readers.
+    assert [call[:3] for call in gh.calls] == [
+        ["auth", "status", "--json"],
+        ["auth", "status"],
+    ]
+    assert results == [(False, [])] * 6
+
+
+def test_a_read_waiting_on_a_refresh_stops_at_its_own_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh = _HeldAuthGh()
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    holder = threading.Thread(target=github_resource._list_accounts, args=("/root",))
+    holder.start()
+    poll_until(lambda: len(gh.calls) == 1, timeout_s=budget(5))
+    timed_out: list[bool] = []
+
+    try:
+        with github_resource._gh_deadline_scope(time.monotonic() + 0.2):
+            started = time.monotonic()
+            assert github_resource._list_accounts("/root") == (False, [])
+            waited = time.monotonic() - started
+            timed_out.append(github_resource._gh_timed_out.get())
+    finally:
+        gh.release.set()
+        holder.join(budget(10))
+
+    assert waited < budget(2)
+    assert timed_out == [True]
+    # Only the holder's listing and its fallback ran; the waiting read ran no gh call.
+    assert [call[:3] for call in gh.calls] == [["auth", "status", "--json"], ["auth", "status"]]
 
 
 def test_a_host_gh_never_confirmed_is_still_refused_when_its_check_fails(

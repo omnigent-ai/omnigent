@@ -375,15 +375,21 @@ _accounts_lock = threading.Lock()
 _accounts_refresh_lock = threading.Lock()
 # ``(listed_at, authenticated, accounts)``: logins, hosts and states only, never a token.
 _accounts_listed: tuple[float, bool, list[dict[str, Any]]] | None = None
+# Each finished refresh, answered or not, and what it returned, so the reads that waited on
+# it share its outcome instead of each running another.
+_accounts_refreshes = 0
+_accounts_refreshed: tuple[bool, list[dict[str, Any]]] = (False, [])
 # When ``gh`` last confirmed a login on each host that its listing leaves out.
 _hosts_confirmed_at: dict[str, float] = {}
 
 
 def _forget_gh_accounts() -> None:
     """Drop the cached listing and host sign-ins, so the next read asks ``gh``; for tests."""
-    global _accounts_listed
+    global _accounts_listed, _accounts_refreshes, _accounts_refreshed
     with _accounts_lock:
         _accounts_listed = None
+        _accounts_refreshes = 0
+        _accounts_refreshed = (False, [])
         _hosts_confirmed_at.clear()
 
 
@@ -406,12 +412,31 @@ def _list_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
     always replaces it, even with no accounts; one that gives no answer keeps the last for
     :data:`_ACCOUNTS_LAST_GOOD_SECONDS`.
     """
+    global _accounts_refreshes, _accounts_refreshed
     if (fresh := _cached_accounts(_ACCOUNTS_FRESH_SECONDS)) is not None:
         return fresh
-    with _accounts_refresh_lock:
-        if (fresh := _cached_accounts(_ACCOUNTS_FRESH_SECONDS)) is not None:
-            return fresh
-        return _read_accounts(root)
+    with _accounts_lock:
+        seen = _accounts_refreshes
+    if not _accounts_refresh_lock.acquire(blocking=False):
+        # Wait for the refresh in flight no longer than the caller's own gh deadline allows.
+        deadline = _gh_deadline.get()
+        wait = _gh_timeout_seconds() * 2 if deadline is None else deadline - time.monotonic()
+        if not _accounts_refresh_lock.acquire(timeout=max(0.0, wait)):
+            if deadline is not None:
+                _gh_timed_out.set(True)
+            return _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS) or (False, [])
+    try:
+        with _accounts_lock:
+            if _accounts_refreshes != seen:
+                # A refresh finished while this read waited: its outcome, failed or not.
+                return _accounts_refreshed[0], [dict(a) for a in _accounts_refreshed[1]]
+        result = _read_accounts(root)
+        with _accounts_lock:
+            _accounts_refreshes += 1
+            _accounts_refreshed = (result[0], [dict(a) for a in result[1]])
+        return result
+    finally:
+        _accounts_refresh_lock.release()
 
 
 def _read_accounts(root: str) -> tuple[bool, list[dict[str, Any]]]:
