@@ -33,6 +33,17 @@ UNCONFIRMED_INPUT_RESPONSE_ID = "input_unconfirmed"
 TRANSFERRED_INPUT_RESPONSE_ID = "rollover_transferred"
 STARTUP_LABEL = "omnigent.startup"
 MAX_PENDING_INPUTS = 100
+UNCONFIRMED_INPUT_SCAN_CAP = MAX_PENDING_INPUTS * 4
+
+
+@dataclass(frozen=True)
+class UnconfirmedInputCount:
+    """A saturated receipt count and whether the bounded history scan omitted rows."""
+
+    count: int
+    truncated: bool
+
+
 # Most sub-agents of one spawn tree read in a single bounded read; a bigger
 # tree is read in pages or not at all, depending on the reader.
 SPAWN_TREE_READ_CAP = 2000
@@ -652,8 +663,19 @@ class ConversationStore(ABC):
         """Remove a definitely refused admission or its concurrent error receipt."""
         raise NotImplementedError
 
-    def count_unconfirmed_inputs_since(self, conversation_id: str, position: int) -> int:
-        """Count native delivery errors since a snapshot, capped at MAX_PENDING_INPUTS + 1."""
+    def count_unconfirmed_inputs_since(
+        self, conversation_id: str, position: int
+    ) -> UnconfirmedInputCount:
+        """Count native delivery errors in a bounded position-ordered history slice.
+
+        Read the indexed position window from ``position`` through
+        ``position + UNCONFIRMED_INPUT_SCAN_CAP``, inclusive, counting at most
+        ``UNCONFIRMED_INPUT_SCAN_CAP`` rows. The count saturates at
+        ``MAX_PENDING_INPUTS + 1``. ``truncated`` is a conservative indication
+        from the conversation's next allocated position that history may
+        extend past the counted window; deleted positions can leave gaps.
+        Forwarding wrappers must preserve both result fields.
+        """
         raise NotImplementedError
 
     def has_incomplete_pending_input(self, conversation_id: str) -> bool:

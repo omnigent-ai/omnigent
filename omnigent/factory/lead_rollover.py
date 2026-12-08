@@ -793,13 +793,19 @@ class LeadRollover:
         unconfirmed = await asyncio.to_thread(
             store.count_unconfirmed_inputs_since, old.id, state["position"]
         )
-        failed_count = len(failed) + min(unconfirmed, MAX_PENDING_INPUTS)
-        count_text = (
-            f"more than {failed_count}" if unconfirmed > MAX_PENDING_INPUTS else str(failed_count)
-        )
-        if failed_count and not await deliver(
+        failed_count = len(failed) + min(unconfirmed.count, MAX_PENDING_INPUTS)
+        if unconfirmed.truncated:
+            count_text = f"at least {len(failed) + unconfirmed.count}"
+        else:
+            count_text = (
+                f"more than {failed_count}"
+                if unconfirmed.count > MAX_PENDING_INPUTS
+                else str(failed_count)
+            )
+        more = "More may exist. " if unconfirmed.truncated else ""
+        if (failed_count or unconfirmed.truncated) and not await deliver(
             "undelivered",
-            f"The previous Lead has {count_text} failed or unconfirmed inputs. "
+            f"The previous Lead has {count_text} failed or unconfirmed inputs. {more}"
             f"Inspect archived session {old.id} and verify whether they ran "
             "before repeating them.",
         ):

@@ -447,6 +447,7 @@ from omnigent.server.session_mcp_selection import (
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     ManagedStartupInputs,
+    NativeInputUnsettledError,
     StartupInputContext,
     restore_pending_inputs,
     session_inputs,
@@ -9760,12 +9761,20 @@ async def _dispatch_session_event_to_runner_impl(
                 session_id, web_stable_id
             )
             if repeated_pending_id is not None and native_admission is not None:
+                repeated_attempt = pending_inputs.delivery_attributes_for(
+                    session_id, repeated_pending_id
+                ).get("delivery_attempt_id")
                 existing = await asyncio.to_thread(
                     conversation_store.get_item, session_id, web_stable_id
                 )
-                if existing is None or existing.status != "incomplete":
-                    # Another replica may have refused or settled the durable attempt.
-                    pending_inputs.resolve(session_id, repeated_pending_id)
+                if existing is not None and existing.status != "incomplete":
+                    # A missing row can mean the owning request has not committed yet.
+                    if isinstance(repeated_attempt, str):
+                        pending_inputs.resolve(
+                            session_id,
+                            repeated_pending_id,
+                            expected_delivery_attempt_id=repeated_attempt,
+                        )
                     repeated_pending_id = None
             if repeated_pending_id is not None and native_admission is not None:
                 raise OmnigentError(
@@ -9795,8 +9804,10 @@ async def _dispatch_session_event_to_runner_impl(
             conversation_store, session_id
         ):
             return _SessionEventDispatchResult(item_id=None, pending_id=None, accepted=False)
-        pending_id: str | None = (
-            pending_inputs.record(
+        pending_owner: str | None = None
+        pending_id: str | None = None
+        if queues_message and native_admission is None:
+            pending_id = pending_inputs.record(
                 session_id,
                 content,
                 created_by=created_by,
@@ -9804,9 +9815,6 @@ async def _dispatch_session_event_to_runner_impl(
                 background_titles_enabled=background_titles_enabled,
                 origin=message_origin,
             )
-            if queues_message
-            else None
-        )
         input_delivery = (
             pending_inputs.delivery_attributes_for(session_id, pending_id)
             if pending_id is not None
@@ -9935,10 +9943,27 @@ async def _dispatch_session_event_to_runner_impl(
         # dropping the first message). model_override alone is applied only
         # at spawn, so the in-band switch is what makes routing take on an
         # already-running pane.
+        if queues_message and native_admission is not None:
+            pending_id, pending_owner = pending_inputs.record_with_ownership(
+                session_id,
+                content,
+                created_by=created_by,
+                stable_id=web_stable_id,
+                background_titles_enabled=background_titles_enabled,
+                origin=message_origin,
+            )
+            input_delivery = pending_inputs.delivery_attributes_for(session_id, pending_id)
+            log_input_event(
+                _logger,
+                "native_input_enqueued",
+                session_id=session_id,
+                attributes=input_delivery,
+            )
         forwarded = False
         admitted: ConversationItem | None = None
         admission_attempt = _NativeForwardAttempt() if native_admission is not None else None
         forward_error: BaseException | None = None
+        unsettled_admission = False
         try:
             if native_admission is not None and queues_message:
                 admission_inputs, admission_headers = native_admission
@@ -9954,12 +9979,16 @@ async def _dispatch_session_event_to_runner_impl(
                 )
                 try:
                     admitted = await asyncio.shield(admission)
+                except NativeInputUnsettledError:
+                    unsettled_admission = True
+                    raise
                 except asyncio.CancelledError:
                     from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 
                     try:
                         await await_cleanup_task(admission)
                     except (Exception, asyncio.CancelledError) as cleanup_error:  # noqa: BLE001
+                        unsettled_admission = isinstance(cleanup_error, NativeInputUnsettledError)
                         # Preserve the outer cancellation after joining a failed admission.
                         _logger.exception(
                             "Native admission failed during cancellation: %s",
@@ -10059,8 +10088,15 @@ async def _dispatch_session_event_to_runner_impl(
                         "Could not settle native admission after forward failure", exc_info=True
                     )
                 finally:
-                    if pending_id is not None:
-                        pending_inputs.resolve(session_id, pending_id)
+                    if pending_id is not None and not unsettled_admission:
+                        if native_admission is None:
+                            pending_inputs.resolve(session_id, pending_id)
+                        elif pending_owner is not None:
+                            pending_inputs.resolve(
+                                session_id,
+                                pending_id,
+                                expected_delivery_attempt_id=pending_owner,
+                            )
         # Emit the routing chip AFTER forwarding the message to the
         # terminal so the live SSE stream delivers the user bubble
         # (echoed back by the CLI) before the chip.

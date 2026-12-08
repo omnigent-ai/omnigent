@@ -292,6 +292,10 @@ async def deliver_turn_result(
     return "delivering" if await inputs.deliver_pending(app, conv.id) else None
 
 
+class NativeInputUnsettledError(OmnigentError):
+    """An existing native admission still owns this input ID and its echo correlation."""
+
+
 class ManagedStartupInputs:
     """Recover pending conversation items on the replica connected to their host."""
 
@@ -401,11 +405,34 @@ class ManagedStartupInputs:
             and saved[0].response_id == PENDING_INPUT_RESPONSE_ID
             and saved[0].status == "incomplete"
         ):
-            raise OmnigentError(
+            raise NativeInputUnsettledError(
                 "This input is still awaiting delivery confirmation. Retry after it settles.",
                 code=ErrorCode.CONFLICT,
             )
-        if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(saved[0], item):
+        retry_receipt, retry_item = saved[0], item
+        if (
+            submitted
+            and retry_receipt.deduplicated
+            and retry_receipt.response_id != PENDING_INPUT_RESPONSE_ID
+            and isinstance(retry_receipt.data, MessageData)
+            and isinstance(item.data, MessageData)
+        ):
+            # Delivery controls and transcript presentation do not change a confirmed request.
+            delivery_metadata = {
+                "startup_options": None,
+                "user_authored": False,
+                "stream_message_id": None,
+                "interrupted": False,
+            }
+            retry_receipt = retry_receipt.model_copy(
+                update={"data": retry_receipt.data.model_copy(update=delivery_metadata)}
+            )
+            retry_item = item.model_copy(
+                update={"data": item.data.model_copy(update=delivery_metadata)}
+            )
+        if saved[0].deduplicated and not _stable_id_reuse_is_exact_retry(
+            retry_receipt, retry_item
+        ):
             raise OmnigentError(
                 "This input id already belongs to a different message", code=ErrorCode.CONFLICT
             )

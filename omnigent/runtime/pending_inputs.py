@@ -452,6 +452,27 @@ def record(
     sized by it) stays bounded without touching entries a persist in progress
     must be able to put back.
     """
+    pending_id, _ = record_with_ownership(
+        conversation_id,
+        content,
+        created_by,
+        stable_id,
+        background_titles_enabled=background_titles_enabled,
+        origin=origin,
+    )
+    return pending_id
+
+
+def record_with_ownership(
+    conversation_id: str,
+    content: list[dict[str, Any]],
+    created_by: str | None = None,
+    stable_id: str | None = None,
+    *,
+    background_titles_enabled: bool = True,
+    origin: str | None = None,
+) -> tuple[str, str | None]:
+    """Return the entry ID and an ownership token only when this call creates it."""
     with _lock:
         _evict_stale_locked(conversation_id, _now())
         # If a live entry already carries this stable_id, return its pending_id
@@ -460,7 +481,7 @@ def record(
         if stable_id is not None:
             for existing in _pending.get(conversation_id, {}).values():
                 if existing.stable_id == stable_id:
-                    return existing.pending_id
+                    return existing.pending_id, None
         pending_id = make_pending_id(conversation_id, stable_id)
         entry = _Entry(
             pending_id=pending_id,
@@ -474,7 +495,7 @@ def record(
         entries = _pending.setdefault(conversation_id, {})
         entries[pending_id] = entry
         _evict_beyond_cap(entries)
-    return pending_id
+    return pending_id, entry.delivery_attempt_id
 
 
 def _evict_beyond_cap(entries: dict[str, _Entry]) -> None:
@@ -674,7 +695,12 @@ def classify_missing_native_record(entry: DrainedInput) -> DrainedInput:
     return replace(entry, cause_class="unknown", reason_code=reason_code)
 
 
-def resolve(conversation_id: str, pending_id: str) -> DrainedInput | None:
+def resolve(
+    conversation_id: str,
+    pending_id: str,
+    *,
+    expected_delivery_attempt_id: str | None = None,
+) -> DrainedInput | None:
     """
     Drop a pending entry by id and return it.
 
@@ -687,12 +713,18 @@ def resolve(conversation_id: str, pending_id: str) -> DrainedInput | None:
         ``"conv_abc123"``.
     :param pending_id: The id returned by :func:`record`, e.g.
         ``"pending_a1b2c3"``.
-    :returns: The dropped entry, or ``None`` when no entry had that id.
+    :param expected_delivery_attempt_id: When provided, settle only the entry this
+        request created, even if the stable ID has since been reused.
+    :returns: The dropped entry, or ``None`` when no matching entry exists.
     """
     with _lock:
         entries = _pending.get(conversation_id)
         if entries is None:
             return None
+        if expected_delivery_attempt_id is not None:
+            current = entries.get(pending_id)
+            if current is None or current.delivery_attempt_id != expected_delivery_attempt_id:
+                return None
         entry = entries.pop(pending_id, None)
         if not entries:
             _pending.pop(conversation_id, None)

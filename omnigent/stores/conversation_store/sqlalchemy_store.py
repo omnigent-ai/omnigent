@@ -143,6 +143,7 @@ from omnigent.stores.conversation_store import (
     STARTUP_LABEL,
     TRANSFERRED_INPUT_RESPONSE_ID,
     UNCONFIRMED_INPUT_RESPONSE_ID,
+    UNCONFIRMED_INPUT_SCAN_CAP,
     ConversationAlreadyExistsError,
     ConversationNotFoundError,
     ConversationStore,
@@ -156,6 +157,7 @@ from omnigent.stores.conversation_store import (
     SessionConnectivity,
     SessionTodosUpdate,
     SpawnTreeUsage,
+    UnconfirmedInputCount,
     family_pinned_label_key,
     pinned_label_key,
     runner_seen_is_fresh,
@@ -3343,24 +3345,36 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._conv_session_immediate, "discard_native_admission", write)
 
-    def count_unconfirmed_inputs_since(self, conversation_id: str, position: int) -> int:
+    def count_unconfirmed_inputs_since(
+        self, conversation_id: str, position: int
+    ) -> UnconfirmedInputCount:
         with self._conv_session("count_unconfirmed_inputs_since") as session:
-            return len(
-                list(
-                    session.scalars(
-                        select(SqlConversationItem.position)
-                        .where(
-                            SqlConversationItem.workspace_id == current_workspace_id(),
-                            SqlConversationItem.conversation_id == conversation_id,
-                            SqlConversationItem.response_id == UNCONFIRMED_INPUT_RESPONSE_ID,
-                            SqlConversationItem.type == encode_item_type("error"),
-                            SqlConversationItem.position >= position,
-                        )
-                        .order_by(SqlConversationItem.position)
-                        .limit(MAX_PENDING_INPUTS + 1)
-                    )
+            # Filtering after this indexed slice bounds scanned rows, including sparse errors.
+            rows = session.execute(
+                select(SqlConversationItem.response_id, SqlConversationItem.type)
+                .where(
+                    SqlConversationItem.workspace_id == current_workspace_id(),
+                    SqlConversationItem.conversation_id == conversation_id,
+                    SqlConversationItem.position >= position,
+                    SqlConversationItem.position < position + UNCONFIRMED_INPUT_SCAN_CAP + 1,
+                )
+                .order_by(SqlConversationItem.position)
+                .limit(UNCONFIRMED_INPUT_SCAN_CAP + 1)
+            ).all()
+            next_position = session.scalar(
+                select(SqlConversation.next_position).where(
+                    SqlConversation.workspace_id == current_workspace_id(),
+                    SqlConversation.id == conversation_id,
                 )
             )
+        count = sum(
+            response_id == UNCONFIRMED_INPUT_RESPONSE_ID and kind == encode_item_type("error")
+            for response_id, kind in rows[:UNCONFIRMED_INPUT_SCAN_CAP]
+        )
+        return UnconfirmedInputCount(
+            count=min(count, MAX_PENDING_INPUTS + 1),
+            truncated=(next_position or 0) > position + UNCONFIRMED_INPUT_SCAN_CAP,
+        )
 
     def has_incomplete_pending_input(self, conversation_id: str) -> bool:
         # The existing response-id index bounds the check to the capped pending queue.

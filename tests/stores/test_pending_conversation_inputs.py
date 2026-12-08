@@ -7,7 +7,7 @@ from contextlib import ExitStack
 from uuid import uuid4
 
 import pytest
-from sqlalchemy import event, select, text
+from sqlalchemy import delete, event, select, text
 
 from omnigent.db.db_models import SqlConversationItem, workspace_scope
 from omnigent.entities.conversation import MessageData, NewConversationItem, StartupInputOptions
@@ -369,3 +369,94 @@ def test_pending_input_pages_continue_in_submission_order(db_uri):
     assert [item.id for item in store.list_pending_inputs(session.id)] == [
         item.id for item in saved
     ]
+
+
+@pytest.mark.parametrize("case", ["sparse", "sparse-gaps", "saturated", "exact-cap"])
+def test_unconfirmed_notice_scan_bounds_rows_before_filtering(db_uri, case):
+    # Sparse receipts and a full page must not hide an unbounded database scan.
+    from omnigent.entities.conversation import ErrorData
+    from omnigent.stores.conversation_store import UNCONFIRMED_INPUT_RESPONSE_ID
+
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.create_conversation()
+    cap = MAX_PENDING_INPUTS * 4
+
+    def history_item(unconfirmed=False):
+        return NewConversationItem(
+            type="error",
+            response_id=UNCONFIRMED_INPUT_RESPONSE_ID if unconfirmed else "other-error",
+            data=ErrorData(
+                code="input_unconfirmed" if unconfirmed else "other",
+                message="History",
+                source="harness",
+            ),
+        )
+
+    # Older matching history must not affect this snapshot or its scan budget.
+    store.append(conversation.id, [history_item(True) for _ in range(cap * 10)])
+    position = store.get_conversation(conversation.id, label_keys=()).next_position
+    rows = cap if case == "exact-cap" else cap + 2
+    store.append(
+        conversation.id,
+        [
+            history_item(index in {0, 150, 300, cap + 1} if case.startswith("sparse") else True)
+            for index in range(rows)
+        ],
+    )
+    if case == "sparse-gaps":
+        with store._conv_session_immediate("test_sparse_receipt_history") as db:
+            db.execute(
+                delete(SqlConversationItem).where(
+                    SqlConversationItem.conversation_id == conversation.id,
+                    SqlConversationItem.position > position,
+                    SqlConversationItem.position < position + cap + 1,
+                )
+            )
+            db.commit()
+    queries = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _many):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append((statement, parameters))
+
+    event.listen(store._conv_engine, "before_cursor_execute", capture)
+    try:
+        result = store.count_unconfirmed_inputs_since(conversation.id, position)
+    finally:
+        event.remove(store._conv_engine, "before_cursor_execute", capture)
+    assert len(queries) <= 2
+    [(statement, parameters)] = [
+        query for query in queries if "FROM conversation_items" in query[0]
+    ]
+    predicate = statement.upper().partition("WHERE")[2]
+    assert "RESPONSE_ID =" not in predicate and "TYPE =" not in predicate
+    assert "POSITION <" in predicate and "ORDER BY" in predicate and "LIMIT" in predicate
+    expected = 1 if case == "sparse-gaps" else 3 if case == "sparse" else MAX_PENDING_INPUTS + 1
+    assert result.count == expected
+    assert result.truncated is (case != "exact-cap")
+    dialect = store._conv_engine.dialect.name
+    if dialect in {"sqlite", "postgresql"}:
+        with store._conv_engine.connect() as connection:
+            if dialect == "postgresql":
+                connection.exec_driver_sql("ANALYZE conversation_items")
+            prefix = (
+                "EXPLAIN QUERY PLAN " if dialect == "sqlite" else "EXPLAIN (ANALYZE, FORMAT JSON) "
+            )
+            plan = connection.exec_driver_sql(prefix + statement, parameters).all()
+        print(f"{dialect} unconfirmed scan plan: {list(map(tuple, plan))}")
+        assert "ix_conversation_items_conversation_id_position" in str(list(map(tuple, plan)))
+        if dialect == "sqlite":
+            assert "TEMP B-TREE" not in str(plan)
+        else:
+            root = plan[0][0][0]["Plan"]
+            assert root["Node Type"] == "Limit" and root["Actual Rows"] <= cap + 1
+
+            def scan_nodes(node):
+                yield node
+                for child in node.get("Plans", []):
+                    yield from scan_nodes(child)
+
+            nodes = list(scan_nodes(root))
+            assert not any(node["Node Type"] == "Seq Scan" for node in nodes)
+            assert all(node["Plan Rows"] <= cap + 1 for node in nodes)
+            assert all(node["Actual Rows"] <= cap + 1 for node in nodes)
