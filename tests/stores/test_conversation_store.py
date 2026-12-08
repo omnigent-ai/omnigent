@@ -854,39 +854,117 @@ def test_list_latest_message_items_for_conversations(
     assert result["5eca720dc2bc6cdc3a99028d7bd0f917"] == []
 
 
+def test_list_latest_message_items_match_each_conversations_newest_messages(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    The batched preview read returns, for every requested conversation, the
+    same newest messages that ``list_items`` returns for that conversation.
+
+    Covers conversations with no, fewer and more messages than the limit,
+    non-message items between messages, repeated and unknown ids, and more
+    conversations than one statement reads.
+    """
+    conversation_ids = []
+    for index in range(105):
+        conversation = conversation_store.create_conversation()
+        conversation_ids.append(conversation.id)
+        items = []
+        for message_index in range(index % 25):
+            items.append(
+                NewConversationItem(
+                    type="message",
+                    response_id="resp_mixed",
+                    data=MessageData(
+                        role="user",
+                        content=[{"type": "input_text", "text": f"{index}-{message_index}"}],
+                    ),
+                )
+            )
+            if message_index % 3 == 0:
+                items.append(
+                    NewConversationItem(
+                        type="reasoning",
+                        response_id="resp_mixed",
+                        data=ReasoningData(
+                            agent="worker",
+                            summary=[{"type": "summary_text", "text": "thinking"}],
+                        ),
+                    )
+                )
+        if items:
+            conversation_store.append(conversation.id, items)
+    unknown_id = "5eca720dc2bc6cdc3a99028d7bd0f917"
+
+    result = conversation_store.list_latest_message_items_for_conversations(
+        [*conversation_ids, conversation_ids[7], unknown_id], per_conversation_limit=10
+    )
+
+    assert list(result) == [*conversation_ids, unknown_id]
+    for conversation_id in conversation_ids:
+        expected = conversation_store.list_items(
+            conversation_id, limit=10, order="desc", type="message"
+        ).data
+        assert result[conversation_id] == expected
+    assert result[unknown_id] == []
+
+
+def test_list_latest_message_items_cost_does_not_grow_with_history(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """
+    Reading a long conversation's newest messages costs the same as reading a
+    short one's: the query reads only the newest ``limit`` messages instead of
+    ranking the whole history and discarding the rest.
+    """
+    engine = conversation_store._conv_engine
+    if engine.dialect.name != "sqlite":
+        pytest.skip("counts SQLite virtual machine steps")
+    short = conversation_store.create_conversation()
+    _append_n_messages(conversation_store, short.id, 10)
+    long = conversation_store.create_conversation()
+    _append_n_messages(conversation_store, long.id, 2000)
+
+    def _vm_steps(conversation_id: str) -> int:
+        steps = 0
+        driver_connections = []
+
+        def _count() -> int:
+            nonlocal steps
+            steps += 1
+            return 0
+
+        def _install(conn, cursor, statement, parameters, context, executemany):
+            driver_connection = conn.connection.driver_connection
+            driver_connection.set_progress_handler(_count, 1)
+            driver_connections.append(driver_connection)
+
+        event.listen(engine, "before_cursor_execute", _install)
+        try:
+            result = conversation_store.list_latest_message_items_for_conversations(
+                [conversation_id], per_conversation_limit=10
+            )
+        finally:
+            event.remove(engine, "before_cursor_execute", _install)
+            for driver_connection in driver_connections:
+                driver_connection.set_progress_handler(None, 1)
+        assert len(result[conversation_id]) == 10
+        return steps
+
+    assert _vm_steps(long.id) < 2 * _vm_steps(short.id)
+
+
 def test_ranked_latest_message_items_omits_search_text(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """The ranked-message subquery must not select the heavy ``search_text``
+    """The latest-message query must not select the heavy ``search_text``
     column — the preview caller never reads it, and pulling it roughly doubles
     the bytes transferred per row on a chatty child.
 
     Guards the projection so a future refactor can't silently go back to
-    ``select(SqlConversationItem)`` (the whole row). Also seeds a message whose
-    ``search_text`` differs from its visible text and asserts the returned item
-    still carries the visible text, proving the preview reads ``data``.
+    ``select(SqlConversationItem)`` (the whole row). Also asserts the returned
+    item still carries the visible text, proving the preview reads ``data``.
     """
-    from omnigent.stores.conversation_store.sqlalchemy_store import (
-        _ranked_latest_message_items,
-    )
-
-    ranked = _ranked_latest_message_items(["8af356d908005a65f872c246158c6293"])
-    columns = {c.key for c in ranked.c}
-    assert "search_text" not in columns
-    # The columns _to_item + the preview actually consume must all be present.
-    assert {
-        "conversation_id",
-        "id",
-        "response_id",
-        "created_at",
-        "status",
-        "position",
-        "type",
-        "data",
-        "created_by",
-        "row_num",
-    } <= columns
-
     conv = conversation_store.create_conversation(title="chatty")
     conversation_store.append(
         conv.id,
@@ -902,9 +980,20 @@ def test_ranked_latest_message_items_omits_search_text(
             )
         ],
     )
-    result = conversation_store.list_latest_message_items_for_conversations(
-        [conv.id], per_conversation_limit=1
-    )
+    statements: list[str] = []
+
+    def _capture(conn, cursor, statement, parameters, context, executemany):
+        statements.append(statement)
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", _capture)
+    try:
+        result = conversation_store.list_latest_message_items_for_conversations(
+            [conv.id], per_conversation_limit=1
+        )
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", _capture)
+    assert statements
+    assert not any("search_text" in statement for statement in statements)
     item = result[conv.id][0]
     assert isinstance(item.data, MessageData)
     assert item.data.content[0]["text"] == "visible reply"

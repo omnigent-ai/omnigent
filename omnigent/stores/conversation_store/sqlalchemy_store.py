@@ -30,6 +30,7 @@ from sqlalchemy import (
     select,
     text,
     tuple_,
+    union_all,
     update,
 )
 from sqlalchemy.engine import CursorResult
@@ -1045,49 +1046,46 @@ def _remap_item_file_references(
     return changed
 
 
-def _ranked_latest_message_items(conversation_ids: list[str]) -> Subquery:
+def _latest_message_item_keys(
+    conversation_ids: list[str] | tuple[str, ...], per_conversation_limit: int
+) -> Subquery:
     """
-    Build a ranked latest-message subquery for multiple conversations.
+    Build a subquery of the primary keys of each conversation's newest messages.
 
-    Selects only the columns :func:`_to_item` needs (plus ``conversation_id``
-    and ``position`` for grouping/ordering) and a per-conversation ``row_num``
-    so the caller can filter to the top-N rows without a join back to the base
-    table. Avoiding the join is critical: the primary key is
-    ``(workspace_id, conversation_id, id)``, so a join on ``id`` alone forces a
-    full table scan. The heavy ``search_text`` column is deliberately omitted —
-    the message-preview caller never reads it, and it roughly doubles the bytes
-    pulled per row on a chatty conversation.
+    Each conversation gets its own ``ORDER BY position DESC LIMIT n`` arm, so the
+    database reads at most ``per_conversation_limit`` entries of
+    ``ix_conversation_items_conv_type_position`` per conversation instead of
+    ranking its whole message history. The arms select only primary-key columns;
+    the caller joins back on the full primary key to read ``data`` for the
+    returned rows alone. Each arm is wrapped in its own subquery because SQLite
+    rejects ``ORDER BY``/``LIMIT`` on a bare compound-select member.
 
     :param conversation_ids: Conversation ids to fetch messages for,
         e.g. ``["conv_child1", "conv_child2"]``.
-    :returns: SQLAlchemy subquery with the projected item columns plus
-        per-conversation ``row_num``, newest message first.
+    :param per_conversation_limit: Maximum message rows per conversation,
+        e.g. ``10``.
+    :returns: SQLAlchemy subquery with the item primary-key columns.
     """
-    return (
+    arms = [
         select(
-            SqlConversationItem.conversation_id,
-            SqlConversationItem.id,
-            SqlConversationItem.response_id,
-            SqlConversationItem.created_at,
-            SqlConversationItem.status,
-            SqlConversationItem.position,
-            SqlConversationItem.type,
-            SqlConversationItem.data,
-            SqlConversationItem.created_by,
-            func.row_number()
-            .over(
-                partition_by=SqlConversationItem.conversation_id,
-                order_by=desc(SqlConversationItem.position),
+            select(
+                SqlConversationItem.workspace_id,
+                SqlConversationItem.conversation_id,
+                SqlConversationItem.id,
+                SqlConversationItem.created_at,
             )
-            .label("row_num"),
+            .where(
+                SqlConversationItem.workspace_id == current_workspace_id(),
+                SqlConversationItem.conversation_id == conversation_id,
+                SqlConversationItem.type == encode_item_type("message"),
+            )
+            .order_by(desc(SqlConversationItem.position))
+            .limit(per_conversation_limit)
+            .subquery()
         )
-        .where(
-            SqlConversationItem.workspace_id == current_workspace_id(),
-            SqlConversationItem.conversation_id.in_(conversation_ids),
-            SqlConversationItem.type == encode_item_type("message"),
-        )
-        .subquery()
-    )
+        for conversation_id in conversation_ids
+    ]
+    return union_all(*arms).subquery()
 
 
 class SqlAlchemyConversationStore(ConversationStore):
@@ -3601,11 +3599,11 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         Return newest message items for multiple conversations.
 
-        Uses ``row_number() over (partition by conversation_id order by
-        position desc)`` so the database returns at most
-        ``per_conversation_limit`` message rows per conversation. This keeps
+        Reads each conversation's newest ``per_conversation_limit`` message
+        keys from the type/position index and fetches full rows by primary key
+        only for those, in one statement per batch of conversations. This keeps
         child-session summary rendering to one query instead of an N+1
-        ``list_items`` fan-out.
+        ``list_items`` fan-out, and its cost independent of history length.
 
         :param conversation_ids: Conversation ids to fetch messages for,
             e.g. ``["conv_child1", "conv_child2"]``.
@@ -3619,13 +3617,37 @@ class SqlAlchemyConversationStore(ConversationStore):
         if not unique_ids or per_conversation_limit <= 0:
             return result
 
+        item = SqlConversationItem
+        # Each arm binds up to 5 parameters. Cloudflare D1 caps a statement at 100
+        # binds; 100 arms stays under SQLite's 999 binds and 500 compound arms.
+        arms_per_statement = 20 if self._conv_engine.dialect.name == "cloudflare_d1" else 100
+        rows: list[Any] = []
         with self._conv_session("list_latest_message_items_for_conversations") as session:
-            ranked = _ranked_latest_message_items(unique_ids)
-            rows = session.execute(
-                select(ranked)
-                .where(ranked.c.row_num <= per_conversation_limit)
-                .order_by(ranked.c.conversation_id, ranked.c.position.desc())
-            ).all()
+            for batch_ids in batched(unique_ids, arms_per_statement):
+                keys = _latest_message_item_keys(batch_ids, per_conversation_limit)
+                rows += session.execute(
+                    select(
+                        item.conversation_id,
+                        item.id,
+                        item.response_id,
+                        item.created_at,
+                        item.status,
+                        item.position,
+                        item.type,
+                        item.data,
+                        item.created_by,
+                    ).join_from(
+                        keys,
+                        item,
+                        and_(
+                            item.workspace_id == keys.c.workspace_id,
+                            item.conversation_id == keys.c.conversation_id,
+                            item.id == keys.c.id,
+                            item.created_at == keys.c.created_at,
+                        ),
+                    )
+                ).all()
+            rows.sort(key=lambda row: row.position, reverse=True)
             decoded = self._decode_item_data_batch([row.data for row in rows])
             for row, data_json in zip(rows, decoded, strict=True):
                 result[row.conversation_id].append(_to_item(row, data_json))  # type: ignore[arg-type]
