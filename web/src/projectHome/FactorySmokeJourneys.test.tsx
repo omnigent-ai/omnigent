@@ -870,7 +870,7 @@ it.each([
   expect(server.enabled).toBe(false);
 });
 
-// A mixed-provider journey guards URL matching, unavailable lifecycle claims and retry recovery.
+// A mixed-provider journey guards lost failure reasons and recovery through real HTTP adapters.
 it("keeps mixed PR links usable while GitLab status fails and recovers", async () => {
   const server = serve();
   const publicMr = "https://gitlab.com/team/app/-/merge_requests/1";
@@ -899,10 +899,10 @@ it("keeps mixed PR links usable while GitLab status fails and recovers", async (
   );
   expect(links[2]).toHaveTextContent("Unavailable: private or no access");
   expect(links[2]).not.toHaveTextContent("Open");
-  expect(links[3]).toHaveTextContent("Status unavailable");
+  expect(links[3]).toHaveTextContent("Status unavailable: timed out.");
   server.statuses[3] = { ...open, url: brokenMr, pipeline: { status: "success" } };
   fireEvent.click(within(region).getByRole("button", { name: `Retry status for ${brokenMr}` }));
   expect(await within(region).findByText("Pipeline success")).toBeVisible();
-  expect(within(region).queryByText("Status unavailable. Try again.")).not.toBeInTheDocument();
+  expect(within(region).queryByText("Status unavailable: timed out.")).not.toBeInTheDocument();
   expect(within(region).getByText("Unavailable: private or no access")).toBeVisible();
 });
