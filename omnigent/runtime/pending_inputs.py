@@ -674,7 +674,9 @@ def classify_missing_native_record(entry: DrainedInput) -> DrainedInput:
     return replace(entry, cause_class="unknown", reason_code=reason_code)
 
 
-def resolve(conversation_id: str, pending_id: str) -> DrainedInput | None:
+def resolve(
+    conversation_id: str, pending_id: str, *, delivery_attempt_id: str | None = None
+) -> DrainedInput | None:
     """
     Drop a pending entry by id and return it.
 
@@ -687,13 +689,19 @@ def resolve(conversation_id: str, pending_id: str) -> DrainedInput | None:
         ``"conv_abc123"``.
     :param pending_id: The id returned by :func:`record`, e.g.
         ``"pending_a1b2c3"``.
+    :param delivery_attempt_id: When supplied, remove only this delivery attempt.
     :returns: The dropped entry, or ``None`` when no entry had that id.
     """
     with _lock:
         entries = _pending.get(conversation_id)
         if entries is None:
             return None
-        entry = entries.pop(pending_id, None)
+        entry = entries.get(pending_id)
+        if delivery_attempt_id is not None and (
+            entry is None or entry.delivery_attempt_id != delivery_attempt_id
+        ):
+            return None
+        entries.pop(pending_id, None)
         if not entries:
             _pending.pop(conversation_id, None)
         return _drained_input(entry) if entry is not None else None

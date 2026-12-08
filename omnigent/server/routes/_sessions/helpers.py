@@ -888,6 +888,8 @@ def _attachment_disposition(filename: str) -> str:
 # the bytes can be cached indefinitely. ``private`` keeps the response out of
 # shared caches, since the bytes are readable only by session members.
 FILE_CONTENT_CACHE_CONTROL = "private, max-age=31536000, immutable"
+# Replacement keeps a Factory file's URL, so the browser must revalidate.
+FACTORY_FILE_CONTENT_CACHE_CONTROL = "private, no-cache"
 
 
 def _file_content_etag(file_id: str) -> str:
@@ -13745,6 +13747,7 @@ async def _load_model_options_from_host(
 
 
 __all__ = [
+    "FACTORY_FILE_CONTENT_CACHE_CONTROL",
     "FILE_CONTENT_CACHE_CONTROL",
     "SessionLiveness",
     "_HostLaunchAttempt",

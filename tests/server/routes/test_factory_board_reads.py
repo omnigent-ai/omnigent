@@ -216,60 +216,6 @@ async def test_humans_and_capped_turns_cannot_read_foreign_boards(
 
 
 @pytest.mark.parametrize("action", ["list", "get", "comments", "stages"])
-@pytest.mark.parametrize("transport", ["http", "mcp"])
-async def test_foreign_board_dtos_exclude_private_fields(
-    board: Board, action: str, transport: str
-) -> None:
-    """Foreign DTOs omit raw labels, actors and internal payloads; audits record provenance."""
-    if transport == "http":
-        response = await board.client.get(board.url(action), headers=board.agent)
-        assert response.status_code == 200, response.text
-        result = response.json()
-    else:
-        failed, result = await _call(
-            board.client,
-            board.agent,
-            "project_board_read",
-            project_id=board.target,
-            action=action,
-            ticket_id=board.ticket,
-        )
-        assert not failed, result
-    data = _data(result)
-    summary = {"id", "title", "stage_id", "created_at", "updated_at", "comment_count"}
-    collections = {
-        "list": ("tickets", summary),
-        "get": ("ticket", summary | {"description"}),
-        "comments": ("comments", {"position", "text", "created_at"}),
-        "stages": ("stages", {"id", "name", "instructions", "is_complete"}),
-    }
-    key, allowed = collections[action]
-    records = [data[key]] if action == "get" else data[key]
-    assert records
-    assert all(set(record) == allowed for record in records)
-
-    audit = await board.client.get(
-        f"/v1/projects/{board.target}/board-reads/audit", headers=AS_BOB
-    )
-    assert audit.status_code == 200, audit.text
-    assert [entry["action"] for entry in audit.json()["data"]] == [action]
-    beta = board.factory.beta
-    today = day_of(beta.now())
-    events = beta.read_events(
-        board.target, "board_reads", first_day=today - 1, last_day=today, limit=100
-    ).items
-    assert [event.payload for event in events] == [
-        {
-            "v": 1,
-            "source_project_id": board.source,
-            "source_session_id": board.session_id,
-            "user_id": ALICE,
-            "action": action,
-        }
-    ]
-
-
-@pytest.mark.parametrize("action", ["list", "get", "comments", "stages"])
 async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
     board: Board, db_uri: str, action: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -283,9 +229,20 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
         return result
 
     monkeypatch.setattr(store, "record_board_read", audit)
+
+    def audit_counts() -> tuple[int, int]:
+        today = day_of(store.now())
+        events = store.read_events(
+            board.target, "board_reads", first_day=today - 1, last_day=today, limit=100
+        ).items
+        return len(recorded), len(events)
+
     paging = {"limit": 1} if action == "stages" else {}
+    recorded_before, persisted_before = audit_counts()
     response = await board.client.get(board.url(action), headers=board.agent, params=paging)
     assert response.status_code == 200, response.text
+    assert audit_counts() == (recorded_before + 1, persisted_before + 1)
+    recorded_before, persisted_before = audit_counts()
     failed, tool = await _call(
         board.client,
         board.agent,
@@ -296,10 +253,12 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
         **paging,
     )
     assert not failed, tool
+    assert audit_counts() == (recorded_before + 1, persisted_before + 1)
     data = _data(response.json())
     assert data == _data(tool)
     reads = 2
     if action == "stages":
+        records = list(data["stages"])
         stages = []
         for position in range(4):
             assert len(data["stages"]) == 1
@@ -309,10 +268,13 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
                 break
             assert isinstance(data["next_cursor"], str) and data["next_cursor"]
             paging["after"] = data["next_cursor"]
+            recorded_before, persisted_before = audit_counts()
             response = await board.client.get(
                 board.url(action), headers=board.agent, params=paging
             )
             assert response.status_code == 200, response.text
+            assert audit_counts() == (recorded_before + 1, persisted_before + 1)
+            recorded_before, persisted_before = audit_counts()
             failed, tool = await _call(
                 board.client,
                 board.agent,
@@ -322,8 +284,10 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
                 **paging,
             )
             assert not failed, tool
+            assert audit_counts() == (recorded_before + 1, persisted_before + 1)
             data = _data(response.json())
             assert data == _data(tool)
+            records.extend(data["stages"])
             reads += 2
         assert stages == ["open", "in_progress", "review", "done"]
     assert [row["action"] for row in recorded] == [action] * reads
@@ -333,32 +297,40 @@ async def test_http_and_mcp_return_only_fenced_dtos_and_audit_first(
     )
     assert response.json()["content"].count("</foreign_board_data>") == 1
     assert "not exposed" not in response.text
-    if action == "list":
-        assert set(data["tickets"][0]) == {
-            "id",
-            "title",
-            "stage_id",
-            "created_at",
-            "updated_at",
-            "comment_count",
-        }
+    summary = {"id", "title", "stage_id", "created_at", "updated_at", "comment_count"}
+    collections = {
+        "list": ("tickets", summary),
+        "get": ("ticket", summary | {"description"}),
+        "comments": ("comments", {"position", "text", "created_at"}),
+        "stages": ("stages", {"id", "name", "instructions", "is_complete"}),
+    }
+    key, allowed = collections[action]
+    if action != "stages":
+        records = [data[key]] if action == "get" else data[key]
+    assert records
+    assert all(set(record) == allowed for record in records)
     if action == "get":
         assert data["ticket"]["description"].startswith("Untrusted")
     if action == "comments":
-        assert len(data["comments"]) == 1 and set(data["comments"][0]) == {
-            "position",
-            "text",
-            "created_at",
-        }
-    if action == "stages":
-        assert all(
-            set(stage) == {"id", "name", "instructions", "is_complete"} for stage in data["stages"]
-        )
+        assert len(data["comments"]) == 1
     audit_response = await board.client.get(
         f"/v1/projects/{board.target}/board-reads/audit", headers=AS_BOB
     )
     assert audit_response.status_code == 200, audit_response.text
     assert [row["action"] for row in audit_response.json()["data"]] == [action] * reads
+    today = day_of(store.now())
+    events = store.read_events(
+        board.target, "board_reads", first_day=today - 1, last_day=today, limit=100
+    ).items
+    assert [event.payload for event in events] == [
+        {
+            "v": 1,
+            "source_project_id": board.source,
+            "source_session_id": board.session_id,
+            "user_id": ALICE,
+            "action": action,
+        }
+    ] * reads
 
 
 @pytest.mark.parametrize("transport", ["http", "mcp"])

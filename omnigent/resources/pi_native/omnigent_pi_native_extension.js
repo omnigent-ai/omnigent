@@ -248,7 +248,8 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
         continue;
       }
       if (transientDeadline === null) transientDeadline = attemptStart + transientBudgetMs;
-      if (Date.now() + transientBackoff >= transientDeadline) return null;
+      const retryAt = Date.now() + transientBackoff;
+      if (retryAt >= transientDeadline || retryAt >= parkDeadline) return null;
       await sleep(transientBackoff, signal);
       transientBackoff = Math.min(
         transientBackoff * 2,
@@ -266,7 +267,8 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
       if (resp.status >= 500) {
         // An HTTP error alone does not prove the server held the request.
         if (transientDeadline === null) transientDeadline = attemptStart + transientBudgetMs;
-        if (Date.now() + transientBackoff >= transientDeadline) return null;
+        const retryAt = Date.now() + transientBackoff;
+        if (retryAt >= transientDeadline || retryAt >= parkDeadline) return null;
         await sleep(transientBackoff, signal);
         transientBackoff = Math.min(
           transientBackoff * 2,

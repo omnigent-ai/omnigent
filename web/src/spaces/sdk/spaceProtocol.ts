@@ -375,12 +375,24 @@ export interface SpaceThemeMessage {
   theme: SpaceTheme;
 }
 
+/**
+ * The viewer's decision on letting the space see their sessions is open (`pending`) or made. While
+ * it is open, the deadlines of the frame's `sessions.v1.*` calls do not run: they wait for the viewer.
+ */
+export interface SpaceSessionsConsentMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "sessions.consent";
+  pending: boolean;
+}
+
 export type SpaceHostMessage =
   | SpaceInitMessage
   | SpaceResponseMessage
   | SpaceAgentStartingMessage
   | SpacePendingInputEventMessage
   | SpacePendingInputClosedMessage
+  | SpaceSessionsConsentMessage
   | SpaceThemeMessage;
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;
