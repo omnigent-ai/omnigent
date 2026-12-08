@@ -625,7 +625,8 @@ class ManagedStartupInputs:
     ) -> int:
         """Discard the session's unclaimed saved inputs that *dropped* picks.
 
-        One pass over one page of the queue, which holds at most ``MAX_PENDING_INPUTS``.
+        Follow the cursor through every stored input, in pages of at most
+        ``MAX_PENDING_INPUTS``. The separate storage ceiling bounds the queue.
         Each input still waiting is removed by a compare-and-set from that state, so an
         input a claim has taken is never touched. A failed input is left too: its claim
         may have sent it before its receipt timed out. A removed input's cap entry goes
@@ -668,14 +669,21 @@ class ManagedStartupInputs:
                     )
 
         try:
-            items, _ = await asyncio.to_thread(
-                self.conversations.list_pending_inputs_page, session_id, limit=MAX_PENDING_INPUTS
-            )
-            for item in items:
-                if item.status == "in_progress" and dropped(item):
-                    # Joined, so a cancellation lets a removal commit, be counted and
-                    # release its cap before it passes on.
-                    await await_joined(drop(item))
+            after = None
+            while True:
+                items, after = await asyncio.to_thread(
+                    self.conversations.list_pending_inputs_page,
+                    session_id,
+                    after=after,
+                    limit=MAX_PENDING_INPUTS,
+                )
+                for item in items:
+                    if item.status == "in_progress" and dropped(item):
+                        # Joined, so a cancellation lets a removal commit, be counted and
+                        # release its cap before it passes on.
+                        await await_joined(drop(item))
+                if after is None:
+                    break
         finally:
             if count:
                 await await_joined(
