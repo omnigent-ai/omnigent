@@ -1004,17 +1004,20 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
         "late_receipt",
         "timestamp_write_failed",
         "never_submitted",
+        "two_expired",
+        "missing_expiry_marker",
     ],
 )
 async def test_saved_input_receipt_deadline_survives_restarts(
     db_uri: str, monkeypatch: pytest.MonkeyPatch, restart_at: str
 ) -> None:
-    # A real-store restart grid guards deadline drift and late echoes consuming newer inputs.
+    # A real-store restart grid guards deadline drift and safe late-receipt eligibility.
     from types import SimpleNamespace
 
     from omnigent.server import startup_inputs
     from omnigent.server.host_registry import HostRegistry
     from omnigent.server.routes._sessions.orchestration import _persist_external_conversation_item
+    from tests._helpers.statements import recorded_statements
 
     now = 1000.0
     sleeps: list[tuple[float, asyncio.Event]] = []
@@ -1092,6 +1095,17 @@ async def test_saved_input_receipt_deadline_survives_restarts(
             created_by=created_by,
         )
 
+    async def check_late_lookup(text: str, expected_id: str | None) -> None:
+        with recorded_statements(engines=(store._conv_engine,)) as statements:
+            matched = await startup_inputs.late_native_receipt(store, conv.id, text)
+        assert (matched.id if matched else None) == expected_id
+        # Point reads must not become a queue scan when the transcript grows.
+        reads = [" ".join(statement.lower().split()) for statement in statements]
+        assert not any(
+            "response_id" in statement.partition(" where ")[2] or "order by" in statement
+            for statement in reads
+        ), reads
+
     try:
         if restart_at == "never_submitted":
             # An unsent failure must keep its retry and cannot donate files or authorship.
@@ -1138,21 +1152,88 @@ async def test_saved_input_receipt_deadline_survives_restarts(
         assert await context.claim(store, conv.id)
         service._watch_receipt(conv.id, first.id)
         await poll_until_async(lambda: len(sleeps) == 1, timeout_s=2)
-        if restart_at == "late_receipt":
+        if restart_at == "missing_expiry_marker":
+            # A crash after failure must preserve Retry without borrowing the saved identity.
+            from sqlalchemy import event
+
+            def fail_marker_write(_conn, _cursor, statement, *_args):
+                if statement.lstrip().upper().startswith("INSERT INTO CONVERSATION_ITEMS"):
+                    raise RuntimeError("expiry marker write unavailable")
+
+            event.listen(store._conv_engine, "before_cursor_execute", fail_marker_write)
+            try:
+                now += 600
+                sleeps[-1][1].set()
+                with pytest.raises(RuntimeError, match="expiry marker write unavailable"):
+                    await asyncio.gather(*service._receipt_watches.values())
+            finally:
+                event.remove(store._conv_engine, "before_cursor_execute", fail_marker_write)
+            service = await restart()
+            await check_late_lookup("[Attached: /tmp/note.txt]\nfirst saved message", None)
+            await receipt(
+                "[Attached: /tmp/note.txt]\nfirst saved message",
+                "native:typed",
+                created_by="terminal@example.test",
+            )
+            assert store.get_item(conv.id, first.id).status == "failed"
+            [typed] = [row for row in store.list_items(conv.id).data if row.type == "message"]
+            assert typed.created_by == "terminal@example.test"
+            assert typed.data.origin is None
+            assert not any(block["type"] == "input_file" for block in typed.data.content)
+            assert pending_inputs.make_pending_id(conv.id, first.id) in [
+                row["pending_id"] for row in (await service.snapshot(conv.id))[1]
+            ]
+            return
+        if restart_at in {"late_receipt", "two_expired"}:
             now += 600
             sleeps[-1][1].set()
             await asyncio.gather(*service._receipt_watches.values())
             assert store.get_item(conv.id, first.id).status == "failed"
             service = await restart()
-            # A later in-flight message must not acquire the late echo or its files.
-            assert await StartupInputContext(app, Headers(), second.created_by, second.id).claim(
-                store, conv.id
-            )
-            await restore_pending_inputs(store, conv.id)
+            if restart_at == "two_expired":
+                # A newer hand-off fences old echoes even when both inputs expired.
+                assert await StartupInputContext(
+                    app, Headers(), second.created_by, second.id
+                ).claim(store, conv.id)
+                service._watch_receipt(conv.id, second.id)
+                await poll_until_async(lambda: len(sleeps) == 2, timeout_s=2)
+                now += 600
+                sleeps[-1][1].set()
+                await asyncio.gather(*service._receipt_watches.values())
+                service = await restart()
+                await check_late_lookup("[Attached: /tmp/note.txt]\nfirst saved message", None)
+                await receipt(
+                    "[Attached: /tmp/note.txt]\nfirst saved message",
+                    "native:first",
+                    created_by="terminal@example.test",
+                )
+                assert store.get_item(conv.id, first.id).status == "failed"
+                assert store.get_item(conv.id, second.id).status == "failed"
+                await check_late_lookup("second saved message", second.id)
+                await receipt("second saved message", "native:second")
+                assert store.get_item(conv.id, first.id).status == "failed"
+                assert store.get_item(conv.id, second.id) is None
+                messages = [
+                    row
+                    for row in store.list_items(conv.id, order="asc").data
+                    if row.type == "message"
+                ]
+                assert {row.data.content[0]["text"]: row.created_by for row in messages} == {
+                    "[Attached: /tmp/note.txt]\nfirst saved message": "terminal@example.test",
+                    "second saved message": "sender@example.test",
+                }
+                assert all(row.data.origin is None for row in messages)
+                assert all(
+                    block["type"] != "input_file" for row in messages for block in row.data.content
+                )
+                assert [row["pending_id"] for row in (await service.snapshot(conv.id))[1]] == [
+                    pending_inputs.make_pending_id(conv.id, first.id)
+                ]
+                return
             for _ in range(2):
                 await receipt("[Attached: /tmp/note.txt]\nfirst   saved message", "native:first")
             assert store.get_item(conv.id, first.id) is None
-            assert store.get_item(conv.id, second.id).status == "incomplete"
+            assert store.get_item(conv.id, second.id).status == "in_progress"
             [delivered] = [row for row in store.list_items(conv.id).data if row.type == "message"]
             assert delivered.created_by == "sender@example.test"
             assert delivered.data.origin == "loop"

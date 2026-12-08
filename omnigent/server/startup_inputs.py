@@ -135,24 +135,33 @@ def input_content(item: ConversationItem) -> list[dict[str, Any]]:
 async def late_native_receipt(
     store: ConversationStore, session_id: str, text: str
 ) -> ConversationItem | None:
-    """Find the oldest matching failed input with durable receipt-expiry evidence."""
-    for item in await asyncio.to_thread(store.list_pending_inputs, session_id):
-        if item.status == "failed" and pending_inputs.mirror_matches_content(
-            text, input_content(item)
-        ):
-            # Only receipt expiry writes this input's deterministic failure item.
-            failure = await asyncio.to_thread(
-                store.get_item,
-                session_id,
-                uuid5(NAMESPACE_URL, f"startup-failure:{session_id}:unconfirmed_{item.id}").hex,
-            )
-            if (
-                failure is not None
-                and failure.response_id == f"startup_unconfirmed_{item.id}"
-                and isinstance(failure.data, ErrorData)
-                and failure.data.code == "startup_input_failed"
-            ):
-                return item
+    """Match a late receipt only to the most recently handed-off saved input."""
+    labels = await asyncio.to_thread(store.get_labels, session_id, (SENT_AT_LABEL,))
+    item_id, separator, _sent_at = labels.get(SENT_AT_LABEL, "").partition(":")
+    if not separator or not re.fullmatch(r"[0-9a-fA-F]{32}", item_id):
+        return None
+    # A newer hand-off fences older expiries; their echoes use normal terminal handling.
+    item = await asyncio.to_thread(store.get_item, session_id, item_id)
+    if (
+        item is None
+        or item.response_id != PENDING_INPUT_RESPONSE_ID
+        or item.status != "failed"
+        or not pending_inputs.mirror_matches_content(text, input_content(item))
+    ):
+        return None
+    # A crash before this marker commits leaves the input failed with Retry, without a late match.
+    failure = await asyncio.to_thread(
+        store.get_item,
+        session_id,
+        uuid5(NAMESPACE_URL, f"startup-failure:{session_id}:unconfirmed_{item.id}").hex,
+    )
+    if (
+        failure is not None
+        and failure.response_id == f"startup_unconfirmed_{item.id}"
+        and isinstance(failure.data, ErrorData)
+        and failure.data.code == "startup_input_failed"
+    ):
+        return item
     return None
 
 
