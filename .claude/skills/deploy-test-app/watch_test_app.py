@@ -33,6 +33,8 @@ LOG_FILE = WATCH_DIR / "watch.log"
 STATE_FILE = WATCH_DIR / "state.json"
 PID_FILE = WATCH_DIR / "watch.pid"
 SCRIPT_COPY = WATCH_DIR / "bin"
+SKILL_PATH = Path(".claude") / "skills" / "deploy-test-app"
+COPY_IGNORE = shutil.ignore_patterns("__pycache__", "test_*.py")
 POLL_SECONDS = 60
 RETRY_FAILED_SYNC_SECONDS = 900
 REGULAR_STATE_DIR = Path.home() / ".omnigent"
@@ -225,7 +227,7 @@ def deploy_commit(worktree: Path, sha: str) -> tuple[bool, Path]:
     return result.returncode == 0, deploy_log
 
 
-def sync(host: Host, worktree: Path, sha: str, state: dict) -> None:
+def sync(host: Host, worktree: Path, sha: str, state: dict) -> bool:
     log(f"sync start {sha}: deploying the app")
     ok, deploy_log = deploy_commit(worktree, sha)
     if not ok:
@@ -235,7 +237,7 @@ def sync(host: Host, worktree: Path, sha: str, state: dict) -> None:
             f"sync FAILED {sha}: deploy or verify failed, host left on {head(worktree)[:12]}; "
             f"see {deploy_log}; retrying in {RETRY_FAILED_SYNC_SECONDS // 60} min"
         )
-        return
+        return False
     log(f"app deployed and verified at {sha[:12]} ({deploy_log.name}); restarting the host")
     host.stop()
     try:
@@ -246,13 +248,44 @@ def sync(host: Host, worktree: Path, sha: str, state: dict) -> None:
         state.setdefault("failed", {})[sha] = time.time()
         save_state(state)
         host.start()
-        return
+        return False
     host.start()
     state["synced"] = sha
     state["synced_at"] = datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds")
     state.pop("failed", None)
     save_state(state)
     log(f"sync done {sha}: app and host both on {sha[:12]}")
+    return True
+
+
+def copy_scripts(source: Path) -> None:
+    shutil.rmtree(SCRIPT_COPY, ignore_errors=True)
+    shutil.copytree(source, SCRIPT_COPY, ignore=COPY_IGNORE)
+
+
+def script_digest(directory: Path) -> str:
+    digest = hashlib.sha256()
+    for path in sorted(directory.glob("*")):
+        if path.is_file() and not path.name.startswith("test_"):
+            digest.update(path.name.encode() + b"\0" + path.read_bytes())
+    return digest.hexdigest()
+
+
+def new_watcher_scripts(worktree: Path) -> Path | None:
+    """The worktree's skill dir, when its scripts differ from the running copy and load."""
+    source = worktree / SKILL_PATH
+    if not source.is_dir() or script_digest(source) == script_digest(SCRIPT_COPY):
+        return None
+    smoke = subprocess.run(
+        [sys.executable, str(source / "deploy_test_app.py"), "watch", "--help"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if smoke.returncode != 0:
+        log(f"new watcher scripts don't load, keeping the running copy: {smoke.stderr[-300:]}")
+        return None
+    return source
 
 
 def command_watch(args: argparse.Namespace) -> int:
@@ -299,8 +332,25 @@ def command_watch(args: argparse.Namespace) -> int:
                 failed_at = (state.get("failed") or {}).get(tip or "")
                 retry_ok = failed_at is None or time.time() - failed_at > RETRY_FAILED_SYNC_SECONDS
                 if tip and tip != state["synced"] and retry_ok:
-                    sync(host, worktree, tip, state)
+                    synced = sync(host, worktree, tip, state)
                     restart_delay = 5
+                    if synced and (source := new_watcher_scripts(worktree)):
+                        log(f"watcher scripts changed at {tip[:12]}; restarting the watcher")
+                        host.stop()
+                        copy_scripts(source)
+                        script = str(SCRIPT_COPY / "deploy_test_app.py")
+                        os.execv(
+                            sys.executable,
+                            [
+                                sys.executable,
+                                script,
+                                "watch",
+                                "--worktree",
+                                str(worktree),
+                                "--interval",
+                                str(args.interval),
+                            ],
+                        )
             time.sleep(2)
     finally:
         host.stop()
@@ -323,12 +373,7 @@ def command_watch_start(args: argparse.Namespace) -> int:
     if session_exists(name):
         raise SystemExit(f"tmux session {name!r} already exists; run watch-stop first")
     # Run from a copy, so moving the host worktree never changes the watcher's code.
-    shutil.rmtree(SCRIPT_COPY, ignore_errors=True)
-    shutil.copytree(
-        Path(__file__).resolve().parent,
-        SCRIPT_COPY,
-        ignore=shutil.ignore_patterns("__pycache__", "test_*.py"),
-    )
+    copy_scripts(Path(__file__).resolve().parent)
     command = (
         f"{sys.executable} {SCRIPT_COPY / 'deploy_test_app.py'} watch "
         f"--worktree {worktree} --interval {args.interval}"

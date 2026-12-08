@@ -29,6 +29,21 @@ Each deploy stages into a fresh
 (the two newest are kept) and records what went live in `last-deploy.json`
 in that directory. A full deploy takes 4–6 minutes, mostly the web UI build.
 
+## Test-app host (check or restart)
+
+A persistent host for the test app runs in tmux session `omni-test-app` and
+follows `daniellok/kanban-team-ux` (details below). To check or restart it:
+
+```bash
+python3 .claude/skills/deploy-test-app/deploy_test_app.py watch-status   # synced SHA, host online?
+tail -n 20 ~/.cache/omnigent-test-app-deploys/daniel-omni-test-app/watch/watch.log
+python3 .claude/skills/deploy-test-app/deploy_test_app.py watch-stop     # stops watcher + host
+python3 .claude/skills/deploy-test-app/deploy_test_app.py watch-start    # run from any checkout
+```
+
+Don't deploy by hand while it runs unless you mean to: its next sync puts the
+app back on the branch tip.
+
 ## What it targets (pinned in the script)
 
 | Thing | Value |
@@ -118,9 +133,9 @@ app's bundle path, own resources attached, authenticated `GET /health`,
 and `project_ticket_stages` all true, `/` serving the SPA and its `/assets/`
 files, and `GET /v1/projects`.
 
-These are HTTP checks only. This repo's `CLAUDE.md` forbids browser
-verification (screenshots, Playwright) unless the owner explicitly asks for
-it in the current task, so don't add one on your own.
+These are HTTP checks only. The project mandate's Evidence rule (which
+overrides the repo's `CLAUDE.md` here) wants screenshots or a short demo of
+each UX change recorded on the deployed test app, saved on its ticket.
 
 The app URL is printed by `verify` and by
 `databricks apps get daniel-omni-test-app --profile ai-oss-ecosystem-integration-testing`.
@@ -163,8 +178,8 @@ What the watcher does:
   `~/.cache/omnigent-test-app-deploys/daniel-omni-test-app/watch/watch.log`;
   each deploy's output goes to `watch/sync-logs/`.
 - Runs from a copy of these scripts in `watch/bin`, so moving the worktree
-  never changes its own code. Run `watch-stop` then `watch-start` to pick up a
-  new version of the watcher.
+  never changes its code mid-run. After a sync that changes these scripts, it
+  checks that the new copy loads, stops the host and restarts itself on it.
 
 Guards: the session must be `omni-test-app` (the owner's `omni`, `omni-app`
 and `omni-app-2` are refused), the worktree must be the dedicated detached

@@ -191,6 +191,18 @@ class WatchGuardTest(unittest.TestCase):
         with self.assertRaises(deploy.GuardError):
             watch.check_watch_worktree(Path("/tmp/not-the-host-worktree"))
 
+    def test_script_digest_tracks_scripts_but_not_tests(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as scratch:
+            directory = Path(scratch)
+            (directory / "watch_test_app.py").write_text("one")
+            first = watch.script_digest(directory)
+            (directory / "test_watch.py").write_text("ignored")
+            self.assertEqual(watch.script_digest(directory), first)
+            (directory / "watch_test_app.py").write_text("two")
+            self.assertNotEqual(watch.script_digest(directory), first)
+
 
 if __name__ == "__main__":
     unittest.main()
