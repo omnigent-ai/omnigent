@@ -535,6 +535,10 @@ export interface OttoTranscriptView {
   /** Receipts and suggestions, keyed by the told message they sit under. */
   extrasByItemId: Map<string, OttoTranscriptExtras>;
   turns: OttoTurn[];
+  /** Responses that only did background work; streamed rows carry the response id. */
+  backgroundResponseIds: Set<string>;
+  /** Responses with something the person's own turns show. */
+  personResponseIds: Set<string>;
 }
 
 function extrasFor(view: OttoTranscriptView, itemId: string): OttoTranscriptExtras {
@@ -562,6 +566,8 @@ export function ottoTranscriptView(items: ConversationItem[]): OttoTranscriptVie
     hiddenCallIds: new Set(),
     extrasByItemId: new Map(),
     turns: [],
+    backgroundResponseIds: new Set(),
+    personResponseIds: new Set(),
   };
   const told = toldTexts(items);
   const outputs = outputsByCall(items);
@@ -633,9 +639,11 @@ export function ottoTranscriptView(items: ConversationItem[]): OttoTranscriptVie
       (item.origin === TELL_ORIGIN || told.has(messageText(item)));
     if (background && !isTold) {
       hide(item);
+      if (item.response_id) view.backgroundResponseIds.add(item.response_id);
       continue;
     }
     show(turn, item);
+    if (!background && !isTold && item.response_id) view.personResponseIds.add(item.response_id);
     if (isTold && isMessageItem(item)) {
       const refs = item.content.filter(isReceiptBlock);
       if (refs.length) extrasFor(view, item.id).receipts.push(...receiptsFromRefs(refs, item.id));
@@ -643,6 +651,7 @@ export function ottoTranscriptView(items: ConversationItem[]): OttoTranscriptVie
       if (suggestions.length) extrasFor(view, item.id).suggestions.push(...suggestions);
     }
   }
+  for (const responseId of view.personResponseIds) view.backgroundResponseIds.delete(responseId);
   for (const [cardTurn, calls] of proposals) {
     if (cardTurn.shown.size > 0) continue;
     const callIds = new Set(calls.map((call) => callIdOf(call)));

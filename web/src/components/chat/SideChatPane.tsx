@@ -560,9 +560,11 @@ export function SideChatPane({
   const inherited = session?.sideChatParentId ? null : (boundaryRef.current.ids ?? null);
   const hiddenItemIds = presentation?.hiddenItemIds;
   const hiddenCallIds = presentation?.hiddenCallIds;
+  const hidesBlock = presentation?.hidesBlock;
   const visibleBlocks = useMemo(() => {
     if (awaitingRule) return [];
-    const shown = withoutHiddenItems(blocks, hiddenItemIds, hiddenCallIds);
+    const unhidden = withoutHiddenItems(blocks, hiddenItemIds, hiddenCallIds);
+    const shown = hidesBlock ? unhidden.filter((block) => !hidesBlock(block)) : unhidden;
     if (!filterHistory) return shown;
     return shown.filter((b) => {
       const id = (b as CopiedBlock).ctx?.itemId;
@@ -572,6 +574,7 @@ export function SideChatPane({
     blocks,
     hiddenItemIds,
     hiddenCallIds,
+    hidesBlock,
     inherited,
     filterHistory,
     copiedIdPrefix,

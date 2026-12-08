@@ -1,4 +1,5 @@
 import { createContext, type ReactNode } from "react";
+import type { AnyBlock } from "@/lib/blocks";
 import type { Bubble } from "@/lib/renderItems";
 
 export interface ChatPresentation {
@@ -10,6 +11,8 @@ export interface ChatPresentation {
   hiddenItemIds?: ReadonlySet<string>;
   /** Tool calls the view leaves out, by call id: streamed rows carry it before a saved id. */
   hiddenCallIds?: ReadonlySet<string>;
+  /** Other blocks the view leaves out, such as an assistant's background work as it streams. */
+  hidesBlock?: (block: AnyBlock) => boolean;
 }
 
 export const AssistantPresentationContext = createContext<{

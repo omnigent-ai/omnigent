@@ -412,6 +412,8 @@ export interface TextDone {
   previewInterrupted?: boolean;
   /** Last native chunk index rendered in this provisional preview. */
   streamIndex?: number;
+  /** What wrote the message when the assistant's turn didn't, e.g. `"tell_person"`. */
+  origin?: string;
 }
 
 // ── Reasoning ────────────────────────────────────────────

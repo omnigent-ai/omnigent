@@ -4,10 +4,18 @@ import { type ReactNode, useMemo } from "react";
 
 import type { ChatPresentation } from "@/components/chat/assistantPresentation";
 import { OttoIcon } from "@/components/icons/OttoIcon";
+import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
+import { automaticContentKind } from "@/lib/backgroundTurns";
+import type { AnyBlock } from "@/lib/blocks";
 import type { ConversationItem } from "@/lib/conversationItems";
 import type { Bubble } from "@/lib/renderItems";
 import { OttoCardView, OttoReceipts } from "./OttoChatView";
-import { type OttoTranscriptView, type OttoTurn, ottoTranscriptView } from "./ottoChat";
+import {
+  type OttoTranscriptView,
+  type OttoTurn,
+  TELL_ORIGIN,
+  ottoTranscriptView,
+} from "./ottoChat";
 import { OttoSuggestionControls } from "./OttoSuggestionControls";
 
 type AssistantRow = Extract<Bubble, { kind: "assistant" }>;
@@ -103,6 +111,25 @@ export function ottoRowExtras(
   return extras;
 }
 
+/**
+ * Which streamed blocks Otto's chat leaves out: those of responses to input no person wrote,
+ * known as they stream or from the saved items. What Otto told the person and approval
+ * prompts still show.
+ */
+export function ottoHidesBlock(
+  view: OttoTranscriptView,
+  streamedAutomaticResponseIds: readonly string[],
+): (block: AnyBlock) => boolean {
+  const hidden = new Set([...streamedAutomaticResponseIds, ...view.backgroundResponseIds]);
+  for (const responseId of view.personResponseIds) hidden.delete(responseId);
+  return (block) => {
+    if (block.type === "user_message") return automaticContentKind(block.content) !== null;
+    if (block.type === "elicitation") return false;
+    if (block.type === "text_done" && block.origin === TELL_ORIGIN) return false;
+    return hidden.has(block.ctx.responseId);
+  };
+}
+
 export function useOttoPresentation({
   items,
   greeting,
@@ -117,14 +144,23 @@ export function useOttoPresentation({
   sessionId?: string | null;
 }): ChatPresentation {
   const view = useMemo(() => ottoTranscriptView(items), [items]);
+  const streamedAutomatic = useConversationEntryValue(
+    sessionId,
+    (state) => state.automaticResponseIds,
+  );
+  const hidesBlock = useMemo(
+    () => ottoHidesBlock(view, streamedAutomatic),
+    [view, streamedAutomatic],
+  );
   return useMemo<ChatPresentation>(
     () => ({
       header: (empty) => (empty ? greeting : null),
       assistant: { name: "Otto", icon: <OttoIcon className="size-4" aria-hidden /> },
       hiddenItemIds: view.hiddenItemIds,
       hiddenCallIds: view.hiddenCallIds,
+      hidesBlock,
       responseExtras: (bubbles) => ottoRowExtras(bubbles, view, onOpenThread, sessionId),
     }),
-    [greeting, view, onOpenThread, sessionId],
+    [greeting, view, hidesBlock, onOpenThread, sessionId],
   );
 }

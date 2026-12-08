@@ -1313,6 +1313,7 @@ function parseOutputItem(data: Record<string, unknown>): StreamEvent | null {
       responseId,
       ...(messageId !== undefined ? { messageId } : {}),
       ...(phase !== undefined ? { phase } : {}),
+      ...(typeof rec.origin === "string" ? { origin: rec.origin } : {}),
     } satisfies MessageDone;
   }
 

@@ -42,6 +42,7 @@
 //     stream, fetches the items snapshot, and merges into blocks
 //     deduping by item id.
 
+import { automaticContentKind } from "@/lib/backgroundTurns";
 import { getCachedServerInfo } from "@/lib/capabilities";
 import type { InfiniteData, QueryClient } from "@tanstack/react-query";
 import { create } from "zustand";
@@ -328,6 +329,12 @@ export interface SendOptions {
 // Who hears of each send the runner takes, by its committed item's id and by the pending
 // input it drained: the design outbox, whose sends' failures may turn out to have arrived.
 const deliveredSendListeners = new Set<(id: string) => void>();
+
+// Conversations whose latest consumed input no person wrote; their streamed responses are
+// recorded in `automaticResponseIds` until a person's input arrives.
+const unwrittenInputConversations = new Set<string>();
+// The most automatic response ids a conversation remembers.
+const MAX_AUTOMATIC_RESPONSES = 200;
 
 /** Hear of every send the runner takes (see `deliveredSendListeners`). */
 export function onSendDelivered(listener: (id: string) => void): () => void {
@@ -875,6 +882,12 @@ export interface ConversationState {
    * id instead of relying only on the transient `activeResponse`.
    */
   interruptedResponseIds: string[];
+  /**
+   * Responses that streamed here in reply to input no person wrote: a hidden wake-up,
+   * another session's message, a ticket update or a system marker. Lets a view keep an
+   * assistant's background work out of the chat while it streams.
+   */
+  automaticResponseIds: string[];
   status: "idle" | "streaming";
   /**
    * Server-side session status, driven by `session.status` SSE events.
@@ -2533,6 +2546,7 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   queuedMessages: [],
   activeResponse: null,
   interruptedResponseIds: [],
+  automaticResponseIds: [],
   status: "idle",
   sessionStatus: "idle",
   backgroundTaskCount: 0,
@@ -8628,6 +8642,18 @@ export async function pumpStreamEvents(
     for await (const block of stream.reduce(withStreamedReasoningIds(events))) {
       if (controller.signal.aborted) return "aborted";
       if (isConversationDisposed(id)) return "switched";
+      const responseId = block.ctx.responseId;
+      if (
+        responseId &&
+        unwrittenInputConversations.has(id) &&
+        !get().automaticResponseIds.includes(responseId)
+      ) {
+        set((s) => ({
+          automaticResponseIds: [...s.automaticResponseIds, responseId].slice(
+            -MAX_AUTOMATIC_RESPONSES,
+          ),
+        }));
+      }
 
       if (block.type === "response_start") {
         // New response: force-flush whatever is buffered, then land the
@@ -8892,6 +8918,14 @@ export async function pumpStreamEvents(
 
 function isHumanAuthoredInput(event: SessionInputConsumedEvent): boolean {
   return Boolean(event.createdBy || event.data.user_authored === true || event.clearedPendingId);
+}
+
+/** Input no person wrote: a hidden wake-up, another session's message, a ticket update, a marker. */
+function isUnwrittenInput(event: SessionInputConsumedEvent): boolean {
+  if (event.itemType !== "message" || event.data.role !== "user") return false;
+  if (event.isMeta === true) return event.data.user_authored !== true;
+  const content = userContentFromEvent(event);
+  return content !== null && automaticContentKind(content) !== null;
 }
 
 /**
@@ -10273,6 +10307,10 @@ export function handleSessionEvent(event: StreamEvent, streamConversationId?: st
     }
     case "session_input_consumed": {
       applyToConversation({ startupPending: false });
+      if (sourceConversationId) {
+        if (isUnwrittenInput(event)) unwrittenInputConversations.add(sourceConversationId);
+        else unwrittenInputConversations.delete(sourceConversationId);
+      }
       // A native Stop's receipt places its message in the transcript.
       if (sourceConversationId && event.clearedPendingId) {
         notePlanStopReceipt(sourceConversationId, event.clearedPendingId, event.itemId);

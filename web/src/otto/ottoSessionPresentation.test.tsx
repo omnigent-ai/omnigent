@@ -153,6 +153,8 @@ describe("Otto in the normal session chat", () => {
     const view: OttoTranscriptView = {
       hiddenItemIds: new Set(),
       hiddenCallIds: new Set(),
+      backgroundResponseIds: new Set(),
+      personResponseIds: new Set(),
       extrasByItemId: new Map([
         [
           "told",
@@ -212,6 +214,8 @@ describe("Otto in the normal session chat", () => {
     const view: OttoTranscriptView = {
       hiddenItemIds: new Set(),
       hiddenCallIds: new Set(),
+      backgroundResponseIds: new Set(),
+      personResponseIds: new Set(),
       turns: [],
       extrasByItemId: new Map([
         [

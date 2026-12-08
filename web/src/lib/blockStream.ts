@@ -779,6 +779,7 @@ function* processEvent(state: ReducerState, event: StreamEvent): Generator<AnyBl
           fullText: text,
           hasCodeBlocks: text.includes("```"),
           ...(event.phase !== undefined ? { phase: event.phase } : {}),
+          ...(event.origin !== undefined ? { origin: event.origin } : {}),
         } satisfies TextDone;
       }
       return;

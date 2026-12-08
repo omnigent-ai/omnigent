@@ -345,6 +345,8 @@ export interface MessageDone {
   messageId?: string;
   /** Harness label for the message, when the harness reports one (Codex). */
   phase?: AssistantMessagePhase;
+  /** What wrote the message when the assistant's turn didn't, e.g. `"tell_person"`. */
+  origin?: string;
 }
 
 /**
