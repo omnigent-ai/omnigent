@@ -665,9 +665,11 @@ describe("DiffReview toolbar", () => {
 
   it("leaves out the controls a source doesn't offer", () => {
     render(<DiffReview {...props(ready)} />);
-    expect(screen.queryByRole("button", { name: "Switch to split view" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Wrap lines" })).toBeNull();
-    expect(screen.queryByRole("button", { name: "Hide whitespace changes" })).toBeNull();
+    // Diff options keeps only what the source offers: here, sorting.
+    const panel = openDiffOptionsPanel();
+    expect(within(panel).getByRole("radiogroup", { name: "Sort changed files" })).toBeVisible();
+    expect(within(panel).queryByRole("radiogroup", { name: "Diff layout" })).toBeNull();
+    expect(within(panel).queryAllByRole("switch")).toEqual([]);
   });
 
   it("offers the same commands in ⌘K under the source's heading, and withdraws them on unmount", () => {
