@@ -66,11 +66,9 @@ _WITHDRAWN_INPUT_NOTE = (
 _FAILED_INPUT_NOTE = (
     "The message could not be delivered: the sandbox it was waiting for failed to launch."
 )
-# How long a submitted native input waits for its transcript echo before it stops
-# holding back the messages behind it. The CLI can take a message without ever
-# recording it (e.g. a slash command Claude Code answers only in its TUI), and then
-# no echo comes. Matches the in-memory pending-input TTL. The wait restarts while
-# the runner reports it still holds the input before handing it to the CLI.
+# How long a submitted native input holds back later messages awaiting its transcript
+# echo, which never comes if the CLI takes it unrecorded (e.g. a TUI-only slash command).
+# Matches the in-memory pending-input TTL and restarts while the runner reports it held.
 _RECEIPT_TIMEOUT_S = 600.0
 _UNCONFIRMED_INPUT_NOTE = (
     "The agent never confirmed it received this message. Check the terminal; "
