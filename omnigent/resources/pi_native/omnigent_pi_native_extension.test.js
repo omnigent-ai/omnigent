@@ -594,9 +594,11 @@ async function testPartialUiStillInitializes() {
 }
 
 async function testActiveDialogCancellation() {
-  for (const phase of ["already-aborted", "headers", "body", "backoff", "timeout"]) {
+  for (const phase of ["already-aborted", "headers", "body", "backoff", "timeout", "early-timeout", "deadline-503"]) {
     const { ctx } = await uiSession();
     const controller = new AbortController();
+    const deadlineEdge = phase === "early-timeout" || phase === "deadline-503";
+    const timeoutOnly = phase === "timeout" || deadlineEdge;
     let requestStarted;
     const started = new Promise((resolve) => { requestStarted = resolve; });
     dialogFetch((opts) => {
@@ -604,17 +606,21 @@ async function testActiveDialogCancellation() {
         opts.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true });
         requestStarted();
       });
-      if (phase === "headers" || phase === "timeout") return wait();
+      if (phase === "headers" || phase === "timeout" || phase === "early-timeout") return wait();
       if (phase === "body") return { ok: true, status: 200, text: wait };
       setTimeout(requestStarted, 10);
       return { ok: false, status: 503 };
     });
     if (phase === "already-aborted") controller.abort();
+    const originalNow = Date.now;
+    let now = originalNow();
+    if (deadlineEdge) Date.now = () => now;
     const pending = ctx.ui.confirm("Continue?", "Test only", {
-      ...(phase !== "timeout" ? { signal: controller.signal } : {}),
-      timeout: phase === "timeout" ? 50 : 2000,
+      ...(!timeoutOnly ? { signal: controller.signal } : {}),
+      timeout: timeoutOnly ? 50 : 2000,
     });
-    if (phase !== "already-aborted" && phase !== "timeout") {
+    if (deadlineEdge) now += 49;
+    if (phase !== "already-aborted" && !timeoutOnly) {
       await started;
       controller.abort();
     }
@@ -627,6 +633,7 @@ async function testActiveDialogCancellation() {
       assert(`${phase}: abort releases the caller`, value === false, String(value));
     } finally {
       clearTimeout(timer);
+      Date.now = originalNow;
     }
     dialogFetch(() => dialogResponse({ confirmed: true }));
     assert(`${phase}: a later dialog works`, await ctx.ui.confirm("Again?", "Test only") === true);

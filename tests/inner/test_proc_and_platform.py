@@ -292,6 +292,14 @@ def test_process_alive_false_for_bogus_pid() -> None:
     assert _proc.process_alive(-1) is False
 
 
+@pytest.mark.parametrize("status", [psutil.STATUS_ZOMBIE, psutil.STATUS_DEAD])
+def test_process_alive_false_for_exited_process(
+    monkeypatch: pytest.MonkeyPatch, status: str
+) -> None:
+    monkeypatch.setattr(psutil.Process, "status", lambda self: status)
+    assert _proc.process_alive(os.getpid()) is False
+
+
 @pytest.mark.posix_only
 @pytest.mark.parametrize("exit_code", [0, 7])
 def test_pipe_supervisor_preserves_command_io_and_status(tmp_path: Path, exit_code: int) -> None:
@@ -454,27 +462,31 @@ def test_kill_tree_reaps_descendant_that_left_process_group(tmp_path: Path) -> N
     )
     _proc.remember_process_group(proc)
     child_pid: int | None = None
+    child_create_time: float | None = None
     try:
         deadline = time.monotonic() + 5
         while not child_pid_path.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
         assert child_pid_path.exists()
         child_pid = int(child_pid_path.read_text())
+        child_create_time = _proc.process_create_time(child_pid)
 
         _proc.kill_tree(proc)
         proc.wait(timeout=5)
 
         deadline = time.monotonic() + 5
-        while _proc.process_alive(child_pid) and time.monotonic() < deadline:
+        while (child_alive := _proc.process_alive(child_pid)) and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert not _proc.process_alive(child_pid)
+        assert not child_alive
     finally:
         if proc.poll() is None:
             proc.kill()
             proc.wait(timeout=5)
-        if child_pid is not None and _proc.process_alive(child_pid):
+        if child_pid is not None and child_create_time is not None:
             with contextlib.suppress(psutil.Error):
-                psutil.Process(child_pid).kill()
+                child = psutil.Process(child_pid)
+                if _proc.process_create_time(child_pid) == child_create_time:
+                    child.kill()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
@@ -483,6 +495,7 @@ def test_run_isolated_timeout_kills_the_whole_tree(tmp_path: Path) -> None:
     # The direct child forks a long-lived grandchild, then hangs past the timeout.
     script = f"sleep 300 & echo $! > '{child_pid_path}'; exec sleep 300"
     child_pid: int | None = None
+    child_create_time: float | None = None
     try:
         # A 2s timeout keeps the grandchild's pid write ahead of the kill even
         # on a loaded machine, so this does not race the process teardown.
@@ -490,14 +503,17 @@ def test_run_isolated_timeout_kills_the_whole_tree(tmp_path: Path) -> None:
             _proc.run_isolated(["sh", "-c", script], timeout=2, capture_output=True, text=True)
         assert child_pid_path.exists()
         child_pid = int(child_pid_path.read_text())
+        child_create_time = _proc.process_create_time(child_pid)
         deadline = time.monotonic() + 5
-        while _proc.process_alive(child_pid) and time.monotonic() < deadline:
+        while (child_alive := _proc.process_alive(child_pid)) and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert not _proc.process_alive(child_pid)
+        assert not child_alive
     finally:
-        if child_pid is not None and _proc.process_alive(child_pid):
+        if child_pid is not None and child_create_time is not None:
             with contextlib.suppress(psutil.Error):
-                psutil.Process(child_pid).kill()
+                child = psutil.Process(child_pid)
+                if _proc.process_create_time(child_pid) == child_create_time:
+                    child.kill()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
@@ -530,6 +546,7 @@ def test_run_isolated_kills_the_tree_on_non_timeout_error(
     monkeypatch.setattr(subprocess.Popen, "communicate", flaky_communicate)
 
     child_pid: int | None = None
+    child_create_time: float | None = None
     try:
         started = time.monotonic()
         with pytest.raises(RuntimeError, match="boom"):
@@ -537,14 +554,17 @@ def test_run_isolated_kills_the_tree_on_non_timeout_error(
         assert time.monotonic() - started < 10
         assert child_pid_path.exists()
         child_pid = int(child_pid_path.read_text())
+        child_create_time = _proc.process_create_time(child_pid)
         deadline = time.monotonic() + 5
-        while _proc.process_alive(child_pid) and time.monotonic() < deadline:
+        while (child_alive := _proc.process_alive(child_pid)) and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert not _proc.process_alive(child_pid)
+        assert not child_alive
     finally:
-        if child_pid is not None and _proc.process_alive(child_pid):
+        if child_pid is not None and child_create_time is not None:
             with contextlib.suppress(psutil.Error):
-                psutil.Process(child_pid).kill()
+                child = psutil.Process(child_pid)
+                if _proc.process_create_time(child_pid) == child_create_time:
+                    child.kill()
 
 
 @pytest.mark.skipif(os.name != "posix", reason="requires a POSIX shell")
@@ -557,19 +577,23 @@ def test_run_isolated_timeout_kills_a_same_group_child_after_the_leader_exits(
     child_pid_path = tmp_path / "child.pid"
     script = f"sleep 300 & echo $! > '{child_pid_path}'"
     child_pid: int | None = None
+    child_create_time: float | None = None
     try:
         with pytest.raises(subprocess.TimeoutExpired):
             _proc.run_isolated(["sh", "-c", script], timeout=2, capture_output=True, text=True)
         assert child_pid_path.exists()
         child_pid = int(child_pid_path.read_text())
+        child_create_time = _proc.process_create_time(child_pid)
         deadline = time.monotonic() + 5
-        while _proc.process_alive(child_pid) and time.monotonic() < deadline:
+        while (child_alive := _proc.process_alive(child_pid)) and time.monotonic() < deadline:
             time.sleep(0.02)
-        assert not _proc.process_alive(child_pid)
+        assert not child_alive
     finally:
-        if child_pid is not None and _proc.process_alive(child_pid):
+        if child_pid is not None and child_create_time is not None:
             with contextlib.suppress(psutil.Error):
-                psutil.Process(child_pid).kill()
+                child = psutil.Process(child_pid)
+                if _proc.process_create_time(child_pid) == child_create_time:
+                    child.kill()
 
 
 # POSIX interrupts a genuinely hung waitpid() with SIGALRM for a clean per-test
@@ -1002,3 +1026,50 @@ def test_malloc_tuning_env_honors_overrides(monkeypatch: pytest.MonkeyPatch) -> 
         "MALLOC_ARENA_MAX": "1",
         "MALLOC_TRIM_THRESHOLD_": "65536",
     }
+
+
+@pytest.mark.skipif(not _platform.IS_LINUX, reason="reads Linux procfs clock ticks")
+def test_linux_process_age_ms_uses_the_boot_relative_clock(tmp_path: Path) -> None:
+    """Age is uptime minus the process start time, both boot-relative."""
+    (tmp_path / "self").mkdir()
+    (tmp_path / "uptime").write_text("1000.50 4000.00\n")
+    ticks_per_s = os.sysconf("SC_CLK_TCK")
+    start_ticks = int(998.25 * ticks_per_s)
+    # A command name with spaces and ")" must not shift the fields.
+    fields = ["S", *["0"] * 18, str(start_ticks), "0"]
+    (tmp_path / "self" / "stat").write_text(f"123 (python (x) y) {' '.join(fields)}\n")
+
+    assert _proc.linux_process_age_ms(str(tmp_path)) == 2250
+
+
+def test_linux_process_age_ms_is_none_without_procfs(tmp_path: Path) -> None:
+    assert _proc.linux_process_age_ms(str(tmp_path / "missing")) is None
+
+
+def test_process_age_ms_falls_back_to_psutil_off_linux(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without procfs, the age is wall time since psutil's creation time."""
+
+    class _Process:
+        def create_time(self) -> float:
+            return 1_000.0
+
+    monkeypatch.setattr(_proc, "linux_process_age_ms", lambda: None)
+    monkeypatch.setattr("psutil.Process", _Process)
+    monkeypatch.setattr(_proc.time, "time", lambda: 1_002.5)
+
+    assert _proc.process_age_ms() == 2_500
+
+
+def test_process_age_ms_is_none_when_the_process_is_unreadable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A psutil failure leaves the age unknown instead of failing the connect row."""
+
+    class _Process:
+        def create_time(self) -> float:
+            raise psutil.AccessDenied()
+
+    monkeypatch.setattr(_proc, "linux_process_age_ms", lambda: None)
+    monkeypatch.setattr("psutil.Process", _Process)
+
+    assert _proc.process_age_ms() is None

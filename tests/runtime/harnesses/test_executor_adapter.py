@@ -857,11 +857,14 @@ async def test_turn_cancelled_terminates_with_response_cancelled(
 
 
 @pytest.mark.parametrize("watchdog_enabled", [False, True])
-def test_executor_wait_does_not_report_progress_or_delivery(watchdog_enabled: bool) -> None:
+async def test_executor_wait_does_not_report_progress_or_delivery(
+    watchdog_enabled: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
     import asyncio
     from unittest.mock import Mock
 
     from omnigent.inner.executor import ExecutorWait
+    from omnigent.runtime.harnesses import _scaffold
     from omnigent.runtime.harnesses._executor_adapter import ExecutorAdapter
     from omnigent.runtime.harnesses._scaffold import TurnContext
 
@@ -880,6 +883,15 @@ def test_executor_wait_does_not_report_progress_or_delivery(watchdog_enabled: bo
     progress.assert_not_called()
     assert ctx._has_progress is False
     assert ctx._event_queue.empty()
+
+    monkeypatch.setattr(_scaffold, "_HEARTBEAT_INTERVAL_S", 0)
+    heartbeats = asyncio.create_task(adapter._heartbeat_loop(ctx))
+    try:
+        held, after = await ctx._event_queue.get(), await ctx._event_queue.get()
+    finally:
+        heartbeats.cancel()
+    assert (held.input_held, after.input_held) == (True, None)
+    assert ctx._has_progress is False
 
 
 @pytest.mark.parametrize("outcome", ["recovered", "absolute", "cancelled", "stalled_probe"])

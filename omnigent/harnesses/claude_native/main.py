@@ -23,6 +23,7 @@ import shutil
 import signal
 import subprocess
 import sys
+import time
 import uuid
 
 from omnigent.llms.adapters._content import redact_binary_payloads
@@ -41,7 +42,8 @@ from omnigent.util.json_types import JsonObject as _JsonObject
 if sys.platform != "win32":
     import termios
     import tty
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Mapping, Sequence
+from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime
 from enum import Enum
@@ -57,6 +59,7 @@ if TYPE_CHECKING:
     from prompt_toolkit.layout.controls import FormattedTextControl
     from prompt_toolkit.styles import Style
 
+    from omnigent.models.databricks_model_discovery import DatabricksClaudeCatalog
     from omnigent.onboarding.provider_config import ProviderEntry
     from omnigent.spec.types import AgentSpec
 
@@ -91,6 +94,7 @@ from omnigent.databricks_ai_gateway import (
     is_ug_route,
     with_gateway_attribution_lines,
 )
+from omnigent.entities.conversation import external_item_id
 from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.harnesses.claude_native.bridge import (
     BRIDGE_ID_LABEL_KEY,
@@ -302,6 +306,16 @@ _ANTHROPIC_CUSTOM_MODEL_OPTION_NAME_ENV = CUSTOM_MODEL_OPTION_NAME_ENV_VAR
 _UCODE_CLAUDE_CUSTOM_TIER = LEGACY_CUSTOM_SLOT_ROW_ID
 _UCODE_CLAUDE_CUSTOM_TIER_LABEL = "Sonnet 5"
 _DEFAULT_UCODE_AUTH_REFRESH_INTERVAL_MS = 900_000
+#: How old a live Databricks Claude discovery (a token plus two model listings) the
+#: pre-launch picker accepts. It re-resolves every ~15 s, and model services
+#: change rarely; launches keep discovering live.
+PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S = 300.0
+#: The latest live discovery per (profile, workspace URL), with its monotonic time.
+_live_claude_discovery: dict[tuple[str, str], tuple[float, DatabricksClaudeCatalog]] = {}
+#: Oldest live discovery the current resolution may reuse; ``0`` always discovers.
+_live_discovery_max_age_s: ContextVar[float] = ContextVar(
+    "omnigent_live_claude_discovery_max_age_s", default=0.0
+)
 _SESSION_LABELS = {
     "omnigent.ui": "terminal",
     _WRAPPER_LABEL_KEY: _WRAPPER_LABEL_VALUE,
@@ -3371,6 +3385,47 @@ def _strip_resume_from_claude_args(args: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(out)
 
 
+@contextlib.contextmanager
+def reusing_live_claude_discovery(max_age_s: float) -> Iterator[None]:
+    """
+    Let config resolution in this block reuse a live model discovery up to *max_age_s* old.
+
+    :param max_age_s: Oldest discovery to reuse, e.g.
+        :data:`PRELAUNCH_LIVE_DISCOVERY_MAX_AGE_S`.
+    """
+    token = _live_discovery_max_age_s.set(max_age_s)
+    try:
+        yield
+    finally:
+        _live_discovery_max_age_s.reset(token)
+
+
+def _live_claude_catalog(profile: str, workspace_url: str) -> DatabricksClaudeCatalog:
+    """
+    The workspace's live Claude catalog, reusing a recent one when the caller allows.
+
+    Every successful discovery is remembered; a failure raises and is not.
+
+    :param profile: Databricks CLI profile name, e.g. ``"<your-profile>"``.
+    :param workspace_url: The profile's workspace URL, e.g. ``"https://example.com"``.
+    :returns: The catalog from :func:`discover_databricks_claude_catalog`.
+    """
+    from omnigent.models.databricks_model_discovery import discover_databricks_claude_catalog
+    from omnigent.runtime.credentials.databricks import resolve_databricks_workspace
+
+    key = (profile, workspace_url)
+    remembered = _live_claude_discovery.get(key)
+    if (
+        remembered is not None
+        and time.monotonic() - remembered[0] < _live_discovery_max_age_s.get()
+    ):
+        return remembered[1]
+    creds = resolve_databricks_workspace(profile)
+    catalog = discover_databricks_claude_catalog(creds.host, creds.token)
+    _live_claude_discovery[key] = (time.monotonic(), catalog)
+    return catalog
+
+
 def _ucode_config_for_profile(
     profile: str | None,
     *,
@@ -3436,16 +3491,9 @@ def _ucode_config_for_profile(
     if refresh_models:
         live_models: dict[str, str] | None = None
         try:
-            from omnigent.models.databricks_model_discovery import (
-                discover_databricks_claude_catalog,
-            )
-            from omnigent.runtime.credentials.databricks import (
-                resolve_databricks_workspace,
-            )
-
-            creds = resolve_databricks_workspace(profile)
-            live_catalog = discover_databricks_claude_catalog(creds.host, creds.token)
-            live_models = live_catalog.families
+            live_catalog = _live_claude_catalog(profile, workspace_url)
+            # A copy: the fable filter below must not edit the remembered catalog.
+            live_models = dict(live_catalog.families)
             routable_models = live_catalog.model_ids
         except Exception as exc:
             # Recoverable fallback; frames are debug-only so a TTY-mirrored
@@ -6934,7 +6982,7 @@ def _snapshot_source_ids(entry: _JsonObject) -> list[object]:
 def _snapshot_item_ids(session_id: str, source_ids: list[object]) -> set[str]:
     """Return the Omnigent item ids of forwarded items a snapshot already covers."""
     return {
-        uuid.uuid5(uuid.NAMESPACE_URL, f"omnigent-external-item:{session_id}:{source_id}").hex
+        external_item_id(session_id, source_id)
         for source_id in source_ids
         if isinstance(source_id, str)
     }
@@ -7607,7 +7655,20 @@ def _claude_terminal_request(
     # Let a registered launcher plugin (e.g. a wrapper such as isaac) rewrite the
     # command/args to wrap the same fully-augmented Claude launch. Identity by
     # default. See omnigent.claude_launcher.
+    settings_command = command
+    augmented_args = list(args)
     command, args = resolve_claude_launch(command, args)
+    args_start = (
+        len(args) - len(augmented_args)
+        if augmented_args and args[-len(augmented_args) :] == augmented_args
+        else None
+    )
+    if args_start == 0:
+        from omnigent.harnesses.claude_native.caller_settings import claude_settings_args_start
+
+        args_start = claude_settings_args_start(
+            command, args, 0, os.environ, selected_command=settings_command
+        )
     spec: _JsonObject = {
         "command": command,
         "args": args,
@@ -7646,12 +7707,16 @@ def _claude_terminal_request(
         env_args = [part for var in unset_env_vars for part in ("-u", var)]
         spec["command"] = "env"
         spec["args"] = [*env_args, command, *args]
+        if args_start is not None:
+            args_start += len(env_args) + 1
     return {
         "terminal": _TERMINAL_NAME,
         "session_key": _TERMINAL_SESSION_KEY,
         "spec": spec,
         # Boolean opt-in; the runner derives the bridge dir from session_id.
         "bridge_inject_dir": True,
+        **({"claude_settings_args_start": args_start} if args_start is not None else {}),
+        **({"claude_settings_command": settings_command} if args_start is not None else {}),
     }
 
 

@@ -417,6 +417,18 @@ describe("BlockRenderer dispatch", () => {
     expect(container.querySelector("em")).toBeNull();
   });
 
+  it("keeps terminal-style • bullet lines on separate lines (remark-breaks)", () => {
+    // Harnesses like Claude Code emit bullets as • characters single-newline
+    // separated, which aren't markdown list markers. Without `breaks`,
+    // CommonMark merges the lines into one paragraph; the terminal view shows
+    // them line-separated, so the chat view must too.
+    const { container } = renderMarkdownText("• first\n• second");
+
+    expect(container.querySelectorAll("br").length).toBeGreaterThanOrEqual(1);
+    expect(screen.getByText(/• first/)).toBeDefined();
+    expect(screen.getByText(/• second/)).toBeDefined();
+  });
+
   it("keeps a settled streamed reply's markdown as it rendered while streaming", () => {
     // Streaming mode closes unclosed syntax; a streamed reply keeps that once it settles.
     const { container } = render(

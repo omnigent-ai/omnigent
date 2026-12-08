@@ -143,7 +143,7 @@ def managed_wake(
             token="tok-managed-wake",
             provider="modal",
             sandbox_id="sb-managed-wake",
-            token_expires_at=9_999_999_999,
+            token_expires_at=2**31 - 1,
         )
         session_id = await _create_session(stack.keyless_client)
         stack.conv_store.set_host_id(session_id, HOST_ID, workspace="/worker")

@@ -15,6 +15,7 @@ import math
 import os
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
@@ -2427,12 +2428,13 @@ def _chat_local(
             raise click.ClickException(str(exc)) from exc
         agent_name = agent_spec.name or _fallback_label(spec_path)
         all_skills = _merge_host_skills(agent_spec, spec_path)
-        port = _find_free_port()
-        server = _start_local_server(
-            spec_path,
-            port,
-            ephemeral=ephemeral,
-        )
+        with (
+            socket.create_server(("127.0.0.1", 0))
+            if os.name == "posix"
+            else contextlib.nullcontext()
+        ) as listener:
+            port = int(listener.getsockname()[1]) if listener is not None else _find_free_port()
+            server = _start_local_server(spec_path, port, ephemeral=ephemeral, listener=listener)
 
         try:
             _wait_for_server(port, server)
@@ -2500,12 +2502,13 @@ def _run_local_headless_prompt(
         _validate_agent_spec(spec_path)
 
         agent_name = _extract_agent_name(spec_path)
-        port = _find_free_port()
-        server = _start_local_server(
-            spec_path,
-            port,
-            ephemeral=ephemeral,
-        )
+        with (
+            socket.create_server(("127.0.0.1", 0))
+            if os.name == "posix"
+            else contextlib.nullcontext()
+        ) as listener:
+            port = int(listener.getsockname()[1]) if listener is not None else _find_free_port()
+            server = _start_local_server(spec_path, port, ephemeral=ephemeral, listener=listener)
 
         try:
             _wait_for_server(port, server)
@@ -3983,6 +3986,7 @@ def _start_local_server(
     port: int,
     *,
     ephemeral: bool = False,
+    listener: socket.socket | None = None,
 ) -> LocalServer:
     """
     Launch a local Omnigent server.
@@ -4012,6 +4016,7 @@ def _start_local_server(
         ``~/.omnigent`` location. Used for ``--no-session``
         runs and for tests that want isolation between
         invocations.
+    :param listener: An already-owned listener to transfer to the server.
     :returns: The server handle bundling the subprocess and
         the path to its captured stdout/stderr log file.
     """
@@ -4033,6 +4038,7 @@ def _start_local_server(
     # explicit close beats GC ordering for fd lifetime management.
     from omnigent.cli import _start_cli_runner_process
     from omnigent.runner.identity import token_bound_runner_id
+    from omnigent.server_listener import spawn_server_process
 
     # Generate a binding token and derive the runner_id from it.
     # Both the server and runner receive the token so the server's
@@ -4090,7 +4096,7 @@ def _start_local_server(
 
     try:
         with child_logging_popen_kwargs(child_env) as logging_kwargs:
-            server_proc: subprocess.Popen[bytes] = subprocess.Popen(
+            server_proc: subprocess.Popen[bytes] = spawn_server_process(
                 [
                     sys.executable,
                     "-P",
@@ -4108,6 +4114,7 @@ def _start_local_server(
                     "--agent",
                     str(agent_path),
                 ],
+                listener=listener,
                 env=child_env,
                 stdout=log_fh,
                 stderr=log_fh,

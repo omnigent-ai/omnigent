@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from collections.abc import Awaitable, Callable
 from typing import Annotated, Any
 
 from fastapi import (
@@ -23,9 +24,16 @@ from omnigent.automations_availability import (
     SPACES_HEADER,
     USER_INBOX_HEADER,
 )
+from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCode, OmnigentError
+from omnigent.factory.role_launch import role_requires_approval
 from omnigent.host.identity import MANAGED_HOST_TOKEN_HEADER
-from omnigent.mcp_selection import MCP_SELECTION_HEADER, MCP_SELECTION_PREFIX, selected_mcp_spec
+from omnigent.mcp_selection import (
+    FACTORY_MCP_SELECTION,
+    MCP_SELECTION_HEADER,
+    MCP_SELECTION_PREFIX,
+    selected_mcp_spec,
+)
 from omnigent.memory_availability import MEMORY_HEADER, MEMORY_SEARCH_HEADER
 from omnigent.native.native_coding_agents import native_coding_agent_for_agent_name
 from omnigent.policies.registry import LOCAL_SINGLE_USER_HEADER, POLICY_MODULES_HEADER
@@ -57,7 +65,7 @@ from omnigent.server.bundles import (
 )
 from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.host_registry import HostRegistry
-from omnigent.server.permissions import check_session_access
+from omnigent.server.permissions import check_session_access, session_owner_id
 from omnigent.server.routes._auth_helpers import (
     can_mutate_session_agent as _can_mutate_session_agent,
 )
@@ -109,6 +117,21 @@ from omnigent.stores.permission_store import PermissionStore
 
 # User-Agent products of Omnigent clients that read bundles as written (see agent/contents).
 _SELF_NAMED_CLIENTS = ("omnigent-cli/", "omnigent-runner/", "omnigent-harness/")
+
+
+async def _factory_tools_on(
+    request: Request, conv: Conversation, session_owner: Callable[[], Awaitable[str | None]]
+) -> bool:
+    """Whether to serve Factory tools to *conv*. Without registered tools it runs nothing."""
+    factory = getattr(request.app.state, "factory", None)
+    if factory is None or not factory.has_tool_providers():
+        return False
+    try:
+        owner = await session_owner()
+        return await asyncio.to_thread(factory.session_active, conv, owner)
+    except Exception:
+        _logger.warning("Factory gate check failed for session %s", conv.id, exc_info=True)
+        return False
 
 
 def register_agent_routes(
@@ -289,6 +312,17 @@ def register_agent_routes(
                 "Agent bundle not found in artifact store",
                 code=ErrorCode.INTERNAL_ERROR,
             )
+        if role_requires_approval(conv.labels):
+            from omnigent.factory.agent_rules import require_cached_agent_keeps_approval
+
+            await asyncio.to_thread(
+                require_cached_agent_keeps_approval,
+                agent_cache,
+                agent,
+                "This identity",
+                sub_agent_name=conv.sub_agent_name,
+                harness_override=conv.harness_override,
+            )
         if redacted:
             bundle_bytes = await asyncio.to_thread(
                 redacted_agent_bundle,
@@ -313,15 +347,29 @@ def register_agent_routes(
             bundle_bytes = await asyncio.to_thread(
                 bundle_without_tool_groups, bundle_bytes, frozenset(unknown_groups)
             )
+        owner_lookup: list[str | None] = []
+
+        async def session_owner() -> str | None:
+            # One lookup shared by the per-user gates below.
+            if not owner_lookup:
+                owner_lookup.append(
+                    await asyncio.to_thread(
+                        session_owner_id, conversation_store, permission_store, conv
+                    )
+                )
+            return owner_lookup[0]
+
         selection_headers = {}
         if request.headers.get(MCP_SELECTION_HEADER) == "1":
-            selection_headers[MCP_SELECTION_HEADER] = json.dumps(
-                {
-                    key: value
-                    for key, value in conv.labels.items()
-                    if key.startswith(MCP_SELECTION_PREFIX)
-                }
-            )
+            # Only the server selects the Factory service, for a session whose gate is open.
+            selection = {
+                key: value
+                for key, value in conv.labels.items()
+                if key.startswith(MCP_SELECTION_PREFIX) and key != FACTORY_MCP_SELECTION
+            }
+            if await _factory_tools_on(request, conv, session_owner):
+                selection[FACTORY_MCP_SELECTION] = "1"
+            selection_headers[MCP_SELECTION_HEADER] = json.dumps(selection)
         automations_available = getattr(request.app.state, "automations_available", None)
         if automations_available is not None:
             selection_headers[AUTOMATIONS_HEADER] = "1" if automations_available() else "0"
@@ -331,13 +379,7 @@ def register_agent_routes(
             # a failing check turns the Inbox tools off.
             try:
                 owner = (
-                    await asyncio.to_thread(
-                        conversation_store.get_session_owner,
-                        conv.root_conversation_id,
-                        owner_only=True,
-                    )
-                    if permission_store is not None
-                    else RESERVED_USER_LOCAL
+                    await session_owner() if permission_store is not None else RESERVED_USER_LOCAL
                 )
                 inbox_on = owner is not None and await asyncio.to_thread(inbox_enabled_for, owner)
             except Exception:
@@ -479,6 +521,16 @@ def register_agent_routes(
                 f"spec name '{spec.name}' does not match agent "
                 f"name '{agent.name}'; name is immutable",
                 code=ErrorCode.INVALID_INPUT,
+            )
+
+        if role_requires_approval(conv.labels):
+            from omnigent.factory.agent_rules import require_spec_keeps_approval
+
+            require_spec_keeps_approval(
+                spec,
+                "This identity",
+                sub_agent_name=conv.sub_agent_name,
+                harness_override=conv.harness_override,
             )
 
         from omnigent.runner.routing import routing_host_id

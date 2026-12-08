@@ -34,7 +34,7 @@ export interface FilterMenuOption {
   checked: boolean;
 }
 
-/** A submenu of values, such as "Repository" or "Exclude Repository". */
+/** A submenu of values, such as "Repository" or "Exclude repository". */
 export interface FilterMenuCategory {
   id: string;
   label: string;
@@ -530,7 +530,7 @@ export const FilterMenuButton = React.forwardRef<
     <button
       ref={ref}
       type="button"
-      aria-label="Add Filter"
+      aria-label="Add filter"
       className={cn(
         "inline-flex h-7 shrink-0 items-center gap-1.5 rounded-md border border-border px-2 text-ui text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-hidden data-[state=open]:bg-muted",
         active && "border-primary/40 text-foreground",

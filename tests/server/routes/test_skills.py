@@ -135,7 +135,7 @@ async def test_session_catalog_needs_no_runner_and_allows_shared_editors(
     app, _, conn, conv, agent, _ = skills_app
     conn.hello.capabilities = [CAP_WORKFLOWS] if host_supports_workflows else []
     app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "workflows" if workflows_enabled else ""}
+        {"OMNIGENT_FEATURES": "workflows" if workflows_enabled else "-workflows"}
     )
     assert conv.runner_id is None
     async with httpx.AsyncClient(
@@ -243,7 +243,7 @@ async def test_presession_catalog_matches_filtered_invocations(
     ]
     memory_listed = memory_on and host_ships_memory_skill
     app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "workflows" if workflows_enabled else ""}
+        {"OMNIGENT_FEATURES": "workflows" if workflows_enabled else "-workflows"}
     )
     app.state.memory_available = lambda: memory_on
     monkeypatch.setattr(Path, "home", lambda: tmp_path / "home")

@@ -1,0 +1,1207 @@
+import { act, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import type * as HostModule from "@/lib/host";
+import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
+import { clearHostKeyless, setSessionHost } from "@/lib/sessionHost";
+import { queueChromeBrowserLink } from "@/lib/chromeBrowserLinks";
+import { ChromeBrowserPane } from "./ChromeBrowserPane";
+import {
+  cancelChromeBrowserSetup,
+  getChromeBrowserSetup,
+  resetChromeBrowser,
+  startChromeBrowserSetup,
+} from "./chromeBrowserSetupApi";
+
+vi.mock("./chromeBrowserSetupApi", () => ({
+  startChromeBrowserSetup: vi.fn(),
+  getChromeBrowserSetup: vi.fn(),
+  cancelChromeBrowserSetup: vi.fn(),
+  resetChromeBrowser: vi.fn(),
+}));
+
+// Whether the server serves the setup routes; an older server doesn't.
+let serverHasSetup = true;
+
+vi.mock("@/lib/CapabilitiesContext", () => ({
+  useServerInfo: () => ({ chrome_browser_profile_setup: serverHasSetup }),
+}));
+
+// Where a page this tab can't open goes instead: true when the in-app or system browser took it.
+const openElsewhere = vi.fn((_conversationId: string, _url: string) => true);
+vi.mock("@/lib/openLinkInApp", () => ({
+  openLinkOutsideChromeBrowser: (conversationId: string, url: string) =>
+    openElsewhere(conversationId, url),
+}));
+
+vi.mock("@/hooks/useSessionLabel", () => ({
+  useSessionLabel: (sessionId: string | null) =>
+    sessionId === "conv_2" ? { title: "Check on-call schedule", isSubagent: false } : null,
+}));
+
+vi.mock("@/lib/host", async (importOriginal) => ({
+  ...(await importOriginal<typeof HostModule>()),
+  isDatabricksWorkspace: vi.fn(() => false),
+  isHostRoutingEnabled: vi.fn(() => false),
+}));
+
+class FakeWebSocket {
+  static readonly OPEN = 1;
+  static instances: FakeWebSocket[] = [];
+  readyState = FakeWebSocket.OPEN;
+  binaryType = "blob";
+  sent: Record<string, unknown>[] = [];
+  readonly url: string;
+  private listeners = new Map<string, ((event: unknown) => void)[]>();
+
+  constructor(url: string) {
+    this.url = url;
+    FakeWebSocket.instances.push(this);
+  }
+
+  addEventListener(type: string, listener: (event: unknown) => void) {
+    this.listeners.set(type, [...(this.listeners.get(type) ?? []), listener]);
+  }
+
+  send(data: string) {
+    this.sent.push(JSON.parse(data));
+  }
+
+  close() {
+    this.readyState = 3;
+  }
+
+  receive(data: unknown) {
+    for (const listener of this.listeners.get("message") ?? []) listener({ data });
+  }
+
+  receiveJson(message: unknown) {
+    this.receive(JSON.stringify(message));
+  }
+
+  closed(code: number) {
+    for (const listener of this.listeners.get("close") ?? []) listener({ code });
+  }
+
+  drop(code: number) {
+    this.readyState = 3;
+    for (const listener of this.listeners.get("close") ?? []) listener({ code });
+  }
+
+  sentOfType(type: string) {
+    return this.sent.filter((message) => message.type === type);
+  }
+}
+
+function frame(seq: number, width: number, height: number): ArrayBuffer {
+  const header = new TextEncoder().encode(JSON.stringify({ seq, width, height }));
+  const bytes = new Uint8Array(4 + header.length + 2);
+  new DataView(bytes.buffer).setUint32(0, header.length);
+  bytes.set(header, 4);
+  return bytes.buffer;
+}
+
+const STATE = {
+  type: "state",
+  url: "https://example.com/",
+  title: "Home",
+  can_go_back: true,
+  can_go_forward: false,
+  loading: false,
+  tab_id: "t1",
+  tabs: [{ id: "t1", title: "Home", url: "https://example.com/" }],
+};
+
+function socket(index = 0): FakeWebSocket {
+  return FakeWebSocket.instances[index];
+}
+
+async function goLiveOn(index: number, readOnly = false) {
+  await act(async () => {
+    socket(index).receiveJson({ type: "ready", read_only: readOnly });
+    socket(index).receiveJson(STATE);
+  });
+}
+
+async function goLive(readOnly = false) {
+  await goLiveOn(0, readOnly);
+}
+
+const drawImage = vi.fn();
+
+function drawnImages(): unknown[] {
+  return drawImage.mock.calls.map((call) => call[0]);
+}
+
+function typeAddress(value: string) {
+  const address = screen.getByRole("textbox", { name: "Address bar" });
+  fireEvent.change(address, { target: { value } });
+  fireEvent.keyDown(address, { key: "Enter" });
+}
+
+async function showProfile(profile: Record<string, unknown>, index = 0) {
+  await act(async () => {
+    socket(index).receiveJson({ type: "profile", ...profile });
+  });
+}
+
+beforeEach(() => {
+  vi.mocked(isDatabricksWorkspace).mockReturnValue(false);
+  vi.mocked(isHostRoutingEnabled).mockReturnValue(false);
+  for (const call of [
+    startChromeBrowserSetup,
+    getChromeBrowserSetup,
+    cancelChromeBrowserSetup,
+    resetChromeBrowser,
+  ]) {
+    vi.mocked(call).mockReset();
+  }
+  serverHasSetup = true;
+  vi.mocked(startChromeBrowserSetup).mockResolvedValue({ status: "started" });
+  vi.mocked(getChromeBrowserSetup).mockResolvedValue({ status: "idle" });
+  vi.mocked(cancelChromeBrowserSetup).mockResolvedValue({ status: "ok" });
+  vi.mocked(resetChromeBrowser).mockResolvedValue({ status: "ok" });
+  FakeWebSocket.instances = [];
+  vi.stubGlobal("WebSocket", FakeWebSocket);
+  vi.stubGlobal(
+    "createImageBitmap",
+    vi.fn(async () => ({ width: 1280, height: 800, close: vi.fn() })),
+  );
+  drawImage.mockClear();
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue({
+    drawImage,
+  } as unknown as CanvasRenderingContext2D);
+  vi.spyOn(HTMLCanvasElement.prototype, "getBoundingClientRect").mockReturnValue({
+    left: 10,
+    top: 20,
+    width: 640,
+    height: 400,
+  } as DOMRect);
+});
+
+afterEach(() => {
+  vi.useRealTimers();
+  vi.unstubAllGlobals();
+  vi.restoreAllMocks();
+});
+
+describe("ChromeBrowserPane", () => {
+  it("attaches to the session's stream and shows the page's address once live", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+
+    expect(socket().url).toContain("/v1/sessions/conv_1/resources/chrome_browser/attach");
+    expect(screen.getByRole("status")).toHaveTextContent("Connecting to the Chrome browser…");
+
+    await goLive();
+
+    expect(screen.queryByRole("status")).toBeNull();
+    expect(screen.getByRole("textbox", { name: "Address bar" })).toHaveValue(
+      "https://example.com/",
+    );
+    expect(screen.getByRole("button", { name: "Go back" })).toBeEnabled();
+    expect(screen.getByRole("button", { name: "Go forward" })).toBeDisabled();
+  });
+
+  it("acknowledges each frame after drawing it", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+
+    await act(async () => {
+      socket().receive(frame(7, 1280, 800));
+    });
+
+    await waitFor(() =>
+      expect(socket().sentOfType("frame_ack")).toEqual([{ type: "frame_ack", seq: 7 }]),
+    );
+  });
+
+  it("draws and acknowledges a frame only on the socket it came from", async () => {
+    vi.useFakeTimers();
+    let finishOldDecode: (bitmap: ImageBitmap) => void = () => {};
+    const oldBitmap = { width: 1280, height: 800, close: vi.fn() } as unknown as ImageBitmap;
+    vi.mocked(createImageBitmap).mockImplementationOnce(
+      () =>
+        new Promise<ImageBitmap>((resolve) => {
+          finishOldDecode = resolve;
+        }),
+    );
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await act(async () => socket(0).receive(frame(500, 1280, 800)));
+
+    act(() => socket(0).drop(4502));
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+    await goLiveOn(1);
+    await act(async () => socket(1).receive(frame(1, 1280, 800)));
+    await act(async () => finishOldDecode(oldBitmap));
+    await act(async () => socket(1).receive(frame(2, 1280, 800)));
+
+    expect(drawnImages()).not.toContain(oldBitmap);
+    expect(drawnImages()).toHaveLength(2);
+    expect(socket(0).sentOfType("frame_ack")).toEqual([]);
+    expect(socket(1).sentOfType("frame_ack")).toEqual([
+      { type: "frame_ack", seq: 1 },
+      { type: "frame_ack", seq: 2 },
+    ]);
+  });
+
+  it("drops a frame it can't decode and still acknowledges it", async () => {
+    vi.mocked(createImageBitmap).mockRejectedValueOnce(new Error("bad jpeg"));
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+
+    await act(async () => socket().receive(frame(3, 1280, 800)));
+
+    await waitFor(() =>
+      expect(socket().sentOfType("frame_ack")).toEqual([{ type: "frame_ack", seq: 3 }]),
+    );
+    expect(drawnImages()).toEqual([]);
+  });
+
+  it("skips a frame whose picture doesn't match its header, still acknowledging it", async () => {
+    const bitmap = (width: number, height: number) =>
+      ({ width, height, close: vi.fn() }) as unknown as ImageBitmap;
+    // Chrome can send a backgrounded tab's old picture under the new page size.
+    const stale = bitmap(576, 321);
+    const current = bitmap(1152, 1720);
+    vi.mocked(createImageBitmap).mockResolvedValueOnce(stale).mockResolvedValueOnce(current);
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+
+    await act(async () => socket().receive(frame(4, 576, 860)));
+    await act(async () => socket().receive(frame(5, 576, 860)));
+
+    // The next frame, at twice the page's pixels, has the same shape and is drawn.
+    expect(drawnImages()).toEqual([current]);
+    expect(socket().sentOfType("frame_ack")).toEqual([
+      { type: "frame_ack", seq: 4 },
+      { type: "frame_ack", seq: 5 },
+    ]);
+  });
+
+  it("sends a move, press and release that arrive within one frame, in order", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await act(async () => socket().receive(frame(1, 1280, 800)));
+    const page = screen.getByRole("application");
+
+    fireEvent.mouseMove(page, { clientX: 330, clientY: 220, buttons: 0 });
+    fireEvent.mouseDown(page, { clientX: 330, clientY: 220, button: 0, buttons: 1 });
+    fireEvent.mouseUp(page, { clientX: 330, clientY: 220, button: 0, buttons: 0 });
+
+    expect(
+      socket()
+        .sentOfType("mouse")
+        .map((message) => message.event),
+    ).toEqual(["move", "down", "up"]);
+  });
+
+  it("releases a drag let go outside the canvas, and keys held when focus leaves", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    const page = screen.getByRole("application");
+
+    fireEvent.mouseDown(page, { clientX: 330, clientY: 220, button: 0, buttons: 1 });
+    fireEvent.mouseUp(document.body, { clientX: 700, clientY: 220, button: 0, buttons: 0 });
+    fireEvent.mouseUp(document.body, { button: 0, buttons: 0 });
+    fireEvent.keyDown(page, { key: "Shift", code: "ShiftLeft", keyCode: 16, shiftKey: true });
+    fireEvent.blur(page);
+
+    expect(
+      socket()
+        .sentOfType("mouse")
+        .map((message) => message.event),
+    ).toEqual(["down", "up"]);
+    expect(socket().sentOfType("key")).toEqual([
+      expect.objectContaining({ event: "down", key: "Shift" }),
+      expect.objectContaining({ event: "up", key: "Shift" }),
+    ]);
+  });
+
+  it("sends presses in the page's own pixels, and typed keys", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await act(async () => {
+      socket().receive(frame(1, 1280, 800));
+    });
+    await waitFor(() => expect(socket().sentOfType("frame_ack")).toHaveLength(1));
+    const page = screen.getByRole("application");
+
+    // The canvas is drawn at half the page's size, 10px right and 20px down.
+    fireEvent.mouseDown(page, { clientX: 330, clientY: 220, button: 0, buttons: 1 });
+    fireEvent.keyDown(page, { key: "a", code: "KeyA", keyCode: 65 });
+
+    expect(socket().sentOfType("mouse")).toEqual([
+      expect.objectContaining({ event: "down", x: 640, y: 400, button: "left", buttons: 1 }),
+    ]);
+    expect(socket().sentOfType("key")).toEqual([
+      expect.objectContaining({ event: "down", key: "a", text: "a", key_code: 65 }),
+    ]);
+  });
+
+  it("navigates to a typed address, adding the scheme", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    const address = screen.getByRole("textbox", { name: "Address bar" });
+
+    fireEvent.change(address, { target: { value: "example.org/docs" } });
+    fireEvent.keyDown(address, { key: "Enter" });
+    fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+
+    expect(socket().sentOfType("navigate")).toEqual([
+      { type: "navigate", url: "https://example.org/docs" },
+    ]);
+    expect(socket().sentOfType("reload")).toHaveLength(1);
+  });
+
+  it("lets a view-only viewer watch without sending input", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" readOnly />);
+    expect(socket().url).toContain("read_only=true");
+    await goLive(true);
+
+    expect(screen.getByText("View only")).toBeInTheDocument();
+    fireEvent.mouseDown(screen.getByRole("img"), { clientX: 330, clientY: 220 });
+    fireEvent.keyDown(screen.getByRole("textbox", { name: "Address bar" }), { key: "Enter" });
+    expect(screen.getByRole("button", { name: "Reload" })).toBeDisabled();
+    expect(socket().sentOfType("mouse")).toEqual([]);
+    expect(socket().sentOfType("navigate")).toEqual([]);
+  });
+
+  it("says so and stops dialing when the host has no browser set up", async () => {
+    vi.useFakeTimers();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+
+    act(() => socket().drop(4404));
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "No Chrome browser is set up on this session's host.",
+    );
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("tells a viewer who isn't the owner that the browser is owner-only", async () => {
+    vi.useFakeTimers();
+    render(<ChromeBrowserPane conversationId="conv_1" readOnly />);
+
+    act(() => socket().drop(4403));
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Only the session owner can see this browser.",
+    );
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("says when the session isn't running and redials slowly", async () => {
+    vi.useFakeTimers();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+
+    act(() => socket().drop(4503));
+    expect(screen.getByRole("status")).toHaveTextContent("This session isn't running right now.");
+    act(() => {
+      vi.advanceTimersByTime(1_999);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(1);
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(2);
+
+    // Still offline: the message stays while the next redial waits longer.
+    act(() => socket(1).drop(4503));
+    expect(screen.getByRole("status")).toHaveTextContent("This session isn't running right now.");
+    act(() => {
+      vi.advanceTimersByTime(3_999);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(2);
+
+    // The runner is back.
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    await goLiveOn(2);
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  it("dials again at once on Retry while the session isn't running", async () => {
+    vi.useFakeTimers();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+
+    act(() => socket().drop(4503));
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+
+    expect(FakeWebSocket.instances).toHaveLength(2);
+    expect(screen.getByRole("status")).toHaveTextContent("Connecting to the Chrome browser…");
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+  });
+
+  it("asks for a host update when an older runner closes before ready", async () => {
+    vi.useFakeTimers();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+
+    act(() => socket().closed(1000));
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "This session's host needs an update to show its Chrome browser.",
+    );
+    expect(FakeWebSocket.instances).toHaveLength(1);
+  });
+
+  it("dials once without the host's key after reaching the wrong replica", async () => {
+    vi.mocked(isDatabricksWorkspace).mockReturnValue(true);
+    vi.mocked(isHostRoutingEnabled).mockReturnValue(true);
+    setSessionHost("conv_routed", "host-a");
+    try {
+      render(<ChromeBrowserPane conversationId="conv_routed" />);
+      expect(socket(0).url).toContain("omnigent_slice_key=host-a");
+
+      act(() => socket(0).drop(4400));
+
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      expect(socket(1).url).not.toContain("host-a");
+
+      // The keyless dial reaches the wrong replica too: stop rather than redial.
+      vi.useFakeTimers();
+      act(() => socket(1).drop(4400));
+      act(() => {
+        vi.advanceTimersByTime(120_000);
+      });
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Can't reach this session's host from here.",
+      );
+    } finally {
+      clearHostKeyless("host-a");
+      setSessionHost("conv_routed", null);
+    }
+  });
+
+  it("dials again after the stream drops", async () => {
+    vi.useFakeTimers();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+
+    act(() => socket().drop(4502));
+    expect(screen.getByRole("status")).toHaveTextContent("Reconnecting to the Chrome browser…");
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+
+    expect(FakeWebSocket.instances).toHaveLength(2);
+  });
+
+  it("offers to set the browser up when the page needs a signed-in profile", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+
+    await showProfile({ status: "needs_setup" });
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "This browser needs to be signed in to open this page.",
+    );
+    expect(screen.getByText(/Agents in your sessions will be able to use/)).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Set up browser" }));
+
+    await waitFor(() => expect(startChromeBrowserSetup).toHaveBeenCalledWith("conv_1"));
+    expect(
+      await screen.findByText("Finish signing in in the Chrome window on this session's host."),
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeEnabled();
+
+    await showProfile({ status: "ready" });
+    expect(screen.queryByRole("region", { name: "Browser setup" })).toBeNull();
+  });
+
+  it.each([
+    [
+      "setting_up",
+      "Finish signing in in the Chrome window on test-laptop.",
+      "Finish signing in in the Chrome window on test-laptop.",
+    ],
+    ["setting_up", undefined, "Browser setup is running on this session's host."],
+    ["setup_failed", "Setup timed out.", "Setup timed out."],
+    ["setup_failed", undefined, "Browser setup didn't finish."],
+  ])("shows %s with the host's message %s", async (status, message, expected) => {
+    // An owner gets the setup card; a view-only viewer gets these texts.
+    render(<ChromeBrowserPane conversationId="conv_1" readOnly />);
+    await goLive(true);
+
+    await act(async () => {
+      socket().receiveJson({ type: "profile", status, ...(message ? { message } : {}) });
+    });
+
+    expect(screen.getByRole("status")).toHaveTextContent(expected);
+  });
+
+  it("forgets the profile status when it reconnects", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await act(async () => {
+      socket().receiveJson({ type: "profile", status: "needs_setup" });
+    });
+
+    act(() => socket().drop(4502));
+    act(() => {
+      vi.advanceTimersByTime(120_000);
+    });
+    // A runner too old to send profile messages leaves the page uncovered.
+    await goLiveOn(1);
+
+    expect(screen.queryByRole("status")).toBeNull();
+  });
+
+  // The runner reports the page's profile with its first state, before it says ready.
+  it.each([
+    [{ status: "needs_setup" }, "This browser needs to be signed in to open this page."],
+    [{ status: "setup_failed", message: "Setup timed out." }, "Setup timed out."],
+  ])("keeps a %o profile sent before ready", async (profile, text) => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+
+    await act(async () => {
+      socket().receiveJson(STATE);
+      socket().receiveJson({ type: "profile", ...profile });
+      socket().receiveJson({ type: "ready", read_only: false });
+    });
+
+    expect(screen.getByRole("region", { name: "Browser sign-in" })).toBeInTheDocument();
+    expect(screen.getByRole("status")).toHaveTextContent(text);
+  });
+
+  it("puts the card away for this page on Not now, and shows it again on another", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await showProfile({ status: "needs_setup" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+    expect(screen.queryByRole("button", { name: "Set up browser" })).toBeNull();
+
+    await act(async () => {
+      socket().receiveJson({ ...STATE, url: "https://sso.example.com/other" });
+    });
+    expect(screen.getByRole("button", { name: "Set up browser" })).toBeInTheDocument();
+  });
+
+  it("shows the host's message while setup runs, and cancels it", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+
+    await showProfile({
+      status: "setting_up",
+      message: "Finish signing in in the Chrome window on test-laptop.",
+      started_by_session: "conv_1",
+    });
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Finish signing in in the Chrome window on test-laptop.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() => expect(cancelChromeBrowserSetup).toHaveBeenCalledWith("conv_1"));
+  });
+
+  it("tells other sessions which session started the setup", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+
+    await showProfile({ status: "setting_up", started_by_session: "conv_2" });
+
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Browser setup is running (started from Check on-call schedule).",
+    );
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
+
+  it("treats the setting-up close as setup running, and keeps attaching until it ends", async () => {
+    vi.useFakeTimers();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+
+    // A bare setting-up close says nothing of who started setup, so it offers no Cancel.
+    act(() => socket().drop(4409));
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Browser setup is running (started from another session).",
+    );
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+
+    for (let tries = 1; tries <= 5; tries += 1) {
+      act(() => {
+        vi.advanceTimersByTime(2_000);
+      });
+      expect(FakeWebSocket.instances).toHaveLength(tries + 1);
+      act(() => {
+        if (tries === 1) {
+          socket(tries).receiveJson({
+            type: "profile",
+            status: "setting_up",
+            message: "Finish signing in in the Chrome window on test-laptop.",
+            started_by_session: "conv_1",
+          });
+        }
+        socket(tries).drop(4409);
+      });
+    }
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Finish signing in in the Chrome window on test-laptop.",
+    );
+    expect(screen.queryByText(/Reconnecting/)).toBeNull();
+
+    // Setup ended, but the host never comes back: two plain drops still read as setup,
+    // each retried after 2 s; the third reconnects with the usual backoff.
+    for (const tries of [6, 7]) {
+      act(() => {
+        vi.advanceTimersByTime(2_000);
+      });
+      act(() => socket(tries).drop(4502));
+      expect(screen.getByRole("region", { name: "Browser setup" })).toBeInTheDocument();
+    }
+    act(() => {
+      vi.advanceTimersByTime(1_999);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(8);
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(9);
+    act(() => socket(8).drop(4502));
+    expect(screen.getByRole("status")).toHaveTextContent("Reconnecting to the Chrome browser…");
+    expect(screen.queryByRole("region", { name: "Browser setup" })).toBeNull();
+    // The usual first backoff is at most 250 ms, well before setup's 2 s.
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(10);
+  });
+
+  it("reopens the page the user asked for once setup signs the browser in", async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true });
+    // Before setup the profile has never finished one; the host still says running
+    // for a moment after the tabs come back.
+    // Baseline idle; running/error answers exhaust polling; a later check reports completion.
+    vi.mocked(getChromeBrowserSetup)
+      .mockResolvedValueOnce({ status: "idle" })
+      .mockResolvedValueOnce({ status: "running", startedBySession: "conv_1" })
+      .mockResolvedValueOnce({ status: "error", error: "Couldn't reach the server. Try again." })
+      .mockResolvedValueOnce({ status: "running", startedBySession: "conv_1" })
+      .mockResolvedValueOnce({ status: "running", startedBySession: "conv_1" })
+      .mockResolvedValueOnce({ status: "running", startedBySession: "conv_1" })
+      .mockResolvedValue({ status: "idle", setupCompletedAt: "2026-12-03T10:00:00+00:00" });
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    typeAddress("wiki.example.com");
+    // Chrome shows the bare host with a trailing slash, then the site bounces to sign-in.
+    await act(async () => {
+      socket().receiveJson({ ...STATE, url: "https://wiki.example.com/" });
+      socket().receiveJson({ ...STATE, url: "https://sso.example.com/signin" });
+    });
+    await showProfile({ status: "needs_setup" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Set up browser" }));
+    await screen.findByRole("button", { name: "Cancel" });
+    // Setup stops the host's Chrome, so the stream drops before attaches get 4409.
+    act(() => socket().drop(4502));
+    expect(screen.queryByText(/Reconnecting/)).toBeNull();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
+    act(() => socket(1).drop(4409));
+    act(() => {
+      vi.advanceTimersByTime(2_000);
+    });
+    await act(async () => {
+      socket(2).receiveJson({ type: "ready", read_only: false });
+      socket(2).receiveJson({ ...STATE, url: "https://sso.example.com/signin" });
+      socket(2).receiveJson({ type: "profile", status: "ready" });
+    });
+
+    // Five checks a second apart, none with an answer: nothing reopens yet.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(getChromeBrowserSetup).toHaveBeenCalledTimes(6);
+    expect(socket(2).sentOfType("navigate")).toEqual([]);
+
+    // A later ready profile asks again, and this time setup has signed the browser in.
+    await act(async () => {
+      socket(2).receiveJson({ type: "profile", status: "ready" });
+    });
+    await waitFor(() =>
+      expect(socket(2).sentOfType("navigate")).toEqual([
+        { type: "navigate", url: "https://wiki.example.com/" },
+      ]),
+    );
+    expect(getChromeBrowserSetup).toHaveBeenCalledTimes(7);
+    expect(screen.getByText("The browser is signed in. Opening your page again.")).toBeVisible();
+  });
+
+  it("doesn't reopen a typed page the user had already moved on from", async () => {
+    vi.mocked(getChromeBrowserSetup)
+      .mockResolvedValueOnce({ status: "idle" })
+      .mockResolvedValue({ status: "idle", setupCompletedAt: "2026-12-03T10:00:00+00:00" });
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    typeAddress("intranet.example.com");
+    await act(async () => {
+      socket().receiveJson({ ...STATE, url: "https://intranet.example.com/" });
+      // A link to a protected app, which bounced to sign-in.
+      socket().receiveJson({ ...STATE, url: "https://app.example.com/" });
+      socket().receiveJson({ ...STATE, url: "https://sso.example.com/signin" });
+    });
+    await showProfile({ status: "needs_setup" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Set up browser" }));
+    await screen.findByRole("button", { name: "Cancel" });
+    await showProfile({ status: "ready" });
+
+    await screen.findByText("The browser is signed in.");
+    expect(socket().sentOfType("navigate")).toEqual([
+      { type: "navigate", url: "https://intranet.example.com/" },
+    ]);
+  });
+
+  it("doesn't call it signed in when the host's last completed setup is unchanged", async () => {
+    vi.mocked(getChromeBrowserSetup).mockResolvedValue({
+      status: "idle",
+      setupCompletedAt: "2026-01-01T00:00:00+00:00",
+    });
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    typeAddress("wiki.example.com");
+    await showProfile({ status: "needs_setup" });
+    fireEvent.click(screen.getByRole("button", { name: "Set up browser" }));
+    await screen.findByRole("button", { name: "Cancel" });
+
+    await showProfile({ status: "ready" });
+
+    await waitFor(() => expect(getChromeBrowserSetup).toHaveBeenCalledTimes(2));
+    expect(socket().sentOfType("navigate")).toEqual([
+      { type: "navigate", url: "https://wiki.example.com/" },
+    ]);
+    expect(screen.queryByText(/The browser is signed in/)).toBeNull();
+  });
+
+  it.each([
+    [
+      "follows a link on the page",
+      () => fireEvent.mouseDown(screen.getByRole("application"), { button: 0, buttons: 1 }),
+      [],
+    ],
+    [
+      "opens a chat link in this tab",
+      () => queueChromeBrowserLink("conv_1", "https://news.example.com/"),
+      [{ type: "navigate", url: "https://news.example.com/" }],
+    ],
+  ])(
+    "keeps the page when the user %s while setup's result is on its way",
+    async (_how, moveOn, more) => {
+      let answerCompletion: (result: {
+        status: "idle";
+        setupCompletedAt: string;
+      }) => void = () => {};
+      vi.mocked(getChromeBrowserSetup)
+        .mockResolvedValueOnce({ status: "idle" })
+        .mockReturnValueOnce(
+          new Promise((resolve) => {
+            answerCompletion = resolve;
+          }),
+        );
+      render(<ChromeBrowserPane conversationId="conv_1" />);
+      await goLive();
+      typeAddress("wiki.example.com");
+      await act(async () => {
+        socket().receiveJson({ ...STATE, url: "https://sso.example.com/signin" });
+      });
+      await showProfile({ status: "needs_setup" });
+      fireEvent.click(screen.getByRole("button", { name: "Set up browser" }));
+      await screen.findByRole("button", { name: "Cancel" });
+      await showProfile({ status: "ready" });
+
+      // The card is gone, so the user moves on before the host answers.
+      act(() => {
+        moveOn();
+      });
+      await act(async () => {
+        answerCompletion({ status: "idle", setupCompletedAt: "2026-12-03T10:00:00+00:00" });
+      });
+
+      await screen.findByText("The browser is signed in.");
+      expect(socket().sentOfType("navigate")).toEqual([
+        { type: "navigate", url: "https://wiki.example.com/" },
+        ...more,
+      ]);
+    },
+  );
+
+  it("drops a setup result that answers after the pane moved to another session", async () => {
+    let answerCompletion: (result: { status: "idle"; setupCompletedAt: string }) => void = () => {};
+    vi.mocked(getChromeBrowserSetup)
+      .mockResolvedValueOnce({ status: "idle" })
+      .mockReturnValueOnce(
+        new Promise((resolve) => {
+          answerCompletion = resolve;
+        }),
+      );
+    const { rerender } = render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    typeAddress("wiki.example.com");
+    await showProfile({ status: "needs_setup" });
+    fireEvent.click(screen.getByRole("button", { name: "Set up browser" }));
+    await screen.findByRole("button", { name: "Cancel" });
+    await showProfile({ status: "ready" });
+
+    rerender(<ChromeBrowserPane conversationId="conv_3" />);
+    await goLiveOn(1);
+    await act(async () => {
+      answerCompletion({ status: "idle", setupCompletedAt: "2026-12-03T10:00:00+00:00" });
+    });
+
+    expect(socket(1).sentOfType("navigate")).toEqual([]);
+    expect(screen.queryByText(/The browser is signed in/)).toBeNull();
+  });
+
+  it("drops a setup call that answers after the pane moved to another session", async () => {
+    let answerBaseline: (result: { status: "idle" }) => void = () => {};
+    vi.mocked(getChromeBrowserSetup).mockReturnValueOnce(
+      new Promise((resolve) => {
+        answerBaseline = resolve;
+      }),
+    );
+    const { rerender } = render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await showProfile({ status: "needs_setup" });
+    fireEvent.click(screen.getByRole("button", { name: "Set up browser" }));
+
+    rerender(<ChromeBrowserPane conversationId="conv_3" />);
+    await act(async () => {
+      answerBaseline({ status: "idle" });
+    });
+
+    expect(startChromeBrowserSetup).not.toHaveBeenCalled();
+  });
+
+  it("stops page input while a card covers it, and moves focus to the card", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    const page = screen.getByRole("application");
+    page.focus();
+
+    await showProfile({ status: "needs_setup" });
+
+    expect(screen.getByRole("region", { name: "Browser sign-in" })).toHaveFocus();
+    fireEvent.keyDown(page, { key: "a", code: "KeyA", keyCode: 65 });
+    fireEvent.mouseDown(page, { clientX: 330, clientY: 220, button: 0, buttons: 1 });
+    expect(socket().sentOfType("key")).toEqual([]);
+    expect(socket().sentOfType("mouse")).toEqual([]);
+    expect(screen.queryByRole("application")).toBeNull();
+  });
+
+  it("does not reopen the page when setup didn't sign the browser in", async () => {
+    vi.mocked(getChromeBrowserSetup)
+      .mockResolvedValueOnce({ status: "idle" })
+      .mockResolvedValue({ status: "failed" });
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    typeAddress("wiki.example.com");
+    await showProfile({ status: "needs_setup" });
+    fireEvent.click(screen.getByRole("button", { name: "Set up browser" }));
+    await screen.findByRole("button", { name: "Cancel" });
+    vi.mocked(startChromeBrowserSetup).mockClear();
+
+    await showProfile({ status: "setup_failed", message: "Browser setup was cancelled." });
+
+    await waitFor(() => expect(getChromeBrowserSetup).toHaveBeenCalledTimes(2));
+    expect(socket().sentOfType("navigate")).toEqual([
+      { type: "navigate", url: "https://wiki.example.com/" },
+    ]);
+    expect(screen.getByRole("status")).toHaveTextContent("Browser setup was cancelled.");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await waitFor(() => expect(startChromeBrowserSetup).toHaveBeenCalledWith("conv_1"));
+  });
+
+  it("says when the host is too old for setup, and stops offering it", async () => {
+    vi.mocked(startChromeBrowserSetup).mockResolvedValue({
+      status: "not_supported",
+      error: "This session's host is too old to set up the Chrome browser. Update it.",
+    });
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await showProfile({ status: "needs_setup" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Set up browser" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent(
+      "This host's Omnigent is too old to set up the browser.",
+    );
+    expect(screen.queryByRole("button", { name: "Set up browser" })).toBeNull();
+  });
+
+  it("offers neither setup nor reset on a server without the setup routes", async () => {
+    serverHasSetup = false;
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await showProfile({ status: "needs_setup" });
+
+    expect(screen.getByRole("alert")).toHaveTextContent(
+      "This server's Omnigent is too old to set up the browser.",
+    );
+    expect(screen.queryByRole("button", { name: "Set up browser" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Browser menu" })).toBeNull();
+  });
+
+  it("shows why setup couldn't start", async () => {
+    vi.mocked(startChromeBrowserSetup).mockResolvedValue({
+      status: "rate_limited",
+      error: "Browser setup was started 3 times in 10 minutes. Try again later.",
+    });
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await showProfile({ status: "needs_setup" });
+
+    fireEvent.click(screen.getByRole("button", { name: "Set up browser" }));
+
+    expect(await screen.findByRole("alert")).toHaveTextContent("3 times in 10 minutes");
+    expect(screen.getByRole("button", { name: "Set up browser" })).toBeEnabled();
+  });
+
+  it("resets the browser from its menu after confirming", async () => {
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(screen.getByRole("menuitem", { name: "Reset browser…" }));
+    expect(
+      screen.getByRole("dialog", { name: "Sign this browser out and delete its profile?" }),
+    ).toBeInTheDocument();
+    expect(resetChromeBrowser).not.toHaveBeenCalled();
+    await user.click(screen.getByRole("button", { name: "Reset browser" }));
+
+    expect(resetChromeBrowser).toHaveBeenCalledWith("conv_1");
+    expect(
+      await screen.findByText("The browser was signed out and its profile deleted."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("closes the reset confirmation when the pane moves to another session", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(screen.getByRole("menuitem", { name: "Reset browser…" }));
+
+    rerender(<ChromeBrowserPane conversationId="conv_3" />);
+    await goLiveOn(1);
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(resetChromeBrowser).not.toHaveBeenCalled();
+  });
+
+  it("keeps a reset still answering for one session out of the next session's confirmation", async () => {
+    let answerReset: (result: { status: "ok" }) => void = () => {};
+    vi.mocked(resetChromeBrowser).mockReturnValueOnce(
+      new Promise((resolve) => {
+        answerReset = resolve;
+      }),
+    );
+    const user = userEvent.setup();
+    const { rerender } = render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(screen.getByRole("menuitem", { name: "Reset browser…" }));
+    await user.click(screen.getByRole("button", { name: "Reset browser" }));
+    expect(resetChromeBrowser).toHaveBeenCalledWith("conv_1");
+
+    rerender(<ChromeBrowserPane conversationId="conv_3" />);
+    await goLiveOn(1);
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(screen.getByRole("menuitem", { name: "Reset browser…" }));
+    const dialog = screen.getByRole("dialog", {
+      name: "Sign this browser out and delete its profile?",
+    });
+    expect(within(dialog).getByRole("button", { name: "Cancel" })).toBeEnabled();
+    expect(within(dialog).getByRole("button", { name: "Reset browser" })).toBeEnabled();
+
+    await act(async () => {
+      answerReset({ status: "ok" });
+    });
+
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    expect(screen.queryByText("The browser was signed out and its profile deleted.")).toBeNull();
+  });
+
+  it("says why the browser couldn't be reset", async () => {
+    vi.mocked(resetChromeBrowser).mockResolvedValue({
+      status: "busy",
+      error: "Browser setup is running on this host. Try again when it ends.",
+    });
+    const user = userEvent.setup();
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(screen.getByRole("menuitem", { name: "Reset browser…" }));
+    await user.click(screen.getByRole("button", { name: "Reset browser" }));
+
+    expect(
+      await screen.findByText("Browser setup is running on this host. Try again when it ends."),
+    ).toBeInTheDocument();
+    expect(screen.queryByRole("dialog")).toBeNull();
+  });
+
+  it("hides the browser menu while the session isn't running", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    act(() => socket().drop(4503));
+
+    expect(screen.queryByRole("button", { name: "Browser menu" })).toBeNull();
+  });
+
+  it("offers no reset or setup to a view-only viewer", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" readOnly />);
+    await goLive(true);
+    await showProfile({ status: "needs_setup" });
+
+    expect(screen.queryByRole("button", { name: "Browser menu" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Set up browser" })).toBeNull();
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "This browser needs to be signed in to open this page.",
+    );
+
+    // While setup runs, a view-only viewer sees that it runs, with no Cancel.
+    vi.useFakeTimers();
+    act(() => socket().drop(4409));
+    expect(screen.getByRole("status")).toHaveTextContent(
+      "Browser setup is running on this session's host.",
+    );
+    expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
+
+  it("offers no reset when the server makes an owner's pane view-only", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive(true);
+
+    expect(screen.queryByRole("button", { name: "Browser menu" })).toBeNull();
+  });
+
+  describe("a page opened here from a link", () => {
+    beforeEach(() => {
+      openElsewhere.mockReset().mockReturnValue(true);
+    });
+
+    it("opens once the browser is live", async () => {
+      queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+      render(<ChromeBrowserPane conversationId="conv_1" />);
+      expect(socket().sentOfType("navigate")).toEqual([]);
+
+      await goLive();
+
+      expect(socket().sentOfType("navigate")).toEqual([
+        { type: "navigate", url: "https://wiki.example.com/page" },
+      ]);
+      expect(openElsewhere).not.toHaveBeenCalled();
+    });
+
+    it("opens a page queued while the tab was off screen once it is back and live", async () => {
+      const { rerender } = render(<ChromeBrowserPane conversationId="conv_1" />);
+      await goLive();
+      rerender(<ChromeBrowserPane conversationId="conv_1" active={false} />);
+
+      act(() => queueChromeBrowserLink("conv_1", "https://wiki.example.com/page"));
+      rerender(<ChromeBrowserPane conversationId="conv_1" />);
+      await goLiveOn(1);
+
+      expect(socket(0).sentOfType("navigate")).toEqual([]);
+      expect(socket(1).sentOfType("navigate")).toEqual([
+        { type: "navigate", url: "https://wiki.example.com/page" },
+      ]);
+      expect(openElsewhere).not.toHaveBeenCalled();
+    });
+
+    it("opens a page queued while the tab is already live", async () => {
+      render(<ChromeBrowserPane conversationId="conv_1" />);
+      await goLive();
+
+      act(() => queueChromeBrowserLink("conv_1", "https://wiki.example.com/other"));
+
+      expect(socket().sentOfType("navigate")).toEqual([
+        { type: "navigate", url: "https://wiki.example.com/other" },
+      ]);
+    });
+
+    it.each([
+      ["the viewer isn't the owner", 4403],
+      ["the session's runner is offline", 4503],
+      ["browser setup is running", 4409],
+    ])("goes to another browser when %s", (_reason, code) => {
+      vi.useFakeTimers();
+      queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+      render(<ChromeBrowserPane conversationId="conv_1" />);
+
+      act(() => socket().drop(code));
+
+      expect(openElsewhere).toHaveBeenCalledWith("conv_1", "https://wiki.example.com/page");
+      expect(screen.getByText(/opened in another browser/)).toBeInTheDocument();
+    });
+
+    it("goes to another browser when the host can't be reached from here", () => {
+      vi.mocked(isDatabricksWorkspace).mockReturnValue(true);
+      queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+      render(<ChromeBrowserPane conversationId="conv_1" />);
+
+      act(() => socket().drop(4400));
+      expect(openElsewhere).not.toHaveBeenCalled();
+      act(() => socket(1).drop(4400));
+
+      expect(openElsewhere).toHaveBeenCalledWith("conv_1", "https://wiki.example.com/page");
+    });
+
+    it("goes to another browser when the page needs a sign-in, and keeps the card", async () => {
+      queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+      render(<ChromeBrowserPane conversationId="conv_1" />);
+      await goLive();
+
+      await showProfile({ status: "needs_setup" });
+
+      expect(openElsewhere).toHaveBeenCalledWith("conv_1", "https://wiki.example.com/page");
+      expect(screen.getByRole("button", { name: "Set up browser" })).toBeInTheDocument();
+    });
+
+    it("goes to another browser when the tab isn't live in time", () => {
+      vi.useFakeTimers();
+      queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+      render(<ChromeBrowserPane conversationId="conv_1" />);
+
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+
+      expect(openElsewhere).toHaveBeenCalledWith("conv_1", "https://wiki.example.com/page");
+    });
+
+    it("offers a link in a plain browser, where nothing else can open it", () => {
+      vi.useFakeTimers();
+      openElsewhere.mockReturnValue(false);
+      queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+      render(<ChromeBrowserPane conversationId="conv_1" />);
+
+      act(() => socket().drop(4403));
+
+      expect(screen.getByRole("link", { name: "Open it in a new tab" })).toHaveAttribute(
+        "href",
+        "https://wiki.example.com/page",
+      );
+    });
+  });
+
+  it("holds no connection while it is off screen", () => {
+    render(<ChromeBrowserPane conversationId="conv_1" active={false} />);
+    expect(FakeWebSocket.instances).toHaveLength(0);
+  });
+});

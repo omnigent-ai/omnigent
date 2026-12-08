@@ -35,7 +35,10 @@ const IDEAS = {
       question: "How did weekly signups change after the launch?",
       why: "Two sessions queried signups by week.",
       effort: "quick",
-      sources: [{ name: "signups", kind: "table" }],
+      sources: [
+        { name: "signups", kind: "table" },
+        { name: "signup events", kind: "table", detail: "one row per signup" },
+      ],
       sessions: [{ id: "s1", title: "Launch metrics", quote: "signups are **up**" }],
     },
     { id: "latency", title: "Slow dashboards", question: "Which dashboards are slowest?" },
@@ -190,6 +193,12 @@ function startStory({
 
 const byId = (elementId: string) => document.getElementById(elementId) as HTMLElement;
 
+/** jsdom does no layout: gives one element the width the page would measure for it. */
+function measureAs(element: HTMLElement | null, width: number) {
+  expect(element).not.toBeNull();
+  Object.defineProperty(element, "clientWidth", { configurable: true, value: width });
+}
+
 afterEach(() => {
   document.body.replaceChildren();
 });
@@ -235,6 +244,13 @@ describe("data story template", () => {
     // Quotes come from session messages, so their Markdown marks are dropped.
     expect(cards[0].textContent).toContain("Launch metrics: “signups are up”");
     expect(cards[0].textContent).toContain("Quick");
+    // A chip shows its source's name, and its tooltip the full name, with the detail when there is one.
+    const chips = [...cards[0].querySelectorAll(".chip")];
+    expect(chips.map((chip) => chip.getAttribute("title"))).toEqual([
+      null,
+      "signups",
+      "signup events: one row per signup",
+    ]);
 
     (cards[0].querySelector("button.build") as HTMLButtonElement).click();
     const field = byId("custom-text") as HTMLInputElement;
@@ -385,6 +401,137 @@ describe("data story template", () => {
       series: { weekly: WEEKLY, constructor: { ...WEEKLY, title: "Referrals" } },
     });
     await waitFor(() => expect(view.querySelector("#section-where svg.chart")).not.toBeNull());
+  });
+
+  it.each([
+    ["a wide page", 720, 690],
+    ["a narrow panel", 400, 370],
+  ])("sizes a chart to the story column in %s, not to the page", async (_name, column, drawn) => {
+    const { load, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    // The page is wider than the column. The chart box's padding and border take 30px.
+    measureAs(byId("view"), 1004);
+    measureAs(byId("column"), column);
+    load({ ideas: IDEAS, story: STORY, series: { weekly: WEEKLY } });
+    await waitFor(() =>
+      expect(byId("view").querySelector("#section-trend svg.chart")).not.toBeNull(),
+    );
+    const chart = byId("view").querySelector("#section-trend svg.chart") as SVGSVGElement;
+    expect(chart.getAttribute("viewBox")?.split(" ")[2]).toBe(String(drawn));
+  });
+
+  it("labels a chart's axes with its x_label, y_label and unit", async () => {
+    const { load, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    load({
+      ideas: IDEAS,
+      story: STORY,
+      series: {
+        weekly: { ...WEEKLY, x_label: "Week", y_label: "Signups", unit: "users" },
+      },
+    });
+    await waitFor(() =>
+      expect(byId("view").querySelector("#section-trend svg.chart")).not.toBeNull(),
+    );
+    const chart = byId("view").querySelector("#section-trend svg.chart") as SVGSVGElement;
+    expect(chart.textContent).toContain("Week");
+    expect(chart.textContent).toContain("Signups");
+    // Every value axis tick carries the unit.
+    const ticks = [...chart.querySelectorAll('text.axis-label[text-anchor="end"]')].map(
+      (node) => node.textContent ?? "",
+    );
+    expect(ticks).toHaveLength(3);
+    for (const tick of ticks) expect(tick).toMatch(/\d users$/);
+  });
+
+  it("keeps a narrow chart's plot wide when its tick labels are long", async () => {
+    const { load, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    measureAs(byId("view"), 1004);
+    measureAs(byId("column"), 310);
+    load({
+      ideas: IDEAS,
+      story: STORY,
+      series: {
+        weekly: {
+          ...WEEKLY,
+          y_label: "Response time",
+          unit: "milliseconds/request",
+          series: [
+            {
+              name: "Latency",
+              points: [
+                { x: "Sep 1", y: 1e22 },
+                { x: "Sep 8", y: 2e22 },
+              ],
+            },
+          ],
+          annotations: [],
+        },
+      },
+    });
+    await waitFor(() =>
+      expect(byId("view").querySelector("#section-trend svg.chart")).not.toBeNull(),
+    );
+    const chart = byId("view").querySelector("#section-trend svg.chart") as SVGSVGElement;
+    expect(chart.getAttribute("viewBox")?.split(" ")[2]).toBe("280");
+    for (const grid of chart.querySelectorAll("line.grid")) {
+      // The left margin is capped at 40% of the width, so the plot keeps the rest.
+      expect(Number(grid.getAttribute("x1"))).toBeLessThanOrEqual(0.4 * 280);
+      expect(Number(grid.getAttribute("x1"))).toBeGreaterThanOrEqual(0);
+      expect(Number(grid.getAttribute("x2"))).toBeGreaterThan(Number(grid.getAttribute("x1")));
+    }
+    const dots = [...chart.querySelectorAll("circle.dot")].map((dot) =>
+      Number(dot.getAttribute("cx")),
+    );
+    expect(dots).toHaveLength(2);
+    expect(dots[1]).toBeGreaterThan(dots[0]);
+    // Ticks keep the magnitude in exponent form, and the unit moves to the axis title.
+    const ticks = [...chart.querySelectorAll('text.axis-label[text-anchor="end"]')].map(
+      (node) => node.textContent ?? "",
+    );
+    expect(ticks.length).toBeGreaterThan(0);
+    for (const tick of ticks) expect(tick).toMatch(/e\d+$/);
+    expect(chart.querySelector("text[transform]")?.textContent).toBe("(milliseconds/request)");
+  });
+
+  it("writes every tick in one form when the unit fits on some but not all", async () => {
+    const { load, ready } = startStory();
+    await waitFor(() => expect(ready()).toBe(true));
+    measureAs(byId("view"), 1004);
+    measureAs(byId("column"), 310);
+    load({
+      ideas: IDEAS,
+      story: STORY,
+      series: {
+        weekly: {
+          ...WEEKLY,
+          y_label: "Rate",
+          unit: "requests/s",
+          series: [
+            {
+              name: "Requests",
+              points: [
+                { x: "Sep 1", y: 0 },
+                { x: "Sep 8", y: 5000 },
+              ],
+            },
+          ],
+          annotations: [],
+        },
+      },
+    });
+    await waitFor(() =>
+      expect(byId("view").querySelector("#section-trend svg.chart")).not.toBeNull(),
+    );
+    const chart = byId("view").querySelector("#section-trend svg.chart") as SVGSVGElement;
+    const ticks = [...chart.querySelectorAll('text.axis-label[text-anchor="end"]')].map(
+      (node) => node.textContent ?? "",
+    );
+    expect(ticks).toHaveLength(3);
+    // The unit is not on any tick, so it is on none, and the axis title carries it.
+    for (const tick of ticks) expect(tick).not.toContain("/s");
+    expect(chart.querySelector("text[transform]")?.textContent).toBe("Rate (requests/s)");
   });
 
   it.each([

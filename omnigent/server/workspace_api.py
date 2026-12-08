@@ -14,7 +14,7 @@ import re
 import secrets
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from dataclasses import dataclass
 from typing import Any
 
@@ -36,11 +36,13 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
 )
 from omnigent.host.frames import (
     HostWorkspaceCallFrame,
+    HostWorkspaceCancelFrame,
     HostWorkspaceReplyFrame,
     PullRequestVouch,
     encode_host_frame,
 )
 from omnigent.host.workspace_methods import (
+    CANCELLABLE_STREAMS,
     PULL_REQUEST_FINDERS,
     WORKSPACE_METHODS,
     WorkspaceMethod,
@@ -341,6 +343,7 @@ class HostWorkspaceService(WorkspaceServiceMethods):
         account_rights: bool = False,
         unconfirmed: str | None = None,
         timeout: float = _REPLY_TIMEOUT_S,
+        cancel_when_abandoned: bool = False,
     ) -> AsyncGenerator[bytes, None]:
         """Send one call to the host and yield its serialized responses.
 
@@ -351,6 +354,8 @@ class HostWorkspaceService(WorkspaceServiceMethods):
             answer was lost: once the frame is sent, a timeout is DEADLINE_EXCEEDED, and an
             UNAVAILABLE end, such as a dropped tunnel, or a host's INTERNAL is UNKNOWN.
         :param timeout: Seconds each reply may take.
+        :param cancel_when_abandoned: For a read in ``CANCELLABLE_STREAMS`` only: when the
+            call ends before the host's last reply, e.g. its caller left, tell the host to stop.
         """
         target = self._target
         if isinstance(target, ConnectError):
@@ -358,7 +363,9 @@ class HostWorkspaceService(WorkspaceServiceMethods):
         request_id = secrets.token_hex(8)
         replies: asyncio.Queue[HostWorkspaceReplyFrame] = asyncio.Queue()
         target.host.pending_workspace_calls[request_id] = replies
-        # A caller disconnect doesn't stop the host's read (bounded by the 10 MiB cap).
+        # A caller disconnect doesn't stop the host's read (bounded by the 10 MiB cap), unless
+        # the call is a read that's safe to stop.
+        sent = answered = False
         try:
             call = HostWorkspaceCallFrame(
                 request_id,
@@ -379,6 +386,7 @@ class HostWorkspaceService(WorkspaceServiceMethods):
                 target.registry.send_text(target.host, frame)
             except ConnectionError as exc:
                 raise ConnectError(Code.UNAVAILABLE, "The session's host disconnected") from exc
+            sent = True
             while True:
                 try:
                     reply = await asyncio.wait_for(replies.get(), timeout=timeout)
@@ -389,6 +397,7 @@ class HostWorkspaceService(WorkspaceServiceMethods):
                 if reply.message is not None:
                     yield reply.message
                 if reply.done:
+                    answered = True
                     if not reply.error_code:
                         return
                     code = _code(reply.error_code)
@@ -403,6 +412,10 @@ class HostWorkspaceService(WorkspaceServiceMethods):
                     )
         finally:
             target.host.pending_workspace_calls.pop(request_id, None)
+            if cancel_when_abandoned and sent and not answered:
+                with suppress(ConnectionError):
+                    cancel = HostWorkspaceCancelFrame(request_id)
+                    target.registry.send_text(target.host, encode_host_frame(cancel))
 
 
 def _host_forwarder(method: WorkspaceMethod) -> Callable[..., object]:
@@ -416,7 +429,11 @@ def _host_forwarder(method: WorkspaceMethod) -> Callable[..., object]:
             messages = (
                 self._pull_request_stream(method, request)
                 if method.pull_request
-                else self._forward(method.name, request)
+                else self._forward(
+                    method.name,
+                    request,
+                    cancel_when_abandoned=method.name in CANCELLABLE_STREAMS,
+                )
             )
             async with aclosing(messages) as replies:
                 async for message in replies:

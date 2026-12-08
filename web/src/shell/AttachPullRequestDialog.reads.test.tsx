@@ -1,6 +1,7 @@
 // What the Link a PR picker's context reads. The picker stays mounted after it closes, so it
 // can animate out: closed, it must read nothing of the workspace's remotes, GitHub's
-// suggestions or a typed link's preview. A form that doesn't offer suggestions reads none.
+// suggestions or a typed link's preview. A form that doesn't offer suggestions or previews
+// reads none of them.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, render, renderHook, screen, waitFor } from "@testing-library/react";
@@ -73,6 +74,10 @@ vi.mock("@/hooks/usePullRequestPreview", () => ({
 }));
 
 import { AttachPullRequestDialog } from "./AttachPullRequestDialog";
+import {
+  LINK_PULL_REQUEST_INPUT_LABEL,
+  LinkPullRequestInline,
+} from "./pullRequestLinks/LinkPullRequestInline";
 import { useAttachPullRequestContext } from "./pullRequestLinks/useAttachPullRequestContext";
 
 beforeEach(() => {
@@ -143,5 +148,40 @@ describe("useAttachPullRequestContext", () => {
     // The rest of what an open form reads is unchanged.
     expect(asked.codeHost.at(-1)).toBe(true);
     expect(asked.preview.at(-1)).toBe(true);
+  });
+
+  it("looks up a typed link by default, and reads no preview with preview off", () => {
+    const draft = "https://github.com/acme/app/pull/9";
+    renderHook(() => useAttachPullRequestContext("current", { open: true, draft }), { wrapper });
+    expect(asked.preview.at(-1)).toBe(true);
+    renderHook(
+      () => useAttachPullRequestContext("current", { open: true, draft, preview: false }),
+      { wrapper },
+    );
+    expect(asked.preview.at(-1)).toBe(false);
+    expect(asked.codeHost.at(-1)).toBe(true);
+    expect(asked.suggestions.at(-1)).toBe(true);
+  });
+});
+
+describe("the empty list's inline Link a PR", () => {
+  it("reads no suggestions or preview, even with a link typed", async () => {
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <TooltipProvider>
+          <LinkPullRequestInline sessionId="current" />
+        </TooltipProvider>
+      </QueryClientProvider>,
+    );
+    await userEvent.click(screen.getByRole("button", { name: "Link a PR" }));
+    await userEvent.type(
+      screen.getByRole("textbox", { name: LINK_PULL_REQUEST_INPUT_LABEL }),
+      "https://github.com/acme/app/pull/9",
+    );
+    expect(asked.suggestions.length).toBeGreaterThan(0);
+    expect(asked.suggestions.every((enabled) => !enabled)).toBe(true);
+    expect(asked.preview.every((enabled) => !enabled)).toBe(true);
+    // It still reads the workspace's remotes, which resolve a typed number.
+    expect(asked.codeHost.at(-1)).toBe(true);
   });
 });

@@ -18,6 +18,8 @@ function choices(
   const result = sidebarViewChoices({
     filter: overrides.filter ?? "all",
     multiUser: overrides.multiUser ?? true,
+    archived: false,
+    onArchivedChange: () => {},
     view: overrides.view === undefined ? DEFAULT_SIDEBAR_VIEW : overrides.view,
     onFilterChange,
     onViewChange,
@@ -26,7 +28,7 @@ function choices(
 }
 
 describe("sidebarViewChoices", () => {
-  it("marks the current grouping, display and ordering as selected", () => {
+  it("marks the current grouping, owner and ordering as selected", () => {
     const { result } = choices({
       view: { ...DEFAULT_SIDEBAR_VIEW, grouping: "status", ordering: "created" },
       filter: "mine",
@@ -36,11 +38,11 @@ describe("sidebarViewChoices", () => {
     expect(result.ordering.find((choice) => choice.selected)?.value).toBe("created");
   });
 
-  it("offers only Display while grouping isn't available", () => {
+  it("offers Owner and Archived while grouping is unavailable", () => {
     const { result } = choices({ view: null });
     expect(result.grouping).toEqual([]);
     expect(result.ordering).toEqual([]);
-    expect(result.show).toEqual([]);
+    expect(result.show.map((item) => item.field)).toEqual(["archived"]);
     expect(result.display.length).toBeGreaterThan(0);
   });
 
@@ -48,7 +50,7 @@ describe("sidebarViewChoices", () => {
     expect(choices({ multiUser: false }).result.display.map((choice) => choice.value)).toEqual([
       "all",
       "mine",
-      "archived",
+      "none",
     ]);
   });
 
@@ -56,8 +58,8 @@ describe("sidebarViewChoices", () => {
     const { result, onFilterChange, onViewChange } = choices();
     result.grouping.find((choice) => choice.value === "harness")?.select();
     expect(onViewChange).toHaveBeenCalledWith({ grouping: "harness" });
-    result.display.find((choice) => choice.value === "archived")?.select();
-    expect(onFilterChange).toHaveBeenCalledWith("archived");
+    result.display.find((choice) => choice.value === "shared")?.select();
+    expect(onFilterChange).toHaveBeenCalledWith("shared");
   });
 
   it("toggles one field and keeps the others", () => {
@@ -80,30 +82,37 @@ describe("sidebarViewCommands", () => {
     const commands = sidebarViewCommands(result);
     expect(settingValues(commands)).toEqual({
       "Session List: Group by": "Default",
-      "Session List: Display": "All sessions",
+      "Sidebar: Owner": "Me and Others",
+      "Session List: Archived": "Off",
       "Session List: Sort by": "Updated",
-      "Session List: Show Last Updated Time": "Off",
-      "Session List: Show Environment": "Off",
-      "Session List: Show Harness": "Off",
-      "Session List: Show Project": "Off",
-      "Session List: Show Repo": "On",
-      "Session List: Show Branch": "Off",
+      "Session List: Property visibility: Last Updated Time": "Off",
+      "Session List: Property visibility: Environment": "Off",
+      "Session List: Property visibility: Harness": "Off",
+      "Session List: Property visibility: Project": "Off",
+      "Session List: Property visibility: Repo": "On",
+      "Session List: Property visibility: Branch": "Off",
     });
     expect(
       settingIn(commands, "Session List: Group by").choices.map((choice) => choice.label),
     ).toEqual(["Default", "Status", "Harness", "Created", "Updated"]);
 
-    void chooseSettingValue(settingIn(commands, "Session List: Show Repo"), "Off");
+    void chooseSettingValue(settingIn(commands, "Session List: Property visibility: Repo"), "Off");
     expect(onViewChange).toHaveBeenCalledWith({ show: [] });
     void chooseSettingValue(settingIn(commands, "Session List: Group by"), "Status");
     expect(onViewChange).toHaveBeenLastCalledWith({ grouping: "status" });
   });
 
-  it("offers only Display while grouping isn't available", () => {
+  it("offers Owner and Archived while grouping is unavailable", () => {
     const commands = sidebarViewCommands(choices({ view: null, filter: "mine" }).result);
-    expect(settingValues(commands)).toEqual({ "Session List: Display": "My sessions" });
-    expect(
-      settingIn(commands, "Session List: Display").choices.map((choice) => choice.label),
-    ).toEqual(["All sessions", "My sessions", "Shared with me", "Archived sessions"]);
+    expect(settingValues(commands)).toEqual({
+      "Sidebar: Owner": "Me",
+      "Session List: Archived": "Off",
+    });
+    expect(settingIn(commands, "Sidebar: Owner").choices.map((choice) => choice.label)).toEqual([
+      "Me and Others",
+      "Me",
+      "Others",
+      "None",
+    ]);
   });
 });

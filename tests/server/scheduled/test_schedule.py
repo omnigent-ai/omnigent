@@ -74,7 +74,9 @@ def test_sandbox_identity_is_pinned_for_any_task_id_form(
     assert continued_sandbox_host_id(other, 1) != continued_host
 
 
-@pytest.mark.parametrize("source", ["Jira", "Slack", "GitHub", "Linear", "PagerDuty"])
+@pytest.mark.parametrize(
+    "source", ["Jira", "Slack", "GitHub", "Linear", "PagerDuty", "Google Calendar"]
+)
 def test_trigger_automations_are_recognized_by_their_opening_sentence(task, source) -> None:
     from dataclasses import replace
 

@@ -159,7 +159,7 @@ export interface GroupAction {
   id: string;
   label: string;
   icon: LucideIcon;
-  /** Lists it in ⌘K, e.g. "Mark All Ready for Review in Draft (3)". */
+  /** Lists it in ⌘K, e.g. "Mark all ready for review in draft (3)". */
   paletteLabel?: string;
   keywords?: string[];
   /** Acts on the group's rows: disabled while it's collapsed, and doesn't keep a header shown. */
@@ -174,7 +174,7 @@ export interface PullRequestListProps {
   conversationId: string;
   /**
    * What owns the rows' toasts across this list's replacement, such as the page that mounts a
-   * new table on each tab: their Undo and Try Again run through its list mounted now. Without
+   * new table on each tab: their Undo and Try again run through its list mounted now. Without
    * one they run only while this list stays mounted.
    */
   recoveryScope?: string;
@@ -622,7 +622,7 @@ export function usePullRequestListEntries(
     entriesByUrl,
     onOpen: openHere,
   });
-  // A row's Edit Labels… waits while a label change to its PR is still going from this Mac.
+  // A row's Edit labels… waits while a label change to its PR is still going from this Mac.
   const actionsFor = useCallback(
     (entry: PullRequestListEntry): RowAction[] => {
       const { association, row } = entry;
@@ -758,14 +758,14 @@ export function usePullRequestListEntries(
               queryClient,
               onRefused: (message) =>
                 toast.error(`Couldn’t approve ${pullRequestPaletteName(target)}: ${message}`, {
-                  action: { label: "Open Review", onClick: openReview },
+                  action: { label: "Open review", onClick: openReview },
                 }),
             });
             if (!sent) openReview();
           },
         });
       }
-      // Review…, Request Review… and Edit Labels… open the PR at that control, each where its
+      // Review…, Request review… and Edit labels… open the PR at that control, each where its
       // own control would offer it: the Review menu's offer, and the sections' edit rules.
       const firstCopyAt = () => {
         const at = actions.findIndex((action) => action.section === "copy");

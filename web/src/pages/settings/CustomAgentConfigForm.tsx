@@ -24,6 +24,7 @@ import {
 } from "@/lib/agentConfig";
 import type { AgentConfigRevision } from "@/lib/agentsApi";
 import { randomUUID } from "@/lib/randomUUID";
+import { usePendingWork } from "@/hooks/usePendingWork";
 import { ApiError } from "@/lib/sessionsApi";
 import { CUSTOM_AGENT_DETAIL_ENTRY } from "./search/catalog/customAgents";
 import { settingsControlProps } from "./search/settingsControl";
@@ -71,12 +72,7 @@ export function CustomAgentConfigForm({
     }
   }
   const dirty = Boolean(validation || Object.keys(patch).length);
-  useEffect(() => {
-    if (!dirty) return;
-    const warn = (event: BeforeUnloadEvent) => event.preventDefault();
-    window.addEventListener("beforeunload", warn);
-    return () => window.removeEventListener("beforeunload", warn);
-  }, [dirty]);
+  usePendingWork(dirty ? { kind: "agent", name } : null);
 
   async function reload() {
     setConfirm(null);

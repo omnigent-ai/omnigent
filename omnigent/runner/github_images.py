@@ -50,7 +50,6 @@ _GITHUB_SIGNED_IMAGE_HOST = "private-user-images.githubusercontent.com"
 # Encoded dots and slashes in the path could reach one the allowlist never checked. A query
 # may carry them: GitHub's signed image URLs do.
 _ENCODED_TRAVERSAL = re.compile(r"%(?:2e|2f|5c)", re.IGNORECASE)
-_UNKNOWN_HOST = "Sign in to this GitHub host with gh, or set GH_HOST to it, before viewing its PRs"
 _AUTHENTICATION_TIMED_OUT = "GitHub authentication timed out. Try again."
 _IMAGE_MESSAGES = {
     "host_not_allowed": "GitHub won't show images from that address.",
@@ -374,7 +373,7 @@ def read_pull_request_image(
     """
     url = checked_image_url(image_url, reference.host)
     if not github._known_github_host(reference.host):
-        raise ValueError(_UNKNOWN_HOST)
+        raise ValueError(github.unknown_github_host_message(reference.host))
     with (
         github._one_pr_account(root, reference, timed_out=_AUTHENTICATION_TIMED_OUT),
         github._gh_deadline_scope(time.monotonic() + _READ_TOKEN_SECONDS),

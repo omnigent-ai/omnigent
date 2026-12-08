@@ -1,5 +1,5 @@
 // Asks a mounted comment box to open, show Write, and take the caret at the end of its draft,
-// as Quote Reply does once it has added its quote. Boxes are named by their draft's key.
+// as Quote reply does once it has added its quote. Boxes are named by their draft's key.
 
 import { useEffect, useRef } from "react";
 

@@ -162,6 +162,31 @@ class TestSqlAgent:
             assert loaded.description == "A test agent"
             assert loaded.updated_at is not None
 
+    def test_description_caps_stored_size_only_on_mysql(self, db_uri: str) -> None:
+        """A description compressing past MySQL's 65,535-byte BLOB is refused before the write."""
+        column_type = SqlAgent.__table__.c.description.type
+        assert column_type.compile(dialect=mysql.dialect()) == "BLOB"
+        value = _incompressible_text(100_000)
+        with pytest.raises(ValueError, match="size limit"):
+            column_type.dialect_impl(mysql.dialect()).process_bind_param(value, None)
+
+        managed = make_managed_session_maker(get_or_create_engine(db_uri))
+        agent = _make_agent()
+        agent.description = value
+        if make_url(db_uri).get_backend_name() == "mysql":
+            # Rejected while binding parameters, before MySQL sees the statement.
+            with pytest.raises(StatementError) as raised, managed() as session:
+                session.add(agent)
+            assert isinstance(raised.value.orig, ValueError)
+            return
+
+        with managed() as session:
+            session.add(agent)
+        with managed() as session:
+            loaded = session.get(SqlAgent, (0, "0ecf75a6ff1ff86bcc1902eb0951ef45"))
+            assert loaded is not None
+            assert loaded.description == value
+
     def test_session_scoped_agent_kind(self, db_uri: str) -> None:
         """A session-scoped agent is stored with kind='session'."""
         engine = get_or_create_engine(db_uri)

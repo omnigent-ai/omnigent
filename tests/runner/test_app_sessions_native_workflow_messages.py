@@ -124,6 +124,8 @@ async def test_native_input_identity_reaches_the_harness_request(harness: str) -
     hc = _ScriptedHarnessClient(
         [
             _sse({"type": "response.created", "response": {"id": "resp_1"}}),
+            _sse({"type": "response.heartbeat", "input_held": True}),
+            _sse({"type": "response.heartbeat"}),
             _sse({"type": "response.completed", "response": {"id": "resp_1"}}),
         ]
     )
@@ -131,6 +133,7 @@ async def test_native_input_identity_reaches_the_harness_request(harness: str) -
         process_manager=_FakeProcessManager(hc),  # type: ignore[arg-type]
         server_client=NullServerClient(),  # type: ignore[arg-type]
     )
+    session_id = "a" * 32
     identity = {
         "input_stable_id": "a" * 32,
         "pending_id": "pending_" + "b" * 32,
@@ -139,7 +142,7 @@ async def test_native_input_identity_reaches_the_harness_request(harness: str) -
     }
     async with _runner_client(app) as client:
         response = await client.post(
-            "/v1/sessions/aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/events",
+            f"/v1/sessions/{session_id}/events",
             json={
                 "type": "message",
                 "role": "user",
@@ -152,12 +155,17 @@ async def test_native_input_identity_reaches_the_harness_request(harness: str) -
         )
         assert response.status_code == 202
         for _ in range(200):
-            if hc.posted_bodies:
+            if hc.posted_bodies and not app.state.active_turns:
                 break
             await asyncio.sleep(0.01)
     assert len(hc.posted_bodies) == 1
     request = MessageEvent.model_validate(hc.posted_bodies[0]).to_create_request()
     assert request.model_dump(include=set(identity)) == identity
+    queue = app.state.session_event_queues[session_id]
+    published = [queue.get_nowait() for _ in range(queue.qsize())]
+    held, plain = [event for event in published if event["type"] == "response.heartbeat"]
+    assert {key: held.get(key) for key in identity} == identity
+    assert not set(identity) & set(plain)
 
 
 def _build_blocking_app(
@@ -853,55 +861,117 @@ async def test_native_buffered_messages_each_delivered_once_in_order(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("identity", ["pending", "stable_id", "input_stable_id"])
 async def test_repeated_forward_of_a_queued_or_running_message_is_dropped(
-    monkeypatch: pytest.MonkeyPatch,
+    monkeypatch: pytest.MonkeyPatch, identity: str, db_uri: str, tmp_path: Path
 ) -> None:
-    """A re-forward under the same pending id reaches the terminal once, not twice.
+    """Native mirroring must not let a lost-ack retry restart an accepted input."""
+    async with contextlib.AsyncExitStack() as clients:
+        monkeypatch.setattr(claude_native_bridge, "post_tools_changed", lambda *_a, **_k: None)
+        gate = asyncio.Event()
+        app, _pm, harness = _build_native_app(gate)
+        running_id = "pending_" + "a" * 32
+        queued_id = "pending_" + "b" * 32
 
-    The server forwards a message again under its pending id after its own wait
-    for the first forward gives up, while the runner may still hold that first
-    forward. A repeat of the running message, or of one queued behind it, is
-    dropped; the same id after its turn has ended is a new send.
-    """
-    monkeypatch.setattr(claude_native_bridge, "post_tools_changed", lambda *_a, **_k: None)
-    gate = asyncio.Event()
-    app, _pm, harness = _build_native_app(gate)
-    running_id = "pending_" + "a" * 32
-    queued_id = "pending_" + "b" * 32
+        session_id = "11b4a5755857531509b492c3f9a7a1a6"
+        server_client = None
+        if identity != "pending":
+            from omnigent.runtime import pending_inputs
+            from omnigent.runtime.agent_cache import AgentCache
+            from omnigent.server.app import create_app
+            from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+            from omnigent.stores.artifact_store.local import LocalArtifactStore
+            from omnigent.stores.conversation_store.sqlalchemy_store import (
+                SqlAlchemyConversationStore,
+            )
+            from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+            from tests.server.helpers import create_test_agent
 
-    async def post(client: httpx.AsyncClient, text: str, pending_id: str) -> str:
-        response = await client.post(
-            "/v1/sessions/11b4a5755857531509b492c3f9a7a1a6/events",
-            json={
-                "type": "message",
-                "role": "user",
-                "model": "test-agent",
-                "agent_id": "0c5de81a62eeb73d54466214cf37e5db",
-                "content": [{"type": "input_text", "text": text}],
-                "pending_id": pending_id,
-            },
-        )
-        assert response.status_code == 202, response.text
-        return response.json()["status"]
+            artifacts = LocalArtifactStore(str(tmp_path / "mirror-artifacts"))
+            server = create_app(
+                agent_store=SqlAlchemyAgentStore(db_uri),
+                file_store=SqlAlchemyFileStore(db_uri),
+                conversation_store=SqlAlchemyConversationStore(db_uri),
+                artifact_store=artifacts,
+                agent_cache=AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache"),
+            )
+            server_client = await clients.enter_async_context(
+                httpx.AsyncClient(
+                    transport=httpx.ASGITransport(app=server), base_url="http://server"
+                )
+            )
+            agent = await create_test_agent(server_client)
+            created = await server_client.post("/v1/sessions", json={"agent_id": agent["id"]})
+            assert created.status_code == 201, created.text
+            session_id = created.json()["id"]
+            running_id, queued_id = [
+                pending_inputs.record(
+                    session_id, [{"type": "input_text", "text": text}], stable_id=token * 32
+                )
+                for text, token in [("1", "a"), ("2", "b")]
+            ]
 
-    def settled(turns: int) -> bool:
-        return len(harness.turn_latest_texts) == turns and not app.state.active_turns
+        async def post(client: httpx.AsyncClient, text: str, pending_id: str) -> str:
+            response = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "model": "test-agent",
+                    "agent_id": "0c5de81a62eeb73d54466214cf37e5db",
+                    "content": [{"type": "input_text", "text": text}],
+                    "pending_id": pending_id,
+                    **(
+                        {identity: ("a" if text == "1" else "b") * 32}
+                        if identity != "pending"
+                        else {}
+                    ),
+                },
+            )
+            assert response.status_code == 202, response.text
+            return response.json()["status"]
 
-    async with _runner_client(app) as client:
-        assert await post(client, "1", running_id) == "accepted"
-        await poll_until_async(lambda: bool(harness.posted_bodies), timeout_s=budget(5))
-        assert await post(client, "1", running_id) == "duplicate"
-        assert await post(client, "2", queued_id) == "buffered"
-        assert await post(client, "2", queued_id) == "duplicate"
+        def settled(turns: int) -> bool:
+            return len(harness.turn_latest_texts) == turns and not app.state.active_turns
 
-        gate.set()
-        await poll_until_async(lambda: settled(2), timeout_s=budget(5))
-        assert harness.turn_latest_texts == ["1", "2"]
+        async with _runner_client(app) as client:
+            assert await post(client, "1", running_id) == "accepted"
+            await poll_until_async(lambda: bool(harness.posted_bodies), timeout_s=budget(5))
+            assert await post(client, "1", running_id) == "duplicate"
+            assert await post(client, "2", queued_id) == "buffered"
+            assert await post(client, "2", queued_id) == "duplicate"
 
-        assert await post(client, "1", running_id) == "accepted"
-        await poll_until_async(lambda: settled(3), timeout_s=budget(5))
+            gate.set()
+            await poll_until_async(lambda: settled(2), timeout_s=budget(5))
+            assert harness.turn_latest_texts == ["1", "2"]
 
-    assert harness.turn_latest_texts == ["1", "2", "1"]
+            if server_client is not None:
+                # The real transcript route persists both echoes and releases pending input IDs.
+                for text in ["1", "2"]:
+                    mirrored = await server_client.post(
+                        f"/v1/sessions/{session_id}/events",
+                        json={
+                            "type": "external_conversation_item",
+                            "data": {
+                                "item_type": "message",
+                                "item_data": {
+                                    "role": "user",
+                                    "content": [{"type": "input_text", "text": text}],
+                                },
+                                "response_id": "native-transcript",
+                                "source_id": f"native-transcript:{text}",
+                            },
+                        },
+                    )
+                    assert mirrored.status_code == 202, mirrored.text
+                assert not pending_inputs.snapshot_for(session_id)
+                assert await post(client, "1", running_id) == "duplicate"
+                assert harness.turn_latest_texts == ["1", "2"]
+            else:
+                # Legacy pending-only identities still expire at turn end.
+                assert await post(client, "1", running_id) == "accepted"
+                await poll_until_async(lambda: settled(3), timeout_s=budget(5))
+                assert harness.turn_latest_texts == ["1", "2", "1"]
 
 
 @pytest.mark.asyncio
@@ -1583,12 +1653,15 @@ def _build_recovery_app(
     history_items: list[dict[str, Any]],
     *,
     harness_name: str | None = None,
+    server_client: _FakeServerClient | None = None,
 ) -> tuple[FastAPI, _FakeProcessManager, _ScriptedHarnessClient]:
     """Build a runner app with a fake server_client returning history.
 
     :param history_items: Items returned by GET /v1/sessions/{id}/items.
     :param harness_name: Optional harness override for the resolved spec,
         e.g. ``"codex-native"``.
+    :param server_client: Optional fake server client whose GET calls the
+        caller inspects; defaults to one serving *history_items*.
     :returns: ``(app, process_manager, harness_client)`` tuple.
     """
     spec_kwargs: dict[str, Any] = {
@@ -1608,7 +1681,8 @@ def _build_recovery_app(
     ]
     hc = _ScriptedHarnessClient(sse_frames)
     pm = _FakeProcessManager(hc)
-    server_client = _FakeServerClient(history_items)
+    if server_client is None:
+        server_client = _FakeServerClient(history_items)
 
     async def _resolver(agent_id: str, session_id: str | None = None) -> AgentSpec:
         del agent_id
@@ -1763,6 +1837,77 @@ async def test_session_creation_does_not_replay_trailing_user_for_codex_native(
         "mirrored trailing user item. A POST here means the previous failed "
         "prompt was resent to Codex."
     )
+
+
+@pytest.mark.asyncio
+async def test_codex_native_message_does_not_reload_server_history(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """
+    A Codex-native message on a cold history cache must not page stored items.
+
+    Native harnesses mirror their own transcript and only take the latest user
+    input, so reading the stored history first only delays the message request.
+    On long sessions those sequential page reads outlast the request timeout.
+
+    :param monkeypatch: Pytest monkeypatch fixture used to bypass real
+        terminal auto-create.
+    """
+    from omnigent.runner import app as runner_app_mod
+
+    session_id = "0d6c1f8f2a2e4b7c9e3a5d1b7f9c2e4a"
+    runner_app_mod._session_histories_ref.pop(session_id, None)
+    monkeypatch.setattr(
+        "omnigent.runner.native.orchestration._auto_create_codex_terminal",
+        _fake_auto_create_codex_terminal,
+    )
+    history = [
+        {
+            "id": f"item_{index}",
+            "type": "message",
+            "role": "user" if index % 2 == 0 else "assistant",
+            "content": [{"type": "input_text", "text": f"stored {index}"}],
+        }
+        for index in range(250)
+    ]
+    server_client = _FakeServerClient(history)
+    app, _pm, hc = _build_recovery_app(
+        history, harness_name="codex-native", server_client=server_client
+    )
+
+    try:
+        async with _runner_client(app) as client:
+            resp = await client.post(
+                "/v1/sessions",
+                json={"session_id": session_id, "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb"},
+            )
+            assert resp.status_code == 201
+            server_client.get_calls.clear()
+
+            resp2 = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "message",
+                    "role": "user",
+                    "agent_id": "880b5afda28ad55ff74cbeb9b5fc67fb",
+                    "model": "test-agent",
+                    "content": [{"type": "input_text", "text": "next native prompt"}],
+                    "persisted_item_id": "msg_native_next",
+                },
+            )
+            assert resp2.status_code == 202
+            await poll_until_async(lambda: len(hc.posted_bodies) == 1, timeout_s=budget(5.0))
+    finally:
+        runner_app_mod._session_histories_ref.pop(session_id, None)
+
+    history_page_reads = [call for call in server_client.get_calls if call.get("order") == "asc"]
+    assert history_page_reads == [], (
+        f"Codex-native message intake paged stored history: {history_page_reads}"
+    )
+    user_ids = [
+        item.get("id") for item in hc.posted_bodies[0]["content"] if item.get("role") == "user"
+    ]
+    assert user_ids == ["msg_native_next"]
 
 
 @pytest.mark.asyncio

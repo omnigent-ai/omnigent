@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import dataclasses
 import logging
 import threading
 import time
@@ -35,15 +36,23 @@ from omnigent.db.utils import now_epoch
 from omnigent.debug_logging import debug_event, set_current_user_id
 from omnigent.errors import ErrorCategory, ErrorImpact, ErrorPhase
 from omnigent.host.frames import (
+    CAP_CHROME_PROFILE_SETUP,
     CAP_HARNESS_ACCOUNTS,
     IMPORT_SESSION_MAX_CONNECTION_REASSEMBLED_CHARS,
     SERVER_CAPABILITIES,
     SERVER_CAPABILITIES_HEADER,
+    HostChromeProfileResetResultFrame,
+    HostChromeProfileSetupCancelResultFrame,
+    HostChromeProfileSetupCompletedFrame,
+    HostChromeProfileSetupResultFrame,
+    HostChromeProfileSetupSettingsFrame,
+    HostChromeProfileSetupStatusResultFrame,
     HostCloneRepositoryResultFrame,
     HostConnectionErrorFrame,
     HostCreateDirResultFrame,
     HostCreateWorktreeResultFrame,
     HostDetectCredentialsResultFrame,
+    HostDiskStatusFrame,
     HostFsResultFrame,
     HostHarnessLoginCancelResultFrame,
     HostHarnessLoginCompletedFrame,
@@ -102,6 +111,7 @@ from omnigent.server.tunnel_handshake import receive_tunnel_hello
 from omnigent.stores.host_store import HostStore
 
 if TYPE_CHECKING:
+    from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
     from omnigent.server.managed_hosts import ManagedSandboxDeployment
 
 _logger = logging.getLogger(__name__)
@@ -173,6 +183,7 @@ def create_host_tunnel_router(
     runner_exit_reports: RunnerExitReports | None = None,
     harness_install: HarnessInstallGate = False,
     sandbox_config: ManagedSandboxDeployment | None = None,
+    chrome_profile_setup: ChromeBrowserProfileSetup | None = None,
 ) -> APIRouter:
     """Build the router hosting the ``/hosts/{id}/tunnel`` WS endpoint.
 
@@ -220,6 +231,9 @@ def create_host_tunnel_router(
         host is asked for accounts after connect only when this resolves true.
     :param sandbox_config: Provider TTLs for renewing authenticated managed
         hosts. Missing providers keep their existing token expiry.
+    :param chrome_profile_setup: The Chrome browser profile setup sent once on
+        connect to hosts advertising ``CAP_CHROME_PROFILE_SETUP``. ``None``
+        sends nothing, so hosts fall back to their own environment.
     :returns: A FastAPI router with the host tunnel endpoint.
     """
     from omnigent.server.auth import local_single_user_enabled
@@ -497,6 +511,15 @@ def create_host_tunnel_router(
             # started learns the host's gateway backing here, so a server
             # restart converges as soon as each host reconnects.
             host_registry.record_gateway_inference(host_id, frame.gateway_inference)
+            if chrome_profile_setup is not None and CAP_CHROME_PROFILE_SETUP in frame.capabilities:
+                # Queued ahead of any launch, so every runner the host spawns gets it.
+                conn.enqueue(
+                    encode_host_frame(
+                        HostChromeProfileSetupSettingsFrame(
+                            profile_setup=chrome_profile_setup.model_dump(mode="json")
+                        )
+                    )
+                )
             stage = "connected"
             conn.diagnostics.settings.update(
                 tunnel_side="server",
@@ -967,6 +990,16 @@ async def _receive_loop(
                 )
             continue
 
+        if isinstance(frame, HostDiskStatusFrame):
+            conn.disk_status = frame
+            conn.disk_checked_at = time.time()
+            if on_host_update is not None:
+                try:
+                    await on_host_update(host_id, conn.owner)
+                except Exception:
+                    _logger.exception("on_host_update callback failed for %s", host_id)
+            continue
+
         if isinstance(frame, HostHarnessReadinessFrame):
             await asyncio.to_thread(
                 host_store.update_harness_readiness,
@@ -1194,6 +1227,35 @@ async def _receive_loop(
                         "error": frame.error,
                     }
                 )
+            continue
+
+        if isinstance(
+            frame,
+            HostChromeProfileSetupResultFrame
+            | HostChromeProfileSetupCancelResultFrame
+            | HostChromeProfileSetupStatusResultFrame
+            | HostChromeProfileResetResultFrame,
+        ):
+            if isinstance(frame, HostChromeProfileSetupResultFrame):
+                pending = conn.pending_chrome_profile_setup_starts
+            elif isinstance(frame, HostChromeProfileSetupCancelResultFrame):
+                pending = conn.pending_chrome_profile_setup_cancels
+            elif isinstance(frame, HostChromeProfileSetupStatusResultFrame):
+                pending = conn.pending_chrome_profile_setup_statuses
+            else:
+                pending = conn.pending_chrome_profile_resets
+            chrome_future = pending.pop(frame.request_id, None)
+            if chrome_future is not None and not chrome_future.done():
+                chrome_future.set_result(dataclasses.asdict(frame))
+            continue
+
+        if isinstance(frame, HostChromeProfileSetupCompletedFrame):
+            # The host's state file is the record; runners show it in the tab.
+            _logger.info(
+                "Chrome browser setup on host %s %s",
+                host_id,
+                "finished" if frame.success else f"ended: {frame.reason}",
+            )
             continue
 
         if isinstance(frame, HostHarnessLoginCancelResultFrame):

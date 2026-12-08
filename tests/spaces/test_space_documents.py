@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 import omnigent.stores.space_store.local as local_module
-from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits
+from omnigent.spaces.documents import ImmutableDocumentStore, StoreLimits, WriteOutcome
 from omnigent.stores.space_store import (
     CapacityExceeded,
     Conflict,
@@ -202,6 +202,55 @@ def test_a_recreated_record_keeps_its_history_and_refuses_stale_versions(env: En
         env.docs.create("cards", "c1", {"n": 1}, "op-1", ACTOR)
     assert error.value.reason == "already_exists"
     assert env.docs.verify_record("cards", "c1").generation == 2  # type: ignore[union-attr]
+
+
+def test_a_write_to_a_missing_record_is_not_found_whatever_token_it_sent(env: Env) -> None:
+    other = env.docs.create("cards", "c1", {"n": 1}, "op-1", ACTOR)
+    # The token is a real version, of another record, then one that is not a version at all.
+    with pytest.raises(NotFound):
+        env.docs.delete("cards", "ghost", other.version, "op-ghost", ACTOR)
+    with pytest.raises(NotFound):
+        env.docs.replace("cards", "ghost", {"n": 2}, "not-a-token", "op-ghost-2", ACTOR)
+    with pytest.raises(NotFound):
+        env.docs.delete("cards", "ghost", "not-a-token", "op-ghost-3", ACTOR)
+    # The constraint check asks the same question without writing.
+    with pytest.raises(NotFound):
+        env.docs.answer("replace", "cards", "ghost", {"n": 2}, "not-a-token", "op-ghost-4", ACTOR)
+
+
+def test_a_deleted_record_refuses_a_bad_token_but_still_answers_a_retried_delete(env: Env) -> None:
+    created = env.docs.create("cards", "c1", {"n": 1}, "op-1", ACTOR)
+    other = env.docs.create("cards", "c2", {"n": 1}, "op-2", ACTOR)
+    removed = env.docs.delete("cards", "c1", created.version, "op-del", ACTOR)
+    # The tombstone is retained, so the record is still known to the store.
+    with pytest.raises(NotFound):
+        env.docs.replace("cards", "c1", {"n": 2}, "not-a-token", "op-late", ACTOR)
+    with pytest.raises(NotFound):
+        env.docs.delete("cards", "c1", other.version, "op-late-2", ACTOR)
+    # A retry with the valid token gets the first delete's receipt.
+    assert env.docs.delete("cards", "c1", created.version, "op-del", ACTOR) == removed
+    # Answering the same delete again, with its valid token, gives the original receipt.
+    assert (
+        env.docs.answer("delete", "cards", "c1", None, created.version, "op-del", ACTOR) == removed
+    )
+    with pytest.raises(NotFound):
+        env.docs.answer("replace", "cards", "c1", {"n": 2}, "not-a-token", "op-late-3", ACTOR)
+    with pytest.raises(NotFound):
+        env.docs.answer("delete", "cards", "c1", None, other.version, "op-late-4", ACTOR)
+
+
+def test_a_malformed_version_token_says_where_to_read_one(env: Env) -> None:
+    env.docs.create("cards", "c1", {"n": 1}, "op-1", ACTOR)
+    with pytest.raises(InvalidInput, match="pass the version field the record was read with"):
+        env.docs.replace("cards", "c1", {"n": 2}, "not-a-token", "op-2", ACTOR)
+
+
+def test_a_version_of_another_record_says_to_use_this_records_version(env: Env) -> None:
+    env.docs.create("cards", "c1", {"n": 1}, "op-1", ACTOR)
+    other = env.docs.create("cards", "c2", {"n": 1}, "op-2", ACTOR)
+    with pytest.raises(InvalidInput, match="version of another record") as refused:
+        env.docs.delete("cards", "c1", other.version, "op-3", ACTOR)
+    assert "this record's own version" in str(refused.value)
 
 
 def test_an_operation_id_used_a_few_revisions_ago_is_reuse_even_at_the_current_version(
@@ -900,10 +949,12 @@ def test_reclaiming_capacity_looks_at_a_bounded_number_of_records(tmp_path: Path
     )
     files, docs, clock = _counting(tmp_path, limits)
     created = 0
-    with pytest.raises(CapacityExceeded):
+    with pytest.raises(CapacityExceeded) as refused:
         while True:
             docs.create("cards", f"c{created:03d}", {"n": created}, f"create-{created}", ACTOR)
             created += 1
+    # A create can be refused before the limit, so the message must not name it.
+    assert str(refused.value) == "collection has no free slot for this record"
     for n in range(created):
         record = docs.get("cards", f"c{n:03d}")
         assert record is not None
@@ -918,3 +969,25 @@ def test_reclaiming_capacity_looks_at_a_bounded_number_of_records(tmp_path: Path
     # Ten candidates looked at, two removed (each probing at most 64 slots for its claim),
     # and the new slot claimed: a fixed budget, whatever the collection holds.
     assert files.examined <= 10 * 6 + 2 * 90 + 70
+
+
+def test_only_the_write_that_lands_reports_it(env: Env, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Two writers that both read the record as absent: the create-only write of one lands,
+    # and the other is answered from it. Only the writer that landed reports it.
+    landed, lost = WriteOutcome(), WriteOutcome()
+    first = env.docs.create("cards", "c1", {"n": 1}, "op-1", ACTOR, outcome=landed)
+    real_load_head = env.docs._load_head
+    stale_reads = []
+
+    def absent_once(ref):
+        # The loser's first read predates the winning write; later reads see the record.
+        if not stale_reads:
+            stale_reads.append(ref)
+            return None
+        return real_load_head(ref)
+
+    monkeypatch.setattr(env.docs, "_load_head", absent_once)
+    replayed = env.docs.create("cards", "c1", {"n": 1}, "op-1", ACTOR, outcome=lost)
+
+    assert replayed.version == first.version
+    assert (landed.created, lost.created) == (True, False)

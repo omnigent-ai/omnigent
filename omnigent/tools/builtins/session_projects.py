@@ -226,7 +226,8 @@ class SysSessionLinkPrTool(Tool):
             "since the link runs as its host's GitHub account. "
             "Its host or runner must be online and able to read the PR. "
             "Requires scripted sessions enabled on the server and a private or "
-            "read-only-shared calling session. This updates the association only."
+            "read-only-shared calling session. This updates the association only, and "
+            "answers with the PR's title and state and how many PRs the session links."
         )
 
     def get_schema(self) -> dict[str, Any]:

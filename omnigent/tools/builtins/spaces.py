@@ -93,6 +93,7 @@ SysSpaceCreateTool = _space_tool(
     {
         "name": {"type": "string", "minLength": 1, "maxLength": 120},
         "session_id": {"type": ["string", "null"]},
+        "as_template": {"type": "boolean"},
     },
     ["name"],
 )

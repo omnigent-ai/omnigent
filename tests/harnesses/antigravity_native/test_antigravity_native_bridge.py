@@ -2150,10 +2150,40 @@ def test_seed_isolated_agy_home_leaves_malformed_settings_untouched(
     assert iso_settings.read_text(encoding="utf-8") == raw_content
 
 
+@pytest.mark.parametrize(
+    "real_state",
+    [
+        pytest.param(
+            {
+                "consumerOnboardingComplete": True,
+                "enterpriseOnboardingComplete": True,
+                "onboardingComplete": True,
+                "previousAuthMethod": "gcp",
+            },
+            id="enterprise",
+        ),
+        *(
+            pytest.param(
+                {
+                    "consumerOnboardingComplete": False,
+                    "enterpriseOnboardingComplete": False,
+                    "onboardingComplete": False,
+                    completed_flag: True,
+                },
+                id=f"only-{completed_flag}",
+            )
+            for completed_flag in (
+                "consumerOnboardingComplete",
+                "enterpriseOnboardingComplete",
+                "onboardingComplete",
+            )
+        ),
+    ],
+)
 def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, real_state: dict[str, object]
 ) -> None:
-    """The user's real onboarding marker is copied over the synthetic default.
+    """A real marker with any completed flow is copied byte for byte over the synthetic default.
 
     The real marker carries auth-flow state the synthetic one lacks
     (``enterpriseOnboardingComplete``, ``previousAuthMethod``); without it an
@@ -2163,13 +2193,8 @@ def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
     fake_home = tmp_path / "real-home"
     real_marker = fake_home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
     real_marker.parent.mkdir(parents=True)
-    real_state = {
-        "consumerOnboardingComplete": True,
-        "enterpriseOnboardingComplete": True,
-        "onboardingComplete": True,
-        "previousAuthMethod": "gcp",
-    }
-    real_marker.write_text(json.dumps(real_state), encoding="utf-8")
+    real_content = json.dumps(real_state, indent=4)
+    real_marker.write_text(real_content, encoding="utf-8")
     monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
 
     bridge_dir = tmp_path / "bridge"
@@ -2177,7 +2202,72 @@ def test_seed_isolated_agy_home_prefers_real_onboarding_marker(
     seed_isolated_agy_home(bridge_dir)
 
     iso_marker = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "cache" / "onboarding.json"
-    assert json.loads(iso_marker.read_text(encoding="utf-8")) == real_state
+    assert iso_marker.read_bytes() == real_content.encode()
+
+
+@pytest.mark.parametrize(
+    ("real_content", "preserved", "readable"),
+    [
+        pytest.param(
+            json.dumps(
+                {
+                    "consumerOnboardingComplete": False,
+                    "enterpriseOnboardingComplete": False,
+                    "onboardingComplete": False,
+                    "previousAuthMethod": "api_key",
+                }
+            ),
+            {"previousAuthMethod": "api_key"},
+            True,
+            id="all-flags-false",
+        ),
+        pytest.param("{}", {}, True, id="empty-object"),
+        pytest.param("[]", {}, True, id="non-object"),
+        pytest.param("[" * 10_000, {}, True, id="excessive-nesting"),
+        pytest.param("{not json", {}, True, id="corrupt"),
+        pytest.param(
+            json.dumps({"onboardingComplete": True, "previousAuthMethod": "gcp"}),
+            {},
+            False,
+            id="unreadable",
+        ),
+    ],
+)
+def test_seed_isolated_agy_home_completes_unfinished_real_onboarding_marker(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    real_content: str,
+    preserved: dict[str, object],
+    readable: bool,
+) -> None:
+    """A real marker without a completed flow cannot reopen the first-run wizard."""
+    fake_home = tmp_path / "real-home"
+    real_marker = fake_home / ".gemini" / "antigravity-cli" / "cache" / "onboarding.json"
+    real_marker.parent.mkdir(parents=True)
+    real_marker.write_text(real_content, encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+    if not readable:
+        read_bytes = Path.read_bytes
+
+        def unreadable(path: Path) -> bytes:
+            if path == real_marker:
+                raise PermissionError("marker unreadable")
+            return read_bytes(path)
+
+        monkeypatch.setattr(Path, "read_bytes", unreadable)
+
+    bridge_dir = tmp_path / "bridge"
+    bridge_dir.mkdir()
+    seed_isolated_agy_home(bridge_dir)
+
+    iso_marker = agy_gemini_dir(bridge_dir) / "antigravity-cli" / "cache" / "onboarding.json"
+    assert json.loads(iso_marker.read_text(encoding="utf-8")) == {
+        **preserved,
+        "consumerOnboardingComplete": True,
+        "enterpriseOnboardingComplete": True,
+        "onboardingComplete": True,
+    }
+    assert real_marker.read_text(encoding="utf-8") == real_content
 
 
 def test_seed_isolated_agy_home_tolerates_absent_real_settings_json(
@@ -2599,6 +2689,59 @@ def test_seed_isolated_agy_home_exposes_user_skill_dirs(
     assert (iso_shared / "later").is_dir()
 
 
+@pytest.mark.parametrize("symlink_source", [False, True])
+def test_seed_isolated_agy_home_exposes_config_skills(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, symlink_source: bool
+) -> None:
+    fake_home = tmp_path / "real-home"
+    config = fake_home / ".gemini" / "config"
+    source = config / "skills"
+    target = tmp_path / "skill-store" if symlink_source else source
+    target.mkdir(parents=True)
+    if symlink_source:
+        config.mkdir(parents=True)
+        source.symlink_to(target, target_is_directory=True)
+    (config / "unrelated.json").write_text("{}", encoding="utf-8")
+    skill = target / "config-skill" / "SKILL.md"
+    skill.parent.mkdir()
+    skill.write_text("# config", encoding="utf-8")
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+    bridge_dir = tmp_path / "bridge"
+
+    seed_isolated_agy_home(bridge_dir)
+    seed_isolated_agy_home(bridge_dir)
+
+    isolated_config = agy_gemini_dir(bridge_dir) / "config"
+    isolated_skills = isolated_config / "skills"
+    assert isolated_skills.is_symlink()
+    assert isolated_skills.readlink() == target.resolve()
+    assert (isolated_skills / skill.parent.name / skill.name).read_text(
+        encoding="utf-8"
+    ) == "# config"
+    assert not isolated_config.is_symlink()
+    assert not (isolated_config / "unrelated.json").exists()
+    assert sorted(path.name for path in config.iterdir()) == ["skills", "unrelated.json"]
+    assert sorted(path.name for path in target.iterdir()) == ["config-skill"]
+
+
+def test_seed_isolated_agy_home_preserves_existing_config_skills_dir(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    fake_home = tmp_path / "real-home"
+    (fake_home / ".gemini" / "config" / "skills").mkdir(parents=True)
+    monkeypatch.setattr(Path, "home", classmethod(lambda _cls: fake_home))
+    bridge_dir = tmp_path / "bridge"
+    isolated_skills = agy_gemini_dir(bridge_dir) / "config" / "skills"
+    isolated_skills.mkdir(parents=True)
+    existing = isolated_skills / "existing"
+    existing.mkdir()
+
+    seed_isolated_agy_home(bridge_dir)
+
+    assert not isolated_skills.is_symlink()
+    assert existing.is_dir()
+
+
 def test_seed_isolated_agy_home_skill_dir_seed_is_idempotent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2633,6 +2776,7 @@ def test_seed_isolated_agy_home_tolerates_absent_skill_dirs(
     iso_gemini = agy_gemini_dir(bridge_dir)
     assert not (iso_gemini / "skills").exists()
     assert not (iso_gemini / "antigravity-cli" / "skills").exists()
+    assert not (iso_gemini / "config" / "skills").exists()
     # agy owns ``antigravity-cli`` itself; seeding must not have clobbered it.
     assert (iso_gemini / "antigravity-cli" / "cache" / "onboarding.json").is_file()
 

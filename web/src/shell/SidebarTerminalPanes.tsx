@@ -393,6 +393,7 @@ export function SidebarTerminalPanes({
               terminal={terminal}
               readOnly={readOnly}
               active={takesFocus}
+              shown={shown && visible}
               focusOnConnect={() =>
                 takesFocus &&
                 (paneKey === autoFocusKey

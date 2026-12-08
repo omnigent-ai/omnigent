@@ -91,7 +91,7 @@ export interface FilesTreeProps {
   reveal: FilesTreeReveal | null;
   /** The viewed file, relative to the browsed folder; the tree opens down to it once per file. */
   activeFile?: string | null;
-  /** Reveal Active File: opens down to the viewed file again and brings it into view. */
+  /** Reveal active file: opens down to the viewed file again and brings it into view. */
   activeReveal?: FilesTreeActiveReveal | null;
   /** The tree took up `activeReveal`, so the request can be let go. */
   onActiveRevealHandled?: (key: number) => void;
@@ -659,7 +659,7 @@ function useRevealFolder(
  * Expands the folders above `file` one listing at a time, then selects its row and
  * brings it into view without moving focus. Each tree does this once per viewed file:
  * the same file again, after a refresh or a remount, leaves the reader's folders as
- * they are, unless a Reveal Active File `request` asks for it again. A folder collapsed
+ * they are, unless a Reveal active file `request` asks for it again. A folder collapsed
  * while a deeper listing loads ends the reveal, so it stays shut, across a remount too.
  */
 function useRevealActiveFile({
@@ -686,7 +686,7 @@ function useRevealActiveFile({
   containerRef: React.RefObject<HTMLDivElement | null>;
 }) {
   // `seenOpen`: the folders above the file this reveal has seen open, by it or already.
-  // `asked`: a Reveal Active File request, which carries on though its file has closed.
+  // `asked`: a Reveal active file request, which carries on though its file has closed.
   const pending = useRef<{ file: string; seenOpen: Set<string>; asked: boolean } | null>(null);
   const handledRequest = useRef<number | null>(null);
   const latestHandled = useRef(onRequestHandled);

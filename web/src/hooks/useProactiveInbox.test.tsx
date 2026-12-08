@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { act, cleanup, renderHook, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, renderHook, waitFor } from "@testing-library/react";
 import type { ReactNode } from "react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -103,7 +103,48 @@ it("stays off when the server does not offer suggestions to this caller", () => 
   const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
 
   expect(result.current.items).toEqual([]);
+  fireEvent.focus(window);
   expect(listSuggestions).not.toHaveBeenCalled();
+});
+
+it("refreshes on window focus even when the cached list is fresh", async () => {
+  client.setDefaultOptions({ queries: { refetchOnWindowFocus: false, retry: false } });
+  const { result } = renderHook(
+    () => ({ sidebar: useProactiveInbox(true), page: useProactiveInbox(true) }),
+    { wrapper },
+  );
+  await waitFor(() => expect(result.current.sidebar.unreadCount).toBe(1));
+  expect(listSuggestions).toHaveBeenCalledTimes(1);
+
+  vi.mocked(listSuggestions).mockResolvedValue(page([item, { ...item, id: "new" }], 2));
+  fireEvent.focus(window);
+
+  await waitFor(() => expect(result.current.sidebar.unreadCount).toBe(2));
+  expect(result.current.page.unreadCount).toBe(2);
+  expect(listSuggestions).toHaveBeenCalledTimes(2);
+});
+
+it("polls every 60 seconds, but not while hidden", async () => {
+  vi.useFakeTimers();
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("visible");
+  try {
+    const { result } = renderHook(() => useProactiveInbox(true), { wrapper });
+    await act(async () => vi.advanceTimersByTimeAsync(0));
+    expect(result.current.unreadCount).toBe(1);
+    expect(listSuggestions).toHaveBeenCalledTimes(1);
+
+    await act(async () => vi.advanceTimersByTimeAsync(59_999));
+    expect(listSuggestions).toHaveBeenCalledTimes(1);
+    await act(async () => vi.advanceTimersByTimeAsync(1));
+    expect(listSuggestions).toHaveBeenCalledTimes(2);
+
+    visibility.mockReturnValue("hidden");
+    await act(async () => vi.advanceTimersByTimeAsync(60_000));
+    expect(listSuggestions).toHaveBeenCalledTimes(2);
+  } finally {
+    visibility.mockRestore();
+    vi.useRealTimers();
+  }
 });
 
 it("does not let a poll that lands mid-update restore the old state", async () => {

@@ -39,6 +39,8 @@ from omnigent.session_import import (
 )
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
+    ROLE_APPROVAL_REQUIRED_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     ConversationUpdateResult,
 )
@@ -51,6 +53,7 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests._helpers.statements import recorded_statements
 
 _SEARCHER = "searcher@example.com"
 
@@ -3754,6 +3757,83 @@ def test_list_child_conversation_ids_by_parent_groups_direct_subagents(
     ]
 
 
+def test_project_conversation_id_pages_keep_scope_and_resume_removed_members(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    from omnigent.db.db_models import workspace_scope
+
+    project = uuid.uuid4().hex
+    root = conversation_store.create_conversation(project_id=project)
+    child = conversation_store.create_conversation(
+        project_id=project, kind="sub_agent", parent_conversation_id=root.id
+    )
+    side = conversation_store.create_conversation(
+        project_id=project,
+        kind="sub_agent",
+        parent_conversation_id=root.id,
+        side_chat_parent_id=root.id,
+    )
+    conversation_store.update_conversation(child.id, archived=True)
+    conversation_store.create_conversation(project_id=uuid.uuid4().hex)
+    with workspace_scope(424242):
+        foreign = conversation_store.create_conversation(project_id=project)
+    expected = sorted([root.id, child.id, side.id])
+    queries = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        queries.append((statement, parameters))
+
+    event.listen(conversation_store._engine, "before_cursor_execute", capture)
+    try:
+        for limit in (0, -1):
+            with pytest.raises(ValueError, match="limit must be positive"):
+                conversation_store.list_project_conversation_ids_page(project, limit=limit)
+        assert queries == []
+        assert (
+            conversation_store.list_project_conversation_ids_page(project, limit=1) == expected[:1]
+        )
+        assert (
+            conversation_store.list_project_conversation_ids_page(
+                project, after=expected[0], include_after=True, limit=1
+            )
+            == expected[:1]
+        )
+        assert (
+            conversation_store.list_project_conversation_ids_page(
+                project, after=expected[0], limit=2
+            )
+            == expected[1:]
+        )
+    finally:
+        event.remove(conversation_store._engine, "before_cursor_execute", capture)
+    queries = [
+        (sql, params) for sql, params in queries if sql.lstrip().upper().startswith("SELECT")
+    ]
+    assert len(queries) == 3
+    assert all("conversation_metadata" in sql and "LIMIT" in sql for sql, _ in queries)
+    if conversation_store._engine.dialect.name == "sqlite":
+        with conversation_store._engine.connect() as connection:
+            plans = [
+                str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + sql, parameters).all())
+                for sql, parameters in queries
+            ]
+        for plan in plans:
+            assert "SEARCH" in plan and "ix_conversation_metadata_project_id" in plan, plan
+            assert "TEMP B-TREE" not in plan, plan
+            assert "workspace_id=? AND project_id=?" in plan, plan
+        for plan in plans[1:]:
+            assert "id>?" in "".join(plan.split()), plan
+    assert conversation_store.set_conversation_project(expected[0], None)
+    assert (
+        conversation_store.list_project_conversation_ids_page(
+            project, after=expected[0], include_after=True, limit=2
+        )
+        == expected[1:]
+    )
+    with workspace_scope(424242):
+        assert conversation_store.list_project_conversation_ids_page(project) == [foreign.id]
+
+
 def test_child_conversation_page_uses_parent_index_for_first_and_next_page(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
@@ -3997,7 +4077,7 @@ def test_list_conversations_filter_orders_by_sort_by(
 def test_cascade_delete_removes_descendants(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:
-    """Deleting a parent recursively removes children + grandchildren (FK CASCADE)."""
+    """Deleting a parent removes children + grandchildren without a recursive CTE."""
     import asyncio
 
     parent = conversation_store.create_conversation()
@@ -4007,9 +4087,10 @@ def test_cascade_delete_removes_descendants(
     grandchild = conversation_store.create_conversation(
         kind="sub_agent", title="reviewer:nested", parent_conversation_id=child.id
     )
-    # Delete the root — both descendants must vanish via the
-    # ON DELETE CASCADE on parent_conversation_id.
-    asyncio.run(conversation_store.delete_conversation(parent.id))
+    with recorded_statements(engines=[conversation_store._conv_engine]) as statements:
+        asyncio.run(conversation_store.delete_conversation(parent.id))
+    # MySQL 8.4 fails a recursive CTE whose temporary table is created on disk.
+    assert not [statement for statement in statements if "RECURSIVE" in statement.upper()]
     assert conversation_store.get_conversation(parent.id) is None
     assert conversation_store.get_conversation(child.id) is None, (
         "Child not cascaded — FK ondelete=CASCADE missing or migration didn't apply it"
@@ -4353,6 +4434,22 @@ def test_list_conversations_by_runner_id_filters(
     # column rather than returning a superset the caller must re-filter.
     assert [c.id for c in result] == [bound.id]
     assert result[0].runner_id == "runner_token_a"
+    another = conversation_store.create_conversation(runner_id="runner_token_a")
+    ids = sorted([bound.id, another.id])
+    assert [
+        row.id
+        for row in conversation_store.list_conversations_by_runner_id("runner_token_a", limit=1)
+    ] == ids[:1]
+    assert [
+        row.id
+        for row in conversation_store.list_conversations_by_runner_id(
+            "runner_token_a", limit=1, after=ids[0]
+        )
+    ] == ids[1:]
+    assert (
+        conversation_store.list_conversations_by_runner_id("runner_token_a", limit=1, after=ids[1])
+        == []
+    )
 
 
 def test_list_conversations_by_runner_id_hydrates_labels(
@@ -5022,8 +5119,12 @@ def test_create_session_with_agent_terminal_launch_args_defaults_to_none(
     assert fetched.terminal_launch_args is None
 
 
+@pytest.mark.parametrize(
+    "approval_label", [None, PROJECT_IDENTITY_LABEL_KEY, ROLE_APPROVAL_REQUIRED_LABEL_KEY]
+)
 def test_create_session_with_agent_links_parent_and_inherits_root(
     conversation_store: SqlAlchemyConversationStore,
+    approval_label: str | None,
 ) -> None:
     """
     Verify create_session_with_agent with parent_conversation_id creates
@@ -5036,7 +5137,9 @@ def test_create_session_with_agent_links_parent_and_inherits_root(
     matches on ``root_conversation_id``) and runner co-location would
     silently break for bundle-created children.
     """
-    parent = conversation_store.create_conversation(runner_id="runner_swa1")
+    parent = conversation_store.create_conversation(
+        runner_id="runner_swa1", labels={approval_label: "1"} if approval_label else None
+    )
     created = conversation_store.create_session_with_agent(
         agent_id="9d05fc5310e5daf30deff6eaf5ecfbc8",
         agent_name="bundle-child-agent",
@@ -5056,6 +5159,9 @@ def test_create_session_with_agent_links_parent_and_inherits_root(
     # its own one-row tree and tree-scoped tools can't see it.
     assert fetched.root_conversation_id == parent.root_conversation_id
     assert fetched.runner_id == "runner_swa1"
+    assert fetched.labels.get(ROLE_APPROVAL_REQUIRED_LABEL_KEY) == (
+        "1" if approval_label else None
+    )
 
 
 def test_create_session_with_agent_top_level_unchanged(
@@ -9625,6 +9731,12 @@ def test_get_item_returns_the_persisted_item_or_none(
     assert found.data.content == [{"type": "input_text", "text": "hi"}]
     other = conversation_store.create_conversation()
     assert conversation_store.get_item(other.id, stable) is None
+    boundary = conversation_store.transcript_boundary_after_item(conv.id, stable)
+    assert boundary is not None
+    conversation_store.append(conv.id, [item.model_copy(update={"stable_id": None})])
+    assert conversation_store.transcript_boundary_after_item(conv.id, stable) == boundary
+    assert conversation_store.transcript_boundary_after_item(other.id, stable) is None
+    assert conversation_store.transcript_boundary_after_item(conv.id, "ef" * 16) is None
 
 
 def test_append_without_stable_id_still_duplicates(
@@ -10540,7 +10652,7 @@ async def test_sibling_family_lifecycle(tmp_path, split_database, user_id, monke
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("cleanup_failed", [False, True])
-async def test_family_limit_counts_archived_members_and_cleans_up_rejected_creation(
+async def test_live_family_limit_cleans_up_rejected_creation(
     conversation_store, monkeypatch, cleanup_failed, caplog
 ):
     from omnigent.errors import OmnigentError
@@ -10552,7 +10664,6 @@ async def test_family_limit_counts_archived_members_and_cleans_up_rejected_creat
     for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
         member = store.create_conversation()
         store.add_new_sibling(source.id, member.id, user_id="alice")
-        store.update_conversation(member.id, archived=True)
     retained = {member.id for member in store.get_session_family(source.id)}
     assert len(retained) == MAX_SESSION_FAMILY_MEMBERS
     rejected = store.create_conversation()
@@ -10563,7 +10674,7 @@ async def test_family_limit_counts_archived_members_and_cleans_up_rejected_creat
             raise RuntimeError("cleanup database unavailable")
 
         monkeypatch.setattr(store, "delete_conversation", fail_cleanup)
-    with pytest.raises(OmnigentError, match=f"up to {MAX_SESSION_FAMILY_MEMBERS}"):
+    with pytest.raises(OmnigentError, match="Archive finished sessions"):
         await complete_sibling_creation(store, source.id, rejected.id, user_id="alice")
     if cleanup_failed:
         assert "Failed to discard rejected sibling" in caplog.text
@@ -10573,11 +10684,61 @@ async def test_family_limit_counts_archived_members_and_cleans_up_rejected_creat
     assert {member.id for member in store.get_session_family(source.id)} == retained
 
 
+@pytest.mark.parametrize("collision", [False, True], ids=["key-member", "fresh-key"])
+def test_full_family_protects_its_key_member_and_source(conversation_store, collision):
+    # A fresh family key does not identify its starter, so archive order must decide.
+    from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
+        MAX_SESSION_FAMILY_MEMBERS,
+    )
+
+    store = conversation_store
+    root = store.create_conversation()
+    if collision:
+        old_peer = store.create_conversation()
+        store.add_new_sibling(root.id, old_peer.id, user_id="alice")
+        store.set_session_nest(root.id, None, user_id="alice")
+    workers = []
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+        worker = store.create_conversation()
+        store.add_new_sibling(root.id, worker.id, user_id="alice")
+        workers.append(worker.id)
+    live_source, archived_worker = workers[:2]
+    for session_id, stamp in ((root.id, "100"), (archived_worker, "200")):
+        store.update_conversation(session_id, archived=True)
+        store.set_labels(session_id, {ARCHIVED_AT_LABEL_KEY: stamp})
+
+    admitted = store.create_conversation()
+    store.add_new_sibling(live_source, admitted.id, user_id="alice")
+
+    members = {member.id for member in store.get_session_family(live_source)}
+    assert len(members) == MAX_SESSION_FAMILY_MEMBERS
+    assert live_source in members and admitted.id in members
+    if collision:
+        family_key = store.get_conversation(live_source).family_id
+        assert family_key != root.id
+        assert root.id not in members and archived_worker in members
+        assert store.get_conversation(root.id).family_id is None
+        next_member = store.create_conversation()
+        store.add_new_sibling(live_source, next_member.id, user_id="alice")
+        members = {member.id for member in store.get_session_family(live_source)}
+        assert live_source in members and next_member.id in members
+        assert len(members) == MAX_SESSION_FAMILY_MEMBERS
+    else:
+        assert root.id in members
+    assert archived_worker not in members
+    assert store.get_conversation(root.id).archived
+    departed = store.get_conversation(archived_worker)
+    assert departed.archived and departed.family_id is None
+
+
 @pytest.mark.parametrize(
-    "split_database,retry_from_member", [(False, False), (True, False), (True, True)]
+    "split_database,retry_from_member,failure_boundary",
+    [(False, False, None), (True, False, None), (True, True, None)]
+    + [(True, False, boundary) for boundary in ("pin-clear", "membership", "labels", "marker")],
 )
 def test_failed_family_membership_preserves_source_pin(
-    tmp_path, monkeypatch, split_database, retry_from_member
+    tmp_path, monkeypatch, split_database, retry_from_member, failure_boundary
 ):
     import asyncio
 
@@ -10595,6 +10756,85 @@ def test_failed_family_membership_preserves_source_pin(
     source = store.create_conversation()
     target = store.create_conversation()
     store.set_labels(source.id, {pinned_label_key("alice"): "123"})
+    if failure_boundary is not None:
+        # Faults at real commit boundaries must never strand a detached worker's actor pin.
+        from sqlalchemy import select
+
+        from omnigent.db import current_query_name
+        from omnigent.db.db_models import SqlConversationLabel, current_workspace_id
+        from omnigent.stores.conversation_store import MAX_SESSION_FAMILY_MEMBERS
+
+        workers = []
+        for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+            worker = store.create_conversation()
+            store.add_new_sibling(source.id, worker.id, user_id="alice")
+            workers.append(worker.id)
+        archived_id = workers[-1]
+        store.update_conversation(archived_id, archived=True)
+        key = family_pinned_label_key("alice")
+        pin_before_metadata = []
+        ap_commits = 0
+        failed = False
+
+        def fail_commit(connection):
+            nonlocal ap_commits, failed
+            if failed:
+                return
+            name = current_query_name() or ""
+            boundary = None
+            if connection.engine is store._conv_engine and name.endswith(
+                ".accept_sandbox_profile"
+            ):
+                ap_commits += 1
+                boundary = "pin-clear" if ap_commits == 1 else "labels"
+                if ap_commits == 1:
+                    pin_before_metadata.append(
+                        connection.scalar(
+                            select(SqlConversationLabel.value).where(
+                                SqlConversationLabel.workspace_id == current_workspace_id(),
+                                SqlConversationLabel.conversation_id == archived_id,
+                                SqlConversationLabel.key == key,
+                            )
+                        )
+                    )
+            elif connection.engine is store._engine:
+                if name.endswith(".create_sibling_membership"):
+                    boundary = "membership"
+                elif name.endswith(".copy_sibling_labels"):
+                    boundary = "marker"
+            if boundary == failure_boundary:
+                failed = True
+                raise RuntimeError("injected commit failure")
+
+        for engine in (store._engine, store._conv_engine):
+            event.listen(engine, "commit", fail_commit)
+        try:
+            with pytest.raises(RuntimeError, match="injected commit failure"):
+                asyncio.run(
+                    complete_sibling_creation(store, source.id, target.id, user_id="alice")
+                )
+        finally:
+            for engine in (store._engine, store._conv_engine):
+                event.remove(engine, "commit", fail_commit)
+        assert pin_before_metadata == [None]
+        saved = store.get_conversation(archived_id)
+        assert saved.archived
+        assert saved.family_id == (
+            source.id if failure_boundary in ("pin-clear", "membership") else None
+        )
+        assert (key in saved.labels) == (failure_boundary == "pin-clear")
+        assert store.get_conversation(target.id) is None
+        retry = store.create_conversation()
+        store.add_new_sibling(source.id, retry.id, user_id="alice")
+        saved = store.get_conversation(archived_id)
+        assert saved.family_id is None and key not in saved.labels
+        assert store.get_conversation(retry.id).family_id == source.id
+        store.update_conversation(archived_id, archived=False)
+        assert archived_id not in {
+            row.id for row in store.list_conversations(pinned=True, pinned_owner="alice").data
+        }
+        return
+
     original = store._session_immediate
 
     @contextmanager

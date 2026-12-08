@@ -61,6 +61,7 @@ import {
 import { resolveModalHost, sessionRoutingHostId } from "@/lib/sessionHost";
 import { sessionVisibility } from "@/lib/sessionVisibility";
 import { type SessionUpdatesFrame, sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { noteStreamPendingState } from "@/lib/pendingStateLedger";
 import { isTempConvId } from "@/lib/tempConversationId";
 
 // Coalesce bursts of watch-set recomputes into one push. 250 ms is short
@@ -451,24 +452,9 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
     pushWatched();
   }, [pushWatched, activeId, sidebarIds]);
 
-  // Freeze the fallback slice key (the modal host over all seen sessions) once
-  // the session list first loads, then start the updates socket — which keys
-  // its `?omnigent_slice_key=` off that frozen value. Gating start() on the
-  // latch (rather than starting eagerly) matters ONLY for this WS: it's a
-  // persistent connection, so starting pre-latch (empty map → no key) and then
-  // re-keying would force a reconnect. Ordinary `authenticatedFetch` fallback
-  // routes (e.g. /v1/hosts) don't gate — they just read the frozen value and a
-  // pre-latch miss self-corrects on their next refetch.
-  //
-  // Latch on the first SUCCESSFUL conversations query, not merely a settled one:
-  // the queryFn seeds `_sessionHosts` from every row before it resolves, so a
-  // success means the map already reflects this user's hosts (an empty map is
-  // then a genuinely zero-session user → null fallback, gate still releases). An
-  // error settle is NOT latched — freezing a null key there would pin the page
-  // even after a retry loads real hosts; react-query retries the list, and the
-  // socket starts on that first success (nothing to stream before the list loads
-  // anyway). The session list itself is NOT gated on the modal (it populates the
-  // map the modal reads; gating it on the modal would deadlock).
+  // Start on identity alone so a slow or failing list cannot delay pushes. The
+  // first successful own list latches the modal host; routing refreshes only if
+  // its key changes. An error settle must not latch (it would pin a null key).
   useEffect(() => {
     if (!identityReady) return;
     let cacheUnsub: (() => void) | null = null;
@@ -500,12 +486,15 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
         );
       });
       resolveModalHost(ownHostIds.filter((id): id is string => id !== null));
-      sessionUpdatesSocket.start();
+      sessionUpdatesSocket.refreshRouting();
       return true;
     };
-    // Already succeeded (cache warm from a prior mount)? Start immediately.
-    // Otherwise wait for the first success, then start once and unsubscribe.
-    if (!tryResolveAndStart()) {
+    // Already succeeded (cache warm from a prior mount)? Latch immediately.
+    // Otherwise wait for the first success, then latch once and unsubscribe.
+    const latched = tryResolveAndStart();
+    // After the latch attempt, so a warm cache opens the socket on the final key.
+    sessionUpdatesSocket.start();
+    if (!latched) {
       cacheUnsub = queryClient.getQueryCache().subscribe(() => {
         if (tryResolveAndStart()) cacheUnsub?.();
       });
@@ -623,6 +612,7 @@ export function SessionUpdatesProvider({ children }: { children: ReactNode }) {
           return;
         case "snapshot":
         case "changed": {
+          noteStreamPendingState(frame.items);
           syncCommentsFingerprints(frame.items);
           if (frame.type === "snapshot") {
             // A snapshot restates the full watch-set, so fingerprints for

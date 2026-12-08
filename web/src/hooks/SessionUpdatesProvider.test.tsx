@@ -34,12 +34,14 @@ import { childSessionsQueryKey } from "@/hooks/useChildSessions";
 // inert. subscribe/subscribeStatus return no-op unsubscribers.
 const setWatched = vi.fn();
 const start = vi.fn();
+const refreshRouting = vi.fn();
 const subscribe = vi.fn((_fn: () => void) => () => {});
 const subscribeStatus = vi.fn((_fn: () => void) => () => {});
 vi.mock("@/lib/sessionUpdatesSocket", () => ({
   sessionUpdatesSocket: {
     start: (...args: unknown[]) => start(...args),
     stop: vi.fn(),
+    refreshRouting: () => refreshRouting(),
     setWatched: (...args: unknown[]) => setWatched(...args),
     subscribe: (fn: () => void) => subscribe(fn),
     subscribeStatus: (fn: () => void) => subscribeStatus(fn),
@@ -175,6 +177,7 @@ function lastWatched(): string[] {
 beforeEach(() => {
   setWatched.mockClear();
   start.mockClear();
+  refreshRouting.mockClear();
   subscribe.mockClear();
   subscribeStatus.mockClear();
 });
@@ -231,7 +234,7 @@ describe("SessionUpdatesProvider watch-set", () => {
     expect(start).toHaveBeenCalledOnce();
   });
 
-  it("starts session updates from the user's own list, not an empty shared list", () => {
+  it("starts session updates without a session list, then re-keys once the user's own list loads", () => {
     const client = new QueryClient();
     client.setQueryData(["conversations", "", false, null, "shared"], {
       pages: [{ data: [], first_id: null, last_id: null, has_more: false }],
@@ -246,7 +249,9 @@ describe("SessionUpdatesProvider watch-set", () => {
         </MemoryRouter>
       </QueryClientProvider>,
     );
-    expect(start).not.toHaveBeenCalled();
+    // No own list yet (an empty shared list doesn't count): the socket is up and unlatched.
+    expect(start).toHaveBeenCalledOnce();
+    expect(refreshRouting).not.toHaveBeenCalled();
 
     seedConversations(client, ["conv_a"]);
     rerender(
@@ -259,6 +264,14 @@ describe("SessionUpdatesProvider watch-set", () => {
       </QueryClientProvider>,
     );
     expect(start).toHaveBeenCalledOnce();
+    expect(refreshRouting).toHaveBeenCalledOnce();
+  });
+
+  it("watches the open session from the route while the session list has not loaded", () => {
+    const client = new QueryClient();
+    renderProvider(client, ["/c/conv_open"]);
+    expect(start).toHaveBeenCalledOnce();
+    expect(lastWatched()).toEqual(["conv_open"]);
   });
 
   it("waits for sidebar identity before starting session updates", () => {

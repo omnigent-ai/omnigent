@@ -347,7 +347,7 @@ export function PullRequestLabels({
     );
   }, [changes, labels]);
   const picker = useSectionPicker(editable && !waiting);
-  // A row's Edit Labels… aimed at this view opens the picker once it can edit.
+  // A row's Edit labels… aimed at this view opens the picker once it can edit.
   useTakenControlRequest(
     prUrl,
     "labels",

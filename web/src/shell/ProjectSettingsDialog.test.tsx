@@ -377,6 +377,18 @@ describe("ProjectSettingsDialog", () => {
     );
   });
 
+  it("shows the default agent's harness icon in the closed picker", async () => {
+    availableAgentsMock.mockReturnValue({ data: [pickerAgent(), claudeAgent()] });
+    getProjectMock.mockResolvedValue({
+      id: "p_1",
+      name: "Work",
+      config: { agent_id: "ag_claude" },
+    });
+    renderDialog();
+    const icon = await screen.findByTestId("project-settings-agent-icon");
+    expect(icon.querySelector('[data-harness-icon="claude"]')).not.toBeNull();
+  });
+
   it("round-trips a stored model default on save", async () => {
     availableAgentsMock.mockReturnValue({ data: [claudeAgent()] });
     getProjectMock.mockResolvedValue({

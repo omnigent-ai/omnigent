@@ -2563,7 +2563,9 @@ async def test_create_session_envelope_is_single_flight_and_skips_metadata_callb
     assert resolver_calls == 1
     assert len(pm.get_client_calls) == 1
     assert resource_registry.client_surface_env(session_id) == {
-        "OMNIGENT_CLIENT_SURFACE": "desktop"
+        "OMNIGENT_CLIENT_SURFACE": "desktop",
+        # This envelope names no provenance, so the launch can't claim interactive.
+        "OMNIGENT_EXECUTION_SOURCE": "unknown",
     }
     # The envelope supplies session metadata, so the only snapshot-style
     # callback is the history read; restart recovery adds one read of the

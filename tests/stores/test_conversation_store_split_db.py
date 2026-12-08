@@ -519,26 +519,108 @@ def test_runner_session_status_pages_do_not_read_conversation_db(
         event.remove(store._conv_engine, "before_cursor_execute", unavailable)
 
 
-def test_intentional_stop_settlement_uses_only_metadata(
-    store: SqlAlchemyConversationStore,
+@pytest.mark.parametrize(
+    ("operation", "disabled_callback"),
+    [
+        ("status", False),
+        ("intentional", False),
+        ("orphan", False),
+        ("archive", False),
+        ("status", True),
+    ],
+)
+def test_factory_off_stop_paths_skip_monitor_cleanup(
+    store: SqlAlchemyConversationStore, operation: str, disabled_callback: bool
 ) -> None:
-    from sqlalchemy import event
+    # Disabled Factory must not add AP work to ordinary core lifecycle writes.
+    from tests._helpers.statements import recorded_statements
 
+    if disabled_callback:
+        store.stuck_tool_call_cleanup_enabled = lambda: False
+    conv = store.create_conversation(runner_id="stopped-runner")
+    store.set_session_live_status(conv.id, "running")
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        if operation == "status":
+            store.set_session_live_status(conv.id, "idle")
+        elif operation == "intentional":
+            assert store.settle_intentionally_stopped_session(conv.id, "stopped-runner")
+        elif operation == "orphan":
+            assert store.settle_orphaned_live_status(conv.id, 2**31)
+        else:
+            store.update_conversation(conv.id, archived=True)
+    if operation == "archive":
+        # Archive owns AP rows; only the additional monitor delete/savepoint is forbidden.
+        assert not any("SAVEPOINT" in sql.upper() for sql in statements)
+        assert not any(
+            sql.lstrip().upper().startswith("DELETE") and "conversation_labels" in sql
+            for sql in statements
+        )
+        assert store.get_conversation(conv.id).archived
+    else:
+        assert statements == []
+        assert store.get_conversation(conv.id).live_status == "idle"
+
+
+@pytest.mark.parametrize("cleanup_fails", [False, True])
+def test_intentional_stop_commits_before_bounded_label_cleanup(
+    store: SqlAlchemyConversationStore, omnigent_db: Path, cleanup_fails: bool
+) -> None:
+    # AP cleanup must neither hold the metadata transaction nor undo a settled stop.
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
+
+    from omnigent.db.enum_codecs import encode_session_live_status
+    from tests._helpers.statements import recorded_statements
+
+    store.stuck_tool_call_cleanup_enabled = lambda: True
     conv = store.create_conversation(runner_id="runner-stopped")
     store.set_session_live_status(conv.id, "running")
-    store.set_labels(conv.id, {"omnigent.last_task_error_code": "preserved"})
+    store.set_labels(
+        conv.id,
+        {
+            "omnigent.stuck": "waiting on cat",
+            "omnigent.stuck.notified": "receipt",
+            "omnigent.last_task_error_code": "preserved",
+        },
+    )
 
-    def unavailable(*_args):
-        pytest.fail("Stop settlement must not read or write the conversation database")
+    def inspect_cleanup(_conn, _cursor, statement, parameters, *_args):
+        if statement.lstrip().upper().startswith(("PRAGMA", "BEGIN")):
+            return
+        assert statement.lstrip().upper().startswith("DELETE FROM conversation_labels".upper())
+        assert "workspace_id" in statement and "conversation_id" in statement
+        assert " IN (" in statement
+        assert len(parameters) == 4
+        assert "omnigent.stuck" in parameters and "omnigent.stuck.notified" in parameters
+        # An independent connection must see idle and be able to write immediately.
+        with sqlite3.connect(str(omnigent_db), timeout=0) as metadata:
+            status = metadata.execute(
+                "SELECT live_status FROM omnigent_conversation_metadata WHERE id = ?",
+                (bytes.fromhex(conv.id),),
+            ).fetchone()[0]
+            assert status == encode_session_live_status("idle")
+            metadata.execute(
+                "UPDATE omnigent_conversation_metadata SET sub_agent_name = 'cleanup-observed' "
+                "WHERE id = ?",
+                (bytes.fromhex(conv.id),),
+            )
+        if cleanup_fails:
+            raise OperationalError(statement, parameters, TimeoutError("AP cleanup timed out"))
 
-    event.listen(store._conv_engine, "before_cursor_execute", unavailable)
-    try:
-        assert store.settle_intentionally_stopped_session(conv.id, "runner-stopped")
-    finally:
-        event.remove(store._conv_engine, "before_cursor_execute", unavailable)
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        event.listen(store._conv_engine, "before_cursor_execute", inspect_cleanup)
+        try:
+            assert store.settle_intentionally_stopped_session(conv.id, "runner-stopped")
+        finally:
+            event.remove(store._conv_engine, "before_cursor_execute", inspect_cleanup)
+    work = [sql for sql in statements if not sql.lstrip().upper().startswith(("PRAGMA", "BEGIN"))]
+    assert len(work) == 1
     after = store.get_conversation(conv.id)
     assert after.live_status == "idle"
+    assert after.sub_agent_name == "cleanup-observed"
     assert after.labels["omnigent.last_task_error_code"] == "preserved"
+    assert ("omnigent.stuck" in after.labels) is cleanup_fails
+    assert ("omnigent.stuck.notified" in after.labels) is cleanup_fails
 
 
 # ── fork_conversation ──────────────────────────────────

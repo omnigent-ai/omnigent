@@ -48,6 +48,10 @@ export async function fetchSkills(
   return { skills: body.skills, warnings };
 }
 
+// Stable empties: callers memoize on these, so a fresh array per render would defeat them.
+const NO_SKILLS: SkillSummary[] = [];
+const NO_WARNINGS: string[] = [];
+
 /** Shared cache key, so other host-scoped readers reuse the composer's catalogs. */
 export function skillsQueryKey(target: SkillsTarget | null) {
   return ["skills", target?.sessionId, target] as const;
@@ -84,8 +88,8 @@ export function useSkills({ target, enabled = true, starting = false }: SkillsOp
         ? "error"
         : "ready";
   return {
-    skills: available ? (query.data?.skills ?? []) : [],
-    skillsWarnings: available ? (query.data?.warnings ?? []) : [],
+    skills: available ? (query.data?.skills ?? NO_SKILLS) : NO_SKILLS,
+    skillsWarnings: available ? (query.data?.warnings ?? NO_WARNINGS) : NO_WARNINGS,
     skillsStatus,
     refetch: query.refetch,
   };

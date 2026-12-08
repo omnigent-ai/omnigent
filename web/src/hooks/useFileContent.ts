@@ -15,6 +15,7 @@ import { readVideoResponse } from "@/lib/videoFetch";
 import { readFileViaWorkspaceApi } from "@/lib/workspaceApi";
 import { isAndroidShell, isIOSShell } from "@/lib/nativeBridge";
 import { isTempConvId } from "@/lib/tempConversationId";
+import { apiErrorFromResponse } from "@/lib/sessionsApi";
 import {
   browseLocationBase,
   browseLocationSegment,
@@ -216,7 +217,7 @@ export async function downloadWorkspaceFile(conversationId: string, path: string
  * `typeImageName` adds an image extension from the fetched type; the link path
  * gets the server's `Content-Disposition` name instead.
  */
-async function downloadApiFile(
+export async function downloadApiFile(
   url: string,
   filename: string,
   typeImageName = false,
@@ -231,7 +232,7 @@ async function downloadApiFile(
     return;
   }
   const res = await authenticatedFetch(url);
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  if (!res.ok) throw await apiErrorFromResponse(res);
   const blob = await res.blob();
   triggerBrowserDownload(blob, typeImageName ? withImageExtension(filename, blob.type) : filename);
 }

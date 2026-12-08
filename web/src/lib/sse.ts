@@ -1178,6 +1178,7 @@ export function parseEvent(rawType: string, data: Record<string, unknown>): Stre
           ? (exitPlanModeRaw as Record<string, unknown>)
           : null,
       fileEdit: fileEditRequestFromWire(p.file_edit),
+      ...(typeof cwd === "string" && cwd ? { cwd } : {}),
       codexCommand:
         phase === "codex_command_approval" && typeof command === "string" && command
           ? {

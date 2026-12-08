@@ -41,6 +41,7 @@ import { terminalTabKey, useDeleteTerminal } from "@/hooks/useTerminals";
 import { useWorkspaceResources } from "@/shell/useWorkspaceResources";
 import { supportsBrowser } from "@/lib/nativeBridge";
 import { isNativeWrapper, nativeCodingAgentForSubagentWrapper } from "@/lib/nativeCodingAgents";
+import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import type { Session } from "@/lib/types";
 import { retrySession } from "@/lib/sessionsApi";
@@ -155,6 +156,7 @@ export function GridSessionPane({
   const unreachable = liveness.kind === "host_offline" || liveness.kind === "local_stranded";
   const permission = useGridPermissionControl(session, permissionLevel, unreachable);
   const wrapper = session?.labels?.["omnigent.wrapper"];
+  const isClaudeNative = wrapper === "claude-code-native-ui";
   const terminalFirst = session?.labels?.["omnigent.ui"] === "terminal";
   const rootSessionId = useRootSessionId(sessionId, session?.parentSessionId);
   const { children: childSessions } = useChildSessions(rootSessionId);
@@ -186,6 +188,9 @@ export function GridSessionPane({
   });
   const setView = useCallback(
     (next: TerminalFirstView) => {
+      if (terminalFirst && isClaudeNative && next !== view) {
+        handOffClaudeDraft(sessionId, next);
+      }
       setViewState(next);
       try {
         sessionStorage.setItem(
@@ -196,7 +201,7 @@ export function GridSessionPane({
         /* The view still works without persistence. */
       }
     },
-    [sessionId],
+    [sessionId, terminalFirst, isClaudeNative, view],
   );
   const showTerminal = terminalFirst && view === "terminal";
   const [terminalOpened, setTerminalOpened] = useState(showTerminal);
@@ -474,7 +479,7 @@ export function GridSessionPane({
   return (
     <TerminalFirstContextProvider
       value={{
-        isClaudeNative: wrapper === "claude-code-native-ui",
+        isClaudeNative,
         isNativeWrapper: isNativeWrapper(wrapper),
         isTerminalFirst: terminalFirst,
         isShellView: false,
@@ -693,6 +698,8 @@ export function GridSessionPane({
                     (state.todos?.length ?? 0) > 0
                   }
                   showBrowserTab={supportsBrowser()}
+                  showChromeBrowser={isFeatureEnabled(serverInfo, "chrome_browser")}
+                  chromeBrowserPending={serverInfo === "loading"}
                   onReveal={onOpenWorkspace}
                   changedCount={changedCount}
                   subagentsWorking={childSessions.filter((child) => child.busy).length}

@@ -225,12 +225,33 @@ export function executionLogTabKey(idOrMain: string): string {
   return `executionLog:${idOrMain}`;
 }
 
-export function parseChildSessionError(value: unknown): ChildSessionError | null {
+function parseChildSessionError(value: unknown): ChildSessionError | null {
   if (!value || typeof value !== "object") return null;
   const record = value as Record<string, unknown>;
   if (typeof record.code !== "string" || typeof record.message !== "string") return null;
   if (!record.code || !record.message) return null;
   return { code: record.code, message: record.message };
+}
+
+/**
+ * The UI's record of one ``child_sessions`` or ``descendants`` row, with absent optional
+ * fields filled in. A ``descendants`` row's tree position is left to the caller.
+ */
+export function childSessionInfoFromWire(row: ChildSessionWire): ChildSessionInfo {
+  return {
+    id: row.id,
+    title: row.title,
+    task_summary: row.task_summary ?? null,
+    tool: row.tool,
+    session_name: row.session_name,
+    labels: row.labels ?? {},
+    current_task_status: row.current_task_status,
+    last_task_error: parseChildSessionError(row.last_task_error),
+    busy: row.busy,
+    last_message_preview: row.last_message_preview ?? null,
+    pending_elicitations_count: row.pending_elicitations_count ?? 0,
+    routed_model: row.routed_model ?? null,
+  };
 }
 
 interface UseChildSessionsResult {
@@ -251,20 +272,7 @@ export async function fetchChildSessions(sessionId: string): Promise<ChildSessio
   // session-scoped requests key by this session's host before their own
   // snapshot loads.
   for (const row of rows) setSessionParent(row.id, sessionId);
-  return rows.map((row) => ({
-    id: row.id,
-    title: row.title,
-    task_summary: row.task_summary ?? null,
-    tool: row.tool,
-    session_name: row.session_name,
-    labels: row.labels ?? {},
-    current_task_status: row.current_task_status,
-    last_task_error: parseChildSessionError(row.last_task_error),
-    busy: row.busy,
-    last_message_preview: row.last_message_preview ?? null,
-    pending_elicitations_count: row.pending_elicitations_count ?? 0,
-    routed_model: row.routed_model ?? null,
-  }));
+  return rows.map(childSessionInfoFromWire);
 }
 
 /**

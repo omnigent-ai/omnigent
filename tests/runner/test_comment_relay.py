@@ -401,6 +401,101 @@ async def _launch_terminal(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("rejected", [False, True])
+@pytest.mark.parametrize("command", ["claude", "/opt/tools/claude-pinned"])
+async def test_cli_caller_settings_reach_terminal_preparation(
+    relay_env: _RelayEnv,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    rejected: bool,
+    command: str,
+) -> None:
+    from omnigent.harnesses.claude_native import main as cli
+    from omnigent.harnesses.claude_native import settings_validation as validation
+    from omnigent.host.harness_startup import env_wrapper_launch
+    from omnigent.inner.terminal import TerminalInstance
+
+    monkeypatch.chdir(tmp_path)
+    validator = AsyncMock()
+    if rejected:
+        validator.side_effect = validation.CallerSettingsError(
+            validation.CallerSettingsErrorReason.INVALID_SETTINGS
+        )
+    monkeypatch.setattr(validation, "validate_caller_settings", validator)
+    instances = []
+    original = _StubResourceRegistry.launch_required_terminal
+
+    async def launch(self, *, prepare_terminal, **kwargs):
+        spec = kwargs["spec"]
+        private = tmp_path / "terminal"
+        private.mkdir(mode=0o700)
+        instance = TerminalInstance(
+            name="claude",
+            session_key="main",
+            command=spec.command,
+            args=list(spec.args),
+            private_dir=private,
+            socket_path=private / "tmux.sock",
+            os_env=Mock(cwd=tmp_path),
+            inherit_env=False,
+            env=spec.env,
+        )
+        instances.append(instance)
+        try:
+            await prepare_terminal(instance)
+        except BaseException:
+            await instance.close()
+            raise
+        return await original(self, **kwargs)
+
+    monkeypatch.setattr(_StubResourceRegistry, "launch_required_terminal", launch)
+    if command != "claude" and not rejected:
+        monkeypatch.setattr(
+            cli,
+            "resolve_claude_launch",
+            lambda selected, args: ("env", ["-S", f"{selected} --verbose", *args]),
+        )
+    body = cli._claude_terminal_request(
+        (
+            "--settings",
+            '{"env":{"CONFIGURED":"preserved"}}',
+            "--settings",
+            '{"env":{"CALLER_VALUE":"preserved"}}',
+        ),
+        command=command,
+        bridge_dir=relay_env.bridge_dir,
+    )
+    response = await relay_env.client.post(
+        f"/v1/sessions/{relay_env.session_id}/resources/terminals",
+        json=body,
+    )
+    assert len(instances) == 1
+    instance = instances[0]
+    assert validator.await_args.kwargs["selected_command"] == command
+    if instance.command == "env":
+        wrapper = env_wrapper_launch(
+            "env", validator.await_args.kwargs["wrapper_prefix"], instance.env
+        )
+        assert wrapper is not None and wrapper.args == []
+    if rejected:
+        assert response.status_code == 412
+        assert "Claude rejected the merged caller settings" in response.json()["error"]["message"]
+        assert not instance.private_dir.exists()
+        assert not (relay_env.bridge_dir / _TOOL_RELAY_FILE).exists()
+    else:
+        assert response.status_code == 200
+        settings_index = max(
+            index for index, value in enumerate(instance.args) if value == "--settings"
+        )
+        output = Path(instance.args[settings_index + 1])
+        assert json.loads(output.read_text())["env"]["CALLER_VALUE"] == "preserved"
+        assert json.loads(output.read_text())["env"]["CONFIGURED"] == "preserved"
+        assert "UserPromptSubmit" in json.loads(output.read_text())["hooks"]
+        await instance.close()
+        assert not output.exists()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("scheduled", [False, True])
 async def test_terminal_launch_with_bridge_inject_advertises_comment_tools(
     relay_env: _RelayEnv,
@@ -1516,6 +1611,11 @@ async def test_native_relay_discovers_session_mcp_tools_through_gateway(
                                 "inputSchema": {"type": "object", "properties": {}},
                             }
                         ]
+                        + (
+                            [{"name": "memory_get", "description": "Proxy memory tool"}]
+                            if transport == "http"
+                            else []
+                        )
                     }
                 }
             )
@@ -1584,6 +1684,33 @@ async def test_native_relay_discovers_session_mcp_tools_through_gateway(
                 await asyncio.wait_for(turn_finished.wait(), timeout=5.0)
                 assert len(harness_client.posted_bodies) == 1
                 assert {"github__get_me", "list_comments"} <= _relay_tool_names(relay_file)
+                if transport == "http":
+                    listed = bridge._handle_mcp_request("tools/list", {}, bridge_dir)["tools"]
+                    memory_tools = [tool for tool in listed if tool["name"] == "memory_get"]
+                    assert len(memory_tools) >= 2
+                    assert any(tool["description"] == "Proxy memory tool" for tool in memory_tools)
+                    assert all("annotations" not in tool for tool in memory_tools)
+                    assert any(
+                        tool["name"] == "memory_list"
+                        and tool.get("annotations") == {"readOnlyHint": True}
+                        for tool in listed
+                    )
+                    relay_info = json.loads(relay_file.read_text())
+                    async with httpx.AsyncClient(
+                        base_url=relay_info["url"],
+                        headers={"Authorization": f"Bearer {relay_info['token']}"},
+                    ) as relay_client:
+                        permission = await relay_client.post(
+                            "/hook/claude/memory-permission",
+                            json={
+                                "hook_event_name": "PreToolUse",
+                                "permission_mode": "dontAsk",
+                                "tool_name": "mcp__omnigent__memory_get",
+                                "mcp_server": {"name": "omnigent", "source": "dynamic"},
+                            },
+                        )
+                        permission.raise_for_status()
+                        assert permission.json() == {}
                 discovery_count = len(requests)
                 assert discovery_count > 1
 
@@ -1839,10 +1966,12 @@ async def test_agent_switch_replaces_relay_in_same_bridge_dir(
     """
     agent_a, agent_b = "ag_terminals", "ag_plain"
     server_client = _SwitchableServerClient(agent_a)
+    plain_spec = _spec_without_terminals()
+    plain_spec.tool_groups.memory = False
     app = _switch_app(
         tmp_path,
         server_client,
-        {agent_a: _spec_with_terminals(), agent_b: _spec_without_terminals()},
+        {agent_a: _spec_with_terminals(), agent_b: plain_spec},
     )
 
     session_id = f"conv_{uuid.uuid4().hex[:12]}"
@@ -1854,16 +1983,41 @@ async def test_agent_switch_replaces_relay_in_same_bridge_dir(
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://runner") as c:
             await _launch_bridged(c, session_id)
-            before = _relay_tool_names(relay_file)
-            # Precondition: agent A's spec gate really did grant the family.
-            assert {n for n in before if n.startswith("sys_terminal_")}, (
-                f"agent A declares terminals but advertised no sys_terminal_*: {before}"
-            )
+            listed = bridge._handle_mcp_request("tools/list", {}, bridge_dir)["tools"]
+            assert {
+                t["name"] for t in listed if t.get("annotations") == {"readOnlyHint": True}
+            } == {"memory_get", "memory_list", "memory_search"}
+            relay_info = json.loads(relay_file.read_text())
+            async with httpx.AsyncClient(
+                base_url=relay_info["url"],
+                headers={"Authorization": f"Bearer {relay_info['token']}"},
+            ) as relay_client:
 
-            server_client.agent_id = agent_b
-            await _reset_state(c, session_id)
-            await _launch_bridged(c, session_id)
+                async def permission() -> dict[str, Any]:
+                    response = await relay_client.post(
+                        "/hook/claude/memory-permission",
+                        json={
+                            "hook_event_name": "PreToolUse",
+                            "permission_mode": "dontAsk",
+                            "tool_name": "mcp__omnigent__memory_write",
+                            "mcp_server": {"name": "omnigent", "source": "dynamic"},
+                        },
+                    )
+                    response.raise_for_status()
+                    return response.json()
 
+                assert (await permission())["hookSpecificOutput"]["permissionDecision"] == "allow"
+                before = _relay_tool_names(relay_file)
+                # Precondition: agent A's spec gate really did grant the family.
+                assert {n for n in before if n.startswith("sys_terminal_")}, (
+                    f"agent A declares terminals but advertised no sys_terminal_*: {before}"
+                )
+
+                server_client.agent_id = agent_b
+                await _reset_state(c, session_id)
+                await _launch_bridged(c, session_id)
+
+                assert await permission() == {}
             after = _relay_tool_names(relay_file)
             # The whole point of the fix: a stale relay would still be
             # advertising agent A's terminal family here.

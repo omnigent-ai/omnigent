@@ -674,7 +674,7 @@ describe("while Changes shows the previous push", () => {
     const { composer, unmount } = renderComposer(client);
     fireEvent.keyDown(composer.getByRole("textbox"), { key: "Escape" });
     const ask = screen.getByRole("dialog", { name: "Discard this comment?" });
-    fireEvent.click(within(ask).getByRole("button", { name: "Keep Editing" }));
+    fireEvent.click(within(ask).getByRole("button", { name: "Keep editing" }));
     expect(draft(client)?.body).toBe("Worth keeping");
     expect(composer.getByRole("textbox")).toHaveValue("Worth keeping");
 

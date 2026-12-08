@@ -1,0 +1,182 @@
+"""Resolve ticket thread links through live channel claims, never through their hostname."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+from urllib.parse import parse_qs
+
+from pydantic import BaseModel, ConfigDict, Field, StrictBool, ValidationError
+
+from omnigent.errors import ErrorCode, OmnigentError
+from omnigent.factory.beta.slack_forwarding import project_router
+from omnigent.factory.beta.slack_link import BINDING_KIND, CLAIM_KIND
+from omnigent.factory.beta.slack_reply import record_reply_outcome, reserve_reply
+from omnigent.factory.beta.store import CLAIM_HOLDER_KEY, WORKSPACE_SCOPE, BetaStoreError
+from omnigent.factory.ticket_store import parse_id
+
+if TYPE_CHECKING:
+    from omnigent.entities import Project
+    from omnigent.factory.beta.tools import BetaToolCall
+    from omnigent.factory.runtime import FactoryRuntime
+
+THREAD_LABEL = "slack-thread"
+_PERMALINK = re.compile(
+    r"https://(?:[a-z0-9-]+\.)*slack\.com"
+    r"/archives/([CG][A-Z0-9]{2,30})/p([0-9]{16})(?:\?([^#\s]*))?"
+)
+
+
+@dataclass(frozen=True)
+class SlackThread:
+    binding_id: str
+    channel_id: str
+    thread_ts: str
+
+
+def _invalid() -> OmnigentError:
+    return OmnigentError(
+        "slack-thread must be a Slack message permalink in this project's linked channel",
+        code=ErrorCode.INVALID_INPUT,
+    )
+
+
+def parse_permalink(value: str) -> tuple[str, str]:
+    """Read the channel and root timestamp; the Slack hostname is informational only.
+
+    Without thread_ts, even a reply permalink uses its own path timestamp as the
+    per-thread quota bucket. The project-wide hourly cap still applies.
+    """
+    match = _PERMALINK.fullmatch(value)
+    if match is None:
+        raise _invalid()
+    channel_id, timestamp, query = match.groups()
+    parameters = parse_qs(query or "", keep_blank_values=True)
+    for key in ("cid", "thread_ts"):
+        if key in parameters and len(parameters[key]) != 1:
+            raise _invalid()
+    if "cid" in parameters and parameters["cid"] != [channel_id]:
+        raise _invalid()
+    thread_ts = parameters.get("thread_ts", [f"{timestamp[:10]}.{timestamp[10:]}"])[0]
+    if re.fullmatch(r"[0-9]{10}\.[0-9]{6}", thread_ts) is None:
+        raise _invalid()
+    return channel_id, thread_ts
+
+
+def resolve_thread(factory: FactoryRuntime, project: Project, value: str) -> SlackThread:
+    """Resolve a permalink to this project's live binding, with two primary-key reads."""
+    channel_id, thread_ts = parse_permalink(value)
+    if not factory.beta_open(project.id):
+        raise _invalid()
+    store = factory.beta
+    claim = store.get_doc_after_gate(WORKSPACE_SCOPE, CLAIM_KIND, channel_id)
+    if claim is None or claim.payload.get("v") != 1:
+        raise _invalid()
+    binding_id = claim.payload.get(CLAIM_HOLDER_KEY)
+    if (
+        not isinstance(binding_id, str)
+        or parse_id(binding_id) != binding_id
+        or claim.payload != {"v": 1, "project_id": project.id, CLAIM_HOLDER_KEY: binding_id}
+    ):
+        raise _invalid()
+    binding = store.get_doc_after_gate(project.id, BINDING_KIND, binding_id)
+    if (
+        binding is None
+        or binding.payload.get("v") != 1
+        or binding.payload.get("channel_id") != channel_id
+    ):
+        raise _invalid()
+    return SlackThread(binding_id, binding.payload["channel_id"], thread_ts)
+
+
+class ReplySlot(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    ticket_id: str = Field(min_length=1, max_length=64)
+    text: str = Field(min_length=1, max_length=4000)
+
+
+class ReplyRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    reservation: str = Field(pattern=r"^[0-9a-f]{64}$")
+    ok: StrictBool
+    slack_ts: str | None = Field(default=None, max_length=32)
+
+
+def _require_router(call: BetaToolCall) -> None:
+    router = project_router(call.runtime, call.project)
+    if (
+        router is None
+        or call.runtime.session_identity(call.conversation.id, call.project.id) != router.id
+    ):
+        raise OmnigentError(
+            "Only this project's current router session can reserve or record Slack replies",
+            code=ErrorCode.FORBIDDEN,
+        )
+    call.runtime.require_coordination(call.conversation.id, "Reporting to Slack threads")
+
+
+def slot_tool(call: BetaToolCall) -> str:
+    """Reserve once for this exact text and destination, across tickets and Lead sessions."""
+    _require_router(call)
+    try:
+        body = ReplySlot.model_validate(call.arguments)
+    except ValidationError as exc:
+        raise BetaStoreError("Give a ticket_id and reply text of 1–4000 characters") from exc
+    ticket_id = parse_id(body.ticket_id)
+    ticket = call.runtime.tickets.get_ticket(call.project.id, ticket_id) if ticket_id else None
+    if ticket is None:
+        raise OmnigentError("Ticket not found", code=ErrorCode.NOT_FOUND)
+    value = next((label["value"] for label in ticket.labels if label["key"] == THREAD_LABEL), "")
+    destination = resolve_thread(call.runtime, call.project, value)
+    digest = hashlib.sha256(body.text.encode()).hexdigest()
+    reservation = hashlib.sha256(
+        json.dumps([destination.channel_id, destination.thread_ts, digest]).encode()
+    ).hexdigest()
+    result = reserve_reply(
+        call.runtime.beta,
+        call.project.id,
+        reservation,
+        digest,
+        destination.channel_id,
+        destination.thread_ts,
+    )
+    if result is None:
+        raise BetaStoreError("Factory is off; do not post")
+    if result.status == "rate_limited":
+        raise BetaStoreError(
+            "Slack reply limit reached (10 per thread and 20 per project each hour); "
+            f"do not post; try again after {result.retry_after}s"
+        )
+    if result.status != "reserved":
+        raise BetaStoreError("Duplicate Slack reply or previously attempted post; do not post")
+    return json.dumps(
+        {
+            "channel_id": destination.channel_id,
+            "thread_ts": destination.thread_ts,
+            "reservation": reservation,
+        }
+    )
+
+
+def record_tool(call: BetaToolCall) -> str:
+    """Record one outcome without reopening a failed or uncertain posting attempt."""
+    _require_router(call)
+    try:
+        body = ReplyRecord.model_validate(call.arguments)
+    except ValidationError as exc:
+        raise BetaStoreError(
+            "Give the reservation, ok, and slack_ts for a successful post"
+        ) from exc
+    changed = record_reply_outcome(
+        call.runtime.beta,
+        call.project.id,
+        body.reservation,
+        "posted" if body.ok else "failed",
+        slack_ts=body.slack_ts,
+    )
+    return json.dumps({"recorded": changed})

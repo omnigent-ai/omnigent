@@ -15,6 +15,8 @@ export interface PanelSizePreferences {
   commentsPanelWidthPx?: number;
   /** Width for the session panel beside every project's board. */
   projectSessionPanelWidthPx?: number;
+  /** Width for the ticket panel beside a Factory board. */
+  factoryTicketPanelWidthPx?: number;
   /** Width for the list of pull requests beside one in the workspace. */
   pullRequestListWidthPx?: number;
   /** Width for the Files tree docked beside a file in the workspace. */
@@ -33,6 +35,7 @@ const WIDTH_KEYS = [
   "sidebarWidthPx",
   "commentsPanelWidthPx",
   "projectSessionPanelWidthPx",
+  "factoryTicketPanelWidthPx",
   "pullRequestListWidthPx",
   "filesTreeWidthPx",
 ] as const satisfies readonly (keyof PanelSizePreferences)[];

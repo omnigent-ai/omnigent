@@ -24,6 +24,7 @@ import {
   recentlyCreatedSessions,
   type ConversationsInfiniteData,
 } from "@/lib/sessionListCache";
+import { takeListedForkSources } from "@/lib/forkSources";
 import type { Conversation } from "@/hooks/useConversations";
 import {
   useAvailableAgents,
@@ -522,6 +523,10 @@ describe("ForkSessionDialog", () => {
       agent_id: "ag_source",
     });
     expect(recentlyCreatedSessions.has("conv_fork")).toBe(true);
+    // A Custom-ordered sidebar uses this to list the fork below its source.
+    expect(takeListedForkSources((id) => id === "conv_fork")).toEqual(
+      new Map([["conv_fork", "conv_src"]]),
+    );
   });
 
   it("spins the submit button while the fork is in flight", async () => {

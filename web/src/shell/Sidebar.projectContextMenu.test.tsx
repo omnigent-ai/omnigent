@@ -1,4 +1,5 @@
 import type * as ToastModule from "@/components/ui/toast";
+import type * as ClipboardModule from "@/lib/clipboard";
 import { projectHomePath } from "@/projectHome/projectHomeNavigation";
 import { EXPANDED_PROJECT_SECTIONS_STORAGE_KEY } from "@/shell/sidebarNav";
 import { conversationPage, setConversationMutedMock } from "@/test/sidebarMockHelpers";
@@ -6,8 +7,9 @@ import { renderSidebar } from "@/test/sidebarTestHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
-import { act, cleanup, fireEvent, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useLocation } from "react-router-dom";
+import { toast } from "sonner";
 
 const PROJECT_NAME = "Sprint 42";
 const PROJECT_ID = "p_sprint42";
@@ -23,7 +25,7 @@ const mocks = vi.hoisted(() => ({
     mutate: vi.fn(),
     isPending: false,
     isError: false,
-    error: null,
+    error: null as Error | null,
   },
   updateProjectConfig: {
     mutate: vi.fn(),
@@ -34,6 +36,12 @@ const mocks = vi.hoisted(() => ({
   },
   projectConfig: { host_id: "h1" } as Record<string, unknown>,
   showToast: vi.fn(),
+  copyText: vi.fn((_text: string) => Promise.resolve()),
+}));
+
+vi.mock("@/lib/clipboard", async (importOriginal) => ({
+  ...(await importOriginal<typeof ClipboardModule>()),
+  copyText: mocks.copyText,
 }));
 
 vi.mock("@/components/ui/toast", async (importOriginal) => ({
@@ -144,6 +152,9 @@ function expectProjectMenuActions() {
 beforeEach(() => {
   vi.clearAllMocks();
   mocks.projectConfig = { host_id: "h1" };
+  mocks.deleteProject.isPending = false;
+  mocks.deleteProject.isError = false;
+  mocks.deleteProject.error = null;
   useConversationsMock.mockReset();
   localStorage.clear();
   mockConversations([FILED_CONVERSATION]);
@@ -287,7 +298,7 @@ describe("project folder header context menu", () => {
     );
 
     mocks.deleteProject.mutate.mockImplementationOnce((_vars: unknown, opts: DeleteCallbacks) =>
-      opts.onSuccess?.({ status: "deleted", succeeded: [], failed: [] }),
+      opts.onSuccess?.({ status: "needs_ticket_confirmation", ticketCount: 3 }),
     );
     fireEvent.click(screen.getByRole("button", { name: "Delete anyway" }));
 
@@ -295,6 +306,44 @@ describe("project folder header context menu", () => {
       { id: PROJECT_ID, name: PROJECT_NAME, stopRunning: true },
       expect.anything(),
     );
+    expect(screen.getByRole("dialog")).toHaveTextContent("Working agents will also be stopped");
+    fireEvent.click(screen.getByRole("button", { name: "Delete tickets and project" }));
+    expect(mocks.deleteProject.mutate).toHaveBeenLastCalledWith(
+      {
+        id: PROJECT_ID,
+        name: PROJECT_NAME,
+        stopRunning: true,
+        deleteTickets: true,
+        onTicketProgress: expect.any(Function),
+      },
+      expect.anything(),
+    );
+    const onProgress = mocks.deleteProject.mutate.mock.calls.at(-1)![0].onTicketProgress;
+    act(() => {
+      mocks.deleteProject.isPending = true;
+      onProgress(2);
+    });
+    expect(screen.getByText("2 tickets remaining")).toHaveTextContent("2 tickets remaining");
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeDisabled();
+    fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+    expect(screen.getByRole("dialog")).toBeInTheDocument();
+    act(() => {
+      mocks.deleteProject.isPending = false;
+      mocks.deleteProject.isError = true;
+      mocks.deleteProject.error = new Error("Cleanup offline");
+      onProgress(1);
+    });
+    expect(screen.getByRole("alert")).toHaveTextContent("Cleanup offline");
+    fireEvent.click(screen.getByRole("button", { name: "Delete tickets and project" }));
+    expect(mocks.deleteProject.mutate).toHaveBeenLastCalledWith(
+      expect.objectContaining({ id: PROJECT_ID, stopRunning: true, deleteTickets: true }),
+      expect.anything(),
+    );
+    expect(screen.queryByText(/tickets remaining/)).not.toBeInTheDocument();
+    mocks.deleteProject.mutate.mockImplementationOnce((_vars: unknown, opts: DeleteCallbacks) =>
+      opts.onSuccess?.({ status: "deleted", succeeded: [], failed: [] }),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Delete tickets and project" }));
     expect(screen.queryByRole("dialog")).not.toBeInTheDocument();
 
     // Reopening starts from the plain confirmation, not the earlier warning.
@@ -302,6 +351,31 @@ describe("project folder header context menu", () => {
     fireEvent.click(screen.getByTestId("delete-project"));
     expect(screen.queryByTestId("delete-project-running-warning")).not.toBeInTheDocument();
     expect(screen.getByRole("button", { name: "Delete project" })).toBeInTheDocument();
+  });
+
+  it.each([3, "unknown"])("requires irreversible ticket confirmation for %s", (ticketCount) => {
+    mocks.deleteProject.mutate.mockImplementationOnce(
+      (_vars: unknown, opts: { onSuccess?: (result: unknown) => void }) =>
+        opts.onSuccess?.({ status: "needs_ticket_confirmation", ticketCount }),
+    );
+    renderSidebar();
+    fireEvent.contextMenu(folderHeader());
+    fireEvent.click(screen.getByTestId("delete-project"));
+    fireEvent.click(screen.getByRole("button", { name: "Delete project" }));
+    expect(screen.getByRole("dialog")).toHaveTextContent(
+      `permanently deletes ${ticketCount === "unknown" ? "all" : ticketCount} tickets`,
+    );
+    expect(screen.getByRole("dialog")).toHaveTextContent("cannot be undone");
+    fireEvent.click(screen.getByRole("button", { name: "Delete tickets and project" }));
+    expect(mocks.deleteProject.mutate).toHaveBeenLastCalledWith(
+      {
+        id: PROJECT_ID,
+        name: PROJECT_NAME,
+        deleteTickets: true,
+        onTicketProgress: expect.any(Function),
+      },
+      expect.anything(),
+    );
   });
 
   it("drops the working-agent warning when Delete is cancelled and reopened", () => {
@@ -330,6 +404,37 @@ describe("project folder header context menu", () => {
     expect(mocks.deleteProject.mutate).toHaveBeenLastCalledWith(
       { id: PROJECT_ID, name: PROJECT_NAME },
       expect.anything(),
+    );
+  });
+
+  it("copies the project's absolute link from above the Delete divider", async () => {
+    const success = vi.spyOn(toast, "success");
+    renderSidebar();
+
+    fireEvent.pointerDown(screen.getByTestId("project-actions"), { button: 0 });
+    const copyLink = screen.getByTestId("copy-project-link");
+    const divider = screen.getAllByRole("separator").at(-1)!;
+    expect(copyLink.compareDocumentPosition(divider)).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+    fireEvent.click(copyLink);
+
+    expect(mocks.copyText).toHaveBeenCalledWith(
+      `${window.location.origin}/projects/Sprint%2042?projectId=p_sprint42`,
+    );
+    await waitFor(() => expect(success).toHaveBeenCalledWith("Link copied"));
+  });
+
+  it("shows the link when the clipboard refuses it", async () => {
+    const error = vi.spyOn(toast, "error");
+    mocks.copyText.mockRejectedValueOnce(new Error("denied"));
+    renderSidebar();
+
+    fireEvent.contextMenu(folderHeader());
+    fireEvent.click(screen.getByTestId("copy-project-link"));
+
+    await waitFor(() =>
+      expect(error).toHaveBeenCalledWith("Couldn’t copy the link", {
+        description: `${window.location.origin}/projects/Sprint%2042?projectId=p_sprint42`,
+      }),
     );
   });
 
@@ -742,6 +847,7 @@ describe("project mute", () => {
     mocks.projectConfig = { host_id: "h1", muted: true };
     renderSidebar({ info: MUTE_SERVER });
     expect(screen.getByTestId("project-muted-icon")).toBeInTheDocument();
+    expect(folderHeader()).toContainElement(screen.getByTestId("project-muted-icon"));
 
     fireEvent.contextMenu(folderHeader());
     fireEvent.click(screen.getByRole("menuitem", { name: "Unmute project" }));
@@ -750,6 +856,26 @@ describe("project mute", () => {
       { id: PROJECT_ID, name: PROJECT_NAME, config: { host_id: "h1" } },
       expect.anything(),
     );
+  });
+
+  it("shows a hidden row's live state instead of the bell while collapsed", () => {
+    mockConversations([{ ...FILED_CONVERSATION, pending_elicitations_count: 1 }]);
+    act(() => setMutedProjects([{ id: PROJECT_ID, name: PROJECT_NAME, muted: true }], null));
+    mocks.projectConfig = { host_id: "h1", muted: true };
+    renderSidebar({ info: MUTE_SERVER });
+
+    // The badge's text joins the header button's text content, so match the
+    // accessible name by prefix.
+    const header = () => screen.getByRole("button", { name: new RegExp(`^${PROJECT_NAME}`) });
+    expect(within(header()).getByText("Needs response")).toBeInTheDocument();
+    expect(within(header()).queryByTestId("project-muted-icon")).toBeNull();
+
+    // Expanding lists the row, so the live state moves to it and the bell returns.
+    localStorage.setItem(EXPANDED_PROJECT_SECTIONS_STORAGE_KEY, JSON.stringify([PROJECT_NAME]));
+    cleanup();
+    renderSidebar({ info: MUTE_SERVER });
+    expect(within(header()).queryByText("Needs response")).toBeNull();
+    expect(within(header()).getByTestId("project-muted-icon")).toBeInTheDocument();
   });
 
   it.each([false, true])(

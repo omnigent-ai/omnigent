@@ -30,6 +30,8 @@ import {
   type WheelMouseState,
   type WheelScreenMetrics,
 } from "./TerminalSession";
+import { terminalSurfaceColors } from "@/lib/terminalPalette";
+import { PALETTES } from "@/lib/themePalette";
 
 describe("openTerminalLink", () => {
   afterEach(() => {
@@ -303,6 +305,65 @@ describe("terminalTheme", () => {
     expect(theme.background).toBe("#0a0a0a");
     expect(theme.foreground).toBe("#e4e4e7");
     expect(theme.brightBlack).toBe("#71717a");
+  });
+
+  it("keeps the fixed colors whatever theme is on screen, and each selected cell's own color", () => {
+    document.documentElement.setAttribute("data-theme", "nord");
+    try {
+      expect(terminalTheme(false)).toMatchObject({
+        background: "#ffffff",
+        foreground: "#18181b",
+        cursor: "#0891b2",
+        cursorAccent: "#ffffff",
+        selectionBackground: "#0891b233",
+      });
+      expect(terminalTheme(true)).toMatchObject({
+        background: "#0a0a0a",
+        foreground: "#e4e4e7",
+        cursor: "#22d3ee",
+        cursorAccent: "#0a0a0a",
+        selectionBackground: "#22d3ee33",
+      });
+      for (const isDark of [false, true]) {
+        expect(terminalTheme(isDark)).not.toHaveProperty("selectionForeground");
+      }
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+    }
+  });
+
+  it("draws selected text as the app's own selection does, given the theme's colors", () => {
+    document.documentElement.setAttribute("data-theme", "solarized");
+    try {
+      const solarized = PALETTES.find((palette) => palette.id === "solarized")!;
+      for (const isDark of [false, true]) {
+        const tokens = solarized.tokens[isDark ? "dark" : "light"];
+        expect(terminalTheme(isDark, terminalSurfaceColors(isDark))).toMatchObject({
+          selectionBackground: tokens.selectionBackground,
+          selectionForeground: tokens.selectionForeground,
+        });
+      }
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+    }
+  });
+
+  it("takes its background and text from the theme's colors it's given", () => {
+    document.documentElement.setAttribute("data-theme", "nord");
+    try {
+      const nord = PALETTES.find((palette) => palette.id === "nord")!;
+      expect(terminalTheme(false, terminalSurfaceColors(false))).toMatchObject({
+        background: nord.tokens.light.background,
+        foreground: nord.tokens.light.foreground,
+        cursorAccent: nord.tokens.light.background,
+        selectionBackground: nord.tokens.light.selectionBackground,
+      });
+      expect(terminalTheme(true, terminalSurfaceColors(true)).background).toBe(
+        nord.tokens.dark.background,
+      );
+    } finally {
+      document.documentElement.removeAttribute("data-theme");
+    }
   });
 });
 
@@ -817,6 +878,25 @@ describe("TerminalSession", () => {
 
     expect(term.options.linkHandler?.allowNonHttpProtocols).toBe(true);
     expect(term.options.linkHandler?.activate).toBeTypeOf("function");
+    session.dispose();
+  });
+
+  it("reads screen rows with faint text blanked and stamps input and output", async () => {
+    const { socket, session } = makeSession();
+    const term = (session as unknown as { term: Terminal }).term;
+    socket.open();
+    await new Promise<void>((resolve) => {
+      term.write("❯ 漢字 typed \x1b[2mhint\x1b[22m", resolve);
+    });
+
+    const { rows, typedRows } = session.readScreen();
+    expect(rows[0].trimEnd()).toBe("❯ 漢字 typed hint");
+    expect(typedRows[0].trimEnd()).toBe("❯ 漢字 typed");
+    const { inputAt, outputAt } = session.lastActivity();
+    expect(inputAt).toBe(0);
+    expect(outputAt).toBeGreaterThan(0);
+    term.input("x");
+    expect(session.lastActivity().inputAt).toBeGreaterThanOrEqual(outputAt);
     session.dispose();
   });
 
@@ -1346,6 +1426,22 @@ describe("TerminalSession", () => {
     session.setTheme(true);
     expect(socket).toBe(before);
     expect(socket.closed).toBe(false);
+    session.dispose();
+  });
+
+  it("draws in the colors it's given, and in the fixed colors without them", () => {
+    const { session } = makeSession();
+    const { term } = session as unknown as { term: Terminal };
+    expect(term.options.theme).toEqual(terminalTheme(false));
+    // The default palette's dark colors, which differ from the fixed ones.
+    const colors = terminalSurfaceColors(true);
+    session.setTheme(true, colors);
+    expect(term.options.theme).toMatchObject({
+      background: "#0e0b19",
+      selectionForeground: colors.selectionForeground,
+    });
+    session.setTheme(true);
+    expect(term.options.theme).toEqual(terminalTheme(true));
     session.dispose();
   });
 

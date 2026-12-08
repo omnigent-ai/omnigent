@@ -1,0 +1,271 @@
+"""The Chrome browser setup routes forward the session owner's request to its host."""
+
+from __future__ import annotations
+
+import asyncio
+from typing import TypeVar
+
+import pytest
+from asgiref.testing import ApplicationCommunicator
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from httpx import ASGITransport, AsyncClient
+
+from omnigent.errors import OmnigentError
+from omnigent.host.frames import (
+    CAP_CHROME_PROFILE_SETUP,
+    CAP_CHROME_PROFILE_SETUP_FLOW,
+    HostChromeProfileResetFrame,
+    HostChromeProfileResetResultFrame,
+    HostChromeProfileSetupCancelFrame,
+    HostChromeProfileSetupCancelResultFrame,
+    HostChromeProfileSetupFrame,
+    HostChromeProfileSetupResultFrame,
+    HostChromeProfileSetupStatusFrame,
+    HostChromeProfileSetupStatusResultFrame,
+    HostFrame,
+    decode_host_frame,
+    encode_host_frame,
+)
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ
+from omnigent.server.host_registry import HostRegistry
+from omnigent.server.routes import _host_launch
+from omnigent.server.routes.chrome_browser_setup import create_chrome_browser_setup_router
+from omnigent.server.routes.host_tunnel import create_host_tunnel_router
+from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.host_store import HostStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
+from tests.budgets import budget
+from tests.server.integration.test_hosts_api import _HOST_ID, _connect_host, _StubAuthProvider
+
+_FrameT = TypeVar("_FrameT")
+_OWNER = {"x-test-user": "owner@example.com"}
+_VIEWER = {"x-test-user": "viewer@example.com"}
+_ADMIN = {"x-test-user": "admin@example.com"}
+
+
+class _HostOwnerAuth:
+    """Authenticates every host tunnel as *user_id*."""
+
+    def __init__(self, user_id: str) -> None:
+        self._user_id = user_id
+
+    def get_user_id(self, _request: object) -> str:
+        return self._user_id
+
+
+def _app(
+    db_uri: str,
+    *,
+    routes_registry: HostRegistry | None = None,
+    host_owner: str = _OWNER["x-test-user"],
+) -> tuple[FastAPI, HostRegistry, str]:
+    """The tunnel and setup routes; *routes_registry* puts the routes on another replica."""
+    registry = HostRegistry()
+    conversations = SqlAlchemyConversationStore(db_uri)
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    hosts = HostStore(db_uri)
+    app = FastAPI()
+    app.include_router(
+        create_host_tunnel_router(registry, hosts, auth_provider=_HostOwnerAuth(host_owner)),
+        prefix="/v1",
+    )
+    app.include_router(
+        create_chrome_browser_setup_router(
+            host_registry=routes_registry or registry,
+            conversation_store=conversations,
+            host_store=hosts,
+            auth_provider=_StubAuthProvider(),
+            permission_store=permissions,
+        ),
+        prefix="/v1",
+    )
+
+    @app.exception_handler(OmnigentError)
+    async def _omnigent_error(_request: Request, exc: OmnigentError) -> JSONResponse:
+        return JSONResponse(status_code=exc.http_status, content={"code": exc.code})
+
+    session_id = conversations.create_conversation(host_id=_HOST_ID, workspace="/workspace").id
+    for user, level in (("owner@example.com", LEVEL_OWNER), ("viewer@example.com", LEVEL_READ)):
+        permissions.ensure_user(user)
+        permissions.grant(user, session_id, level)
+    permissions.ensure_user(_ADMIN["x-test-user"])
+    permissions.set_admin(_ADMIN["x-test-user"], True)
+    return app, registry, session_id
+
+
+async def _next_frame(host: ApplicationCommunicator, kind: type[_FrameT]) -> _FrameT:
+    """The next frame of *kind* the server sent the host, skipping connect-time frames."""
+    while True:
+        output = await host.receive_output(timeout=budget(2.0))
+        frame: HostFrame = decode_host_frame(output["text"])
+        if isinstance(frame, kind):
+            return frame
+
+
+async def _reply(host: ApplicationCommunicator, frame: HostFrame) -> None:
+    await host.send_input({"type": "websocket.receive", "text": encode_host_frame(frame)})
+
+
+async def _reconnect(
+    app: FastAPI, registry: HostRegistry, host: ApplicationCommunicator
+) -> ApplicationCommunicator:
+    """Drop the host's tunnel and connect it again, as after a network blip."""
+    old = registry.get(_HOST_ID)
+    await host.send_input({"type": "websocket.disconnect", "code": 1006})
+    for _ in range(200):
+        if registry.get(_HOST_ID) is not old:
+            break
+        await asyncio.sleep(0.01)
+    return await _connect_host(
+        app, registry, capabilities=[CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_FLOW]
+    )
+
+
+async def test_owner_starts_cancels_and_resets_setup_on_the_sessions_host(db_uri: str) -> None:
+    app, registry, session_id = _app(db_uri)
+    host = await _connect_host(
+        app, registry, capabilities=[CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_FLOW]
+    )
+    base = f"/v1/sessions/{session_id}/resources/chrome_browser"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        refused = await client.post(f"{base}/setup", headers=_VIEWER)
+        assert refused.status_code == 403
+        # An admin may open the session but doesn't own the host's profile.
+        for path in ("setup", "setup/cancel", "reset"):
+            assert (await client.post(f"{base}/{path}", headers=_ADMIN)).status_code == 403
+        conn = registry.get(_HOST_ID)
+        assert conn is not None
+        assert not conn.pending_chrome_profile_setup_starts
+        assert not conn.pending_chrome_profile_resets
+
+        start = asyncio.create_task(client.post(f"{base}/setup", headers=_OWNER))
+        sent = await _next_frame(host, HostChromeProfileSetupFrame)
+        assert sent.session_id == session_id
+        await _reply(
+            host,
+            HostChromeProfileSetupResultFrame(
+                request_id=sent.request_id, status="started", setup_id=sent.setup_id
+            ),
+        )
+        started = await start
+        assert started.status_code == 200
+        assert started.json() == {"status": "started", "setup_id": sent.setup_id}
+        # The host's state is the record, so status and cancel work after a reconnect.
+        host = await _reconnect(app, registry, host)
+        status_request = asyncio.create_task(client.get(f"{base}/setup", headers=_OWNER))
+        asked = await _next_frame(host, HostChromeProfileSetupStatusFrame)
+        await _reply(
+            host,
+            HostChromeProfileSetupStatusResultFrame(
+                request_id=asked.request_id,
+                status="ok",
+                setup_id=sent.setup_id,
+                state="setting_up",
+                started_by_session=session_id,
+                message="Finish signing in in the Chrome window on laptop.",
+            ),
+        )
+        assert (await status_request).json() == {
+            "status": "running",
+            "setup_id": sent.setup_id,
+            "started_by_session": session_id,
+            "message": "Finish signing in in the Chrome window on laptop.",
+        }
+
+        cancel = asyncio.create_task(client.post(f"{base}/setup/cancel", headers=_OWNER))
+        cancel_sent = await _next_frame(host, HostChromeProfileSetupCancelFrame)
+        assert cancel_sent.setup_id is None
+        await _reply(
+            host,
+            HostChromeProfileSetupCancelResultFrame(
+                request_id=cancel_sent.request_id, status="ok"
+            ),
+        )
+        assert (await cancel).json() == {"status": "ok"}
+
+        status_request = asyncio.create_task(client.get(f"{base}/setup", headers=_OWNER))
+        asked = await _next_frame(host, HostChromeProfileSetupStatusFrame)
+        await _reply(
+            host,
+            HostChromeProfileSetupStatusResultFrame(
+                request_id=asked.request_id,
+                status="ok",
+                state="setup_failed",
+                started_by_session=session_id,
+                message="Browser setup stopped: Chrome quit before sign-in finished.",
+            ),
+        )
+        assert (await status_request).json() == {
+            "status": "failed",
+            "started_by_session": session_id,
+            "error": "Browser setup stopped: Chrome quit before sign-in finished.",
+        }
+
+        reset = asyncio.create_task(client.post(f"{base}/reset", headers=_OWNER))
+        reset_sent = await _next_frame(host, HostChromeProfileResetFrame)
+        await _reply(
+            host,
+            HostChromeProfileResetResultFrame(
+                request_id=reset_sent.request_id,
+                status="busy",
+                error="Browser setup is running; finish or cancel it first.",
+            ),
+        )
+        busy = await reset
+        assert busy.status_code == 409
+        assert busy.json()["status"] == "busy"
+
+
+@pytest.mark.parametrize(
+    "capabilities", [[], [CAP_CHROME_PROFILE_SETUP]], ids=["old-host", "settings-only-host"]
+)
+async def test_a_host_without_the_setup_flow_gets_not_supported(
+    db_uri: str, capabilities: list[str]
+) -> None:
+    app, registry, session_id = _app(db_uri)
+    _host = await _connect_host(app, registry, capabilities=capabilities)
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/resources/chrome_browser/setup", headers=_OWNER
+        )
+    assert response.status_code == 409
+    assert response.json()["status"] == "not_supported"
+    conn = registry.get(_HOST_ID)
+    assert conn is not None and not conn.pending_chrome_profile_setup_starts
+
+
+@pytest.mark.parametrize("sharded", [True, False], ids=["sharded", "single-replica"])
+async def test_a_host_on_another_replica_is_re_addressed_only_when_sharded(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, sharded: bool
+) -> None:
+    monkeypatch.setattr(_host_launch, "_host_sharded", sharded)
+    app, registry, session_id = _app(db_uri, routes_registry=HostRegistry())
+    _host = await _connect_host(
+        app, registry, capabilities=[CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_FLOW]
+    )
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        response = await client.post(
+            f"/v1/sessions/{session_id}/resources/chrome_browser/setup", headers=_OWNER
+        )
+    if sharded:
+        assert (response.status_code, response.json()) == (400, {"code": "wrong_replica"})
+    else:
+        assert (response.status_code, response.json()["status"]) == (409, "offline")
+
+
+async def test_an_admin_who_owns_the_host_still_needs_to_own_the_session(db_uri: str) -> None:
+    app, registry, session_id = _app(db_uri, host_owner=_ADMIN["x-test-user"])
+    _host = await _connect_host(
+        app, registry, capabilities=[CAP_CHROME_PROFILE_SETUP, CAP_CHROME_PROFILE_SETUP_FLOW]
+    )
+    base = f"/v1/sessions/{session_id}/resources/chrome_browser"
+    async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+        assert (await client.get(f"{base}/setup", headers=_ADMIN)).status_code == 403
+        for path in ("setup", "setup/cancel", "reset"):
+            assert (await client.post(f"{base}/{path}", headers=_ADMIN)).status_code == 403
+    conn = registry.get(_HOST_ID)
+    assert conn is not None
+    assert not conn.pending_chrome_profile_setup_starts
+    assert not conn.pending_chrome_profile_setup_statuses
+    assert not conn.pending_chrome_profile_resets

@@ -48,7 +48,7 @@ export function SpaceSidebarNav({
     <>
       <PrimaryNavLink
         to="/space"
-        label="Space"
+        label="Spaces"
         icon={PanelsTopLeftIcon}
         active={spaceCurrent}
         onClick={onNavigate}

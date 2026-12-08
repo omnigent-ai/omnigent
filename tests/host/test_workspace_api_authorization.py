@@ -180,7 +180,15 @@ async def test_a_grant_for_one_workspace_stays_in_it_whatever_the_request_says(
     stat = await _post(http, "StatPath", {"path": ""}, headers)
     searched = await _post(http, "SearchText", {"query": "needle"}, headers)
     files = await _post(
-        http, "SearchFiles", {"query": "a", "mode": "FILE_SEARCH_MODE_SUBSTRING"}, headers
+        http,
+        "SearchFiles",
+        # a.txt is untracked, so only the working tree has it.
+        {
+            "query": "a",
+            "mode": "FILE_SEARCH_MODE_SUBSTRING",
+            "source": "FILE_SEARCH_SOURCE_WORKING_TREE",
+        },
+        headers,
     )
     outward = await _post(
         http,

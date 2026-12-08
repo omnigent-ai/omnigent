@@ -73,7 +73,7 @@ export function SpaceDescribeForm({
   return (
     <section
       aria-labelledby={heading ? headingId : undefined}
-      aria-label={heading ? undefined : "Describe the space"}
+      aria-label={heading ? undefined : "New space"}
       className="flex flex-col gap-3"
     >
       <div className="flex flex-col gap-1">
@@ -112,7 +112,7 @@ export function SpaceDescribeForm({
             type="button"
             variant="outline"
             size="xs"
-            className="rounded-full px-2.5 text-muted-foreground hover:text-foreground"
+            className="rounded-full px-2.5 text-foreground/70 hover:text-foreground"
             disabled={building}
             onClick={() => setDescription(suggestion)}
           >

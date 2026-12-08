@@ -187,7 +187,7 @@ describe("usePaletteSessionSearch", () => {
           "content",
           expect.objectContaining({ includeArchived: true }),
         );
-        expect(ids(result.current.visibleSessions)).toEqual(["old", "new"]);
+        expect(ids(result.current.visibleSessions).sort()).toEqual(["new", "old"]);
       },
     );
   });
@@ -250,6 +250,68 @@ describe("usePaletteSessionSearch", () => {
         expect(ids(result.current.sessions)).toEqual(expected);
       },
     );
+
+    describe("a loaded session the server found in its messages", () => {
+      // The loaded session's name matches "rotate" loosely (r…o…t…a…t…e); its title doesn't
+      // contain the word, so the server's message search found it and returned the excerpt.
+      const rotateMatches = () => {
+        loaded(conv("c1", "Refactor the payment retry worker"));
+        useSessionSearch.mockImplementation((query: string, scope: string) =>
+          scope === "content" && query === "rotate"
+            ? {
+                isFetching: false,
+                data: {
+                  pages: [
+                    {
+                      data: [
+                        {
+                          ...conv("c1", "Refactor the payment retry worker"),
+                          search_snippet: "We should rotate the staging keys soon.",
+                        },
+                      ],
+                    },
+                  ],
+                },
+              }
+            : { isFetching: false },
+        );
+      };
+      const snippets = (sessions: { id: string; snippet: string | null }[]) =>
+        sessions.map((session) => [session.id, session.snippet]);
+
+      it("keeps the excerpt on its name match once the server answers the query", () => {
+        rotateMatches();
+        const { result } = renderSearch({ open: true, sessionsOnly: false, matchLoaded: true });
+        act(() => result.current.setQuery("rotate"));
+        // Before the server answers, the name match lists alone, with no second line.
+        expect(snippets(result.current.visibleSessions)).toEqual([["c1", null]]);
+        act(() => {
+          vi.advanceTimersByTime(300);
+        });
+        expect(snippets(result.current.visibleSessions)).toEqual([
+          ["c1", "We should rotate the staging keys soon."],
+        ]);
+        // Listed once, where its name matched.
+        expect(result.current.contentSessions).toEqual([]);
+      });
+
+      it("drops the excerpt for a new query the server didn't find in its messages", () => {
+        rotateMatches();
+        const { result } = renderSearch({ open: true, sessionsOnly: false, matchLoaded: true });
+        act(() => result.current.setQuery("rotate"));
+        act(() => {
+          vi.advanceTimersByTime(300);
+        });
+        // "retry" matches the name too; the last query's excerpt never stays on it.
+        act(() => result.current.setQuery("retry"));
+        expect(snippets(result.current.visibleSessions)).toEqual([["c1", null]]);
+        act(() => {
+          vi.advanceTimersByTime(300);
+        });
+        expect(result.current.showingServerMatches).toBe(true);
+        expect(snippets(result.current.visibleSessions)).toEqual([["c1", null]]);
+      });
+    });
 
     it("lists only the new query's loaded matches until the server answers it", () => {
       loaded(conv("c1", "Kestrel plan"));

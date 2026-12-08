@@ -4515,11 +4515,22 @@ async def test_runner_offers_memory_tools_only_when_the_server_says_memory_is_av
 async def test_runner_selection_changes_without_rewriting_cached_bundle(tmp_path):
     import json
 
-    from omnigent.mcp_selection import MCP_SELECTION_HEADER, MCP_SELECTION_PREFIX
+    from omnigent.mcp_selection import (
+        FACTORY_MCP_SELECTION,
+        FACTORY_MCP_SERVICE,
+        MCP_SELECTION_HEADER,
+        MCP_SELECTION_PREFIX,
+    )
     from tests.server.helpers import build_agent_bundle
 
     bundle = build_agent_bundle("selected-agent")
-    labels = [{MCP_SELECTION_PREFIX + "tracker": "1"}, {MCP_SELECTION_PREFIX + "tracker": "0"}, {}]
+    labels = [
+        {MCP_SELECTION_PREFIX + "tracker": "1"},
+        {MCP_SELECTION_PREFIX + "tracker": "0"},
+        {},
+        # The server's Factory service loads like any registry selection.
+        {FACTORY_MCP_SELECTION: "1"},
+    ]
 
     def handler(request):
         assert request.headers[MCP_SELECTION_HEADER] == "1"
@@ -4540,14 +4551,15 @@ async def test_runner_selection_changes_without_rewriting_cached_bundle(tmp_path
             await _resolve_agent_spec_from_server(
                 client, _AgentSpecCache(tmp_path), "ag_selected", session_id="session"
             )
-            for _ in range(3)
+            for _ in range(4)
         ]
     assert [[s.name for s in result.spec.mcp_servers] for result in results] == [
         ["tracker"],
         [],
         [],
+        [FACTORY_MCP_SERVICE],
     ]
-    assert len({result.workdir for result in results}) == 3
+    assert len({result.workdir for result in results}) == 4
     assert "registry" not in (results[0].workdir / "config.yaml").read_text()
 
 

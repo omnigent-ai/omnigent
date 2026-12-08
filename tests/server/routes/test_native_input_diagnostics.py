@@ -391,3 +391,156 @@ async def test_uncertain_or_interrupted_input_does_not_report_missing_message(
     assert all(item.type != "error" for item in saved.values())
     assert "item_id" not in attrs and "error_item_id" not in attrs
     assert pending_inputs.snapshot_for(conv.id) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cancelled", [False, True])
+async def test_receipt_expiry_publishes_its_persisted_error_without_failing_a_later_turn(
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    record_property,
+    cancelled: bool,
+) -> None:
+    import asyncio
+
+    from omnigent.entities.conversation import ErrorData
+    from omnigent.server import startup_inputs
+    from omnigent.server.host_registry import HostRegistry
+    from omnigent.server.startup_inputs import ManagedStartupInputs, restore_pending_inputs
+    from tests._helpers.polling import poll_until_async
+
+    assert startup_inputs._RECEIPT_TIMEOUT_S == 600.0
+    real_asyncio = asyncio
+    fire_expiry = asyncio.Event()
+    registered_delays: list[float] = []
+
+    class ReceiptClock:
+        def __getattr__(self, name):
+            return getattr(real_asyncio, name)
+
+        async def sleep(self, delay):
+            registered_delays.append(delay)
+            await fire_expiry.wait()
+
+    monkeypatch.setattr(startup_inputs, "asyncio", ReceiptClock())
+    logger = logging.getLogger("owned-expiry-sse")
+    monkeypatch.setattr(logger, "level", logging.INFO)
+    monkeypatch.setattr(logger, "propagate", False)
+    logger.addHandler(caplog.handler)
+    monkeypatch.setattr(session_stream, "sse_logging_enabled", lambda: True)
+    monkeypatch.setattr(session_stream, "sse_event_logger", lambda: logger)
+    published: list[dict] = []
+    original_publish = session_stream.publish
+
+    def observe_publish(session_id, event):
+        published.append(event)
+        return original_publish(session_id, event)
+
+    monkeypatch.setattr(session_stream, "publish", observe_publish)
+    store = SqlAlchemyConversationStore(db_uri)
+    conv = store.create_conversation(
+        title="Receipt deadline", labels={"omnigent.wrapper": "codex-native"}
+    )
+    [queued] = store.append(
+        conv.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=PENDING_INPUT_RESPONSE_ID,
+                status="in_progress",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": "owned receipt"}]
+                ),
+                stable_id="a" * 32,
+            )
+        ],
+    )
+    service = ManagedStartupInputs(store, HostRegistry())
+    submissions: list[str] = []
+
+    async def dispatch(context, session_id, event):
+        assert await context.claim(store, session_id)
+        await restore_pending_inputs(store, session_id)
+        pending = pending_inputs.pending_id_for_stable_id(session_id, queued.id)
+        assert pending is not None
+        submissions.append(queued.id)
+        return {"queued": True, "pending_id": pending}
+
+    service.dispatch = dispatch
+    from omnigent.server.routes._sessions.helpers import (
+        _publish_status,
+        _session_active_response_cache,
+        _session_status_cache,
+    )
+
+    _publish_status(conv.id, "running", response_id="codex_later_turn", persist_live_status=False)
+    stream = session_stream.subscribe(conv.id)
+    next_event = asyncio.create_task(anext(stream))
+    try:
+        await poll_until_async(lambda: session_stream.has_subscribers(conv.id), timeout_s=2)
+        await service._deliver_scoped(Mock(), conv.id, queued)
+        await poll_until_async(lambda: bool(registered_delays), timeout_s=2)
+        assert registered_delays == [600.0]
+        if cancelled:
+            store.set_labels(conv.id, {startup_inputs.STARTUP_LABEL: "cancelled"})
+        watches = list(service._receipt_watches.values())
+        assert len(watches) == 1
+        fire_expiry.set()
+        await asyncio.gather(*watches)
+        if not cancelled:
+            await service._report_failure(
+                conv.id,
+                f"unconfirmed_{queued.id}",
+                startup_inputs._UNCONFIRMED_INPUT_NOTE,
+                publish_status=False,
+            )
+        errors = [
+            item for item in store.list_items(conv.id).data if isinstance(item.data, ErrorData)
+        ]
+        if cancelled:
+            assert errors == []
+            assert not [e for e in published if e.get("type") == "response.output_item.done"]
+        else:
+            [failure] = errors
+            assert failure.data.code == "startup_input_failed" and failure.data.level in {
+                None,
+                "error",
+            }
+            [frame] = [
+                e
+                for e in published
+                if e.get("type") == "response.output_item.done"
+                and e.get("item", {}).get("id") == failure.id
+            ]
+            assert frame == await asyncio.wait_for(next_event, timeout=2)
+            [row] = [
+                record_to_row(r, "server")
+                for r in caplog.records
+                if getattr(r, "event_name", None) == "response.output_item.done"
+                and getattr(r, "attributes", {}).get("item_id") == failure.id
+            ]
+            attrs = row["attributes"]
+            assert attrs["item_type"] == "error" and attrs.get("item_level") != "info"
+            assert (
+                attrs["item_code"] == "startup_input_failed"
+                and attrs["item_source"] == "execution"
+            )
+            record_property(
+                "expiry_error_shape",
+                json.dumps({"event_name": row["event_name"], "attributes": attrs}),
+            )
+        assert not [
+            e
+            for e in published
+            if e.get("type") == "session.status" and e.get("status") == "failed"
+        ]
+        assert _session_status_cache.get(conv.id) == "running"
+        assert _session_active_response_cache.get(conv.id) == "codex_later_turn"
+        assert submissions == [queued.id]
+    finally:
+        next_event.cancel()
+        await asyncio.gather(next_event, return_exceptions=True)
+        await stream.aclose()
+        await service.shutdown()
+        logger.removeHandler(caplog.handler)

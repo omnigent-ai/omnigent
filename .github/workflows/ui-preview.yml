@@ -371,6 +371,41 @@ jobs:
             if jq -e '.active_deployment != null or .pending_deployment != null
               or (.default_source_code_path // "") != ""' <<< "$APP_JSON" > /dev/null; then
               echo "App already has a deployment; reusing without recreation"
+              APP_STATE=$(jq -er '.compute_status.state' <<< "$APP_JSON")
+              if [ "$APP_STATE" = "STOPPING" ]; then
+                echo "App compute is STOPPING; waiting before starting $APP_NAME"
+                for poll in $(seq 1 40); do
+                  refresh_app
+                  if [ "$APP_STATE" != "STOPPING" ]; then
+                    break
+                  fi
+                  sleep 15
+                done
+                if [ "$APP_STATE" = "STOPPING" ]; then
+                  refresh_app
+                fi
+              fi
+              if [ "$APP_STATE" = "STOPPED" ]; then
+                echo "App compute is STOPPED; starting $APP_NAME"
+                databricks apps start "$APP_NAME" --no-wait
+                APP_STATE="STARTING"
+              fi
+              if [ "$APP_STATE" = "STARTING" ] || [ "$APP_STATE" = "UPDATING" ]; then
+                for poll in $(seq 1 40); do
+                  refresh_app
+                  if [ "$APP_STATE" = "ACTIVE" ] || [ "$APP_STATE" = "ERROR" ] || [ "$APP_STATE" = "DELETING" ]; then
+                    break
+                  fi
+                  sleep 15
+                done
+                if [ "$APP_STATE" != "ACTIVE" ] && [ "$APP_STATE" != "ERROR" ] && [ "$APP_STATE" != "DELETING" ]; then
+                  refresh_app
+                fi
+              fi
+              if [ "$APP_STATE" != "ACTIVE" ]; then
+                echo "::error::Existing deployed app compute did not become ACTIVE (last state: $APP_STATE)"
+                exit 1
+              fi
               break
             fi
 

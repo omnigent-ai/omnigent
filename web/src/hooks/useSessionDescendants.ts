@@ -6,9 +6,9 @@ import {
   type ChildSessionInfo,
   type ChildSessionsResponse,
   type ChildSessionWire,
+  childSessionInfoFromWire,
   isStaleCursorResponse,
   MAX_TREE_DEPTH,
-  parseChildSessionError,
 } from "@/hooks/useChildSessions";
 import { authenticatedFetch } from "@/lib/identity";
 import { setSessionParent } from "@/lib/sessionHost";
@@ -18,22 +18,6 @@ import {
   classifySubAgentReadError,
 } from "@/lib/subAgentPullRequestDiagnostics";
 
-function childSessionInfoFromWire(row: ChildSessionWire): ChildSessionInfo {
-  return {
-    id: row.id,
-    title: row.title,
-    task_summary: row.task_summary ?? null,
-    tool: row.tool,
-    session_name: row.session_name,
-    labels: row.labels ?? {},
-    current_task_status: row.current_task_status,
-    last_task_error: parseChildSessionError(row.last_task_error),
-    busy: row.busy,
-    last_message_preview: row.last_message_preview ?? null,
-    pending_elicitations_count: row.pending_elicitations_count ?? 0,
-    routed_model: row.routed_model ?? null,
-  };
-}
 /** Sub-agents a session's pull request list reads at once, at most. */
 export const SUB_AGENT_LIST_CAP = 1000;
 /** One sub-agent in a session's tree, with the session that spawned it. */

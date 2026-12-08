@@ -31,6 +31,7 @@ function loadPreload({ platform = "linux", fullScreen = false } = {}) {
   };
   vm.runInNewContext(PRELOAD, {
     console,
+    File,
     process: { platform },
     document: {
       documentElement: {
@@ -138,6 +139,68 @@ describe("local folder bridge", () => {
     assert.deepEqual(h.invokes.at(-1), {
       channel: "omnigent:dropped-file-path",
       args: "/Users/me/app",
+    });
+  });
+});
+
+describe("terminal local paths bridge", () => {
+  /** A dropped File; the fake webUtils reads its `path`, as Electron resolves a real drop's. */
+  function droppedFile(name, filePath) {
+    const file = new File(["x"], name);
+    Object.defineProperty(file, "path", { value: filePath });
+    return file;
+  }
+
+  it("sends main the paths webUtils resolves for the dropped Files, in order", async () => {
+    const h = loadPreload();
+    const files = [droppedFile("b", "/Users/example/b"), droppedFile("a", "/Users/example/a")];
+
+    await h.desktop.terminalLocalPaths({ requestId: "drop-1", sessionHostId: "host_1", files });
+
+    // Copies in this realm: the preload builds its values in the harness's context.
+    assert.deepEqual(JSON.parse(JSON.stringify(h.invokes.at(-1))), {
+      channel: "omnigent:terminal-local-paths",
+      args: {
+        requestId: "drop-1",
+        sessionHostId: "host_1",
+        paths: ["/Users/example/b", "/Users/example/a"],
+      },
+    });
+  });
+
+  // A string or a plain object could carry a path the user never dropped.
+  it("refuses anything but Files without asking main", async () => {
+    const h = loadPreload();
+    for (const files of [
+      undefined,
+      [],
+      ["/etc/passwd"],
+      [{ path: "/etc/passwd" }],
+      [droppedFile("a", "/Users/example/a"), "/etc/passwd"],
+    ]) {
+      // oxlint-disable-next-line no-await-in-loop -- one refusal checked after another.
+      const answer = await h.desktop.terminalLocalPaths({
+        requestId: "drop-1",
+        sessionHostId: "host_1",
+        files,
+      });
+      assert.deepEqual(JSON.parse(JSON.stringify(answer)), {
+        ok: false,
+        refused: "invalid_request",
+      });
+    }
+    assert.equal(
+      h.invokes.filter((invoke) => invoke.channel === "omnigent:terminal-local-paths").length,
+      0,
+    );
+  });
+
+  it("forwards a cancel for the page's own request", () => {
+    const h = loadPreload();
+    h.desktop.cancelTerminalLocalPaths("drop-1");
+    assert.deepEqual(h.sends.at(-1), {
+      channel: "omnigent:terminal-local-paths-cancel",
+      args: "drop-1",
     });
   });
 });

@@ -8,7 +8,7 @@ import os
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -264,6 +264,37 @@ def test_import_command_binds_local_host_when_configured(tmp_path: Path) -> None
     assert json.loads(route.calls.last.request.content)["host_id"] == (
         "a1b2c3d4e5f67890abcdef1234567890"
     )
+
+
+@respx.mock
+def test_import_command_no_host_skips_binding(tmp_path: Path) -> None:
+    """``--no-host`` leaves the imported session unbound even on a registered host."""
+    from omnigent.host.identity import HostIdentity
+
+    session_id = "a1b2c3d4-1234-5678-9abc-def01234567c"
+    _write_claude_transcript(tmp_path, session_id, text="stay unbound")
+    route = respx.post(f"{_BASE}/v1/imports").mock(
+        return_value=httpx.Response(
+            201,
+            json={"session_id": "conv_unbound", "status": "imported", "item_count": 1},
+        )
+    )
+
+    identity = HostIdentity(host_id="a1b2c3d4e5f67890abcdef1234567890", name="my-box")
+    identity_read = MagicMock(return_value=identity)
+    with (
+        patch("omnigent.cli._resolve_attach_server", return_value=_BASE),
+        patch("omnigent.host.identity.load_host_identity_if_present", identity_read),
+    ):
+        result = CliRunner().invoke(
+            cli,
+            ["import", "--harness", "claude", "--session", session_id, "--no-host"],
+            env={"HOME": str(tmp_path)},
+        )
+
+    assert result.exit_code == 0, result.output
+    identity_read.assert_not_called()
+    assert "host_id" not in json.loads(route.calls.last.request.content)
 
 
 @respx.mock

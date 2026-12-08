@@ -228,6 +228,21 @@ class CodexAppServerSilentStartTimeout(RuntimeError):
         self.last_error_type = last_error_type
 
 
+class _CodexAppServerStartupResourceUnavailable(RuntimeError):
+    """The app-server exited before initialization on a temporary resource refusal."""
+
+
+def _startup_resource_unavailable(recent_stderr: Sequence[str]) -> bool:
+    """Recognize fatal local resource errors without retrying unrelated stderr warnings."""
+    for raw_line in recent_stderr:
+        line = raw_line.strip()
+        if line.startswith("Thread spawn failed.: Os {") and "kind: WouldBlock," in line:
+            return True
+        if line.startswith("Error: ") and "Resource temporarily unavailable (os error " in line:
+            return True
+    return False
+
+
 # Codex's whole stderr line when the selected model_provider has no table.
 _MISSING_MODEL_PROVIDER_LINE = re.compile(r"Error: Model provider `([^`]+)` not found")
 
@@ -1374,6 +1389,11 @@ class CodexAppServerClient:
             },
         )
         await self.notify("initialized")
+
+    def discard_transport(self) -> None:
+        """Abort this client's failed transport without waiting for a close handshake."""
+        if self._ws is not None:
+            self._ws.transport.abort()
 
     async def close(self) -> None:
         """
@@ -2938,6 +2958,8 @@ class CodexNativeAppServer:
             try:
                 try:
                     startup_client = await self._wait_until_ready()
+                except _CodexAppServerStartupResourceUnavailable:
+                    raise
                 except Exception:
                     fallback = mcp_plan.overrides_after_early_exit()
                     if (
@@ -2955,20 +2977,36 @@ class CodexNativeAppServer:
                         self.socket_path.unlink(missing_ok=True)
                     await self._spawn_app_server_process(resolved_listen)
                     startup_client = await self._wait_until_ready()
-            except CodexAppServerSilentStartTimeout as silent:
-                # A fresh app-server can stall before initialization; a second spawn
-                # can recover. Reuse the transport: callers captured the listen
-                # URL before start() and hand it to the TUI, forwarder and bridge.
+            except (
+                CodexAppServerSilentStartTimeout,
+                _CodexAppServerStartupResourceUnavailable,
+            ) as transient:
+                silent = isinstance(transient, CodexAppServerSilentStartTimeout)
+                retry_details: dict[str, object] = {
+                    "recent_stderr_bytes": sum(
+                        len(line.encode("utf-8")) for line in (self.recent_stderr or [])
+                    )
+                }
+                if isinstance(transient, CodexAppServerSilentStartTimeout):
+                    retry_details.update(
+                        recent_stderr_bytes=transient.recent_stderr_bytes,
+                        last_error_type=transient.last_error_type,
+                    )
+                # No caller can start a turn before initialization. Keep the
+                # transport callers already captured when replacing this child.
                 with contextlib.suppress(Exception):  # diagnostics never block recovery
                     _logger.warning(
-                        "Codex app-server never initialized and is still running "
-                        "(recent_stderr_bytes=%d); respawning it once on the same transport",
-                        silent.recent_stderr_bytes,
+                        "%s (recent_stderr_bytes=%d); respawning it once on the same transport",
+                        "Codex app-server never initialized and is still running"
+                        if silent
+                        else "Codex app-server exited while startup resources were unavailable",
+                        retry_details["recent_stderr_bytes"],
                         extra=self._startup_snapshot_event(
-                            "codex_app_server_silent_start_respawn",
-                            silent,
-                            recent_stderr_bytes=silent.recent_stderr_bytes,
-                            last_error_type=silent.last_error_type,
+                            "codex_app_server_silent_start_respawn"
+                            if silent
+                            else "codex_app_server_resource_start_respawn",
+                            transient,
+                            **retry_details,
                         ),
                     )
                 await self.close()
@@ -2979,12 +3017,17 @@ class CodexNativeAppServer:
                 if resolved_listen.startswith("unix://"):
                     with contextlib.suppress(FileNotFoundError):
                         self.socket_path.unlink()
+                if not silent:
+                    await asyncio.sleep(0.5)
                 await self._spawn_app_server_process(resolved_listen)
-                # The second spawn gets its own full readiness budget; a second
-                # silent timeout is final.
+                # The replacement gets a full readiness budget; another
+                # retryable failure is final, even if its cause differs.
                 try:
                     startup_client = await self._wait_until_ready()
-                except CodexAppServerSilentStartTimeout as second:
+                except (
+                    CodexAppServerSilentStartTimeout,
+                    _CodexAppServerStartupResourceUnavailable,
+                ) as second:
                     raise RuntimeError(str(second)) from second
             try:
                 # Standalone CLI launches may have no shared catalog snapshot.
@@ -3313,6 +3356,8 @@ class CodexNativeAppServer:
             respawns it once.
         :raises CodexModelProviderMissingError: If the app-server exits because
             its config selects an undefined model provider.
+        :raises _CodexAppServerStartupResourceUnavailable: If initialization
+            exits on an explicit temporary resource refusal.
         :raises RuntimeError: If the app-server exits early.
         """
         loop = asyncio.get_running_loop()
@@ -3320,6 +3365,9 @@ class CodexNativeAppServer:
         last_error: Exception | None = None
         while loop.time() < deadline:
             if self.proc is not None and self.proc.returncode is not None:
+                if self.stderr_task is not None:
+                    # Buffered fatal output may still be waiting in the pipe.
+                    await asyncio.wait({self.stderr_task}, timeout=1.0)
                 recent_stderr = self.recent_stderr or []
                 provider = _missing_model_provider(recent_stderr)
                 if provider is not None:
@@ -3327,7 +3375,10 @@ class CodexNativeAppServer:
                         provider, _codex_home_config_source_from_env() / "config.toml"
                     )
                 detail = " | ".join(recent_stderr[-5:])
-                raise RuntimeError(f"Codex app-server exited early: {detail}")
+                message = f"Codex app-server exited early: {detail}"
+                if _startup_resource_unavailable(recent_stderr):
+                    raise _CodexAppServerStartupResourceUnavailable(message)
+                raise RuntimeError(message)
             client: CodexAppServerClient | None = None
             try:
                 if self.listen_url and self.listen_url.startswith("ws://"):

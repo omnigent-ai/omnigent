@@ -1,0 +1,1168 @@
+"""Live view of a Chrome reachable from the runner over the DevTools protocol.
+
+The runner's operator points ``OMNIGENT_CHROME_BROWSER_CDP_URL`` at a Chrome
+started with ``--remote-debugging-port`` on the runner's own machine. A viewer
+attaches over a WebSocket and gets that Chrome's page as a stream of JPEG
+frames, and sends back pointer, keyboard and navigation messages.
+
+Wire protocol, viewer side:
+
+- Binary, runner to viewer: one frame, see :func:`encode_frame`.
+- Text JSON, runner to viewer: ``ready``, ``state``, ``notice``, ``profile``.
+- Text JSON, viewer to runner: ``frame_ack``, ``resize``, ``mouse``, ``key``,
+  ``text``, ``navigate``, ``back``, ``forward``, ``reload``, ``select_tab``.
+
+A read-only viewer gets frames and state; everything it sends except
+``frame_ack`` is dropped.
+
+When the host owns Chrome it also sets ``OMNIGENT_CHROME_BROWSER_STATE_FILE``,
+and each session works in its own tabs, recorded in that file: a session
+claims the tabs no session owns when it attaches, opens a blank tab when it
+has none, and gets the tabs its own tabs open. Its picker lists only its tabs.
+Without a state file every viewer sees every tab.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import contextlib
+import json
+import logging
+import os
+import time
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Final, Protocol
+from urllib.parse import urlsplit, urlunsplit
+
+import httpx
+from fastapi import FastAPI, Query, WebSocket
+
+from omnigent.runner.chrome_browser_profile import (
+    ChromeBrowserProfileSetup,
+    ProfileStateReader,
+    ProfileStatus,
+    configured_profile_setup,
+    profile_status,
+)
+from omnigent.runner.chrome_browser_state import (
+    CHROME_BROWSER_STATE_FILE_ENV,
+    CLOSING_TAB_OWNER,
+    SETUP_RUNNING,
+    ChromeBrowserState,
+    read_state,
+    update_state,
+)
+from omnigent.runner.identity import RUNNER_ID_ENV_VAR
+
+_logger = logging.getLogger(__name__)
+
+CHROME_BROWSER_CDP_URL_ENV: Final[str] = "OMNIGENT_CHROME_BROWSER_CDP_URL"
+
+# Application close codes; the web pane stops on "not configured" and retries the rest.
+WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED: Final[int] = 4404
+WS_CLOSE_CHROME_BROWSER_PAGE_GONE: Final[int] = 4405
+WS_CLOSE_CHROME_BROWSER_UNREACHABLE: Final[int] = 4502
+# The host is signing its Chrome profile in; the pane retries until setup ends.
+WS_CLOSE_CHROME_BROWSER_SETTING_UP: Final[int] = 4409
+
+_LOOPBACK_HOSTS: Final[frozenset[str]] = frozenset({"localhost", "127.0.0.1", "::1"})
+_DISCOVERY_TIMEOUT_S: Final[float] = 5.0
+_COMMAND_TIMEOUT_S: Final[float] = 10.0
+# Chrome sends screencast frames base64-encoded inside one JSON message.
+_CDP_MAX_MESSAGE_BYTES: Final[int] = 64 * 1024 * 1024
+
+_JPEG_QUALITY: Final[int] = 70
+# Frames a viewer may hold unacknowledged before newer ones replace the waiting one.
+_MAX_FRAMES_IN_FLIGHT: Final[int] = 2
+_FRAME_ACK_TIMEOUT_S: Final[float] = 2.0
+# How often an attached viewer re-checks the host's Chrome browser state file.
+_PROFILE_STATE_POLL_S: Final[float] = 1.0
+
+_MIN_VIEWPORT: Final[int] = 200
+_MAX_VIEWPORT_WIDTH: Final[int] = 3840
+_MAX_VIEWPORT_HEIGHT: Final[int] = 2160
+_MAX_COORDINATE: Final[float] = 100_000.0
+_MAX_KEY_FIELD_CHARS: Final[int] = 64
+_MAX_INSERT_TEXT_CHARS: Final[int] = 64 * 1024
+_MAX_URL_CHARS: Final[int] = 8192
+# New tabs to try when other sessions keep claiming them first.
+_CREATE_TAB_ATTEMPTS: Final[int] = 3
+# How often a quiet viewer rereads its session's tabs, which other viewers may change.
+_OWNERSHIP_SYNC_S: Final[float] = 2.0
+
+_MOUSE_EVENT_TYPES: Final[Mapping[str, str]] = {
+    "move": "mouseMoved",
+    "down": "mousePressed",
+    "up": "mouseReleased",
+    "wheel": "mouseWheel",
+}
+_MOUSE_BUTTONS: Final[frozenset[str]] = frozenset({"none", "left", "middle", "right"})
+# Pages a viewer never follows: Chrome's own UI and extension pages.
+_HIDDEN_TAB_URL_PREFIXES: Final[tuple[str, ...]] = ("devtools://", "chrome-extension://")
+_NAVIGABLE_SCHEMES: Final[frozenset[str]] = frozenset({"http", "https"})
+# Chrome's answer to attaching to a page that policy blocks from debugging.
+_ATTACH_NOT_ALLOWED: Final[str] = "Not allowed"
+
+
+class ChromeBrowserError(Exception):
+    """A Chrome browser problem that should close the viewer with *close_code*."""
+
+    def __init__(self, message: str, *, close_code: int) -> None:
+        super().__init__(message)
+        self.close_code = close_code
+
+
+class CdpCommandError(Exception):
+    """Chrome refused one command; the connection itself is still usable."""
+
+
+class ViewerSocket(Protocol):
+    """The part of a FastAPI ``WebSocket`` the bridge uses."""
+
+    async def receive(self) -> Mapping[str, Any]: ...
+
+    async def send_text(self, data: str) -> None: ...
+
+    async def send_bytes(self, data: bytes) -> None: ...
+
+    async def close(self, code: int = 1000, reason: str | None = None) -> None: ...
+
+
+class CdpTransport(Protocol):
+    """A connected DevTools WebSocket."""
+
+    async def send(self, message: str) -> None: ...
+
+    async def recv(self) -> str | bytes: ...
+
+    async def close(self) -> None: ...
+
+
+def configured_cdp_url(environ: Mapping[str, str] | None = None) -> str | None:
+    """Return the operator's DevTools endpoint, or ``None`` when unset or blank."""
+    value = (environ if environ is not None else os.environ).get(CHROME_BROWSER_CDP_URL_ENV, "")
+    return value.strip() or None
+
+
+def configured_state_file(environ: Mapping[str, str] | None = None) -> Path | None:
+    """Return the host's Chrome browser state file, or ``None`` when Chrome isn't host-owned."""
+    value = (environ if environ is not None else os.environ).get(CHROME_BROWSER_STATE_FILE_ENV, "")
+    return Path(value.strip()) if value.strip() else None
+
+
+@dataclass(frozen=True)
+class TabOwnership:
+    """Which session a viewer belongs to, and where tab owners are recorded."""
+
+    session_id: str
+    state_file: Path
+    # The runner showing the tabs, so the host can close them when it stops.
+    runner_id: str | None = None
+
+    async def recorded(self) -> set[str]:
+        """The tabs recorded for this session right now."""
+        state = await asyncio.to_thread(read_state, self.state_file)
+        return set(state.tabs.get(self.session_id, []))
+
+    async def claim(
+        self, targets: list[Mapping[str, Any]], *, recorded_before: set[str] | None = None
+    ) -> set[str]:
+        """
+        Record this session's tabs among *targets* and return their ids.
+
+        Keeps the session's recorded tabs that still exist, and takes every page
+        no session owns yet: one opened from a known tab, however many pop-ups
+        deep, goes to that tab's session, the rest to this one.
+
+        :param recorded_before: The session's record read before *targets* was
+            listed. Only those tabs are dropped when *targets* lacks them; a tab
+            recorded since is newer than the list. ``None`` treats every
+            recorded tab as older.
+        """
+        pages = {
+            str(target.get("targetId")): target
+            for target in targets
+            if target.get("type") == "page" and target.get("targetId")
+        }
+        owned: set[str] = set()
+
+        def change(state: ChromeBrowserState) -> None:
+            mine = [
+                tab
+                for tab in state.tabs.get(self.session_id, [])
+                if tab in pages or (recorded_before is not None and tab not in recorded_before)
+            ]
+            assigned: dict[str, str] = {}
+
+            def owner(target_id: str) -> str | None:
+                if target_id in mine:
+                    return self.session_id
+                return assigned.get(target_id) or state.tab_owner(target_id)
+
+            unowned = [target_id for target_id in pages if owner(target_id) is None]
+            # Follow opener chains to a fixed point, so enumeration order doesn't matter.
+            progressed = True
+            while progressed:
+                progressed = False
+                for target_id in list(unowned):
+                    opener_owner = owner(str(pages[target_id].get("openerId") or ""))
+                    if opener_owner is not None:
+                        assigned[target_id] = opener_owner
+                        unowned.remove(target_id)
+                        progressed = True
+            # What's left has no known opener; its pop-ups follow it to this session.
+            for target_id in unowned:
+                assigned[target_id] = self.session_id
+            for target_id, session_id in assigned.items():
+                if session_id == self.session_id:
+                    mine.append(target_id)
+                elif session_id == CLOSING_TAB_OWNER:
+                    # A pop-up of a tab being closed goes with it.
+                    state.closing_tabs.append(target_id)
+                else:
+                    state.tabs[session_id].append(target_id)
+            if self.runner_id is not None:
+                state.session_runners[self.session_id] = self.runner_id
+            if mine:
+                state.tabs[self.session_id] = mine
+            else:
+                state.tabs.pop(self.session_id, None)
+            owned.update(mine)
+
+        await asyncio.to_thread(update_state, self.state_file, change)
+        return owned
+
+    async def add(self, target_id: str) -> bool:
+        """Record *target_id* as this session's unless another session has it."""
+        added = False
+
+        def change(state: ChromeBrowserState) -> None:
+            nonlocal added
+            owner = state.tab_owner(target_id)
+            if owner is None:
+                state.tabs.setdefault(self.session_id, []).append(target_id)
+            added = owner in {None, self.session_id}
+
+        await asyncio.to_thread(update_state, self.state_file, change)
+        return added
+
+    async def remove(self, target_id: str) -> None:
+        """Drop *target_id* from this session's record."""
+
+        def change(state: ChromeBrowserState) -> None:
+            tabs = state.tabs.get(self.session_id)
+            if tabs is None or target_id not in tabs:
+                return
+            tabs.remove(target_id)
+            if not tabs:
+                del state.tabs[self.session_id]
+
+        await asyncio.to_thread(update_state, self.state_file, change)
+
+    async def launch_error(self) -> str | None:
+        """Why the host couldn't start Chrome, if it said."""
+        return (await asyncio.to_thread(read_state, self.state_file)).launch_error
+
+
+def validate_cdp_url(raw_url: str) -> str:
+    """
+    Check that *raw_url* names a DevTools endpoint on this machine.
+
+    The DevTools protocol has no authentication, so only loopback is accepted.
+
+    :param raw_url: ``http://127.0.0.1:9222`` or a ``ws://`` browser endpoint.
+    :returns: The URL, trimmed.
+    :raises ChromeBrowserError: If the scheme or host is not allowed.
+    """
+    url = raw_url.strip()
+    parts = urlsplit(url)
+    if parts.scheme not in {"http", "ws"} or parts.username or parts.password:
+        raise ChromeBrowserError(
+            "Chrome browser endpoint must be an http:// or ws:// URL",
+            close_code=WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED,
+        )
+    if (parts.hostname or "").lower() not in _LOOPBACK_HOSTS:
+        raise ChromeBrowserError(
+            "Chrome browser endpoint must be on localhost",
+            close_code=WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED,
+        )
+    return url
+
+
+def browser_websocket_url(cdp_url: str, advertised_url: str) -> str:
+    """
+    Combine the path Chrome advertises with the address the runner reaches it at.
+
+    Chrome reports its own listening address, which differs from the
+    configured one when the port is forwarded.
+    """
+    configured = urlsplit(cdp_url)
+    advertised = urlsplit(advertised_url)
+    return urlunsplit(("ws", configured.netloc, advertised.path, advertised.query, ""))
+
+
+async def resolve_browser_websocket_url(
+    cdp_url: str, *, http_client: httpx.AsyncClient | None = None
+) -> str:
+    """
+    Resolve the configured endpoint to Chrome's browser-level WebSocket URL.
+
+    :param cdp_url: A URL accepted by :func:`validate_cdp_url`.
+    :param http_client: Client for the discovery request; tests inject one.
+    :returns: A ``ws://`` URL on the configured host and port.
+    :raises ChromeBrowserError: If Chrome does not answer the discovery request.
+    """
+    if urlsplit(cdp_url).scheme == "ws":
+        return cdp_url
+    discovery_url = cdp_url.rstrip("/") + "/json/version"
+    try:
+        if http_client is None:
+            # trust_env=False: a proxy must never see a loopback DevTools request.
+            async with httpx.AsyncClient(timeout=_DISCOVERY_TIMEOUT_S, trust_env=False) as client:
+                response = await client.get(discovery_url)
+        else:
+            response = await http_client.get(discovery_url)
+        response.raise_for_status()
+        advertised_url = response.json()["webSocketDebuggerUrl"]
+        if not isinstance(advertised_url, str):
+            raise TypeError("webSocketDebuggerUrl is not a string")
+    except (httpx.HTTPError, KeyError, TypeError, ValueError) as exc:
+        raise ChromeBrowserError(
+            "Chrome browser is not reachable",
+            close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
+        ) from exc
+    return browser_websocket_url(cdp_url, advertised_url)
+
+
+def encode_frame(sequence: int, width: int, height: int, jpeg: bytes) -> bytes:
+    """
+    Pack one frame: a 4-byte big-endian header length, a JSON header, the JPEG.
+
+    :param sequence: The number the viewer echoes in its ``frame_ack``.
+    :param width: Page width in CSS pixels, which pointer coordinates use.
+    :param height: Page height in CSS pixels.
+    :param jpeg: The encoded image.
+    """
+    header = json.dumps(
+        {"seq": sequence, "width": width, "height": height}, separators=(",", ":")
+    ).encode()
+    return len(header).to_bytes(4, "big") + header + jpeg
+
+
+def _number(value: object, *, limit: float = _MAX_COORDINATE) -> float | None:
+    """Return *value* as a finite number within ``±limit``, else ``None``."""
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    if value != value or abs(value) > limit:
+        return None
+    return float(value)
+
+
+def _small_int(value: object, *, maximum: int) -> int:
+    """Return *value* as an integer in ``0..maximum``, or 0 when it is not one."""
+    if isinstance(value, bool) or not isinstance(value, int):
+        return 0
+    return value if 0 <= value <= maximum else 0
+
+
+def _short_text(value: object) -> str:
+    """Return *value* when it is a short string, else an empty string."""
+    return value if isinstance(value, str) and len(value) <= _MAX_KEY_FIELD_CHARS else ""
+
+
+def mouse_event_params(message: Mapping[str, Any]) -> dict[str, Any] | None:
+    """
+    Translate a viewer ``mouse`` message to ``Input.dispatchMouseEvent`` params.
+
+    :returns: The params, or ``None`` when the message is malformed.
+    """
+    event_type = _MOUSE_EVENT_TYPES.get(str(message.get("event")))
+    x = _number(message.get("x"))
+    y = _number(message.get("y"))
+    button = message.get("button", "none")
+    if event_type is None or x is None or y is None or button not in _MOUSE_BUTTONS:
+        return None
+    params: dict[str, Any] = {
+        "type": event_type,
+        "x": x,
+        "y": y,
+        "button": button,
+        "buttons": _small_int(message.get("buttons"), maximum=31),
+        "modifiers": _small_int(message.get("modifiers"), maximum=15),
+    }
+    if event_type in {"mousePressed", "mouseReleased"}:
+        params["clickCount"] = _small_int(message.get("click_count"), maximum=3) or 1
+    if event_type == "mouseWheel":
+        params["deltaX"] = _number(message.get("delta_x")) or 0.0
+        params["deltaY"] = _number(message.get("delta_y")) or 0.0
+    return params
+
+
+def key_event_params(message: Mapping[str, Any]) -> dict[str, Any] | None:
+    """
+    Translate a viewer ``key`` message to ``Input.dispatchKeyEvent`` params.
+
+    :returns: The params, or ``None`` when the message is malformed.
+    """
+    event = message.get("event")
+    if event not in {"down", "up"}:
+        return None
+    text = _short_text(message.get("text"))
+    if event == "up":
+        event_type = "keyUp"
+    else:
+        # Only a key press that carries text inserts a character.
+        event_type = "keyDown" if text else "rawKeyDown"
+    params: dict[str, Any] = {
+        "type": event_type,
+        "key": _short_text(message.get("key")),
+        "code": _short_text(message.get("code")),
+        "windowsVirtualKeyCode": _small_int(message.get("key_code"), maximum=255),
+        "modifiers": _small_int(message.get("modifiers"), maximum=15),
+    }
+    if event_type == "keyDown":
+        params["text"] = text
+    return params
+
+
+def clamp_viewport(width: object, height: object) -> tuple[int, int] | None:
+    """Return a viewport size within Chrome-friendly bounds, or ``None`` if malformed."""
+    w = _number(width)
+    h = _number(height)
+    if w is None or h is None:
+        return None
+    return (
+        max(_MIN_VIEWPORT, min(_MAX_VIEWPORT_WIDTH, round(w))),
+        max(_MIN_VIEWPORT, min(_MAX_VIEWPORT_HEIGHT, round(h))),
+    )
+
+
+def navigable_url(value: object) -> str | None:
+    """Return *value* when a viewer may navigate to it: an http(s) URL."""
+    if not isinstance(value, str) or len(value) > _MAX_URL_CHARS:
+        return None
+    parts = urlsplit(value.strip())
+    if parts.scheme not in _NAVIGABLE_SCHEMES or not parts.netloc:
+        return None
+    return value.strip()
+
+
+def is_viewable_tab(target: Mapping[str, Any]) -> bool:
+    """Whether a DevTools target is a page a viewer can follow."""
+    url = str(target.get("url", ""))
+    return target.get("type") == "page" and not url.startswith(_HIDDEN_TAB_URL_PREFIXES)
+
+
+class CdpConnection:
+    """One DevTools connection: numbered commands, and events on a queue."""
+
+    def __init__(self, transport: CdpTransport) -> None:
+        self._transport = transport
+        self._next_id = 0
+        self._pending: dict[int, asyncio.Future[dict[str, Any]]] = {}
+        self.events: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue()
+        self._reader = asyncio.create_task(self._read())
+
+    async def _read(self) -> None:
+        try:
+            while True:
+                message = json.loads(await self._transport.recv())
+                message_id = message.get("id")
+                if message_id is None:
+                    self.events.put_nowait(message)
+                    continue
+                future = self._pending.pop(message_id, None)
+                if future is None or future.done():
+                    continue
+                if "error" in message:
+                    future.set_exception(CdpCommandError(str(message["error"].get("message"))))
+                else:
+                    future.set_result(message.get("result", {}))
+        except Exception:  # noqa: BLE001 - any transport failure ends the connection
+            pass
+        finally:
+            for future in self._pending.values():
+                if not future.done():
+                    future.set_exception(ConnectionError("DevTools connection closed"))
+            self._pending.clear()
+            # Wake the event consumer so it notices the connection is gone.
+            self.events.put_nowait(None)
+
+    async def _write(
+        self,
+        message_id: int,
+        method: str,
+        params: Mapping[str, Any] | None,
+        session_id: str | None,
+    ) -> None:
+        message: dict[str, Any] = {"id": message_id, "method": method}
+        if params:
+            message["params"] = dict(params)
+        if session_id:
+            message["sessionId"] = session_id
+        await self._transport.send(json.dumps(message, separators=(",", ":")))
+
+    def _allocate_id(self) -> int:
+        self._next_id += 1
+        return self._next_id
+
+    async def command(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Send a command and wait for its result."""
+        message_id = self._allocate_id()
+        future: asyncio.Future[dict[str, Any]] = asyncio.get_running_loop().create_future()
+        # Registered before writing so a fast reply always finds its future.
+        self._pending[message_id] = future
+        try:
+            await self._write(message_id, method, params, session_id)
+            return await asyncio.wait_for(future, timeout=_COMMAND_TIMEOUT_S)
+        finally:
+            self._pending.pop(message_id, None)
+
+    async def notify(
+        self,
+        method: str,
+        params: Mapping[str, Any] | None = None,
+        *,
+        session_id: str | None = None,
+    ) -> None:
+        """Send a command without waiting; its reply is discarded."""
+        await self._write(self._allocate_id(), method, params, session_id)
+
+    async def close(self) -> None:
+        """Close the transport and stop reading."""
+        self._reader.cancel()
+        with contextlib.suppress(asyncio.CancelledError, Exception):
+            await self._reader
+        with contextlib.suppress(Exception):
+            await self._transport.close()
+
+
+@dataclass
+class _ViewerFrames:
+    """Paces frames to one viewer so a slow link sees the current page, not a backlog."""
+
+    in_flight: dict[int, float] = field(default_factory=dict)
+    waiting: bytes | None = None
+    waiting_sequence: int = 0
+    sequence: int = 0
+
+    def next_sequence(self) -> int:
+        self.sequence += 1
+        return self.sequence
+
+    def can_send(self, now: float) -> bool:
+        # An ack that never arrives must not stall the stream.
+        self.in_flight = {
+            seq: sent for seq, sent in self.in_flight.items() if now - sent < _FRAME_ACK_TIMEOUT_S
+        }
+        return len(self.in_flight) < _MAX_FRAMES_IN_FLIGHT
+
+
+class ChromeBrowserSession:
+    """Bridges one viewer WebSocket to one page of the remote Chrome."""
+
+    def __init__(
+        self,
+        viewer: ViewerSocket,
+        cdp: CdpConnection,
+        *,
+        read_only: bool,
+        ownership: TabOwnership | None = None,
+        profile_setup: ChromeBrowserProfileSetup | None = None,
+        profile_state: ProfileStateReader | None = None,
+    ) -> None:
+        self._viewer = viewer
+        self._cdp = cdp
+        self._read_only = read_only
+        self._ownership = ownership
+        # This session's tabs; unused without ownership, where every tab is shown.
+        self._owned: set[str] = set()
+        self._profile_setup = profile_setup
+        self._profile_state = profile_state or ProfileStateReader(None)
+        self._page_url = ""
+        self._profile_status: ProfileStatus | None = None
+        self._frames = _ViewerFrames()
+        self._send_lock = asyncio.Lock()
+        self._tabs: dict[str, dict[str, Any]] = {}
+        # Tabs Chrome refused to attach to, with the URL they showed then.
+        self._refused: dict[str, str] = {}
+        self._target_id: str | None = None
+        self._session_id: str | None = None
+        self._main_frame_id: str | None = None
+        # The session being set up for a tab switch; its frames are shown already.
+        self._incoming_session_id: str | None = None
+        self._loading = False
+        self._viewport: tuple[int, int] | None = None
+
+    async def run(self) -> None:
+        """Serve the viewer until either side goes away."""
+        await self._cdp.command("Target.setDiscoverTargets", {"discover": True})
+        # Read first: a tab this session records after the list is newer than it.
+        recorded = await self._ownership.recorded() if self._ownership is not None else None
+        targets = (await self._cdp.command("Target.getTargets")).get("targetInfos", [])
+        for target in targets:
+            self._note_tab(target)
+        if self._ownership is not None:
+            self._owned = await self._ownership.claim(targets, recorded_before=recorded)
+        await self._attach_first_usable()
+        # Only once a page is shown, so a viewer can't mistake a failing attach for a stream.
+        await self._send_json({"type": "ready", "read_only": self._read_only})
+
+        events = asyncio.create_task(self._pump_events())
+        inputs = asyncio.create_task(self._pump_viewer())
+        profile = asyncio.create_task(self._watch_profile_state())
+        try:
+            done, _pending = await asyncio.wait(
+                {events, inputs, profile}, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in done:
+                task.result()
+        finally:
+            for task in (events, inputs, profile):
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, Exception):
+                    await task
+
+    def _note_tab(self, target: Mapping[str, Any]) -> None:
+        target_id = str(target.get("targetId", ""))
+        if not target_id:
+            return
+        refused_url = self._refused.get(target_id)
+        if refused_url is not None and str(target.get("url", "")) != refused_url:
+            # Chrome may allow the tab once it shows another page.
+            del self._refused[target_id]
+        if is_viewable_tab(target) and target_id not in self._refused:
+            self._tabs[target_id] = {
+                "id": target_id,
+                "title": str(target.get("title", "")),
+                "url": str(target.get("url", "")),
+            }
+        else:
+            self._tabs.pop(target_id, None)
+
+    async def _sync_owned(self) -> bool:
+        """Take in tabs other viewers of this session recorded; True if one is shown."""
+        if self._ownership is None:
+            return False
+        added = await self._ownership.recorded() - self._owned
+        self._owned |= added
+        return bool(added & self._tabs.keys())
+
+    def _shown_tab_ids(self) -> list[str]:
+        """The tabs this viewer may pick: its session's, or all without ownership."""
+        if self._ownership is None:
+            return list(self._tabs)
+        return [target_id for target_id in self._tabs if target_id in self._owned]
+
+    async def _attach_first_usable(self) -> None:
+        """Show the first tab Chrome lets the bridge attach to, or a new blank one."""
+        for target_id in self._shown_tab_ids():
+            if await self._attach(target_id):
+                return
+        created_id = await self._create_own_tab()
+        if not await self._attach(created_id):
+            raise ChromeBrowserError(
+                "Chrome refused to show any tab", close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE
+            )
+
+    async def _create_own_tab(self) -> str:
+        """Open a blank tab, in its own window when sessions share Chrome, and record it.
+
+        Another session's viewer may claim a new tab before it is recorded here;
+        that tab stays theirs and this session opens another.
+        """
+        params: dict[str, Any] = {"url": "about:blank"}
+        if self._ownership is not None:
+            # Chrome paints only the front tab of a window, so sessions sharing one freeze.
+            params["newWindow"] = True
+        for _attempt in range(_CREATE_TAB_ATTEMPTS):
+            created = await self._cdp.command("Target.createTarget", params)
+            created_id = str(created["targetId"])
+            if self._ownership is None:
+                return created_id
+            if await self._ownership.add(created_id):
+                self._owned.add(created_id)
+                return created_id
+        raise ChromeBrowserError(
+            "Chrome browser tabs kept going to other sessions",
+            close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
+        )
+
+    async def _adopt_opened_tab(self, target: Mapping[str, Any]) -> None:
+        """Take a tab one of this session's tabs opened, such as a pop-up."""
+        target_id = str(target.get("targetId", ""))
+        if (
+            self._ownership is None
+            or target.get("type") != "page"
+            or not target_id
+            or target_id in self._owned
+            or target.get("openerId") not in self._owned
+        ):
+            return
+        if await self._ownership.add(target_id):
+            self._owned.add(target_id)
+
+    def _refuse(self, target_id: str) -> None:
+        # Managed-profile policy can block debugging a page, such as a force-installed
+        # extension's New Tab page; such a tab is skipped until it shows another page.
+        tab = self._tabs.pop(target_id, None)
+        self._refused[target_id] = str(tab.get("url", "")) if tab else ""
+        _logger.info("Chrome refused to attach to a tab; skipping it")
+
+    async def _attach(self, target_id: str) -> bool:
+        """
+        Move the stream to *target_id*.
+
+        :returns: ``False`` when policy blocks attaching; the current tab stays shown.
+        :raises CdpCommandError: When the attach fails for another reason.
+        """
+        try:
+            attached = await self._cdp.command(
+                "Target.attachToTarget", {"targetId": target_id, "flatten": True}
+            )
+        except CdpCommandError as exc:
+            if str(exc) != _ATTACH_NOT_ALLOWED:
+                raise
+            self._refuse(target_id)
+            return False
+        session_id = str(attached["sessionId"])
+        # Set the new tab up fully before switching, so a failure leaves the current one shown.
+        self._incoming_session_id = session_id
+        try:
+            main_frame_id = await self._set_up_page(target_id, session_id)
+        except Exception:
+            with contextlib.suppress(Exception):
+                await self._detach(session_id)
+            if self._target_id is not None:
+                # Setup brought the new tab to the front; put the shown one back.
+                with contextlib.suppress(Exception):
+                    await self._cdp.command("Target.activateTarget", {"targetId": self._target_id})
+            raise
+        finally:
+            self._incoming_session_id = None
+        previous_session_id = self._session_id
+        self._target_id = target_id
+        self._session_id = session_id
+        self._main_frame_id = main_frame_id
+        self._loading = False
+        if previous_session_id is not None:
+            with contextlib.suppress(Exception):
+                await self._detach(previous_session_id)
+        await self._send_state()
+        return True
+
+    async def _set_up_page(self, target_id: str, session_id: str) -> str | None:
+        """Enable, size and start screencasting the page; returns its main frame id."""
+        await self._cdp.command("Page.enable", session_id=session_id)
+        frame_tree = await self._cdp.command("Page.getFrameTree", session_id=session_id)
+        # Chrome only paints, and so only screencasts, the tab in front.
+        with contextlib.suppress(Exception):
+            await self._cdp.command("Target.activateTarget", {"targetId": target_id})
+        if self._viewport is not None:
+            await self._apply_viewport(session_id)
+        await self._start_screencast(session_id)
+        return frame_tree.get("frameTree", {}).get("frame", {}).get("id")
+
+    async def _detach(self, session_id: str) -> None:
+        await self._cdp.command("Target.detachFromTarget", {"sessionId": session_id})
+
+    async def _start_screencast(self, session_id: str | None = None) -> None:
+        await self._cdp.command(
+            "Page.startScreencast",
+            {"format": "jpeg", "quality": _JPEG_QUALITY, "everyNthFrame": 1},
+            session_id=session_id or self._session_id,
+        )
+
+    async def _restart_screencast(self) -> None:
+        # A running screencast keeps the frame size it started with.
+        with contextlib.suppress(CdpCommandError):
+            await self._page("Page.stopScreencast")
+        await self._start_screencast()
+
+    async def _page(self, method: str, params: Mapping[str, Any] | None = None) -> dict[str, Any]:
+        return await self._cdp.command(method, params, session_id=self._session_id)
+
+    async def _page_notify(self, method: str, params: Mapping[str, Any]) -> None:
+        await self._cdp.notify(method, params, session_id=self._session_id)
+
+    async def _apply_viewport(self, session_id: str | None = None) -> None:
+        if self._viewport is None:
+            return
+        width, height = self._viewport
+        await self._cdp.command(
+            "Emulation.setDeviceMetricsOverride",
+            # deviceScaleFactor 0 keeps Chrome's own scale.
+            {"width": width, "height": height, "deviceScaleFactor": 0, "mobile": False},
+            session_id=session_id or self._session_id,
+        )
+
+    async def _send_json(self, payload: Mapping[str, Any]) -> None:
+        async with self._send_lock:
+            await self._viewer.send_text(json.dumps(payload, separators=(",", ":")))
+
+    async def _send_state(self) -> None:
+        try:
+            history = await self._page("Page.getNavigationHistory")
+        except CdpCommandError:
+            # The page is between documents; the navigation's next event sends state.
+            return
+        entries = history.get("entries", [])
+        index = history.get("currentIndex", 0)
+        current = entries[index] if 0 <= index < len(entries) else {}
+        self._page_url = str(current.get("url", ""))
+        await self._send_json(
+            {
+                "type": "state",
+                "url": current.get("url", ""),
+                "title": current.get("title", ""),
+                "can_go_back": index > 0,
+                "can_go_forward": index < len(entries) - 1,
+                "loading": self._loading,
+                "tab_id": self._target_id,
+                "tabs": [self._tabs[target_id] for target_id in self._shown_tab_ids()],
+            }
+        )
+        await self._report_profile()
+
+    async def _report_profile(self) -> None:
+        """Send a ``profile`` message when the page or the host's setup state changed it."""
+        state, _changed = self._profile_state.read()
+        status = profile_status(self._page_url, self._profile_setup, state)
+        if status == self._profile_status:
+            return
+        if self._profile_status is not None or status.status != "ready":
+            _logger.info("Chrome browser profile status is %s", status.status)
+        self._profile_status = status
+        await self._send_json(status.to_message())
+
+    async def _watch_profile_state(self) -> None:
+        """Pick up the host's setup state while attached; re-reads only on change."""
+        while True:
+            await asyncio.sleep(_PROFILE_STATE_POLL_S)
+            _state, changed = self._profile_state.read()
+            if changed:
+                # read() above consumed the change; report from the cached state.
+                await self._report_profile()
+
+    async def _pump_events(self) -> None:
+        while True:
+            try:
+                event = await asyncio.wait_for(self._cdp.events.get(), timeout=_OWNERSHIP_SYNC_S)
+            except TimeoutError:
+                if await self._sync_owned():
+                    await self._send_state()
+                continue
+            if event is None:
+                raise ChromeBrowserError(
+                    "Chrome browser disconnected",
+                    close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
+                )
+            try:
+                await self._handle_event(event)
+            except (CdpCommandError, TimeoutError) as exc:
+                _logger.debug("Chrome browser event %s failed: %s", event.get("method"), exc)
+
+    async def _handle_event(self, event: Mapping[str, Any]) -> None:
+        method = event.get("method")
+        params = event.get("params", {})
+        if method in {"Target.targetCreated", "Target.targetInfoChanged"}:
+            target = params.get("targetInfo", {})
+            self._note_tab(target)
+            await self._sync_owned()
+            await self._adopt_opened_tab(target)
+            await self._send_state()
+            return
+        if method == "Target.targetDestroyed":
+            target_id = str(params.get("targetId", ""))
+            self._tabs.pop(target_id, None)
+            self._refused.pop(target_id, None)
+            if self._ownership is not None and target_id in self._owned:
+                self._owned.discard(target_id)
+                await self._ownership.remove(target_id)
+            if params.get("targetId") == self._target_id:
+                raise ChromeBrowserError(
+                    "the page was closed", close_code=WS_CLOSE_CHROME_BROWSER_PAGE_GONE
+                )
+            await self._send_state()
+            return
+        event_session_id = event.get("sessionId")
+        if event_session_id is None:
+            return
+        if method == "Page.screencastFrame":
+            if event_session_id in {self._session_id, self._incoming_session_id}:
+                await self._handle_frame(params, str(event_session_id))
+            return
+        if event_session_id != self._session_id:
+            return
+        if method in {"Page.frameStartedLoading", "Page.frameStoppedLoading"}:
+            if params.get("frameId") == self._main_frame_id:
+                self._loading = method == "Page.frameStartedLoading"
+                await self._send_state()
+        elif method == "Page.frameNavigated":
+            if params.get("frame", {}).get("id") == self._main_frame_id:
+                # A new renderer process starts without the emulated size.
+                await self._apply_viewport()
+                await self._send_state()
+        elif method == "Page.navigatedWithinDocument":
+            await self._send_state()
+        elif method == "Page.javascriptDialogOpening":
+            await self._handle_dialog(params)
+
+    async def _handle_frame(self, params: Mapping[str, Any], session_id: str) -> None:
+        # Acknowledge at once; the viewer, not Chrome, is what gets paced.
+        await self._cdp.notify(
+            "Page.screencastFrameAck",
+            {"sessionId": params.get("sessionId")},
+            session_id=session_id,
+        )
+        metadata = params.get("metadata", {})
+        sequence = self._frames.next_sequence()
+        frame = encode_frame(
+            sequence,
+            round(metadata.get("deviceWidth", 0)),
+            round(metadata.get("deviceHeight", 0)),
+            base64.b64decode(params.get("data", "")),
+        )
+        if self._frames.can_send(time.monotonic()):
+            # Anything still queued is older than this frame.
+            self._frames.waiting = None
+            await self._send_frame(sequence, frame)
+        else:
+            self._frames.waiting = frame
+            self._frames.waiting_sequence = sequence
+
+    async def _send_frame(self, sequence: int, frame: bytes) -> None:
+        self._frames.in_flight[sequence] = time.monotonic()
+        async with self._send_lock:
+            await self._viewer.send_bytes(frame)
+
+    async def _handle_dialog(self, params: Mapping[str, Any]) -> None:
+        # A screencast cannot show a dialog, and an open one blocks the page.
+        kind = params.get("type")
+        accept = kind in {"alert", "beforeunload"}
+        await self._page("Page.handleJavaScriptDialog", {"accept": accept})
+        await self._send_json(
+            {
+                "type": "notice",
+                "message": (
+                    f"The page opened a dialog ({kind}), which was "
+                    f"{'accepted' if accept else 'dismissed'}."
+                ),
+            }
+        )
+
+    async def _pump_viewer(self) -> None:
+        while True:
+            message = await self._viewer.receive()
+            if message.get("type") == "websocket.disconnect":
+                return
+            text = message.get("text")
+            if text is None:
+                continue
+            try:
+                payload = json.loads(text)
+            except ValueError:
+                continue
+            if isinstance(payload, dict):
+                await self._handle_viewer_message(payload)
+
+    async def _handle_viewer_message(self, payload: Mapping[str, Any]) -> None:
+        kind = payload.get("type")
+        if kind == "frame_ack":
+            self._frames.in_flight.pop(_small_int(payload.get("seq"), maximum=2**53), None)
+            if self._frames.waiting is not None and self._frames.can_send(time.monotonic()):
+                frame, sequence = self._frames.waiting, self._frames.waiting_sequence
+                self._frames.waiting = None
+                await self._send_frame(sequence, frame)
+            return
+        if self._read_only:
+            return
+        try:
+            await self._handle_control(kind, payload)
+        except CdpCommandError:
+            # Chrome refuses commands while a page is being replaced; the viewer can retry.
+            await self._send_json(
+                {"type": "notice", "message": "The browser didn't accept that. Try again."}
+            )
+        except TimeoutError:
+            # A slow page answers a navigation late; the stream keeps going meanwhile.
+            await self._send_json(
+                {"type": "notice", "message": "The browser is taking a while to respond."}
+            )
+
+    async def _handle_control(self, kind: object, payload: Mapping[str, Any]) -> None:
+        if kind == "mouse":
+            params = mouse_event_params(payload)
+            if params is not None:
+                await self._page_notify("Input.dispatchMouseEvent", params)
+        elif kind == "key":
+            params = key_event_params(payload)
+            if params is not None:
+                await self._page_notify("Input.dispatchKeyEvent", params)
+        elif kind == "text":
+            text = payload.get("text")
+            if isinstance(text, str) and 0 < len(text) <= _MAX_INSERT_TEXT_CHARS:
+                await self._page_notify("Input.insertText", {"text": text})
+        elif kind == "resize":
+            viewport = clamp_viewport(payload.get("width"), payload.get("height"))
+            if viewport is not None and viewport != self._viewport:
+                self._viewport = viewport
+                await self._apply_viewport()
+                await self._restart_screencast()
+        elif kind == "navigate":
+            url = navigable_url(payload.get("url"))
+            if url is None:
+                await self._send_json(
+                    {"type": "notice", "message": "Only http and https addresses can be opened."}
+                )
+            else:
+                await self._page("Page.navigate", {"url": url})
+        elif kind in {"back", "forward"}:
+            await self._step_history(-1 if kind == "back" else 1)
+        elif kind == "reload":
+            await self._page("Page.reload")
+        elif kind == "select_tab":
+            tab_id = payload.get("id")
+            await self._sync_owned()
+            if (
+                isinstance(tab_id, str)
+                and tab_id in self._shown_tab_ids()
+                and tab_id != self._target_id
+            ):
+                if not await self._attach(tab_id):
+                    await self._send_json(
+                        {"type": "notice", "message": "Chrome doesn't allow showing that tab."}
+                    )
+                    await self._send_state()
+
+    async def _step_history(self, offset: int) -> None:
+        history = await self._page("Page.getNavigationHistory")
+        entries = history.get("entries", [])
+        index = history.get("currentIndex", 0) + offset
+        if 0 <= index < len(entries):
+            await self._page("Page.navigateToHistoryEntry", {"entryId": entries[index]["id"]})
+
+
+async def connect_cdp(websocket_url: str) -> CdpConnection:
+    import websockets.asyncio.client
+
+    try:
+        transport = await websockets.asyncio.client.connect(
+            websocket_url,
+            max_size=_CDP_MAX_MESSAGE_BYTES,
+            # Chrome answers no pings on this socket; the event stream shows liveness.
+            ping_interval=None,
+            open_timeout=_DISCOVERY_TIMEOUT_S,
+        )
+    except Exception as exc:
+        raise ChromeBrowserError(
+            "Chrome browser is not reachable",
+            close_code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
+        ) from exc
+    return CdpConnection(transport)
+
+
+async def bridge_chrome_browser_to_websocket(
+    websocket: ViewerSocket,
+    *,
+    read_only: bool,
+    cdp_url: str | None = None,
+    session_id: str | None = None,
+    state_file: Path | None = None,
+) -> None:
+    """
+    Stream the configured Chrome to an accepted viewer WebSocket until it closes.
+
+    :param websocket: The viewer's WebSocket; the caller has accepted it.
+    :param read_only: Drop the viewer's input and navigation.
+    :param cdp_url: The DevTools endpoint; defaults to the runner's environment.
+    :param session_id: The viewer's session, which owns the tabs it sees when
+        the host owns Chrome.
+    :param state_file: The host's state file; defaults to the runner's environment.
+    """
+    endpoint = cdp_url if cdp_url is not None else configured_cdp_url()
+    state_path = state_file if state_file is not None else configured_state_file()
+    ownership = (
+        TabOwnership(session_id, state_path, runner_id=os.environ.get(RUNNER_ID_ENV_VAR) or None)
+        if session_id is not None and state_path is not None
+        else None
+    )
+    cdp: CdpConnection | None = None
+    try:
+        if endpoint is None:
+            raise ChromeBrowserError(
+                "no Chrome browser is configured on this host",
+                close_code=WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED,
+            )
+        profile_setup = configured_profile_setup()
+        if state_path is not None:
+            state = await asyncio.to_thread(read_state, state_path)
+            if state.setup.state == SETUP_RUNNING:
+                # Setup holds Chrome, and reopens and records each session's tabs
+                # before it ends; attaching earlier would claim them. The host may
+                # run setup on the server's setting, which this runner may lack.
+                setting_up = ProfileStatus(
+                    "setting_up",
+                    message=state.setup.message,
+                    started_by_session=state.setup.started_by_session,
+                )
+                await websocket.send_text(json.dumps(setting_up.to_message()))
+                raise ChromeBrowserError(
+                    "Chrome browser setup is running",
+                    close_code=WS_CLOSE_CHROME_BROWSER_SETTING_UP,
+                )
+        websocket_url = await resolve_browser_websocket_url(validate_cdp_url(endpoint))
+        cdp = await connect_cdp(websocket_url)
+        await ChromeBrowserSession(
+            websocket,
+            cdp,
+            read_only=read_only,
+            ownership=ownership,
+            profile_setup=profile_setup,
+            profile_state=ProfileStateReader(state_path),
+        ).run()
+    except ChromeBrowserError as exc:
+        if exc.close_code == WS_CLOSE_CHROME_BROWSER_UNREACHABLE and ownership is not None:
+            # The host records why it couldn't start Chrome, e.g. its port is taken.
+            if launch_error := await ownership.launch_error():
+                with contextlib.suppress(Exception):
+                    await websocket.send_text(
+                        json.dumps({"type": "notice", "message": launch_error})
+                    )
+        with contextlib.suppress(Exception):
+            await websocket.close(code=exc.close_code, reason=str(exc))
+    except Exception:
+        _logger.exception("Chrome browser bridge failed")
+        with contextlib.suppress(Exception):
+            await websocket.close(
+                code=WS_CLOSE_CHROME_BROWSER_UNREACHABLE, reason="Chrome browser bridge failed"
+            )
+    finally:
+        if cdp is not None:
+            await cdp.close()
+
+
+def register_chrome_browser_routes(app: FastAPI) -> None:
+    """Add the Chrome browser attach route to the runner app."""
+
+    @app.websocket("/v1/sessions/{session_id}/resources/chrome_browser/attach")
+    async def chrome_browser_attach_ws(
+        websocket: WebSocket,
+        session_id: str,
+        read_only: bool = Query(default=False),
+    ) -> None:
+        # The server authorized the viewer for this session before relaying it here.
+        _logger.debug("Chrome browser attach for session %s", session_id)
+        await websocket.accept()
+        await bridge_chrome_browser_to_websocket(
+            websocket, read_only=read_only, session_id=session_id
+        )

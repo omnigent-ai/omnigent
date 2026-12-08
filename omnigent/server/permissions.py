@@ -8,11 +8,100 @@ this single function.
 
 from __future__ import annotations
 
+import contextlib
+from collections.abc import Iterator, Sequence
+from contextvars import ContextVar
+from typing import Protocol
+
+from starlette.types import ASGIApp, Receive, Scope, Send
+
 from omnigent.entities import Conversation, ResolvedAccess
 from omnigent.server.auth import LEVEL_MANAGE, LEVEL_OWNER, effective_admin
 from omnigent.server.sharing_settings import effective_public_level
 from omnigent.stores.conversation_store import ConversationStore
 from omnigent.stores.permission_store import PermissionStore
+
+
+def session_owner_id(
+    conversation_store: ConversationStore,
+    permission_store: PermissionStore | None,
+    conversation: Conversation,
+) -> str | None:
+    """Whose session this is, as projects record their owner: its root session's owner,
+    or ``None`` on a server without permissions. Runs no query on such a server."""
+    if permission_store is None:
+        return None
+    return conversation_store.get_session_owner(conversation.root_conversation_id, owner_only=True)
+
+
+class ProjectSessionAccess(Protocol):
+    """Session access a server's projects confer, beyond the sessions' own grants."""
+
+    def session_levels(
+        self, user_id: str | None, sessions: Sequence[Conversation]
+    ) -> dict[str, int]: ...
+
+    def shares_input(self, user_id: str, session: Conversation) -> bool: ...
+
+
+# The current request's app; unset elsewhere, so projects confer nothing.
+_project_session_access: ContextVar[ProjectSessionAccess | None] = ContextVar(
+    "project_session_access", default=None
+)
+
+
+class ProjectSessionAccessMiddleware:
+    """Make the app's project session access visible to this request's checks."""
+
+    def __init__(self, app: ASGIApp, access: ProjectSessionAccess) -> None:
+        self._app = app
+        self._access = access
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        # Background work started at lifespan keeps sessions' own grants only.
+        if scope["type"] not in ("http", "websocket"):
+            await self._app(scope, receive, send)
+            return
+        with project_session_access_scope(self._access):
+            await self._app(scope, receive, send)
+
+
+@contextlib.contextmanager
+def project_session_access_scope(access: ProjectSessionAccess) -> Iterator[None]:
+    """Let the checks in this scope add the session access *access*'s projects confer."""
+    token = _project_session_access.set(access)
+    try:
+        yield
+    finally:
+        _project_session_access.reset(token)
+
+
+def project_session_levels(
+    user_id: str | None, sessions: Sequence[Conversation]
+) -> dict[str, int]:
+    """Session levels *user_id* holds through the projects *sessions* are filed in.
+
+    Not cached, so a grant, revoke or opt-out applies on the next check. Empty
+    outside a request and while the project's gate is off.
+    """
+    access = _project_session_access.get()
+    return access.session_levels(user_id, sessions) if access is not None else {}
+
+
+def project_shares_input(user_id: str, session: Conversation) -> bool:
+    """Whether *session*'s project lets anyone besides *user_id* add input to it."""
+    access = _project_session_access.get()
+    return access is not None and access.shares_input(user_id, session)
+
+
+def project_level(
+    user_id: str | None, conversation: Conversation, own_level: int | None
+) -> int | None:
+    """The session level *conversation*'s project gives *user_id*, when it could add to
+    *own_level*; a project confers at most MANAGE, so MANAGE or more asks nothing."""
+    if own_level is not None and own_level >= LEVEL_MANAGE:
+        return None
+    return project_session_levels(user_id, [conversation]).get(conversation.id)
 
 
 def check_session_access(
@@ -32,7 +121,8 @@ def check_session_access(
     1. Admin → allow (before conversation lookup)
     2. Conversation not found → deny
     3. Sub-agent → delegate to parent conversation
-    4. Delegate grant check to ``permission_store.check_access``
+    4. Delegate grant check to ``permission_store.check_access``, then to the
+       session's project (:func:`project_session_levels`)
 
     :param user_id: The authenticated user, e.g.
         ``"alice@example.com"``. ``None`` if unauthenticated.
@@ -72,7 +162,10 @@ def check_session_access(
             label_keys=label_keys,
         )
 
-    return permission_store.check_access(user_id, conversation_id, required_level)
+    if permission_store.check_access(user_id, conversation_id, required_level):
+        return True
+    via_project = project_level(user_id, conv, None)
+    return via_project is not None and via_project >= required_level
 
 
 def resolved_allows(access: ResolvedAccess, required_level: int) -> bool:

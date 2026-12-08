@@ -400,13 +400,19 @@ async def _log_commits(
 
 
 async def list_branch_commits(
-    root: Path, request: ListBranchCommitsRequest, checked: CheckedRepository = None
+    root: Path,
+    request: ListBranchCommitsRequest,
+    checked: CheckedRepository = None,
+    *,
+    workspace: Path | None = None,
 ) -> ListBranchCommitsResponse:
     """The commits a head (HEAD when empty) has past its merge base with the base, newest first.
 
-    A base that can't be compared answers with its reason in ``base.unavailable``.
+    A base that can't be compared answers with its reason in ``base.unavailable``. With
+    working-copy snapshots on, HEAD's list also carries the working copy as a commit above it.
 
     :param checked: The repository a folder check already found at ``root``, reused as is.
+    :param workspace: The workspace the request reads; defaults to ``root``.
     """
     deadline = Deadline(LISTING_DEADLINE_S)
     try:
@@ -428,6 +434,14 @@ async def list_branch_commits(
         return ListBranchCommitsResponse(
             base=WorkingCopyBase(unavailable=as_unavailable(error).to_message())
         )
-    return ListBranchCommitsResponse(
+    response = ListBranchCommitsResponse(
         base=comparison.to_message(), commits=commits, truncated=truncated
     )
+    # Only a client that asks: no other caller would read it, so none pays for a capture.
+    if request.include_working_copy and request.head_revision in ("", "HEAD"):
+        from omnigent.host.workspace_git.snapshot_comparison import working_copy_entry
+
+        entry = await working_copy_entry(repository, comparison.head, workspace or root)
+        if entry is not None:
+            response.working_copy.CopyFrom(entry)
+    return response

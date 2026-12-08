@@ -329,7 +329,7 @@ export const PullRequestListPageRow = memo(function PullRequestListPageRow({
                 title={
                   link.availability?.available === false
                     ? link.availability.reason
-                    : "Link to This Session"
+                    : "Link to this session"
                 }
                 disabled={!isCommandAvailable(link.availability)}
                 onClick={link.run}
@@ -342,7 +342,7 @@ export const PullRequestListPageRow = memo(function PullRequestListPageRow({
                 type="button"
                 aria-label={`Remove ${reference} from this session`}
                 title={
-                  isCommandAvailable(removal.availability) ? "Remove from This Session" : undefined
+                  isCommandAvailable(removal.availability) ? "Remove from this session" : undefined
                 }
                 disabled={!isCommandAvailable(removal.availability)}
                 onClick={removal.run}

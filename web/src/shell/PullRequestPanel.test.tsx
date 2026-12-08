@@ -1813,6 +1813,29 @@ describe("PullRequestPanel", () => {
     expect(screen.queryByTestId("diff")).toBeNull();
   });
 
+  it("names a checkout with no remote instead of pointing at sign-in", () => {
+    state.info = {
+      data: {
+        object: "session.github.info",
+        available: true,
+        reason: "no_remote",
+        branch: "main",
+        gh_available: true,
+        authenticated: false,
+        repo: null,
+        pr: null,
+      },
+      isLoading: false,
+      error: null,
+      isFetching: false,
+    };
+    renderPanel();
+    expect(screen.getByText("This checkout has no remote")).toBeInTheDocument();
+    expect(screen.getByText("git remote add origin <url>")).toBeInTheDocument();
+    expect(screen.queryByText(/sign/i)).toBeNull();
+    expect(screen.queryByRole("combobox", { name: "GitHub account" })).toBeNull();
+  });
+
   it("prompts to update the host when it predates the GitHub route", () => {
     // fetchPullRequestInfo synthesizes this payload with no provider.
     state.info = {
@@ -2897,6 +2920,26 @@ describe("derivePullRequestPanelState", () => {
     expect(derivePullRequestPanelState(q({ data: { ...ready, repo: null } })).kind).toBe(
       "repo-unresolved",
     );
+    expect(
+      derivePullRequestPanelState(
+        q({ data: { ...ready, repo: null, pr: null, authenticated: false, reason: "no_remote" } }),
+      ).kind,
+    ).toBe("no-remote");
+    // Installing the CLI can't help a checkout with no remote either.
+    expect(
+      derivePullRequestPanelState(
+        q({
+          data: {
+            ...ready,
+            gh_available: false,
+            authenticated: false,
+            repo: null,
+            pr: null,
+            reason: "no_remote",
+          },
+        }),
+      ).kind,
+    ).toBe("no-remote");
     const noPr = derivePullRequestPanelState(q({ data: { ...ready, pr: null } }));
     expect(noPr).toEqual({ kind: "no-pr", branch: "feat/x" });
     expect(derivePullRequestPanelState(q({ data: ready }))).toEqual({ kind: "ready" });

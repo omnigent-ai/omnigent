@@ -9,6 +9,7 @@ import {
   screen,
   within,
 } from "@testing-library/react";
+import type { ComponentProps } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ENTER_KEY, ESC_KEY, MOD_KEY } from "@/components/KeyboardShortcut";
@@ -2885,4 +2886,286 @@ describe("question custom selection and editing", () => {
       });
     },
   );
+});
+
+describe("ApprovalCard — answers that didn't reach the server", () => {
+  const framework = {
+    id: "framework",
+    question: "Which framework?",
+    multiSelect: false,
+    options: [{ label: "React" }, { label: "Vue" }],
+  };
+  const approvalCard = (props: Partial<ComponentProps<typeof ApprovalCard>> = {}) => (
+    <ApprovalCard
+      elicitationId="elic_x"
+      message="Approve running rm -rf /tmp/cache?"
+      phase="tool_call"
+      policyName="approve_shell_commands"
+      contentPreview="rm -rf /tmp/cache"
+      requestedSchema={{}}
+      status="pending"
+      response={null}
+      {...props}
+    />
+  );
+
+  it("gives a read-only viewer no answer controls, and keeps the request readable", () => {
+    render(approvalCard({ answerable: false }));
+
+    expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
+    expect(screen.getByText("rm -rf /tmp/cache")).toBeInTheDocument();
+    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /reject/i })).toBeNull();
+  });
+
+  it("shows a read-only viewer a question and its options without inputs or Submit", () => {
+    render(
+      approvalCard({
+        elicitationId: "elic_ro_q",
+        message: "Pick one",
+        answerable: false,
+        askUserQuestion: { questions: [framework] },
+      }),
+    );
+
+    const questions = screen.getByTestId("approval-card-questions");
+    expect(within(questions).getByText("Which framework?")).toBeInTheDocument();
+    expect(within(questions).getByText("React")).toBeInTheDocument();
+    expect(within(questions).getByText("Vue")).toBeInTheDocument();
+    expect(screen.queryByRole("radio")).toBeNull();
+    expect(screen.queryByRole("button", { name: /submit|cancel/i })).toBeNull();
+    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+  });
+
+  it("says a send failed offline and resends the same verdict on Retry", () => {
+    const onSubmit = vi.fn();
+    render(approvalCard({ onSubmit, sendFailure: { reason: "offline", action: "accept" } }));
+
+    expect(screen.getByTestId("approval-send-failure")).toHaveTextContent(
+      "Not sent. You're offline.",
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith("elic_x", "accept", undefined, undefined);
+  });
+
+  it("says a send failed for another reason, and offers Retry", () => {
+    render(
+      approvalCard({ onSubmit: vi.fn(), sendFailure: { reason: "failed", action: "decline" } }),
+    );
+
+    expect(screen.getByTestId("approval-send-failure")).toHaveTextContent(
+      "Not sent. Couldn't send.",
+    );
+    expect(screen.getByRole("button", { name: "Retry" })).toBeInTheDocument();
+  });
+
+  it("treats a refused send as read-only, with no Retry, and keeps the request readable", () => {
+    render(
+      approvalCard({ onSubmit: vi.fn(), sendFailure: { reason: "forbidden", action: "accept" } }),
+    );
+
+    expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
+    expect(screen.getByText("rm -rf /tmp/cache")).toBeInTheDocument();
+    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
+    expect(screen.queryByRole("button", { name: /approve/i })).toBeNull();
+  });
+
+  it("keeps the chosen answer in the question form when its send fails", () => {
+    const onSubmit = vi.fn();
+    const question = (sendFailure: ComponentProps<typeof ApprovalCard>["sendFailure"]) =>
+      approvalCard({
+        elicitationId: "elic_q",
+        message: "Pick one",
+        askUserQuestion: { questions: [framework] },
+        onSubmit,
+        sendFailure,
+      });
+    const { rerender } = render(question(null));
+    fireEvent.click(screen.getByLabelText("Vue"));
+
+    rerender(question({ reason: "offline", action: "accept", content: { framework: "Vue" } }));
+    expect(screen.getByLabelText("Vue")).toBeChecked();
+    fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith(
+      "elic_q",
+      "accept",
+      { framework: "Vue" },
+      undefined,
+    );
+  });
+});
+
+describe("ApprovalCard — unconfirmed native delivery and answers that didn't reach the server", () => {
+  const unconfirmed = {
+    state: "unconfirmed" as const,
+    attempt: "retry-1",
+    action: "accept" as const,
+  };
+  const nativeCard = (props: Partial<ComponentProps<typeof ApprovalCard>> = {}) => (
+    <ApprovalCard
+      elicitationId="elic_native"
+      message="Approve running rm -rf /tmp/cache?"
+      phase="tool_call"
+      policyName="approve_shell_commands"
+      contentPreview="rm -rf /tmp/cache"
+      requestedSchema={{}}
+      status="pending"
+      response={null}
+      nativeDelivery={unconfirmed}
+      {...props}
+    />
+  );
+
+  it("gives a read-only viewer no retry for an unconfirmed native delivery, and keeps the request readable", () => {
+    render(nativeCard({ answerable: false }));
+
+    expect(screen.getByText(/Approve running rm -rf/)).toBeInTheDocument();
+    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /retry sending/i })).toBeNull();
+  });
+
+  it("treats a forbidden retry of an unconfirmed native delivery as read-only", () => {
+    render(
+      nativeCard({ onSubmit: vi.fn(), sendFailure: { reason: "forbidden", action: "accept" } }),
+    );
+
+    expect(screen.getByText("Waiting for an editor.")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /retry/i })).toBeNull();
+  });
+
+  it("shows the offline notice on an unconfirmed native delivery, with one Retry that resends the verdict", () => {
+    const onSubmit = vi.fn();
+    render(nativeCard({ onSubmit, sendFailure: { reason: "offline", action: "accept" } }));
+
+    expect(screen.getByTestId("approval-send-failure")).toHaveTextContent(
+      "Not sent. You're offline.",
+    );
+    // The native retry is the only retry control, so the notice adds no second one.
+    expect(screen.getAllByRole("button", { name: /retry/i })).toHaveLength(1);
+    fireEvent.click(screen.getByRole("button", { name: "Retry sending approval" }));
+    // The native retry carries the delivery attempt, as every native verdict does.
+    expect(onSubmit).toHaveBeenCalledExactlyOnceWith("elic_native", "accept", undefined, {
+      native_delivery_attempt: "retry-1",
+    });
+  });
+});
+
+describe("ApprovalCard — shell command and working directory", () => {
+  const props = {
+    elicitationId: "elic_bash",
+    message: "Claude wants to call **Bash**",
+    phase: "pre_tool_use",
+    policyName: "claude_native_permission",
+    requestedSchema: {},
+    status: "pending" as const,
+    response: null,
+  };
+  const multiLineCommand = "git add web\ngit commit -m 'wip'";
+
+  it("shows the whole command with real line breaks, not the JSON preview", () => {
+    const contentPreview = `Bash(${JSON.stringify({ command: multiLineCommand })})`;
+    render(<ApprovalCard {...props} contentPreview={contentPreview} />);
+
+    const command = screen.getByTestId("approval-card-command");
+    expect(command.textContent).toBe(multiLineCommand);
+    expect(screen.queryByTestId("approval-card-command-truncated")).toBeNull();
+    expect(screen.queryByText(/"command"/)).toBeNull();
+  });
+
+  it("says the command was cut short when its preview ends early", () => {
+    const contentPreview = 'Bash({"command": "echo one\\ntwo and more';
+    render(<ApprovalCard {...props} contentPreview={contentPreview} />);
+
+    expect(screen.getByTestId("approval-card-command").textContent).toBe("echo one\ntwo and more");
+    expect(screen.getByTestId("approval-card-command-truncated")).toHaveTextContent(
+      "The command was cut off in the request",
+    );
+  });
+
+  it("keeps the received preview when no command can be recovered from it", () => {
+    render(<ApprovalCard {...props} contentPreview={'Bash({"description": "Lists the fi'} />);
+
+    expect(screen.queryByTestId("approval-card-command")).toBeNull();
+    expect(screen.getByText(/"description"/)).toBeInTheDocument();
+    expect(screen.getByTestId("approval-card-command-truncated")).toBeInTheDocument();
+  });
+
+  it("shows the request's other fields, including a sandbox override", () => {
+    const contentPreview = `Bash(${JSON.stringify({
+      command: "printf review-check",
+      dangerouslyDisableSandbox: true,
+    })})`;
+    render(<ApprovalCard {...props} contentPreview={contentPreview} />);
+
+    expect(screen.getByTestId("approval-card-sandbox-disabled")).toHaveTextContent(
+      "Runs outside the sandbox.",
+    );
+    expect(screen.getByText("dangerouslyDisableSandbox")).toBeInTheDocument();
+    expect(screen.getByText("true")).toBeInTheDocument();
+    expect(screen.queryByTestId("approval-card-command-truncated")).toBeNull();
+  });
+
+  it("says a later field was cut off when the command itself is whole", () => {
+    render(
+      <ApprovalCard
+        {...props}
+        contentPreview={'Bash({"command": "ls", "description": "Lists the fi'}
+      />,
+    );
+
+    expect(screen.getByTestId("approval-card-command").textContent).toBe("ls");
+    expect(screen.queryByTestId("approval-card-command-truncated")).toBeNull();
+    expect(screen.getByTestId("approval-card-request-truncated")).toBeInTheDocument();
+    expect(screen.getByTestId("approval-card-request-text")).toHaveTextContent('"description"');
+  });
+
+  it("shows the working directory on other Claude prompts too, not only shell commands", () => {
+    render(
+      <ApprovalCard
+        {...props}
+        message="Claude wants to call **Edit**"
+        contentPreview={`Edit(${JSON.stringify({ file_path: "/work/project/a.py" })})`}
+        cwd="/work/project"
+      />,
+    );
+
+    expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("cwd: /work/project");
+    expect(screen.queryByTestId("approval-card-command")).toBeNull();
+  });
+
+  it("carries the working directory from a streamed prompt to the chat card", () => {
+    const contentPreview = `Bash(${JSON.stringify({ command: "ls" })})`;
+    const events = parseEventLines([
+      JSON.stringify({
+        event: "response.elicitation_request",
+        data: {
+          type: "response.elicitation_request",
+          elicitation_id: props.elicitationId,
+          params: {
+            mode: "form",
+            message: props.message,
+            phase: props.phase,
+            policy_name: props.policyName,
+            content_preview: contentPreview,
+            requestedSchema: {},
+            cwd: "/work/project",
+          },
+        },
+      }),
+    ]);
+    const bubble = buildBubbles(new BlockStream().reduceSync([...events]), null)[0];
+    if (bubble.kind !== "assistant") throw new Error("Expected an assistant bubble");
+    const item = bubble.items[0];
+    if (item.kind !== "elicitation") throw new Error("Expected an elicitation card");
+
+    render(
+      <TooltipProvider>
+        <ElicitationCard item={item} />
+      </TooltipProvider>,
+    );
+
+    expect(screen.getByTestId("approval-card-cwd")).toHaveTextContent("cwd: /work/project");
+  });
 });

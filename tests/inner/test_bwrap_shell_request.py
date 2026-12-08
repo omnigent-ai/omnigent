@@ -34,6 +34,12 @@ pytestmark = pytest.mark.skipif(
 )
 
 
+@pytest.fixture(autouse=True)
+def _private_os(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Keep OS patches local so other threads' closes and waits run normally.
+    monkeypatch.setattr(shell_request, "os", SimpleNamespace(**vars(os)))
+
+
 def _policy(cwd: Path) -> SandboxPolicy:
     return SandboxPolicy(
         backend_type="linux_bwrap",

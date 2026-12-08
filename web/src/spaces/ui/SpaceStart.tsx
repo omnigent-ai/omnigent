@@ -2,10 +2,12 @@
 // create page show it. Build makes the space and opens New session with the space beside the
 // composer and the build instructions in it; the viewer picks where the session runs and sends it.
 import { type RefObject, useCallback, useEffect, useRef } from "react";
+import { useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon } from "lucide-react";
 
 import { PageScroll } from "@/components/PageScroll";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Link, useNavigate } from "@/lib/routing";
 import { type Space, createSpace, deleteSpace } from "@/spaces/api/spaceApi";
 import { composeSpaceBuildPrompt, spaceNameFrom } from "@/spaces/host/spaceBuild";
@@ -15,6 +17,7 @@ import type { SpaceTemplate } from "@/spaces/templates/spaceTemplates";
 import { SpaceDescribeForm } from "./SpaceDescribeForm";
 import { SpaceTemplatesSection } from "./SpaceTemplateGallery";
 import { IN_APP_SPACE_OPEN, appPathFromUrl } from "./spaceNavigation";
+import { invalidateSpaces } from "./spaceQueries";
 import { rememberUnbuiltSpace } from "./useAdoptStartedSpaceSession";
 
 export const SPACE_INTRO =
@@ -42,6 +45,7 @@ function SpaceStartContent({
   compact?: boolean;
 }) {
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   // Closing New space, or Cancel, while a create is under way: the space it then makes is
   // deleted instead of opened.
   const dismissed = useRef(false);
@@ -51,20 +55,27 @@ function SpaceStartContent({
       dismissed.current = true;
     };
   }, []);
+  const info = useServerInfo();
   const openNewSession = useCallback(
     (space: Space, prompt: string) => {
+      // The new space is a draft in the list, which must not keep showing the old one.
+      invalidateSpaces(queryClient);
       markSpaceSessionPending(space.id);
-      // Leaving New session without sending the message deletes it again.
-      rememberUnbuiltSpace(space.id);
+      // A server without drafts can't keep an unsent build, so leaving New session still
+      // removes the space, as it always did.
+      if (info !== "loading" && info.space_drafts !== true) rememberUnbuiltSpace(space.id);
       navigate(appPathFromUrl(spaceBoardNewSessionUrl(space.id, prompt)));
       onLeave?.();
     },
-    [navigate, onLeave],
+    [info, navigate, onLeave, queryClient],
   );
   const build = async (description: string) => {
-    const space = await createSpace(spaceNameFrom(description));
+    const space = await createSpace(spaceNameFrom(description), description);
     if (dismissed.current) {
-      void deleteSpace(space.id).catch(() => undefined);
+      // Cancelled meanwhile: the list refreshes once the space is gone, never showing it.
+      void deleteSpace(space.id)
+        .catch(() => undefined)
+        .finally(() => invalidateSpaces(queryClient));
       return;
     }
     openNewSession(space, composeSpaceBuildPrompt(space, description));

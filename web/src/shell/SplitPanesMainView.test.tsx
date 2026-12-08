@@ -12,14 +12,22 @@ import { resetPanePaletteOwnerForTests } from "@/hooks/useTerminalPaneHotkeys";
 import { TERMINAL_SURFACE_ATTRIBUTE } from "@/lib/paneSurfaces";
 import { usePaletteCommandsStore } from "@/store/paletteCommands";
 
-import { resetAppPanes, setAppPaneTabActions, setAppPaneTitle } from "./appPanes";
+import {
+  resetAppPanes,
+  setAppPaneTabActions,
+  setAppPaneTitle,
+  useAppPaneHosts,
+  useHiddenAppPanes,
+} from "./appPanes";
 import { ChatPaneBody } from "./ChatPaneBody";
 import { ChatPaneStrip } from "./ChatPaneStrip";
-import { useSplitBesideChat, useSplitOnScreen } from "./chatPaneToolbarHost";
+import { useChatPaneTasksHost, useSplitBesideChat, useSplitOnScreen } from "./chatPaneToolbarHost";
 import { isPaneShellEnded, resetEndedPaneShellsForTests } from "./paneShellExit";
 import { readPaneSplit, resetPaneSplitsCache, updatePaneSplit } from "./paneSplitStore";
 import { SidebarTerminalPanes } from "./SidebarTerminalPanes";
 import { SplitPanesMainView, type SplitPanesMainViewProps } from "./SplitPanesMainView";
+import { unzoomPane, zoomFocusedPane } from "./terminalPaneZoom";
+import { mainSplitTarget } from "./terminalSplitTarget";
 import type { TerminalPaneSurfaceProps } from "./TerminalPaneSurface";
 import {
   pendingTerminalFocus,
@@ -85,7 +93,7 @@ const surfaces = vi.hoisted(
 );
 vi.mock("./TerminalPaneSurface", () => ({
   TerminalPaneSurface: (props: TerminalPaneSurfaceProps) => {
-    const { terminal, active, focusRequest } = props;
+    const { terminal, active, shown, focusRequest } = props;
     useEffect(() => {
       surfaces.set(terminal.id, props);
     });
@@ -93,6 +101,7 @@ vi.mock("./TerminalPaneSurface", () => ({
       <div
         data-testid={`terminal-${terminal.id}`}
         data-active={String(active)}
+        data-shown={String(shown ?? active)}
         data-focus-request={focusRequest ?? ""}
       >
         <div {...{ [TERMINAL_SURFACE_ATTRIBUTE]: "" }}>
@@ -190,7 +199,7 @@ describe("SplitPanesMainView", () => {
     act(() => surfaces.get(SHELL_ID)!.onStateChange?.({ kind: "connected" }));
     const closePane = Object.values(usePaletteCommandsStore.getState().groups)
       .flatMap((group) => group.commands)
-      .find((candidate) => candidate.label === "Close Pane");
+      .find((candidate) => candidate.label === "Close pane");
     act(() => closePane!.run());
     expect(await screen.findByRole("dialog", { name: "Close shell?" })).toBeInTheDocument();
     expect(screen.getByTestId(`terminal-${SHELL_ID}`)).toBeInTheDocument();
@@ -310,7 +319,7 @@ describe("SplitPanesMainView", () => {
       const splitOnScreen = useSplitOnScreen(conversationId);
       return (
         <>
-          {!splitOnScreen && <ChatPaneStrip conversationId={conversationId} />}
+          {!splitOnScreen && <ChatPaneStrip conversationId={conversationId} overChat={false} />}
           <View conversationId={conversationId} cards />
         </>
       );
@@ -346,6 +355,44 @@ describe("SplitPanesMainView", () => {
     expect(toggleHosts()).toHaveLength(0);
   });
 
+  it("gives the chat pane's row the task preview's spot while the chat shows in a split", async () => {
+    const conversationId = nextConversation();
+    function TasksSpot() {
+      const host = useChatPaneTasksHost(conversationId);
+      const row = host?.closest("[data-pane-strip]");
+      return <output data-testid="tasks-spot">{row ? "chat pane row" : "thread"}</output>;
+    }
+    updatePaneSplit(conversationId, () => SIDE_BY_SIDE);
+    const { rerender } = render(
+      <>
+        <View conversationId={conversationId} chatShown />
+        <TasksSpot />
+      </>,
+    );
+    expect(await screen.findByTestId(`terminal-${SHELL_ID}`)).toBeInTheDocument();
+    expect(screen.getByTestId("tasks-spot")).toHaveTextContent("chat pane row");
+    const tasksSlot = document.querySelector("[data-pane-strip-tasks-host]")!;
+    // After the pane's title, which holds its name, and before its switch at the row's end.
+    expect(
+      tasksSlot.previousElementSibling?.querySelector("[data-testid=pane-strip-name]"),
+    ).toHaveTextContent("Chat");
+    expect(
+      tasksSlot.compareDocumentPosition(
+        document.querySelector("[data-pane-strip-view-toggle-host]")!,
+      ),
+    ).toBe(Node.DOCUMENT_POSITION_FOLLOWING);
+
+    // In Terminal the agent's pane shows its terminal, so the preview goes back to the thread.
+    rerender(
+      <>
+        <View conversationId={conversationId} />
+        <TasksSpot />
+      </>,
+    );
+    expect(screen.getByTestId("tasks-spot")).toHaveTextContent("thread");
+    expect(document.querySelectorAll("[data-pane-strip-tasks-host]")).toHaveLength(0);
+  });
+
   it("keeps a saved split up while the list briefly lacks the agent's terminal", async () => {
     const conversationId = nextConversation();
     updatePaneSplit(conversationId, () => SIDE_BY_SIDE);
@@ -379,6 +426,8 @@ describe("SplitPanesMainView", () => {
     rerender(<View conversationId={conversationId} />);
     expect(screen.getByTestId(`terminal-${SHELL_ID}`).dataset.active).toBe("true");
     expect(screen.getByTestId(`terminal-${AGENT_ID}`).dataset.active).toBe("false");
+    // The unfocused agent pane is still on screen, so a drop on it is for it.
+    expect(screen.getByTestId(`terminal-${AGENT_ID}`).dataset.shown).toBe("true");
   });
 
   it("tells the sidebar which shells it shows, so they never mount there too", async () => {
@@ -521,6 +570,48 @@ describe("SplitPanesMainView", () => {
     expect(document.querySelector('[data-pane-strip="app:files"]')?.textContent).toContain("Files");
   });
 
+  it("takes a workspace tab's pane off screen behind a maximized pane and with the view, and back", async () => {
+    const conversationId = nextConversation();
+    setAppPaneTabActions(conversationId, { close: vi.fn(), moveToSidebar: vi.fn() });
+    updatePaneSplit(conversationId, () => ({
+      layout: { axis: "columns", ratio: 0.5, children: [AGENT, "app:files"] },
+      focusedKey: AGENT,
+    }));
+    let hosts: ReadonlyMap<string, HTMLElement> = new Map();
+    let hidden: ReadonlyMap<string, true> = new Map();
+    function Panes() {
+      hosts = useAppPaneHosts(conversationId);
+      hidden = useHiddenAppPanes(conversationId);
+      return null;
+    }
+    const view = (visible: boolean) => (
+      <>
+        <Panes />
+        <View conversationId={conversationId} visible={visible} />
+      </>
+    );
+    const { rerender } = render(view(true));
+    await screen.findByTestId(`terminal-${AGENT_ID}`);
+    expect(hosts.has("files")).toBe(true);
+    expect(hidden.has("files")).toBe(false);
+
+    // Behind the agent's maximized pane, the pane stays, marked hidden, so its tab goes inactive.
+    act(() => void zoomFocusedPane(mainSplitTarget(conversationId)));
+    expect(hosts.has("files")).toBe(true);
+    expect(hidden.has("files")).toBe(true);
+    act(() => unzoomPane(mainSplitTarget(conversationId)));
+    expect(hidden.has("files")).toBe(false);
+
+    // A hidden view, as while the window shows another session, shows no split: the pane goes,
+    // and its tab with it, until the view shows again.
+    rerender(view(false));
+    expect(hosts.has("files")).toBe(false);
+    expect(document.querySelector('[data-app-pane-host="files"]')).toBeNull();
+    rerender(view(true));
+    expect(hosts.has("files")).toBe(true);
+    expect(hidden.has("files")).toBe(false);
+  });
+
   it("renders the web chat as the agent's pane while the session shows Chat beside a split", async () => {
     const conversationId = nextConversation();
     updatePaneSplit(conversationId, () => ({ ...SIDE_BY_SIDE, focusedKey: AGENT }));
@@ -528,8 +619,9 @@ describe("SplitPanesMainView", () => {
     await screen.findByTestId(`terminal-${AGENT_ID}`);
     expect(document.querySelector("[data-chat-pane-body-host]")).not.toBeNull();
     expect(document.querySelector(`[data-pane-strip="${AGENT}"]`)?.textContent).toContain("Chat");
-    // Under the web chat, the agent's terminal keeps no keyboard.
+    // Under the web chat, the agent's terminal keeps no keyboard and isn't on screen.
     expect(screen.getByTestId(`terminal-${AGENT_ID}`).dataset.active).toBe("false");
+    expect(screen.getByTestId(`terminal-${AGENT_ID}`).dataset.shown).toBe("false");
   });
 
   it("holds a focus request for the chat pane until its composer is there to take it", async () => {
@@ -587,7 +679,7 @@ describe("SplitPanesMainView", () => {
     act(() => settleTerminalFocus(conversationId, "main"));
   });
 
-  it("lists Move Pane to Sidebar for a focused shell, which moves it without ending it", async () => {
+  it("lists Move pane to sidebar for a focused shell, which moves it without ending it", async () => {
     const conversationId = nextConversation();
     const opened = vi.fn();
     updatePaneSplit(conversationId, () => SIDE_BY_SIDE);
@@ -604,15 +696,15 @@ describe("SplitPanesMainView", () => {
     await screen.findByTestId(`terminal-${SHELL_ID}`);
     const command = Object.values(usePaletteCommandsStore.getState().groups)
       .flatMap((group) => group.commands)
-      .find((candidate) => candidate.label === "Move Pane to Sidebar");
+      .find((candidate) => candidate.label === "Move pane to sidebar");
     act(() => command!.run());
     expect(readPaneSplit(conversationId)).toBeUndefined();
     expect(opened).toHaveBeenCalledExactlyOnceWith({ key: SHELL, focus: true });
     // The agent's own pane can't move, so the command leaves with the split.
-    expect(paneCommandLabels()).not.toContain("Move Pane to Sidebar");
+    expect(paneCommandLabels()).not.toContain("Move pane to sidebar");
   });
 
-  it("lists Move Pane to Sidebar only while its panes last had the keyboard", async () => {
+  it("lists Move pane to sidebar only while its panes last had the keyboard", async () => {
     const conversationId = nextConversation();
     listed.terminals = [...TERMINALS, { id: OTHER_ID, name: "zsh", session: "s2", running: true }];
     updatePaneSplit(conversationId, () => SIDE_BY_SIDE);
@@ -630,11 +722,11 @@ describe("SplitPanesMainView", () => {
       </>,
     );
     await screen.findByTestId(`terminal-${OTHER_ID}`);
-    expect(paneCommandLabels()).toContain("Move Pane to Sidebar");
+    expect(paneCommandLabels()).toContain("Move pane to sidebar");
     act(() => screen.getByLabelText(`${OTHER_ID} terminal`).focus());
-    expect(paneCommandLabels()).not.toContain("Move Pane to Sidebar");
+    expect(paneCommandLabels()).not.toContain("Move pane to sidebar");
     act(() => screen.getByLabelText(`${SHELL_ID} terminal`).focus());
-    expect(paneCommandLabels()).toContain("Move Pane to Sidebar");
+    expect(paneCommandLabels()).toContain("Move pane to sidebar");
   });
 
   it("offers the terminal's own Resume while the runner is offline", async () => {

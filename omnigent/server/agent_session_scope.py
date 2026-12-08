@@ -20,13 +20,14 @@ from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_READ, AuthProvider
-from omnigent.server.feature_flags import factory_enabled
+from omnigent.server.feature_flags import factory_may_be_enabled
 from omnigent.server.permissions import check_session_access
 from omnigent.server.routes._agent_origin import (
     is_agent_connection,
     resolve_agent_origin,
     runner_hosts_session,
 )
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.stores import ConversationStore, PermissionStore
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
@@ -36,7 +37,11 @@ from omnigent.util.uuid import normalize_uuid
 
 _MAX_LINEAGE = 32
 _MAX_MUTATION_SUBTREE = 256
-SESSION_SCOPE_LABEL_KEYS = (CREATED_BY_SESSION_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
+SESSION_SCOPE_LABEL_KEYS = (
+    CREATED_BY_SESSION_LABEL_KEY,
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    _TURN_LEVEL_CAP_LABEL,
+)
 SessionOperation = Literal["read", "change", "own"]
 
 
@@ -50,7 +55,9 @@ class AgentSource:
 
 def agent_scope_enabled(connection: HTTPConnection) -> bool:
     """Whether this call needs agent scope, without querying session storage."""
-    return is_agent_connection(connection) and factory_enabled(connection.app.state.feature_flags)
+    return is_agent_connection(connection) and factory_may_be_enabled(
+        connection.app.state.feature_flags
+    )
 
 
 class AgentSessionScope:
@@ -347,6 +354,25 @@ class AgentSessionScope:
                     self.require(connection, target, operation)
                     checked.add((target, operation))
 
+    def _require_patch_scope(
+        self, connection: HTTPConnection, session_id: str, body: dict[str, Any]
+    ) -> None:
+        """Check a placement patch, including runner confirmation, off the event loop."""
+        self.require(connection, session_id, "read")
+        cache: dict[str, Any] = {}
+        target = self._get(session_id, cache)
+        # Native clients confirm the replacement's already-inherited runner.
+        confirms_capped_runner = (
+            set(body) == {"runner_id"}
+            and target is not None
+            and _TURN_LEVEL_CAP_LABEL in target.labels
+            and body["runner_id"] == target.runner_id
+            and self._own_target(connection, target, cache)
+        )
+        if not confirms_capped_runner:
+            raise OmnigentError("Agents cannot move or rebind sessions", code=ErrorCode.FORBIDDEN)
+        connection.scope["agent_runner_confirmation"] = (session_id, target.runner_id)
+
     def dependency(self) -> Callable[[HTTPConnection], Awaitable[None]]:
         async def refuse_other_project_session(connection: HTTPConnection) -> None:
             if not agent_scope_enabled(connection):
@@ -374,9 +400,8 @@ class AgentSessionScope:
                     "nest_source_id",
                     "runner_id",
                 }.intersection(body):
-                    await asyncio.to_thread(self.require, connection, session_id, "read")
-                    raise OmnigentError(
-                        "Agents cannot move or rebind sessions", code=ErrorCode.FORBIDDEN
+                    await asyncio.to_thread(
+                        self._require_patch_scope, connection, session_id, body
                     )
             if method == "POST" and path.endswith("/events"):
                 return  # Parsed events are authorized together by the handler.

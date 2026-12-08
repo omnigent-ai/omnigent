@@ -908,19 +908,59 @@ _NO_SANDBOX_ENV = "OMNIGENT_CLAUDE_SDK_NO_SANDBOX"
 _CLAUDE_PATH_ENV = "OMNIGENT_CLAUDE_PATH"
 
 
+def _call_context_tokens(call_usage: dict[str, Any]) -> int:  # type: ignore[explicit-any]
+    """Window fill after one model call: its prompt plus its reply.
+
+    :param call_usage: One API call's ``usage`` dict, e.g.
+        ``{"input_tokens": 500, "cache_read_input_tokens": 10300, "output_tokens": 40}``.
+    :returns: ``input + cache_creation + cache_read + output`` for that call.
+    """
+    return sum(
+        call_usage.get(key) or 0
+        for key in (
+            "input_tokens",
+            "cache_creation_input_tokens",
+            "cache_read_input_tokens",
+            "output_tokens",
+        )
+    )
+
+
+def _main_session_call_usage(
+    usage: object,
+    parent_tool_use_id: object,
+) -> dict[str, Any] | None:  # type: ignore[explicit-any]
+    """Return one main-session model call's usage, or ``None`` to ignore it.
+
+    Subagent (Task tool) traffic carries a ``parent_tool_use_id`` and never
+    measures the parent's window; an empty or all-zero usage (a synthetic
+    message) measures nothing.
+
+    :param usage: The call's ``usage`` payload as the SDK delivered it.
+    :param parent_tool_use_id: The message's ``parent_tool_use_id``; ``None``
+        for the main session.
+    :returns: A copy of ``usage``, or ``None``.
+    """
+    if parent_tool_use_id is not None or not isinstance(usage, dict):
+        return None
+    if not _call_context_tokens(usage):
+        return None
+    return dict(usage)
+
+
 def _usage_from_observed_call(
     last_call_usage: dict[str, Any] | None,  # type: ignore[explicit-any]
     model: str | None,
 ) -> dict[str, Any] | None:  # type: ignore[explicit-any]
-    """Synthesize turn usage from the last observed ``message_start`` call.
+    """Synthesize turn usage from the last observed main-session call.
 
     Used when a turn ends without ``ResultMessage`` usage (early stream
-    close, terminal error, executor exception): the per-call prompt size
-    from the most recent ``message_start`` is the best available window
-    fill, so the context-occupancy meter can still advance.
+    close, terminal error, executor exception): the most recent call's
+    usage is the best available window fill, so the context-occupancy
+    meter can still advance.
 
-    :param last_call_usage: The last ``message_start`` event's
-        ``message.usage`` dict, or ``None`` when no API call started.
+    :param last_call_usage: The last main-session call's usage dict, or
+        ``None`` when no API call started.
     :param model: Harness-reported model for cost pricing, e.g.
         ``"claude-sonnet-4-20250514"``.
     :returns: A usage dict shaped like ``TurnComplete.usage``
@@ -930,8 +970,6 @@ def _usage_from_observed_call(
     if last_call_usage is None:
         return None
     ctx_in = last_call_usage.get("input_tokens") or 0
-    ctx_cc = last_call_usage.get("cache_creation_input_tokens") or 0
-    ctx_cr = last_call_usage.get("cache_read_input_tokens") or 0
     # ``total_tokens`` is billing-shaped (non-cache input only, no output on
     # an incomplete turn); ``context_tokens`` is window fill, so it includes
     # the cache buckets. The two intentionally differ.
@@ -939,7 +977,7 @@ def _usage_from_observed_call(
         "input_tokens": ctx_in,
         "output_tokens": 0,
         "total_tokens": ctx_in,
-        "context_tokens": ctx_in + ctx_cc + ctx_cr,
+        "context_tokens": _call_context_tokens(last_call_usage),
         "model": model,
     }
 
@@ -1116,6 +1154,9 @@ class _ClaudeClientState:
     interrupted: bool = False
     # Whether the next query must carry the runner's interruption marker.
     interruption_marker_pending: bool = False
+    # Last measured window fill, reported again for a turn whose provider gives
+    # only a multi-call total, which is not a context measurement.
+    last_context_tokens: int | None = None
 
 
 def _recording_consents(
@@ -4462,19 +4503,18 @@ class ClaudeSDKExecutor(Executor):
         # the complete AssistantMessage for the same content).
         got_stream_events = False
 
-        # Per-API-call prompt usage from the most recent ``message_start``
-        # stream event. A single user turn can drive MANY internal API
-        # calls (the SDK's tool loop), and ``ResultMessage.usage`` reports
-        # the CUMULATIVE total across all of them — so summing its cache
-        # buckets over-counts context, because each iteration re-sends the
-        # whole (growing) conversation and those prompt tokens get tallied
-        # once per call. For context-window fill we want only the LAST
-        # call's prompt size: that single prompt already contains the full
-        # conversation that carries into the next turn. We capture each
-        # ``message_start``'s ``message.usage`` here and keep the latest,
-        # mirroring how the openai-agents executor uses ``raw_responses[-1]``
-        # for ``context_tokens``. ``None`` until the first call starts.
+        # Usage of the most recent main-session API call. One user turn can
+        # drive many calls (the SDK's tool loop), and ``ResultMessage.usage``
+        # sums them all, so it counts the resent history once per call. Window
+        # fill is the LAST call's prompt plus its reply. Streaming providers
+        # report a call via ``message_start`` (prompt) and ``message_delta``
+        # (final output); non-streaming ones via the completed
+        # ``AssistantMessage.usage``. Subagent calls never count. ``None``
+        # until the first call is observed.
         last_call_usage: dict[str, Any] | None = None  # type: ignore[explicit-any]
+        # The streamed main-session call that ``message_delta`` completes;
+        # ``None`` when its ``message_start`` carried no usage.
+        open_main_call: dict[str, Any] | None = None  # type: ignore[explicit-any]
 
         def _build_compaction_complete_event() -> ExecutorEvent | None:
             from omnigent.inner.executor import CompactionComplete
@@ -4629,17 +4669,35 @@ class ClaudeSDKExecutor(Executor):
 
                         if evt_type == "message_start":
                             # Each ``message_start`` opens one API call and
-                            # carries that call's prompt-side usage
-                            # (input + cache buckets). Keep the latest so
-                            # ``context_tokens`` reflects the final call's
-                            # prompt — the true context size — instead of
-                            # ``ResultMessage.usage``'s cumulative sum across
-                            # every tool-loop iteration.
+                            # carries its prompt-side usage.
                             msg_obj = evt.get("message")
-                            if isinstance(msg_obj, dict):
-                                call_usage = msg_obj.get("usage")
-                                if isinstance(call_usage, dict) and call_usage:
-                                    last_call_usage = call_usage
+                            parent_id = getattr(stream_evt, "parent_tool_use_id", None)
+                            call_usage = _main_session_call_usage(
+                                msg_obj.get("usage") if isinstance(msg_obj, dict) else None,
+                                parent_id,
+                            )
+                            if parent_id is None:
+                                open_main_call = call_usage
+                            if call_usage is not None:
+                                last_call_usage = call_usage
+                            continue
+
+                        if evt_type == "message_delta":
+                            # Completes the open call's usage with its final
+                            # ``output_tokens`` (the reply).
+                            delta_usage = evt.get("usage")
+                            if (
+                                open_main_call is not None
+                                and isinstance(delta_usage, dict)
+                                and getattr(stream_evt, "parent_tool_use_id", None) is None
+                            ):
+                                open_main_call.update(
+                                    {
+                                        key: value
+                                        for key, value in delta_usage.items()
+                                        if isinstance(value, int) and value > 0
+                                    }
+                                )
                             continue
 
                         if evt_type == "content_block_start":
@@ -4701,6 +4759,15 @@ class ClaudeSDKExecutor(Executor):
                         _am_model = concrete_reported_model(getattr(assistant_msg, "model", None))
                         if _am_model is not None:
                             observed_model = _am_model
+                        if not got_stream_events and not getattr(assistant_msg, "error", None):
+                            # Without streaming, the completed message is the
+                            # only per-call usage (SDKs that expose it).
+                            call_usage = _main_session_call_usage(
+                                getattr(assistant_msg, "usage", None),
+                                getattr(assistant_msg, "parent_tool_use_id", None),
+                            )
+                            if call_usage is not None:
+                                last_call_usage = call_usage
                         if getattr(assistant_msg, "error", None):
                             # A failed API call (e.g. an apiKeyHelper that printed no
                             # token) arrives as a ``<synthetic>`` message whose text is
@@ -4852,26 +4919,31 @@ class ClaudeSDKExecutor(Executor):
                             in_tok = raw_usage.get("input_tokens") or 0
                             out_tok = raw_usage.get("output_tokens") or 0
                             # ``context_tokens`` is window FILL, not a billing
-                            # sum: it must be a single prompt's size, not the
-                            # cumulative input across iterations (which re-sends
-                            # the conversation each tool-loop step and would
-                            # over-count K-fold on a K-call turn). Use the LAST
-                            # ``message_start`` call's prompt — input +
-                            # cache_creation + cache_read — which already holds
-                            # the full conversation carried into the next turn.
-                            # Mirrors openai-agents' ``raw_responses[-1]`` choice.
-                            # Fall back to the cumulative sum only when no
-                            # ``message_start`` was observed (e.g. non-streaming
-                            # paths), preserving a non-null value over None.
-                            ctx_src = last_call_usage if last_call_usage is not None else raw_usage
-                            ctx_in = ctx_src.get("input_tokens") or 0
-                            ctx_cc = ctx_src.get("cache_creation_input_tokens") or 0
-                            ctx_cr = ctx_src.get("cache_read_input_tokens") or 0
+                            # sum: the last main-session call's prompt and
+                            # reply. A turn total equals one call only when the
+                            # turn made one call (``num_turns`` counts the
+                            # tool loop's iterations).
+                            context_tokens: int | None = None
+                            if last_call_usage is not None:
+                                context_tokens = _call_context_tokens(last_call_usage)
+                            elif (
+                                getattr(result_msg, "num_turns", None) == 1
+                                and not compaction_occurred
+                            ):
+                                context_tokens = _call_context_tokens(raw_usage)
+                            elif client_state is not None and not compaction_occurred:
+                                # A multi-call total is not a measurement: keep
+                                # the previous reading rather than inflate it.
+                                context_tokens = client_state.last_context_tokens
                             turn_usage = {
                                 "input_tokens": in_tok,
                                 "output_tokens": out_tok,
                                 "total_tokens": in_tok + out_tok,
-                                "context_tokens": ctx_in + ctx_cc + ctx_cr,
+                                **(
+                                    {"context_tokens": context_tokens}
+                                    if context_tokens is not None
+                                    else {}
+                                ),
                                 **{
                                     k: v
                                     for k, v in raw_usage.items()
@@ -4947,6 +5019,9 @@ class ClaudeSDKExecutor(Executor):
                             or subtype == "compact_boundary"
                             or data.get("compact_result") == "success"
                         ):
+                            # A call from before compaction no longer measures the window.
+                            last_call_usage = None
+                            open_main_call = None
                             if not compaction_occurred:
                                 compaction_occurred = True
                                 from omnigent.inner.executor import CompactionStarted
@@ -5010,15 +5085,20 @@ class ClaudeSDKExecutor(Executor):
         # or be cut short before its final usage is reported. In all of those
         # cases ``turn_usage`` is None and the context-occupancy meter would
         # freeze at the previous successful turn's value, hiding real window
-        # fill exactly when a session is in trouble. The latest prompt size
-        # was already observed from ``message_start`` (``last_call_usage``),
-        # so synthesize a usage dict from it — for the failure return below
-        # AND the completion path — and let the terminal event carry it.
-        # ``output_tokens`` is unknown on an incomplete turn, so it reports 0
-        # rather than guess. The full ``ResultMessage`` path above still wins
-        # whenever it runs.
+        # fill exactly when a session is in trouble. The latest call's usage
+        # was already observed (``last_call_usage``), so synthesize a usage
+        # dict from it — for the failure return below AND the completion
+        # path — and let the terminal event carry it. Billing
+        # ``output_tokens`` reports 0 on an incomplete turn rather than
+        # guess. The full ``ResultMessage`` path above still wins whenever
+        # it runs.
         if turn_usage is None:
             turn_usage = _usage_from_observed_call(last_call_usage, observed_model or model)
+        if client_state is not None and (turn_usage is not None or compaction_occurred):
+            # Compaction makes an older reading stale.
+            client_state.last_context_tokens = (
+                turn_usage.get("context_tokens") if turn_usage is not None else None
+            )
 
         if client_state is not None and client_state.interrupted:
             # The CLI's result for an interrupted query is not a turn outcome. Its compaction

@@ -136,6 +136,10 @@ class McpRegistryConfig(BaseModel):
     def validate_catalog(self) -> McpRegistryConfig:
         if len({s.id for s in self.services}) != len(self.services):
             raise ValueError("MCP service ids must be unique")
+        from omnigent.mcp_selection import FACTORY_MCP_SERVICE
+
+        if any(s.id == FACTORY_MCP_SERVICE for s in self.services):
+            raise ValueError(f"MCP service id {FACTORY_MCP_SERVICE!r} is reserved")
         if any(s.oauth for s in self.services) and not self.public_url:
             raise ValueError("public_url is required for OAuth callbacks")
         if self.public_url:

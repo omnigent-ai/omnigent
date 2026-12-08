@@ -32,7 +32,7 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import { useAvailableAgents } from "@/hooks/useAvailableAgents";
+import { useAvailableAgents, type AvailableAgent } from "@/hooks/useAvailableAgents";
 import {
   type ProjectSummary,
   useProjects,
@@ -412,7 +412,14 @@ export function WorkflowSessionForm({
     rememberedProfileId,
   );
 
-  const { data: agents } = useAvailableAgents();
+  const [lastAgentId] = useState(readLastAgentId);
+  // Remembered agents missing from the loaded lists are looked up by id, so a readable
+  // one doesn't wait for the session list and a different agent doesn't run in its place.
+  const { data: agents, pinnedAgentStatus } = useAvailableAgents({
+    pinnedAgentIds: [choices.agentId, lastAgentId].filter(
+      (id): id is string => id != null && id !== "",
+    ),
+  });
   const curation = pickerCuration(info);
   const agentList = useMemo(
     () => selectableSessionAgents(agents ?? [], curation.restrictToAgentNames),
@@ -423,14 +430,37 @@ export function WorkflowSessionForm({
     [agentList],
   );
   const [pickedAgentId, setPickedAgentId] = useState<string | null>(null);
-  const [lastAgentId] = useState(readLastAgentId);
   // The user's pick, else this scope's last agent, else the new-session page's, else the default.
+  // A remembered agent still being looked up holds the choice rather than letting a lower one
+  // win, and this scope's own agent, once unresolvable, needs an explicit replacement.
+  let remembered: { agent?: AvailableAgent; pending: boolean; unavailable: boolean } = {
+    pending: false,
+    unavailable: false,
+  };
+  for (const [index, id] of [choices.agentId, lastAgentId].entries()) {
+    if (id == null || id === "") continue;
+    const found = agentList.find((a) => a.id === id);
+    if (found) {
+      remembered = { agent: found, pending: false, unavailable: false };
+      break;
+    }
+    const status = pinnedAgentStatus?.[id];
+    if (status === "pending") {
+      remembered = { pending: true, unavailable: false };
+      break;
+    }
+    if (status === "absent" && index === 0) {
+      remembered = { pending: false, unavailable: true };
+      break;
+    }
+  }
   const agent =
     agentList.find((a) => a.id === pickedAgentId) ??
-    agentList.find((a) => a.id === choices.agentId) ??
-    agentList.find((a) => a.id === lastAgentId) ??
-    agentList.find((a) => a.name === curation.defaultAgentName) ??
-    agentList[0];
+    remembered.agent ??
+    (remembered.pending || remembered.unavailable
+      ? undefined
+      : (agentList.find((a) => a.name === curation.defaultAgentName) ?? agentList[0]));
+  const agentUnavailable = agent === undefined && remembered.unavailable;
   const [runConfig, setRunConfig] = useState<ForkRunConfigValue>({});
   // The agent's model, effort and permission settings from this scope's last session.
   const rememberedSettings = useMemo(
@@ -795,6 +825,14 @@ export function WorkflowSessionForm({
                 ))}
               </SelectContent>
             </Select>
+            {agentUnavailable && (
+              <p
+                className="text-sm text-destructive"
+                data-testid="workflow-session-agent-unavailable"
+              >
+                The agent this workflow last used is no longer available. Choose another agent.
+              </p>
+            )}
             {agentUnsupported !== null && (
               <p className="text-sm text-destructive">{agentUnsupported}</p>
             )}

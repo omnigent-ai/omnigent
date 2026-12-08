@@ -29,6 +29,9 @@ from omnigent.stores.conversation_store.sqlalchemy_store import (
 )
 from tests.debug_log_helpers import capture_debug_rows
 from tests.server.helpers import SessionStreamCollector, start_session_stream_collector
+from tests.server.test_factory_beta import make as beta_make
+
+factory_app = beta_make
 
 # Wall-clock ceiling for awaiting relay tasks / stream events. Generous on
 # purpose: the relay runs as a background task on a shared, 8-worker xdist
@@ -542,7 +545,9 @@ async def test_relay_persists_acp_reported_model(db_uri: str) -> None:
 
 
 @pytest.mark.asyncio
-async def test_relay_text_flush_publishes_persisted_item(db_uri: str) -> None:
+async def test_relay_text_flush_publishes_persisted_item(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """
     The relay's text flush publishes the persisted message to live clients.
 
@@ -561,7 +566,14 @@ async def test_relay_text_flush_publishes_persisted_item(db_uri: str) -> None:
     """
     from omnigent.runtime import session_stream
     from omnigent.server.routes import sessions as sessions_module
+    from omnigent.server.routes._sessions import orchestration
 
+    boundaries = []
+
+    async def captured_end(*args, **kwargs):
+        boundaries.append((args, kwargs))
+
+    monkeypatch.setattr(orchestration, "notify_stored_turn_end", captured_end)
     sessions_module._runner_relay_tasks.clear()
     store = SqlAlchemyConversationStore(db_uri)
     # agent_id=None: the relay never reads the agent row, and a real id
@@ -626,6 +638,8 @@ async def test_relay_text_flush_publishes_persisted_item(db_uri: str) -> None:
             f"flush didn't persist; more means a segment double-persisted."
         )
         persisted = messages[0]
+        assert len(boundaries) == 1
+        assert boundaries[0][1]["last_item_id"] == persisted.id
 
         # Exactly one output_item.done was published, carrying the
         # store-assigned id and the full text. Zero means the flush is
@@ -659,6 +673,69 @@ async def test_relay_text_flush_publishes_persisted_item(db_uri: str) -> None:
         if handle is not None:
             await asyncio.wait_for(handle.task, timeout=_TASK_TIMEOUT_S)
         sessions_module._runner_relay_tasks.clear()
+        session_stream.close(session_id)
+
+
+@pytest.mark.asyncio
+async def test_relay_output_free_failure_captures_input_before_queued_hooks_run(
+    factory_app: Any, db_uri: str
+) -> None:
+    from omnigent.entities import MessageData, NewConversationItem
+    from omnigent.runtime import session_stream
+    from omnigent.server import session_hooks
+    from omnigent.server.routes._sessions.orchestration import _relay_runner_stream_once
+
+    app, _, _, session_id = await factory_app("factory", opted_in=True)
+    store = SqlAlchemyConversationStore(db_uri)
+
+    def append_input(text: str):
+        return store.append(
+            session_id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id="input",
+                    data=MessageData(role="user", content=[{"type": "input_text", "text": text}]),
+                )
+            ],
+        )[0]
+
+    first = append_input("Please check this")
+    entered, release_hook = threading.Event(), threading.Event()
+    ended = []
+
+    def record_end(event):
+        ended.append(event)
+        entered.set()
+        assert release_hook.wait(timeout=_TASK_TIMEOUT_S)
+
+    runtime = app.state.factory
+    remove = runtime.on_turn_end(record_end, enabled=lambda: True)
+    release_stream = asyncio.Event()
+    release_stream.set()
+    try:
+        await _relay_runner_stream_once(
+            session_id,
+            _ScriptedRunnerClient(
+                release_stream,
+                [
+                    {"type": "response.in_progress", "response": {"id": "failed-turn"}},
+                    {"type": "response.failed", "response": {"id": "failed-turn"}},
+                ],
+            ),  # type: ignore[arg-type]
+            store,
+        )
+        assert await asyncio.to_thread(entered.wait, _TASK_TIMEOUT_S)
+        append_input("The next turn must stay excluded")
+        release_hook.set()
+        assert await asyncio.to_thread(session_hooks.flush_session_hooks)
+        assert len(ended) == 1 and ended[0].status == "failed"
+        assert ended[0].conversation.next_position == store.transcript_boundary_after_item(
+            session_id, first.id
+        )
+    finally:
+        release_hook.set()
+        remove()
         session_stream.close(session_id)
 
 

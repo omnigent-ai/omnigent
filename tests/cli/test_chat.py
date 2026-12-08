@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import io
 import json
+import socket
 from collections.abc import Awaitable, Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -1152,6 +1153,7 @@ def test_run_local_headless_prompt_uses_directory_bundle_for_root_config_yaml(
         port: int,
         *,
         ephemeral: bool = False,
+        listener: socket.socket | None = None,
     ) -> SimpleNamespace:
         """Record the local server spec path and return a fake server."""
         captured["server_spec_path"] = spec_path
@@ -1177,7 +1179,6 @@ def test_run_local_headless_prompt_uses_directory_bundle_for_root_config_yaml(
             "session_bundle": session_bundle,
         }
 
-    monkeypatch.setattr(chat_module, "_find_free_port", lambda: 34567)
     monkeypatch.setattr(chat_module, "_start_local_server", _fake_start_local_server)
     monkeypatch.setattr(chat_module, "_wait_for_server", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(chat_module, "_stop_local_server", lambda _server: None)
@@ -1236,6 +1237,7 @@ def test_chat_local_uses_directory_bundle_for_root_config_yaml(
         port: int,
         *,
         ephemeral: bool = False,
+        listener: socket.socket | None = None,
     ) -> chat_module.LocalServer:
         """Record the local server spec path and return a fake handle."""
         captured["server_spec_path"] = spec_path
@@ -1258,7 +1260,6 @@ def test_chat_local_uses_directory_bundle_for_root_config_yaml(
         captured["chat_args"] = args
         captured["chat_kwargs"] = kwargs
 
-    monkeypatch.setattr(chat_module, "_find_free_port", lambda: 45678)
     monkeypatch.setattr(chat_module, "_start_local_server", _fake_start_local_server)
     monkeypatch.setattr(chat_module, "_wait_for_server", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(chat_module, "_stop_local_server", lambda _server: None)
@@ -1276,12 +1277,11 @@ def test_chat_local_uses_directory_bundle_for_root_config_yaml(
     )
 
     assert captured["server_spec_path"] == agent_dir
-    assert captured["server_port"] == 45678
     assert captured["server_ephemeral"] is True
     assert "bundle_path" not in captured
     chat_args = captured["chat_args"]
     assert isinstance(chat_args, tuple)
-    assert chat_args[0] == "http://127.0.0.1:45678"
+    assert chat_args[0] == f"http://127.0.0.1:{captured['server_port']}"
     chat_kwargs = captured["chat_kwargs"]
     assert isinstance(chat_kwargs, dict)
     assert chat_kwargs["agent_yaml"] == agent_dir

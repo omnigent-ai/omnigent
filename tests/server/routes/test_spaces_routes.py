@@ -2,9 +2,10 @@
 
 from __future__ import annotations
 
-import asyncio
 import json
+import logging
 from collections.abc import AsyncIterator
+from dataclasses import dataclass
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,12 +15,15 @@ import pytest
 import pytest_asyncio
 from fastapi import FastAPI
 
+from omnigent import debug_logging as dl
 from omnigent.runner.identity import (
+    OMNIGENT_INTERNAL_WS_ORIGIN,
     ORCHESTRATION_SOURCE_HEADER,
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server import spaces as spaces_routes
 from omnigent.server.app import create_app
 from omnigent.server.auth import (
     LEVEL_EDIT,
@@ -34,6 +38,10 @@ from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.space_store.local import LocalSpaceStore
+from omnigent.telemetry.anon import anon_user_id
+from omnigent.telemetry.installation_id import get_installation_id
+from omnigent.util.uuid import normalize_uuid
+from tests._helpers.polling import poll_until_async
 from tests.spaces.grant_store import SpaceGrantStore
 
 pytestmark = pytest.mark.asyncio
@@ -102,8 +110,15 @@ def _as(user: str, **extra: str) -> dict[str, str]:
     return {"X-Forwarded-Email": user, **extra}
 
 
-async def _published(client: httpx.AsyncClient, *, actions: list | None = None) -> dict:
-    created = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
+async def _published(
+    client: httpx.AsyncClient,
+    *,
+    actions: list | None = None,
+    as_template: bool = False,
+    defaults: dict | None = None,
+) -> dict:
+    body = {"name": "Board", **({"as_template": True} if as_template else {})}
+    created = await client.post("/v1/spaces", json=body, headers=_as(ALICE))
     assert created.status_code == 201, created.text
     space = created.json()
     revision = await client.post(
@@ -114,6 +129,7 @@ async def _published(client: httpx.AsyncClient, *, actions: list | None = None) 
             "capabilities": ["data.read", "data.write"],
             "collections": _CARDS,
             "actions": actions or [],
+            **({"collection_defaults": defaults} if defaults is not None else {}),
         },
         headers=_as(ALICE),
     )
@@ -304,6 +320,18 @@ async def test_an_owner_builds_publishes_and_uses_a_space(
     assert [item["id"] for item in linked.json()["items"]] == [space["id"]]
     shown = await client.get(f"/v1/spaces/sessions/{other}", headers=_as(ALICE))
     assert [item["id"] for item in shown.json()["items"]] == [space["id"]]
+    choices = await client.get(f"/v1/spaces/sessions/{other}/choices", headers=_as(ALICE))
+    assert [(item["id"], item["shown"]) for item in choices.json()["items"]] == [
+        (space["id"], True)
+    ]
+    hidden = await client.put(
+        f"{base}/sessions/{other}", json={"linked": False}, headers=_as(ALICE)
+    )
+    assert hidden.json()["items"] == []
+    choices = await client.get(f"/v1/spaces/sessions/{other}/choices", headers=_as(ALICE))
+    assert [(item["id"], item["shown"]) for item in choices.json()["items"]] == [
+        (space["id"], False)
+    ]
     # Showing it beside a session also made that the space session.
     assert (await client.get(f"{base}/session", headers=_as(ALICE))).json()["session_id"] == other
 
@@ -347,6 +375,57 @@ async def test_the_frame_learns_when_the_published_revision_changed(
         "reason": "REVISION_CHANGED",
         "published_revision": newer.json()["published_revision"],
     }
+
+
+async def test_share_changes_refuse_an_untrusted_origin(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_WS_ALLOWED_ORIGINS", "https://omnigent.example")
+    space = await _published(client)
+    base = f"/v1/spaces/{space['id']}"
+    foreign = {"Origin": "https://evil.example"}
+
+    refused = await client.put(
+        f"{base}/permissions",
+        json={"user_id": BOB, "level": 1},
+        headers={**_as(ALICE), **foreign},
+    )
+    assert refused.status_code == 403, refused.text
+    assert (await client.get(base, headers=_as(BOB))).status_code == 404
+
+    granted = await client.put(
+        f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+    )
+    assert granted.status_code == 200, granted.text
+    revoke_refused = await client.delete(
+        f"{base}/permissions/{BOB}", headers={**_as(ALICE), **foreign}
+    )
+    assert revoke_refused.status_code == 403, revoke_refused.text
+    assert (await client.get(base, headers=_as(BOB))).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "origin_header",
+    [{"Origin": "https://omnigent.example"}, {"Origin": OMNIGENT_INTERNAL_WS_ORIGIN}],
+    ids=["allowlisted-origin", "first-party-sentinel"],
+)
+async def test_share_changes_accept_first_party_origins(
+    client: httpx.AsyncClient, monkeypatch: pytest.MonkeyPatch, origin_header: dict[str, str]
+) -> None:
+    monkeypatch.setenv("OMNIGENT_WS_ALLOWED_ORIGINS", "https://omnigent.example")
+    space = await _published(client)
+    base = f"/v1/spaces/{space['id']}"
+
+    granted = await client.put(
+        f"{base}/permissions",
+        json={"user_id": BOB, "level": 1},
+        headers={**_as(ALICE), **origin_header},
+    )
+    assert granted.status_code == 200, granted.text
+    revoked = await client.delete(
+        f"{base}/permissions/{BOB}", headers={**_as(ALICE), **origin_header}
+    )
+    assert revoked.status_code == 204, revoked.text
 
 
 async def test_sharing_follows_the_grant_levels(client: httpx.AsyncClient) -> None:
@@ -1009,20 +1088,50 @@ async def test_a_viewer_copies_a_shared_space_with_its_data(client: httpx.AsyncC
     assert (await client.get(f"/v1/spaces/{copy['id']}", headers=_as(ALICE))).status_code == 404
 
 
+async def test_a_copy_with_data_needs_the_data_read_approval(client: httpx.AsyncClient) -> None:
+    created = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
+    base = f"/v1/spaces/{created.json()['id']}"
+    revision = await client.post(
+        f"{base}/revisions",
+        json={
+            "html": "<main>Board</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.write"],
+            "collections": _CARDS,
+        },
+        headers=_as(ALICE),
+    )
+    published = await client.post(
+        f"{base}/publish",
+        json={"revision_id": revision.json()["id"], "if_version": None},
+        headers=_as(ALICE),
+    )
+    assert published.status_code == 200, published.text
+    await client.put(f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE))
+
+    refused = await client.post(f"{base}/copy", json={"include_data": True}, headers=_as(BOB))
+
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["error"]["code"] == "PERMISSION_DENIED"
+    assert (await client.get("/v1/spaces", headers=_as(BOB))).json()["items"] == []
+    copied = await client.post(f"{base}/copy", json={}, headers=_as(BOB))
+    assert copied.status_code == 201, copied.text
+
+
 async def test_a_template_grantee_creates_their_own_space_without_opening_it(
-    client: httpx.AsyncClient,
+    client: httpx.AsyncClient, events: list[object]
 ) -> None:
-    space = await _published(client)
-    base = f"/v1/spaces/{space['id']}"
     # A space-mode space takes no template grants, and a template-mode one only those.
+    plain = await _published(client)
     wrong = await client.put(
-        f"{base}/permissions", json={"user_id": BOB, "level": 0}, headers=_as(ALICE)
+        f"/v1/spaces/{plain['id']}/permissions",
+        json={"user_id": BOB, "level": 0},
+        headers=_as(ALICE),
     )
     assert wrong.status_code == 400, wrong.text
-    switched = await client.put(
-        f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE)
-    )
-    assert switched.status_code == 200 and switched.json()["share_mode"] == "template"
+    space = await _published(client, as_template=True)
+    base = f"/v1/spaces/{space['id']}"
+    assert space["share_mode"] == "template"
     viewer = await client.put(
         f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
     )
@@ -1033,8 +1142,9 @@ async def test_a_template_grantee_creates_their_own_space_without_opening_it(
     assert granted.status_code == 200, granted.text
     back = await client.put(f"{base}/share-mode", json={"mode": "space"}, headers=_as(ALICE))
     assert back.status_code == 409, back.text
+    assert back.json()["error"]["details"]["reason"] == "mode_fixed"
 
-    template_id = switched.json()["template_id"]
+    template_id = space["template_id"]
     assert (await client.get(base, headers=_as(BOB))).status_code == 404
     assert (await client.get("/v1/spaces/shared", headers=_as(BOB))).json()["items"] == []
     summary = await client.get(f"/v1/spaces/templates/{template_id}", headers=_as(BOB))
@@ -1047,9 +1157,169 @@ async def test_a_template_grantee_creates_their_own_space_without_opening_it(
     assert made.status_code == 201, made.text
     assert made.json()["owner_id"] == BOB and made.json()["published_revision"]
     assert (await client.post(use, json={}, headers=_as("carol@example.com"))).status_code == 404
+    # The owner's two blank spaces from the setup, then the template use; the denied use adds none.
+    created_events = [event for event in events if type(event).__name__ == "SpaceCreatedEvent"]
+    assert [event.source for event in created_events] == ["blank", "blank", "template"]
 
 
-async def test_template_routes_are_off_where_spaces_cant_be_shared(
+async def test_a_space_is_created_as_a_template_only_when_asked(
+    client: httpx.AsyncClient,
+) -> None:
+    created = await client.post(
+        "/v1/spaces", json={"name": "Course", "as_template": True}, headers=_as(ALICE)
+    )
+    assert created.status_code == 201 and created.json()["share_mode"] == "template"
+    assert created.json()["template_id"]
+    plain = await client.post("/v1/spaces", json={"name": "Board"}, headers=_as(ALICE))
+    assert plain.json()["share_mode"] == "space"
+    invalid = await client.post(
+        "/v1/spaces", json={"name": "Course", "as_template": "yes"}, headers=_as(ALICE)
+    )
+    assert invalid.status_code == 400, invalid.text
+
+
+async def test_the_share_mode_is_fixed_at_creation(client: httpx.AsyncClient) -> None:
+    space = await _published(client)
+    base = f"/v1/spaces/{space['id']}"
+    same = await client.put(f"{base}/share-mode", json={"mode": "space"}, headers=_as(ALICE))
+    assert same.status_code == 200 and same.json()["share_mode"] == "space", same.text
+    switched = await client.put(
+        f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE)
+    )
+    assert switched.status_code == 409, switched.text
+    assert switched.json()["error"]["code"] == "CONFLICT"
+    assert switched.json()["error"]["details"]["reason"] == "mode_fixed"
+    assert (await client.get(base, headers=_as(ALICE))).json()["share_mode"] == "space"
+
+
+async def test_an_agent_cannot_publish_a_template_but_its_owner_can(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    agent = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
+    template = await client.post(
+        "/v1/spaces", json={"name": "Course", "as_template": True}, headers=_as(ALICE)
+    )
+    space = template.json()
+    base = f"/v1/spaces/{space['id']}"
+    revision = await client.post(
+        f"{base}/revisions",
+        json={"html": "<main>Course</main>", "sdk_version": 1, "capabilities": []},
+        headers=_as(ALICE),
+    )
+    body = {"revision_id": revision.json()["id"], "if_version": None}
+
+    refused = await client.post(f"{base}/publish", json=body, headers=agent)
+    assert refused.status_code == 403, refused.text
+    assert refused.json()["error"]["code"] == "PERMISSION_DENIED"
+    assert (await client.get(base, headers=_as(ALICE))).json()["published_revision"] is None
+
+    published = await client.post(f"{base}/publish", json=body, headers=_as(ALICE))
+    assert published.status_code == 200, published.text
+    assert published.json()["published_revision"] == revision.json()["id"]
+
+
+async def test_an_agent_still_publishes_a_space(
+    client: httpx.AsyncClient, stores: SimpleNamespace
+) -> None:
+    session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    agent = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
+    space = (await client.post("/v1/spaces", json={"name": "Board"}, headers=agent)).json()
+    revision = await client.post(
+        f"/v1/spaces/{space['id']}/revisions",
+        json={"html": "<main>Board</main>", "sdk_version": 1, "capabilities": []},
+        headers=agent,
+    )
+    published = await client.post(
+        f"/v1/spaces/{space['id']}/publish",
+        json={"revision_id": revision.json()["id"], "if_version": None},
+        headers=agent,
+    )
+    assert published.status_code == 200, published.text
+
+
+async def test_a_template_is_used_with_or_without_its_sample_data(
+    client: httpx.AsyncClient,
+) -> None:
+    seeded = {"cards": [{"id": "c1", "value": {"title": "Sample"}}]}
+    space = await _published(client, as_template=True, defaults=seeded)
+    use = f"/v1/spaces/templates/{space['template_id']}/use"
+
+    async def card_count(made: dict) -> int:
+        listed = await client.post(
+            f"/v1/spaces/{made['id']}/rpc", json=_rpc(made, "list"), headers=_as(ALICE)
+        )
+        assert listed.status_code == 200, listed.text
+        return len(listed.json()["result"]["items"])
+
+    with_samples = await client.post(use, json={}, headers=_as(ALICE))
+    assert await card_count(with_samples.json()) == 1
+    bare = await client.post(use, json={"sample_data": False}, headers=_as(ALICE))
+    assert bare.status_code == 201, bare.text
+    assert bare.json()["published_revision"]
+    assert await card_count(bare.json()) == 0
+    invalid = await client.post(use, json={"sample_data": "no"}, headers=_as(ALICE))
+    assert invalid.status_code == 400, invalid.text
+
+
+async def test_owners_see_their_own_published_templates_first(
+    client: httpx.AsyncClient,
+) -> None:
+    await _published(client)  # A space, not a template, listed before the template below.
+    unpublished = await client.post(
+        "/v1/spaces", json={"name": "Draft", "as_template": True}, headers=_as(ALICE)
+    )
+    assert unpublished.status_code == 201
+    template = await _published(client, as_template=True)
+
+    listed = (await client.get("/v1/spaces/templates", headers=_as(ALICE))).json()["items"]
+    assert [(item["template_id"], item["shared_via"]) for item in listed] == [
+        (template["template_id"], "owner")
+    ]
+    # A small page can come back empty while the spaces before the template are read, and
+    # still continues to it.
+    found, cursor = [], None
+    for _ in range(10):
+        query = {"limit": 1, **({"cursor": cursor} if cursor else {})}
+        page = (await client.get("/v1/spaces/templates", params=query, headers=_as(ALICE))).json()
+        found += [item["template_id"] for item in page["items"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert found == [template["template_id"]]
+
+
+async def test_a_template_draft_is_pending_for_its_owner_until_it_is_published(
+    client: httpx.AsyncClient,
+) -> None:
+    template = await client.post(
+        "/v1/spaces", json={"name": "Course", "as_template": True}, headers=_as(ALICE)
+    )
+    base = f"/v1/spaces/{template.json()['id']}"
+    draft = await client.post(
+        f"{base}/revisions",
+        json={"html": "<main>Course</main>", "sdk_version": 1, "capabilities": []},
+        headers=_as(ALICE),
+    )
+    revision_id = draft.json()["id"]
+    pending = await client.get(base, headers=_as(ALICE))
+    assert pending.json()["pending_revision_id"] == revision_id
+    published = await client.post(
+        f"{base}/publish",
+        json={"revision_id": revision_id, "if_version": None},
+        headers=_as(ALICE),
+    )
+    assert published.status_code == 200, published.text
+    assert (await client.get(base, headers=_as(ALICE))).json()["pending_revision_id"] is None
+
+
+async def test_templates_are_the_owners_where_spaces_cant_be_shared(
     stores: SimpleNamespace, tmp_path: Path
 ) -> None:
     from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
@@ -1059,59 +1329,29 @@ async def test_template_routes_are_off_where_spaces_cant_be_shared(
     )
     async for client in _client(_app(unshared, tmp_path)):
         info = (await client.get("/v1/info")).json()
-        assert info["space_sharing"] is False and info["space_templates"] is False
+        # Templates are the owner's without sharing, so they're on; sharing is off.
+        assert info["space_sharing"] is False and info["space_templates"] is True
+        assert info["space_template_links"] is True and info["space_template_sample_data"] is True
         # Nothing lists shares there, so Shared with you is what the viewer has opened.
         assert info["space_shared_listing"] is False
         assert info["space_shared_list"] is False
-        space = await _published(client)
+        space = await _published(client, as_template=True)
+        template_id = space["template_id"]
+        # The owner lists, reads and uses her template; nobody else reaches it.
         listed = await client.get("/v1/spaces/templates", headers=_as(ALICE))
+        assert [item["shared_via"] for item in listed.json()["items"]] == ["owner"]
+        page = await client.get(f"/v1/spaces/templates/{template_id}", headers=_as(ALICE))
+        assert page.status_code == 200, page.text
+        assert page.json()["revision"]["html"] == "<main>Board</main>"
+        assert page.json()["revision"]["collection_defaults"] == {}
         made = await client.post(
-            f"/v1/spaces/templates/{space['template_id']}/use", json={}, headers=_as(ALICE)
+            f"/v1/spaces/templates/{template_id}/use", json={}, headers=_as(ALICE)
         )
-        assert listed.status_code == 403 and made.status_code == 403, (listed.text, made.text)
-
-
-async def test_a_grant_and_a_share_mode_change_never_cross(
-    client: httpx.AsyncClient, stores: SimpleNamespace, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A grant takes the lock a mode change holds while it checks for grants and saves, and
-    reads the mode under it: a Can view grant can't land just after the space became a
-    template, where it would reach the space's data."""
-    import threading
-
-    from omnigent.spaces import access as access_module
-
-    space = await _published(client)
-    base = f"/v1/spaces/{space['id']}"
-    checking, release = threading.Event(), threading.Event()
-    real = access_module.PermissionStoreSpaceAccess.has_grants
-
-    def has_grants(self, space_id: str) -> bool:  # type: ignore[no-untyped-def]
-        # The switch has seen no grants and holds the lock until released.
-        found = real(self, space_id)
-        checking.set()
-        release.wait(timeout=10)
-        return found
-
-    monkeypatch.setattr(access_module.PermissionStoreSpaceAccess, "has_grants", has_grants)
-    switch = asyncio.create_task(
-        client.put(f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE))
-    )
-    await asyncio.to_thread(checking.wait, 10)
-    racing = await client.put(
-        f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
-    )
-    release.set()
-    switched = await switch
-
-    assert switched.status_code == 200 and switched.json()["share_mode"] == "template"
-    # Refused while the switch held the lock, never granted in the old mode.
-    assert racing.status_code in (400, 409), racing.text
-    assert stores.permissions.list_for_space(space["id"])[0] == []
-    after = await client.put(
-        f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
-    )
-    assert after.status_code == 400, after.text
+        assert made.status_code == 201, made.text
+        assert made.json()["owner_id"] == ALICE
+        other = await client.get(f"/v1/spaces/templates/{template_id}", headers=_as(BOB))
+        assert other.status_code == 404, other.text
+        assert (await client.get("/v1/spaces/templates", headers=_as(BOB))).json()["items"] == []
 
 
 async def test_template_links_work_through_a_deployments_own_access_rules(
@@ -1157,12 +1397,8 @@ async def test_template_links_work_through_a_deployments_own_access_rules(
     async for client in _client(_app(custom, tmp_path, space_access=FolderAccess())):
         info = (await client.get("/v1/info")).json()
         assert info["space_sharing"] is False and info["space_template_links"] is True
-        space = await _published(client)
-        base = f"/v1/spaces/{space['id']}"
-        switched = await client.put(
-            f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE)
-        )
-        template_id = switched.json()["template_id"]
+        space = await _published(client, as_template=True)
+        template_id = space["template_id"]
         assert template_id != space["id"]
         summary = await client.get(f"/v1/spaces/templates/{template_id}", headers=_as(BOB))
         assert summary.status_code == 200, summary.text
@@ -1191,11 +1427,641 @@ async def test_read_only_sharing_takes_template_and_view_grants_only(
         )
         assert viewer.status_code == 200, viewer.text
         await client.delete(f"{base}/permissions/{BOB}", headers=_as(ALICE))
-        switched = await client.put(
-            f"{base}/share-mode", json={"mode": "template"}, headers=_as(ALICE)
-        )
-        assert switched.status_code == 200, switched.text
+        template = await _published(client, as_template=True)
         granted = await client.put(
-            f"{base}/permissions", json={"user_id": BOB, "level": 0}, headers=_as(ALICE)
+            f"/v1/spaces/{template['id']}/permissions",
+            json={"user_id": BOB, "level": 0},
+            headers=_as(ALICE),
         )
         assert granted.status_code == 200, granted.text
+
+
+async def test_a_description_makes_an_unbuilt_draft_that_the_list_shows_until_it_is_built(
+    client: httpx.AsyncClient,
+) -> None:
+    created = await client.post(
+        "/v1/spaces",
+        json={"name": "Reading list", "description": "A reading list for my team"},
+        headers=_as(ALICE),
+    )
+    assert created.status_code == 201, created.text
+    space = created.json()
+    assert space["draft"] == {"description": "A reading list for my team"}
+    listed = (await client.get("/v1/spaces", headers=_as(ALICE))).json()["items"]
+    assert [item["draft"] for item in listed] == [space["draft"]]
+    # Not a draft for anyone it is shared with.
+    await client.put(
+        f"/v1/spaces/{space['id']}/permissions",
+        json={"user_id": BOB, "level": 1},
+        headers=_as(ALICE),
+    )
+    shared = await client.get(f"/v1/spaces/{space['id']}", headers=_as(BOB))
+    assert shared.status_code == 200 and shared.json()["draft"] is None
+
+    too_long = await client.post(
+        "/v1/spaces", json={"name": "Long", "description": "x" * 17000}, headers=_as(ALICE)
+    )
+    assert too_long.status_code == 400
+    assert (await client.get("/v1/info")).json()["space_drafts"] is True
+
+
+# -- audit attributes and anonymous events -----------------------------------------------
+
+_CONTENT_MARKERS = (
+    "SECRETTITLE",
+    "SECRETDESCRIPTION",
+    "SECRETHTML",
+    "SECRETGUIDE",
+    "SECRETRECORD",
+    "SECRETCOMMENT",
+    "secretaction",
+    "SECRETPARAM",
+)
+
+
+@dataclass
+class _AuditRows:
+    rows: list[dict]
+    sink: Any
+
+    def collected(self) -> list[dict]:
+        """The rows written so far, once the sink has written its queue."""
+        self.sink.flush()
+        return list(self.rows)
+
+    async def settled(self, operation: str, ends: int = 1) -> list[dict]:
+        """The rows once *operation* has *ends* end rows.
+
+        The middleware writes an end row after the response is sent, so a read straight
+        after the request can miss it.
+        """
+        await poll_until_async(lambda: len(_ends(self.collected(), operation)) >= ends)
+        return self.collected()
+
+
+@pytest.fixture()
+def audit(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Route the request audit rows into a list, as the debug-log sink does in production."""
+    monkeypatch.setattr(dl.DebugLogHandler, "_FLUSH_WAIT", 0.01)
+    monkeypatch.setattr(dl, "_active_sink", None)
+    rows: list[dict] = []
+    dl.attach_debug_log_sink([], source="server", level=logging.INFO, send=rows.extend)
+    sink = dl._active_sink
+    assert sink is not None
+    try:
+        yield _AuditRows(rows, sink)
+    finally:
+        dl.audit_event_logger().removeHandler(sink)
+        dl.sse_event_logger().removeHandler(sink)
+        sink.close()
+
+
+def _ends(rows: list[dict], operation: str) -> list[dict]:
+    return [
+        row
+        for row in rows
+        if row["event_name"] == operation and row["attributes"].get("phase") in ("ok", "error")
+    ]
+
+
+def _starts(rows: list[dict], operation: str) -> list[dict]:
+    return [
+        row
+        for row in rows
+        if row["event_name"] == operation and row["attributes"].get("phase") == "start"
+    ]
+
+
+@pytest.fixture()
+def events(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    """The anonymous events the routes emit, in order."""
+    captured: list[object] = []
+    monkeypatch.setattr(spaces_routes, "_tel_emit", captured.append)
+    return captured
+
+
+async def test_space_routes_put_their_facts_on_the_end_row(
+    client: httpx.AsyncClient, audit: _AuditRows
+) -> None:
+    created = await client.post(
+        "/v1/spaces",
+        json={"name": "Board", "description": "A board"},
+        headers=_as(ALICE),
+    )
+    assert created.status_code == 201, created.text
+    space_id = created.json()["id"]
+    revision = await client.post(
+        f"/v1/spaces/{space_id}/revisions",
+        json={
+            "html": "<main>Board</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read"],
+            "collections": _CARDS,
+            "actions": [_ACTION],
+            "guide": "Guide text",
+        },
+        headers=_as(ALICE),
+    )
+    assert revision.status_code == 201, revision.text
+    published = await client.post(
+        f"/v1/spaces/{space_id}/publish",
+        json={"revision_id": revision.json()["id"], "if_version": None},
+        headers=_as(ALICE),
+    )
+    assert published.status_code == 200, published.text
+
+    rows = await audit.settled("publish")
+    [create_end] = _ends(rows, "create_space")
+    assert create_end["attributes"]["status"] == "201"
+    assert create_end["attributes"]["space_id"] == space_id
+    assert create_end["attributes"]["space_draft"] == "true"
+    assert create_end["attributes"]["space_caller"] == "viewer"
+    # Every route keeps its start row, so the request is seen as it begins.
+    assert len(_starts(rows, "create_space")) == 1
+
+    [revision_end] = _ends(rows, "create_revision")
+    assert revision_end["attributes"]["space_has_guide"] == "true"
+    assert revision_end["attributes"]["space_derived"] == "false"
+    assert revision_end["attributes"]["space_capability_count"] == "1"
+    assert revision_end["attributes"]["space_collection_count"] == "1"
+    assert revision_end["attributes"]["space_action_count"] == "1"
+    assert revision_end["attributes"]["space_constraint_count"] == "0"
+    assert revision_end["attributes"]["space_html_size"] == "under_16_kb"
+
+    [publish_end] = _ends(rows, "publish")
+    assert publish_end["attributes"]["space_publish_kind"] == "first"
+    assert publish_end["attributes"]["space_id"] == space_id
+
+
+async def test_no_request_content_reaches_any_audit_attribute(
+    client: httpx.AsyncClient, audit: _AuditRows
+) -> None:
+    created = await client.post(
+        "/v1/spaces",
+        json={"name": "SECRETTITLE", "description": "SECRETDESCRIPTION"},
+        headers=_as(ALICE),
+    )
+    assert created.status_code == 201, created.text
+    space_id = created.json()["id"]
+    revision = await client.post(
+        f"/v1/spaces/{space_id}/revisions",
+        json={
+            "html": "<main>SECRETHTML</main>",
+            "sdk_version": 1,
+            "capabilities": ["data.read", "data.write"],
+            "collections": _CARDS,
+            "guide": "SECRETGUIDE",
+            "actions": [{**_ACTION, "name": "secretaction"}],
+        },
+        headers=_as(ALICE),
+    )
+    assert revision.status_code == 201, revision.text
+    published = await client.post(
+        f"/v1/spaces/{space_id}/publish",
+        json={"revision_id": revision.json()["id"], "if_version": None},
+        headers=_as(ALICE),
+    )
+    assert published.status_code == 200, published.text
+    record = await client.post(
+        f"/v1/spaces/{space_id}/rpc",
+        json=_rpc(
+            {"published_revision": revision.json()["id"]},
+            "create",
+            id="card-1",
+            value={"title": "SECRETRECORD"},
+            operation_id="card-create-1",
+        ),
+        headers=_as(ALICE),
+    )
+    assert record.status_code == 200, record.text
+    comment = await client.post(
+        f"/v1/spaces/{space_id}/comments",
+        json={
+            "body": "SECRETCOMMENT",
+            "anchor": {"text": "SECRETCOMMENT"},
+            "operation_id": "comment-1",
+        },
+        headers=_as(ALICE),
+    )
+    assert comment.status_code == 201, comment.text
+    action = await client.post(
+        f"/v1/spaces/{space_id}/actions",
+        json={
+            "action": "secretaction",
+            "params": {"cardId": "SECRETPARAM"},
+            "operation_id": "action-1",
+        },
+        headers=_as(ALICE),
+    )
+    assert action.status_code == 201, action.text
+
+    rows = await audit.settled("request_action")
+    # The writes above succeeded, so their rows carry the attributes they would in use.
+    assert {row["attributes"]["space_rpc_result"] for row in _ends(rows, "rpc")} == {"ok"}
+    assert {row["event_name"] for row in rows} >= {"create_space", "rpc", "request_action"}
+    serialized = json.dumps(
+        [row["attributes"] for row in rows] + [row["session_id"] for row in rows]
+    )
+    for marker in _CONTENT_MARKERS:
+        assert marker not in serialized, marker
+
+
+async def test_space_errors_record_their_code_and_still_log(
+    client: httpx.AsyncClient, audit: _AuditRows
+) -> None:
+    missing = await client.get("/v1/spaces/no-such-space", headers=_as(ALICE))
+    assert missing.status_code == 404
+
+    space = await _published(client)
+    second = await client.post(
+        f"/v1/spaces/{space['id']}/revisions",
+        json={"html": "<main>Again</main>", "sdk_version": 1, "capabilities": []},
+        headers=_as(ALICE),
+    )
+    again = await client.post(
+        f"/v1/spaces/{space['id']}/publish",
+        json={"revision_id": second.json()["id"], "if_version": None},
+        headers=_as(ALICE),
+    )
+    assert again.status_code == 409, again.text
+
+    rows = await audit.settled("publish", ends=2)
+    [not_found] = _ends(rows, "get_space")
+    assert not_found["attributes"]["status"] == "404"
+    assert not_found["attributes"]["phase"] == "ok"
+    assert not_found["attributes"]["space_error_code"] == "NOT_FOUND"
+    [conflict] = [row for row in _ends(rows, "publish") if row["attributes"]["status"] == "409"]
+    assert conflict["attributes"]["space_error_code"] == "CONFLICT"
+    assert conflict["attributes"]["space_error_reason"] == "already_exists"
+
+
+async def test_an_agent_call_is_marked_and_bound_to_its_source_session(
+    client: httpx.AsyncClient, stores: SimpleNamespace, audit: _AuditRows
+) -> None:
+    session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    agent = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
+    created = await client.post("/v1/spaces", json={"name": "From agent"}, headers=agent)
+    assert created.status_code == 201, created.text
+    [row] = _ends(await audit.settled("create_space"), "create_space")
+    assert row["attributes"]["space_caller"] == "agent"
+    assert row["session_id"] == normalize_uuid(session.id)
+
+
+async def test_a_new_action_is_counted_once_and_its_states_are_recorded(
+    client: httpx.AsyncClient,
+    audit: _AuditRows,
+    events: list[object],
+) -> None:
+    space = await _published(client, actions=[_ACTION])
+    body = {"action": "run_card", "params": {"cardId": "card-1"}, "operation_id": "action-1"}
+    requested = await client.post(
+        f"/v1/spaces/{space['id']}/actions", json=body, headers=_as(ALICE)
+    )
+    assert requested.status_code == 201, requested.text
+    action = requested.json()
+    # A retry of the same request is not a new action.
+    retried = await client.post(f"/v1/spaces/{space['id']}/actions", json=body, headers=_as(ALICE))
+    assert retried.status_code == 201, retried.text
+    # Another request for the same open action joins it: merged, and not counted.
+    joined = await client.post(
+        f"/v1/spaces/{space['id']}/actions",
+        json={**body, "operation_id": "action-2"},
+        headers=_as(ALICE),
+    )
+    assert joined.status_code == 200, joined.text
+    assert joined.json()["merged"] is True
+    updated = await client.patch(
+        f"/v1/spaces/{space['id']}/actions/{action['id']}",
+        json={"if_version": action["version"], "operation_id": "update-1", "state": "running"},
+        headers=_as(ALICE),
+    )
+    assert updated.status_code == 200, updated.text
+
+    rows = await audit.settled("update_action")
+    first, second, join = _ends(rows, "request_action")
+    assert first["attributes"]["space_action_created"] == "true"
+    assert first["attributes"]["space_action_id"] == action["id"]
+    assert first["attributes"]["space_merged"] == "false"
+    assert second["attributes"]["space_action_created"] == "false"
+    assert join["attributes"]["space_merged"] == "true"
+    assert join["attributes"]["space_action_created"] == "false"
+    [update] = _ends(rows, "update_action")
+    assert update["attributes"]["space_action_prior_state"] == "queued"
+    assert update["attributes"]["space_action_state"] == "running"
+    assert update["attributes"]["space_caller"] == "viewer"
+
+    requested_events = [e for e in events if type(e).__name__ == "SpaceActionRequestedEvent"]
+    assert [event.caller for event in requested_events] == ["viewer"]
+
+
+async def test_an_agent_requested_action_is_attributed_to_the_agent(
+    client: httpx.AsyncClient,
+    stores: SimpleNamespace,
+    audit: _AuditRows,
+    events: list[object],
+) -> None:
+    space = await _published(client, actions=[_ACTION])
+    session = stores.conversations.create_conversation(runner_id=token_bound_runner_id(_TOKEN))
+    stores.permissions.grant(ALICE, session.id, LEVEL_OWNER)
+    agent = _as(
+        ALICE, **{ORCHESTRATION_SOURCE_HEADER: session.id, RUNNER_TUNNEL_TOKEN_HEADER: _TOKEN}
+    )
+    requested = await client.post(
+        f"/v1/spaces/{space['id']}/actions",
+        json={"action": "run_card", "params": {"cardId": "card-2"}, "operation_id": "agent-1"},
+        headers=agent,
+    )
+    assert requested.status_code == 201, requested.text
+
+    [row] = _ends(await audit.settled("request_action"), "request_action")
+    assert row["attributes"]["space_caller"] == "agent"
+    assert row["attributes"]["space_action_created"] == "true"
+    requested_events = [e for e in events if type(e).__name__ == "SpaceActionRequestedEvent"]
+    assert [event.caller for event in requested_events] == ["agent"]
+
+
+async def test_rpc_and_action_progress_polls_log_only_their_failures(
+    client: httpx.AsyncClient, audit: _AuditRows
+) -> None:
+    space = await _published(client)
+    base = f"/v1/spaces/{space['id']}"
+    changes = await client.post(f"{base}/rpc", json=_rpc(space, "changes"), headers=_as(ALICE))
+    assert changes.status_code == 200, changes.text
+    listed = await client.post(f"{base}/rpc", json=_rpc(space, "list"), headers=_as(ALICE))
+    assert listed.status_code == 200, listed.text
+    undeclared = await client.post(
+        f"{base}/rpc",
+        json={**_rpc(space, "list"), "params": {"collection": "nope"}},
+        headers=_as(ALICE),
+    )
+    assert undeclared.status_code == 400, undeclared.text
+    unknown_revision = await client.post(
+        f"{base}/rpc",
+        json=_rpc(space, "changes", revision="0" * 32),
+        headers=_as(ALICE),
+    )
+    assert unknown_revision.status_code == 409, unknown_revision.text
+    progress = await client.get(f"{base}/actions/progress", headers=_as(ALICE))
+    assert progress.status_code == 200, progress.text
+    too_many = await client.get(
+        f"{base}/actions/progress",
+        params={"ids": ",".join(f"act-{number}" for number in range(21))},
+        headers=_as(ALICE),
+    )
+    assert too_many.status_code == 400, too_many.text
+
+    rows = await audit.settled("action_progress")
+    # No start rows for the two polled routes, and a successful change poll adds no row.
+    assert _starts(rows, "rpc") == []
+    assert _starts(rows, "action_progress") == []
+    rpc_ends = _ends(rows, "rpc")
+    assert [row["attributes"]["status"] for row in rpc_ends] == ["200", "400", "409"]
+    assert rpc_ends[0]["attributes"]["space_rpc_method"] == "data.v1.list"
+    assert rpc_ends[0]["attributes"]["space_rpc_scope"] == "shared"
+    assert rpc_ends[0]["attributes"]["space_rpc_result"] == "ok"
+    assert rpc_ends[1]["attributes"]["space_rpc_result"] == "error"
+    assert rpc_ends[1]["attributes"]["space_error_code"] == "INVALID_ARGUMENT"
+    # A failed change poll is logged too: only successful ones are suppressed.
+    assert rpc_ends[2]["attributes"]["space_rpc_method"] == "data.v1.changes"
+    assert rpc_ends[2]["attributes"]["space_rpc_result"] == "error"
+    assert rpc_ends[2]["attributes"]["space_error_code"] == "CONFLICT"
+    assert [row["attributes"]["status"] for row in _ends(rows, "action_progress")] == ["400"]
+
+
+async def test_space_events_are_anonymous_and_use_enum_values(
+    client: httpx.AsyncClient, events: list[object]
+) -> None:
+    created = await client.post(
+        "/v1/spaces",
+        json={"name": "Board", "description": "A board"},
+        headers=_as(ALICE),
+    )
+    space = created.json()
+    revision = await client.post(
+        f"/v1/spaces/{space['id']}/revisions",
+        json={"html": "<main>Board</main>", "sdk_version": 1, "capabilities": []},
+        headers=_as(ALICE),
+    )
+    publish_url = f"/v1/spaces/{space['id']}/publish"
+    first_body = {"revision_id": revision.json()["id"], "if_version": None}
+    first = await client.post(publish_url, json=first_body, headers=_as(ALICE))
+    assert first.status_code == 200, first.text
+    # Replaying the same publish answers the same version and publishes nothing new.
+    replayed = await client.post(publish_url, json=first_body, headers=_as(ALICE))
+    assert replayed.status_code == 200, replayed.text
+    assert replayed.json()["version"] == first.json()["version"]
+
+    second_revision = await client.post(
+        f"/v1/spaces/{space['id']}/revisions",
+        json={"html": "<main>Again</main>", "sdk_version": 1, "capabilities": []},
+        headers=_as(ALICE),
+    )
+    republish_body = {
+        "revision_id": second_revision.json()["id"],
+        "if_version": first.json()["version"],
+    }
+    republished = await client.post(publish_url, json=republish_body, headers=_as(ALICE))
+    assert republished.status_code == 200, republished.text
+    republish_replayed = await client.post(publish_url, json=republish_body, headers=_as(ALICE))
+    assert republish_replayed.status_code == 200, republish_replayed.text
+    assert republish_replayed.json()["version"] == republished.json()["version"]
+
+    await client.post(f"/v1/spaces/{space['id']}/copy", json={"name": "Copy"}, headers=_as(ALICE))
+
+    expected_user = anon_user_id(ALICE, get_installation_id())
+    assert [type(event).__name__ for event in events] == [
+        "SpaceCreatedEvent",
+        "SpaceRevisionPublishedEvent",
+        "SpaceRevisionPublishedEvent",
+        "SpaceCreatedEvent",
+    ]
+    draft_created, first_publish, republish, copied = events
+    assert draft_created.source == "draft"
+    assert draft_created.anon_user_id == expected_user
+    assert first_publish.kind == "first"
+    assert first_publish.anon_user_id == expected_user
+    assert republish.kind == "republish"
+    assert copied.source == "copy"
+
+
+async def test_a_blank_space_is_told_apart_from_a_drafted_one(
+    client: httpx.AsyncClient, events: list[object]
+) -> None:
+    for body in (
+        {"name": "Blank"},
+        {"name": "Empty", "description": ""},
+        {
+            "name": "Drafted",
+            "description": "A board",
+        },
+    ):
+        created = await client.post("/v1/spaces", json=body, headers=_as(ALICE))
+        assert created.status_code == 201, created.text
+
+    assert [event.source for event in events] == ["blank", "blank", "draft"]
+
+
+def test_an_emitter_failure_is_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
+    def broken_emitter(event: object) -> None:
+        raise RuntimeError("telemetry is down")
+
+    monkeypatch.setattr(spaces_routes, "_tel_emit", broken_emitter)
+    spaces_routes._emit_space_event(lambda installation_id, anon: object())
+
+
+async def test_sharing_and_comment_routes_record_their_space(
+    client: httpx.AsyncClient, audit: _AuditRows
+) -> None:
+    space = await _published(client)
+    base = f"/v1/spaces/{space['id']}"
+    granted = await client.put(
+        f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+    )
+    assert granted.status_code == 200, granted.text
+    comment = await client.post(
+        f"{base}/comments",
+        json={"body": "A note", "anchor": {"text": "Board"}, "operation_id": "note-1"},
+        headers=_as(ALICE),
+    )
+    assert comment.status_code == 201, comment.text
+    edited = await client.patch(
+        f"{base}/comments/{comment.json()['id']}",
+        json={"status": "addressed"},
+        headers=_as(ALICE),
+    )
+    assert edited.status_code == 200, edited.text
+
+    rows = await audit.settled("update_comment")
+    [grant] = _ends(rows, "grant_space_permission")
+    assert grant["attributes"]["space_id"] == space["id"]
+    [created] = _ends(rows, "create_comment")
+    assert created["attributes"]["space_id"] == space["id"]
+    [updated] = _ends(rows, "update_comment")
+    assert updated["attributes"]["space_comment_status"] == "addressed"
+
+
+@pytest.mark.parametrize(
+    ("header", "recorded"),
+    [
+        ("0123456789abcdef0123456789abcdef", "0123456789abcdef0123456789abcdef"),
+        ("01234567-89ab-cdef-0123-456789abcdef", "0123456789abcdef0123456789abcdef"),
+        ("0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcdef"),
+        ("conv_abc", None),
+        ("x" * 40, None),
+        ("bad session", None),
+        ("", None),
+    ],
+)
+def test_only_a_uuid_source_header_becomes_the_audit_session(
+    header: str, recorded: str | None
+) -> None:
+    """The header names the session in the audit row only when it is a UUID."""
+    from starlette.requests import Request
+
+    request = Request(
+        {
+            "type": "http",
+            "headers": [(ORCHESTRATION_SOURCE_HEADER.lower().encode(), header.encode())],
+        }
+    )
+    token = dl._audit_attrs_var.set({})
+    try:
+        spaces_routes._bind_agent_source_session(request)
+        assert dl.current_request_audit_attrs().get("session_id") == recorded
+    finally:
+        dl._audit_attrs_var.reset(token)
+
+
+async def test_space_sharing_off_refuses_grants_but_keeps_existing_ones(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    async for client in _client(_app(stores, tmp_path)):
+        space = await _published(client)
+        template = await _published(client, as_template=True)
+        base = f"/v1/spaces/{space['id']}"
+        template_base = f"/v1/spaces/{template['id']}"
+        granted = await client.put(
+            f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+        )
+        assert granted.status_code == 200, granted.text
+        template_granted = await client.put(
+            f"{template_base}/permissions", json={"user_id": BOB, "level": 0}, headers=_as(ALICE)
+        )
+        assert template_granted.status_code == 200, template_granted.text
+
+    async for client in _client(_app(stores, tmp_path, features="spaces,-space_sharing")):
+        info = (await client.get("/v1/info")).json()
+        assert info["space_sharing"] is False and info["space_template_links"] is False
+        assert info["space_templates"] is True and info["space_shared_list"] is True
+
+        # Neither a new share, a raised level, nor a template grant is recorded.
+        for target, body in [
+            (base, {"user_id": "carol@example.com", "level": 1}),
+            (base, {"user_id": BOB, "level": 2}),
+            (template_base, {"user_id": "carol@example.com", "level": 0}),
+        ]:
+            refused = await client.put(f"{target}/permissions", json=body, headers=_as(ALICE))
+            assert refused.status_code == 403, refused.text
+            assert refused.json()["error"]["code"] == "PERMISSION_DENIED"
+        listed = (await client.get(f"{base}/permissions", headers=_as(ALICE))).json()
+        assert [(item["user_id"], item["level"]) for item in listed["permissions"]] == [(BOB, 1)]
+
+        # The existing grants still open the space, the template and its use.
+        seen = await client.get(base, headers=_as(BOB))
+        assert seen.status_code == 200 and seen.json()["permissions"]["read"] is True
+        shared = await client.get("/v1/spaces/shared", headers=_as(BOB))
+        assert [item["id"] for item in shared.json()["items"]] == [space["id"]]
+        used = await client.post(
+            f"/v1/spaces/templates/{template['template_id']}/use", json={}, headers=_as(BOB)
+        )
+        assert used.status_code == 201, used.text
+
+        # The owner can still end a share, and then the grantee loses access.
+        revoked = await client.delete(f"{base}/permissions/{BOB}", headers=_as(ALICE))
+        assert revoked.status_code == 204
+        assert (await client.get(base, headers=_as(BOB))).status_code == 404
+
+
+async def test_turning_space_sharing_off_applies_to_a_running_server(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    app = _app(stores, tmp_path)
+    enabled = app.state.feature_flags
+    disabled = resolve_feature_flags({"OMNIGENT_FEATURES": "spaces,-space_sharing"})
+    async for client in _client(app):
+        space = await _published(client)
+        base = f"/v1/spaces/{space['id']}"
+        app.state.feature_flags = disabled
+        assert (await client.get("/v1/info")).json()["space_sharing"] is False
+        refused = await client.put(
+            f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+        )
+        assert refused.status_code == 403, refused.text
+        assert (await client.get(base, headers=_as(BOB))).status_code == 404
+
+        app.state.feature_flags = enabled
+        granted = await client.put(
+            f"{base}/permissions", json={"user_id": BOB, "level": 1}, headers=_as(ALICE)
+        )
+        assert granted.status_code == 200, granted.text
+
+
+async def test_owners_keep_their_own_templates_with_space_sharing_off(
+    stores: SimpleNamespace, tmp_path: Path
+) -> None:
+    async for client in _client(_app(stores, tmp_path, features="spaces,-space_sharing")):
+        space = await _published(client, as_template=True)
+        template_id = space["template_id"]
+        listed = await client.get("/v1/spaces/templates", headers=_as(ALICE))
+        assert [item["shared_via"] for item in listed.json()["items"]] == ["owner"]
+        made = await client.post(
+            f"/v1/spaces/templates/{template_id}/use", json={}, headers=_as(ALICE)
+        )
+        assert made.status_code == 201, made.text
+        assert made.json()["owner_id"] == ALICE
+        # Nobody without a grant reaches the template, now or with sharing off.
+        other = await client.get(f"/v1/spaces/templates/{template_id}", headers=_as(BOB))
+        assert other.status_code == 404

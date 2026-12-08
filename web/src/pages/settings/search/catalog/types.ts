@@ -176,6 +176,8 @@ export interface SettingsAvailability {
   widenWindowForRightSidebar: boolean;
   /** The shell has an in-app browser for chat links. */
   inAppBrowser: boolean;
+  /** The server offers the Chrome browser tab (`chrome_browser`). */
+  chromeBrowser: boolean;
   /** An ordinary desktop browser, which can hand a conversation to the desktop app. */
   desktopAppHandoff: boolean;
   /** Settings shows the Admin view switch: to an admin-eligible viewer, where the server offers it. */
@@ -196,6 +198,8 @@ export interface SettingsAvailability {
   floatingPanes: boolean;
   /** The server offers the proactive agent. */
   proactiveAgent: boolean;
+  /** Pull Requests v2 shows here: the tabs sidebar with `pull_requests_v2` on. */
+  pullRequestsV2: boolean;
 }
 
 export interface SettingsEntry {

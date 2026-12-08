@@ -54,6 +54,7 @@ const SHOWN: SettingsAvailability = {
   floatingComposerShortcut: true,
   widenWindowForRightSidebar: true,
   inAppBrowser: true,
+  chromeBrowser: true,
   desktopAppHandoff: true,
   adminView: true,
   accountsEnabled: true,
@@ -64,12 +65,14 @@ const SHOWN: SettingsAvailability = {
   sessionTitleInstructions: true,
   floatingPanes: true,
   proactiveAgent: true,
+  pullRequestsV2: true,
 };
 const HIDDEN: SettingsAvailability = {
   globalShortcut: false,
   floatingComposerShortcut: false,
   widenWindowForRightSidebar: false,
   inAppBrowser: false,
+  chromeBrowser: false,
   desktopAppHandoff: false,
   adminView: false,
   accountsEnabled: false,
@@ -80,6 +83,7 @@ const HIDDEN: SettingsAvailability = {
   sessionTitleInstructions: false,
   floatingPanes: false,
   proactiveAgent: false,
+  pullRequestsV2: false,
 };
 
 const targets = settingsSearchTargets(
@@ -270,6 +274,8 @@ describe("availability", () => {
     ["proactive-agent", "proactiveAgent"],
     ["widen-window-for-right-sidebar", "widenWindowForRightSidebar"],
     ["pane-corners", "floatingPanes"],
+    ["pull-request-open-destination", "pullRequestsV2"],
+    ["default-browser", "chromeBrowser"],
   ] as const)("offers the catalog's %s only where %s is on", (id, gate) => {
     const offered = (availability: SettingsAvailability) =>
       settingsSearchTargets(SETTINGS_ENTRIES, SECTIONS, availability).map((target) => target.key);
@@ -277,6 +283,19 @@ describe("availability", () => {
     expect(offered({ ...SHOWN, [gate]: false })).not.toContain(id);
     expect(offered({ ...HIDDEN, [gate]: true })).toContain(id);
   });
+});
+
+// With the Chrome browser, Default browser replaces the in-app switch, which otherwise stays as is.
+it("offers the in-app links switch only where the Chrome browser isn't offered", () => {
+  const offered = (availability: SettingsAvailability) =>
+    settingsSearchTargets(SETTINGS_ENTRIES, SECTIONS, availability).map((target) => target.key);
+  expect(offered({ ...HIDDEN, inAppBrowser: true })).toContain("open-links-in-app");
+  expect(offered({ ...HIDDEN, inAppBrowser: true, chromeBrowser: true })).not.toContain(
+    "open-links-in-app",
+  );
+  expect(offered({ ...HIDDEN, inAppBrowser: true, chromeBrowser: true })).toContain(
+    "default-browser",
+  );
 });
 
 describe("a dialog's parts", () => {

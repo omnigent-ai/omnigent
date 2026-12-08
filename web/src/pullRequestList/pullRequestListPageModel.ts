@@ -325,7 +325,7 @@ export function groupPageRows(
 }
 
 /**
- * Whether a group shows its header. A lone open group hides it unless it offers Remove All,
+ * Whether a group shows its header. A lone open group hides it unless it offers Remove all,
  * but a collapsed one keeps it, so filtering down to that group can't strand its rows.
  */
 export function showsGroupHeader({
@@ -338,7 +338,7 @@ export function showsGroupHeader({
   grouping: PageGrouping;
   groupCount: number;
   collapsed: boolean;
-  /** Whether its header offers Remove All, even one it can't run yet. */
+  /** Whether its header offers Remove all, even one it can't run yet. */
   offersRemoval: boolean;
   /** Actions its header's menus offer, such as Hide Repository, which keep it shown. */
   actionCount?: number;

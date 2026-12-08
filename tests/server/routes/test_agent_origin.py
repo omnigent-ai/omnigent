@@ -265,6 +265,221 @@ def test_require_agent_origin_refuses_what_does_not_verify(
         )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("loopback", [True, False], ids=["local", "remote"])
+@pytest.mark.parametrize("prefix", ["", "proxy"], ids=["root", "bare-prefix"])
+@pytest.mark.parametrize("caller", ["owner", "missing", "invalid", "other"])
+async def test_forwarding_preserves_agent_origin(
+    db_uri: str, monkeypatch: pytest.MonkeyPatch, loopback: bool, prefix: str, caller: str
+) -> None:
+    # Peer propagation must preserve legacy local access without trusting public spoofed headers.
+    import httpx
+    from fastapi import FastAPI
+    from starlette.responses import JSONResponse
+
+    from omnigent.planes.listeners import install_forwarding
+    from omnigent.planes.supervisor import ChildTransport
+    from omnigent.server.accounts_config import AccountsConfig
+    from omnigent.server.accounts_store import SqlAlchemyAccountStore
+    from omnigent.server.app import BasePathMiddleware, _normalize_base_path
+    from omnigent.server.auth import AccountAuthenticationMiddleware
+    from omnigent.server.oidc import mint_session_token
+    from omnigent.server.routes._auth_helpers import require_user
+
+    # Real signed credentials and generation checks keep transport auth distinct from caller auth.
+    accounts = SqlAlchemyAccountStore(db_uri)
+    users = {
+        user: accounts.create_user_with_password(user, "unused-for-bearer-auth")
+        for user in (_ALICE, _BOB)
+    }
+    cookie_key = b"real-test-cookie-signing-key-32-bytes"
+    auth = UnifiedAuthProvider(
+        source="accounts",
+        accounts_config=AccountsConfig(cookie_key, 8, "http://planes", None, 3600, 600),
+    )
+    auth.set_account_check(accounts.accepts_generation)
+    case = Case("legacy-forwarded", bound="stable", token=None, loopback=loopback)
+    connection, arguments, ids = arrange(case, db_uri)
+    arguments["auth_provider"] = auth
+    arguments.pop("owner")
+    project = FastAPI()
+    project.state.runner_tunnel_tokens = None
+
+    @project.get("/v1/projects/project/factory")
+    async def protected(request: Request):
+        try:
+            owner = require_user(request, auth)
+            result = require_agent_origin(
+                request, action="Read settings", owner=owner, **arguments
+            )
+            return {"session": result, "caller": owner}
+        except OmnigentError as exc:
+            return JSONResponse({"detail": exc.message}, status_code=exc.http_status)
+
+    routes = tuple(project.routes[-1:])
+    normalized = _normalize_base_path(prefix)
+    monkeypatch.setenv("OMNIGENT_WEB_BASE_PATH", prefix)
+    project.state.base_path = normalized
+    public = FastAPI()
+    public.state.base_path = normalized
+    public.state.project_served_routes = routes
+    transport = ChildTransport(
+        "plane-test-token", "unused-session.sock", "unused-project.sock", -1, None
+    )
+    project.add_middleware(BasePathMiddleware, base_path=normalized)
+    project.add_middleware(AccountAuthenticationMiddleware, auth_provider=auth)
+    # Compare direct caller authorization before installing the private transport wrapper.
+    direct_stack = project.build_middleware_stack()
+
+    async def direct(scope, receive, send):
+        scope["app"] = project
+        await direct_stack(scope, receive, send)
+
+    install_forwarding(project, "project", transport)
+    install_forwarding(public, "session", transport)
+    captured = []
+
+    async def private(scope, receive, send):
+        captured.append((scope["raw_path"], scope["query_string"]))
+        await project(scope, receive, send)
+
+    # The outside HTTP transport supplies the same missing peer as a Unix socket.
+    monkeypatch.setattr(
+        httpx, "AsyncHTTPTransport", lambda **kwargs: httpx.ASGITransport(app=private, client=None)
+    )
+    headers = dict(connection.headers)
+    if caller != "missing":
+        user = _BOB if caller == "other" else _ALICE
+        signing_key = (
+            b"wrong-test-cookie-signing-key-32-bytes" if caller == "invalid" else cookie_key
+        )
+        credential = mint_session_token(
+            user, signing_key, 3600, "accounts", account_generation=users[user].account_generation
+        )
+        headers["Authorization"] = "Bearer " + credential
+    headers.update(
+        {
+            "X-Omnigent-Plane-Peer": '["127.0.0.1",1234]',
+            "X-Omnigent-Plane-Token": "public-spoof",
+        }
+    )
+    path = normalized + "/v1/projects/%70roject/factory"
+    query = "probe=raw%2Fquery&repeat=a&repeat=b"
+    for app in (direct, public):
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, client=connection.scope["client"]),
+            base_url="http://planes",
+        ) as client:
+            response = await client.get(path + "?" + query, headers=headers)
+        expected = (
+            401
+            if caller in {"missing", "invalid"}
+            else 200
+            if loopback and caller == "owner"
+            else 403
+        )
+        assert response.status_code == expected, response.text
+        if expected == 200:
+            assert response.json() == {"session": ids["source"], "caller": _ALICE}
+
+    assert captured == [(path.encode(), query.encode())]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=private, client=None), base_url="http://private"
+    ) as client:
+        if caller == "owner" and loopback and not prefix:
+            # Real project wiring must reject the transport token before caller authorization.
+            forged = dict(headers, Authorization="Bearer invalid-caller-credential")
+            forged["X-Omnigent-Plane-Token"] = "wrong"
+            response = await client.get(path, headers=forged)
+            assert response.status_code == 401 and response.content == b""
+        # A valid token without an original peer must not invent loopback privileges.
+        unknown = {key: value for key, value in headers.items() if key != "X-Omnigent-Plane-Peer"}
+        unknown["X-Omnigent-Plane-Token"] = "plane-test-token"
+        expected_unknown = 401 if caller in {"missing", "invalid"} else 403
+        assert (await client.get(path, headers=unknown)).status_code == expected_unknown
+
+
+async def test_private_transport_rejects_forged_credentials_and_malformed_peers():
+    # A single ASGI boundary grid guards malformed private input without caller/store setup.
+    import httpx
+    from fastapi import FastAPI
+
+    from omnigent.planes.api import PLANE_TOKEN_HEADER
+    from omnigent.planes.forwarding import PLANE_PEER_HEADER, ProjectRoutesOnly
+    from omnigent.planes.handlers import SharedTokenAuth
+
+    app = FastAPI()
+
+    @app.get("/v1/projects/example/factory")
+    async def echo(request: Request):
+        return {"client": request.scope["client"], "headers": dict(request.headers)}
+
+    path = "/v1/projects/example/factory"
+    guarded = ProjectRoutesOnly(
+        app, routes=tuple(app.routes[-1:]), auth=SharedTokenAuth("private-token")
+    )
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=guarded, client=None), base_url="http://private"
+    ) as client:
+        for token in (None, "wrong"):
+            headers = {PLANE_TOKEN_HEADER: token} if token is not None else {}
+            response = await client.get(path, headers=headers)
+            assert response.status_code == 401
+        for peer in (
+            "{",
+            "{}",
+            '["127.0.0.1"]',
+            '["not-an-ip",1234]',
+            '["127.0.0.1","1234"]',
+            '["127.0.0.1",-1]',
+            '["127.0.0.1",65536]',
+        ):
+            response = await client.get(
+                path, headers={PLANE_TOKEN_HEADER: "private-token", PLANE_PEER_HEADER: peer}
+            )
+            assert response.status_code == 400, peer
+        response = await client.get(
+            path,
+            headers={
+                PLANE_TOKEN_HEADER: "private-token",
+                PLANE_PEER_HEADER: '["127.0.0.1",1234]',
+                "Connection": "x-hop",
+                "X-Hop": "remove",
+                "Keep-Alive": "timeout=5",
+                "Authorization": "Bearer caller-credential",
+            },
+        )
+        response.raise_for_status()
+        body = response.json()
+        assert body["client"] == ["127.0.0.1", 1234]
+        assert body["headers"]["authorization"] == "Bearer caller-credential"
+        assert (
+            not {
+                PLANE_TOKEN_HEADER.lower(),
+                PLANE_PEER_HEADER.lower(),
+                "connection",
+                "x-hop",
+                "keep-alive",
+            }
+            & body["headers"].keys()
+        )
+
+    messages = []
+
+    async def receive_websocket():
+        return {"type": "websocket.connect"}
+
+    async def send_websocket(message):
+        messages.append(message)
+
+    await guarded(
+        {"type": "websocket", "path": path, "headers": [], "query_string": b""},
+        receive_websocket,
+        send_websocket,
+    )
+    assert messages == [{"type": "websocket.close", "code": 1008}]
+
+
 def test_a_websocket_resolves_like_a_request(db_uri: str) -> None:
     for case in (CASES[0], _refused("unowned-source", _OWNED, grant=None)):
         connection, arguments, ids = arrange(case, db_uri, websocket=True)

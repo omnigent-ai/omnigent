@@ -152,6 +152,7 @@ def test_nested_agent_runs_unattended_like_its_creator(
             "OMNIGENT_CODEX_NATIVE_STATE_DIR": native_state,
             "OMNIGENT_DISABLE_CATALOG_LOOKUP": "1",
             "OMNIGENT_NO_UPDATE_CHECK": "1",
+            "OMNIGENT_HARNESS_STDERR_ENABLED": "1",
             "OMNIGENT_AUTH_PROVIDER": "header",
             "OMNIGENT_LOCAL_SINGLE_USER": "1",
             "PI_OFFLINE": "1",

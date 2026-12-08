@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
@@ -18,7 +19,7 @@ from fastapi import FastAPI
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.server.agent_session_scope import AgentSessionScope
 from omnigent.server.auth import LEVEL_OWNER
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.routes import _agent_origin
 from omnigent.stores.conversation_store import CREATED_BY_SESSION_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -36,6 +37,22 @@ def _set_factory(app: FastAPI, enabled: bool) -> None:
     app.state.feature_flags = resolve_feature_flags(
         {"OMNIGENT_FEATURES": "factory" if enabled else ""}
     )
+
+
+@dataclass(frozen=True)
+class _CallerFactoryOffFlags(FeatureFlags):
+    deployment_enabled: bool = True
+
+    def enabled(self, feature: Feature) -> bool:
+        return feature is not Feature.FACTORY and super().enabled(feature)
+
+    def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+        return self.enabled(feature)
+
+    def may_be_enabled(self, feature: Feature) -> bool:
+        if feature is Feature.FACTORY and not self.deployment_enabled:
+            return False
+        return super().may_be_enabled(feature)
 
 
 async def _project_id(client: httpx.AsyncClient, name: str) -> str:
@@ -81,13 +98,23 @@ def _listed(response: httpx.Response) -> set[str]:
     return {row["id"] for row in response.json()["data"]}
 
 
+@pytest.mark.parametrize("caller_factory", [True, False], ids=["static", "caller_off"])
 async def test_with_factory_on_an_agent_reaches_only_its_own_project_and_unfiled_sessions(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    caller_factory: bool,
 ) -> None:
     _set_factory(multi_user_app, True)
+    if not caller_factory:
+        multi_user_app.state.feature_flags = _CallerFactoryOffFlags(
+            enabled_features=multi_user_app.state.feature_flags.enabled_features
+        )
+    flags = multi_user_app.state.feature_flags
+    assert flags.enabled(Feature.FACTORY) is caller_factory
+    assert flags.enabled_for(Feature.FACTORY, ALICE) is caller_factory
+    assert flags.may_be_enabled(Feature.FACTORY)
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
     agent = alice["agent"]
@@ -487,13 +514,20 @@ async def test_with_factory_on_an_unverified_agent_call_reaches_only_unfiled_ses
     assert not {alice["other_session"], alice["own_session"]} & seen
 
 
+@pytest.mark.parametrize("per_user", [False, True], ids=["static", "per_user"])
 async def test_with_factory_off_an_agent_reaches_what_its_person_does_and_no_scope_query_runs(
     multi_user_app: FastAPI,
     multi_user_client: httpx.AsyncClient,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
+    per_user: bool,
 ) -> None:
     _set_factory(multi_user_app, False)
+    if per_user:
+        multi_user_app.state.feature_flags = _CallerFactoryOffFlags(
+            enabled_features=multi_user_app.state.feature_flags.enabled_features,
+            deployment_enabled=False,
+        )
     client = multi_user_client
     alice = await _alice_with_two_projects(client, db_uri)
 
@@ -590,3 +624,121 @@ async def test_invalid_request_bodies_keep_the_validation_response(
         headers={**alice["agent"], "Content-Type": "text/plain"},
     )
     assert response.status_code == 422, response.text
+
+
+@pytest.mark.parametrize("moved", [False, True], ids=["confirmation", "concurrent-move"])
+async def test_a_capped_runner_confirmation_never_rebinds_or_restarts_a_relay(
+    multi_user_app: FastAPI,
+    multi_user_client: httpx.AsyncClient,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    moved: bool,
+) -> None:
+    from unittest.mock import AsyncMock
+
+    from omnigent.db.db_models import SqlSessionPermission, SqlUser
+    from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
+    from omnigent.server.routes.sessions import routes_core
+    from tests._helpers.statements import recorded_statements
+    from tests.server.helpers import register_test_runner
+
+    app, client = multi_user_app, multi_user_client
+    _set_factory(app, True)
+    alice = await _alice_with_two_projects(client, db_uri)
+    source = alice["agent"][ORCHESTRATION_SOURCE_HEADER]
+    store = SqlAlchemyConversationStore(db_uri)
+    original = store.get_conversation(source).runner_id
+    replacement = "runner_replacement"
+    store.set_labels(source, {_TURN_LEVEL_CAP_LABEL: "2"})
+    register_test_runner(app, original, owner=ALICE)
+    register_test_runner(app, replacement, owner=ALICE)
+    posts = []
+    binding_writes = []
+    owner_queries = []
+    owner_access = routes_core.check_session_access
+
+    def checked_owner_access(user_id, session_id, level, permissions, conversations, **kwargs):
+        assert isinstance(permissions, SqlAlchemyPermissionStore)
+        with recorded_statements(engines=[permissions._engine]) as statements:
+            allowed = owner_access(
+                user_id, session_id, level, permissions, conversations, **kwargs
+            )
+        permission_queries = [
+            statement
+            for statement in statements
+            if SqlUser.__tablename__ in statement
+            or SqlSessionPermission.__tablename__ in statement
+        ]
+        assert permission_queries, (
+            "The authenticated owner check must exercise the real permission store"
+        )
+        owner_queries.append(permission_queries)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            pass
+        else:
+            raise AssertionError("The handler's permission-store SQL ran on the event loop")
+        return allowed
+
+    monkeypatch.setattr(routes_core, "check_session_access", checked_owner_access)
+    replace_runner_id = SqlAlchemyConversationStore.replace_runner_id
+
+    def record_binding_write(conversations, session_id, runner_id, **kwargs):
+        if session_id == source:
+            binding_writes.append(runner_id)
+        return replace_runner_id(conversations, session_id, runner_id, **kwargs)
+
+    monkeypatch.setattr(SqlAlchemyConversationStore, "replace_runner_id", record_binding_write)
+
+    def accept(request: httpx.Request) -> httpx.Response:
+        if request.method == "POST":
+            posts.append(request.url.path)
+        return httpx.Response(200, json={"status": "idle"})
+
+    relay = AsyncMock()
+    require = AgentSessionScope.require
+    checked = []
+
+    def check_then_move(scope, connection, session_id, operation="change"):
+        require(scope, connection, session_id, operation)
+        if (
+            session_id == source
+            and operation == "change"
+            and connection.scope.get("method") == "PATCH"
+        ):
+            checked.append(True)
+            if moved:
+                store.replace_runner_id(source, replacement)
+
+    monkeypatch.setattr(AgentSessionScope, "require", check_then_move)
+    monkeypatch.setattr("omnigent.server.routes.sessions._ensure_runner_relay_ready", relay)
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(accept), base_url="http://runner"
+    ) as runner:
+        monkeypatch.setattr(
+            "omnigent.server.routes.sessions._get_runner_client", AsyncMock(return_value=runner)
+        )
+        response = await client.patch(
+            f"/v1/sessions/{source}?include_usage=false",
+            headers=_token_only(alice["agent"]),
+            json={"runner_id": original},
+        )
+        assert checked == [True]
+        assert len(owner_queries) == 1
+        assert response.status_code == (409 if moved else 200), response.text
+        assert store.get_conversation(source).runner_id == (replacement if moved else original)
+        assert binding_writes == ([replacement] if moved else [])
+        assert posts == []
+        relay.assert_not_awaited()
+        # The owner in person still uses the ordinary binding operation.
+        owner_binding = original if moved else replacement
+        owned = await client.patch(
+            f"/v1/sessions/{source}?include_usage=false",
+            headers=_as_user(ALICE),
+            json={"runner_id": owner_binding},
+        )
+        assert owned.status_code == 200, owned.text
+        assert len(owner_queries) == 2
+        assert store.get_conversation(source).runner_id == owner_binding
+        assert "/v1/sessions" in posts

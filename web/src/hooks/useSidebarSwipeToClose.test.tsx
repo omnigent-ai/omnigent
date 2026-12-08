@@ -29,6 +29,7 @@ function Harness(props: {
         <div data-testid="scroller" style={{ overflowX: "auto" }}>
           <span data-testid="scroller-content">wide</span>
         </div>
+        <div data-sidebar-resize-handle="" data-testid="resize-handle" />
       </aside>
       <div data-testid="outside">outside</div>
     </>
@@ -236,15 +237,16 @@ describe("useSidebarSwipeToClose", () => {
     expect(moves.some((move) => move.defaultPrevented)).toBe(false);
   });
 
-  it("leaves horizontally scrollable content and touches outside the drawer alone", () => {
+  it("leaves horizontally scrollable content, the resize handle and touches outside the drawer alone", () => {
     const { getByTestId, onDragProgress, onSettle } = setup();
 
     const scroller = swipe(getByTestId("scroller-content"), { dx: -150 });
+    const handle = swipe(getByTestId("resize-handle"), { dx: -150 });
     const outside = swipe(getByTestId("outside"), { dx: -150 });
 
     expect(onDragProgress).not.toHaveBeenCalled();
     expect(onSettle).not.toHaveBeenCalled();
-    for (const { moves, end } of [scroller, outside]) {
+    for (const { moves, end } of [scroller, handle, outside]) {
       expect(moves.some((move) => move.defaultPrevented)).toBe(false);
       expect(end.defaultPrevented).toBe(false);
     }

@@ -21,12 +21,12 @@ import type { FilePosition } from "@/shell/FileViewerContext";
 import { PullRequestPanel } from "@/shell/PullRequestPanel";
 import { PullRequestPageBody } from "@/pullRequestPage/PullRequestPageBody";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
+import { ReviewFilterMemoryScope } from "@/components/diff-review/reviewFilterMemory";
 
 import type { OpenOptions } from "../planOpen";
 import type { TabLanding } from "../workspaceTabsStore";
 import {
   WORKSPACE_SIDEBAR_LAYOUT,
-  WORKSPACE_TOOLBAR_CLASS,
   WorkspaceSidebarLayout,
   WorkspaceSidebarToggle,
   useWorkspaceSidebarWidth,
@@ -81,12 +81,14 @@ export interface PlaceViewFileSettings {
 
 export interface WorkspacePlaceViewProps {
   conversationId: string;
+  /** The tab showing this place. */
+  tabId: string;
   place: FilesPlace | ChangesPlace | PullRequestPlace;
   /** How the tab last landed on `place`, by a step, a link or an open. */
   landing?: TabLanding;
   /**
-   * This is the session's Files tab, which browses with its tree. Other file tabs
-   * show just their file, so a tree click can't land in a different tab.
+   * This is a Files tab, which browses with its tree; a session can have several. Other file
+   * tabs show just their file, so a tree click can't land in a different tab.
    */
   filesTab: boolean;
   /** The tab is selected and the sidebar is open. */
@@ -151,6 +153,18 @@ function usePosition(line: LineRange | undefined): FilePosition | undefined {
 }
 
 export function WorkspacePlaceView(props: WorkspacePlaceViewProps) {
+  // With Pull Requests v2, each tab's reviews keep their filters as the tab moves away and back.
+  const filterMemoryScope = usePullRequestsV2()
+    ? `${props.conversationId}\u0000${props.tabId}`
+    : null;
+  return (
+    <ReviewFilterMemoryScope.Provider value={filterMemoryScope}>
+      <PlaceView {...props} />
+    </ReviewFilterMemoryScope.Provider>
+  );
+}
+
+function PlaceView(props: WorkspacePlaceViewProps) {
   switch (props.place.kind) {
     case "files":
       return <FilesPlaceView {...props} place={props.place} />;
@@ -183,6 +197,7 @@ function PullRequestPlaceView(props: WorkspacePlaceViewProps & { place: PullRequ
 
 function FilesPlaceView({
   conversationId,
+  tabId,
   place,
   active,
   onNavigate,
@@ -198,12 +213,12 @@ function FilesPlaceView({
   const run = useRunAction(onNavigate, onOpen);
   const placePosition = usePosition(place.line);
   const shownPosition = position ?? placePosition;
-  // With no file open, a narrow Files tab is the tree itself rather than an empty page.
+  // With no file open, the tree always shows, and a narrow Files tab is the tree itself.
   const tree = useWorkspaceSidebar(FILES_TREE_VISIBLE_STORAGE_KEY, {
-    fillWhenNarrow: place.path === undefined,
+    alwaysShown: place.path === undefined,
   });
   const treeWidth = useWorkspaceSidebarWidth(tree, FILES_TREE_WIDTH);
-  useFilesTreeToggleCommand(tree, commandsActive);
+  useFilesTreeToggleCommand(tree, commandsActive && !tree.alwaysShown);
   const goToFileKeys = shortcutKeys("palette.files");
   const fileFinderAvailable = useFileFinderAvailable(conversationId);
   // ⌘K reveals the file and roots the tree from here, so both stay while it is hidden.
@@ -231,7 +246,7 @@ function FilesPlaceView({
   const openPickedFile = (path: string, options?: { newTab?: boolean }) =>
     run(
       filesTab || options?.newTab
-        ? treeFileChosen(path, { newTab: options?.newTab })
+        ? treeFileChosen(path, { newTab: options?.newTab, tabId })
         : fileTabFileChosen(place, path),
     );
   return (
@@ -260,35 +275,34 @@ function FilesPlaceView({
       }
     >
       {place.path === undefined ? (
+        // The tree's own header is the page's toolbar; a tree across the page leaves no room
+        // for anything beside it.
         <div className={cn("flex flex-col bg-background", WORKSPACE_SIDEBAR_LAYOUT.page)}>
-          <div
-            className={cn(WORKSPACE_TOOLBAR_CLASS, "justify-end", WORKSPACE_SIDEBAR_LAYOUT.toolbar)}
-          >
-            {treeToggle}
-          </div>
-          <div
-            className={cn(
-              "flex flex-col items-center justify-center gap-1 px-6 text-center",
-              WORKSPACE_SIDEBAR_LAYOUT.content,
-            )}
-          >
-            <p className="text-ui font-medium text-foreground">Open a file</p>
-            <p className="text-ui text-muted-foreground">
-              Pick a file in the tree, or search for one.
-            </p>
-            <Button
-              type="button"
-              variant="outline"
-              size="sm"
-              className="mt-2"
-              disabled={!fileFinderAvailable}
-              onClick={() => requestFileFinder(conversationId)}
+          {!tree.fills && (
+            <div
+              className={cn(
+                "flex flex-col items-center justify-center gap-1 px-6 text-center",
+                WORKSPACE_SIDEBAR_LAYOUT.content,
+              )}
             >
-              <SearchIcon />
-              Go to file
-              {goToFileKeys.length > 0 ? <CompactShortcutKeys keys={goToFileKeys} /> : null}
-            </Button>
-          </div>
+              <p className="text-ui font-medium text-foreground">Open a file</p>
+              <p className="text-ui text-muted-foreground">
+                Pick a file in the tree, or search for one.
+              </p>
+              <Button
+                type="button"
+                variant="outline"
+                size="sm"
+                className="mt-2"
+                disabled={!fileFinderAvailable}
+                onClick={() => requestFileFinder(conversationId)}
+              >
+                <SearchIcon />
+                Go to file
+                {goToFileKeys.length > 0 ? <CompactShortcutKeys keys={goToFileKeys} /> : null}
+              </Button>
+            </div>
+          )}
         </div>
       ) : (
         <FilesPageViewer
@@ -305,7 +319,8 @@ function FilesPlaceView({
             onNavigate({ kind: "files", path: place.path, comment }, { replace: false })
           }
           onOpenFile={(path) => openPickedFile(path)}
-          // The Files tab closes its file back to the tree; another file tab goes to the Files tab.
+          // A Files tab closes its file back to the tree; another file tab goes to the Files tab
+          // used last.
           onClose={() =>
             filesTab
               ? onNavigate({ kind: "files" }, { replace: false })

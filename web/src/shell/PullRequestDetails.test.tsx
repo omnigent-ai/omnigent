@@ -9,6 +9,7 @@ import { parsePatchFiles } from "@pierre/diffs";
 import type { ReviewThread } from "@/lib/pullRequestReviewThreads";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
+import userEvent from "@testing-library/user-event";
 import { afterEach, expect, it, onTestFinished, vi } from "vitest";
 import type { PullRequestAttachment, PullRequestInfo } from "@/hooks/usePullRequests";
 import { MAX_PULL_REQUEST_COMMENT_CHARACTERS } from "@/hooks/usePullRequests";
@@ -921,6 +922,25 @@ it("blocks blank and oversized comments and previews Markdown", async () => {
   expect(await screen.findByText("Ready for review")).toBeInTheDocument();
   expect(await screen.findByRole("img", { name: "Screenshot" })).toHaveAttribute("src", ASSET_URL);
   expect(edits).toHaveLength(0);
+});
+
+it("keeps the caret where a deletion in the middle of a comment happened", async () => {
+  stubFetch();
+  const user = userEvent.setup();
+  mountCommentComposer(new QueryClient());
+  const textbox = screen.getByRole<HTMLTextAreaElement>("textbox", { name: "New PR comment" });
+  act(() => textbox.focus());
+  fireEvent.change(textbox, { target: { value: "Hello world" } });
+  await waitFor(() => expect(textbox).toHaveValue("Hello world"));
+  textbox.setSelectionRange(8, 8);
+  await user.keyboard("{Backspace}");
+  await act(async () => {
+    await new Promise((resolve) => {
+      setTimeout(resolve, 20);
+    });
+  });
+  expect(textbox).toHaveValue("Hello wrld");
+  expect([textbox.selectionStart, textbox.selectionEnd]).toEqual([7, 7]);
 });
 
 it("accepts a comment at the Unicode code-point limit and blocks the next character", async () => {

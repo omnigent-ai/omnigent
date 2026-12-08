@@ -34,6 +34,8 @@ if TYPE_CHECKING:
 
 
 _EXECUTOR_TYPE_TO_HARNESS: dict[str, str] = {"claude_sdk": "claude-sdk"}
+#: The only labels :func:`routing_host_session` reads while following a chain.
+ROUTING_LABEL_KEYS = (SIDE_CHAT_LABEL_KEY, SIDE_CHAT_SOURCE_LABEL_KEY)
 
 
 def runner_dispatch_harness(spec: AgentSpec) -> str | None:
@@ -95,13 +97,29 @@ def routing_host_id(
     return owner.host_id if owner is not None else None
 
 
+def _read_conversation(
+    conversation_store: ConversationStore,
+    conversation_id: str,
+    label_keys: tuple[str, ...] | None,
+) -> Conversation | None:
+    """Read a conversation, passing a label projection only when one is requested."""
+    if label_keys is None:
+        return conversation_store.get_conversation(conversation_id)
+    return conversation_store.get_conversation(conversation_id, label_keys=label_keys)
+
+
 def routing_host_session(
     conv: Conversation,
     conversation_store: ConversationStore,
     *,
     max_ancestor_reads: int = 16,
+    label_keys: tuple[str, ...] | None = None,
 ) -> Conversation | None:
-    """Return the session owning the routing host and its workspace together."""
+    """Return the session owning the routing host and its workspace together.
+
+    :param label_keys: Labels to load for each ancestor read; ``None`` loads all.
+        Pass :data:`ROUTING_LABEL_KEYS` when only the host and workspace are needed.
+    """
     if conv.host_id is not None:
         return conv
     reads = 0
@@ -130,7 +148,7 @@ def routing_host_session(
             break
         reads += 1
         visited.add(ancestor_id)
-        ancestor = conversation_store.get_conversation(ancestor_id)
+        ancestor = _read_conversation(conversation_store, ancestor_id, label_keys)
         if ancestor is None:
             break
         if (
@@ -147,7 +165,7 @@ def routing_host_session(
     if root_id is not None and root_id not in visited:
         if reads >= max_ancestor_reads:
             return None
-        root = conversation_store.get_conversation(root_id)
+        root = _read_conversation(conversation_store, root_id, label_keys)
         if root is not None:
             return root if root.host_id is not None else None
     return None

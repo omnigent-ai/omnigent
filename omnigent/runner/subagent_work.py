@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 from fastapi.responses import JSONResponse
 
-from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
+from omnigent._wrapper_labels import ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE, WRAPPER_LABEL_KEY
 from omnigent.debug_logging import runner_primary_session_id
 from omnigent.inner.executor import NativeTurnAcceptance
 from omnigent.native.native_coding_agents import native_coding_agent_for_harness
@@ -710,6 +710,19 @@ def is_codex_native_subagent_wrapper(wrapper_label: str | None) -> bool:
     return agent is not None and wrapper_label == agent.subagent_wrapper_label
 
 
+def subagent_needs_inbox_wake(entry: _SubagentWorkEntry) -> bool:
+    """
+    Decide whether the runner should wake the parent for an inbox result.
+
+    :param entry: Child dispatch whose terminal result is in the parent inbox.
+    :returns: Whether the parent needs a separate Omnigent wake.
+    """
+    if entry.wrapper_label == ANTIGRAVITY_NATIVE_SUBAGENT_WRAPPER_VALUE:
+        # agy resumes its own parent when a native child cascade completes.
+        return entry.status != "completed"
+    return not is_codex_native_subagent_wrapper(entry.wrapper_label)
+
+
 def latest_wake_eligible_subagent_work(
     entries: list[_SubagentWorkEntry],
 ) -> _SubagentWorkEntry | None:
@@ -717,17 +730,13 @@ def latest_wake_eligible_subagent_work(
     The most recently completed entry that still owes the parent an inbox wake.
 
     Stranded-wake recovery nudges an idle parent to drain its inbox, so it must
-    skip codex-native sub-agents: a suppressed thread completing after an
-    independent child would otherwise shadow the child's stranded wake, which
-    the ownership guard then drops.
+    skip results handled by the native parent. A later native completion
+    must not shadow an independent child whose inbox wake is still owed.
 
     :param entries: Candidate work entries for one parent.
-    :returns: The latest wake-eligible entry, or ``None`` when every entry is a
-        codex-native sub-agent.
+    :returns: The latest wake-eligible entry, or ``None`` when none needs a wake.
     """
-    eligible = [
-        entry for entry in entries if not is_codex_native_subagent_wrapper(entry.wrapper_label)
-    ]
+    eligible = [entry for entry in entries if subagent_needs_inbox_wake(entry)]
     if not eligible:
         return None
     return max(
@@ -1311,6 +1320,7 @@ async def _deliver_subagent_wake_post(
     notice: str,
     *,
     created_by: str | None = None,
+    stable_id: str | None = None,
 ) -> bool:
     """
     POST a sub-agent wake notice with a bounded retry on transient failure.
@@ -1328,9 +1338,12 @@ async def _deliver_subagent_wake_post(
     :param notice: The ``[System: ...]`` notice text to inject.
     :param created_by: Human actor that dispatched the completed child
         turn, if known.
+    :param stable_id: The trigger's identity, reused across redelivery calls. If omitted,
+        one identity is allocated for this call's retry loop.
     :returns: ``True`` if a 2xx was confirmed, ``False`` if every attempt
         failed (transport error, timeout, or non-2xx response).
     """
+    stable_id = stable_id or uuid.uuid4().hex
     attribution_created_by = created_by
     for attempt in range(1, _WAKE_POST_MAX_ATTEMPTS + 1):
         try:
@@ -1340,6 +1353,7 @@ async def _deliver_subagent_wake_post(
                     "type": "message",
                     "data": {
                         "role": "user",
+                        "stable_id": stable_id,
                         "content": [{"type": "input_text", "text": notice}],
                     },
                     **(
@@ -1453,7 +1467,9 @@ def _subagent_delivery_not_confirmed_response(
     )
 
 
-def _format_subagent_wake_notice(*, agent: str, title: str, status: str, pending: int) -> str:
+def _format_subagent_wake_notice(
+    *, agent: str, title: str, status: str, pending: int | None
+) -> str:
     """
     Build the framework notice that wakes a parent after a child finishes.
 
@@ -1461,20 +1477,21 @@ def _format_subagent_wake_notice(*, agent: str, title: str, status: str, pending
     :param title: Child instance title supplied at dispatch, e.g. ``"auth"``.
     :param status: Terminal child status, e.g. ``"completed"``, ``"failed"``,
         or ``"cancelled"``.
-    :param pending: Number of undrained items in the parent inbox, e.g. ``3``.
+    :param pending: Undrained result count, or ``None`` for retry-stable notice text.
     :returns: A ``[System: ...]`` notice string, e.g. ``"[System: sub-agent
         researcher/auth finished (completed) — 1 result waiting in inbox. Call
         sys_read_inbox to collect.]"``.
     """
     noun = "result" if pending == 1 else "results"
+    waiting = noun if pending is None else f"{pending} {noun}"
     return (
         f"[System: sub-agent {agent}/{title} finished ({status}) — "
-        f"{pending} {noun} waiting in inbox. Call sys_read_inbox to collect.]"
+        f"{waiting} waiting in inbox. Call sys_read_inbox to collect.]"
     )
 
 
 def _format_async_result_wake_notice(
-    *, handle_id: str, tool_name: str, status: str, pending: int
+    *, handle_id: str, tool_name: str, status: str, pending: int | None
 ) -> str:
     """
     Build the framework notice that wakes a session after a background task finishes.
@@ -1482,15 +1499,16 @@ def _format_async_result_wake_notice(
     :param handle_id: The ``sys_call_async`` handle, e.g. ``"handle_0123456789ab"``.
     :param tool_name: The dispatched tool, e.g. ``"sys_os_shell"``.
     :param status: Terminal task status, e.g. ``"completed"`` or ``"failed"``.
-    :param pending: Number of undrained items in the session inbox, e.g. ``1``.
+    :param pending: Undrained result count, or ``None`` for retry-stable notice text.
     :returns: A ``[System: ...]`` notice string, e.g. ``"[System: background task
         handle_0123456789ab (sys_os_shell) finished (completed) — 1 result waiting
         in inbox. Call sys_read_inbox to collect.]"``.
     """
     noun = "result" if pending == 1 else "results"
+    waiting = noun if pending is None else f"{pending} {noun}"
     return (
         f"[System: background task {handle_id} ({tool_name}) finished ({status}) — "
-        f"{pending} {noun} waiting in inbox. Call sys_read_inbox to collect.]"
+        f"{waiting} waiting in inbox. Call sys_read_inbox to collect.]"
     )
 
 

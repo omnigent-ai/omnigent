@@ -1,14 +1,15 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type { ServerInfo, SharingMode } from "@/lib/capabilities";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { basenamedRouting, RoutingProvider } from "@/lib/routing";
-import { PermissionsModal, type SharedAutomation } from "./PermissionsModal";
+import { AddUserField, PermissionsModal, type SharedAutomation } from "./PermissionsModal";
 import type * as SessionsApiModule from "@/lib/sessionsApi";
-import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 
 vi.mock("@/hooks/useSharing", () => ({
   usePublicSharingMaxLevel: () => ({ data: undefined }),
@@ -54,10 +55,6 @@ vi.mock("qrcode.react", () => ({
 
 // Host config is read-once at render to decide plain-input vs combobox and to
 // transform the share link. Mock both getters so we can drive each branch.
-vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
-  ...(await importOriginal<typeof SpaceApiModule>()),
-  setSpaceShareMode: vi.fn(),
-}));
 vi.mock("@/lib/host", async (importOriginal) => {
   const actual = await importOriginal<typeof host>();
   return {
@@ -71,7 +68,6 @@ import * as api from "@/lib/permissionsApi";
 import * as host from "@/lib/host";
 import { useSession } from "@/hooks/useSession";
 import { updateSession } from "@/lib/sessionsApi";
-import { setSpaceShareMode } from "@/spaces/api/spaceApi";
 import type { Session } from "@/lib/types";
 
 const listMock = vi.mocked(api.listPermissions);
@@ -190,7 +186,6 @@ beforeEach(() => {
   listAutomationMock.mockReset();
   grantShareMock.mockReset();
   revokeShareMock.mockReset();
-  vi.mocked(setSpaceShareMode).mockReset();
   // Default: standalone (no host providers). Combobox/transform tests opt in.
   userSearchMock.mockReturnValue(undefined);
   transformLinkMock.mockReturnValue(undefined);
@@ -760,24 +755,45 @@ describe("PermissionsModal", () => {
       expect(screen.queryByRole("listbox")).not.toBeInTheDocument();
     });
 
-    it("renders the field as a combobox and shows suggestions while typing", async () => {
-      listMock.mockResolvedValue(grantList([]));
-      render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
-        wrapper: createWrapper(),
-      });
-      await waitFor(() => expect(listMock).toHaveBeenCalled());
-
-      const input = screen.getByPlaceholderText("alice@example.com");
-      // The upgraded field carries role="combobox".
-      expect(input).toHaveAttribute("role", "combobox");
-      fireEvent.focus(input);
-      fireEvent.change(input, { target: { value: "al" } });
-
-      // The host searcher resolves to two matches, rendered as listbox options.
-      await waitFor(() => expect(screen.getByRole("listbox")).toBeInTheDocument());
-      expect(screen.getByRole("option", { name: /Alice/ })).toBeInTheDocument();
-      expect(screen.getByRole("option", { name: /Amir/ })).toBeInTheDocument();
-    });
+    it.each(["al", "alice@example.com"])(
+      "shows suggestions and preserves free-form Enter for %s",
+      async (value) => {
+        // Guards the core field's native form submission when a host also suggests the typed ID.
+        function ShareForm() {
+          const [typed, setTyped] = useState("");
+          const [submitted, setSubmitted] = useState("");
+          const [submissions, setSubmissions] = useState(0);
+          return (
+            <form
+              onSubmit={(event) => {
+                event.preventDefault();
+                setSubmitted(typed);
+                setSubmissions((count) => count + 1);
+              }}
+            >
+              <AddUserField value={typed} onChange={setTyped} />
+              <button type="submit">Grant</button>
+              <output aria-label="Submitted user">{submitted}</output>
+              <output aria-label="Submission count">{submissions}</output>
+            </form>
+          );
+        }
+        render(<ShareForm />, { wrapper: createWrapper() });
+        const input = screen.getByRole("combobox");
+        await userEvent.click(input);
+        fireEvent.change(input, { target: { value } });
+        await userEvent.keyboard("{Enter}");
+        expect(screen.getByRole("status", { name: "Submitted user" })).toHaveTextContent(value);
+        expect(screen.getByRole("status", { name: "Submission count" })).toHaveTextContent("1");
+        await screen.findByRole("listbox");
+        expect(screen.getByRole("option", { name: /Alice/ })).toBeVisible();
+        expect(screen.getByRole("option", { name: /Amir/ })).toBeVisible();
+        await userEvent.keyboard("{Enter}");
+        expect(screen.getByRole("status", { name: "Submitted user" })).toHaveTextContent(value);
+        expect(screen.getByRole("status", { name: "Submission count" })).toHaveTextContent("2");
+        expect(input).toHaveValue(value);
+      },
+    );
 
     it("commits a clicked suggestion into the input value", async () => {
       listMock.mockResolvedValue(grantList([]));
@@ -2004,6 +2020,21 @@ describe("PermissionsModal", () => {
   });
 
   describe("workspace-files toggle", () => {
+    it("names the switch after its setting", async () => {
+      listMock.mockResolvedValue(grantList([]));
+      useSessionMock.mockReturnValue({
+        session: sessionWith({ workspace: "/tmp/workspace" }),
+        isLoading: false,
+        error: null,
+      });
+
+      render(<PermissionsModal sessionId="conv_abc" open={true} onOpenChange={() => {}} />, {
+        wrapper: createInfoWrapper({}),
+      });
+
+      expect(await screen.findByRole("switch", { name: "Workspace files" })).toBeInTheDocument();
+    });
+
     it("is hidden for a session with no workspace", async () => {
       listMock.mockResolvedValue(grantList([]));
       useSessionMock.mockReturnValue({
@@ -2318,6 +2349,12 @@ describe("PermissionsModal", () => {
       expect(screen.getAllByText("Can use as template").length).toBeGreaterThan(0);
       expect(screen.getByRole("button", { name: "Copy template link" })).toBeInTheDocument();
       expect(screen.queryByRole("button", { name: "Copy link" })).toBeNull();
+      // Template sharing grants only template use, so the copy names no other level.
+      expect(screen.queryByText(/Can view lets people use it/)).toBeNull();
+      expect(screen.queryByText(/Can manage also lets/)).toBeNull();
+      expect(
+        screen.getByText(/make a space of their own from its page and defaults/),
+      ).toBeInTheDocument();
       fireEvent.change(screen.getByPlaceholderText("alice@example.com"), {
         target: { value: "carol@example.com" },
       });
@@ -2337,7 +2374,7 @@ describe("PermissionsModal", () => {
     });
 
     it.each(["read_only", "restricted_read_only"] as const)(
-      "offers template mode where sharing is %s",
+      "offers no share-mode choice where sharing is %s",
       async (mode) => {
         listSpaceMock.mockResolvedValue(grantList([]));
         render(<PermissionsModal space={space} open onOpenChange={() => {}} />, {
@@ -2346,7 +2383,7 @@ describe("PermissionsModal", () => {
         expect(
           await screen.findByRole("heading", { name: "Share this space" }),
         ).toBeInTheDocument();
-        expect(screen.getByRole("radiogroup", { name: "Share as" })).toBeInTheDocument();
+        expect(screen.queryByRole("radiogroup", { name: "Share as" })).toBeNull();
       },
     );
 
@@ -2384,59 +2421,41 @@ describe("PermissionsModal", () => {
       },
     );
 
-    it("offers the mode and template link where grants aren't kept here", async () => {
+    it("offers the template link where grants aren't kept here", async () => {
       listSpaceMock.mockClear();
       const template = { ...space, share_mode: "template" as const, template_id: "tpl-1" };
       render(<PermissionsModal space={template} open onOpenChange={() => {}} />, {
         wrapper: createInfoWrapper({ ...TEMPLATES, space_sharing: false }),
       });
-      expect(await screen.findByRole("radio", { name: "Template" })).toBeChecked();
-      expect(screen.getByRole("button", { name: "Copy template link" })).toBeInTheDocument();
+      expect(await screen.findByRole("button", { name: "Copy template link" })).toBeInTheDocument();
+      expect(screen.queryByRole("radiogroup", { name: "Share as" })).toBeNull();
       expect(screen.queryByPlaceholderText("alice@example.com")).toBeNull();
       expect(listSpaceMock).not.toHaveBeenCalled();
     });
 
-    it("switches how a space is shared with the Space and Template buttons", async () => {
-      listSpaceMock.mockResolvedValue(grantList([]));
-      const switchMode = vi.mocked(setSpaceShareMode);
-      switchMode.mockResolvedValue({
-        ...space,
-        share_mode: "template",
-        template_id: "tpl-1",
-      } as Awaited<ReturnType<typeof setSpaceShareMode>>);
-      render(
-        <PermissionsModal space={{ ...space, share_mode: "space" }} open onOpenChange={() => {}} />,
-        { wrapper: createInfoWrapper(TEMPLATES) },
-      );
-
-      const spaceButton = await screen.findByRole("radio", { name: "Space" });
-      expect(spaceButton).toBeChecked();
-      fireEvent.click(spaceButton);
-      expect(switchMode).not.toHaveBeenCalled();
-
-      fireEvent.keyDown(spaceButton, { key: "ArrowRight" });
-      await waitFor(() => expect(switchMode).toHaveBeenCalledWith(space.id, "template"));
-      await waitFor(() => expect(screen.getByRole("radio", { name: "Template" })).toBeChecked());
-      expect(screen.getByRole("radio", { name: "Template" })).toHaveFocus();
-    });
-
-    it("keeps the mode and explains why when a shared space can't switch", async () => {
+    it("has no way to change how a space is shared, in either mode", async () => {
       listSpaceMock.mockResolvedValue(grantList([grantee("bob@example.com", 1, "Bob")]));
-      vi.mocked(setSpaceShareMode).mockRejectedValue(
-        new Error("Remove everyone it's shared with first"),
-      );
-      render(
+      const { unmount } = render(
         <PermissionsModal space={{ ...space, share_mode: "space" }} open onOpenChange={() => {}} />,
         { wrapper: createInfoWrapper(TEMPLATES) },
       );
+      expect(await screen.findByText("Bob")).toBeInTheDocument();
+      expect(screen.queryByRole("radio", { name: "Space" })).toBeNull();
+      expect(screen.queryByRole("radio", { name: "Template" })).toBeNull();
+      unmount();
 
-      fireEvent.click(await screen.findByRole("radio", { name: "Template" }));
-      expect(
-        await screen.findByText(
-          "Remove everyone it’s shared with before changing how it’s shared.",
-        ),
-      ).toBeInTheDocument();
-      expect(screen.getByRole("radio", { name: "Space" })).toBeChecked();
+      listSpaceMock.mockResolvedValue(grantList([grantee("bob@example.com", 0, "Bob")]));
+      render(
+        <PermissionsModal
+          space={{ ...space, share_mode: "template", template_id: "tpl-1" }}
+          open
+          onOpenChange={() => {}}
+        />,
+        { wrapper: createInfoWrapper(TEMPLATES) },
+      );
+      expect(await screen.findByText("Bob")).toBeInTheDocument();
+      expect(screen.queryByRole("radio", { name: "Template" })).toBeNull();
+      expect(screen.queryByRole("radiogroup", { name: "Share as" })).toBeNull();
     });
 
     it("in space mode offers view, edit and manage, not template use", async () => {
@@ -2448,8 +2467,6 @@ describe("PermissionsModal", () => {
         },
       );
 
-      expect(await screen.findByRole("radio", { name: "Space" })).toBeChecked();
-      expect(screen.getByRole("radio", { name: "Template" })).not.toBeChecked();
       const trigger = await screen.findByRole("combobox", { name: "New user permission" });
       await waitFor(() => expect(trigger).toBeEnabled());
       trigger.focus();

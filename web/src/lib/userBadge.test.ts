@@ -9,6 +9,10 @@ describe("userInitials", () => {
     expect(userInitials("a_b@example.com")).toBe("AB");
   });
 
+  it("splits a name on spaces, as a role's is", () => {
+    expect(userInitials("Platform Engineer")).toBe("PE");
+  });
+
   it("falls back to a single initial for unsegmented local parts", () => {
     expect(userInitials("bob@example.com")).toBe("B");
   });

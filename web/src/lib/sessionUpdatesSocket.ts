@@ -25,9 +25,13 @@ import { updatesRoutingKey } from "@/lib/sessionHost";
 import type { SessionListWireItem } from "@/lib/sessionListCache";
 import {
   SharedSessionUpdates,
+  SERVER_MAX_WATCHED_TICKETS,
   type SharedUpdatesEnvironment,
   type TabChannel,
   type UpdatesTransport,
+  type TicketWatch,
+  type WatchOptions,
+  ticketWatchesKey,
 } from "@/lib/sharedSessionUpdates";
 
 /** A frame pushed by the server over the updates stream. */
@@ -39,7 +43,11 @@ export type SessionUpdatesFrame =
   | { type: "access_changed"; ids: string[] }
   | { type: "hosts_changed" }
   | { type: "projects_changed" }
-  | { type: "heartbeat" };
+  | { type: "heartbeat" }
+  // Local control: a different socket now owns this tab's subscriptions.
+  | { type: "ticket_subscriptions_reset" }
+  | { type: "ticket_activity"; project_id: string; ticket_id: string; position: number }
+  | { type: "ticket_removed"; project_id: string; ticket_id: string };
 
 type FrameListener = (frame: SessionUpdatesFrame) => void;
 
@@ -77,15 +85,15 @@ export const HEALTHY_CONNECTION_MS = 5_000;
  * the replica that published them, so the user's streams and the writes that publish them
  * share that replica, which also holds most of their sessions' tunnels.
  *
- * The modal host is resolved once and never changes for the page, so every
- * auto-reconnect rebuilds the identical URL (no connection churn). The provider
- * only calls `start()` once the modal host is resolved (see
- * `isModalHostResolved`), so this reads a settled value.
+ * The modal host is resolved once and never changes for the page, so after that
+ * every auto-reconnect rebuilds the identical URL (no connection churn). The provider
+ * may call `start()` before the modal host resolves (a slow or failing session
+ * list must not hold the stream back); it then calls `refreshRouting()` once the
+ * host resolves so the socket moves to the resolved key.
  *
  * @returns The fully-qualified WebSocket URL.
  */
-function buildUpdatesUrl(): string {
-  const path = "/v1/sessions/updates";
+function buildUpdatesUrl(path = "/v1/sessions/updates"): string {
   if (!isHostRoutingEnabled()) return resolveWebSocketUrl(path);
   return resolveWebSocketUrl(
     `${path}?omnigent_slice_key=${encodeURIComponent(updatesRoutingKey())}`,
@@ -99,8 +107,13 @@ function buildUpdatesUrl(): string {
  */
 export class SessionUpdatesSocket implements UpdatesTransport {
   private ws: WebSocket | null = null;
+  // The URL the current connection was opened with, to spot a stale routing key.
+  private connectedUrl: string | null = null;
   private watched: string[] = [];
   private watchedKey = "";
+  private tickets: TicketWatch[] = [];
+  private ticketsKey = "";
+  private ticketsEnabled = false;
   private readonly listeners = new Set<FrameListener>();
   private readonly statusListeners = new Set<() => void>();
   private connected = false;
@@ -117,9 +130,17 @@ export class SessionUpdatesSocket implements UpdatesTransport {
   // The watch-set behind the server's latest snapshot on this connection.
   private serverWatched: ReadonlySet<string> = new Set();
 
+  private readonly path: string;
+
+  constructor(path = "/v1/sessions/updates") {
+    this.path = path;
+  }
+
   /** Open the connection (idempotent). */
   start(): void {
     if (this.started) return;
+    if (this.path === "/v1/factory/updates" && getCachedServerInfo()?.ticket_activity_push !== true)
+      return;
     this.started = true;
     if (typeof document !== "undefined") {
       document.addEventListener("visibilitychange", this.onVisibilityChange);
@@ -190,14 +211,32 @@ export class SessionUpdatesSocket implements UpdatesTransport {
    *
    * @param ids - Conversation ids currently displayed.
    * @param options - `force` re-sends an unchanged set, which makes the server
-   *   restate it in a snapshot.
+   *   restate it in a snapshot. `tickets` is capped at SERVER_MAX_WATCHED_TICKETS
+   *   and updates in the same message; `forceTickets` re-acknowledges unchanged ticket interests.
    */
-  setWatched(ids: string[], options?: { force?: boolean }): void {
+  setWatched(ids: string[], options?: WatchOptions): void {
     const key = [...ids].sort().join(",");
-    if (key === this.watchedKey && options?.force !== true) return;
+    const tickets = options?.tickets?.slice(0, SERVER_MAX_WATCHED_TICKETS);
+    const ticketsKey = tickets === undefined ? this.ticketsKey : ticketWatchesKey(tickets);
+    if (
+      key === this.watchedKey &&
+      ticketsKey === this.ticketsKey &&
+      options?.force !== true &&
+      options?.forceTickets !== true
+    )
+      return;
     this.watchedKey = key;
     this.watched = ids;
+    if (tickets !== undefined) {
+      if (tickets.length > 0) this.ticketsEnabled = true;
+      this.tickets = tickets;
+      this.ticketsKey = ticketsKey;
+    }
     this.sendWatch();
+  }
+
+  setWatchedTickets(tickets: TicketWatch[], options?: { force?: boolean }): void {
+    this.setWatched(this.watched, { tickets, forceTickets: options?.force });
   }
 
   /**
@@ -222,10 +261,24 @@ export class SessionUpdatesSocket implements UpdatesTransport {
     return () => this.listeners.delete(listener);
   }
 
+  /**
+   * Reconnect right away when the routing key changed since this connection
+   * opened (the modal host resolves after the socket may already be up), so the
+   * stream lands on the replica that receives the user's discovery events.
+   * A no-op when stopped, between connections, or when the key is unchanged.
+   */
+  refreshRouting(): void {
+    const ws = this.ws;
+    if (!this.started || ws === null || this.connectedUrl === buildUpdatesUrl(this.path)) return;
+    this.stop();
+    this.start();
+  }
+
   private connect(): void {
     let ws: WebSocket;
     try {
-      ws = new WebSocket(buildUpdatesUrl());
+      this.connectedUrl = buildUpdatesUrl(this.path);
+      ws = new WebSocket(this.connectedUrl);
     } catch (err) {
       // Construction can throw on a malformed URL / blocked context; treat
       // it as a failed open and retry with backoff.
@@ -333,7 +386,15 @@ export class SessionUpdatesSocket implements UpdatesTransport {
 
   private sendWatch(): void {
     if (this.ws?.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({ type: "watch", session_ids: this.watched }));
+      this.ws.send(
+        JSON.stringify({
+          type: "watch",
+          session_ids: this.watched,
+          ...(this.path === "/v1/factory/updates" && this.ticketsEnabled
+            ? { tickets: this.tickets }
+            : {}),
+        }),
+      );
       this.unansweredWatches.push(this.watched);
     }
   }
@@ -362,7 +423,7 @@ export class SessionUpdatesSocket implements UpdatesTransport {
  * null to keep its own: the release flag is off, the browser lacks Web Locks
  * or BroadcastChannel, or the server or the user isn't known.
  */
-function sharedUpdatesEnvironment(): SharedUpdatesEnvironment | null {
+function sharedUpdatesEnvironment(path = "/v1/sessions/updates"): SharedUpdatesEnvironment | null {
   if (!isFeatureEnabled(getCachedServerInfo() ?? "loading", "shared_session_updates_socket")) {
     return null;
   }
@@ -379,7 +440,7 @@ function sharedUpdatesEnvironment(): SharedUpdatesEnvironment | null {
   return {
     locks: navigator.locks,
     openChannel: (name) => new BroadcastChannel(name) as TabChannel,
-    scope: JSON.stringify([server, buildUpdatesUrl(), user]),
+    scope: JSON.stringify([server, buildUpdatesUrl(path), user]),
     tabId: randomUUID(),
   };
 }
@@ -387,9 +448,15 @@ function sharedUpdatesEnvironment(): SharedUpdatesEnvironment | null {
 /** The current tab's session-updates connection: its own socket, or a share of another tab's. */
 export const sessionUpdatesSocket = new SharedSessionUpdates(
   new SessionUpdatesSocket(),
-  sharedUpdatesEnvironment,
+  () => sharedUpdatesEnvironment(),
   // The app renders before the server's features have loaded, so the flag may not be readable yet.
   () => (getCachedServerInfo() === null ? resolveServerInfo() : null),
+);
+
+/** Factory watches use their own connection and tab-sharing scope. */
+export const factoryUpdatesSocket = new SharedSessionUpdates(
+  new SessionUpdatesSocket("/v1/factory/updates"),
+  () => sharedUpdatesEnvironment("/v1/factory/updates"),
 );
 
 /**

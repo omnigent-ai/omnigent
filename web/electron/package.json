@@ -71,6 +71,7 @@
     "files": [
       "src/**/*",
       "about/**/*",
+      "custom-headers/**/*",
       "browser-permission/**/*",
       "workspace-picker/**/*",
       "setup/**/*",

@@ -49,11 +49,13 @@ from omnigent.runner.transports.ws_tunnel.diagnostics import OutboundFrame, Tunn
 from omnigent.runner.transports.ws_tunnel.frames import (
     Frame,
     HelloFrame,
+    RequestCancelFrame,
     ResponseBodyFrame,
     ResponseEndFrame,
     ResponseHeadFrame,
     WSCloseFrame,
     WSFrame,
+    encode_frame,
 )
 
 _logger = logging.getLogger(__name__)
@@ -185,6 +187,8 @@ class RequestState:
     body_queue: asyncio.Queue[ResponseBodyFrame | None]
     end_event: asyncio.Event = field(default_factory=asyncio.Event)
     aborted_with: BaseException | None = None
+    # The request's own frame while it may still be queued; emptied when the request closes.
+    request_frame: OutboundFrame | None = None
 
 
 # Inbound channel-queue item shape:
@@ -682,7 +686,39 @@ class TunnelRegistry:
             target = session or self._sessions.get(runner_id)
             if target is None:
                 return
-            target.in_flight.pop(req_id, None)
+            state = target.in_flight.pop(req_id, None)
+            if state is not None and state.request_frame is not None:
+                # Still queued, it is skipped unsent; already written, this frees nothing.
+                state.request_frame.data = ""
+                state.request_frame = None
+
+    def cancel_request(self, runner_id: str, req_id: str, session: RunnerSession) -> None:
+        """Close a request abandoned before its response head, and tell the runner.
+
+        Its frame is dropped if still queued; one already written gets a cancel frame,
+        so the runner stops handling it. A cancel for a request it never saw is ignored.
+
+        :param runner_id: Runner id that owns the request.
+        :param req_id: Tunnel request id.
+        :param session: Session generation the request was sent on.
+        """
+        self.close_request(runner_id, req_id, session=session)
+        data = encode_frame(RequestCancelFrame(id=req_id, reason="client_disconnected"))
+
+        def _enqueue() -> None:
+            with self._lock:
+                if self._sessions.get(session.runner_id) is not session:
+                    return
+                frame = OutboundFrame(data, queued_at=session.diagnostics.timestamp())
+                session.outbound_queue.put_nowait(frame)
+                with contextlib.suppress(Exception):
+                    session.diagnostics.enqueued(
+                        frame, session.outbound_queue.qsize(), frame.queued_at
+                    )
+
+        # Runs while the caller unwinds: a loop already closed must not replace its error.
+        with contextlib.suppress(RuntimeError):
+            _call_session_soon_threadsafe(session, _enqueue)
 
     def request_is_open(self, session: RunnerSession, req_id: str) -> bool:
         """Return whether a request is still in flight on ``session``.
@@ -800,7 +836,12 @@ class TunnelRegistry:
         )
 
     async def send_text(
-        self, session: RunnerSession, data: str, *, app_ping_ts: int | None = None
+        self,
+        session: RunnerSession,
+        data: str,
+        *,
+        app_ping_ts: int | None = None,
+        request_id: str | None = None,
     ) -> None:
         """Enqueue one outbound WebSocket frame on the session's owner loop.
 
@@ -808,6 +849,8 @@ class TunnelRegistry:
             the frame.
         :param data: Encoded tunnel frame JSON.
         :param app_ping_ts: Application ping token, only for heartbeat diagnostics.
+        :param request_id: The in-flight request this frame opens, so closing that
+            request before the frame is written drops it.
         :returns: None after the frame has been accepted into the
             route-loop outbound queue.
         :raises ConnectionError: If ``session`` is no longer the
@@ -827,6 +870,12 @@ class TunnelRegistry:
                     frame = OutboundFrame(
                         data, queued_at=session.diagnostics.timestamp(), app_ping_ts=app_ping_ts
                     )
+                    if request_id is not None:
+                        request = session.in_flight.get(request_id)
+                        if request is None:
+                            # Closed before it was queued: nothing is left to send it for.
+                            raise ConnectionError(f"request {request_id!r} already closed")
+                        request.request_frame = frame
                     session.outbound_queue.put_nowait(frame)
                     # Recording or logging failures cannot undo an accepted frame.
                     with contextlib.suppress(Exception):

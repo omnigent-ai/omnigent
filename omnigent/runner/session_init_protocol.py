@@ -6,9 +6,10 @@ import math
 from typing import Literal, TypeAlias
 from uuid import uuid4
 
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
 
 from omnigent.entities import Conversation
+from omnigent.runner.identity import EXECUTION_SOURCES
 
 SessionInitProtocolVersion: TypeAlias = Literal[2]
 SESSION_INIT_PROTOCOL_VERSION: SessionInitProtocolVersion = 2
@@ -92,6 +93,17 @@ class RunnerSessionInitEnvelope(BaseModel):  # type: ignore[explicit-any]  # Pyd
     # the text, or "" to clear it. It leaves the field out when a provider read fails, and
     # older servers never send it; either way, the runner keeps the text it already has.
     session_instructions: str | None = None
+    # The session's provenance from the server's ancestry walk. Left out by older
+    # servers and by the builder; the runner reads its absence as "unknown".
+    execution_source: str | None = None
+
+    @field_validator("execution_source", mode="before")
+    @classmethod
+    def _known_execution_source(cls, value: object) -> str | None:
+        """Read a malformed value as unknown rather than reject the whole init."""
+        if value is None:
+            return None
+        return value if isinstance(value, str) and value in EXECUTION_SOURCES else "unknown"
 
 
 def build_runner_session_init_payload(
@@ -158,7 +170,7 @@ def build_runner_session_init_payload(
         # exactly what it was before the field existed. with_session_instructions adds
         # the field when a provider is registered.
         SESSION_INIT_PAYLOAD_KEY: envelope.model_dump(
-            mode="json", exclude={"session_instructions"}
+            mode="json", exclude={"session_instructions", "execution_source"}
         ),
     }
 

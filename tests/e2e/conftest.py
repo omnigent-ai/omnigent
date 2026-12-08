@@ -55,7 +55,7 @@ from tests._helpers.compat import (
     server_executable,
 )
 from tests._helpers.live_server import find_free_port
-from tests._helpers.mock_llm import mock_llm_answers
+from tests._helpers.mock_llm import mock_llm_answers, mock_llm_url
 from tests._helpers.operator_agents import operator_agent_store, post_operator_session
 from tests._helpers.session import post_session_bundle
 from tests._model_pools import current_attempt, resolve_model
@@ -220,7 +220,7 @@ def wait_for_server(base_url: str, timeout: float = 20.0) -> None:
             resp = httpx.get(f"{base_url}/health", timeout=2.0)
             if resp.status_code == 200:
                 return
-        except httpx.ConnectError:
+        except httpx.TransportError:
             pass
         time.sleep(POLL_INTERVAL_S)
     raise RuntimeError(f"Server did not respond within {timeout}s")
@@ -294,7 +294,6 @@ def _mock_llm_server_process(log_dir: Path) -> Iterator[str]:
     :param log_dir: Existing directory for the subprocess log.
     :returns: The mock server base URL.
     """
-    mock_port = find_free_port()
     mock_log = log_dir / "mock_llm.log"
     log_handle = open(mock_log, "w")  # noqa: SIM115
 
@@ -302,18 +301,17 @@ def _mock_llm_server_process(log_dir: Path) -> Iterator[str]:
         [
             sys.executable,
             str(_REPO_ROOT / "tests" / "server" / "integration" / "mock_llm_server.py"),
-            str(mock_port),
+            "0",
         ],
         env={**os.environ, "PYTHONPATH": str(_REPO_ROOT)},
         stdout=log_handle,
         stderr=subprocess.STDOUT,
     )
-    base_url = f"http://127.0.0.1:{mock_port}"
 
     # Wait for the mock server to be ready
     deadline = time.monotonic() + 10.0
     while time.monotonic() < deadline:
-        if mock_llm_answers(base_url):
+        if (base_url := mock_llm_url(mock_log)) and mock_llm_answers(base_url):
             break
         time.sleep(0.1)
     else:
@@ -745,6 +743,8 @@ def live_server(
         "--artifact-location",
         str(artifact_dir),
     ]
+    if request.config.getoption("--two-process-server"):
+        server_args.append("--two-process")
     if using_mock_llm and mock_llm_server_url is not None:
         server_cfg = tmp_path_factory.mktemp("e2e_server_cfg") / "server.yaml"
         server_cfg.write_text(

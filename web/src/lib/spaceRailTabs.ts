@@ -7,7 +7,8 @@ export interface SpaceRailRequest {
   conversationId: string;
   /** The side panel tab, for example `space:<id>`. */
   key: string;
-  maximize: boolean;
+  /** `true` enters full screen, `false` explicitly docks, `undefined` preserves current mode. */
+  maximize?: boolean;
   keepSidebar: boolean;
 }
 
@@ -19,6 +20,8 @@ interface SpaceRailState {
   newSessionMaximized: boolean;
   /** The space filling the screen now, in a session's side panel or beside New session. */
   fullScreenSpaceId: string | null;
+  /** Last desktop full-screen state per space; absent defaults to full screen on in-app opens. */
+  fullScreenBySpace: Record<string, boolean>;
   /** Opens the Create session menu once it mounts, before a session exists. */
   createSessionMenuRequested: boolean;
   /** Opens a session's Open session menu once it mounts, for a control shown only there. */
@@ -52,6 +55,24 @@ interface SpaceRailState {
    * after the move to the new session's page and before the session shows the space itself.
    */
   handoffCover: string | null;
+  /** How many times a frame of each space missed its connection deadline. */
+  frameTimeouts: Record<string, number>;
+  /**
+   * A space opened from a link in this tab, until its frame connects beside the session or the
+   * open fails. Until then the page shows the opening screen, not the session it moves to.
+   */
+  opening: SpaceOpening | null;
+}
+
+/** A space whose link was opened in this tab; see `opening`. */
+export interface SpaceOpening {
+  spaceId: string;
+  /** The space's name, once it is known. */
+  name: string | null;
+  /** The space's frame connections, failed starts and frame timeouts when the open began. */
+  connections: number;
+  failures: number;
+  timeouts: number;
 }
 
 /** A message space code wrote for a new session, and the space it came from. */
@@ -68,14 +89,17 @@ export const useSpaceRailRequest = create<SpaceRailState>(() => ({
   exitFullScreen: null,
   newSessionMaximized: false,
   fullScreenSpaceId: null,
+  fullScreenBySpace: {},
   createSessionMenuRequested: false,
   sessionMenuRequested: null,
   createSessionReview: null,
   createSessionReviewShownFor: null,
   frameConnections: {},
   failedStarts: {},
+  frameTimeouts: {},
   fullScreenUnavailable: null,
   handoffCover: null,
+  opening: null,
 }));
 
 /**
@@ -103,15 +127,30 @@ export function setFullScreenSpace(spaceId: string | null): void {
     useSpaceRailRequest.setState({ fullScreenSpaceId: spaceId });
 }
 
+/** Remembers whether `spaceId` was last viewed full screen or docked on desktop. */
+export function rememberSpaceFullScreen(spaceId: string, fullScreen: boolean): void {
+  const current = useSpaceRailRequest.getState().fullScreenBySpace;
+  if (Object.hasOwn(current, spaceId) && current[spaceId] === fullScreen) return;
+  useSpaceRailRequest.setState({
+    fullScreenBySpace: { ...current, [spaceId]: fullScreen },
+  });
+}
+
+/** Whether opening `spaceId` from inside Omnigent enters full screen (defaults to true). */
+export function spaceOpensFullScreen(spaceId: string): boolean {
+  const modes = useSpaceRailRequest.getState().fullScreenBySpace;
+  return Object.hasOwn(modes, spaceId) ? modes[spaceId] : true;
+}
+
 /**
- * Shows the tab `key` in the side panel of `conversationId`, opening the panel, and in full
- * screen with `maximize`, where the panel shows only that tab; `keepSidebar` leaves the sidebar
- * open then. A request made before navigating to the session waits until its panel shows the tab.
+ * Shows the tab `key` in the side panel of `conversationId`, opening the panel. `maximize: true`
+ * enters full screen, `maximize: false` explicitly docks, and omitting `maximize` preserves the
+ * panel's current state; `keepSidebar` leaves the sidebar unchanged when entering full screen.
  */
 export function requestSpaceRailTab(
   conversationId: string,
   key: string,
-  { maximize = false, keepSidebar = false }: { maximize?: boolean; keepSidebar?: boolean } = {},
+  { maximize, keepSidebar = false }: { maximize?: boolean; keepSidebar?: boolean } = {},
 ): void {
   useSpaceRailRequest.setState({ requested: { conversationId, key, maximize, keepSidebar } });
 }
@@ -203,6 +242,16 @@ export function noteSpaceFrameConnected(spaceId: string): void {
   }));
 }
 
+/** Notes that a frame of `spaceId` missed its connection deadline. */
+export function noteSpaceFrameTimedOut(spaceId: string): void {
+  useSpaceRailRequest.setState((state) => ({
+    frameTimeouts: {
+      ...state.frameTimeouts,
+      [spaceId]: spaceCount(state.frameTimeouts, spaceId) + 1,
+    },
+  }));
+}
+
 /** Notes that the session started beside `spaceId` couldn't show it. */
 export function noteSpaceStartFailed(spaceId: string): void {
   useSpaceRailRequest.setState((state) => ({
@@ -248,6 +297,37 @@ export function noteSpaceHandoffCover(conversationId: string | null): void {
   useSpaceRailRequest.setState({ handoffCover: conversationId });
 }
 
+/**
+ * Starts the opening screen for a space whose link was opened in this tab. The frame counts
+ * taken now are the baseline a connection after this point is measured from.
+ */
+export function beginSpaceOpening(spaceId: string, name: string | null): void {
+  const state = useSpaceRailRequest.getState();
+  if (state.opening?.spaceId === spaceId) {
+    if (name !== null && state.opening.name !== name)
+      useSpaceRailRequest.setState({ opening: { ...state.opening, name } });
+    return;
+  }
+  useSpaceRailRequest.setState({
+    opening: {
+      spaceId,
+      name,
+      connections: spaceCount(state.frameConnections, spaceId),
+      failures: spaceCount(state.failedStarts, spaceId),
+      timeouts: spaceCount(state.frameTimeouts, spaceId),
+    },
+    // A "can't show it" mark left by an earlier visit would end this open at once.
+    ...(state.fullScreenUnavailable?.spaceId === spaceId ? { fullScreenUnavailable: null } : {}),
+  });
+}
+
+/** Ends the opening screen, for `spaceId` only when given; a no-op for any other space. */
+export function endSpaceOpening(spaceId?: string): void {
+  const opening = useSpaceRailRequest.getState().opening;
+  if (opening === null || (spaceId !== undefined && opening.spaceId !== spaceId)) return;
+  useSpaceRailRequest.setState({ opening: null });
+}
+
 export function clearSpaceRailRequest(): void {
   useSpaceRailRequest.setState({ requested: null });
 }
@@ -259,13 +339,16 @@ export function resetSpaceRailRequests(): void {
     exitFullScreen: null,
     newSessionMaximized: false,
     fullScreenSpaceId: null,
+    fullScreenBySpace: {},
     createSessionMenuRequested: false,
     sessionMenuRequested: null,
     createSessionReview: null,
     createSessionReviewShownFor: null,
     frameConnections: {},
     failedStarts: {},
+    frameTimeouts: {},
     fullScreenUnavailable: null,
     handoffCover: null,
+    opening: null,
   });
 }

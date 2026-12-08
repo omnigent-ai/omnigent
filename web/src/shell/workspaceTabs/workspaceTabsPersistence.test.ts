@@ -73,6 +73,19 @@ describe("workspace tab storage", () => {
     expect(readWorkspaceTabsSession("s1")).toEqual({ status: "saved", state: withRoots });
   });
 
+  it("restores every Files tab as a Files tab", () => {
+    const second = { id: "f2", place: { kind: "files", path: "b.ts" }, role: "files" } as const;
+    const withTwo: WorkspaceTabsSessionState = {
+      ...state,
+      tabs: [...state.tabs, { ...second, openedBy: "user" }],
+    };
+    expect(saveWorkspaceTabsSession("s1", withTwo)).toBe("saved");
+    const restored = readWorkspaceTabsSession("s1");
+    expect(restored.status).toBe("saved");
+    const tabs = restored.status === "saved" ? restored.state.tabs : [];
+    expect(tabs.filter((tab) => "role" in tab && tab.role === "files")).toHaveLength(2);
+  });
+
   it("restores the Workspace settings a strip took, and drops a malformed record", () => {
     const tabSettings = { pinned: ["files" as const, "tasks" as const], initial: "tasks" as const };
     expect(saveWorkspaceTabsSession("s1", { ...state, tabSettings })).toBe("saved");

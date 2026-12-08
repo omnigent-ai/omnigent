@@ -52,6 +52,13 @@ function splitTopLevel(selectorList: string): string[] {
   return parts;
 }
 
+// The app's own `::highlight()` names (see index.css). Scoped, each element would walk its ancestors to match them.
+const APP_HIGHLIGHTS = new Set([
+  "::highlight(md-preview-search)",
+  "::highlight(md-preview-search-current)",
+  "::highlight(diff-review-find-current)",
+]);
+
 function prefixSelector(selector: string): string {
   // Tailwind's dark variants must not inherit a dark ancestor from the host.
   const s = selector.trim().replaceAll(":is(.dark *)", `:is(${SCOPE} .dark *)`);
@@ -61,6 +68,7 @@ function prefixSelector(selector: string): string {
   if (rootMatch) {
     return `${SCOPE}${rootMatch[1]}`;
   }
+  if (APP_HIGHLIGHTS.has(s)) return s;
   return `${SCOPE} ${s}`;
 }
 

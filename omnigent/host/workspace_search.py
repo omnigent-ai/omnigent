@@ -4,6 +4,9 @@ SearchFiles answers in the REST file search's substring mode, and in fuzzy mode
 where the host can rank paths. Candidates come from Git through the hardened
 runner (tracked, and untracked unignored files) and, when ignored files are
 wanted or there is no repository, from the REST search's budgeted walk.
+By default a search in a repository lists only Git's index and never walks
+the disk, and says untracked files may be missing; the working-tree source adds
+them, and ignored files on request.
 SearchText runs the REST content search's ripgrep script and streams its
 matches. Directory scopes are literal workspace paths matched by whole
 components, never globs.
@@ -36,9 +39,13 @@ from omnigent.api.workspace.v1alpha1.workspace_pb2 import (
     FILE_SEARCH_MODE_FUZZY,
     FILE_SEARCH_MODE_SUBSTRING,
     FILE_SEARCH_MODE_UNSPECIFIED,
+    FILE_SEARCH_SOURCE_GIT_INDEX,
+    FILE_SEARCH_SOURCE_UNSPECIFIED,
+    FILE_SEARCH_SOURCE_WORKING_TREE,
     SEARCH_ORDER_PRIORITY,
     Entry,
     FileSearchResult,
+    FileSearchSource,
     SearchFilesRequest,
     SearchFilesResponse,
     SearchTextRequest,
@@ -60,10 +67,10 @@ from omnigent.inner.async_utils import run_sync_on_thread
 from omnigent.runner.environment_filesystem import (
     _SEARCH_SCAN_BUDGET,
     _glob_to_regex,
-    _lstat_beneath,
     _validate_path,
     describe_indexed_path,
     indexed_path_filter,
+    lstat_beneath,
     merge_entries,
     paths_under,
     search_indexed_paths,
@@ -120,7 +127,7 @@ def real_directory(root: Path, path: str, field: str) -> bool:
     """
     if not path:
         return True
-    found = _lstat_beneath(root, path)
+    found = lstat_beneath(root, path)
     if found is None:
         if os.path.lexists(root / path):
             raise ConnectError(
@@ -192,7 +199,7 @@ def _link_entry(workspace: Path, location: str, path: str, own: os.stat_result) 
     except (OSError, RuntimeError):
         resolved = None
     if resolved is not None and resolved.is_relative_to(workspace) and resolved != workspace:
-        target = _lstat_beneath(workspace, resolved.relative_to(workspace).as_posix())
+        target = lstat_beneath(workspace, resolved.relative_to(workspace).as_posix())
     is_dir = target is not None and stat.S_ISDIR(target.st_mode)
     described = target or own
     return FilesystemEntry(
@@ -238,10 +245,21 @@ async def search_files(root: Path, request: SearchFilesRequest) -> SearchFilesRe
     Fuzzy mode, the default, ranks files best first, and lists them in path
     order for a blank query. It is served only where paths can be ranked.
 
+    The source defaults to Git's index alone; ``include_git_ignored`` and
+    ``retry_untracked`` apply only to the working-tree source.
+
     :raises ConnectError: UNIMPLEMENTED for a mode this host doesn't serve,
-        INVALID_ARGUMENT for a bad path or scope, NOT_FOUND for a missing
+        INVALID_ARGUMENT for a bad path, scope or source, NOT_FOUND for a missing
         ``path``, UNAVAILABLE when Git can't list the tracked files.
     """
+    if request.source not in (
+        FILE_SEARCH_SOURCE_UNSPECIFIED,
+        FILE_SEARCH_SOURCE_GIT_INDEX,
+        FILE_SEARCH_SOURCE_WORKING_TREE,
+    ):
+        raise ConnectError(Code.INVALID_ARGUMENT, "Choose the Git index or the working tree")
+    working_tree = request.source == FILE_SEARCH_SOURCE_WORKING_TREE
+    include_git_ignored = working_tree and request.include_git_ignored
     fuzzy = request.mode in (FILE_SEARCH_MODE_UNSPECIFIED, FILE_SEARCH_MODE_FUZZY)
     if not (request.mode == FILE_SEARCH_MODE_SUBSTRING or (fuzzy and workspace_fuzzy.available())):
         raise ConnectError(Code.UNIMPLEMENTED, "Only substring file search is served here")
@@ -255,7 +273,7 @@ async def search_files(root: Path, request: SearchFilesRequest) -> SearchFilesRe
             Code.INVALID_ARGUMENT, f"Enter a query of at most {MAX_QUERY_LENGTH} characters"
         )
     if not query and not fuzzy:
-        return SearchFilesResponse()
+        return SearchFilesResponse(source=request.source or FILE_SEARCH_SOURCE_GIT_INDEX)
     limit = min(request.maximum_results or _DEFAULT_FILE_RESULTS, _MAX_FILE_RESULTS)
     include, exclude = _globs(request.include), _globs(request.exclude)
     prefix = f"{base}/" if base else ""
@@ -271,10 +289,18 @@ async def search_files(root: Path, request: SearchFilesRequest) -> SearchFilesRe
 
     try:
         listing = await workspace_files(root).list_files(
-            Deadline(_FILE_SEARCH_DEADLINE_S), retry_untracked=request.retry_untracked
+            Deadline(_FILE_SEARCH_DEADLINE_S),
+            retry_untracked=working_tree and request.retry_untracked,
+            untracked=working_tree,
         )
     except GitError as exc:
         raise ConnectError(Code.UNAVAILABLE, f"Git couldn't list the workspace: {exc}") from exc
+    # Outside a repository there is no index, so the disk is walked whichever was asked.
+    source = (
+        FILE_SEARCH_SOURCE_WORKING_TREE
+        if working_tree or listing is None
+        else FILE_SEARCH_SOURCE_GIT_INDEX
+    )
     if fuzzy:
         return await _search_fuzzy(
             _FuzzySearch(
@@ -285,8 +311,9 @@ async def search_files(root: Path, request: SearchFilesRequest) -> SearchFilesRe
                 limit=limit,
                 include=include,
                 exclude=exclude,
-                include_git_ignored=request.include_git_ignored,
+                include_git_ignored=include_git_ignored,
                 listing=listing,
+                source=source,
                 in_scope=in_scope,
                 describe_link=describe_link,
             )
@@ -308,7 +335,8 @@ async def search_files(root: Path, request: SearchFilesRequest) -> SearchFilesRe
     )
     walked: list[FilesystemEntry] = []
     walk_truncated = False
-    if listing is None or request.include_git_ignored:
+    # An index-only search never waits on the disk, for ignored files either.
+    if listing is None or include_git_ignored:
         walked, walk_truncated = await run_sync_on_thread(
             walk_search,
             search_root,
@@ -330,6 +358,7 @@ async def search_files(root: Path, request: SearchFilesRequest) -> SearchFilesRe
         indexed_paths=len(candidates),
         index_incomplete=walk_truncated or (listing is not None and listing.incomplete),
         untracked_unavailable=listing is not None and listing.untracked is None,
+        source=source,
     )
 
 
@@ -346,6 +375,8 @@ class _FuzzySearch:
     exclude: list[str]
     include_git_ignored: bool
     listing: FileListing | None
+    # The list actually searched, echoed in the response.
+    source: FileSearchSource
     in_scope: Callable[[str], bool]
     describe_link: Callable[[str, os.stat_result], FilesystemEntry]
 
@@ -475,6 +506,7 @@ async def _search_fuzzy(search: _FuzzySearch) -> SearchFilesResponse:
         indexed_paths=indexed,
         index_incomplete=walk_truncated or (listing is not None and listing.incomplete),
         untracked_unavailable=listing is not None and listing.untracked is None,
+        source=search.source,
     )
 
 

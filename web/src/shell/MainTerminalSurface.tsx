@@ -6,7 +6,7 @@ import { type ComponentProps, lazy, Suspense } from "react";
 import { RenderErrorBoundary } from "@/components/RenderErrorBoundary";
 
 import { MainTerminalView } from "./MainTerminalView";
-import { usePanesView } from "./panesViewGate";
+import { useMarkPanesViewFallback, usePanesView } from "./panesViewGate";
 import { PublishedTerminalView } from "./PublishedTerminalView";
 import { useFloatingPanesShown } from "./useFloatingPanes";
 
@@ -32,7 +32,7 @@ export function MainTerminalSurface({ chatShown, splittable, ...props }: MainTer
       <RenderErrorBoundary
         name="the terminal panes"
         resetKey={props.conversationId}
-        fallback={<PublishedTerminalView {...props} splittable={splittable} />}
+        fallback={<PanesViewFallback {...props} splittable={splittable} />}
       >
         <Suspense fallback={null}>
           <SplitPanesMainView {...props} chatShown={chatShown} cards={floatingPanes} />
@@ -41,4 +41,10 @@ export function MainTerminalSurface({ chatShown, splittable, ...props }: MainTer
     );
   }
   return <MainTerminalView {...props} splittable={splittable} />;
+}
+
+/** The classic Terminal view in a failed panes view's place, marked so its header splits show. */
+function PanesViewFallback(props: ComponentProps<typeof PublishedTerminalView>) {
+  useMarkPanesViewFallback(props.conversationId);
+  return <PublishedTerminalView {...props} />;
 }

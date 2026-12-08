@@ -1,3 +1,4 @@
+import type { ApprovalSendFailure } from "./approvalSendFailure";
 import type { NativePermissionDelivery } from "./nativePermissionDelivery";
 // Block walker — converts a flat `AnyBlock[]` into a list of bubble
 // groups for the JSX layer to map over.
@@ -164,9 +165,11 @@ export type RenderItem =
         content?: Record<string, unknown>;
         _meta?: Record<string, unknown>;
       } | null;
+      sendFailure?: ApprovalSendFailure | null;
       askUserQuestion?: Record<string, unknown> | null;
       exitPlanMode?: Record<string, unknown> | null;
       fileEdit?: FileEditRequest | null;
+      cwd?: string | null;
       codexCommand?: {
         command: string;
         cwd: string | null;
@@ -1874,9 +1877,11 @@ function buildAssistantItems(
         url: b.url,
         status: b.status,
         response: b.response,
+        ...(b.sendFailure ? { sendFailure: b.sendFailure } : {}),
         askUserQuestion: b.askUserQuestion,
         exitPlanMode: b.exitPlanMode,
         fileEdit: b.fileEdit,
+        cwd: b.cwd,
         codexCommand: b.codexCommand,
         allowAllEdits: b.allowAllEdits,
         allowAutoMode: b.allowAutoMode,

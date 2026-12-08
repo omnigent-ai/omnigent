@@ -93,16 +93,12 @@ const chooseView = (setting: string, value: string) =>
   act(() => void chooseSettingValue(settingIn(viewCommands(), setting), value));
 
 describe("the session list's view in ⌘K", () => {
-  it("shows the display as a setting, and choosing a value updates the menu", async () => {
+  it("shows owner and archive settings, and changing Archived updates the menu", async () => {
     renderSidebar({ features: QUICK_PICK });
-    await waitFor(() =>
-      expect(settingValues(viewCommands())["Session List: Display"]).toBe("My sessions"),
-    );
+    await waitFor(() => expect(settingValues(viewCommands())["Sidebar: Owner"]).toBe("Me"));
 
-    chooseView("Session List: Display", "Archived sessions");
-    await waitFor(() =>
-      expect(settingValues(viewCommands())["Session List: Display"]).toBe("Archived sessions"),
-    );
+    chooseView("Session List: Archived", "On");
+    await waitFor(() => expect(settingValues(viewCommands())["Session List: Archived"]).toBe("On"));
     fireEvent.pointerDown(screen.getByTestId("session-filter"), { button: 0 });
     expect(await screen.findByTestId("session-filter-archived")).toHaveAttribute(
       "aria-checked",
@@ -119,25 +115,28 @@ describe("the session list's view in ⌘K", () => {
       current: "Default",
       choices: ["Default", "Status", "Harness", "Created", "Updated"],
     });
-    expectSetting(viewCommands(), "Session List: Display", { current: "My sessions" });
+    expectSetting(viewCommands(), "Sidebar: Owner", { current: "Me" });
     expectSetting(viewCommands(), "Session List: Sort by", {
       choices: ["Updated", "Created", "Custom"],
     });
     const onOff = { choices: ["On", "Off"] };
-    expectSetting(viewCommands(), "Session List: Show Last Updated Time", onOff);
-    expectSetting(viewCommands(), "Session List: Show Environment", onOff);
-    expectSetting(viewCommands(), "Session List: Show Repo", onOff);
-    expectSetting(viewCommands(), "Session List: Show Branch", onOff);
+    expectSetting(viewCommands(), "Session List: Property visibility: Last Updated Time", onOff);
+    expectSetting(viewCommands(), "Session List: Property visibility: Environment", onOff);
+    expectSetting(viewCommands(), "Session List: Property visibility: Repo", onOff);
+    expectSetting(viewCommands(), "Session List: Property visibility: Branch", onOff);
 
     chooseView("Session List: Group by", "Harness");
     await waitFor(() => expect(screen.queryByTestId("project-list-actions")).toBeNull());
     expect(labels()).not.toContain("Sort Projects");
   });
 
-  it("offers only Display without sidebar_grouping_ui, and nothing with the flag off", async () => {
+  it("offers Owner and Archived without sidebar_grouping_ui, and nothing with the flag off", async () => {
     const { unmount } = renderSidebar({ features: QUICK_PICK });
     await waitFor(() =>
-      expect(Object.keys(settingValues(viewCommands()))).toEqual(["Session List: Display"]),
+      expect(Object.keys(settingValues(viewCommands()))).toEqual([
+        "Sidebar: Owner",
+        "Session List: Archived",
+      ]),
     );
     unmount();
     usePaletteCommandsStore.setState({ groups: {} });
