@@ -19,6 +19,9 @@ from typing import TYPE_CHECKING, Any
 
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.stores.conversation_store import (
+    PERSON_CONTINUED_LABEL_KEY as PERSON_CONTINUED_LABEL_KEY,
+)
+from omnigent.stores.conversation_store import (
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
     runner_seen_is_fresh,
 )
@@ -37,7 +40,6 @@ SETTLED_POLLS = 2
 # A run still busy after this long is left to the runner's own idle timeout.
 WAIT_SECONDS = 6 * 60 * 60
 _RUNNER_PAGE = 200
-PERSON_CONTINUED_LABEL_KEY = "omnigent.scheduled_task.person_continued"
 
 
 def created_by_scheduler(conv: Conversation) -> bool:
@@ -114,23 +116,15 @@ class RunnerRelease:
         return task is not None and not task.done()
 
     async def release_when_settled(self, conversation_id: str, *, delay: float) -> bool:
-        """Wait *delay*, then stop the runner once the session stays settled.
+        """Stop the runner after the session stays settled for *delay* seconds.
 
         :returns: ``True`` when the runner was stopped.
         """
-        initial = await asyncio.to_thread(self._conversations.get_conversation, conversation_id)
         settled_at: tuple[int, int | None] | None = None
-        if (
-            self.releasable(initial)
-            and initial is not None
-            and not await self._run_open(conversation_id)
-            and await self._settled(initial)
-        ):
-            settled_at = (initial.updated_at, initial.next_position)
-        await self._sleep(delay)
+        settled_since: float | None = None
         deadline = self._monotonic() + WAIT_SECONDS
         settled_polls = 0
-        runner_id = initial.runner_id if initial is not None else None
+        runner_id: str | None = None
         while True:
             conv = await asyncio.to_thread(self._conversations.get_conversation, conversation_id)
             if not self.releasable(conv):
@@ -139,36 +133,46 @@ class RunnerRelease:
             if runner_id is not None and conv.runner_id != runner_id:
                 return False
             runner_id = conv.runner_id
-            if settled_at is not None and (conv.updated_at, conv.next_position) != settled_at:
-                return False
-            if await self._run_open(conversation_id):
+            fingerprint = (conv.updated_at, conv.next_position)
+            if await self._run_open(conversation_id) or not await self._settled(conv):
+                settled_at = None
+                settled_since = None
                 settled_polls = 0
-            elif not await self._settled(conv):
-                if settled_at is not None:
-                    # Busy again after the run settled: someone is using the session.
-                    return False
             else:
+                if settled_at != fingerprint or settled_since is None:
+                    settled_at = fingerprint
+                    settled_since = self._monotonic()
+                    settled_polls = 0
                 settled_polls += 1
-                settled_at = (conv.updated_at, conv.next_position)
-            if settled_polls >= SETTLED_POLLS:
-                break
+                if settled_polls >= SETTLED_POLLS and self._monotonic() - settled_since >= delay:
+                    if not await self._owns_runner(conv) or not await self._runner_is_its_own(
+                        conv
+                    ):
+                        return False
+                    latest = await asyncio.to_thread(
+                        self._conversations.get_conversation, conversation_id
+                    )
+                    if (
+                        not self.releasable(latest)
+                        or latest is None
+                        or latest.runner_id != runner_id
+                    ):
+                        return False
+                    if (
+                        not await self._run_open(conversation_id)
+                        and (latest.updated_at, latest.next_position) == settled_at
+                        and await self._settled(latest)
+                    ):
+                        break
+                    settled_at = None
+                    settled_since = None
+                    settled_polls = 0
             if self._monotonic() >= deadline:
                 return False
-            await self._sleep(self._poll_seconds)
-        if not await self._owns_runner(conv) or not await self._runner_is_its_own(conv):
-            return False
-        # A run can start between the checks above and the stop, so check right before it.
-        if await self._run_open(conversation_id):
-            return False
-        latest = await asyncio.to_thread(self._conversations.get_conversation, conversation_id)
-        if (
-            not self.releasable(latest)
-            or latest is None
-            or latest.runner_id != runner_id
-            or (latest.updated_at, latest.next_position) != settled_at
-            or not await self._settled(latest)
-        ):
-            return False
+            wait = self._poll_seconds
+            if settled_since is not None:
+                wait = max(self._poll_seconds, delay - (self._monotonic() - settled_since))
+            await self._sleep(min(wait, deadline - self._monotonic()))
         stopped = await self._stop(conv)
         _logger.info(
             "Released runner %s of finished scheduled run session %s (confirmed=%s)",
@@ -214,8 +218,24 @@ class RunnerRelease:
                 if session_id == conv.id:
                     continue
                 other = await asyncio.to_thread(self._conversations.get_conversation, session_id)
-                if other is not None and other.parent_conversation_id != conv.id:
-                    return False
+                if other is not None:
+                    if other.root_conversation_id == conv.id:
+                        continue
+                    ancestor = other
+                    seen = {other.id}
+                    while ancestor.parent_conversation_id not in (None, conv.id):
+                        parent_id = ancestor.parent_conversation_id
+                        if parent_id is None or parent_id in seen:
+                            return False
+                        seen.add(parent_id)
+                        parent = await asyncio.to_thread(
+                            self._conversations.get_conversation, parent_id
+                        )
+                        if parent is None:
+                            return False
+                        ancestor = parent
+                    if ancestor.parent_conversation_id != conv.id:
+                        return False
             if len(page) < _RUNNER_PAGE:
                 return True
             after = page[-1][0]

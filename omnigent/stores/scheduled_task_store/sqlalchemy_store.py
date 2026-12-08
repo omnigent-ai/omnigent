@@ -1548,8 +1548,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 if cursor is None:
                     return [], None
                 stmt = stmt.where(
-                    tuple_(SqlScheduledTaskRun.scheduled_at, SqlScheduledTaskRun.id)
-                    < (cursor[0], cursor[1])
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlScheduledTaskRun.scheduled_at, SqlScheduledTaskRun.id),
+                        (cursor[0], cursor[1]),
+                        descending=True,
+                    )
                 )
             rows = session.execute(stmt.limit(limit + 1)).scalars().all()
             has_more = len(rows) > limit

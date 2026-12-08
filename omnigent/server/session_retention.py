@@ -15,7 +15,7 @@ from omnigent.db.db_models import workspace_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.server.host_registry import host_owner_scope
 from omnigent.server.scheduled.run_release import created_by_scheduler
-from omnigent.stores.conversation_store import PINNED_LABEL_KEY
+from omnigent.stores.conversation_store import FAMILY_PIN_LABEL_PREFIX, PINNED_LABEL_KEY
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, ScheduledTask
@@ -49,7 +49,8 @@ class _RunCursor:
 def pinned(conv: Conversation) -> bool:
     """Whether anyone pinned the session."""
     return any(
-        key == PINNED_LABEL_KEY or key.startswith(PINNED_LABEL_KEY + ".")
+        key == PINNED_LABEL_KEY
+        or key.startswith((PINNED_LABEL_KEY + ".", FAMILY_PIN_LABEL_PREFIX))
         for key in (conv.labels or {})
     )
 

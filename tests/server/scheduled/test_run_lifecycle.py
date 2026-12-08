@@ -16,6 +16,7 @@ from sqlalchemy import event, insert
 
 from omnigent.db.db_models import SqlScheduledTaskRun, current_workspace_id, workspace_scope
 from omnigent.db.enum_codecs import encode_scheduled_task_run_status
+from omnigent.entities import MessageData, NewConversationItem
 from omnigent.host.frames import (
     HostHelloFrame,
     HostLaunchRunnerFrame,
@@ -47,6 +48,8 @@ from omnigent.stores.conversation_store import (
     ARCHIVED_AT_LABEL_KEY,
     PINNED_LABEL_KEY,
     SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+    family_pinned_label_key,
+    pinned_label_key,
 )
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
@@ -75,9 +78,10 @@ class _Clock:
         await self.sleeps.put((delay, waiting))
         await waiting
 
-    async def tick(self, expected: float) -> None:
+    async def tick(self, expected: float | None = None) -> None:
         delay, waiting = await asyncio.wait_for(self.sleeps.get(), budget(15))
-        assert delay == expected
+        if expected is not None:
+            assert delay == expected
         self.value += delay
         waiting.set_result(None)
 
@@ -224,7 +228,10 @@ class _HostPeer:
 
 
 # A real fire-to-release-to-message journey catches lifecycle wiring that isolated stop tests miss.
-@pytest.mark.parametrize("continued_by_person", [False, True, "queued"])
+@pytest.mark.parametrize(
+    "continued_by_person",
+    [False, True, "queued", "late_settlement", "trailing", "descendants", "source_copy"],
+)
 async def test_finished_run_releases_but_a_persons_new_work_does_not(setup, continued_by_person):
     from omnigent.server.scheduled import run_release
 
@@ -233,6 +240,44 @@ async def test_finished_run_releases_but_a_persons_new_work_does_not(setup, cont
     host_id = uuid.uuid4().hex
     peer = _HostPeer(app, conversations, host_id)
     peer.work.append(asyncio.create_task(peer.host()))
+    source_id = None
+    if continued_by_person == "source_copy":
+        from omnigent.server.scheduled.source_session import copy_session
+
+        source = conversations.create_conversation(
+            agent_id=agent_id, labels={run_release.PERSON_CONTINUED_LABEL_KEY: "true"}
+        )
+        conversations.append(
+            source.id,
+            [
+                NewConversationItem(
+                    type="message",
+                    response_id=uuid.uuid4().hex,
+                    data=MessageData(
+                        role="assistant",
+                        agent="default",
+                        content=[{"type": "output_text", "text": "Finished"}],
+                    ),
+                )
+            ],
+        )
+        copied = copy_session(
+            conversation_store=conversations,
+            file_store=deps.file_store,
+            artifact_store=deps.artifact_store,
+            source_id=source.id,
+            title="Automation source",
+            agent_id=agent_id,
+            created_by=None,
+            project_id=None,
+            carry_history_into_native=False,
+        )
+        assert run_release.PERSON_CONTINUED_LABEL_KEY not in copied.labels
+        assert (
+            run_release.PERSON_CONTINUED_LABEL_KEY
+            in conversations.get_conversation(source.id).labels
+        )
+        source_id = copied.id
     task = tasks.create(
         uuid.uuid4().hex,
         "hourly",
@@ -243,6 +288,7 @@ async def test_finished_run_releases_but_a_persons_new_work_does_not(setup, cont
         "UTC",
         workspace="/repo",
         host_id=host_id,
+        source_session_id=source_id,
     )
     timers = FakeScheduleSeam()
     scheduler = ScheduledTaskScheduler(
@@ -284,17 +330,44 @@ async def test_finished_run_releases_but_a_persons_new_work_does_not(setup, cont
                 assert response.status_code in (200, 202), response.text
                 assert not response.json().get("denied")
             conversations.set_session_live_status(session_id, "running")
+        elif continued_by_person == "late_settlement":
+            conversations.set_session_live_status(session_id, "running")
         else:
             conversations.set_session_live_status(session_id, "idle")
+        if continued_by_person == "descendants":
+            parent_id = session_id
+            for _ in range(2):
+                child = conversations.create_conversation(
+                    agent_id=agent_id,
+                    parent_conversation_id=parent_id,
+                    runner_id=conversations.get_conversation(session_id).runner_id,
+                )
+                conversations.set_session_live_status(child.id, "idle")
+                parent_id = child.id
+            unrelated = conversations.create_conversation(agent_id=agent_id)
+            conversations.set_runner_id(
+                unrelated.id, conversations.get_conversation(session_id).runner_id
+            )
+            assert not await release._runner_is_its_own(conversations.get_conversation(session_id))
+            conversations.clear_runner_id(unrelated.id)
+            assert await release._runner_is_its_own(conversations.get_conversation(session_id))
         session_live_state.persist_scheduled_run_completion(
             session_id, "succeeded", turn_completed=True
         )
-        if continued_by_person:
+        if continued_by_person == "queued":
+            observed = asyncio.get_running_loop().create_future()
+            asyncio.get_running_loop().call_soon(observed.set_result, None)
+            await observed
+            conversations.set_session_live_status(session_id, "idle")
+            await poll_until_async(
+                lambda: not run_release.pending(session_id), timeout_s=budget(15), interval_s=0.01
+            )
+            assert not any(isinstance(frame, HostStopRunnerFrame) for frame in peer.frames)
+            return
+        if continued_by_person is True:
             delay, waiting = await asyncio.wait_for(clock.sleeps.get(), budget(15))
             assert delay == 120
-            if continued_by_person == "queued":
-                conversations.set_session_live_status(session_id, "idle")
-            else:
+            if continued_by_person is True:
                 async with httpx.AsyncClient(
                     transport=httpx.ASGITransport(app=app), base_url="http://test"
                 ) as client:
@@ -312,21 +385,63 @@ async def test_finished_run_releases_but_a_persons_new_work_does_not(setup, cont
                     assert not response.json().get("denied")
             clock.value += delay
             waiting.set_result(None)
-            if continued_by_person == "queued":
-                await poll_until_async(
-                    lambda: not run_release.pending(session_id) or not clock.sleeps.empty(),
-                    timeout_s=budget(15),
-                    interval_s=0.01,
-                )
-                if not clock.sleeps.empty():
-                    await clock.tick(15)
             await poll_until_async(
                 lambda: not run_release.pending(session_id), timeout_s=budget(15), interval_s=0.01
             )
             assert not any(isinstance(frame, HostStopRunnerFrame) for frame in peer.frames)
             return
-        await clock.tick(120)
-        await clock.tick(15)
+        settled_not_before = None
+        if continued_by_person == "late_settlement":
+            await poll_until_async(
+                lambda: not clock.sleeps.empty(), timeout_s=budget(15), interval_s=0.01
+            )
+            clock.value += 120
+            conversations.set_session_live_status(session_id, "idle")
+            await clock.tick()
+            settled_not_before = clock.value + 120
+        elif continued_by_person == "trailing":
+            await poll_until_async(
+                lambda: not clock.sleeps.empty(), timeout_s=budget(15), interval_s=0.01
+            )
+            conversations.append(
+                session_id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id=uuid.uuid4().hex,
+                        data=MessageData(
+                            role="assistant",
+                            agent="default",
+                            content=[{"type": "output_text", "text": "Finished"}],
+                        ),
+                    )
+                ],
+            )
+            await clock.tick(120)
+            settled_not_before = clock.value + 120
+            assert not any(isinstance(frame, HostStopRunnerFrame) for frame in peer.frames)
+        if settled_not_before is not None:
+            for _ in range(12):
+                await poll_until_async(
+                    lambda: (
+                        any(isinstance(frame, HostStopRunnerFrame) for frame in peer.frames)
+                        or not run_release.pending(session_id)
+                        or not clock.sleeps.empty()
+                    ),
+                    timeout_s=budget(15),
+                    interval_s=0.01,
+                )
+                if any(isinstance(frame, HostStopRunnerFrame) for frame in peer.frames):
+                    assert clock.value >= settled_not_before, (
+                        "Runner stopped before the full settled grace period"
+                    )
+                    break
+                assert run_release.pending(session_id), (
+                    "Trailing persistence abandoned the runner release"
+                )
+                await clock.tick()
+        else:
+            await clock.tick(120)
         await poll_until_async(
             lambda: any(isinstance(frame, HostStopRunnerFrame) for frame in peer.frames),
             timeout_s=budget(15),
@@ -372,6 +487,7 @@ async def test_finished_run_releases_but_a_persons_new_work_does_not(setup, cont
     [
         "keep",
         "pinned",
+        "family_pinned",
         "recent",
         "interactive",
         "continued",
@@ -379,6 +495,7 @@ async def test_finished_run_releases_but_a_persons_new_work_does_not(setup, cont
         "pages",
         "factory",
         "pin_interleaved",
+        "family_pin_interleaved",
         "work_interleaved",
     ],
 )
@@ -429,6 +546,15 @@ async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
         tasks.update(task.id, session_id=ids[1], session_mode="continue")
     elif scenario == "busy":
         conversations.set_session_live_status(ids[1], "running")
+    if scenario in ("family_pinned", "family_pin_interleaved"):
+        sibling = conversations.create_conversation(agent_id=agent_id)
+        if scenario == "family_pinned":
+            conversations.set_labels(ids[1], {pinned_label_key("owner"): "true"})
+        conversations.add_new_sibling(ids[1], sibling.id, user_id="owner")
+        if scenario == "family_pinned":
+            labels = conversations.get_conversation(ids[1]).labels
+            assert pinned_label_key("owner") not in labels
+            assert labels[family_pinned_label_key("owner")] == "true"
     if scenario == "pages" and tasks._engine.dialect.name == "sqlite":
         deep_ids = [uuid.uuid4().hex for _ in range(4000)]
         with tasks._session("seed_deep_run_history") as session:
@@ -482,6 +608,8 @@ async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
             interleaved = True
             if scenario == "pin_interleaved":
                 conversations.set_labels(ids[1], {PINNED_LABEL_KEY + ".owner": "true"})
+            elif scenario == "family_pin_interleaved":
+                conversations.set_family_pin(ids[1], "true", user_id="owner")
             else:
                 conversations.set_session_live_status(ids[1], "running")
 
@@ -505,6 +633,11 @@ async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
         assert interleaved
     if scenario == "pin_interleaved":
         assert conversations.get_conversation(ids[1]).labels[PINNED_LABEL_KEY + ".owner"] == "true"
+    if scenario in ("family_pinned", "family_pin_interleaved"):
+        assert (
+            conversations.get_conversation(ids[1]).labels[family_pinned_label_key("owner")]
+            == "true"
+        )
     if expected:
         archived_id = next(iter(expected))
         assert conversations.get_conversation(archived_id).labels[ARCHIVED_AT_LABEL_KEY] == str(

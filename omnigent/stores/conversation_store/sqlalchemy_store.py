@@ -2182,6 +2182,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             promote_pin: bool,
             project_id: str | None,
         ) -> None:
+            for member_id in sorted(set(member_ids) | {label_source_id}):
+                self._lock_conversation(labels_session, member_id)
             if move_existing:
                 labels_session.execute(
                     delete(SqlConversationLabel).where(
@@ -2354,6 +2356,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             with self._profile_label_session(
                 session, operation="move_session_nest"
             ) as labels_session:
+                self._lock_conversation(labels_session, session_id)
                 labels_session.execute(
                     delete(SqlConversationLabel).where(
                         SqlConversationLabel.workspace_id == current_workspace_id(),
@@ -2376,6 +2379,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             self._lock_session_family(session, family_id)
             ids = self._family_member_ids(session, family_id)
             with self._profile_label_session(session) as labels_session:
+                for member_id in sorted(ids):
+                    self._lock_conversation(labels_session, member_id)
                 self._require_family_representative(labels_session, ids, session_id, family_id)
                 if value:
                     for member_id in ids:
@@ -5351,20 +5356,26 @@ class SqlAlchemyConversationStore(ConversationStore):
                 or meta.background_work_running
             ):
                 return False
-            pin = ap_session.scalar(
-                select(SqlConversationLabel.key)
-                .where(
-                    SqlConversationLabel.workspace_id == workspace_id,
-                    SqlConversationLabel.conversation_id == expected.id,
-                    or_(
-                        SqlConversationLabel.key == PINNED_LABEL_KEY,
-                        SqlConversationLabel.key.startswith(PINNED_LABEL_KEY + "."),
-                    ),
-                )
-                .limit(1)
+            pin_query = select(SqlConversationLabel.key).where(
+                SqlConversationLabel.workspace_id == workspace_id,
+                SqlConversationLabel.conversation_id == expected.id,
             )
-            if pin is not None:
+            if (
+                ap_session.scalar(
+                    pin_query.where(SqlConversationLabel.key == PINNED_LABEL_KEY).limit(1)
+                )
+                is not None
+            ):
                 return False
+            for prefix in (PINNED_LABEL_KEY + ".", FAMILY_PIN_LABEL_PREFIX):
+                pin = ap_session.scalar(
+                    pin_query.where(
+                        SqlConversationLabel.key >= prefix,
+                        SqlConversationLabel.key < prefix[:-1] + "/",
+                    ).limit(1)
+                )
+                if pin is not None:
+                    return False
             now = now_epoch()
             _upsert_labels(ap_session, expected.id, {ARCHIVED_AT_LABEL_KEY: str(now)}, now)
             recovery = _read_session_recovery(ap_session, expected.id)
