@@ -1633,14 +1633,34 @@ def create_projects_router(
         await _require_private_source(request, user_id)
         source = await _owned_project(project_id, user_id)
         if is_agent_call(request):
+            await _refuse_role_side_chat(request, user_id, "Reading another project's team")
             calling = await _calling_project_id(request)
             if calling is None:
                 raise OmnigentError(
                     "Only a project's Lead can read another project's team",
                     code=ErrorCode.FORBIDDEN,
                 )
-            await _require_setup_proposer(request, await _owned_project(calling, user_id))
+            target = await _owned_project(calling, user_id)
+            await _require_setup_proposer(request, target)
+            await _refuse_wider_audience(target, source)
         return await _team_pack(source, user_id)
+
+    async def _refuse_wider_audience(target: Project, source: Project) -> None:
+        """Refuse when someone the calling project is shared with can't see the source.
+
+        Members can talk to the Lead, so whatever it reads lands where they can read it.
+        """
+        shares = await asyncio.to_thread(
+            project_store.list_shares, target.id, user_id=target.user_id
+        )
+        for share in shares:
+            visible = await asyncio.to_thread(project_store.get, source.id, user_id=share.user_id)
+            if visible is None:
+                raise OmnigentError(
+                    f"{source.name} isn't shared with everyone on this project, so its team "
+                    "can't be read here; the owner can import it from the Team dialog",
+                    code=ErrorCode.FORBIDDEN,
+                )
 
     @router.post("/projects/{project_id}/setup/proposals/import")
     async def import_setup(
@@ -1649,9 +1669,10 @@ def create_projects_router(
         """Copy another project's team into this one's setup proposal. Owner only, in person.
 
         Nothing changes until the owner applies the proposal. Roles this team already has
-        are left out and listed in ``skipped_roles``; stages copy only onto an empty board.
+        are left out and listed in ``skipped_roles``; stages copy only onto an empty board,
+        and are listed in ``skipped_parts`` otherwise.
         :raises OmnigentError: 403 for an agent or member, 404 for a source the caller can't
-            see, 400 for this project as its own source, stages onto a busy board, or nothing
+            see, 400 for this project as its own source, a role the source lacks, or nothing
             left to copy.
         """
         user_id = require_user(request, auth_provider)
@@ -1679,22 +1700,29 @@ def create_projects_router(
             )
         }
         wanted = None if body.roles is None else {name.casefold() for name in body.roles}
+        known = {role["name"].casefold() for role in pack["roles"]}
+        unknown = [name for name in body.roles or [] if name.casefold() not in known]
+        if unknown:
+            raise OmnigentError(
+                f"{source.name} has no role named {unknown[0]!r}", code=ErrorCode.INVALID_INPUT
+            )
         chosen = [
             role for role in pack["roles"] if wanted is None or role["name"].casefold() in wanted
         ]
         skipped = [role["name"] for role in chosen if role["name"].casefold() in existing]
         roles = [role for role in chosen if role["name"].casefold() not in existing]
         stages = pack["stages"] if body.stages else None
+        skipped_parts: list[str] = []
         if stages is not None and ticket_store is not None:
             current = await asyncio.to_thread(
                 ticket_store.stages, project.id, user_id=user_id, include_usage=True
             )
             if current.get("occupied_stage_ids"):
-                raise OmnigentError(
-                    "Stages can only be copied onto a board with no tickets; untick them",
-                    code=ErrorCode.INVALID_INPUT,
-                )
-            UpdateTicketStages.model_validate(stages)
+                # Stages only copy onto a board with no tickets; say so rather than fail.
+                stages = None
+                skipped_parts.append("stages")
+            else:
+                UpdateTicketStages.model_validate(stages)
         description = pack["description"] if body.description else None
         mandate = pack["mandate"] if body.mandate else None
         current_hashes = await _setup_part_hashes(project, user_id)
@@ -1724,7 +1752,11 @@ def create_projects_router(
         if proposal is None:
             raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
         announce_projects_changed(user_id)
-        return {**_setup_body(proposal, current_hashes), "skipped_roles": skipped}
+        return {
+            **_setup_body(proposal, current_hashes),
+            "skipped_roles": skipped,
+            "skipped_parts": skipped_parts,
+        }
 
     @router.get("/projects/{project_id}/setup/proposals")
     async def list_setup_proposals(request: Request, project_id: str) -> dict[str, Any]:

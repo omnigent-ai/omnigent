@@ -8,7 +8,13 @@ import httpx
 import pytest
 
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.server.auth import LEVEL_OWNER
+from omnigent.stores.conversation_store import (
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    SLACK_RESPONDER_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.routes.test_project_file_comments import _agent_session
@@ -180,11 +186,195 @@ async def test_an_import_is_the_owners_and_never_copies_stages_onto_a_busy_board
     assert itself.status_code == 400, itself.text
     ticket = await client.post(f"{target['path']}/tickets", json={"title": "Busy"}, headers=OWNER)
     assert ticket.status_code in (200, 201), ticket.text
+    # Onto a board with tickets the stages are left out and reported, not refused.
     busy = await client.post(url, json=body, headers=OWNER)
-    assert busy.status_code == 400 and "no tickets" in busy.text, busy.text
+    assert busy.status_code == 200, busy.text
+    assert busy.json()["stages"] is None and busy.json()["skipped_parts"] == ["stages"]
+    unknown = await client.post(url, json={**body, "roles": ["Designer"]}, headers=OWNER)
+    assert unknown.status_code == 400 and "Designer" in unknown.text, unknown.text
     roles_only = await client.post(
         url, json={**body, "stages": False, "roles": ["Reviewer"]}, headers=OWNER
     )
     assert roles_only.status_code == 200, roles_only.text
     assert [role["name"] for role in roles_only.json()["roles"]] == ["Reviewer"]
     assert roles_only.json()["stages"] is None
+
+
+def _on_lead_runner(
+    db_uri: str, project: dict[str, Any], session: str, lead: dict[str, str]
+) -> dict[str, str]:
+    """Headers for *session* on the Lead's bound runner (*lead*), so only other checks refuse."""
+    conversations = SqlAlchemyConversationStore(db_uri)
+    lead_session = conversations.get_conversation(project["main_session_id"])
+    assert lead_session is not None and lead_session.runner_id is not None
+    conversations.set_runner_id(session, lead_session.runner_id)
+    SqlAlchemyPermissionStore(db_uri).grant(ALICE, session, LEVEL_OWNER)
+    return {**lead, ORCHESTRATION_SOURCE_HEADER: session}
+
+
+async def _share(client: httpx.AsyncClient, project: dict[str, Any], role: str = "member"):
+    shared = await client.post(
+        f"{project['path']}/shares", json={"user_id": BOB, "role": role}, headers=OWNER
+    )
+    assert shared.status_code == 200, shared.text
+
+
+@pytest.mark.asyncio
+async def test_the_lead_cant_read_a_team_its_projects_members_cant_see(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    source = await _source(client, db_uri)
+    target = await _named_project(client, "Invoices")
+    await _share(client, target)
+    as_lead = _lead_headers(db_uri, target)
+    # Bob can talk to the target's Lead but can't see the source, so the Lead can't read it.
+    refused = await client.get(f"{source['path']}/team-pack", headers=as_lead)
+    assert refused.status_code == 403 and "isn't shared with everyone" in refused.text
+    await _share(client, source, role="manager")
+    # Once Bob can see the source (here as a manager), the Lead may read it, and so may he.
+    allowed = await client.get(f"{source['path']}/team-pack", headers=as_lead)
+    assert allowed.status_code == 200, allowed.text
+    by_manager = await client.get(f"{source['path']}/team-pack", headers=_as_user(BOB))
+    assert by_manager.status_code == 200, by_manager.text
+
+
+@pytest.mark.asyncio
+async def test_side_chats_and_slack_responders_cant_read_a_team(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    source = await _source(client, db_uri)
+    target = await _named_project(client, "Invoices")
+    as_lead = _lead_headers(db_uri, target)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    lead_id = target["main_session_id"]
+    side_chat = conversations.create_conversation(
+        project_id=target["id"],
+        side_chat_parent_id=lead_id,
+        labels={SIDE_CHAT_SOURCE_LABEL_KEY: lead_id},
+    ).id
+    responder = conversations.create_conversation(
+        project_id=target["id"],
+        labels={SLACK_RESPONDER_LABEL_KEY: f"{'b' * 32}:1790000001.000100"},
+    ).id
+    for caller, session, words in (
+        ("a side chat", side_chat, "side chat"),
+        ("a Slack responder", responder, "responder"),
+    ):
+        headers = _on_lead_runner(db_uri, target, session, as_lead)
+        refused = await client.get(f"{source['path']}/team-pack", headers=headers)
+        assert refused.status_code == 403 and words in refused.text, (caller, refused.text)
+
+
+@pytest.mark.asyncio
+async def test_with_the_lead_removed_only_the_router_persona_reads_a_team(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    source = await _source(client, db_uri)
+    target = await _named_project(client, "Invoices")
+    coordinator = (
+        await client.post(
+            f"{target['path']}/identities",
+            json={"name": "Coordinator", "instructions": "You route the board."},
+            headers=OWNER,
+        )
+    ).json()
+    session = _agent_session(db_uri, target["id"], coordinator["id"])
+    SqlAlchemyProjectStore(db_uri).set_identity_session(
+        target["id"],
+        coordinator["id"],
+        session,
+        user_id=ALICE,
+        expected_session_id=coordinator.get("active_session_id"),
+    )
+    as_lead = _lead_headers(db_uri, target)
+    as_coordinator = _on_lead_runner(db_uri, target, session, as_lead)
+    routed = await client.put(
+        f"{target['path']}/routing",
+        json={"router_identity_id": coordinator["id"], "lead_removed": True},
+        headers=OWNER,
+    )
+    assert routed.status_code == 200, routed.text
+    lead = await client.get(f"{source['path']}/team-pack", headers=as_lead)
+    assert lead.status_code == 403, lead.text
+    router = await client.get(f"{source['path']}/team-pack", headers=as_coordinator)
+    assert router.status_code == 200, router.text
+
+
+@pytest.mark.asyncio
+async def test_a_retired_role_is_never_in_a_team_pack(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    source = await _source(client, db_uri)
+    roles = (await client.get(f"{source['path']}/identities", headers=OWNER)).json()["data"]
+    reviewer = next(role for role in roles if role["name"] == "Reviewer")
+    retired = await client.post(
+        f"{source['path']}/identities/{reviewer['id']}/retire",
+        json={"reason": "Merged into the Backend Engineer."},
+        headers=OWNER,
+    )
+    assert retired.status_code == 200, retired.text
+    pack = (await client.get(f"{source['path']}/team-pack", headers=OWNER)).json()
+    assert [role["name"] for role in pack["roles"]] == ["Backend Engineer"]
+
+
+@pytest.mark.asyncio
+async def test_an_import_past_the_team_size_limit_is_refused(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    source = await _source(client, db_uri)
+    target = await _named_project(client, "Invoices")
+    for index in range(19):
+        made = await client.post(
+            f"{target['path']}/identities",
+            json={"name": f"Role {index}", "instructions": "You help."},
+            headers=OWNER,
+        )
+        assert made.status_code == 200, made.text
+    full = await client.post(
+        f"{target['path']}/setup/proposals/import",
+        json={"source_project_id": source["id"], "stages": False},
+        headers=OWNER,
+    )
+    assert full.status_code == 409, full.text
+
+
+@pytest.mark.asyncio
+async def test_an_explicit_role_list_skips_roles_the_team_has_and_never_notifies(
+    multi_user_app, multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch
+) -> None:
+    delivered: list[str] = []
+
+    async def deliver_to_session(app, project, session_id, *, stable_id, text):
+        delivered.append(session_id)
+        return True
+
+    monkeypatch.setattr(
+        multi_user_app.state.project_ticket_notifications, "deliver_to_session", deliver_to_session
+    )
+    client = multi_user_client
+    source = await _source(client, db_uri)
+    target = await _named_project(client, "Invoices")
+    await client.post(
+        f"{target['path']}/identities",
+        json={"name": "Reviewer", "instructions": "Already here."},
+        headers=OWNER,
+    )
+    imported = await client.post(
+        f"{target['path']}/setup/proposals/import",
+        json={"source_project_id": source["id"], "roles": ["Reviewer", "Backend Engineer"]},
+        headers=OWNER,
+    )
+    assert imported.status_code == 200, imported.text
+    assert imported.json()["skipped_roles"] == ["Reviewer"]
+    assert [role["name"] for role in imported.json()["roles"]] == ["Backend Engineer"]
+    applied = await client.post(
+        f"{target['path']}/setup/proposals/{imported.json()['id']}/apply", json={}, headers=OWNER
+    )
+    assert applied.status_code == 200, applied.text
+    # The owner made this proposal, so there is no proposing session to tell.
+    assert delivered == []
