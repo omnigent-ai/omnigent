@@ -72,7 +72,7 @@ import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
-import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
+import { FactoryReviewerStatus, hasReviewWorkflow } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
@@ -418,6 +418,7 @@ function FactoryProjectHome({
   const { stages } = settings.data.stages;
   const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
+  const reviewWorkflow = hasReviewWorkflow(settings.data.review_stage);
   // Ticket and composer navigation temporarily covers Files, preserving its folder URL.
   return (
     <div ref={splitRef} className="flex min-h-0 min-w-0 flex-1">
@@ -519,11 +520,11 @@ function FactoryProjectHome({
                   projectName={projectName}
                   access={teamAccess(owner, level)}
                   betaAvailable={settings.data.beta_available === true}
-                  reviewWorkflow={settings.data.review_stage != null}
+                  reviewWorkflow={reviewWorkflow}
                 />
               }
               reviewerStatus={
-                settings.data.review_stage != null ? (
+                reviewWorkflow ? (
                   <FactoryReviewerStatus
                     projectId={projectId}
                     owner={owner}

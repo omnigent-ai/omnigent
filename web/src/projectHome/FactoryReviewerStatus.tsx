@@ -10,11 +10,24 @@ import {
   type IdentityPage,
 } from "@/lib/factoryApi";
 import { cn } from "@/lib/utils";
-import { useTeamCache } from "./FactoryTeamDialog";
+import {
+  REVIEWER_HANDOFF_MISSING_MESSAGE,
+  reviewerAssignmentSupported,
+  reviewerEmptyStateText,
+  useTeamCache,
+} from "./FactoryTeamDialog";
 
 function configuredReviewerIds(page: IdentityPage): string[] {
   if (page.reviewer_identity_ids !== undefined) return page.reviewer_identity_ids;
   return page.reviewer_identity_id ? [page.reviewer_identity_id] : [];
+}
+
+export function hasReviewWorkflow(reviewStage: string | null | undefined): boolean {
+  return reviewStage !== null && reviewStage !== undefined;
+}
+
+function configuredReviewerText(identityIds: string[], names: string[]): string {
+  return `${identityIds.length === 1 ? "Reviewer" : "Reviewers"}: ${names.join(", ")}`;
 }
 
 /** The configured review authority, with an optional owner-only repair control. */
@@ -61,11 +74,7 @@ export function FactoryReviewerStatus({
     },
   });
   const page = identities.data;
-  const supported =
-    page !== undefined &&
-    (Array.isArray(page.reviewer_identity_ids) ||
-      page.reviewer_identity_id === null ||
-      typeof page.reviewer_identity_id === "string");
+  const supported = reviewerAssignmentSupported(page);
   const identityIds = page && supported ? configuredReviewerIds(page) : [];
   const names = identityIds.map(
     (id) => page?.data.find((identity) => identity.id === id)?.name ?? id,
@@ -111,14 +120,12 @@ export function FactoryReviewerStatus({
           }
         >
           {identityIds.length === 0
-            ? reviewWorkflow
-              ? "No reviewer set"
-              : "Project owner only"
-            : `${identityIds.length === 1 ? "Reviewer" : "Reviewers"}: ${names.join(", ")}`}
+            ? reviewerEmptyStateText(reviewWorkflow)
+            : configuredReviewerText(identityIds, names)}
         </span>
       </div>
       {reviewWorkflow && identityIds.length === 0 && (
-        <p className="text-muted-foreground">Automatic review handoffs need a configured role.</p>
+        <p className="text-muted-foreground">{REVIEWER_HANDOFF_MISSING_MESSAGE}</p>
       )}
       {reviewWorkflow && repair && owner && identityIds.length === 0 && available.length > 0 && (
         <label className="flex flex-col gap-1">

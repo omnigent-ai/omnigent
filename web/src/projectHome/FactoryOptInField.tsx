@@ -15,7 +15,7 @@ import {
   factoryRuntimeConfigIssue,
   type FactoryRuntimeConfigIssue,
 } from "@/lib/factoryRuntimeConfig";
-import { FactoryReviewerStatus } from "./FactoryReviewerStatus";
+import { FactoryReviewerStatus, hasReviewWorkflow } from "./FactoryReviewerStatus";
 
 const ENABLE_RUNTIME_GUIDANCE: Record<FactoryRuntimeConfigIssue["code"], string> = {
   host: "Choose and save a host in project settings before turning on Factory.",
@@ -159,7 +159,7 @@ function OwnerFactorySwitch({
           projectId={projectId}
           owner
           repair
-          reviewWorkflow={settings.data.review_stage != null}
+          reviewWorkflow={hasReviewWorkflow(settings.data.review_stage)}
           label="Reviewer setup"
         />
       )}
