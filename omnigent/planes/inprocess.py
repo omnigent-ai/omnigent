@@ -66,7 +66,9 @@ class InProcessTurnDelivery:
             return False
         if not factory_may_be_enabled(self._app.state.feature_flags):
             return False
-        conv = await asyncio.to_thread(self._inputs.conversations.get_conversation, session_id)
+        conv = await asyncio.to_thread(
+            self._inputs.conversations.get_conversation, session_id, label_keys=request.label_keys
+        )
         if conv is None or conv.project_id != request.project_id:
             return False
         factory = getattr(self._app.state, "factory", None)
@@ -84,6 +86,8 @@ class InProcessTurnDelivery:
             user_id=request.user_id,
             stable_id=request.stable_id,
             automatic=request.automatic,
+            label_keys=request.label_keys,
+            delivery_claim=request.delivery_claim,
         )
 
 

@@ -3995,7 +3995,8 @@ def _resume_turn_status_edge_for_latest_turn(
     :param turns: Raw Codex resume turn list.
     :param replay_from_turn_id: Persisted turn eligible for terminal idle backfill.
     :returns: Status edge when the latest turn has explicit lifecycle state and
-        belongs to the bridge's current thread; otherwise ``None``.
+        belongs to the bridge's current thread, or settles a recovery turn that
+        a later listed turn superseded; otherwise ``None``.
     """
     state = read_bridge_state(bridge_dir)
     if state is None or state.thread_id != thread_id:
@@ -4006,14 +4007,23 @@ def _resume_turn_status_edge_for_latest_turn(
         turn_id = _turn_id_from_payload(turn)
         if turn_id is None:
             return None
+        superseded_turn_id = None
         if state.active_turn_id is not None and state.active_turn_id != turn_id:
-            return None
+            # Codex runs turns in order, so a later listed turn proves the recovery turn ended.
+            if state.active_turn_id != replay_from_turn_id or not any(
+                isinstance(listed, dict) and _turn_id_from_payload(listed) == replay_from_turn_id
+                for listed in turns
+            ):
+                return None
+            superseded_turn_id = replay_from_turn_id
         status = _omnigent_status_from_resume_turn(turn)
         if status is None:
             return None
         # Fresh resume snapshots can report a just-started turn as terminal.
         # Only the matching recovery turn can settle through idle backfill.
-        if status == "idle" and turn_id != replay_from_turn_id:
+        if status == "idle" and superseded_turn_id is not None:
+            turn_id = superseded_turn_id
+        elif status == "idle" and turn_id != replay_from_turn_id:
             return None
         update_active_turn_id(bridge_dir, turn_id if status == "running" else None)
         # Parity with the live path — surface ``turn.error`` (if any) that
