@@ -684,6 +684,7 @@ describe("DiffReview toolbar", () => {
       "Filter changed files",
       "Show changes by language",
       "Show hidden matches",
+      "Viewed files",
       "Test files",
       "Wrap long lines",
       "Sort changed files",
@@ -1817,6 +1818,20 @@ describe("file headers", () => {
       "data-state",
       "on",
     );
+  });
+
+  it("offers Viewed files in ⌘K wherever files can be marked, without the filter commands", () => {
+    // A pull request's review marks files viewed but offers no generated or language rows.
+    render(<DiffReview {...review({ presentation: {} })} />);
+    const listed = () =>
+      codeView.items.filter((item) => item.id.startsWith("diff:")).map((item) => item.id);
+    const commands = () => toolbarCommandGroups()[0]!.commands;
+    expect(commands().map((command) => command.label)).not.toContain("Generated files");
+    clickViewed(SECOND);
+    expectSetting(commands(), "Viewed files", { current: "Show", choices: ["Show", "Hide"] });
+    act(() => void chooseSettingValue(settingIn(commands(), "Viewed files"), "Hide"));
+    expect(listed()).toEqual([`diff:${FIRST}`]);
+    expectSetting(commands(), "Viewed files", { current: "Hide" });
   });
 
   it("leaves a viewed file out of the toolbar's line counts, and counts it again once cleared", () => {

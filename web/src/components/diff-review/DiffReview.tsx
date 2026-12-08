@@ -2282,19 +2282,20 @@ export function DiffReview<A = undefined>({
         allCollapsed,
         canCollapse: expandablePaths.length > 0,
         toggleAllFiles,
+        // Wherever files can be marked, as the filter menu's Show viewed files row is.
+        ...(viewedMarksOffered && {
+          viewedFiles: {
+            shown: filters.showViewedFiles,
+            count: viewedPaths.size,
+            setShown: (value: boolean) => dispatchFilter({ type: "setShowViewedFiles", value }),
+          },
+        }),
         ...(filterCommands && {
           generatedFiles: {
             shown: filters.showGeneratedFiles,
             count: generatedCount,
             setShown: (value: boolean) => dispatchFilter({ type: "setShowGeneratedFiles", value }),
           },
-          ...(viewedMarksOffered && {
-            viewedFiles: {
-              shown: filters.showViewedFiles,
-              count: viewedPaths.size,
-              setShown: (value: boolean) => dispatchFilter({ type: "setShowViewedFiles", value }),
-            },
-          }),
           languages: {
             counts,
             selected: filters.selectedLanguages,
