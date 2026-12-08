@@ -10,6 +10,7 @@ import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
 import { MAX_LOOKUPS_PER_PAGE, type PageLookupBudget } from "./lookupQueue";
 import { sessionPullRequestTarget } from "./reference";
 import {
+  FOUND_FRESH_MS,
   keepsCachedReference,
   type ReferenceLookup,
   referenceQueryKey,
@@ -145,15 +146,20 @@ export const NO_KNOWN_SESSION_PULL_REQUESTS: KnownSessionPullRequests = {
 
 /**
  * The PRs a session already knows, as found answers for its chat's references: each linked PR
- * as the host last fetched it, and the selected PR as of the read that described it.
+ * as the host last fetched it, and the selected PR as of the read that described it. A read older
+ * than a found answer stays fresh at `now` says nothing, so the link looks the PR up instead.
  */
-export function sessionPullRequestSeeds(known: KnownSessionPullRequests): SessionPullRequestSeed[] {
+export function sessionPullRequestSeeds(
+  known: KnownSessionPullRequests,
+  now: number,
+): SessionPullRequestSeed[] {
   const seeds: SessionPullRequestSeed[] = [];
   const add = (
     url: string,
     pr: Omit<PullRequestSuggestion, "url" | "repository">,
     readAt: number,
   ) => {
+    if (now - readAt > FOUND_FRESH_MS) return;
     const target = sessionPullRequestTarget(url, known.linked) ?? parseCodeHostPullRequestUrl(url);
     if (!target) return;
     seeds.push({

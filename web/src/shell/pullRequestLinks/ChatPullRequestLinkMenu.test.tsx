@@ -198,7 +198,13 @@ beforeEach(() => {
   usePullRequestAttachStore.setState({ attempts: {}, lastAttached: null });
 });
 
-afterEach(cleanup);
+const originalClipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+
+afterEach(() => {
+  cleanup();
+  if (originalClipboard) Object.defineProperty(navigator, "clipboard", originalClipboard);
+  else Reflect.deleteProperty(navigator, "clipboard");
+});
 
 describe("a chat PR link's menu", () => {
   it.each([

@@ -40,7 +40,8 @@ export function keepsCachedReference(
   return incoming.kind === "failed" || cached.readAt >= incoming.readAt;
 }
 
-const FOUND_FRESH_MS = 5 * 60_000;
+/** How long a found answer stays fresh, after which the PR is read again. */
+export const FOUND_FRESH_MS = 5 * 60_000;
 const MISSING_FRESH_MS = 10 * 60_000;
 const FAILED_FRESH_MS = 30_000;
 

@@ -27,8 +27,8 @@ export interface KnownPullRequestDetails {
 }
 
 /**
- * A chat link's PR's title and branch, from what the session already has: its own PR info (the
- * selected PR's branch, any linked PR's title) and the link's card read, whichever says.
+ * A chat link's PR's title and branch, from what the session already has: the link's card read,
+ * which holds the newest of its lookup and the session's own reads, then the session's PR info.
  */
 export function knownPullRequestDetails(
   url: string,
@@ -41,7 +41,7 @@ export function knownPullRequestDetails(
   const linked = known.linked.find((pr) => pullRequestKey(pr.url) === key);
   const read = lookup?.kind === "found" ? lookup.pr.title : null;
   return {
-    title: selected?.title || read || linked?.title || null,
+    title: read || selected?.title || linked?.title || null,
     headRef: selected?.head_ref || null,
   };
 }

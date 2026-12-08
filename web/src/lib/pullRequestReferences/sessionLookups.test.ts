@@ -7,10 +7,16 @@ import {
   followSharedReferenceAnswers,
   MAX_ATTEMPTS_PER_REFERENCE,
   seedSessionReferences,
+  type KnownSessionPullRequests,
+  type SessionPullRequestSeed,
   sessionPullRequestSeeds,
   type SessionReferenceLookups,
 } from "./sessionLookups";
-import { type ReferenceLookup, referenceQueryKey } from "./useReferencedPullRequest";
+import {
+  FOUND_FRESH_MS,
+  type ReferenceLookup,
+  referenceQueryKey,
+} from "./useReferencedPullRequest";
 
 const FOUND: ReferenceLookup = {
   kind: "found",
@@ -151,6 +157,8 @@ describe("followSharedReferenceAnswers", () => {
 });
 
 describe("sessionPullRequestSeeds", () => {
+  /** A minute after the linked PR's fetch. */
+  const NOW = 1_760_000;
   const LINKED = "https://github.com/acme/app/pull/12";
   const association = (fields: Record<string, unknown> = {}) => ({
     url: LINKED,
@@ -167,7 +175,7 @@ describe("sessionPullRequestSeeds", () => {
 
   it("describes a linked PR as the host last fetched it, at that fetch's time", () => {
     expect(
-      sessionPullRequestSeeds({ linked: [association()], selected: null, selectedReadAt: 0 }),
+      sessionPullRequestSeeds({ linked: [association()], selected: null, selectedReadAt: 0 }, NOW),
     ).toEqual([
       {
         url: LINKED,
@@ -194,7 +202,10 @@ describe("sessionPullRequestSeeds", () => {
     ["no fetch", { state_checked_at: null }],
   ])("skips a linked PR with %s", (_name, fields) => {
     expect(
-      sessionPullRequestSeeds({ linked: [association(fields)], selected: null, selectedReadAt: 0 }),
+      sessionPullRequestSeeds(
+        { linked: [association(fields)], selected: null, selectedReadAt: 0 },
+        NOW,
+      ),
     ).toEqual([]);
   });
 
@@ -205,15 +216,30 @@ describe("sessionPullRequestSeeds", () => {
       title: "Split words",
       state: "MERGED",
       is_draft: false,
-    } as never;
-    expect(sessionPullRequestSeeds({ linked: [], selected, selectedReadAt: 5_000 })).toMatchObject([
+    } satisfies KnownSessionPullRequests["selected"];
+    expect(
+      sessionPullRequestSeeds({ linked: [], selected, selectedReadAt: 1_750_000 }, NOW),
+    ).toMatchObject([
       {
         url: "https://github.com/acme/app/pull/40",
-        found: { pr: { state: "MERGED" }, readAt: 5_000 },
+        found: { pr: { state: "MERGED" }, readAt: 1_750_000 },
       },
     ]);
     // An overview with no send time says nothing a later read couldn't be mistaken for.
-    expect(sessionPullRequestSeeds({ linked: [], selected, selectedReadAt: 0 })).toEqual([]);
+    expect(sessionPullRequestSeeds({ linked: [], selected, selectedReadAt: 0 }, NOW)).toEqual([]);
+  });
+
+  it("leaves a PR read longer ago than a found answer stays fresh to its link's lookup", () => {
+    const selected = {
+      url: "https://github.com/acme/app/pull/40",
+      number: 40,
+      title: "Split words",
+      state: "OPEN",
+      is_draft: false,
+    } satisfies KnownSessionPullRequests["selected"];
+    const known = { linked: [association()], selected, selectedReadAt: 1_700_000 };
+    expect(sessionPullRequestSeeds(known, 1_700_000 + FOUND_FRESH_MS)).toHaveLength(2);
+    expect(sessionPullRequestSeeds(known, 1_700_000 + FOUND_FRESH_MS + 1)).toEqual([]);
   });
 });
 
@@ -236,5 +262,53 @@ describe("seedSessionReferences", () => {
     ]);
     expect(lookups.record.insteadOfLookup(JSON.stringify(other), 0)).toEqual(FOUND);
     expect(queryClient.getQueryData(other)).toEqual(FOUND);
+  });
+
+  const seed = (readAt: number, state = "OPEN"): SessionPullRequestSeed => ({
+    url: "u",
+    found: {
+      kind: "found",
+      pr: {
+        url: "u",
+        number: 1,
+        title: "t",
+        state,
+        is_draft: false,
+        repository: "acme/app",
+        updated_at: null,
+      },
+      readAt,
+    },
+  });
+
+  it.each([
+    ["an older read", { ...FOUND, readAt: 500 } satisfies ReferenceLookup],
+    ["a failure", { kind: "failed", readAt: 9_000 } satisfies ReferenceLookup],
+  ])("replaces %s in the cache and the record", (_name, cached) => {
+    const queryClient = new QueryClient();
+    const lookups = createSessionReferenceLookups();
+    const key = referenceQueryKey("u", "s1");
+    queryClient.setQueryData(key, cached);
+    seedSessionReferences(queryClient, lookups.record, "s1", [seed(2_000, "MERGED")]);
+    expect(queryClient.getQueryData(key)).toEqual(seed(2_000, "MERGED").found);
+    expect(lookups.record.insteadOfLookup(JSON.stringify(key), 0)).toEqual(
+      seed(2_000, "MERGED").found,
+    );
+  });
+
+  it("keeps the newer of two seeds for one PR, in either order", () => {
+    for (const seeds of [
+      [seed(1_000), seed(2_000, "MERGED")],
+      [seed(2_000, "MERGED"), seed(1_000)],
+    ]) {
+      const queryClient = new QueryClient();
+      const lookups = createSessionReferenceLookups();
+      const key = referenceQueryKey("u", "s1");
+      seedSessionReferences(queryClient, lookups.record, "s1", seeds);
+      expect(queryClient.getQueryData(key)).toMatchObject({ readAt: 2_000 });
+      expect(lookups.record.insteadOfLookup(JSON.stringify(key), 0)).toMatchObject({
+        readAt: 2_000,
+      });
+    }
   });
 });

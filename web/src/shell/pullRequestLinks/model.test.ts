@@ -97,13 +97,22 @@ describe("knownPullRequestDetails", () => {
   const selected = { url: `${URL}/`, title: "Selected title", head_ref: "topic" } as never;
   const linked = { url: URL, title: "Linked title" } as never;
 
-  it("takes the selected PR's title and branch first, matching its URL however written", () => {
+  it("takes the card's read title over the session's, which it already holds if newer", () => {
     expect(
       knownPullRequestDetails(
         URL,
         { selected, linked: [linked], selectedReadAt: 1 },
         found("Read title"),
       ),
+    ).toEqual({
+      title: "Read title",
+      headRef: "topic",
+    });
+  });
+
+  it("takes the selected PR's title and branch before a linked PR's, matching its URL however written", () => {
+    expect(
+      knownPullRequestDetails(URL, { selected, linked: [linked], selectedReadAt: 1 }, undefined),
     ).toEqual({
       title: "Selected title",
       headRef: "topic",
