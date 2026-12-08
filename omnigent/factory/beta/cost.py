@@ -109,7 +109,7 @@ class CostBuffer:
     :param runtime: The runtime whose beta store and gates the flushes use.
     :param capacity: Most totals the buffer holds, counting those a running flush took.
     :param clock: Seconds since the epoch. A cost is dated when it's added.
-    :param start: Whether to start the flush timer now.
+    :param start: Whether accepted costs start the flush timer.
     """
 
     def __init__(
@@ -135,9 +135,8 @@ class CostBuffer:
         #: Totals that flushes left untouched because their documents couldn't be read.
         self.unreadable = 0
         self._last_log = float("-inf")
-        self._thread = threading.Thread(target=self._run, name="factory-cost", daemon=True)
-        if start:
-            self._thread.start()
+        self._automatic = start
+        self._thread: threading.Thread | None = None
 
     def add(self, event: "SessionCostDelta") -> None:
         """Add a priced turn's cost to its total. The caller has already passed the gate."""
@@ -172,14 +171,26 @@ class CostBuffer:
                 if not held:
                     self._held += 1
                 self._totals[total] = self._totals.get(total, 0) + micros
+                if (
+                    self._automatic
+                    and self._thread is None
+                    and self._workspace_enabled(total.workspace)
+                ):
+                    thread = threading.Thread(target=self._run, name="factory-cost", daemon=True)
+                    self._thread = thread
+                    try:
+                        thread.start()
+                    except Exception:
+                        self._thread = None
+                        raise
         if not accepted:
             self._drop(1)
 
     def flush(self) -> int:
         """Write every buffered total, and return how many were written.
 
-        Totals past the store's write rate go back into the buffer for the next flush,
-        except at shutdown. Any other total that isn't written is dropped and counted.
+        Totals deferred by the store's write rate or a closed workspace gate go back
+        into the buffer, except at shutdown. Other unwritten totals are dropped and counted.
         """
         with self._flush_lock:
             with self._lock:
@@ -249,17 +260,21 @@ class CostBuffer:
         runtime = self._runtime
         with workspace_scope(workspace):
             try:
-                # The first two checks run no query. The project's gate then asks the
+                # The deployment checks run no query. The project's gate then asks the
                 # project owner's flag, not the session owner's, so a shared member's
                 # costs count toward the project they worked in.
-                if not (
-                    runtime.may_be_enabled()
-                    and runtime.background_enabled()
-                    and runtime.beta_ready()
-                    and runtime.beta_open(project)
-                ):
+                if not self._workspace_enabled(workspace):
+                    return Additions(deferred=tuple(amounts))
+                if not runtime.beta_ready():
                     return None
-                return runtime.beta.add_to_totals(project, _KIND, amounts, field=_FIELD)
+                result = (
+                    runtime.beta.add_to_totals(project, _KIND, amounts, field=_FIELD)
+                    if runtime.beta_open(project)
+                    else None
+                )
+                if result is None and not self._workspace_enabled(workspace):
+                    return Additions(deferred=tuple(amounts))
+                return result
             except BetaStoreError as exc:
                 from omnigent.factory.beta import hooks
 
@@ -285,20 +300,49 @@ class CostBuffer:
             dropped = self.dropped
         _logger.warning("Dropped Factory cost amounts; this server has dropped %d", dropped)
 
+    def _workspace_enabled(self, workspace: int) -> bool:
+        """Read only the captured workspace's live deployment gates, failing closed."""
+        try:
+            with workspace_scope(workspace):
+                return self._runtime.may_be_enabled() and self._runtime.background_enabled()
+        except Exception:
+            _logger.warning("Couldn't read the Factory cost gate", exc_info=True)
+            return False
+
+    def _park_if_idle(self) -> bool:
+        with self._lock:
+            workspaces = {total.workspace for total in (*self._totals, *self._in_flight)}
+            if not self._closed and any(
+                self._workspace_enabled(workspace) for workspace in workspaces
+            ):
+                return False
+            # Clear ownership under the add lock so a concurrent accepted cost can restart it.
+            self._thread = None
+            return True
+
     def _run(self) -> None:
-        while not self._stop.wait(FLUSH_SECONDS):
-            try:
-                self.flush()
-            except Exception:
-                _logger.exception("A Factory cost flush failed")
+        thread = threading.current_thread()
+        try:
+            while not self._park_if_idle() and not self._stop.wait(FLUSH_SECONDS):
+                if self._park_if_idle():
+                    return
+                try:
+                    self.flush()
+                except Exception:
+                    _logger.exception("A Factory cost flush failed")
+        finally:
+            with self._lock:
+                if self._thread is thread:
+                    self._thread = None
 
     def close(self) -> None:
         """Stop the timer and write what's left. Costs added after this are dropped."""
         with self._lock:
             self._closed = True
+            thread = self._thread
         self._stop.set()
-        if self._thread.is_alive():
-            self._thread.join(timeout=CLOSE_WAIT_SECONDS)
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=CLOSE_WAIT_SECONDS)
         # Waits for a flush the timer may still be running, then writes the rest.
         self.flush()
 
