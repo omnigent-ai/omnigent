@@ -26,7 +26,6 @@ from omnigent.factory.beta import slack_link
 from omnigent.factory.beta.slack_manager import (
     ensure_manager,
     manager_configuration,
-    pause_unbound_manager,
 )
 from omnigent.factory.beta.store import WORKSPACE_SCOPE
 from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
@@ -134,15 +133,6 @@ def _binding(env: Any) -> Any:
     return env.beta.get_doc(env.project, slack_link.BINDING_KIND, env.binding)
 
 
-def _context(env: Any, source: str | None = None) -> str | None:
-    return session_messaging.forwarding_context(
-        env.factory,
-        env.tasks,
-        env.conversations.get_conversation(source or env.source),
-        env.router,
-    )
-
-
 def _beta_reads(statements: list[str]) -> list[str]:
     return [
         s for s in statements if s.lstrip().upper().startswith("SELECT") and "beta_factory_" in s
@@ -219,10 +209,6 @@ async def _create_task(
     response = await env.client.post("/v1/scheduled-tasks", json=body)
     assert response.status_code == 200, response.text
     return response.json()["id"]
-
-
-def _preflight(env: Any, task: Any) -> str | None:
-    return pause_unbound_manager(env.factory, env.tasks, task, (env.project, env.binding))
 
 
 async def _private(env: Any, session: str) -> None:
@@ -364,9 +350,9 @@ async def test_clients_cannot_change_manager_labels(manager: Any, value: str) ->
     )
 
 
-@pytest.mark.parametrize("scope", ["deployment", "project", "not-ready"])
+@pytest.mark.parametrize("scope", ["enabled", "deployment", "project", "not-ready"])
 async def test_real_flags_preserve_ordinary_routes_and_fire(manager: Any, scope: str) -> None:
-    """Rollback leaves ordinary automation unchanged and managers resumable without beta reads."""
+    """Ordinary senders must not acquire Factory query costs, even with every gate open."""
     env = manager
     state = env.app.state
     project = state.factory.project(env.project)
@@ -404,14 +390,28 @@ async def test_real_flags_preserve_ordinary_routes_and_fire(manager: Any, scope:
         assert not _beta_reads(sql) and not any("project_identities" in query for query in sql)
         if mode != "unrelated-task":
             assert sql == []
-        with recorded_statements(engines=[state.factory.beta._engine]) as route_sql:
+        headers = {**_bind_runner(env.db_uri, source), ORCHESTRATION_SOURCE_HEADER: source}
+        with recorded_statements(
+            engines=[get_or_create_engine(env.db_uri), state.factory.beta._engine]
+        ) as route_sql:
             response = await env.client.post(
                 "/v1/sessions/lead/events",
-                headers={**_bind_runner(env.db_uri, source), ORCHESTRATION_SOURCE_HEADER: source},
+                headers=headers,
                 json={"type": "session_message", "data": {"message": "Unsupported alias"}},
             )
         assert response.status_code == 400 and "Provide a valid session_id" in response.text
         assert not _beta_reads(route_sql)
+        # Project sessions keep their existing role-authorization read.
+        if mode != "project":
+            assert not any("project_identities" in query for query in route_sql)
+        task_reads = [
+            query
+            for query in route_sql
+            if query.lstrip().upper().startswith("SELECT") and "FROM scheduled_tasks" in query
+        ]
+        assert len(task_reads) == (1 if mode == "unrelated-task" else 0)
+    if scope == "enabled":
+        return
     for marked in (False, True):
         prompt = env.tasks.get(env.task_id).prompt if marked else "Ordinary scheduled work"
         with recorded_statements(engines=[state.factory.beta._engine]) as creation:
