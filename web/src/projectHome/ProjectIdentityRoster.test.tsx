@@ -9,7 +9,6 @@ import type * as ProjectsApi from "@/lib/projectsApi";
 import type { ProjectIdentity } from "@/lib/projectsApi";
 import type * as SessionsApi from "@/lib/sessionsApi";
 import { sendUserMessage } from "@/lib/sessionsApi";
-import { LEAD_SETUP_REQUEST } from "./askLead";
 import { ProjectIdentityRoster, VISIBLE_ROSTER_LIMIT } from "./ProjectIdentityRoster";
 
 const names = ["Reviewer", "Comms", "Merger", "Designer", "QA Lead", "Docs Writer"];
@@ -39,6 +38,7 @@ vi.mock("@/lib/projectsApi", async (importOriginal) => ({
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsApi>()),
   sendUserMessage: vi.fn(async () => ({ queued: false })),
+  getSessionSlim: vi.fn(async () => ({ id: "lead-session", harness: "claude-native" })),
 }));
 
 function LocationProbe() {
@@ -185,7 +185,7 @@ describe("ProjectIdentityRoster with only the Lead", () => {
     expect(card).toHaveTextContent("No teammates yet");
     fireEvent.click(within(card).getByRole("button", { name: "Set up the team" }));
     await waitFor(() =>
-      expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith("lead-session", LEAD_SETUP_REQUEST),
+      expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith("lead-session", "/project-setup"),
     );
     expect(await screen.findByText("/projects/p1/orchestrator?tickets=a")).toBeInTheDocument();
   });

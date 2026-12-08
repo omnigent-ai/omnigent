@@ -1,6 +1,6 @@
 ---
 name: project-setup
-description: As a project's Lead, set up or staff the project from what the person needs. Interview them in plain chat (goal, code and limits, kinds of work, stages, sign-offs, evidence), draft a roster, mandate, stages and description, confirm the whole plan in chat, and create it only after they say go. Use for "set up this project", a new or empty project, "hire a team for …", or any request for two or more roles at once.
+description: As a project's Lead, set up or staff the project from what the person needs. Interview them with your interactive question tool (goal, code and limits, kinds of work, stages, sign-offs, evidence), draft a roster, mandate, stages and description, confirm the whole plan, and create it only after they say go. Use for "set up this project", a new or empty project, "hire a team for …", or any request for two or more roles at once.
 ---
 
 # Set up the project
@@ -26,11 +26,16 @@ project's Lead, pass the request to the Lead with `sys_session_message` to
 
 ## Rules
 
-- **Plain chat only.** Never open a question card or other blocking prompt
-  (`AskUserQuestion`, `request_user_input` or similar). Ask in your reply and
-  yield your turn; the person answers in chat. Keep coordinating the board
-  between turns as usual.
-- **Nothing before go.** Until the person confirms the plan in chat, don't call
+- **Ask with question cards.** This skill is the one exception to the Lead's
+  rule against blocking prompts. Ask each interview round, and the final
+  "create this?" confirmation, with your harness's interactive question tool:
+  `AskUserQuestion` on Claude, `request_user_input` on Codex, or its equivalent.
+  The person answers on a card instead of reading a wall of text. Use it for
+  nothing else, and never for other ticket or board questions. You can't take
+  other messages while a card is open, which is fine during setup. If your
+  harness has no such tool, ask the same questions in plain chat and yield your
+  turn.
+- **Nothing before go.** Until the person confirms the plan, don't call
   `sys_project_identity_create`, `sys_project_mandate_propose`,
   `sys_ticket_stages_update` or `sys_project_update` for the description, and
   don't file setup tickets. Only the person you're setting up for can say go,
@@ -64,8 +69,14 @@ changes on top of what exists (keep, widen, add, park), not a fresh setup.
 
 ## 2. Interview
 
-Ask round 1 in one message, then round 2 in the next. Drop any question you can
-already answer, and fill each default from what you read in step 1.
+Ask round 1 as one question set, then round 2 as a second. Drop any question
+you can already answer, and fill each default from what you read in step 1.
+
+On a question card, each question gets a short header (for example "Goal") and
+two to four options. Make the first option your default, marked
+"(Recommended)", and add one or two concrete alternatives from what you read.
+The person can always type their own answer instead. Keep each option to one
+line. If you're in plain chat, put the default in brackets so "ok" takes it.
 
 **Round 1: what and where**
 
@@ -87,16 +98,25 @@ already answer, and fill each default from what you read in step 1.
 6. **Evidence:** "How should agents show their work: tests, screenshots, a demo
    video, a pull request?" [tests, plus screenshots for UI changes]
 
-Example round 1:
+Example round 1, as a question card (`AskUserQuestion`):
 
 ```
-Happy to set this up. Three quick questions; reply "ok" to take the defaults in brackets.
-1. Goal: what should this project deliver, and how will you know it's working?
-   [Ship the billing export; done when finance pulls it weekly without help]
-2. Code and limits: which repo and branch, and what must agents never touch?
-   [this folder's repo on main; no pushes to main]
-3. Kinds of work: what will the team mostly do in the next couple of weeks?
-   [backend API work and a small web page]
+questions:
+- header: Goal
+  question: What should this project deliver, and how will you know it's working?
+  options:
+  - Ship the billing export; done when finance pulls it monthly without help (Recommended)
+  - A prototype first; done when finance has tried it once
+- header: Code
+  question: Which repository and base branch, and what must agents never touch?
+  options:
+  - This folder's repo on main; no pushes to main; sample data only (Recommended)
+  - A new repo I'll name
+- header: Work
+  question: What will the team mostly do over the next couple of weeks?
+  options:
+  - Backend API and jobs, plus a small web page (Recommended)
+  - Backend only for now
 ```
 
 If an answer is unclear, ask one short follow-up rather than guessing. If they
@@ -167,9 +187,10 @@ OK"). Removing a stage that holds tickets needs a move to a surviving stage.
 **Description.** For people, not agents: *Mission*, *Scope*, *Out of scope*,
 *How we'll know it's working* and *Starting roster*.
 
-## 4. Confirm in chat
+## 4. Confirm the plan
 
-Send the plan in one message, in this order:
+Show the plan in chat first, because a card is too small for it. Send it in one
+message, in this order:
 
 1. A one-line summary of what you understood.
 2. A roster table with one row per role: name, what it owns, and what it
@@ -178,7 +199,9 @@ Send the plan in one message, in this order:
 4. The stages, as one line (Open → Design → Working → Review → Done).
 5. The first line of the description.
 6. Each persona in full under its role's name. They're short by design.
-7. The ask: "Reply **go** to create this, or tell me what to change. Nothing is
+7. The ask, as one question on a card: "Create this setup?", with the options
+   "Go: create it (Recommended)" and "Change something first". In plain chat,
+   ask: "Reply **go** to create this, or tell me what to change. Nothing is
    created until you say go."
 
 ```
@@ -202,8 +225,8 @@ Personas
 Reply **go** to create this, or tell me what to change.
 ```
 
-When they ask for changes, revise the plan and show only what changed, then ask
-for go again. A go that only removes items ("go, without the Reviewer") needs no
+When they choose "Change something first", ask what to change in chat. Revise
+the plan, show only what changed, and ask for go again on a new card. A go that only removes items ("go, without the Reviewer") needs no
 new confirmation. One that adds or rewrites text does.
 
 ## 5. Create it

@@ -35,7 +35,7 @@ import { Link, useNavigate } from "@/lib/routing";
 import { useProjectOrchestratorSession } from "./useProjectAgentSession";
 import { addTicketToSessionDraft } from "./projectTicketDraft";
 import { startSideChat } from "./startSideChat";
-import { LEAD_SETUP_REQUEST, LEAD_STARTERS, useAskLead } from "./askLead";
+import { leadStarters, useAskLead } from "./askLead";
 import { SetUpTeamButton } from "./TeamSetupPrompt";
 import { useProjectIdentities } from "./useProjectIdentities";
 
@@ -273,9 +273,6 @@ function TeamMemberChatIntro({
   );
 }
 
-/** Ways to start a Lead chat besides setting up the team, which the welcome card leads with. */
-const LEAD_OTHER_STARTERS = LEAD_STARTERS.filter((starter) => starter.text !== LEAD_SETUP_REQUEST);
-
 /**
  * What a new Lead chat shows until the person writes: the welcome card while the owner's
  * team is only the Lead, otherwise what the Lead does and a few ways to start.
@@ -283,10 +280,10 @@ const LEAD_OTHER_STARTERS = LEAD_STARTERS.filter((starter) => starter.text !== L
 function LeadChatIntro({ projectId, sessionId }: { projectId: string | null; sessionId: string }) {
   const setup = useAskLead(projectId);
   const identities = useProjectIdentities(projectId);
+  const { session } = useSession(sessionId);
   const onlyLead =
     identities.data !== undefined && identities.data.every((identity) => identity.builtin);
-  if (setup.available && setup.owner && onlyLead)
-    return <LeadWelcomeCard setup={setup} sessionId={sessionId} />;
+  if (setup.available && setup.owner && onlyLead) return <LeadWelcomeCard setup={setup} />;
   return (
     <div className="mx-auto flex max-w-md flex-col items-center gap-3 px-4 text-center">
       <p className="text-sm text-muted-foreground" data-testid="lead-chat-intro">
@@ -296,20 +293,14 @@ function LeadChatIntro({ projectId, sessionId }: { projectId: string | null; ses
       <StarterChips
         sessionId={sessionId}
         label="Ways to start with the Lead"
-        starters={LEAD_STARTERS}
+        starters={leadStarters(session?.harness)}
       />
     </div>
   );
 }
 
-/** The Lead chat's welcome for a project with no team yet: setup first, other starts after. */
-function LeadWelcomeCard({
-  setup,
-  sessionId,
-}: {
-  setup: ReturnType<typeof useAskLead>;
-  sessionId: string;
-}) {
+/** The Lead chat's welcome for a project with no team yet: one way to set it up. */
+function LeadWelcomeCard({ setup }: { setup: ReturnType<typeof useAskLead> }) {
   return (
     <section
       aria-label="Set up this project"
@@ -325,14 +316,7 @@ function LeadWelcomeCard({
           I'll ask a few questions, then show you the plan before hiring anyone.
         </p>
       </div>
-      <div className="flex flex-wrap items-start gap-2">
-        <SetUpTeamButton setup={setup} className="items-start" />
-        <StarterChips
-          sessionId={sessionId}
-          label="Other ways to start with the Lead"
-          starters={LEAD_OTHER_STARTERS}
-        />
-      </div>
+      <SetUpTeamButton setup={setup} className="items-start" />
     </section>
   );
 }

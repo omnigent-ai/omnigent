@@ -20,7 +20,6 @@ import {
 import { addTicketToSessionDraft } from "./projectTicketDraft";
 import { restoreReplyDraft } from "@/lib/replyDraft";
 import { ProjectOrchestrator } from "./ProjectOrchestrator";
-import { LEAD_SETUP_REQUEST } from "./askLead";
 
 const fixture = vi.hoisted(() => ({
   session: {} as Session,
@@ -167,15 +166,16 @@ describe("project Orchestrator navigation", () => {
     const card = await screen.findByTestId("lead-welcome-card");
     expect(card).toHaveTextContent("Set up this project's team");
     expect(card).toHaveTextContent("show you the plan before hiring anyone");
-    const others = within(card).getByRole("group", { name: "Other ways to start with the Lead" });
+    // One way in: no secondary chips on the card.
     expect(
-      within(others)
+      within(card)
         .getAllByRole("button")
         .map((button) => button.textContent),
-    ).toEqual(["Hire a team for…"]);
+    ).toEqual(["Set up the team"]);
     fireEvent.click(within(card).getByRole("button", { name: "Set up the team" }));
+    // The fixture's Lead runs on Codex, which invokes a skill with `$`.
     await waitFor(() =>
-      expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith("lead", LEAD_SETUP_REQUEST),
+      expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith("lead", "$project-setup"),
     );
   });
 
@@ -213,10 +213,13 @@ describe("project Orchestrator navigation", () => {
   it("offers ways to start an empty Lead chat, including setting up the project", async () => {
     await renderLeadIntro();
     const starters = await screen.findByRole("group", { name: "Ways to start with the Lead" });
+    expect(
+      within(starters)
+        .getAllByRole("button")
+        .map((button) => button.textContent),
+    ).toEqual(["Set up this project"]);
     fireEvent.click(within(starters).getByRole("button", { name: "Set up this project" }));
-    expect(getSessionDraft("lead")?.text).toBe(LEAD_SETUP_REQUEST);
-    fireEvent.click(within(starters).getByRole("button", { name: "Hire a team for…" }));
-    expect(getSessionDraft("lead")?.text).toBe("Hire a team for ");
+    await waitFor(() => expect(getSessionDraft("lead")?.text).toBe("$project-setup"));
   });
 
   it("uses the saved session and shared composer in a closable panel with a full-session link", async () => {

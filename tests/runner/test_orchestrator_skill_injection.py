@@ -199,11 +199,15 @@ def test_project_setup_skill_interviews_in_chat_and_creates_only_after_go():
     assert skill.startswith("---\nname: project-setup\ndescription: ")
     flat = _flat(skill)
     for required in (
-        # The Lead may not open blocking prompts, so the interview stays in chat.
-        "**Plain chat only.**",
-        "`AskUserQuestion`",
+        # The interview asks on question cards, falling back to plain chat.
+        "**Ask with question cards.**",
+        "`AskUserQuestion` on Claude, `request_user_input` on Codex",
+        "Use it for nothing else",
+        "You can't take other messages while a card is open",
+        "ask the same questions in plain chat",
         "At most two rounds of at most three questions",
-        "a default in brackets",
+        '"(Recommended)"',
+        '"Create this setup?"',
         # Nothing is created until the person confirms the whole plan.
         "**Nothing before go.**",
         "`sys_project_identity_create`",
@@ -230,3 +234,18 @@ def test_project_setup_skill_interviews_in_chat_and_creates_only_after_go():
         "**Evidence:**",
     ):
         assert question in flat, question
+
+
+def test_the_lead_may_ask_on_cards_only_during_project_setup():
+    from omnigent.runner.project_orchestrator import PROJECT_ORCHESTRATOR_INSTRUCTION
+
+    source = Path(omnigent.__file__).resolve().parent / "resources" / "skills"
+    orchestrator = _flat((source / "orchestrator" / "SKILL.md").read_text())
+    instruction = _flat(PROJECT_ORCHESTRATOR_INSTRUCTION)
+    # The ban stands, with one named exception.
+    assert "NEVER initiate a human elicitation in this session" in instruction
+    assert "One narrow exception: while running the project-setup skill" in instruction
+    assert "nothing else lifts this ban" in instruction
+    assert "**NEVER initiate a human elicitation in this session.**" in orchestrator
+    assert "The one exception is the **project-setup** skill" in orchestrator
+    assert "Nothing else lifts this rule." in orchestrator

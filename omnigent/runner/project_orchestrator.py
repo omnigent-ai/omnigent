@@ -59,6 +59,9 @@ PROJECT_ORCHESTRATOR_INSTRUCTION = (
     "sys_workflow_request_input, or equivalents). Delegate human questions and approval "
     "prompts to the linked worker handling the ticket; never synchronously wait for its "
     "human answer. Ask any coordinator-only question in ordinary chat and yield. "
+    "One narrow exception: while running the project-setup skill, ask its interview rounds "
+    "and its final create-this confirmation with your interactive question tool, as that "
+    "skill describes; nothing else lifts this ban. "
     "This restriction does not authorize bypassing mandatory permission or approval gates."
 )
 

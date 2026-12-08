@@ -5,7 +5,6 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ProjectIdentity } from "@/lib/projectsApi";
 import type * as SessionsApi from "@/lib/sessionsApi";
 import { sendUserMessage } from "@/lib/sessionsApi";
-import { LEAD_SETUP_REQUEST } from "./askLead";
 import { NewProjectWelcome } from "./ProjectTicketBoard";
 
 const state = vi.hoisted(() => ({
@@ -21,6 +20,7 @@ vi.mock("./useProjectIdentities", () => ({
 vi.mock("@/lib/sessionsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionsApi>()),
   sendUserMessage: vi.fn(async () => ({ queued: false })),
+  getSessionSlim: vi.fn(async () => ({ id: "lead-session", harness: "claude-native" })),
 }));
 vi.mock("@/components/TidePool", () => ({ TidePoolScene: () => null }));
 
@@ -57,7 +57,7 @@ describe("a new project's welcome", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Set up the team" }));
     await waitFor(() =>
-      expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith("lead-session", LEAD_SETUP_REQUEST),
+      expect(sendUserMessage).toHaveBeenCalledExactlyOnceWith("lead-session", "/project-setup"),
     );
     expect(screen.getByTestId("location")).toHaveTextContent("/projects/p1/orchestrator");
   });
