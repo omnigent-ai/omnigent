@@ -1,6 +1,8 @@
 // Typed client for Factory board routes. Callers must pass the server feature and project gates.
 
 import { authenticatedFetch } from "./identity";
+import { getApiBasePath } from "./basePath";
+import { getOmnigentServerIdentity } from "./host";
 import { formatSessionCostUsd } from "./formatCost";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
@@ -66,11 +68,14 @@ export interface FactorySettings {
   /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
   review_stage?: string | null;
   permission_level: number;
-  work_rules?: FactoryWorkRules;
+  work_rules?: FactoryWorkRules | null;
+  /** Invalid stored configuration; omitted by older servers and when rules are valid. */
+  work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
   board_readers?: string[];
   /** Whether this server filters tickets by owner; older servers omit it. */
   ticket_filters?: boolean;
+  ticket_action_filters?: { needs: string[]; unknown_counts: boolean };
   /**
    * The groups this server's database compares exactly: Owner only once owner ids do.
    * Older servers omit it.
@@ -169,6 +174,8 @@ export interface FactoryKpiValues {
   partial: boolean;
   skipped: number;
   skipped_by_source: Record<string, number>;
+  /** On a role's read, how its values are attributed; null or absent for the project's. */
+  role_scope?: string | null;
 }
 
 export interface FactoryMergedPr {
@@ -371,6 +378,9 @@ export type TicketPullRequestRead =
       reason: "unsupported_host" | "inaccessible" | "rate_limited" | "timeout" | "provider_error";
     };
 
+/** Read markers retained independently of disposable ticket pages, indexed by source cursor. */
+export type TicketReadPages = Record<string, TicketReadState[]>;
+
 export interface TicketReadState {
   ticket_id: string;
   last_position: number;
@@ -378,10 +388,33 @@ export interface TicketReadState {
   unread: boolean;
 }
 
-export interface StageCount {
-  id: string;
-  count: number;
+export interface TicketCount {
+  count: number | null;
   more: boolean;
+  complete?: boolean;
+}
+
+export interface StageCount extends TicketCount {
+  id: string;
+}
+
+export interface TicketActions {
+  needs?: "you" | "input";
+  owner?: string;
+}
+
+function actionParams(actions: TicketActions) {
+  return { needs: actions.needs, ...(actions.owner !== undefined ? { owner: actions.owner } : {}) };
+}
+
+/** Unknown cells make an aggregate unknown; capped cells keep their continuation mark. */
+export function sumTicketCounts(counts: readonly TicketCount[]): TicketCount {
+  return {
+    count: counts.some((cell) => cell.count === null)
+      ? null
+      : counts.reduce((sum, cell) => sum + (cell.count ?? 0), 0),
+    more: counts.some((cell) => cell.more),
+  };
 }
 
 /** One lane of a grouping: the tickets holding `value` exactly, or, if `no_value`, none. */
@@ -442,16 +475,42 @@ export const factoryKeys = {
     ["factory", projectId, "ticket-spend", ticketId, days] as const,
   telemetry: (projectId: string, days: number) =>
     ["factory", projectId, "telemetry", days] as const,
-  kpiValues: (projectId: string, days: number) =>
-    ["factory", projectId, "kpi-values", days] as const,
+  /** A project's values, or one role's when *identityId* names it. */
+  kpiValues: (projectId: string, days: number, identityId?: string) =>
+    identityId === undefined
+      ? (["factory", projectId, "kpi-values", days] as const)
+      : (["factory", projectId, "kpi-values", days, identityId] as const),
   kpiValuesAll: (projectId: string) => ["factory", projectId, "kpi-values"] as const,
   kpiValuesRefusal: (projectId: string) => ["factory", projectId, "kpi-values-refusal"] as const,
   mergedPrs: (projectId: string) => ["factory", projectId, "merged-prs"] as const,
   prMetricsRefusal: (projectId: string) => ["factory", projectId, "pr-metrics-refusal"] as const,
   lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
   kpis: (projectId: string) => ["factory", projectId, "kpis"] as const,
+  mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
   kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
+  boardView: (projectId: string, viewer: string | null, actions: TicketActions) =>
+    [
+      "factory",
+      projectId,
+      "board",
+      "view",
+      getOmnigentServerIdentity(),
+      getApiBasePath(),
+      viewer,
+      actions.needs ?? null,
+      actions.owner ?? null,
+    ] as const,
+  boardReadState: (projectId: string, viewer: string | null) =>
+    [
+      "factory",
+      projectId,
+      "board",
+      "read-state",
+      getOmnigentServerIdentity(),
+      getApiBasePath(),
+      viewer,
+    ] as const,
   slackLinks: (projectId: string) => ["factory", projectId, "slack-links"] as const,
   ticket: (projectId: string, ticketId: string) =>
     ["factory", projectId, "ticket", ticketId] as const,
@@ -614,12 +673,17 @@ export function getFactoryTelemetry(projectId: string, days: number): Promise<Fa
   return request(projectPath(projectId, `/telemetry${query({ days })}`));
 }
 
+/** A project's KPI values, or one role's own when *identityId* names it. */
 export function getFactoryKpiValues(
   projectId: string,
   days: number,
   signal?: AbortSignal,
+  identityId?: string,
 ): Promise<FactoryKpiValues> {
-  return request(projectPath(projectId, `/kpis/values${query({ days })}`), { signal });
+  return request(
+    projectPath(projectId, `/kpis/values${query({ days, identity_id: identityId })}`),
+    { signal },
+  );
 }
 
 export function listFactoryMergedPrs(
@@ -722,8 +786,25 @@ export function unlinkSlackChannel(
   });
 }
 
-export function getTicketSummary(projectId: string): Promise<{ stages: StageCount[] }> {
-  return request(projectPath(projectId, "/tickets/summary"));
+export function getTicketSummary(
+  projectId: string,
+): Promise<{ stages: (StageCount & { count: number })[] }>;
+export function getTicketSummary(
+  projectId: string,
+  actions: TicketActions,
+  q?: string,
+  signal?: AbortSignal,
+): Promise<{ stages: StageCount[] }>;
+export function getTicketSummary(
+  projectId: string,
+  actions: TicketActions = {},
+  q?: string,
+  signal?: AbortSignal,
+): Promise<{ stages: StageCount[] }> {
+  return request(
+    projectPath(projectId, `/tickets/summary${query({ ...actionParams(actions), q })}`),
+    { signal },
+  );
 }
 
 /** Replace the project's stages, moving removed stages' tickets (Editor). */
@@ -750,9 +831,15 @@ export function listTickets(
   projectId: string,
   stageId: string,
   after: string | null,
+  actions: TicketActions = {},
+  signal?: AbortSignal,
 ): Promise<Page<Ticket>> {
   return ticketPage(
-    projectPath(projectId, `/tickets${query({ stage_id: stageId, after, limit: PAGE })}`),
+    projectPath(
+      projectId,
+      `/tickets${query({ stage_id: stageId, after, limit: PAGE, ...actionParams(actions) })}`,
+    ),
+    signal,
   );
 }
 
@@ -769,8 +856,19 @@ export function listCellTickets(
   filter: TicketFilter,
   after: string | null,
   signal?: AbortSignal,
+  actions: TicketActions = {},
 ): Promise<Page<Ticket>> {
-  const params = { stage_id: stageId, [filter.group]: filter.value, after, limit: CELL_PAGE };
+  // An Owner lane and Yours intersect only when their exact owner ids match.
+  if (actions.owner !== undefined && filter.value !== actions.owner) {
+    return Promise.resolve({ data: [], next_cursor: null });
+  }
+  const params = {
+    stage_id: stageId,
+    [filter.group]: filter.value,
+    after,
+    limit: CELL_PAGE,
+    ...actionParams(actions),
+  };
   return ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal);
 }
 
@@ -793,14 +891,18 @@ export function getTicketCounts(
   group: TicketGroup,
   values: readonly string[],
   signal?: AbortSignal,
+  actions: TicketActions = {},
 ): Promise<TicketGroupCounts> {
-  const path = projectPath(projectId, `/tickets/counts${query({ group, value: values })}`);
+  const path = projectPath(
+    projectId,
+    `/tickets/counts${query({ group, value: values, ...actionParams(actions) })}`,
+  );
   return request(path, { signal });
 }
 
 /** A capped count as shown: "100+" past the cap. */
-export function formatTicketCount(count: { count: number; more: boolean }): string {
-  return `${count.count}${count.more ? "+" : ""}`;
+export function formatTicketCount(count: TicketCount): string {
+  return count.count === null ? "Count unavailable" : `${count.count}${count.more ? "+" : ""}`;
 }
 
 /** Which of the same page of a stage's tickets have activity the caller hasn't read. */
@@ -820,8 +922,12 @@ export function searchTickets(
   q: string,
   after: string | null,
   signal?: AbortSignal,
+  actions: TicketActions = {},
 ): Promise<Page<TicketSearchResult>> {
-  return request(projectPath(projectId, `/tickets/search${query({ q, after })}`), { signal });
+  return request(
+    projectPath(projectId, `/tickets/search${query({ q, after, ...actionParams(actions) })}`),
+    { signal },
+  );
 }
 
 export function getTicket(projectId: string, ticketId: string): Promise<Ticket> {
@@ -1024,6 +1130,44 @@ const IDENTITY_PAGE = 100;
 /** Change the project's mandate (Manager or owner, in person). */
 export function updateMandate(projectId: string, mandate: string): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { mandate });
+}
+
+/** An agent's suggested replacement for the whole mandate, waiting for a person (beta). */
+export interface MandateProposal {
+  id: string;
+  text: string;
+  source_session_id: string | null;
+  updated_at: number;
+}
+
+/** A project's pending mandate proposals; the server keeps at most 50 per project. */
+export function listMandateProposals(
+  projectId: string,
+): Promise<{ items: MandateProposal[]; next_cursor: string | null }> {
+  return request(projectPath(projectId, "/factory/mandate-proposals"));
+}
+
+function mandateProposalPath(projectId: string, proposalId: string, action: string): string {
+  return projectPath(
+    projectId,
+    `/factory/mandate-proposals/${encodeURIComponent(proposalId)}/${action}`,
+  );
+}
+
+/** Make a proposal the mandate (Manager or owner, in person). */
+export function acceptMandateProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ accepted: boolean }> {
+  return request(mandateProposalPath(projectId, proposalId, "accept"), { method: "POST" });
+}
+
+/** Drop a proposal, leaving the mandate as it is (Manager or owner, in person). */
+export function dismissMandateProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ dismissed: boolean }> {
+  return request(mandateProposalPath(projectId, proposalId, "dismiss"), { method: "POST" });
 }
 
 /** Turn Factory on or off for the project: the owner only, in person. */

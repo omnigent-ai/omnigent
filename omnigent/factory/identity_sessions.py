@@ -22,11 +22,12 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.entities import Agent, Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryAccess, FactoryCaller, factory_for
-from omnigent.factory.agent_rules import require_agent_keeps_approval
+from omnigent.factory.agent_rules import require_agent_keeps_approval, usable_by_identities
 from omnigent.factory.identity_store import ProjectIdentity, api_identity_id
 from omnigent.factory.module import gate
 from omnigent.factory.runtime import FactoryRuntime, IdentityStart
 from omnigent.factory.session_overlay import identity_start_key, with_project_defaults
+from omnigent.native.native_coding_agents import NATIVE_CODING_AGENTS
 from omnigent.planes.api import (
     RoleSessionAuthority,
     RoleSessionReply,
@@ -34,6 +35,7 @@ from omnigent.planes.api import (
     RoleSessions,
 )
 from omnigent.planes.http_client import HttpRoleSessions, _record_kept_role_session
+from omnigent.server.auth import RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
 )
@@ -158,6 +160,18 @@ async def _adopt_role_session(
     return await _ready_role_session(factory, project_id, identity_id, started)
 
 
+def default_project_agent(request: Request, factory: FactoryRuntime) -> Agent | None:
+    """Choose the first registered native agent allowed by the server."""
+    suppressed = getattr(request.app.state, "suppressed_agent_names", ())
+    for native in NATIVE_CODING_AGENTS:
+        if native.agent_name in suppressed:
+            continue
+        agent = factory.agent_store.get_by_name(native.agent_name) if factory.agent_store else None
+        if agent is not None and agent.operator_authored:
+            return agent
+    return None
+
+
 async def start_identity_session(
     request: Request, factory: FactoryRuntime, caller: FactoryCaller, identity_id: str
 ) -> dict[str, Any]:
@@ -171,8 +185,9 @@ async def start_identity_session(
         ``NOT_FOUND`` without the identity; ``INVALID_INPUT`` for a retired identity
         or settings the session can't start with.
     """
-    # Only the project's user and their own agents: a Manager's agents act as that Manager.
-    if caller.project.user_id != caller.user_id:
+    # Only the project's user and their own agents: a Manager's agents act as that Manager,
+    # and a capped session works for someone else.
+    if not caller.is_owner:
         raise OmnigentError(
             "Only the project owner can start an identity's session", code=ErrorCode.FORBIDDEN
         )
@@ -203,6 +218,55 @@ async def start_identity_session(
 
     snapshot = await asyncio.to_thread(check_existing_start)
 
+    def settings_for(identity: ProjectIdentity) -> tuple[IdentityStart, Agent | None]:
+        start, agent = factory.identity_session_settings(
+            project,
+            identity.id,
+            explicit={"project_id", "project_identity_id", "title"},
+            source_session_id=caller.source_session_id,
+            identity=identity,
+            check_live=False,
+        )
+        fields = dict(start.fields)
+        configured = fields.get("agent_id") or project.config.get("agent_id")
+        if not configured:
+            if identity.agent_id is not None:
+                raise OmnigentError(
+                    f"Choose an agent for the {identity.name}",
+                    code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+                )
+            saved_host = identity.session_overrides.get("host_id") or project.config.get("host_id")
+            sandbox = saved_host == "__sandbox__" or project.config.get("host_type") == "managed"
+            hosts = request.app.state.host_store
+            if saved_host and not sandbox and hosts is not None:
+                from omnigent.server.routes._host_launch import resolve_host_owner
+
+                resolve_host_owner(user_id=caller.user_id, host_id=saved_host, host_store=hosts)
+            online = (
+                hosts.is_online(saved_host)
+                if hosts is not None and saved_host and not sandbox
+                else hosts.owner_may_have_online_host(project.user_id or RESERVED_USER_LOCAL)
+                if hosts is not None and not sandbox
+                else False
+            )
+            if not online and not sandbox:
+                raise OmnigentError(
+                    f"Connect a host to start the {identity.name}",
+                    code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+                )
+            agent = default_project_agent(request, factory)
+            if agent is None:
+                raise OmnigentError(
+                    f"Choose an agent for the {identity.name}",
+                    code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+                )
+            if not usable_by_identities(agent, project):
+                raise OmnigentError(
+                    "Choose an agent for this role", code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED
+                )
+            fields["agent_id"] = agent.id
+        return IdentityStart(start.identity_id, fields, start.active_session_id), agent
+
     def resolve_settings() -> tuple[IdentityStart, Agent | None] | None:
         existing = (
             factory._sessions.get_conversation(snapshot.active_session_id)
@@ -217,14 +281,7 @@ async def start_identity_session(
             and existing.labels.get(PROJECT_IDENTITY_LABEL_KEY) == snapshot.id
         ):
             return None
-        settings = factory.identity_session_settings(
-            project,
-            snapshot.id,
-            explicit={"project_id", "project_identity_id", "title"},
-            source_session_id=caller.source_session_id,
-            identity=snapshot,
-            check_live=False,
-        )
+        settings = settings_for(snapshot)
         if settings[1] is not None:
             require_agent_keeps_approval(factory, settings[1], snapshot.name)
         return settings
@@ -263,14 +320,7 @@ async def start_identity_session(
             current = factory._project_store.get(project.id, user_id=project.user_id)
             if current is None or current.config != project.config:
                 raise OmnigentError("The project settings changed; retry", code=ErrorCode.CONFLICT)
-        _, agent = factory.identity_session_settings(
-            project,
-            identity.id,
-            explicit={"project_id", "project_identity_id", "title"},
-            source_session_id=caller.source_session_id,
-            identity=identity,
-            check_live=False,
-        )
+        _, agent = settings_for(identity)
         if (
             validated is None
             or identity.agent_id != snapshot.agent_id
@@ -283,7 +333,10 @@ async def start_identity_session(
             if field not in fields and field in project.config:
                 fields[field] = project.config[field]
         if not fields.get("agent_id"):
-            raise OmnigentError("agent_id is required", code=ErrorCode.INVALID_INPUT)
+            raise OmnigentError(
+                f"Connect a host to start the {identity.name}",
+                code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+            )
         from omnigent.factory.role_launch import require_role_launch_flags
 
         require_role_launch_flags(project.config.get("terminal_launch_args"))

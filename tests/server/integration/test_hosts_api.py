@@ -21,6 +21,8 @@ from omnigent.host.frames import (
     CAP_LONG_SESSION_MESSAGES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     WORKSPACE_MISSING_ERROR_CODE,
+    HostDiskStatusFrame,
+    HostDiskVolume,
     HostHelloFrame,
     HostLaunchRunnerResultFrame,
     HostProbeAccountsFrame,
@@ -606,7 +608,7 @@ async def test_list_and_get_host_report_online_from_other_replica(
     """
     app, registry_b, _hs, _cs = host_api_app
     # Replica B owns the WebSocket connection.
-    _comm = await _connect_host(app, registry_b)
+    comm = await _connect_host(app, registry_b)
 
     # Replica A: fresh app, fresh registry, same DB. It never sees
     # the host's WebSocket — only the persisted row.
@@ -642,6 +644,37 @@ async def test_list_and_get_host_report_online_from_other_replica(
         "GET /v1/hosts/{id} reported offline for a host connected to "
         "replica B — same bug as list_hosts."
     )
+
+    # A list can land on A; the edge routes host-scoped detail reads to B.
+    # This guards warnings disappearing when the list replica has no disk report.
+    try:
+        async with (
+            AsyncClient(transport=ASGITransport(app=app_a), base_url="http://test") as any_replica,
+            AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as host_routed,
+        ):
+            for free_gib, level in [(1, "critical"), (30, "normal")]:
+                await comm.send_input(
+                    {
+                        "type": "websocket.receive",
+                        "text": encode_host_frame(
+                            HostDiskStatusFrame(
+                                [HostDiskVolume("/work", free_gib * 1024**3, 100 * 1024**3)]
+                            )
+                        ),
+                    }
+                )
+                async with asyncio.timeout(budget(5)):
+                    while True:
+                        detail = (await host_routed.get(f"/v1/hosts/{_HOST_ID}")).json()
+                        if detail["disk_status"] and detail["disk_status"]["level"] == level:
+                            break
+                        await asyncio.sleep(0.01)
+                assert detail["disk_status"]["volumes"][0]["level"] == level
+                listed = (await any_replica.get("/v1/hosts")).json()["hosts"][0]
+                assert listed["disk_status"] is None
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=5)
 
 
 async def test_list_hosts_reports_offline_after_disconnect(
@@ -1729,3 +1762,58 @@ async def test_runner_exited_invokes_callback_with_runner_and_error(
     assert received == [(_HOST_ID, "runner_x", "exited with code 1")]
     # The callback owns the event; the tunnel must not log a session-less duplicate.
     assert not [r for r in caplog.records if getattr(r, "event_name", None) == "runner_exited"]
+
+
+async def test_disk_warning_clears_after_host_reports_recovery(
+    host_api_app: tuple[FastAPI, HostRegistry, HostStore, SqlAlchemyConversationStore],
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    # A real tunnel-to-REST journey guards stale warnings and old-host compatibility.
+    import shutil
+
+    from omnigent.host.disk_status import read_disk_volumes
+    from omnigent.host.frames import HostDiskStatusFrame
+
+    app, registry, _hs, _cs = host_api_app
+    comm = await _connect_host(app, registry)
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            assert (await client.get(f"/v1/hosts/{_HOST_ID}")).json()["disk_status"] is None
+            assert (await client.get("/v1/hosts")).json()["hosts"][0]["disk_status"] is None
+            before = time.time()
+            for free_gib, level in [(5, "low"), (1, "critical"), (30, "normal")]:
+                usage = shutil._ntuple_diskusage(
+                    100 * 1024**3, (100 - free_gib) * 1024**3, free_gib * 1024**3
+                )
+                monkeypatch.setattr(shutil, "disk_usage", lambda _path, usage=usage: usage)
+                await comm.send_input(
+                    {
+                        "type": "websocket.receive",
+                        "text": encode_host_frame(
+                            HostDiskStatusFrame(read_disk_volumes([tmp_path]))
+                        ),
+                    }
+                )
+                async with asyncio.timeout(5):
+                    while True:
+                        view = (await client.get(f"/v1/hosts/{_HOST_ID}")).json()
+                        if (
+                            view["disk_status"] is not None
+                            and view["disk_status"]["level"] == level
+                        ):
+                            break
+                        await asyncio.sleep(0.01)
+                status = view["disk_status"]
+                assert before <= status["checked_at"] <= time.time()
+                assert len(status["volumes"]) == 1
+                assert status["volumes"][0] == {
+                    "path": read_disk_volumes([tmp_path])[0].path,
+                    "free_bytes": free_gib * 1024**3,
+                    "total_bytes": 100 * 1024**3,
+                    "level": level,
+                }
+                assert (await client.get("/v1/hosts")).json()["hosts"][0]["disk_status"] == status
+    finally:
+        await comm.send_input({"type": "websocket.disconnect", "code": 1000})
+        await comm.wait(timeout=5)

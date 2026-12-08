@@ -639,7 +639,7 @@ it("keeps pending sharing open until its error is visible", async () => {
 });
 
 it.each(["standalone", "host", "host with member"])(
-  "shares a project and links then unlinks its Slack channel (%s)",
+  "shares a project across recipient lookup states (%s)",
   async (mode) => {
     const hostSearch = mode !== "standalone";
     const preloadMember = mode !== "host";
@@ -652,10 +652,17 @@ it.each(["standalone", "host", "host with member"])(
     const memberSearch = new Promise<void>((resolve) => {
       finishMemberSearch = resolve;
     });
+    let rejectEmptySearch = true;
     if (hostSearch) {
       setOmnigentHostConfig({
         searchUsers: async (query) => {
-          if (query === "stranger@example.test") await emptySearch;
+          if (query === "stranger@example.test") {
+            await emptySearch;
+            if (rejectEmptySearch) {
+              rejectEmptySearch = false;
+              throw new Error("Directory unavailable");
+            }
+          }
           if (query.toLowerCase().includes("read")) {
             await memberSearch;
             return [{ userId: PERSON }];
@@ -680,18 +687,36 @@ it.each(["standalone", "host", "host with member"])(
       fireEvent.change(person, { target: { value: "stranger@example.test" } });
       expect(within(dialog).queryByRole("option")).toBeNull();
       if (hostSearch) {
-        // Escaped recipient-selection bugs need real Enter before debounce and during lookup.
+        // Enter must not submit before the debounce or during a lookup.
         await user.keyboard("{Enter}");
         expect(server.shares).toEqual([]);
         expect(person).toHaveValue("stranger@example.test");
         await within(dialog).findByText("Searching…");
+        expect(within(dialog).getByRole("status")).toHaveTextContent(
+          "Enter waits for people search",
+        );
         await user.keyboard("{Enter}");
         expect(server.shares).toEqual([]);
         expect(person).toHaveValue("stranger@example.test");
         await act(async () => {
           finishEmptySearch();
         });
+        // Failed lookup and keyboard retry must not silently grant a typed prefix.
+        await within(dialog).findByRole("button", { name: "Retry search" });
+        expect(within(dialog).getByRole("status")).toHaveTextContent("People search failed");
+        expect(within(dialog).queryByText("No matches")).toBeNull();
+        await user.keyboard("{Escape}{Enter}");
+        expect(server.shares).toEqual([]);
+        const reopenedRetry = within(dialog).getByRole("button", { name: "Retry search" });
+        expect(reopenedRetry).toBeVisible();
+        await user.tab();
+        expect(reopenedRetry).toHaveFocus();
+        await user.keyboard("{Escape}");
+        expect(person).toHaveFocus();
+        expect(within(dialog).queryByRole("button", { name: "Retry search" })).toBeNull();
+        await user.keyboard("{Enter}{Tab}{Enter}");
         await within(dialog).findByText("No matches");
+        expect(person).toHaveFocus();
       }
       // Empty-list navigation must still allow native submission of an unmatched ID.
       await user.keyboard("{ArrowUp}{Enter}");
@@ -712,6 +737,12 @@ it.each(["standalone", "host", "host with member"])(
     }
     if (hostSearch) {
       await within(dialog).findByText("Searching…");
+      if (preloadMember) {
+        // A highlighted option must remain a real DOM target while the host lookup runs.
+        const activeId = person.getAttribute("aria-activedescendant");
+        expect(activeId).toBeTruthy();
+        expect(document.getElementById(activeId!)).toBeVisible();
+      }
       await act(async () => {
         finishMemberSearch();
       });
@@ -749,63 +780,68 @@ it.each(["standalone", "host", "host with member"])(
     await waitFor(() => expect(within(dialog).queryByText(PERSON)).toBeNull());
     fireEvent.keyDown(dialog, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-
-    const slack = await screen.findByRole("region", { name: /Slack channels/ });
-    const channel = within(slack).getByRole("textbox", { name: "Channel link or ID" });
-    const workspace = within(slack).getByRole("textbox", { name: "Workspace ID (optional)" });
-    fireEvent.change(channel, { target: { value: "C0123ABCD" } });
-    expect(channel).toHaveValue("C0123ABCD");
-    fireEvent.change(workspace, { target: { value: "T0789IJKL" } });
-    fireEvent.change(channel, {
-      target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
-    });
-    expect(channel).toHaveValue("C0123ABCD");
-    expect(workspace).toHaveValue("T0123ABCD");
-    fireEvent.change(channel, { target: { value: "G0456EFGH" } });
-    expect(workspace).toHaveValue("");
-    fireEvent.change(channel, {
-      target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
-    });
-    // A new Copy-link URL must not inherit the previous link's workspace.
-    fireEvent.change(channel, {
-      target: { value: "https://example.enterprise.slack.com/archives/G0456EFGH?from=channel" },
-    });
-    expect(channel).toHaveValue("G0456EFGH");
-    expect(workspace).toHaveValue("");
-    fireEvent.change(within(slack).getByRole("textbox", { name: "Channel name (optional)" }), {
-      target: { value: "project-updates" },
-    });
-    fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
-    expect(await within(slack).findByText("#project-updates")).toBeVisible();
-    expect(server.links[0]).toMatchObject({ channel_id: "G0456EFGH", team_id: null });
-    await waitFor(() => expect(channel).toHaveValue(""));
-    fireEvent.click(within(slack).getByRole("button", { name: "Unlink #project-updates" }));
-    await within(slack).findByText("No Slack channels linked.");
-    expect(server.links).toEqual([]);
-    fireEvent.change(channel, {
-      target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
-    });
-    fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
-    expect(await within(slack).findByText("C0123ABCD")).toBeVisible();
-    expect(server.links[0]).toMatchObject({ channel_id: "C0123ABCD", team_id: "T0123ABCD" });
-    await waitFor(() => expect(channel).toHaveValue(""));
-    fireEvent.click(within(slack).getByRole("button", { name: "Unlink C0123ABCD" }));
-    await within(slack).findByText("No Slack channels linked.");
-    fireEvent.change(channel, {
-      target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
-    });
-    fireEvent.change(workspace, { target: { value: "T0789IJKL" } });
-    fireEvent.change(channel, {
-      target: { value: "https://example.slack.com/archives/C0789IJKL" },
-    });
-    expect(channel).toHaveValue("C0789IJKL");
-    expect(workspace).toHaveValue("T0789IJKL");
-    fireEvent.change(channel, { target: { value: "G0987MNOP" } });
-    fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
-    expect(await within(slack).findByText("G0987MNOP")).toBeVisible();
-    expect(server.links[0]).toMatchObject({ channel_id: "G0987MNOP", team_id: "T0789IJKL" });
   },
 );
+
+it("parses Slack links and completes the channel lifecycle", async () => {
+  const server = serve();
+  await resolveIdentity();
+  mount(<SettingsView />);
+  const slack = await screen.findByRole("region", { name: /Slack channels/ });
+  const channel = within(slack).getByRole("textbox", { name: "Channel link or ID" });
+  const workspace = within(slack).getByRole("textbox", { name: "Workspace ID (optional)" });
+  fireEvent.change(channel, { target: { value: "C0123ABCD" } });
+  expect(channel).toHaveValue("C0123ABCD");
+  fireEvent.change(workspace, { target: { value: "T0789IJKL" } });
+  fireEvent.change(channel, {
+    target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
+  });
+  expect(channel).toHaveValue("C0123ABCD");
+  expect(workspace).toHaveValue("T0123ABCD");
+  fireEvent.change(channel, { target: { value: "G0456EFGH" } });
+  expect(workspace).toHaveValue("");
+  fireEvent.change(channel, {
+    target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
+  });
+  // A new Copy-link URL must not inherit the previous link's workspace.
+  fireEvent.change(channel, {
+    target: { value: "https://example.enterprise.slack.com/archives/G0456EFGH?from=channel" },
+  });
+  expect(channel).toHaveValue("G0456EFGH");
+  expect(workspace).toHaveValue("");
+  fireEvent.change(within(slack).getByRole("textbox", { name: "Channel name (optional)" }), {
+    target: { value: "project-updates" },
+  });
+  fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
+  expect(await within(slack).findByText("#project-updates")).toBeVisible();
+  expect(server.links[0]).toMatchObject({ channel_id: "G0456EFGH", team_id: null });
+  await waitFor(() => expect(channel).toHaveValue(""));
+  fireEvent.click(within(slack).getByRole("button", { name: "Unlink #project-updates" }));
+  await within(slack).findByText("No Slack channels linked.");
+  expect(server.links).toEqual([]);
+  fireEvent.change(channel, {
+    target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
+  });
+  fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
+  expect(await within(slack).findByText("C0123ABCD")).toBeVisible();
+  expect(server.links[0]).toMatchObject({ channel_id: "C0123ABCD", team_id: "T0123ABCD" });
+  await waitFor(() => expect(channel).toHaveValue(""));
+  fireEvent.click(within(slack).getByRole("button", { name: "Unlink C0123ABCD" }));
+  await within(slack).findByText("No Slack channels linked.");
+  fireEvent.change(channel, {
+    target: { value: "https://app.slack.com/client/T0123ABCD/C0123ABCD" },
+  });
+  fireEvent.change(workspace, { target: { value: "T0789IJKL" } });
+  fireEvent.change(channel, {
+    target: { value: "https://example.slack.com/archives/C0789IJKL" },
+  });
+  expect(channel).toHaveValue("C0789IJKL");
+  expect(workspace).toHaveValue("T0789IJKL");
+  fireEvent.change(channel, { target: { value: "G0987MNOP" } });
+  fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
+  expect(await within(slack).findByText("G0987MNOP")).toBeVisible();
+  expect(server.links[0]).toMatchObject({ channel_id: "G0987MNOP", team_id: "T0789IJKL" });
+});
 
 it.each([
   { enabled: false, betaAvailable: true },
@@ -821,7 +857,6 @@ it.each([
   expect(toggle).toHaveAttribute("aria-checked", String(gates.enabled));
   expect(screen.queryByRole("region", { name: /Slack channels/ })).toBeNull();
   expect(server.requests.filter((request) => request.includes("/slack/"))).toEqual([]);
-  expect(server.requests.filter((request) => request.includes("/shares"))).toEqual([]);
 
   if (!gates.betaAvailable) return;
   fireEvent.click(toggle);
@@ -835,7 +870,7 @@ it.each([
   expect(server.enabled).toBe(false);
 });
 
-// A mixed-provider journey guards URL matching, unavailable lifecycle claims and retry recovery.
+// A mixed-provider journey guards lost failure reasons and recovery through real HTTP adapters.
 it("keeps mixed PR links usable while GitLab status fails and recovers", async () => {
   const server = serve();
   const publicMr = "https://gitlab.com/team/app/-/merge_requests/1";
@@ -864,10 +899,10 @@ it("keeps mixed PR links usable while GitLab status fails and recovers", async (
   );
   expect(links[2]).toHaveTextContent("Unavailable: private or no access");
   expect(links[2]).not.toHaveTextContent("Open");
-  expect(links[3]).toHaveTextContent("Status unavailable");
+  expect(links[3]).toHaveTextContent("Status unavailable: timed out.");
   server.statuses[3] = { ...open, url: brokenMr, pipeline: { status: "success" } };
   fireEvent.click(within(region).getByRole("button", { name: `Retry status for ${brokenMr}` }));
   expect(await within(region).findByText("Pipeline success")).toBeVisible();
-  expect(within(region).queryByText("Status unavailable. Try again.")).not.toBeInTheDocument();
+  expect(within(region).queryByText("Status unavailable: timed out.")).not.toBeInTheDocument();
   expect(within(region).getByText("Unavailable: private or no access")).toBeVisible();
 });

@@ -9,12 +9,17 @@ identity/share pages; edits remain in the existing dialogs.
 - `navigation`: `tab=rules` selects Rules. `rules_section=tools` selects Project
   tools; absent/unknown values select Overview. This key is independent of Summary's
   `section`. View and section links push normal browser history.
-- `mounted-state`: Board, Summary and Rules stay mounted. Desktop switches retain
-  ticket/chat, unsent drafts, Summary window and board scroll. Phone ticket overlays
+  Header ticket search leaves Rules for Board, removes `tab`, and keeps the other
+  URL parameters, including an open ticket and chat.
+- `mounted-state`: Board and Summary stay mounted; Rules contents mount on the first
+  Rules visit and then stay mounted. Desktop switches retain ticket/chat, unsent
+  chat messages and ticket drafts, Summary window and board scroll. Phone ticket overlays
   cover the main view. Rules scroll is retained per project and section.
 - `contents`: Overview shows mandate, stages/review stage, configured ticket kinds,
   start guidance and landing profiles. It does not infer effective sign-off policy
   or product approvers; unsupported fields are explicitly unavailable.
+  Invalid stored work rules are shown as needing owner repair, separately from an
+  older server that does not return work rules.
 - `team`: Roles, router and ordered reviewers use identities pages of at most 100,
   loaded explicitly, with no per-row requests. Unloaded names use IDs. Full role
   instructions stay in Team.
@@ -22,8 +27,10 @@ identity/share pages; edits remain in the existing dialogs.
   only owners see board readers when returned. These are not product-approver roles.
 - `dialogs`: Mandate, team/routing and access edits need Manager. Stage editing
   needs Editor, with review-stage changes still owner-only. Project settings is
-  owner-only here. Shortcuts reuse the existing dialog hosts; work-rule editing
-  and effective-policy explanations are unavailable.
+  owner-only here. Team and Share reuse their existing button hosts. Rules hosts
+  the existing Stages, project settings and dedicated Mandate dialogs; the header
+  also opens the Mandate dialog. Work-rule editing and effective-policy explanations
+  are unavailable.
 - `refusals`: An identities 401/403/404 hides cached Rules values and latches an unavailable
   state until reload. Sharing refusals hide only cached shared access and refresh
   the caller's access; an unsupported sharing route also hides only shared access. Other
@@ -36,7 +43,8 @@ identity/share pages; edits remain in the existing dialogs.
 
 Open an enabled Factory project and select Rules. Read Overview or open Project
 tools. An authorized Edit link opens the existing dialog. Switch views with an
-unsent ticket comment, then return: the ticket and draft remain.
+unsent ticket comment or chat message, then return: the open panel and draft remain.
+Use the header ticket search to return to matching tickets on Board.
 
 ## Driving it with the repro environment
 
