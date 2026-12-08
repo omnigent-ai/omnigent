@@ -22,6 +22,7 @@ import {
   useReviewThreadResolutionPalette,
 } from "@/pullRequestComments/ReviewThreadResolution";
 import { useResolutionHere } from "@/pullRequestComments/useResolutionHere";
+import { CommentTimeLink } from "@/pullRequestComments/CommentTimeLink";
 
 export interface ReviewThreadContext {
   conversationId: string;
@@ -201,13 +202,14 @@ function ReviewThreadComment({
             <span className="sr-only">: {PENDING_DESCRIPTION}</span>
           </Badge>
         )}
-        <span
-          className="text-muted-foreground"
+        <CommentTimeLink
+          actions={actions}
+          dateTime={comment.created_at ?? undefined}
           title={absoluteTime(timestamp)}
-          onClick={actions.onTimeClick}
+          className="text-muted-foreground"
         >
           {relativeTime(timestamp)}
-        </span>
+        </CommentTimeLink>
         <PullRequestCommentMenu
           actions={actions}
           className="ml-auto size-5 opacity-60 group-hover/comment:opacity-100 group-focus-within/comment:opacity-100 data-[state=open]:opacity-100"

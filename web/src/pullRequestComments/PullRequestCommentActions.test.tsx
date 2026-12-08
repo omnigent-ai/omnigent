@@ -226,22 +226,33 @@ describe("a conversation comment's ⋯ menu", () => {
 });
 
 describe("the comment's time", () => {
-  // jsdom isn't a Mac, so the open-on-GitHub click is Ctrl-click there.
-  it("opens the comment on GitHub on a Ctrl-click, and does nothing on a plain one", () => {
-    const open = vi.spyOn(window, "open").mockReturnValue(null);
+  it("links to the comment, so the browser's Copy Link and new-tab clicks work on it", () => {
     render(<Conversation />, { wrapper: Wrapper });
-    const time = document.querySelector("time")!;
-    fireEvent.click(time);
-    expect(open).not.toHaveBeenCalled();
-    fireEvent.click(time, { metaKey: true });
-    expect(open).not.toHaveBeenCalled();
-    fireEvent.click(time, { ctrlKey: true });
-    expect(open).toHaveBeenCalledWith(COMMENT_URL, "_blank", "noopener,noreferrer");
+    const link = screen.getByRole("link", { name: /ago|just now/ });
+    expect(link).toHaveAttribute("href", COMMENT_URL);
+    expect(link).toHaveAttribute("target", "_blank");
+    expect(link.querySelector("time")).not.toBeNull();
   });
 
-  it("does nothing for a comment with no link of its own", () => {
+  // jsdom isn't a Mac, so the command-click is Ctrl-click there.
+  it("opens the comment on a plain click or a Ctrl-click, as Open in browser does", () => {
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    render(<Conversation />, { wrapper: Wrapper });
+    const link = screen.getByRole("link", { name: /ago|just now/ });
+    expect(fireEvent.click(link)).toBe(false);
+    expect(open).toHaveBeenCalledTimes(1);
+    expect(open).toHaveBeenLastCalledWith(COMMENT_URL, "_blank", "noopener,noreferrer");
+    fireEvent.click(link, { ctrlKey: true });
+    expect(open).toHaveBeenCalledTimes(2);
+    // Shift-click keeps the browser's own handling of the link.
+    expect(fireEvent.click(link, { shiftKey: true })).toBe(true);
+    expect(open).toHaveBeenCalledTimes(2);
+  });
+
+  it("is plain text for a comment with no link of its own", () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     render(<Conversation comment={{ ...COMMENT, url: PR_URL }} />, { wrapper: Wrapper });
+    expect(screen.queryByRole("link", { name: /ago|just now/ })).toBeNull();
     fireEvent.click(document.querySelector("time")!, { ctrlKey: true });
     expect(open).not.toHaveBeenCalled();
   });
