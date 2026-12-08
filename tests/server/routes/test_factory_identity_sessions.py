@@ -4475,6 +4475,60 @@ async def test_factory_role_keepalive_gates(
             )
             store = factory.conversation_store
             session = store.create_conversation(project_id=pid, labels=labels)
+            # Actual SQL budgets cover keeper hydration, live joins and stranded-template reads.
+            from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
+
+            lifecycle = {
+                PROJECT_IDENTITY_LABEL_KEY,
+                ARCHIVED_AT_LABEL_KEY,
+                CLOSED_LABEL_KEY,
+                "omnigent.last_task_error_code",
+                "omnigent.last_task_error_runner_id",
+            }
+            projected: list[set[Any]] = []
+
+            def record_labels(_connection, _cursor, statement, parameters, *_args):
+                if (
+                    statement.lstrip().upper().startswith("SELECT")
+                    and "conversation_labels" in statement
+                ):
+                    raw = parameters.values() if isinstance(parameters, dict) else parameters
+                    values = {
+                        bytes(value).hex()
+                        if isinstance(value, (bytes, bytearray, memoryview))
+                        else value.hex
+                        if isinstance(value, uuid.UUID)
+                        else value
+                        for value in raw
+                    }
+                    if lifecycle <= values:
+                        projected.append(values)
+
+            lead = store.create_conversation(
+                project_id=pid, labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID}
+            )
+            factory.identities.set_active_session(pid, LEAD_IDENTITY_UUID, lead.id)
+            factory.identities.set_active_session(pid, _role, session.id)
+            sa.event.listen(sa.Engine, "before_cursor_execute", record_labels)
+            try:
+                factory.wake_role_sessions(pid)
+                await keeper.run_pass()
+                assert sum(session.id in values for values in projected) >= 1
+                projected.clear()
+                resumed = await _start(client, pid, _role)
+                assert resumed.status_code == 200, resumed.text
+                assert sum(session.id in values for values in projected) >= 1
+                stranded = store.create_conversation(
+                    project_id=pid, agent_id=NATIVE_AGENT_ID, labels=labels
+                )
+                app.state.permission_store.grant(ALICE, stranded.id, LEVEL_OWNER)
+                factory.identities.set_active_session(pid, _role, stranded.id)
+                projected.clear()
+                replaced = await _start(client, pid, _role)
+                assert replaced.status_code == 200, replaced.text
+                assert sum(stranded.id in values for values in projected) >= 2
+            finally:
+                sa.event.remove(sa.Engine, "before_cursor_execute", record_labels)
             with recorded_statements(db_uri) as queries:
                 archived = store.archive_conversation_if_runner(
                     session.id, expected_runner=session

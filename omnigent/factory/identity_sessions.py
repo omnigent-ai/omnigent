@@ -46,6 +46,7 @@ from omnigent.planes.api import (
 from omnigent.planes.http_client import HttpRoleSessions, _record_kept_role_session
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import (
+    ARCHIVED_AT_LABEL_KEY,
     PROJECT_IDENTITY_LABEL_KEY,
 )
 from omnigent.telemetry.surface import resolve_session_surface
@@ -53,12 +54,19 @@ from omnigent.tools.browser_agent_tools import (
     BROWSER_AGENT_TOOLS_LABEL,
     browser_agent_tools_creation_labels,
 )
-from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY, is_session_closed
 
 _logger = logging.getLogger(__name__)
 
 _ID_MAX_CHARS = 64
 _ROLE_START_WAIT = 40.0
+ROLE_LIFECYCLE_LABEL_KEYS = (
+    PROJECT_IDENTITY_LABEL_KEY,
+    ARCHIVED_AT_LABEL_KEY,
+    CLOSED_LABEL_KEY,
+    "omnigent.last_task_error_code",
+    "omnigent.last_task_error_runner_id",
+)
 
 
 def _agent_launch_settings(agent: Agent | None) -> tuple[object, ...] | None:
@@ -388,7 +396,9 @@ async def _start_identity_session(
             from_agent=caller.source_session_id is not None,
         )
         session = (
-            factory._sessions.get_conversation(identity.active_session_id)
+            factory._sessions.get_conversation(
+                identity.active_session_id, label_keys=ROLE_LIFECYCLE_LABEL_KEYS
+            )
             if factory._sessions is not None and identity.active_session_id
             else None
         )
@@ -443,7 +453,11 @@ async def _start_identity_session(
         )
 
     existing = (
-        await asyncio.to_thread(factory._sessions.get_conversation, snapshot.active_session_id)
+        await asyncio.to_thread(
+            factory._sessions.get_conversation,
+            snapshot.active_session_id,
+            label_keys=ROLE_LIFECYCLE_LABEL_KEYS,
+        )
         if factory._sessions is not None and snapshot.active_session_id
         else None
     )

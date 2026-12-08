@@ -22,6 +22,7 @@ from omnigent.db.db_models import current_workspace_id
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.background import background_scope
 from omnigent.factory.identity_sessions import (
+    ROLE_LIFECYCLE_LABEL_KEYS,
     HostDiscoveryPending,
     role_host_id,
     start_identity_session,
@@ -270,7 +271,11 @@ class FactoryRoleKeepalive:
             with self._lock:
                 state = self._retry.get(state_key, _Retry())
             session = (
-                await asyncio.to_thread(store.get_conversation, identity.active_session_id)
+                await asyncio.to_thread(
+                    store.get_conversation,
+                    identity.active_session_id,
+                    label_keys=ROLE_LIFECYCLE_LABEL_KEYS,
+                )
                 if identity.active_session_id
                 else None
             )
