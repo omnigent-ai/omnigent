@@ -4,12 +4,16 @@ import httpx
 import pytest
 
 from omnigent.runner import project_orchestrator
-from omnigent.runner.native.orchestration import _native_startup_instructions
+from omnigent.runner.native.orchestration import (
+    _codex_role_compact_overrides,
+    _native_startup_instructions,
+)
 from omnigent.runner.project_orchestrator import (
     PROJECT_ORCHESTRATOR_INSTRUCTION,
     append_project_instructions,
     project_lead_charter_instruction,
     project_mandate_instruction,
+    role_compact_tokens,
 )
 from omnigent.runtime.project_ticket_instructions import (
     PROJECT_CONVERSATION_INSTRUCTION,
@@ -566,3 +570,26 @@ def test_project_identity_block_leaves_out_the_role_scope() -> None:
     assert "<project_identity_persona>\nDesign.\n</project_identity_persona>" in block
     assert "<project_identity_scope>" not in block
     assert "Owns: UX" not in block
+
+
+async def test_a_role_launch_takes_its_compaction_size_from_the_snapshot() -> None:
+    spec = AgentSpec(spec_version=1, tool_groups=ToolGroupsConfig(memory=False))
+    snapshots = [
+        {"project_id": "project", "project_identity": {"id": "role", "compact_tokens": 200_000}},
+        {"project_id": "project", "project_identity": {"id": "role"}},
+    ]
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda _request: httpx.Response(200, json=snapshots[0])),
+        base_url="http://server.test",
+    ) as client:
+        await _native_startup_instructions(spec, client, "role-session")
+        assert role_compact_tokens("role-session") == 200_000
+        assert _codex_role_compact_overrides("role-session") == [
+            "model_auto_compact_token_limit=200000"
+        ]
+        # Unset again, say after the owner cleared it: the next launch keeps the default.
+        snapshots.pop(0)
+        await _native_startup_instructions(spec, client, "role-session")
+    assert role_compact_tokens("role-session") is None
+    assert _codex_role_compact_overrides("role-session") == []

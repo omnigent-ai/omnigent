@@ -2800,6 +2800,10 @@ def _relay_hook_command(bridge_dir: Path, path: str, python_command: str) -> str
     )
 
 
+# Claude Code's smallest auto-compact window; it reads a smaller one as this, with a warning.
+_CLAUDE_AUTO_COMPACT_WINDOW_MIN = 100_000
+
+
 def build_hook_settings(
     bridge_dir: Path,
     *,
@@ -2814,6 +2818,7 @@ def build_hook_settings(
     launch_effort: str | None = None,
     subagent_router_dir: Path | None = None,
     turn_routing: bool = False,
+    auto_compact_window: int | None = None,
 ) -> _JsonObject:
     """
     Build invocation-local Claude Code hook settings.
@@ -2868,6 +2873,9 @@ def build_hook_settings(
         routing round trip (25s worst case on a degraded server) in front of
         every prompt of every native session, to be told every time that the
         session does not route.
+    :param auto_compact_window: Context size in tokens at which Claude Code
+        compacts, e.g. ``200000``, written as ``autoCompactWindow`` and raised
+        to Claude Code's 100k minimum. ``None`` leaves Claude Code's own choice.
     :returns: JSON-serializable Claude settings fragment.
     """
     python = python_executable or sys.executable
@@ -3174,6 +3182,8 @@ def build_hook_settings(
     settings["skillOverrides"] = {"auto-mode-setup": "off"}
     if launch_effort and launch_effort in CLAUDE_EFFORTS:
         settings["effortLevel"] = launch_effort
+    if auto_compact_window is not None:
+        settings["autoCompactWindow"] = max(auto_compact_window, _CLAUDE_AUTO_COMPACT_WINDOW_MIN)
     if api_key_helper:
         settings["apiKeyHelper"] = api_key_helper
     if model_overrides:
@@ -3300,6 +3310,7 @@ def augment_claude_args(
     subagent_router_dir: Path | None = None,
     turn_routing: bool = False,
     active_harnesses: Collection[str] | None = None,
+    auto_compact_window: int | None = None,
 ) -> list[str]:
     """
     Return Claude CLI args with Omnigent MCP/hook/skill injection.
@@ -3353,6 +3364,9 @@ def augment_claude_args(
         Routing on, threaded to :func:`build_hook_settings` so the
         ``UserPromptSubmit`` first-message routing hook is registered.
         ``False`` keeps every prompt off the routing round trip.
+    :param auto_compact_window: Context size in tokens at which Claude Code
+        compacts, threaded to :func:`build_hook_settings`. ``None`` leaves
+        Claude Code's own choice.
     :returns: Augmented argument list for the terminal resource.
     """
     hook_settings = build_hook_settings(
@@ -3368,6 +3382,7 @@ def augment_claude_args(
         launch_effort=_launch_effort_arg(claude_args),
         subagent_router_dir=subagent_router_dir,
         turn_routing=turn_routing,
+        auto_compact_window=auto_compact_window,
     )
     from omnigent.mcp_disabled_servers import apply_claude_settings
 

@@ -90,7 +90,7 @@ from omnigent.pi_prompt import pi_prompt_args
 from omnigent.process_logging import process_log_reference
 from omnigent.runner.identity import runner_mcp_disabled_servers_active_harnesses
 from omnigent.runner.memory_guidance import memory_startup_guidance
-from omnigent.runner.project_orchestrator import append_project_instructions
+from omnigent.runner.project_orchestrator import append_project_instructions, role_compact_tokens
 from omnigent.runner.resource_registry import (
     ANTIGRAVITY_NATIVE_TERMINAL_ROLE,
     CLAUDE_NATIVE_TERMINAL_ROLE,
@@ -5901,7 +5901,11 @@ async def _auto_create_codex_terminal(
         cwd=Path(workspace),
         model=_codex_launch.model,
         profile=_codex_launch.profile,
-        extra_config_overrides=[*_codex_launch.config_overrides, *mcp_overrides],
+        extra_config_overrides=[
+            *_codex_launch.config_overrides,
+            *mcp_overrides,
+            *_codex_role_compact_overrides(session_id),
+        ],
         bridge_dir=bridge_dir,
         ap_server_url=launch_config.policy_server_url,
         ap_auth_headers=policy_headers,
@@ -7900,6 +7904,12 @@ async def _native_startup_instructions(
         )
         or ""
     )
+
+
+def _codex_role_compact_overrides(session_id: str) -> list[str]:
+    """The ``-c`` override that compacts a role's Codex thread at its project's size, if set."""
+    tokens = role_compact_tokens(session_id)
+    return [] if tokens is None else [f"model_auto_compact_token_limit={tokens}"]
 
 
 # Claude Code's own setting for its machine-local auto memory.
@@ -10011,6 +10021,10 @@ async def _auto_create_claude_terminal(
                 and await server_workflows_enabled(server_client)
             ),
         )
+    # Read first: composing the project text also records the role's compaction size.
+    claude_startup_instructions = await _native_startup_instructions(
+        agent_spec, server_client, session_id, routed_spawn_note, workspace=workspace
+    )
     claude_args = augment_claude_args(
         base_claude_args,
         active_harnesses=runner_mcp_disabled_servers_active_harnesses(),
@@ -10024,13 +10038,12 @@ async def _auto_create_claude_terminal(
         api_key_helper=claude_config.api_key_helper if claude_config is not None else None,
         model_overrides=claude_config.model_overrides if claude_config is not None else None,
         subagent_router_dir=subagent_router_dir,
-        append_system_prompt=await _native_startup_instructions(
-            agent_spec, server_client, session_id, routed_spawn_note, workspace=workspace
-        ),
+        append_system_prompt=claude_startup_instructions,
         allowed_tools=routed_spawn_tools,
         # The route-turn hook is registered only when this session can
         # actually route; otherwise every submit would pay its round trip.
         turn_routing=_claude_turn_router is not None,
+        auto_compact_window=role_compact_tokens(session_id),
     )
     skill_overlay = claude_agents_skill_overlay(bridge_dir)
     trusted_added_dirs = (skill_overlay,) if str(skill_overlay) in claude_args else ()

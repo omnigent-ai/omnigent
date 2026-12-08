@@ -4711,6 +4711,23 @@ def test_augment_claude_args_uses_last_repeated_launch_override(
     assert settings["effortLevel"] == "high"
 
 
+@pytest.mark.parametrize(("requested", "written"), [(200_000, 200_000), (20_000, 100_000)])
+def test_a_role_compaction_size_reaches_claude_code_within_its_range(
+    tmp_path: Path, requested: int, written: int
+) -> None:
+    unset = _load_invocation_settings(
+        augment_claude_args((), bridge_dir=tmp_path, python_executable="/venv/bin/python")
+    )
+    assert "autoCompactWindow" not in unset
+    args = augment_claude_args(
+        (),
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+        auto_compact_window=requested,
+    )
+    assert _load_invocation_settings(args)["autoCompactWindow"] == written
+
+
 _FRAMEWORK_PROMPT = "Keep framework metadata separate."
 
 

@@ -187,6 +187,37 @@ PROJECT_INSTRUCTIONS_UPDATED_NOTICE = (
 )
 
 
+# The context size, in tokens, at which each launched role session compacts, from the
+# snapshot its project text came from. A session without one keeps its harness's default.
+_ROLE_COMPACT_TOKENS: dict[str, int] = {}
+_ROLE_COMPACT_TOKENS_MAX = 4096
+
+
+def _remember_role_compact_tokens(session_id: str, snapshot: dict[str, object]) -> None:
+    identity = snapshot.get("project_identity")
+    value = identity.get("compact_tokens") if isinstance(identity, dict) else None
+    if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+        _ROLE_COMPACT_TOKENS.pop(session_id, None)
+        return
+    if (
+        len(_ROLE_COMPACT_TOKENS) >= _ROLE_COMPACT_TOKENS_MAX
+        and session_id not in _ROLE_COMPACT_TOKENS
+    ):
+        _ROLE_COMPACT_TOKENS.pop(next(iter(_ROLE_COMPACT_TOKENS)))
+    _ROLE_COMPACT_TOKENS[session_id] = value
+
+
+def role_compact_tokens(session_id: str) -> int | None:
+    """
+    The context size at which a role session should compact, read with its project text.
+
+    :param session_id: The session being launched, e.g. ``"conv_abc123"``.
+    :returns: Tokens, e.g. ``200000``, or ``None`` for the harness's own default,
+        including when the session's project text hasn't been read.
+    """
+    return _ROLE_COMPACT_TOKENS.get(session_id)
+
+
 def _remember_given_text(session_id: str, spec: AgentSpec, text: str | None) -> None:
     if (
         len(_GIVEN_PROJECT_TEXT) >= _GIVEN_PROJECT_TEXT_MAX
@@ -247,6 +278,7 @@ async def project_instructions(
     if snapshot is None:
         return None
     record_session_snapshot(session_id, snapshot)
+    _remember_role_compact_tokens(session_id, snapshot)
     has_project_tools = spec.tool_groups.projects
     # The router coordinates; older servers only report the main session.
     # Legacy server response fallback; remove in 0.25.0.
