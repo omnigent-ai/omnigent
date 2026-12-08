@@ -820,6 +820,13 @@ async def test_replacement_save_keeps_identity_and_refuses_foreign_or_person_ite
     original = _created(await save(agent, "first", folder="reports", description="Keep this note"))
     store = app.state.factory.file_store
     before = store.get(original["id"])
+    if kind == "file":
+        # A stable replacement URL must revalidate cached downloads, even before its first edit.
+        downloaded = await client.get(original["url"], headers=AS_ALICE)
+        assert downloaded.status_code == 200, downloaded.text
+        assert downloaded.content == b"first"
+        old_etag = downloaded.headers["etag"]
+        assert downloaded.headers["cache-control"] == "private, no-cache"
     for _ in range(2):
         replaced = _created(await save(agent, "revised", replace_id=original["id"]))
         assert replaced["id"] == original["id"] and replaced["url"] == original["url"]
@@ -827,8 +834,19 @@ async def test_replacement_save_keeps_identity_and_refuses_foreign_or_person_ite
         assert replaced["description"] == "Keep this note"
         assert replaced["session_id"] == original["session_id"]
     if kind == "file":
-        response = await client.get(original["url"], headers=AS_ALICE)
+        response = await client.get(
+            original["url"], headers={**AS_ALICE, "If-None-Match": old_etag}
+        )
+        assert response.status_code == 200, response.text
         assert response.content == b"revised"
+        assert response.headers["etag"] != old_etag
+        assert response.headers["cache-control"] == "private, no-cache"
+        cached = await client.get(
+            original["url"], headers={**AS_ALICE, "If-None-Match": response.headers["etag"]}
+        )
+        assert cached.status_code == 304, cached.text
+        assert cached.headers["etag"] == response.headers["etag"]
+        assert cached.headers["cache-control"] == response.headers["cache-control"]
         assert not _blobs(app).exists(before.blob_key or before.id)
     else:
         assert replaced["link_url"] == "https://example.com/revised"

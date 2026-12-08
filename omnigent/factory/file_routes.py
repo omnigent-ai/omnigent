@@ -31,7 +31,7 @@ from omnigent.runtime.content_resolver import _COMPRESSIBLE_IMAGE_MIMES
 from omnigent.server.auth import LEVEL_EDIT
 from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes._sessions.helpers import (
-    FILE_CONTENT_CACHE_CONTROL,
+    FACTORY_FILE_CONTENT_CACHE_CONTROL,
     _attachment_disposition,
     _file_content_etag,
     _if_none_match_matches,
@@ -244,7 +244,7 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
                 "A saved link has no downloadable content", code=ErrorCode.INVALID_INPUT
             )
         etag = _file_content_etag(stored.blob_key or stored.id)
-        cached = {"ETag": etag, "Cache-Control": FILE_CONTENT_CACHE_CONTROL}
+        cached = {"ETag": etag, "Cache-Control": FACTORY_FILE_CONTENT_CACHE_CONTROL}
         if _if_none_match_matches(request.headers.get("if-none-match"), etag):
             return Response(status_code=304, headers=cached)
         try:
