@@ -49,7 +49,7 @@ import { useHosts } from "@/hooks/useHosts";
 import type { AvailableAgent } from "@/hooks/useAvailableAgents";
 import { useAvailableAgents } from "@/hooks/useAvailableAgents";
 import { useOnboardingRunnerHost } from "@/hooks/useOnboardingRunnerHost";
-import { authenticatedFetch, getCurrentUserId } from "@/lib/identity";
+import { authenticatedFetch, getCurrentUserId, resolveIdentity } from "@/lib/identity";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { ServerInfo } from "@/lib/capabilities";
 import { TooltipProvider } from "@/components/ui/tooltip";
@@ -202,7 +202,8 @@ beforeEach(() => {
   window.localStorage.clear();
   window.sessionStorage.clear();
   serverIdentity = "workspace:1";
-  vi.mocked(getCurrentUserId).mockReturnValue(null);
+  vi.mocked(getCurrentUserId).mockReturnValue("alice");
+  vi.mocked(resolveIdentity).mockReset();
   vi.mocked(authenticatedFetch).mockReset();
   vi.mocked(setPendingInitialPrompt).mockReset();
   loadedConversations = undefined;
@@ -556,7 +557,6 @@ describe("typed draft", () => {
     ["another workspace", () => (serverIdentity = "workspace:2")],
     ["another viewer", () => vi.mocked(getCurrentUserId).mockReturnValue("bob")],
   ])("does not restore it for %s", (_case, switchAccount) => {
-    vi.mocked(getCurrentUserId).mockReturnValue("alice");
     renderLanding();
     fireEvent.change(composer(), { target: { value: "Typed draft" } });
     switchAccount();
@@ -572,5 +572,53 @@ describe("typed draft", () => {
     expect(await screen.findByText(/Create failed/)).toBeVisible();
     reloadPage();
     expect(composer()).toHaveValue("Typed draft");
+  });
+
+  it.each([
+    ["another viewer", "bob", false],
+    ["the same viewer", "alice", true],
+  ])("waits for a delayed identity to restore it for %s", async (_case, viewer, restores) => {
+    loadedConversations = {
+      pages: [{ data: [{ id: "s_parked", object: "conversation", title: "Plan", labels: {} }] }],
+    };
+    renderLanding();
+    fireEvent.change(composer(), { target: { value: "Read @pla", selectionStart: 9 } });
+    fireEvent.click(screen.getByTitle("Tag session Plan"));
+    const typed = (composer() as HTMLTextAreaElement).value;
+    let resolveViewer: (user: string) => void = () => {};
+    vi.mocked(getCurrentUserId).mockReturnValue(null);
+    vi.mocked(resolveIdentity).mockReturnValue(
+      new Promise((resolve) => {
+        resolveViewer = resolve;
+      }),
+    );
+    reloadPage();
+    expect(composer()).toHaveValue("");
+    await act(async () => resolveViewer(viewer));
+    expect(composer()).toHaveValue(restores ? typed : "");
+    expect(screen.queryAllByTestId("composer-mention-token")).toHaveLength(restores ? 1 : 0);
+    vi.mocked(getCurrentUserId).mockReturnValue("alice");
+    reloadPage();
+    expect(composer()).toHaveValue(typed);
+  });
+
+  it("keeps a newer composer's text across a reload when an earlier create fails", async () => {
+    allowSessionStart({ ok: false, body: {} });
+    const finishCreate = deferCreate();
+    renderLanding();
+    fireEvent.change(composer(), { target: { value: "Request A" } });
+    await submitWhenReady();
+    cleanup();
+    renderLanding();
+    fireEvent.change(composer(), { target: { value: "Request B" } });
+    await act(async () => {
+      finishCreate({
+        ok: false,
+        status: 500,
+        json: async () => ({ error: { message: "Create failed" } }),
+      } as unknown as Response);
+    });
+    reloadPage();
+    expect(composer()).toHaveValue("Request B");
   });
 });

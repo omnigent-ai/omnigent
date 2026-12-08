@@ -427,8 +427,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   wait in the web queue; immediate sends are retained by the Pi integration.
 - `draft-persistence`: unsent text survives arriving messages and prompts.
   New session's text and "@"-tags also survive a reload of the same tab or
-  window, such as the desktop app's automatic refresh; attachments and picker
-  choices do not.
+  window for the same signed-in user, such as the desktop app's automatic
+  refresh; attachments and picker choices do not.
 - `prompt-history`: Up starts history recall only from empty text in an existing
   session. Up/Down at the text boundaries browse recalled messages; editing one
   returns to normal caret navigation. Whitespace and queued messages recalled
