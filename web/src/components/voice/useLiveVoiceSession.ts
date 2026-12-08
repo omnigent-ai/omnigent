@@ -7,6 +7,7 @@ import { stopReadAloud } from "@/lib/readAloud";
 import {
   isStaleVoiceSessionError,
   VoiceLiveClient,
+  VoiceLiveHttpError,
   type StartVoiceLiveOptions,
   type VoiceDelegationReceipt,
   type VoiceLiveTranscriptEntry,
@@ -71,6 +72,24 @@ export function useLiveVoiceSession({
     connectAbortRef.current = null;
   }, []);
 
+  const dismissPendingReceipts = useCallback(() => {
+    setReceipts((prev) =>
+      prev.some((r) => r.status === "pending_confirmation")
+        ? prev.filter((r) => r.status !== "pending_confirmation")
+        : prev,
+    );
+  }, []);
+
+  const dismissPendingReceipt = useCallback((receiptId: string) => {
+    setReceipts((prev) =>
+      prev.map((r) =>
+        r.receipt_id === receiptId && r.status === "pending_confirmation"
+          ? { ...r, status: "cancelled", summary: "Cancelled locally." }
+          : r,
+      ),
+    );
+  }, []);
+
   const stopLiveConnection = useCallback(async () => {
     abortPendingConnect();
     const client = liveClientRef.current;
@@ -82,7 +101,8 @@ export function useLiveVoiceSession({
     setLiveMuted(false);
     setLiveAudioBlocked(false);
     setSidebandConnected(false);
-  }, [abortPendingConnect]);
+    dismissPendingReceipts();
+  }, [abortPendingConnect, dismissPendingReceipts]);
 
   const startLiveConnection = useCallback(async () => {
     if (!inputReady || liveState === "active" || connectAbortRef.current) return;
@@ -155,7 +175,10 @@ export function useLiveVoiceSession({
             if (typeof st.sideband_connected === "boolean") {
               setSidebandConnected(st.sideband_connected);
             }
-            if (st.state === "unavailable") liveClientRef.current = null;
+            if (st.state === "unavailable") {
+              liveClientRef.current = null;
+              dismissPendingReceipts();
+            }
             if (st.state === "disconnected" || st.state === "unavailable") {
               setLiveState("idle");
               setLiveMuted(false);
@@ -250,6 +273,7 @@ export function useLiveVoiceSession({
     }
   }, [
     audioRef,
+    dismissPendingReceipts,
     inputReady,
     liveAutoDispatch,
     liveState,
@@ -314,37 +338,63 @@ export function useLiveVoiceSession({
     liveClientRef.current?.interruptPlayback();
   }, []);
 
-  const handleConfirmReceipt = useCallback(async (receiptId: string) => {
-    const client = liveClientRef.current;
-    if (!client) return;
-    setReceiptBusyId(receiptId);
-    try {
-      const updated = await client.confirmReceipt(receiptId);
-      if (updated) {
-        setReceipts((prev) => prev.map((r) => (r.receipt_id === updated.receipt_id ? updated : r)));
+  const handleConfirmReceipt = useCallback(
+    async (receiptId: string) => {
+      const client = liveClientRef.current;
+      if (!client || client.isEnded) {
+        dismissPendingReceipt(receiptId);
+        showToast("Live voice session has ended. Reconnect to dispatch.");
+        return;
       }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "Failed to confirm dispatch.");
-    } finally {
-      setReceiptBusyId(null);
-    }
-  }, []);
+      setReceiptBusyId(receiptId);
+      try {
+        const updated = await client.confirmReceipt(receiptId);
+        if (updated) {
+          setReceipts((prev) =>
+            prev.map((r) => (r.receipt_id === updated.receipt_id ? updated : r)),
+          );
+        }
+      } catch (err) {
+        if (err instanceof VoiceLiveHttpError && err.status === 404) {
+          dismissPendingReceipt(receiptId);
+        }
+        showToast(err instanceof Error ? err.message : "Failed to confirm dispatch.");
+      } finally {
+        setReceiptBusyId(null);
+      }
+    },
+    [dismissPendingReceipt],
+  );
 
-  const handleCancelReceipt = useCallback(async (receiptId: string) => {
-    const client = liveClientRef.current;
-    if (!client) return;
-    setReceiptBusyId(receiptId);
-    try {
-      const updated = await client.cancelReceipt(receiptId);
-      if (updated) {
-        setReceipts((prev) => prev.map((r) => (r.receipt_id === updated.receipt_id ? updated : r)));
+  const handleCancelReceipt = useCallback(
+    async (receiptId: string) => {
+      const client = liveClientRef.current;
+      if (!client || client.isEnded) {
+        dismissPendingReceipt(receiptId);
+        return;
       }
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "Failed to cancel dispatch.");
-    } finally {
-      setReceiptBusyId(null);
-    }
-  }, []);
+      setReceiptBusyId(receiptId);
+      try {
+        const updated = await client.cancelReceipt(receiptId);
+        if (updated) {
+          setReceipts((prev) =>
+            prev.map((r) => (r.receipt_id === updated.receipt_id ? updated : r)),
+          );
+        } else {
+          dismissPendingReceipt(receiptId);
+        }
+      } catch (err) {
+        if (err instanceof VoiceLiveHttpError && (err.status === 404 || err.status === 400)) {
+          dismissPendingReceipt(receiptId);
+          return;
+        }
+        showToast(err instanceof Error ? err.message : "Failed to cancel dispatch.");
+      } finally {
+        setReceiptBusyId(null);
+      }
+    },
+    [dismissPendingReceipt],
+  );
 
   // Tear down WebRTC/sideband on unmount, session switch, or host/account switch.
   useEffect(() => {

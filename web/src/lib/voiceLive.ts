@@ -667,7 +667,10 @@ export class VoiceLiveClient {
       { method: "POST", pinnedRoutingKey: this.routingKey },
     );
     if (!res.ok) {
-      throw new Error(await parseErrorDetail(res, `Could not confirm dispatch (${res.status})`));
+      throw new VoiceLiveHttpError(
+        res.status,
+        await parseErrorDetail(res, `Could not confirm dispatch (${res.status})`),
+      );
     }
     const body = (await res.json()) as { receipt?: VoiceDelegationReceipt };
     return body.receipt ?? null;
@@ -680,7 +683,10 @@ export class VoiceLiveClient {
       { method: "POST", pinnedRoutingKey: this.routingKey },
     );
     if (!res.ok) {
-      throw new Error(await parseErrorDetail(res, `Could not cancel dispatch (${res.status})`));
+      throw new VoiceLiveHttpError(
+        res.status,
+        await parseErrorDetail(res, `Could not cancel dispatch (${res.status})`),
+      );
     }
     const body = (await res.json()) as { receipt?: VoiceDelegationReceipt };
     return body.receipt ?? null;
