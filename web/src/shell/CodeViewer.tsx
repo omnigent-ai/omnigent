@@ -1150,6 +1150,14 @@ function CodeViewerBody({
       </Suspense>
     );
   }
+  // Project binary bytes are held in a Blob, not the table decoder's base64 string.
+  if (projectFile && isDataTablePreview && fileQuery.data?.encoding === "base64") {
+    return (
+      <div className="flex items-center justify-center p-8 text-muted-foreground text-ui">
+        Preview not available for binary files.
+      </div>
+    );
+  }
   // Before the binary notice: a data file in another encoding, or a workbook or
   // Parquet file, usually arrives as base64 (but may arrive as UTF-8 text).
   if (isSpreadsheetPreview && fileQuery.data) {

@@ -1488,26 +1488,36 @@ describe("Factory files", () => {
 
   // A lossy decode followed by autosave silently destroys non-UTF-8 uploads.
   it.each([
-    ["utf8", "notes.txt"],
-    ["bom", "notes.txt"],
-    ["invalid", "notes.txt"],
-    ["utf8", "page.html"],
+    ["utf8", "notes.txt", "text/plain"],
+    ["bom", "notes.txt", "text/plain"],
+    ["invalid", "notes.txt", "text/plain"],
+    ["utf8", "page.html", "text/plain"],
+    ["invalid", "notes.csv", "text/csv"],
+    ["invalid", "notes.tsv", "text/tab-separated-values"],
   ] as const)(
     "renders authorized text safely and preserves its encoding (%s, %s)",
-    async (encoding, filename) => {
+    async (encoding, filename, content_type) => {
       const payload =
         filename === "page.html"
           ? "<strong>Literal project text</strong>"
           : "<script>unsafe()</script>";
       const original =
         encoding === "invalid"
-          ? new Uint8Array([0x63, 0x61, 0x66, 0xe9])
+          ? filename.endsWith(".txt")
+            ? new Uint8Array([0x63, 0x61, 0x66, 0xe9])
+            : new Uint8Array([
+                ...new TextEncoder().encode(
+                  filename.endsWith(".csv") ? "Name,Value\ncaf" : "Name\tValue\ncaf",
+                ),
+                0xe9,
+                ...new TextEncoder().encode(filename.endsWith(".csv") ? ",1\n" : "\t1\n"),
+              ])
           : new TextEncoder().encode((encoding === "bom" ? "\ufeff" : "") + payload);
       serve((path) =>
         path === `${base}/files/file`
-          ? json({ ...file, filename })
+          ? json({ ...file, filename, content_type })
           : path.endsWith("/content")
-            ? new Response(original, { headers: { "Content-Type": "text/plain" } })
+            ? new Response(original, { headers: { "Content-Type": content_type } })
             : undefined,
       );
       const client = show(
@@ -1555,54 +1565,66 @@ describe("Factory files", () => {
   );
 
   it.each([
-    "![Remote preview](https://images.example.test/preview.png)",
-    '<img src="https://images.example.test/preview.png" alt="Remote preview">',
-    "![Relative preview](diagrams/example.png)",
-  ])("keeps uploaded Markdown readable without remote image sources: %s", async (image) => {
-    const fetchRequest = vi.fn();
-    vi.stubGlobal("fetch", fetchRequest);
-    serve((path) => {
-      if (path === `${base}/files/file`)
-        return json({ ...file, filename: "notes.md", content_type: "text/markdown" });
-      if (path.endsWith("/content"))
-        return new Response(`# Shared notes\n\nKeep this text.\n\n${image}`, {
-          headers: { "Content-Type": "text/markdown" },
-        });
-      return undefined;
-    });
-    show(
-      <ProjectFileViewer
-        projectId="project"
-        fileId="file"
-        level={image.includes("Relative preview") ? LEVEL_EDIT : LEVEL_READ}
-        onClose={() => {}}
-        onDeleted={() => {}}
-      />,
-    );
-    expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();
-    expect(screen.getByText("Keep this text.")).toBeInTheDocument();
-    expect(document.querySelector('img[src^="https:"], img[src^="http:"], img[srcset]')).toBeNull();
-    expect(fetchRequest.mock.calls.filter(([url]) => url !== "/v1/me")).toEqual([]);
-    expect(
-      vi.mocked(authenticatedFetch).mock.calls.some(([url]) => String(url).includes("/resources/")),
-    ).toBe(false);
-    fireEvent.pointerDown(screen.getByRole("button", { name: /View mode:/ }), {
-      button: 0,
-      ctrlKey: false,
-    });
-    if (image.includes("Relative preview"))
-      expect(screen.getByRole("menuitem", { name: "Edit" })).toBeInTheDocument();
-    else expect(screen.queryByRole("menuitem", { name: "Edit" })).toBeNull();
-    fireEvent.click(screen.getByRole("menuitem", { name: "Source" }));
-    expect(screen.queryByRole("heading", { name: "Shared notes" })).toBeNull();
-    expect(screen.getByText(/# Shared notes/)).toBeInTheDocument();
-    fireEvent.pointerDown(screen.getByRole("button", { name: /View mode:/ }), {
-      button: 0,
-      ctrlKey: false,
-    });
-    fireEvent.click(screen.getByRole("menuitem", { name: "Preview" }));
-    expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();
-  });
+    ["![Remote preview](https://images.example.test/preview.png)", "notes.md", "text/markdown"],
+    [
+      '<img src="https://images.example.test/preview.png" alt="Remote preview">',
+      "notes.md",
+      "text/markdown",
+    ],
+    ["![Relative preview](diagrams/example.png)", "notes.md", "text/markdown"],
+    ["![Remote preview](https://images.example.test/preview.png)", "NOTES.MD", "text/plain"],
+    ["![Relative preview](diagrams/example.png)", "notes.markdown", "text/plain"],
+  ])(
+    "keeps uploaded Markdown readable without remote image sources: %s (%s, %s)",
+    async (image, filename, content_type) => {
+      const fetchRequest = vi.fn();
+      vi.stubGlobal("fetch", fetchRequest);
+      serve((path) => {
+        if (path === `${base}/files/file`) return json({ ...file, filename, content_type });
+        if (path.endsWith("/content"))
+          return new Response(`# Shared notes\n\nKeep this text.\n\n${image}`, {
+            headers: { "Content-Type": content_type },
+          });
+        return undefined;
+      });
+      show(
+        <ProjectFileViewer
+          projectId="project"
+          fileId="file"
+          level={image.includes("Relative preview") ? LEVEL_EDIT : LEVEL_READ}
+          onClose={() => {}}
+          onDeleted={() => {}}
+        />,
+      );
+      expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();
+      expect(screen.getByText("Keep this text.")).toBeInTheDocument();
+      expect(
+        document.querySelector('img[src^="https:"], img[src^="http:"], img[srcset]'),
+      ).toBeNull();
+      expect(fetchRequest.mock.calls.filter(([url]) => url !== "/v1/me")).toEqual([]);
+      expect(
+        vi
+          .mocked(authenticatedFetch)
+          .mock.calls.some(([url]) => String(url).includes("/resources/")),
+      ).toBe(false);
+      fireEvent.pointerDown(screen.getByRole("button", { name: /View mode:/ }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      if (image.includes("Relative preview"))
+        expect(screen.getByRole("menuitem", { name: "Edit" })).toBeInTheDocument();
+      else expect(screen.queryByRole("menuitem", { name: "Edit" })).toBeNull();
+      fireEvent.click(screen.getByRole("menuitem", { name: "Source" }));
+      expect(screen.queryByRole("heading", { name: "Shared notes" })).toBeNull();
+      expect(screen.getByText(/# Shared notes/)).toBeInTheDocument();
+      fireEvent.pointerDown(screen.getByRole("button", { name: /View mode:/ }), {
+        button: 0,
+        ctrlKey: false,
+      });
+      fireEvent.click(screen.getByRole("menuitem", { name: "Preview" }));
+      expect(await screen.findByRole("heading", { name: "Shared notes" })).toBeInTheDocument();
+    },
+  );
 
   it("uses the stored PDF MIME without a filename extension and tolerates scanned geometry", async () => {
     serve((path) => {

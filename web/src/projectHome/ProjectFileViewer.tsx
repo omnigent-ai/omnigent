@@ -504,9 +504,13 @@ function ProjectDocumentBody({
     "application/json": "json",
     "application/xml": "xml",
   };
+  const extension =
+    mime === "text/plain" && /\.(md|markdown)$/i.test(file.filename)
+      ? "md"
+      : (textExtension[mime] ?? "txt");
   const renderPath =
     mime.startsWith("text/") || mime === "application/json" || mime === "application/xml"
-      ? `${file.id}.${textExtension[mime] ?? "txt"}`
+      ? `${file.id}.${extension}`
       : file.filename;
   const supported =
     (mime.startsWith("text/") && mime !== "text/html") ||

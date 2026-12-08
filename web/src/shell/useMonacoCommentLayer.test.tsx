@@ -10,6 +10,10 @@ import { act, cleanup, render } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import type { Comment } from "@/hooks/useComments";
 import type { ActiveSelection } from "./codeViewerHelpers";
+import {
+  ProjectFileScopeContext,
+  type ProjectFileScope,
+} from "@/projectHome/projectFileViewerScope";
 import { useMonacoCommentLayer, type CodeEditorInstance } from "./useMonacoCommentLayer";
 
 // Render comment-layer portals into document.body in tests.
@@ -130,15 +134,23 @@ function Host(props: HookProps & { editorRef: React.RefObject<CodeEditorInstance
   }) as React.ReactElement | null;
 }
 
-function renderLayer(fake: ReturnType<typeof makeFakeEditor>, props: HookProps = {}) {
+function renderLayer(
+  fake: ReturnType<typeof makeFakeEditor>,
+  props: HookProps = {},
+  scope: ProjectFileScope | null = null,
+) {
   const editorRef = { current: fake.editor } as React.RefObject<CodeEditorInstance | null>;
   const onSetActiveSelection = props.onSetActiveSelection ?? vi.fn();
   const utils = render(
-    <Host {...props} editorRef={editorRef} onSetActiveSelection={onSetActiveSelection} />,
+    <ProjectFileScopeContext.Provider value={scope}>
+      <Host {...props} editorRef={editorRef} onSetActiveSelection={onSetActiveSelection} />
+    </ProjectFileScopeContext.Provider>,
   );
   const rerender = (next: HookProps) =>
     utils.rerender(
-      <Host {...next} editorRef={editorRef} onSetActiveSelection={onSetActiveSelection} />,
+      <ProjectFileScopeContext.Provider value={scope}>
+        <Host {...next} editorRef={editorRef} onSetActiveSelection={onSetActiveSelection} />
+      </ProjectFileScopeContext.Provider>,
     );
   return { ...utils, rerender, onSetActiveSelection };
 }
@@ -201,15 +213,50 @@ describe("useMonacoCommentLayer — decorations", () => {
 });
 
 describe("useMonacoCommentLayer — add-comment button", () => {
-  it("shows the floating button for a non-empty selection when commenting is allowed", () => {
-    // WHY: a real text selection + canComment must surface the Add-comment
-    // button (rendered as a portal in document.body).
-    const fake = makeFakeEditor(CONTENT);
-    fake.setSelection(1, 3);
-    renderLayer(fake, { canComment: true });
-    act(() => fake.fire("selection"));
-    expect(document.querySelector("[data-add-comment-btn]")).not.toBeNull();
-  });
+  it.each([false, true])(
+    "shows the floating button for a non-empty selection when commenting is allowed (project=%s)",
+    (project) => {
+      // WHY: a real text selection + canComment must surface the Add-comment
+      // button (rendered as a portal in document.body).
+      const fake = makeFakeEditor(CONTENT);
+      fake.setSelection(1, 3);
+      const { container } = render(<div role="dialog" />);
+      const portalContainer = container.firstElementChild as HTMLElement;
+      renderLayer(
+        fake,
+        { canComment: true },
+        project
+          ? {
+              projectId: "project",
+              owner: "owner",
+              level: 2,
+              portalContainer,
+              file: {
+                id: "file",
+                filename: "notes.txt",
+                title: "Notes",
+                description: "",
+                kind: "upload",
+                content_type: "text/plain",
+                bytes: CONTENT.length,
+                ticket_id: null,
+                session_id: null,
+                user_id: "owner",
+                folder: "",
+                created_at: 0,
+                url: "/v1/projects/project/files/file/content",
+              },
+              onReadDenied: () => {},
+              onReadRefusal: () => {},
+            }
+          : null,
+      );
+      act(() => fake.fire("selection"));
+      const button = document.querySelector("[data-add-comment-btn]")!;
+      expect(button).not.toBeNull();
+      expect(button.parentElement!.parentElement).toBe(project ? portalContainer : document.body);
+    },
+  );
 
   it("hides the button when commenting is not allowed", () => {
     // WHY: with canComment=false the button must never appear even on a real
