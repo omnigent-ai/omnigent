@@ -46,7 +46,11 @@ const LABEL = "Open session";
 // interacting with this menu.
 const NESTED_LAYER =
   "[data-radix-popper-content-wrapper], [role='menu'], [role='listbox'], [role='dialog']";
-const NESTED_OPEN = "[aria-expanded='true'], [data-state='open'], [data-suggestions-open='true']";
+const NESTED_OPEN = "[aria-expanded='true'], [data-state='open']";
+// Only actual nested popups/menus and mention suggestions hold dismissal in the response dropdown;
+// ordinary inline disclosures (such as "Show request") must not block Escape or outside clicks.
+const RESPONSE_NESTED_OPEN =
+  "[aria-haspopup][aria-expanded='true'], [data-suggestions-open='true']";
 const FOCUSABLE = "button:not([disabled]), [href], [tabindex]:not([tabindex='-1'])";
 
 type RowSlot = Exclude<SessionControlSlot, "icon" | "create">;
@@ -94,7 +98,10 @@ function SessionNeedsResponsePopover({
     hasPendingCount && items.length === 0 && snapshotQueries.some((query) => query.isError);
   const contentRef = useRef<HTMLDivElement | null>(null);
 
-  const nestedOpen = useCallback(() => contentRef.current?.querySelector(NESTED_OPEN) != null, []);
+  const nestedOpen = useCallback(
+    () => contentRef.current?.querySelector(RESPONSE_NESTED_OPEN) != null,
+    [],
+  );
   const keepOpenFor = useCallback(
     (event: Event) => {
       const inNested =
