@@ -2376,6 +2376,22 @@ class _UsagePageStore(SqlAlchemyConversationStore):
         return super().list_conversations(*args, **kwargs)  # type: ignore[arg-type]
 
 
+class _StoreWithoutUsageRead:
+    """A store double written before ``list_spawn_tree_usage_page`` existed."""
+
+    def __init__(self, store: SqlAlchemyConversationStore) -> None:
+        self._store = store
+        self.full_tree_listings = 0
+
+    def get_conversation(self, conversation_id: str) -> Conversation | None:
+        return self._store.get_conversation(conversation_id)
+
+    def list_conversations(self, *args: object, **kwargs: object) -> PagedList[Conversation]:
+        if kwargs.get("root_conversation_id") is not None:
+            self.full_tree_listings += 1
+        return self._store.list_conversations(*args, **kwargs)  # type: ignore[arg-type]
+
+
 def _seed_usage_page_tree(
     store: SqlAlchemyConversationStore,
 ) -> tuple[Conversation, Conversation, Conversation, Conversation]:
@@ -2409,8 +2425,9 @@ def test_session_usage_pages_the_stores_usage_read(
     """
     A store's usage read replaces the full-row tree listing with the same sums.
 
-    Each page resumes after the previous page's last member, and the
-    default store, which offers no such read, keeps listing full rows.
+    Each page resumes after the previous page's last member. The default
+    store, whose read returns ``None``, and a store without the read keep
+    listing full rows.
     """
     from omnigent.runtime.policies import builder as builder_mod
     from omnigent.runtime.policies.builder import load_session_usage
@@ -2432,6 +2449,10 @@ def test_session_usage_pages_the_stores_usage_read(
         assert store.cursors[0] is None
         assert store.cursors[1] is not None
     assert store.full_tree_listings == 0
+
+    legacy = _StoreWithoutUsageRead(full_rows)
+    assert load_session_usage(root.id, legacy) == load_session_usage(root.id, full_rows)  # type: ignore[arg-type]
+    assert legacy.full_tree_listings > 0
 
 
 def test_session_usage_lists_full_rows_when_the_store_declines_midway(
