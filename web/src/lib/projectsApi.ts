@@ -548,6 +548,8 @@ export interface ProjectIdentity {
   agent_id: string | null;
   model: string | null;
   effort: string | null;
+  /** Context size in tokens at which its session compacts; absent or `null` for the project's. */
+  compact_tokens?: number | null;
   active_session_id: string | null;
   active_session_state: ProjectIdentitySessionState;
   /** The agent session that created it; `null` or absent when the owner did. */
@@ -560,13 +562,17 @@ export interface ProjectIdentity {
   branches?: ProjectIdentityBranch[];
 }
 
-/** Fields an owner edits; an empty string clears `agent_id`, `model` or `effort`. */
+/**
+ * Fields an owner edits; an empty string clears `agent_id`, `model` or `effort`,
+ * and `0` clears `compact_tokens`.
+ */
 export interface ProjectIdentityInput {
   name?: string;
   instructions?: string;
   agent_id?: string;
   model?: string;
   effort?: string;
+  compact_tokens?: number;
 }
 
 /** Most UTF-8 bytes a persona may hold; mirrors the server bound. */

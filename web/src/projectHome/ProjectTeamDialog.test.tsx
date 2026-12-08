@@ -267,6 +267,7 @@ describe("ProjectTeamDialog", () => {
         builtin: false,
         instructions: "Own scope.",
         scope: { owns: ["plans"], excludes: ["code"] },
+        compact_tokens: 300_000,
       },
     ];
     vi.mocked(projectsApi.updateProjectIdentity).mockResolvedValue({
@@ -292,7 +293,12 @@ describe("ProjectTeamDialog", () => {
     fireEvent.click(screen.getByTestId("project-team-save"));
     await waitFor(() => expect(projectsApi.updateProjectIdentity).toHaveBeenCalled());
     const [, , input] = vi.mocked(projectsApi.updateProjectIdentity).mock.calls[0];
-    expect(input).toMatchObject({ name: "Planner", instructions: "Own plans." });
+    // A saved compaction size rides along unchanged.
+    expect(input).toMatchObject({
+      name: "Planner",
+      instructions: "Own plans.",
+      compact_tokens: 300_000,
+    });
     expect(input).not.toHaveProperty("scope");
   });
 });

@@ -17,14 +17,17 @@ if TYPE_CHECKING:
 
 @dataclass(frozen=True)
 class RoleSessionSettings:
-    """A role's model and reasoning effort; ``None`` leaves the harness's own default.
+    """A role's session settings; ``None`` leaves the harness's own default.
 
     :param model: Model id, e.g. ``"provider/model-id"``.
     :param effort: Reasoning effort, e.g. ``"high"``.
+    :param compact_tokens: Context size in tokens at which the role's own session
+        compacts, e.g. ``200000``. Workers don't inherit it.
     """
 
     model: str | None = None
     effort: str | None = None
+    compact_tokens: int | None = None
 
     def create_fields(self) -> dict[str, str]:
         """The values that are set, as session-create fields."""
@@ -42,7 +45,11 @@ def _config_text(config: dict[str, Any], *keys: str) -> str | None:
 
 def role_own_settings(identity: ProjectIdentity) -> RoleSessionSettings:
     """What the role sets itself, without the project's defaults."""
-    return RoleSessionSettings(model=identity.model or None, effort=identity.effort or None)
+    return RoleSessionSettings(
+        model=identity.model or None,
+        effort=identity.effort or None,
+        compact_tokens=identity.compact_tokens or None,
+    )
 
 
 def role_session_settings(project: Project, identity: ProjectIdentity) -> RoleSessionSettings:
@@ -52,6 +59,7 @@ def role_session_settings(project: Project, identity: ProjectIdentity) -> RoleSe
     return RoleSessionSettings(
         model=own.model or _config_text(config, "model", "model_override"),
         effort=own.effort or _config_text(config, "effort", "reasoning_effort"),
+        compact_tokens=own.compact_tokens,
     )
 
 

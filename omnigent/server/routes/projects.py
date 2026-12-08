@@ -1479,6 +1479,7 @@ def create_projects_router(
             agent_id=body.agent_id,
             model=body.model,
             effort=body.effort,
+            compact_tokens=body.compact_tokens,
             created_by_session_id=source_session,
             scope=body.scope.model_dump() if body.scope is not None else None,
         )
@@ -1512,6 +1513,10 @@ def create_projects_router(
             )
         if body.name is not None and body.name.strip() != LEAD_NAME:
             raise OmnigentError("The Lead can't be renamed", code=ErrorCode.INVALID_INPUT)
+        if body.compact_tokens:
+            raise OmnigentError(
+                "The Lead's session has no compaction size", code=ErrorCode.INVALID_INPUT
+            )
         defaults = {
             field: getattr(body, field) or None
             for field in ("agent_id", "model", "effort")
@@ -1566,8 +1571,8 @@ def create_projects_router(
             return await _update_lead(request, project, user_id, body)
         clear = frozenset(
             field
-            for field in ("agent_id", "model", "effort")
-            if getattr(body, field) == "" and field in body.model_fields_set
+            for field in ("agent_id", "model", "effort", "compact_tokens")
+            if getattr(body, field) in ("", 0) and field in body.model_fields_set
         )
         current = await asyncio.to_thread(
             project_store.get_identity, project.id, _identity_id(identity_id), user_id=user_id
@@ -1601,6 +1606,7 @@ def create_projects_router(
             agent_id=body.agent_id or None,
             model=body.model or None,
             effort=body.effort or None,
+            compact_tokens=body.compact_tokens or None,
             clear=clear,
             agent_editor=is_agent_call(request),
             scope=body.scope.model_dump() if body.scope is not None else None,
@@ -1719,6 +1725,7 @@ def create_projects_router(
             "agent_id": identity.agent_id,
             "model": identity.model,
             "effort": identity.effort,
+            "compact_tokens": identity.compact_tokens,
             "scope": identity.scope,
             "project_agent_id": identity.project_agent_id,
             "created_by_session_id": identity.created_by_session_id,
@@ -1780,6 +1787,7 @@ def create_projects_router(
             agent_id=retired.get("agent_id"),
             model=retired.get("model"),
             effort=retired.get("effort"),
+            compact_tokens=retired.get("compact_tokens"),
             created_by_session_id=retired.get("created_by_session_id"),
             scope=retired.get("scope"),
         )

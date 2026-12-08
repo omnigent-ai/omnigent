@@ -1091,7 +1091,9 @@ async def test_identity_tools_no_longer_take_or_return_scope() -> None:
         assert {"owns", "does_not_own", "scope"}.isdisjoint(model.model_fields)
     with pytest.raises(ValueError):
         CreateIdentity(name="PM", instructions="Plan.", owns=["plans"])
-    with pytest.raises(ValueError, match="new name, instructions, model or effort"):
+    with pytest.raises(
+        ValueError, match="new name, instructions, model, effort or compact_tokens"
+    ):
         UpdateIdentity(identity="PM")
     assert "owns" not in TICKET_TOOLS["sys_project_identity_create"]().description()
 

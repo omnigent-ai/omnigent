@@ -26,6 +26,7 @@ import {
   type ProjectIdentity,
   type ProjectIdentityInput,
 } from "@/lib/projectsApi";
+import { IdentityCompactTokensField } from "./IdentityCompactTokensField";
 import { IdentityModelEffortFields, type IdentitySessionChoice } from "./IdentityModelEffortFields";
 import { IdentityProposalCards, useIdentityProposals } from "./IdentityProposalCards";
 import { ProjectKpiTiles } from "./ProjectKpis";
@@ -41,6 +42,8 @@ const BYTES_SHOWN_FROM = Math.floor(PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES * 0.
 interface IdentityDraft extends IdentitySessionChoice {
   name: string;
   instructions: string;
+  /** Tokens as a string, or "" for the project's default. */
+  compactTokens: string;
 }
 
 const EMPTY_DRAFT: IdentityDraft = {
@@ -49,6 +52,7 @@ const EMPTY_DRAFT: IdentityDraft = {
   agentId: "",
   model: "",
   effort: "",
+  compactTokens: "",
 };
 
 /** Starting points for a new team member; each prefills its name and instructions. */
@@ -90,6 +94,7 @@ function draftOf(identity: ProjectIdentity): IdentityDraft {
     agentId: identity.agent_id ?? "",
     model: identity.model ?? "",
     effort: identity.effort ?? "",
+    compactTokens: identity.compact_tokens ? String(identity.compact_tokens) : "",
   };
 }
 
@@ -103,7 +108,11 @@ function inputOf(draft: IdentityDraft, builtin: boolean): ProjectIdentityInput {
   // The Lead keeps its name; its agent, model and effort are the project's defaults.
   // Saves never send a scope, so any scope stored earlier is left as it was.
   if (builtin) return session;
-  return { name: draft.name.trim(), ...session };
+  return {
+    name: draft.name.trim(),
+    ...session,
+    compact_tokens: draft.compactTokens ? Number(draft.compactTokens) : 0,
+  };
 }
 
 /** A small count of the proposed changes waiting on one team member. */
@@ -197,7 +206,9 @@ export function ProjectTeamDialog({
     setDraft(identity ? draftOf(identity) : EMPTY_DRAFT);
   };
   const canRoute = project !== undefined && !shared;
-  const customRuntime = Boolean(draft.agentId || draft.model || draft.effort);
+  const customRuntime = Boolean(
+    draft.agentId || draft.model || draft.effort || (!isLead && draft.compactTokens),
+  );
   // The header carries the member's name; any role but the Lead edits it in place.
   const memberHeader = (
     <div className="flex items-center gap-3" data-testid="project-team-identity">
@@ -526,6 +537,13 @@ export function ProjectTeamDialog({
                           defaultLabel={isLead ? "Default" : "Project default"}
                           onChange={(next) => setDraft({ ...draft, ...next })}
                         />
+                        {!isLead && (
+                          <IdentityCompactTokensField
+                            value={draft.compactTokens}
+                            disabled={busy}
+                            onChange={(compactTokens) => setDraft({ ...draft, compactTokens })}
+                          />
+                        )}
                         {!isLead && (
                           <span
                             className="text-xs text-muted-foreground"

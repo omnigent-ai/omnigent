@@ -132,6 +132,9 @@ def normalize_project_description(description: str) -> str:
 
 # Most UTF-8 bytes an identity's persona may hold; added to its sessions' instructions.
 PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES = 8_000
+# Context sizes, in tokens, at which a role's session may compact.
+PROJECT_IDENTITY_COMPACT_TOKENS_MIN = 20_000
+PROJECT_IDENTITY_COMPACT_TOKENS_MAX = 1_000_000
 # Most characters in a persona proposal's reason, and how many may wait in one project.
 IDENTITY_PROPOSAL_REASON_MAX_CHARS = 1_000
 IDENTITY_PROPOSALS_MAX_PENDING = 10
@@ -197,6 +200,8 @@ class ProjectIdentity:
     :param agent_id: Default agent for new sessions, or ``None`` for the project's.
     :param model: Default model override, or ``None``.
     :param effort: Default reasoning effort, or ``None``.
+    :param compact_tokens: Context size in tokens at which its session compacts, or
+        ``None`` for the project's default.
     :param active_session_id: The identity's current session, or ``None``.
     :param created_by_session_id: The agent session that created it, or ``None``
         when the owner did; agents may edit only agent-created identities.
@@ -215,6 +220,7 @@ class ProjectIdentity:
     agent_id: str | None = None
     model: str | None = None
     effort: str | None = None
+    compact_tokens: int | None = None
     active_session_id: str | None = None
     created_by_session_id: str | None = None
     scope: dict[str, list[str]] | None = None

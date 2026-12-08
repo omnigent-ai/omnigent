@@ -514,6 +514,7 @@ class ProjectStore(ABC):
         agent_id: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        compact_tokens: int | None = None,
         created_by_session_id: str | None = None,
         scope: Mapping[str, Sequence[str]] | None = None,
     ) -> ProjectIdentity:
@@ -538,6 +539,7 @@ class ProjectStore(ABC):
         agent_id: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        compact_tokens: int | None = None,
         clear: frozenset[str] = frozenset(),
         agent_editor: bool = False,
         scope: Mapping[str, Sequence[str]] | None = None,

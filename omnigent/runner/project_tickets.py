@@ -456,8 +456,8 @@ async def _list_roles(base: str, request: Any) -> list[dict[str, Any]]:
 
 
 def _role_settings(role: dict[str, Any]) -> dict[str, Any]:
-    """The model and effort a role sets itself; one without runs at the project's defaults."""
-    return {key: role[key] for key in ("model", "effort") if role.get(key)}
+    """The settings a role sets itself; one without runs at the project's defaults."""
+    return {key: role[key] for key in ("model", "effort", "compact_tokens") if role.get(key)}
 
 
 def _role_summary(role: dict[str, Any]) -> dict[str, Any]:

@@ -791,6 +791,30 @@ async def test_a_roles_model_and_effort_switch_its_live_session_and_start_its_ne
     assert await settings(replacement["active_session_id"]) == ("role-model", "high")
 
 
+async def test_a_roles_compaction_size_saves_within_bounds_and_clears(
+    project_client: httpx.AsyncClient,
+) -> None:
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    identities = f"/v1/projects/{created['id']}/identities"
+    pm = await project_client.post(
+        identities, json={"name": "PM", "instructions": "Plan.", "compact_tokens": 200_000}
+    )
+    assert pm.json()["compact_tokens"] == 200_000
+    role = f"{identities}/{pm.json()['id']}"
+    for outside in (19_999, 1_000_001):
+        refused = await project_client.patch(role, json={"compact_tokens": outside})
+        assert refused.status_code == 422, outside
+    # A rename leaves it; 0 returns it to the project's default.
+    renamed = await project_client.patch(role, json={"name": "Planner"})
+    assert renamed.json()["compact_tokens"] == 200_000
+    cleared = await project_client.patch(role, json={"compact_tokens": 0})
+    assert cleared.json()["compact_tokens"] is None
+    lead = await project_client.patch(
+        f"{identities}/orchestrator", json={"compact_tokens": 200_000}
+    )
+    assert lead.status_code == 400
+
+
 async def test_the_polled_team_listing_reads_each_role_in_a_batch(
     multi_user_client: httpx.AsyncClient,
 ) -> None:

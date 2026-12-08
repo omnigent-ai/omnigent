@@ -7,6 +7,8 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from omnigent.entities.project import (
     IDENTITY_PROPOSAL_REASON_MAX_CHARS,
     MANDATE_PROPOSAL_MAX_BYTES,
+    PROJECT_IDENTITY_COMPACT_TOKENS_MAX,
+    PROJECT_IDENTITY_COMPACT_TOKENS_MIN,
     PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES,
     PROJECT_MANDATE_MAX_BYTES,
 )
@@ -214,6 +216,10 @@ _ROLE_MODEL_HELP = (
     "e.g. 'provider/model-id'."
 )
 _ROLE_EFFORT_HELP = "Reasoning effort its sessions and the workers it starts run at, e.g. 'high'."
+_ROLE_COMPACT_HELP = (
+    "Context size in tokens at which the role's own session compacts, e.g. 200000; its "
+    "workers don't inherit it."
+)
 
 
 class CreateIdentity(BaseModel):
@@ -228,6 +234,12 @@ class CreateIdentity(BaseModel):
     )
     effort: RoleEffort | None = Field(
         default=None, description=f"{_ROLE_EFFORT_HELP} Omit for the project's default."
+    )
+    compact_tokens: int | None = Field(
+        default=None,
+        ge=PROJECT_IDENTITY_COMPACT_TOKENS_MIN,
+        le=PROJECT_IDENTITY_COMPACT_TOKENS_MAX,
+        description=f"{_ROLE_COMPACT_HELP} Omit for the project's default.",
     )
 
 
@@ -254,11 +266,22 @@ class UpdateIdentity(BaseModel):
         default=None,
         description=f"{_ROLE_EFFORT_HELP} '' returns it to the project's default.",
     )
+    compact_tokens: int | None = Field(
+        default=None,
+        ge=0,
+        le=PROJECT_IDENTITY_COMPACT_TOKENS_MAX,
+        description=f"{_ROLE_COMPACT_HELP} 0 returns it to the project's default.",
+    )
 
     @model_validator(mode="after")
     def _has_change(self) -> "UpdateIdentity":
-        if all(value is None for value in (self.name, self.instructions, self.model, self.effort)):
-            raise ValueError("Give a new name, instructions, model or effort")
+        changes = (self.name, self.instructions, self.model, self.effort, self.compact_tokens)
+        if all(value is None for value in changes):
+            raise ValueError("Give a new name, instructions, model, effort or compact_tokens")
+        if self.compact_tokens and self.compact_tokens < PROJECT_IDENTITY_COMPACT_TOKENS_MIN:
+            raise ValueError(
+                f"compact_tokens must be at least {PROJECT_IDENTITY_COMPACT_TOKENS_MIN}, or 0"
+            )
         return self
 
 
@@ -684,10 +707,11 @@ class SysProjectIdentityCreateTool(_TicketTool):
 class SysProjectIdentityUpdateTool(_TicketTool):
     tool_name = "sys_project_identity_update"
     help_text = (
-        "Rename an agent-created project identity, replace its persona, or set the model and "
-        "reasoning effort it runs at. Identities the owner created are owner-only and refuse "
-        "agent edits; propose a persona change to one with sys_project_identity_propose, and "
-        "ask the owner to set its model or effort in the Team dialog. Only the owner can "
+        "Rename an agent-created project identity, replace its persona, or set the model, "
+        "reasoning effort or compaction size it runs at. Identities the owner created are "
+        "owner-only and refuse agent edits; propose a persona change to one with "
+        "sys_project_identity_propose, and ask the owner to set its other settings in the Team "
+        "dialog. Only the owner can "
         "delete identities. Running sessions keep the old persona until they restart; a new "
         "model or effort applies from the role's next turn, and workers it starts use it "
         "unless they pick their own."

@@ -6987,6 +6987,8 @@ class ProjectIdentityRequest(BaseModel):
     :param agent_id: Default agent for its sessions; empty clears it.
     :param model: Default model override; empty clears it.
     :param effort: Default reasoning effort, e.g. ``"high"``; empty clears it.
+    :param compact_tokens: Context size in tokens at which its session compacts,
+        e.g. ``200000``; ``0`` clears it.
     :param scope: What the role owns and doesn't; empty lists clear it.
     """
 
@@ -6997,7 +6999,25 @@ class ProjectIdentityRequest(BaseModel):
     agent_id: str | None = None
     model: str | None = None
     effort: str | None = None
+    compact_tokens: int | None = None
     scope: ProjectRoleScope | None = None
+
+    @field_validator("compact_tokens")
+    @classmethod
+    def _compact_tokens_in_range(cls, value: int | None) -> int | None:
+        from omnigent.entities.project import (
+            PROJECT_IDENTITY_COMPACT_TOKENS_MAX,
+            PROJECT_IDENTITY_COMPACT_TOKENS_MIN,
+        )
+
+        if value and not (
+            PROJECT_IDENTITY_COMPACT_TOKENS_MIN <= value <= PROJECT_IDENTITY_COMPACT_TOKENS_MAX
+        ):
+            raise ValueError(
+                f"compact_tokens must be {PROJECT_IDENTITY_COMPACT_TOKENS_MIN:,}–"
+                f"{PROJECT_IDENTITY_COMPACT_TOKENS_MAX:,}, or 0 to clear it"
+            )
+        return value
 
     @field_validator("model")
     @classmethod

@@ -1027,6 +1027,8 @@ class SqlProjectIdentity(OmnigentBase):
     agent_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     model: Mapped[str | None] = mapped_column(String(256), nullable=True)
     effort: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    # Context size in tokens at which the role's session compacts; NULL for the project's.
+    compact_tokens: Mapped[int | None] = mapped_column(Integer, nullable=True)
     # The one session currently working for this identity (single-tracked).
     active_session_id: Mapped[str | None] = mapped_column(Uuid16(), nullable=True)
     # The agent session that created it; NULL for owner-made identities, which

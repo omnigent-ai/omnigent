@@ -7687,6 +7687,19 @@
             "description": "Default agent for its sessions; empty clears it.",
             "title": "Agent Id"
           },
+          "compact_tokens": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Context size in tokens at which its session compacts, e.g. `200000`; `0` clears it.",
+            "title": "Compact Tokens"
+          },
           "effort": {
             "anyOf": [
               {

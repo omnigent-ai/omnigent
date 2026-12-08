@@ -436,6 +436,7 @@ def _identity_entity(row: SqlProjectIdentity) -> ProjectIdentity:
         agent_id=row.agent_id,
         model=row.model,
         effort=row.effort,
+        compact_tokens=row.compact_tokens,
         active_session_id=row.active_session_id,
         created_by_session_id=row.created_by_session_id,
         scope=row.scope,
@@ -2036,6 +2037,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         agent_id: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        compact_tokens: int | None = None,
         created_by_session_id: str | None = None,
         scope: Mapping[str, Sequence[str]] | None = None,
     ) -> ProjectIdentity:
@@ -2069,6 +2071,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 created_by_session_id=created_by_session_id,
             )
             row.scope = stored_scope
+            row.compact_tokens = compact_tokens or None
             invalidate_after_commit(session, project_id, ROLE_INPUTS)
             return _identity_entity(row)
 
@@ -2085,6 +2088,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         agent_id: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        compact_tokens: int | None = None,
         clear: frozenset[str] = frozenset(),
         agent_editor: bool = False,
         scope: Mapping[str, Sequence[str]] | None = None,
@@ -2129,6 +2133,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                 ("agent_id", agent_id),
                 ("model", model),
                 ("effort", effort),
+                ("compact_tokens", compact_tokens),
             ):
                 if field_name in clear:
                     setattr(row, field_name, None)

@@ -40,6 +40,11 @@ async def test_the_lead_retires_a_role_and_the_owner_restores_it(
         await role("Merger"),
         await role("zz Busy"),
     )
+    # Its compaction size comes back with it.
+    sized = await client.patch(
+        f"{base}/{designer['id']}", json={"compact_tokens": 150_000}, headers=owner
+    )
+    assert sized.status_code == 200, sized.text
     # Instructions that still name the designer: any case and spacing, a possessive too.
     writer = await role("zz Writer", "Send layouts to the ZZ  designer's queue.")
     await role("zz Planner", "The zz Designers guild reviews plans.")
@@ -126,6 +131,7 @@ async def test_the_lead_retires_a_role_and_the_owner_restores_it(
     restored = await client.post(f"{base}/{designer['id']}/restore", headers=owner)
     assert restored.status_code == 200, restored.text
     assert (restored.json()["id"], restored.json()["name"]) == (designer["id"], "zz Designer")
+    assert restored.json()["compact_tokens"] == 150_000
     after = (await client.get(base, headers=owner)).json()
     assert designer["id"] in [entry["id"] for entry in after["data"]]
     assert after["retired"] == []

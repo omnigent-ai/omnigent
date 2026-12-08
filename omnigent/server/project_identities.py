@@ -140,6 +140,7 @@ def identity_response(identity: ProjectIdentity, state: IdentitySessionState) ->
         "agent_id": identity.agent_id,
         "model": identity.model,
         "effort": identity.effort,
+        "compact_tokens": identity.compact_tokens,
         "active_session_id": identity.active_session_id,
         "active_session_state": state,
         "created_by_session_id": identity.created_by_session_id,
