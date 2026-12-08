@@ -15,6 +15,7 @@ import logging
 import os
 import random
 import time
+import uuid
 from collections import Counter
 from typing import Any, Literal
 
@@ -338,16 +339,15 @@ class ProjectTicketNotifications:
             app, project, session_id, stable_id=stable_id, text=text
         ):
             return True
-        delivered = await self._deliver_now(
+        # The session is being woken anyway, so what is held for it goes first, ahead of
+        # the turn that may refer to it.
+        try:
+            await self._deliver_held(app, session_id, now=time.time(), project=project)
+        except Exception:
+            _logger.warning("Could not send held turns to %s", session_id, exc_info=True)
+        return await self._deliver_now(
             app, project, session_id, stable_id=stable_id, text=text, automatic=automatic
         )
-        if delivered:
-            # The session is being woken anyway, so nothing held for it waits longer.
-            try:
-                await self._deliver_held(app, session_id, now=time.time(), project=project)
-            except Exception:
-                _logger.warning("Could not send held turns to %s", session_id, exc_info=True)
-        return delivered
 
     async def _deliver_now(
         self,
@@ -433,8 +433,9 @@ class ProjectTicketNotifications:
     ) -> None:
         """Deliver everything held for *session_id* as one turn, then forget it.
 
-        A role that moved to a new session gets them there. Turns nobody can take are
-        retried later, and given up after :attr:`give_up_seconds`.
+        A role whose session was lost gets them in its restored or new session. Turns
+        no session can take yet are retried while the role exists, and given up after
+        :attr:`give_up_seconds` or once the role is gone.
         """
         held = await asyncio.to_thread(self.tickets.held_role_wakes, session_id)
         if not held:
@@ -442,13 +443,11 @@ class ProjectTicketNotifications:
         first = held[0]
         stable_ids = [turn["stable_id"] for turn in held]
         if project is None:
-            project = await asyncio.to_thread(
-                self.projects.get, first["project_id"], user_id=first["user_id"]
-            )
-        target = (
+            project = await self._held_project(first)
+        target, role_exists = (
             await self._held_target(app, project, session_id, first["identity_id"])
             if project is not None
-            else None
+            else (None, False)
         )
         if project is not None and target is not None:
             if await self._deliver_now(
@@ -460,11 +459,12 @@ class ProjectTicketNotifications:
             ):
                 await asyncio.to_thread(self.tickets.release_role_wakes, session_id, stable_ids)
                 return
-            if first["created_at"] > now - self.give_up_seconds:
-                await asyncio.to_thread(
-                    self.tickets.postpone_role_wakes, session_id, int(now) + HELD_RETRY_SECONDS
-                )
-                return
+        within_cap = first["created_at"] > now - self.give_up_seconds
+        if (target is not None or role_exists) and within_cap:
+            await asyncio.to_thread(
+                self.tickets.postpone_role_wakes, session_id, int(now) + HELD_RETRY_SECONDS
+            )
+            return
         _logger.warning(
             "Gave up on %d held turn(s) for session %s of project %s: no session can take them",
             len(held),
@@ -473,10 +473,26 @@ class ProjectTicketNotifications:
         )
         await asyncio.to_thread(self.tickets.release_role_wakes, session_id, stable_ids)
 
+    async def _held_project(self, turn: dict[str, Any]) -> Project | None:
+        """The project held turns belong to, read as its owner then, or as its owner now."""
+        project = await asyncio.to_thread(
+            self.projects.get, turn["project_id"], user_id=turn["user_id"]
+        )
+        if project is not None:
+            return project
+        owner = await asyncio.to_thread(self.tickets.project_owner_id, turn["project_id"])
+        if owner is None or owner == turn["user_id"]:
+            return None
+        return await asyncio.to_thread(self.projects.get, turn["project_id"], user_id=owner)
+
     async def _held_target(
         self, app: Any, project: Project, session_id: str, identity_id: str | None
-    ) -> str | None:
-        """The session held turns go to: their own, or their role's new one if it moved."""
+    ) -> tuple[str | None, bool]:
+        """Where held turns go, and whether their role still exists.
+
+        That is their own session while it is live, else the role's current session,
+        restored first as a mention restores it.
+        """
         conversation = await asyncio.to_thread(
             self.inputs.conversations.get_conversation, session_id
         )
@@ -485,15 +501,38 @@ class ProjectTicketNotifications:
             and not conversation.archived
             and conversation.project_id == project.id
         ):
-            return session_id
+            return session_id, True
         if identity_id is None:
-            return None
+            return None, False
         wanted = identity_id.replace("-", "").lower()
-        for identity in await project_identities(app, project):
-            moved_to = identity.active_session_id
-            if identity.id.replace("-", "").lower() == wanted and moved_to != session_id:
-                return moved_to
-        return None
+        identity = next(
+            (
+                identity
+                for identity in await project_identities(app, project)
+                if identity.id.replace("-", "").lower() == wanted
+            ),
+            None,
+        )
+        if identity is None:
+            return None, False
+        if identity.active_session_id and identity.active_session_id != session_id:
+            return identity.active_session_id, True
+        targets = getattr(app.state, "persona_mention_targets", None)
+        if targets is None:
+            return None, True
+        from omnigent.server.persona_mentions import Mention
+        from omnigent.server.project_orchestrator_rollover import _owner_request
+
+        try:
+            restored = await targets.open(
+                _owner_request(app, uuid.uuid4().hex, None),
+                project,
+                Mention(identity.id, identity.name),
+            )
+        except Exception:
+            _logger.warning("Could not restore role %s's session", identity.id, exc_info=True)
+            return None, True
+        return restored, True
 
     async def _route_to_workers(
         self,

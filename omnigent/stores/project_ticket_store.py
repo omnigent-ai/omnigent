@@ -4996,6 +4996,16 @@ class ProjectTicketStore:
                 )
             )
 
+    def project_owner_id(self, project_id: str) -> str | None:
+        """Privileged delivery worker: a project's current owner, or ``None`` if it is gone."""
+        with self._session("project_owner_for_held_turns") as session:
+            return session.scalar(
+                select(SqlProject.user_id).where(
+                    SqlProject.workspace_id == current_workspace_id(),
+                    SqlProject.id == _identifier(project_id),
+                )
+            )
+
     def postpone_role_wakes(self, session_id: str, until: int) -> None:
         """Retry a session's held turns at *until*, after nothing could take them."""
         with self._write("postpone_role_wakes") as session:

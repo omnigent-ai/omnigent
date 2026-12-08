@@ -1806,14 +1806,8 @@ async def test_notification_enqueue_survives_crash_without_duplicate_message(
     assert service.tickets.pending_notifications() == []
 
 
-async def test_a_roles_routine_review_turns_wait_for_one_digest_and_a_person_takes_them_along(
-    project_client, project_app, db_uri, monkeypatch
-):
-    """With the setting on, Review traffic waits; a person's mention goes at once."""
-    clock = [time.time()]
-    monkeypatch.setattr(notifications_module, "time", SimpleNamespace(time=lambda: clock[0]))
-    store = SqlAlchemyConversationStore(db_uri)
-    service = project_app.state.project_ticket_notifications
+async def _review_digest_project(project_client, store) -> SimpleNamespace:
+    """A project with a 12-minute role digest, a Reviewer and a Builder linked to a ticket."""
     created = (await project_client.post("/v1/projects", json={"name": "Digest"})).json()
     project_path = f"/v1/projects/{created['id']}"
     setting = {"role_wake_digest": {"minutes": 12}}
@@ -1836,18 +1830,47 @@ async def test_a_roles_routine_review_turns_wait_for_one_digest_and_a_person_tak
     ticket = (await project_client.post(tickets, json={"title": "Fix it"})).json()
     path = f"{tickets}/{ticket['id']}"
     await project_client.post(f"{path}/sessions", json={"session_id": builder}, headers=as_builder)
+    return SimpleNamespace(
+        project_path=project_path,
+        path=path,
+        reviewer=reviewer,
+        as_builder=as_builder,
+        roles=roles,
+    )
+
+
+async def _hold_three_review_turns(project_client, digest) -> None:
+    """Enter Review and post two notes; each becomes a held turn for the Reviewer."""
+    moved = await project_client.patch(
+        digest.path,
+        json={"stage_id": "code_review", "comment": f"At {'a' * 40}"},
+        headers=digest.as_builder,
+    )
+    assert moved.status_code == 200, moved.text
+    for note in ("Note one", "Note two"):
+        await project_client.post(
+            f"{digest.path}/comments", json={"text": note}, headers=digest.as_builder
+        )
+    await asyncio.gather(*ticket_routes._mention_tasks)
+
+
+async def test_a_roles_routine_review_turns_wait_for_one_digest_and_a_person_takes_them_along(
+    project_client, project_app, db_uri, monkeypatch
+):
+    """With the setting on, Review traffic waits; a person's mention goes at once."""
+    clock = [time.time()]
+    monkeypatch.setattr(notifications_module, "time", SimpleNamespace(time=lambda: clock[0]))
+    store = SqlAlchemyConversationStore(db_uri)
+    service = project_app.state.project_ticket_notifications
+    digest_project = await _review_digest_project(project_client, store)
+    project_path, path = digest_project.project_path, digest_project.path
+    reviewer, as_builder = digest_project.reviewer, digest_project.as_builder
 
     def reviewer_turns() -> list[str]:
         return [item.data.content[0]["text"] for item in store.list_pending_inputs(reviewer)]
 
     before = len(reviewer_turns())
-    moved = await project_client.patch(
-        path, json={"stage_id": "code_review", "comment": f"At {'a' * 40}"}, headers=as_builder
-    )
-    assert moved.status_code == 200, moved.text
-    for note in ("Note one", "Note two"):
-        await project_client.post(f"{path}/comments", json={"text": note}, headers=as_builder)
-    await asyncio.gather(*ticket_routes._mention_tasks)
+    await _hold_three_review_turns(project_client, digest_project)
     await service.flush_page(project_app)
     assert len(reviewer_turns()) == before
 
@@ -1863,16 +1886,42 @@ async def test_a_roles_routine_review_turns_wait_for_one_digest_and_a_person_tak
     assert len(reviewer_turns()) == before + 1
     await project_client.post(f"{path}/comments", json={"text": "@Reviewer please look now"})
     await asyncio.gather(*ticket_routes._mention_tasks)
-    woken = reviewer_turns()[before + 1 :]
-    assert len(woken) == 2
-    assert any("please look now" in turn for turn in woken)
-    assert any("Note three" in turn for turn in woken)
+    # The held turn goes first, ahead of the turn that may refer to it.
+    held, person = reviewer_turns()[before + 1 :]
+    assert "Note three" in held and "please look now" in person
 
     # With the setting off, Review traffic goes at once again.
     assert (await project_client.patch(project_path, json={"config": {}})).status_code == 200
     await project_client.post(f"{path}/comments", json={"text": "Note four"}, headers=as_builder)
     await asyncio.gather(*ticket_routes._mention_tasks)
     assert "Note four" in reviewer_turns()[-1]
+
+
+async def test_held_turns_for_a_lost_role_session_wait_for_its_restored_one(
+    project_client, project_app, db_uri, monkeypatch
+):
+    """An archived role session is restored, and held turns retry until it can take them."""
+    clock = [time.time()]
+    monkeypatch.setattr(notifications_module, "time", SimpleNamespace(time=lambda: clock[0]))
+    store = SqlAlchemyConversationStore(db_uri)
+    service = project_app.state.project_ticket_notifications
+    digest_project = await _review_digest_project(project_client, store)
+    await _hold_three_review_turns(project_client, digest_project)
+    store.update_conversation(digest_project.reviewer, archived=True)
+
+    clock[0] += 12 * 60
+    await service.flush_page(project_app)
+    roles = (await project_client.get(digest_project.roles)).json()["data"]
+    restored = next(role for role in roles if role["name"] == "Reviewer")["active_session_id"]
+    assert restored != digest_project.reviewer
+    assert service.tickets.held_role_wakes(digest_project.reviewer)
+
+    store.set_host_id(restored, uuid4().hex, "/tmp/project")
+    clock[0] += notifications_module.HELD_RETRY_SECONDS
+    await service.flush_page(project_app)
+    [digest] = [item.data.content[0]["text"] for item in store.list_pending_inputs(restored)][-1:]
+    assert "3 routine updates" in digest and "Note two" in digest
+    assert service.tickets.held_role_wakes(digest_project.reviewer) == []
 
 
 def test_a_failing_project_backs_off_exponentially_with_jitter():
