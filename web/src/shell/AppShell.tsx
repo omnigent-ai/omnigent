@@ -555,9 +555,15 @@ function useHeaderConversation(conversationId: string | undefined, conversations
   const hasAgentInfo =
     serverConversationId != null && agentHasInfo(boundAgent, serverConversationId);
   const { forkDisabledReason } = useSessionActionRestrictions(serverConversationId, activeConv);
+  const archived =
+    (isChildSession
+      ? (parentConv?.archived ?? parentSession?.archived)
+      : (activeConv?.archived ??
+        (activeSessionMatchesConversation ? activeSession?.archived : false))) === true;
   return {
     activeConv,
     activeSession,
+    archived,
     boundAgent,
     permissionLevel,
     isChildSession,
@@ -3855,6 +3861,7 @@ function AppShellImpl() {
                       header.activeSession?.workspace ?? header.activeConv?.workspace
                     }
                     permissionLevel={header.permissionLevel}
+                    archived={header.archived}
                     actionConversation={header.actionConversation}
                     conversationTitle={header.conversationTitle}
                     projectName={header.projectName}
