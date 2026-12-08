@@ -64,7 +64,10 @@ async def test_claude_start_redelivery_resolves_an_older_child_directly(
     parent = store.create_conversation(agent_id=uuid.uuid4().hex)
     first = await _persist_external_subagent_start(parent.id, parent, _start("older"), store)
     for index in range(120):
-        await _persist_external_subagent_start(parent.id, parent, _start(f"newer-{index}"), store)
+        sibling = store.create_conversation(
+            parent_conversation_id=parent.id, title=f"Explore:newer-{index}"
+        )
+        store.set_labels(sibling.id, {_CLAUDE_NATIVE_SUBAGENT_ID_LABEL_KEY: f"newer-{index}"})
     reads = _forbid_sibling_reads(store, monkeypatch)
     assert (
         await _persist_external_subagent_start(parent.id, parent, _start("older"), store) == first

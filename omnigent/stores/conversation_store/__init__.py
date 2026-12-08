@@ -1055,7 +1055,10 @@ class ConversationStore(ABC):
             A key with no values matches nothing.
         :param limit: Stop after this many matches; ``None`` returns every match.
         :returns: The matching children, newest first.
+        :raises ValueError: If *limit* is not positive.
         """
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be positive")
         wanted = {key: frozenset(values) for key, values in labels.items() if values}
         matches: list[Conversation] = []
         if not wanted:
