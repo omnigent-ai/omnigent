@@ -461,7 +461,9 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
         ]
         for form in ("inprocess", "http")
         if (state, form) != ("deadline-cancel", "http")
-    ],
+    ]
+    + [("placed-lead-no-runner", form) for form in ("inprocess", "http")]
+    + [("placed-lead-other-replica", "inprocess"), ("placed-lead-managed-offline", "inprocess")],
 )
 async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     client_for: Any,
@@ -476,6 +478,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         pytest.skip("HTTP archival is a counted no-op")
     two_processes = state.startswith("two-processes")
     archive_failure = state == "two-processes-archive-failure"
+    split_plane = state == "placed-lead-no-runner" and form == "http"
     first = client_for("factory")
     second = client_for("factory") if two_processes else first
     _use_role_form(first, form)
@@ -484,6 +487,119 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     project_id, identity_id = await _project_with_identity(first, db_uri, factory_on=True)
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     claimed = None
+    if state.startswith("placed-lead-"):
+        # Absent local tunnels can mean a healthy remote role or a stopped managed sandbox.
+        from omnigent.host.frames import (
+            HostLaunchRunnerFrame,
+            HostRunnerStatusFrame,
+            decode_host_frame,
+        )
+        from tests.server.helpers import register_test_runner
+        from tests.server.integration.test_session_orchestration import (
+            _answer_workspace_and_launch,
+        )
+
+        app = first._transport.app
+        if split_plane:
+            remote = client_for("factory")._transport.app
+            await app.state.role_sessions.aclose()
+            app.state.role_sessions = HttpRoleSessions(
+                token="role-test-token",
+                transport=httpx.ASGITransport(
+                    app=create_session_plane_app(remote, auth=SharedTokenAuth("role-test-token"))
+                ),
+            )
+        else:
+            remote = (
+                client_for("factory")._transport.app
+                if state == "placed-lead-other-replica"
+                else app
+            )
+        identity_id = LEAD_IDENTITY_UUID
+        started = await _start(first, project_id, identity_id)
+        assert started.status_code == 200, started.text
+        session_id = started.json()["session_id"]
+        if state == "placed-lead-managed-offline":
+            from omnigent.server.managed_hosts import (
+                ManagedSandboxConfig,
+                ManagedSandboxDeployment,
+            )
+            from tests.server.helpers import FakeSandboxLauncher
+            from tests.server.integration.test_sessions_permissions import _register_online_host
+
+            host_id = uuid.uuid4().hex
+            hosts = HostStore(db_uri)
+            hosts.register_managed_host(
+                host_id=host_id,
+                name="role-sandbox",
+                user_id=ALICE,
+                token="sandbox-token",
+                provider="modal",
+                sandbox_id="sb-stopped-role",
+                token_expires_at=2**31 - 1,
+            )
+            loop = asyncio.get_running_loop()
+            launcher = FakeSandboxLauncher(
+                on_host_start=lambda invocation: loop.call_soon_threadsafe(
+                    _register_online_host, app, invocation.host_id, ALICE
+                )
+            )
+            app.state.sandbox_config = ManagedSandboxDeployment.single(
+                ManagedSandboxConfig(
+                    server_url="https://sandbox.example.test",
+                    launcher_factory=lambda: launcher,
+                    token_ttl_s=3600,
+                    provider="modal",
+                )
+            )
+            assert not hosts.is_online(host_id)
+        else:
+            host_id = _online_host(remote, monkeypatch)
+        store = SqlAlchemyConversationStore(db_uri)
+        store.set_host_id(session_id, host_id, workspace="/work/p")
+        remote_role = remote is not app
+        if remote_role:
+            store.set_runner_id(session_id, "remote-lead-runner")
+            register_test_runner(remote, "remote-lead-runner", owner=ALICE)
+            assert app.state.host_registry.get(host_id) is None
+            if not split_plane:
+                from omnigent.server.routes import _host_launch
+
+                monkeypatch.setattr(_host_launch, "_host_sharded", True)
+                assert app.state.runner_router.host_is_on_another_replica(host_id)
+        launches = []
+
+        def answer(connection, payload):
+            frame = decode_host_frame(payload)
+            if isinstance(frame, HostRunnerStatusFrame):
+                connection.pending_runner_status[frame.request_id].set_result({"status": "alive"})
+                return
+            if isinstance(frame, HostLaunchRunnerFrame):
+                launches.append(frame)
+                register_test_runner(
+                    remote, token_bound_runner_id(frame.binding_token), owner=ALICE
+                )
+            _answer_workspace_and_launch(connection, payload)
+
+        monkeypatch.setattr(remote.state.host_registry, "send_text", answer)
+        resumed = await _start(first, project_id, identity_id)
+        assert resumed.status_code == 200, resumed.text
+        assert (resumed.json()["session_id"], resumed.json()["created"]) == (session_id, False)
+        assert len(launches) == (0 if remote_role else 1), resumed.json()
+        session = store.get_conversation(session_id)
+        assert session is not None and not session.archived
+        assert session.runner_id == (
+            "remote-lead-runner"
+            if remote_role
+            else token_bound_runner_id(launches[0].binding_token)
+        )
+        assert remote.state.tunnel_registry.get(session.runner_id) is not None
+        if state == "placed-lead-managed-offline":
+            assert hosts.is_online(host_id)
+            assert hosts.get_host(host_id).sandbox_id != "sb-stopped-role"
+            assert session.host_id == host_id
+        assert identities.get_identity(project_id, identity_id).active_session_id == session_id
+        return
     if state.startswith("deadline-"):
         # A delayed host reply must still end in adoption or safe disposal without another start.
         from omnigent.factory import identity_sessions, runtime

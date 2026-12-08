@@ -371,6 +371,19 @@ async def start_identity_session(
     )
     if isinstance(create_request, RoleSessionReply):
         started = await _ready_role_session(factory, project.id, snapshot.id, create_request)
+        if (
+            not isinstance(request.app.state.role_sessions, HttpRoleSessions)
+            and factory._sessions is not None
+        ):
+            session = await asyncio.to_thread(
+                factory._sessions.get_conversation, started.session_id
+            )
+            if session is not None and session.host_id is not None:
+                from omnigent.planes.inprocess import ensure_role_session_runner
+
+                await ensure_role_session_runner(
+                    request, session, factory._sessions, snapshot.name
+                )
     else:
         role_sessions = request.app.state.role_sessions
         pending = asyncio.create_task(role_sessions.create(create_request))
