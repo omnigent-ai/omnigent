@@ -3354,6 +3354,7 @@ async def _post_native_launch_notice(
     server_client: httpx.AsyncClient | None,
     code: str,
     notice: str,
+    title: str | None = None,
 ) -> None:
     """Surface an informational launch notice (e.g. an ignored effort setting).
 
@@ -3365,23 +3366,24 @@ async def _post_native_launch_notice(
     :param server_client: Runner Omnigent server client (``None`` in tests).
     :param code: Stable notice code, e.g. ``"pi_native_effort_ignored"``.
     :param notice: The user-facing notice text to surface.
+    :param title: Optional headline the collapsed notice shows instead of "Notice".
     """
     if server_client is None:
         return
+    item_data: dict[str, str] = {
+        "source": "execution",
+        "code": code,
+        "message": notice,
+        "level": "info",
+    }
+    if title is not None:
+        item_data["title"] = title
     try:
         resp = await server_client.post(
             f"/v1/sessions/{urllib.parse.quote(session_id, safe='')}/events",
             json={
                 "type": "external_conversation_item",
-                "data": {
-                    "item_type": "error",
-                    "item_data": {
-                        "source": "execution",
-                        "code": code,
-                        "message": notice,
-                        "level": "info",
-                    },
-                },
+                "data": {"item_type": "error", "item_data": item_data},
             },
             timeout=30.0,
         )
@@ -3393,6 +3395,30 @@ async def _post_native_launch_notice(
             session_id,
             exc_info=True,
         )
+
+
+_CODEX_HOOKS_REVIEW_NOTICE_TITLE = "Codex's terminal is waiting for you to review hooks"
+_CODEX_HOOKS_REVIEW_NOTICE = (
+    "Codex found new or changed hooks and won't run them until you trust them. "
+    "Open the Terminal view to review them, trust them, or continue without them."
+)
+
+
+async def _post_codex_hooks_review_notice(
+    session_id: str, server_client: httpx.AsyncClient | None
+) -> None:
+    """Tell the chat that Codex's terminal is waiting on its startup hooks review.
+
+    :param session_id: Session whose Codex TUI shows the review, e.g. ``"conv_abc123"``.
+    :param server_client: Runner Omnigent server client (``None`` in tests).
+    """
+    await _post_native_launch_notice(
+        session_id=session_id,
+        server_client=server_client,
+        code="codex_hooks_review_pending",
+        notice=_CODEX_HOOKS_REVIEW_NOTICE,
+        title=_CODEX_HOOKS_REVIEW_NOTICE_TITLE,
+    )
 
 
 _CODEX_THREAD_RESET_NOTICE = (

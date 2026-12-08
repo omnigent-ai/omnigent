@@ -2435,6 +2435,16 @@ def create_runner_app(
 
     resource_registry.set_session_background_publisher(_publish_session_background)
 
+    def _publish_codex_hooks_review(session_id: str) -> None:
+        task = asyncio.create_task(
+            _native_runtime._post_codex_hooks_review_notice(session_id, server_client),
+            name=f"codex-hooks-review-notice:{session_id}",
+        )
+        task.add_done_callback(_background_tasks.discard)
+        _background_tasks.add(task)
+
+    resource_registry.set_codex_hooks_review_publisher(_publish_codex_hooks_review)
+
     def _format_terminal_command_for_failure(event: TerminalExitEvent) -> str:
         if event.command is None:
             return "unknown"

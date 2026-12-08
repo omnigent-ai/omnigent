@@ -664,6 +664,7 @@ class SessionResourceRegistry:
         # or stop outliving its turn. Set via
         # :meth:`set_session_background_publisher`.
         self._session_background_publisher: Callable[[str, bool], None] | None = None
+        self._codex_hooks_review_publisher: Callable[[str], None] | None = None
         # Latest PTY-derived status (running/idle) per session. Lets
         # :meth:`_handle_terminal_exit` tell a clean shutdown (idle) from a
         # mid-turn crash. Written from the watcher thread and the turn-start
@@ -789,6 +790,15 @@ class SessionResourceRegistry:
         :param publisher: Callable ``(session_id, running) -> None``.
         """
         self._session_background_publisher = publisher
+
+    def set_codex_hooks_review_publisher(self, publisher: Callable[[str], None]) -> None:
+        """Install the callback that tells a session's chat its Codex TUI awaits a hooks review.
+
+        Invoked on the event loop each time Codex's "Hooks need review" screen appears.
+
+        :param publisher: Callable ``(session_id) -> None``.
+        """
+        self._codex_hooks_review_publisher = publisher
 
     def set_terminal_exit_publisher(
         self,
@@ -1907,12 +1917,22 @@ class SessionResourceRegistry:
         failure_publisher = self._session_failure_publisher
         background_publisher = self._session_background_publisher
         exit_publisher = self._terminal_exit_publisher
+        hooks_review_publisher = (
+            self._codex_hooks_review_publisher
+            if resource_role == CODEX_NATIVE_TERMINAL_ROLE
+            else None
+        )
         # Status edges are derived only from native agent terminals — a
         # generic shell's output must not move the session's working status.
         emit_status = (
             status_publisher is not None and resource_role in _STATUS_EMITTING_TERMINAL_ROLES
         )
-        if activity_publisher is None and not emit_status and exit_publisher is None:
+        if (
+            activity_publisher is None
+            and not emit_status
+            and exit_publisher is None
+            and hooks_review_publisher is None
+        ):
             return
         resource_id = terminal_resource_id(terminal_name, session_key)
         loop = asyncio.get_running_loop()
@@ -2188,6 +2208,24 @@ class SessionResourceRegistry:
             ):
                 _publish_inferred_running(edge, turn, None)
 
+        hooks_review_shown = False
+
+        def _publish_hooks_review() -> None:
+            if hooks_review_publisher is not None and _owns_terminal():
+                hooks_review_publisher(session_id)
+
+        def _check_codex_hooks_review() -> None:
+            nonlocal hooks_review_shown
+            from omnigent.harnesses.codex_native.bridge import codex_hooks_review_visible
+
+            pane = instance.last_pane_text()
+            if pane is None:
+                return
+            visible = codex_hooks_review_visible(pane)
+            if visible and not hooks_review_shown:
+                loop.call_soon_threadsafe(_publish_hooks_review)
+            hooks_review_shown = visible
+
         def _on_tick() -> None:
             nonlocal native_input_ready
             if not _owns_terminal():
@@ -2218,6 +2256,15 @@ class SessionResourceRegistry:
                 except Exception:
                     _logger.debug(
                         "Claude auto-mode billing notice acknowledgement failed",
+                        exc_info=True,
+                        extra={"session_id": session_id},
+                    )
+            if hooks_review_publisher is not None:
+                try:
+                    _check_codex_hooks_review()
+                except Exception:
+                    _logger.debug(
+                        "Codex hooks review check failed",
                         exc_info=True,
                         extra={"session_id": session_id},
                     )
@@ -2335,7 +2382,9 @@ class SessionResourceRegistry:
 
         if not emit_status:
             needs_tick = (
-                resource_role == CLAUDE_NATIVE_TERMINAL_ROLE or input_ready_probe is not None
+                resource_role == CLAUDE_NATIVE_TERMINAL_ROLE
+                or input_ready_probe is not None
+                or hooks_review_publisher is not None
             )
             instance.start_idle_watcher_thread(
                 on_activity=_on_activity if activity_publisher is not None else None,

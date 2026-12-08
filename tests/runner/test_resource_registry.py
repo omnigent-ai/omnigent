@@ -18,6 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
 
+import httpx
 import pytest
 
 from omnigent.debug_logging import record_to_row
@@ -26,6 +27,7 @@ from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from omnigent.inner.os_env import EditEntry, OpResult, OSEnvironment
 from omnigent.inner.terminal import TerminalInstance
+from omnigent.runner.native.orchestration import _post_codex_hooks_review_notice
 from omnigent.runner.resource_registry import (
     _TERMINAL_EXIT_OUTPUT_MAX_CHARS,
     _TERMINAL_EXIT_OUTPUT_MAX_LINES,
@@ -953,6 +955,69 @@ async def test_auxiliary_codex_exit_persists_redacted_final_screen(
     assert "Ask Codex to do anything" in excerpt
     assert "sk-supersecretvalue1234" not in excerpt
     assert "[REDACTED]" in excerpt
+
+
+@pytest.mark.asyncio
+async def test_codex_hooks_review_screen_posts_one_chat_notice_per_appearance(
+    tmp_path: Path,
+) -> None:
+    """Codex's pane watcher tells the chat each time its TUI stops on the hooks review."""
+    terminal_registry = TerminalRegistry()
+    registry = SessionResourceRegistry(terminal_registry=terminal_registry)
+    instance = make_test_terminal_instance("codex", "main", tmp_path)
+    terminal_registry._by_conversation.setdefault("conv_codex", {})[("codex", "main")] = instance
+    callbacks: dict[str, object] = {}
+
+    def _capture_watcher(on_idle: object | None = None, **kwargs: object) -> None:
+        del on_idle
+        callbacks.update(kwargs)
+
+    posted: list[tuple[str, dict[str, object]]] = []
+
+    def _record_post(request: httpx.Request) -> httpx.Response:
+        posted.append((request.url.path, json.loads(request.content)))
+        return httpx.Response(200, json={})
+
+    notices: list[asyncio.Task[None]] = []
+    instance.start_idle_watcher_thread = _capture_watcher  # type: ignore[method-assign]
+    async with httpx.AsyncClient(
+        base_url="http://server.invalid", transport=httpx.MockTransport(_record_post)
+    ) as server_client:
+        registry.set_codex_hooks_review_publisher(
+            lambda session_id: notices.append(
+                asyncio.create_task(_post_codex_hooks_review_notice(session_id, server_client))
+            )
+        )
+        await registry.observe_auxiliary_terminal(
+            "conv_codex", "codex", "main", instance, resource_role=CODEX_NATIVE_TERMINAL_ROLE
+        )
+        on_tick = callbacks["on_tick"]
+        assert callable(on_tick)
+        review = "  Hooks need review\n\n› 1. Review hooks\n  2. Trust all and continue\n"
+        for pane in ("› Ask Codex to do anything", review, review, "› Ask Codex", review):
+            instance._remember_pane_snapshot(pane)
+            on_tick()
+            await asyncio.sleep(0)
+        await asyncio.gather(*notices)
+
+    notice = {
+        "type": "external_conversation_item",
+        "data": {
+            "item_type": "error",
+            "item_data": {
+                "source": "execution",
+                "code": "codex_hooks_review_pending",
+                "message": (
+                    "Codex found new or changed hooks and won't run them until you trust "
+                    "them. Open the Terminal view to review them, trust them, or continue "
+                    "without them."
+                ),
+                "level": "info",
+                "title": "Codex's terminal is waiting for you to review hooks",
+            },
+        },
+    }
+    assert posted == [("/v1/sessions/conv_codex/events", notice)] * 2
 
 
 async def _observe_native_agent_terminal_and_capture(
