@@ -487,6 +487,8 @@ function FactoryProjectHome({
       selectedTool={selectedTool}
       onSelectTool={selectTool}
       ticketPanelWidthPx={toolCoversTicket ? undefined : resize.panelWidth}
+      // Covering the ticket, the tool takes Escape before a covered chat's approval can.
+      coversTicket={toolCoversTicket}
       renderTool={(tool) =>
         tool === "files" ? (
           <ProjectFilesView

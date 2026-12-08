@@ -4796,9 +4796,10 @@ describe("Factory project tools", () => {
     expect(readPanelSizePreference("factoryTicketPanelWidthPx")).toBe(ticketWidth + 20);
     expect(toolEdge).toHaveAttribute("aria-valuenow", String(TOOL_WIDTH_PX));
     expect(team).toHaveStyle({ width: `${TOOL_WIDTH_PX}px` });
-    // A wide row keeps the ticket beside Team.
+    // A wide row keeps the ticket beside Team, and leaves Escape to the ticket and its chat.
     expect(ticketPanel).toBeVisible();
     expect(ticketPanel).not.toHaveAttribute("inert");
+    expect(team).not.toHaveAttribute("data-escape-owner");
   });
 
   it("lets Team take the ticket's place on a row too narrow for both beside the board", async () => {
@@ -4817,6 +4818,8 @@ describe("Factory project tools", () => {
     const ticketPanel = screen.getByTestId("factory-ticket-panel").closest("aside");
     await waitFor(() => expect(ticketPanel).not.toBeVisible());
     expect(ticketPanel).toHaveAttribute("inert");
+    // Covering the inert ticket, Team owns Escape, so a covered chat's approval can't take it.
+    expect(team).toHaveAttribute("data-escape-owner");
     // Escape closes Team first, and the ticket comes back where it was.
     fireEvent.keyDown(document.body, { key: "Escape" });
     await waitFor(() => expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull());
