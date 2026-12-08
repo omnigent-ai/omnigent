@@ -91,6 +91,7 @@ from omnigent.native.permission_modes import (
     APPROVAL_SKIPPING_PERMISSION_MODES,
     PERMISSION_LAUNCH_ARGS,
 )
+from omnigent.scheduled_context import current_scheduled_run
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -547,26 +548,43 @@ UNATTENDED_RUN_NOTE = (
 _AUTOMATION_CONTEXT_OPEN = "<omnigent-automation-context>\n"
 
 
-def unattended_run_note(sent_at: float) -> str:
-    """:data:`UNATTENDED_RUN_NOTE`, opening with the time the fire sent it.
+def unattended_run_note(sent_at: float, *, scheduled: bool = False) -> str:
+    """:data:`UNATTENDED_RUN_NOTE`, opening with the labeled occurrence or send time.
 
     The run time saves the agent a clock lookup; the chat hides this line with the note.
     """
     seconds = int(sent_at)
     run_time = f"{datetime.fromtimestamp(seconds, UTC):%Y-%m-%dT%H:%M:%SZ}"
+    label = "Scheduled occurrence time" if scheduled else "Run time"
     return UNATTENDED_RUN_NOTE.replace(
         _AUTOMATION_CONTEXT_OPEN,
-        f"{_AUTOMATION_CONTEXT_OPEN}Run time: {run_time} (Unix time {seconds}).\n",
+        f"{_AUTOMATION_CONTEXT_OPEN}{label}: {run_time} (Unix time {seconds}).\n",
         1,
     )
 
 
+def _scheduled_input_identity() -> dict[str, str]:
+    """Keep the same input identity when a persisted scheduled run is recovered."""
+    run = current_scheduled_run()
+    if run is None:
+        return {}
+    key = f"scheduled-input:{run.task_workspace_id}:{run.run_id}:{run.trigger_key}"
+    return {"stable_id": uuid.uuid5(uuid.NAMESPACE_URL, key).hex}
+
+
 def _prompt_event(prompt: str) -> SessionEventInput:
     """Build the user-message event that carries a task's prompt to the runner."""
-    text = f"{strip_trigger_header(prompt).rstrip()}\n\n{unattended_run_note(time.time())}"
+    run = current_scheduled_run()
+    at = run.scheduled_at if run is not None else time.time()
+    note = unattended_run_note(at, scheduled=run is not None)
+    text = f"{strip_trigger_header(prompt).rstrip()}\n\n{note}"
     return SessionEventInput(
         type="message",
-        data={"role": "user", "content": [{"type": "input_text", "text": text}]},
+        data={
+            "role": "user",
+            "content": [{"type": "input_text", "text": text}],
+            **_scheduled_input_identity(),
+        },
     )
 
 
@@ -581,6 +599,7 @@ def _task_event(task: ScheduledTask) -> SessionEventInput:
             type="message",
             data={
                 "role": "user",
+                **_scheduled_input_identity(),
                 "origin": "loop",
                 "content": [{"type": "input_text", "text": task.prompt}],
             },
@@ -590,6 +609,7 @@ def _task_event(task: ScheduledTask) -> SessionEventInput:
         type="message",
         data={
             "role": "user",
+            **_scheduled_input_identity(),
             "is_meta": True,
             "content": [{"type": "input_text", "text": task.prompt}],
         },

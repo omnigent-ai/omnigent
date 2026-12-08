@@ -700,6 +700,7 @@ def resolve(
     pending_id: str,
     *,
     expected_delivery_attempt_id: str | None = None,
+    delivery_attempt_id: str | None = None,
 ) -> DrainedInput | None:
     """
     Drop a pending entry by id and return it.
@@ -715,17 +716,23 @@ def resolve(
         ``"pending_a1b2c3"``.
     :param expected_delivery_attempt_id: When provided, settle only the entry this
         request created, even if the stable ID has since been reused.
+    :param delivery_attempt_id: When provided, also require this delivery attempt.
     :returns: The dropped entry, or ``None`` when no matching entry exists.
     """
     with _lock:
         entries = _pending.get(conversation_id)
         if entries is None:
             return None
-        if expected_delivery_attempt_id is not None:
-            current = entries.get(pending_id)
-            if current is None or current.delivery_attempt_id != expected_delivery_attempt_id:
-                return None
-        entry = entries.pop(pending_id, None)
+        entry = entries.get(pending_id)
+        if expected_delivery_attempt_id is not None and (
+            entry is None or entry.delivery_attempt_id != expected_delivery_attempt_id
+        ):
+            return None
+        if delivery_attempt_id is not None and (
+            entry is None or entry.delivery_attempt_id != delivery_attempt_id
+        ):
+            return None
+        entries.pop(pending_id, None)
         if not entries:
             _pending.pop(conversation_id, None)
         return _drained_input(entry) if entry is not None else None
