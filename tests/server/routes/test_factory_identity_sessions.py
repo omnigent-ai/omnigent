@@ -2177,7 +2177,7 @@ async def test_an_agent_spec_that_skips_approval_never_starts_an_identity_sessio
     # The Lead inherits the project's agent, here one whose spec skips approval.
     patched = await client.patch(
         f"/v1/projects/{project_id}",
-        json={"config": {"agent_id": BYPASS_AGENT_ID}},
+        json={"config": {"agent_id": BYPASS_AGENT_ID, "workspace": "/work/p"}},
         headers=HEADERS,
     )
     assert patched.status_code == 200, patched.text
@@ -3645,10 +3645,9 @@ async def test_first_run_role_start_resolves_an_agent_after_a_host_connects(
     assert created.status_code == 200, created.text
     pid = created.json()["id"]
     roster = f"/v1/projects/{pid}/identities"
-    enabled = await client.put(
-        f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
-    )
-    assert enabled.status_code == 200, enabled.text
+    # Seed the legacy malformed state directly: this scenario owns role recovery
+    # after old projects reached Factory without runtime defaults.
+    app.state.factory.settings.update(pid, actor_user_id=ALICE, changes={"enabled": True})
     role = await client.post(roster, json={"name": "Developer"}, headers=HEADERS)
     assert role.status_code == 200, role.text
     _use_role_form(client, form)
@@ -3726,7 +3725,9 @@ async def test_role_start_distinguishes_an_absent_agent_from_a_deleted_selection
     """A deleted saved selection requires repair while existing project defaults still apply."""
     client = client_for("factory")
     app = client._transport.app
-    config = {"agent_id": PROJECT_AGENT_ID} if project_default else {}
+    config = {"host_type": "managed"}
+    if project_default:
+        config["agent_id"] = PROJECT_AGENT_ID
     created = await client.post(
         "/v1/projects", json={"name": "Role choices", "config": config}, headers=HEADERS
     )

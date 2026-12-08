@@ -2654,6 +2654,12 @@
             "title": "Config",
             "type": "object"
           },
+          "factory_enabled": {
+            "default": false,
+            "description": "Whether the caller intends to turn on Factory after creation. This lets the server validate connected-host runtime defaults before the project row is written; Factory opt-in remains a separate route.",
+            "title": "Factory Enabled",
+            "type": "boolean"
+          },
           "name": {
             "description": "Human-readable project name. Trimmed; must be non-empty and at most 100 characters; unique among the caller's projects.",
             "title": "Name",
@@ -8662,6 +8668,11 @@
           "factory_available": {
             "default": false,
             "title": "Factory Available",
+            "type": "boolean"
+          },
+          "factory_project_runtime_validation": {
+            "default": true,
+            "title": "Factory Project Runtime Validation",
             "type": "boolean"
           },
           "factory_ticket_cleanup": {
