@@ -12136,7 +12136,7 @@ async def _evaluate_tool_call_policy(
             await asyncio.to_thread(engine.apply_label_writes, result.set_labels)
         return {
             "verdict": "deny",
-            "reason": result.reason or "Denied by policy",
+            "reason": result.denial_reason,
         }
 
     # ASK — publish elicitation event. Approval state lives
@@ -12287,7 +12287,7 @@ async def _evaluate_input_policy(
             await asyncio.to_thread(engine.apply_label_writes, result.set_labels)
         return {
             "verdict": "deny",
-            "reason": result.reason or "Denied by policy",
+            "reason": result.denial_reason,
         }
 
     # ASK — park server-side for human approval. The REQUEST phase has no
@@ -12323,7 +12323,7 @@ async def _evaluate_input_policy(
         return None
     return {
         "verdict": "deny",
-        "reason": result.reason or "Denied by policy",
+        "reason": result.denial_reason,
     }
 
 
@@ -14883,6 +14883,7 @@ def _create_session_from_bundle(
         spec = validate_agent_bundle(
             bundle_bytes,
             enforce_handler_allowlist=True,
+            validate_policy_params=True,
         )
     assert spec.name is not None
 
@@ -15195,7 +15196,7 @@ async def _handle_mcp_tools_call(
             return _mcp_error_response(
                 rpc_id,
                 -32000,
-                f"Denied by policy: {retry_result.reason or 'no reason given'}",
+                retry_result.denial_message,
             )
 
         # Recheck after policy evaluation yields: another retry may have consumed it.
@@ -15242,7 +15243,7 @@ async def _handle_mcp_tools_call(
             return _mcp_error_response(
                 rpc_id,
                 -32000,
-                f"Denied by policy: {call_result.reason or 'no reason given'}",
+                call_result.denial_message,
             )
 
         if call_result.action == PolicyAction.ASK:

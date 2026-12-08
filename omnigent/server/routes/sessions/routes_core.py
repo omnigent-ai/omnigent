@@ -2623,6 +2623,7 @@ def register_core_routes(
             validate_agent_bundle,
             bundle_bytes,
             enforce_handler_allowlist=True,
+            validate_policy_params=True,
         )
 
         if parsed_metadata.mcp_registry_services:
