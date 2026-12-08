@@ -3003,7 +3003,7 @@ def create_app(
     from omnigent.db.db_models import current_workspace_id
     from omnigent.planes.api import TurnDelivery, TurnDeliveryRequest
     from omnigent.planes.inprocess import InProcessSessionEvents, InProcessTurnDelivery
-    from omnigent.server.startup_inputs import ManagedStartupInputs
+    from omnigent.server.startup_inputs import ManagedStartupInputs, mark_startup_input_deferred
 
     # Only managed creates accept a durable first input, and only managed hosts
     # need their startup recovered on the replica holding the tunnel.
@@ -3272,11 +3272,19 @@ def create_app(
         else None
     )
     if app.state.factory_rollover is not None:
+
+        def input_deferred(session_id: str) -> None:
+            mark_startup_input_deferred(session_id)
+            rollover = app.state.factory_rollover
+            if rollover is not None:
+                rollover.kick(session_id)
+
         conversation_store.set_input_guards(
             pending=app.state.factory.pending_input_closed,
             ordinary=app.state.factory_rollover.ordinary_input_closed,
             fresh_echo=app.state.factory_rollover.fresh_input_echo,
             successor=app.state.factory.input_successor,
+            deferred=input_deferred,
         )
         app.state.factory_rollover.register_delivery()
     queues = (startup_inputs, factory_inputs)

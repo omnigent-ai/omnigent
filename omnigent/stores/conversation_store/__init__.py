@@ -659,6 +659,7 @@ class ConversationStore(ABC):
     ordinary_input_closed: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None
     fresh_input_echo: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None
     input_successor: Callable[[Callable[[], Mapping[str, str]]], str | None] | None = None
+    input_deferred: Callable[[str], None] | None = None
 
     def set_input_guards(
         self,
@@ -667,12 +668,14 @@ class ConversationStore(ABC):
         ordinary: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None,
         fresh_echo: Callable[[Callable[[], Mapping[str, str]]], bool] | None = None,
         successor: Callable[[Callable[[], Mapping[str, str]]], str | None] | None = None,
+        deferred: Callable[[str], None] | None = None,
     ) -> None:
         """Install guards on the store itself, including through a forwarding proxy."""
         self.pending_input_closed = pending
         self.ordinary_input_closed = ordinary
         self.fresh_input_echo = fresh_echo
         self.input_successor = successor
+        self.input_deferred = deferred
 
     def list_pending_inputs_page(
         self,
@@ -747,19 +750,21 @@ class ConversationStore(ABC):
         conversation_id: str,
         successor_id: str,
         *,
+        attempt_id: str,
         close_only: bool = False,
         file_id_map: Mapping[str, str] | None = None,
-        attempt_id: str | None = None,
-        expected_input_ids: Collection[str] | None = None,
+        expected_input_generations: Collection[tuple[str, int]] | None = None,
     ) -> bool:
         """Move unsent inputs between linked role sessions and close predecessor admission.
 
-        With close_only, only fence new admission and claims. Submitted inputs
-        stay with their original receipt stream. Return false
-        while any is unconfirmed or the successor's bounded queue is full.
-        A successful full transfer stamps attempt_id when supplied, so archival
-        can compare that attempt under the source lock. With expected_input_ids,
-        refuse unsent inputs outside the file-copy snapshot and ask the caller to retry.
+        With close_only, atomically fence admission and claims under attempt_id.
+        A full transfer requires that same closure and attempt and never re-closes
+        the queue. It also requires expected_input_generations from file copying,
+        including for fileless inputs; None refuses without reading or writing.
+        Submitted inputs stay with their original receipt stream.
+        Return false while any is unconfirmed, the successor's bounded queue is full,
+        or a remaining row's (id, position) is outside the preparation snapshot or
+        expected_input_generations from file copying. Missing or settled rows are allowed.
         """
         raise NotImplementedError
 

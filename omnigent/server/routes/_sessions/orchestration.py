@@ -13764,9 +13764,14 @@ async def _create_session_from_existing_agent(
                 raise OmnigentError(
                     "Role continuation source is no longer active", code=ErrorCode.CONFLICT
                 )
-            elif continuation.labels.get(
-                PROJECT_IDENTITY_ROLLOVER_PREFIX + "predecessor"
+            elif (
+                predecessor_id := continuation.labels.get(
+                    PROJECT_IDENTITY_ROLLOVER_PREFIX + "predecessor"
+                )
             ) and not continuation.labels.get(PROJECT_IDENTITY_ROLLOVER_PREFIX + "finished"):
+                rollover = request.app.state.factory_rollover
+                if rollover is not None:
+                    rollover.kick(continuation.id, predecessor_id=predecessor_id)
                 raise OmnigentError(
                     "The role handoff is still pending; retry /clear after it finishes",
                     code=ErrorCode.CONFLICT,

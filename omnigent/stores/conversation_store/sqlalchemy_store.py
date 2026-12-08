@@ -198,7 +198,11 @@ from omnigent.stores.session_journal_store import (
     fork_journal_entry_id,
     reserve_fork_journal,
 )
-from omnigent.util.session_lifecycle import title_without_closed_marker
+from omnigent.util.session_lifecycle import (
+    CLOSED_LABEL_KEY,
+    is_session_closed,
+    title_without_closed_marker,
+)
 
 _logger = logging.getLogger(__name__)
 
@@ -3488,31 +3492,36 @@ class SqlAlchemyConversationStore(ConversationStore):
         conversation_id: str,
         successor_id: str,
         *,
+        attempt_id: str,
         close_only: bool = False,
         file_id_map: Mapping[str, str] | None = None,
-        attempt_id: str | None = None,
-        expected_input_ids: Collection[str] | None = None,
+        expected_input_generations: Collection[tuple[str, int]] | None = None,
     ) -> bool:
         """Fence a linked role's unsent queue against appends, claims and receipts."""
-        if conversation_id == successor_id:
+        if conversation_id == successor_id or (
+            not close_only and expected_input_generations is None
+        ):
             return False
-        prepared: dict[str, str] = {}
+        from omnigent.util.session_lifecycle import require_archive_allowed
+
+        prepared: dict[tuple[str, int], str] = {}
         source_items = (
             {}
             if close_only
             else {
-                item.id: item
+                (item.id, cast(int, item.position)): item
                 for item in self.list_pending_inputs(conversation_id)
                 if item.status == "in_progress"
             }
         )
         expected_data = {}
-        for item in source_items.values():
+        for generation, item in source_items.items():
             data = item.data.model_dump(exclude_none=True)
             if file_id_map and _remap_item_file_references(data, file_id_map, successor_id):
-                prepared[item.id] = self._encode_item_data(json.dumps(data))
-            expected_data[item.id] = data
-        snapshots: dict[str, tuple[int, str, bool]] = {}
+                prepared[generation] = self._encode_item_data(json.dumps(data))
+            expected_data[generation] = data
+        source_by_id = {item.id: item for item in source_items.values()}
+        snapshots: dict[str, tuple[int, int, str, bool]] = {}
         if source_items:
             with self._conv_session("prepare_pending_input_transfer") as read:
                 existing = list(
@@ -3521,14 +3530,15 @@ class SqlAlchemyConversationStore(ConversationStore):
                         .where(
                             SqlConversationItem.workspace_id == current_workspace_id(),
                             SqlConversationItem.conversation_id == successor_id,
-                            SqlConversationItem.id.in_(source_items),
+                            SqlConversationItem.id.in_(source_by_id),
                         )
                         .limit(MAX_PENDING_INPUTS + 1)
                     )
                 )
             decoded = self._decode_item_data_batch([row.data for row in existing])
             for row, data in zip(existing, decoded, strict=True):
-                expected = dict(expected_data[row.id])
+                original = source_by_id[row.id]
+                expected = dict(expected_data[(original.id, cast(int, original.position))])
                 found = parse_item_data(decode_item_type(row.type), json.loads(data)).model_dump(
                     exclude_none=True
                 )
@@ -3537,9 +3547,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     found.pop("startup_options", None)
                 snapshots[row.id] = (
                     row.created_at,
+                    row.position,
                     row.data,
-                    row.type == encode_item_type(source_items[row.id].type)
-                    and row.created_by == source_items[row.id].created_by
+                    row.type == encode_item_type(original.type)
+                    and row.created_by == original.created_by
                     and expected == found,
                 )
 
@@ -3554,26 +3565,51 @@ class SqlAlchemyConversationStore(ConversationStore):
             source_labels = _fetch_labels(
                 session,
                 conversation_id,
-                keys=(PROJECT_IDENTITY_LABEL_KEY, prefix + "successor"),
+                keys=(
+                    PROJECT_IDENTITY_LABEL_KEY,
+                    prefix + "successor",
+                    prefix + "inputs_closed",
+                    prefix + "transfer_attempt",
+                ),
             )
             target_labels = _fetch_labels(
                 session,
                 successor_id,
-                keys=(PROJECT_IDENTITY_LABEL_KEY, prefix + "predecessor", STARTUP_LABEL),
+                keys=(
+                    PROJECT_IDENTITY_LABEL_KEY,
+                    prefix + "predecessor",
+                    STARTUP_LABEL,
+                    CLOSED_LABEL_KEY,
+                ),
             )
             if (
-                source_labels.get(prefix + "successor") != successor_id
+                is_session_closed(target_labels, target.title)
+                or source_labels.get(prefix + "successor") != successor_id
                 or target_labels.get(prefix + "predecessor") != conversation_id
                 or not source_labels.get(PROJECT_IDENTITY_LABEL_KEY)
                 or source_labels.get(PROJECT_IDENTITY_LABEL_KEY)
                 != target_labels.get(PROJECT_IDENTITY_LABEL_KEY)
             ):
                 return False
-            _upsert_labels(
-                session, conversation_id, {prefix + "inputs_closed": successor_id}, now_epoch()
-            )
             if close_only:
+                require_archive_allowed(conversation_id)
+                _upsert_labels(
+                    session,
+                    conversation_id,
+                    {
+                        prefix + "inputs_closed": successor_id,
+                        prefix + "transfer_attempt": attempt_id,
+                    },
+                    now_epoch(),
+                )
+                session.flush()
+                require_archive_allowed(conversation_id)
                 return True
+            if (
+                source_labels.get(prefix + "inputs_closed") != successor_id
+                or source_labels.get(prefix + "transfer_attempt") != attempt_id
+            ):
+                return False
             rows = list(
                 session.scalars(
                     select(SqlConversationItem)
@@ -3591,9 +3627,9 @@ class SqlAlchemyConversationStore(ConversationStore):
             ):
                 return False
             unsent = [row for row in rows if row.status == encode_item_status("in_progress")]
-            if any(row.id not in source_items for row in unsent) or (
-                expected_input_ids is not None
-                and any(row.id not in expected_input_ids for row in unsent)
+            if any((row.id, row.position) not in source_items for row in unsent) or (
+                expected_input_generations is not None
+                and any((row.id, row.position) not in expected_input_generations for row in unsent)
             ):
                 return False
             existing_by_id: dict[str, SqlConversationItem] = {}
@@ -3611,10 +3647,10 @@ class SqlAlchemyConversationStore(ConversationStore):
                     if (
                         found.id in existing_by_id
                         or snapshot is None
-                        or snapshot[:2] != (found.created_at, found.data)
+                        or snapshot[:3] != (found.created_at, found.position, found.data)
                     ):
                         return False
-                    if not snapshot[2]:
+                    if not snapshot[3]:
                         raise OmnigentError(
                             "A successor input id belongs to different content",
                             code=ErrorCode.CONFLICT,
@@ -3644,6 +3680,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     ).scalar_one()
                     + 1
                 )
+            require_archive_allowed(conversation_id)
             for row in unsent:
                 # The bytes are already encoded; no encryption or artifact IO runs under locks.
                 values = {
@@ -3653,23 +3690,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                 values.update(
                     conversation_id=successor_id,
                     position=position,
-                    data=prepared.get(row.id, row.data),
+                    data=prepared.get((row.id, row.position), row.data),
                 )
                 if row.id not in existing_by_id:
                     session.execute(insert(SqlConversationItem).values(**values))
                     position += 1
                 # The successor keeps the stable ID; retries follow the durable link.
                 session.delete(row)
-            if attempt_id is not None:
-                _upsert_labels(
-                    session,
-                    conversation_id,
-                    {prefix + "transfer_attempt": attempt_id},
-                    now_epoch(),
-                )
             target.next_position = position
             if unsent and target_labels.get(STARTUP_LABEL) in (None, "ready"):
                 _upsert_labels(session, successor_id, {STARTUP_LABEL: "ready"}, now_epoch())
+            # Run deferred deletes and counter writes before the final deadline check.
+            session.flush()
+            require_archive_allowed(conversation_id)
             return True
 
         return run_write_transaction(
@@ -3813,6 +3846,8 @@ class SqlAlchemyConversationStore(ConversationStore):
 
             closed = self._pending_input_closed(session, conversation_id)
             if status in {"in_progress", "incomplete"} and closed:
+                if self.input_deferred is not None and item.status == expected:
+                    self.input_deferred(conversation_id)
                 return False
             row = session.get(
                 SqlConversationItem,
@@ -4457,6 +4492,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 and self.ordinary_input_closed is not None
                 and self.ordinary_input_closed(load_input_labels)
             ):
+                if self.input_deferred is not None:
+                    self.input_deferred(conversation_id)
                 raise OmnigentError(
                     "This role's input queue moved to its successor", code=ErrorCode.CONFLICT
                 )
@@ -4470,6 +4507,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if self.pending_input_closed is not None and self.pending_input_closed(
                     load_input_labels
                 ):
+                    if self.input_deferred is not None:
+                        self.input_deferred(conversation_id)
                     raise OmnigentError(
                         "This role's input queue moved to its successor", code=ErrorCode.CONFLICT
                     )
@@ -5816,6 +5855,8 @@ class SqlAlchemyConversationStore(ConversationStore):
         def update_ap(
             ap_sess: Session,
         ) -> tuple[SqlConversation, dict[str, str], bool, bool] | None:
+            from omnigent.util.session_lifecycle import require_archive_allowed
+
             row_query = select(SqlConversation).where(
                 SqlConversation.workspace_id == current_workspace_id(),
                 SqlConversation.id == conversation_id,
@@ -5905,8 +5946,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                             ap_sess, conversation_id, replace(recovery, phase="stopped")
                         )
                 if archived:
-                    from omnigent.util.session_lifecycle import require_archive_allowed
-
                     require_archive_allowed(
                         conversation_id,
                         lambda attempt: self._rollover_archive_ready(
@@ -5928,6 +5967,13 @@ class SqlAlchemyConversationStore(ConversationStore):
             if ap_changed:
                 row.updated_at = now
             labels = _fetch_labels(ap_sess, conversation_id)
+            if archived:
+                require_archive_allowed(
+                    conversation_id,
+                    lambda attempt: self._rollover_archive_ready(
+                        ap_sess, conversation_id, attempt
+                    ),
+                )
             return row, labels, reasoning_effort_changed, model_override_changed
 
         ap_result = run_write_transaction(

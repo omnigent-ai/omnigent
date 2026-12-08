@@ -3869,6 +3869,18 @@ async def test_role_handoff_is_only_executable_after_binding(
         "writers-off",
         "finish-writers-off",
         "finish-source-echo",
+        "state-background-deadline",
+        "state-worker-recovery",
+        "state-retired-gate-off",
+        "state-owner-archived-pending",
+        "state-owner-archive-during-rollback",
+        "state-owner-archive-after-transfer",
+        "state-unknown-reservation",
+        "state-abandoned-archived",
+        "state-abandoned-closed",
+        "state-abandoned-deleted",
+        "state-abandoned-identity",
+        "state-orphan-candidate",
         "late-origin-not-replayed",
         "resume-writers-on",
         "writers-paused",
@@ -5230,6 +5242,459 @@ async def test_lead_rollover_crash_and_delivery_contract(
         store.set_labels(
             old.id, {"omnigent.last_context_tokens": "500", "omnigent.last_context_window": "1000"}
         )
+    if phase == "state-worker-recovery":
+        import time
+
+        from starlette.datastructures import Headers
+
+        from omnigent.db.query_context import current_query_name
+        from omnigent.factory.lead_rollover import DELIVERED_THROUGH
+        from omnigent.server.schemas import SessionEventInput
+        from omnigent.server.startup_inputs import session_inputs
+        from omnigent.stores.conversation_store import rollover_file_id
+        from tests._helpers.polling import poll_until_async
+        from tests.runner.test_routing import _FakeWebSocket, _hello
+
+        inputs = session_inputs(app)
+        assert inputs is not None
+        attached = factory.file_store.create("context.txt", 7, "text/plain", session_id=old.id)
+        factory.artifact_store.put(attached.blob_key or attached.id, b"context")
+        event = SessionEventInput.model_validate(_message("Recover this saved request"))
+        event.data["content"].append({"type": "input_file", "file_id": attached.id})
+        pending = await inputs.enqueue(
+            old.id, event, user_id=ALICE, headers=Headers(), first=False
+        )
+        successor = store.create_conversation(
+            project_id=project_id,
+            agent_id=NATIVE_AGENT_ID,
+            labels={
+                PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID,
+                PREDECESSOR: old.id,
+                DELIVERED_THROUGH: "0",
+                "omnigent.wrapper": CLAUDE_NATIVE_AGENT_NAME,
+            },
+        )
+        permissions.grant(ALICE, successor.id, LEVEL_OWNER)
+        assert factory.identities.set_active_session(
+            project_id, LEAD_IDENTITY_UUID, successor.id, expected=old.id
+        )
+        # A crash after takeover and close left no recovery task behind.
+        store.set_labels(
+            old.id,
+            {
+                SUCCESSOR: successor.id,
+                PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed": successor.id,
+                PROJECT_IDENTITY_ROLLOVER_PREFIX + "transfer_attempt": "crashed-pass",
+            },
+        )
+        recovered = LeadRollover(
+            app, inputs, writes_enabled=app.state.factory_rollover.writes_enabled
+        )
+        app.state.factory_rollover = recovered
+        recovered.register_delivery()
+        assert not recovered._tasks
+
+        # The grid's managed host is detached. Remove its binding so deliver_pending
+        # starts the real runner-backed drain instead of waiting for that host.
+        store.clear_host_binding(old.id)
+        runner_id = token_bound_runner_id(f"runner-{uuid.uuid4().hex}")
+        store.set_runner_id(old.id, runner_id)
+        store.touch_runner_liveness([runner_id], now_epoch())
+        app.state.host_sharded = True
+        stream_done = asyncio.Event()
+        sent: list[dict[str, Any]] = []
+
+        class WorkerStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"type":"session.heartbeat"}\n\n'
+                await stream_done.wait()
+                yield b"data: [DONE]\n\n"
+
+        def runner(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path.endswith("/stream"):
+                return httpx.Response(200, stream=WorkerStream())
+            if request.url.path.endswith("/events"):
+                sent.append(json.loads(request.content))
+                return httpx.Response(202, json={"queued": True})
+            return httpx.Response(200, json={})
+
+        copied_id = rollover_file_id(successor.id, attached.id)
+        copy_held, release_copy = threading.Event(), threading.Event()
+        claim_transactions: list[Any] = []
+        claim_times: list[float] = []
+        claim_budget_exceeded = asyncio.Event()
+        event_loop = asyncio.get_running_loop()
+
+        def observe(
+            conn: Any, _cursor: Any, sql: str, _parameters: Any, context: Any, _many: bool
+        ) -> None:
+            query = current_query_name() or ""
+            values = [value for row in context.compiled_parameters or [] for value in row.values()]
+            identifiers = {str(value).replace("-", "") for value in values}
+            if (
+                query.endswith(".transition_pending_input")
+                and old.id in identifiers
+                and not release_copy.is_set()
+            ):
+                transaction = conn.get_transaction()
+                if transaction is not None and not any(
+                    previous is transaction for previous in claim_transactions
+                ):
+                    claim_transactions.append(transaction)
+                    claim_times.append(time.monotonic())
+                    if len(claim_times) > 3:
+                        event_loop.call_soon_threadsafe(claim_budget_exceeded.set)
+            if (
+                not copy_held.is_set()
+                and query.endswith(".select_file_by_id")
+                and sql.lstrip().upper().startswith("SELECT")
+                and copied_id in identifiers
+            ):
+                # Only the finisher reads the destination copy. Pause before the SELECT
+                # executes so a SQLite read lock cannot serialize the claim attempts.
+                copy_held.set()
+                assert release_copy.wait(10), "The test did not release the file-copy read"
+
+        async with httpx.AsyncClient(
+            transport=httpx.MockTransport(runner), base_url="http://runner"
+        ) as remote:
+            app.state.tunnel_registry.register(
+                runner_id,
+                _FakeWebSocket(),
+                _hello(harnesses=["claude-sdk", "claude-native"]),
+                owner=ALICE,
+            )
+            app.state.runner_router._clients[runner_id] = remote
+            sa.event.listen(sa.Engine, "before_cursor_execute", observe)
+            try:
+                assert await inputs.deliver_pending(app, old.id)
+                await poll_until_async(copy_held.is_set, timeout_s=8)
+                key = (current_workspace_id(), old.id)
+                recovery_task = recovered._tasks[key]
+                assert not recovery_task.done()
+                # A second refusal must happen while copying is held; the old 0.25 s
+                # loop would produce roughly eight attempts in this window.
+                with pytest.raises(TimeoutError):
+                    await asyncio.wait_for(claim_budget_exceeded.wait(), timeout=2.05)
+                assert 2 <= len(claim_times) <= 3, claim_times
+                assert recovered._tasks[key] is recovery_task
+                assert store.get_item(old.id, pending.id).status == "in_progress"
+                assert not store.get_conversation(old.id).archived
+                assert not sent
+                release_copy.set()
+                await poll_until_async(
+                    lambda: store.get_labels(successor.id, (FINISHED,)).get(FINISHED) == "1",
+                    timeout_s=8,
+                )
+                assert store.get_conversation(old.id).archived
+                assert store.list_pending_inputs(old.id) == []
+                moved = store.get_item(successor.id, pending.id)
+                assert moved is not None and moved.status == "in_progress"
+                assert moved.data.startup_options == pending.data.startup_options
+                assert moved.data.content[1]["file_id"] == copied_id
+                copied = factory.file_store.get(copied_id, session_id=successor.id)
+                assert copied is not None
+                assert factory.artifact_store.get(copied.blob_key or copied.id) == b"context"
+                assert not sent
+            finally:
+                release_copy.set()
+                await recovered.stop()
+                await inputs.shutdown()
+                sa.event.remove(sa.Engine, "before_cursor_execute", observe)
+                stream_done.set()
+                from omnigent.server.routes.sessions import _runner_relay_tasks
+
+                if handle := _runner_relay_tasks.get(old.id):
+                    handle.task.cancel()
+                    await asyncio.gather(handle.task, return_exceptions=True)
+                app.state.tunnel_registry.deregister(runner_id)
+                app.state.runner_router._clients.pop(runner_id, None)
+        return
+    if phase.startswith("state-"):
+        # Finishing must recover from persisted state without another person's message.
+        from fastapi import Request
+        from sqlalchemy.orm import Session
+        from starlette.datastructures import Headers
+
+        from omnigent.db.query_context import current_query_name
+        from omnigent.factory.lead_rollover import ROLLOVER_FINISH_DEADLINE_SECONDS
+        from omnigent.native._native_supersession import clear_replacement_create_body
+        from omnigent.server.schemas import SessionEventInput
+        from omnigent.server.startup_inputs import session_inputs
+        from omnigent.stores.conversation_store import (
+            MAX_PENDING_INPUTS,
+            PENDING_INPUT_RESPONSE_ID,
+        )
+        from tests._helpers.polling import poll_until_async
+
+        successor = store.create_conversation(
+            project_id=project_id,
+            agent_id=NATIVE_AGENT_ID,
+            host_id=old.host_id,
+            workspace=old.workspace,
+            labels={
+                PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID,
+                PREDECESSOR: old.id,
+                "omnigent.wrapper": CLAUDE_NATIVE_AGENT_NAME,
+            },
+        )
+        permissions.grant(ALICE, successor.id, LEVEL_OWNER)
+        runner_id = f"runner-{uuid.uuid4().hex}"
+        app.state.host_sharded = True
+        store.set_runner_id(successor.id, runner_id)
+        store.touch_runner_liveness([runner_id], now_epoch())
+        inputs = session_inputs(app)
+        pending = await inputs.enqueue(
+            old.id,
+            SessionEventInput.model_validate(_message("Accepted before finishing")),
+            user_id=ALICE,
+            headers=Headers(),
+            first=False,
+        )
+        orphan = phase == "state-orphan-candidate"
+        if not orphan:
+            assert factory.identities.set_active_session(
+                project_id, LEAD_IDENTITY_UUID, successor.id, expected=old.id
+            )
+        clock = [0.0]
+        recovered = LeadRollover(
+            app,
+            inputs,
+            writes_enabled=app.state.factory_rollover.writes_enabled,
+            monotonic=lambda: clock[0],
+        )
+        app.state.factory_rollover = recovered
+        predecessor_before = store.get_conversation(old.id)
+        if phase == "state-owner-archive-during-rollback":
+            store.set_labels(
+                old.id,
+                {
+                    SUCCESSOR: successor.id,
+                    PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed": successor.id,
+                    PROJECT_IDENTITY_ROLLOVER_PREFIX + "transfer_attempt": "crashed-pass",
+                },
+            )
+            store.set_labels(
+                successor.id, {PROJECT_IDENTITY_ROLLOVER_PREFIX + "delivered_through": "0"}
+            )
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+            archived = []
+
+            def archive_after_reopen(_session: Any) -> None:
+                if not archived and (current_query_name() or "").endswith(
+                    ".reopen_pending_inputs"
+                ):
+                    archived.append(True)
+                    store.update_conversation(old.id, archived=True)
+
+            sa.event.listen(Session, "after_commit", archive_after_reopen)
+            try:
+                assert not await recovered.check(old.id, ALICE)
+                assert archived and store.get_conversation(old.id).archived
+                assert store.get_item(old.id, pending.id) == pending
+                assert not store.get_labels(successor.id, (FINISHED,)).get(FINISHED)
+            finally:
+                sa.event.remove(Session, "after_commit", archive_after_reopen)
+            app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+            assert await recovered.check(old.id, ALICE)
+            assert store.get_item(old.id, pending.id) is None
+            assert store.get_item(successor.id, pending.id).data == pending.data
+            assert store.get_labels(successor.id, (FINISHED,))[FINISHED] == "1"
+            await recovered.stop()
+            await inputs.shutdown()
+            return
+        if phase.startswith("state-abandoned-") or orphan:
+            if not orphan:
+                store.set_labels(
+                    old.id,
+                    {
+                        SUCCESSOR: successor.id,
+                        PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed": successor.id,
+                        PROJECT_IDENTITY_ROLLOVER_PREFIX + "transfer_attempt": "crashed-pass",
+                    },
+                )
+            if phase == "state-abandoned-deleted":
+                assert await store.delete_conversation(successor.id)
+            elif phase == "state-abandoned-identity":
+                elsewhere = store.create_conversation(project_id=project_id)
+                assert factory.identities.set_active_session(
+                    project_id, LEAD_IDENTITY_UUID, elsewhere.id, expected=successor.id
+                )
+            elif phase == "state-abandoned-closed":
+                store.set_labels(successor.id, {"omnigent.closed": "true"})
+            else:
+                await app.state.session_archive(
+                    Request({"type": "http", "app": app, "headers": []}), ALICE, successor.id
+                )
+            if phase in {"state-abandoned-archived", "state-abandoned-closed"}:
+                assert not await recovered.before_delivery(store.get_conversation(successor.id))
+            else:
+                assert await recovered._finish(
+                    factory.project(project_id), store.get_conversation(old.id), successor.id
+                )
+            if orphan:
+                assert store.get_conversation(old.id).archived is False
+                assert store.get_conversation(old.id).labels == predecessor_before.labels
+                assert store.get_item(old.id, pending.id) == pending
+            else:
+                assert store.get_conversation(old.id).archived
+                assert store.get_item(old.id, pending.id) == pending
+                if phase != "state-abandoned-deleted":
+                    assert store.get_labels(successor.id, (FINISHED,))[FINISHED] == "abandoned"
+                assert store.get_item(successor.id, pending.id) is None
+            await recovered.stop()
+            await inputs.shutdown()
+            return
+        if phase == "state-unknown-reservation":
+            store.set_labels(old.id, {RESERVATION: "not valid JSON"})
+            store.append(
+                old.id,
+                [
+                    NewConversationItem(
+                        type="message",
+                        response_id="earlier-work",
+                        data=MessageData(
+                            role="assistant",
+                            agent="claude",
+                            content=[{"type": "output_text", "text": "Earlier work finished"}],
+                        ),
+                    )
+                    for _ in range(4 * MAX_PENDING_INPUTS + 2)
+                ],
+            )
+        if phase == "state-owner-archived-pending":
+            store.set_labels(
+                old.id,
+                {
+                    SUCCESSOR: successor.id,
+                    PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed": successor.id,
+                    PROJECT_IDENTITY_ROLLOVER_PREFIX + "transfer_attempt": "crashed-pass",
+                },
+            )
+            await app.state.session_archive(
+                Request({"type": "http", "app": app, "headers": []}), ALICE, old.id
+            )
+            assert store.get_item(old.id, pending.id) == pending
+        expired = []
+
+        def after_close(_session: Any) -> None:
+            if (
+                not expired
+                and (current_query_name() or "").endswith(".transfer_pending_inputs")
+                and store.get_labels(
+                    old.id, (PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed",)
+                ).get(PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed")
+            ):
+                expired.append(True)
+                clock[0] = ROLLOVER_FINISH_DEADLINE_SECONDS + 1
+
+        def after_archive(_session: Any) -> None:
+            if (
+                not expired
+                and (current_query_name() or "").endswith(".update_conversation")
+                and store.get_conversation(old.id, label_keys=()).archived
+            ):
+                expired.append(True)
+                app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+                raise TimeoutError("Restart after predecessor archive")
+
+        admitted_after_transfer = []
+
+        def archive_with_new_input(_session: Any) -> None:
+            if (
+                not admitted_after_transfer
+                and (current_query_name() or "").endswith(".transfer_pending_inputs")
+                and store.get_item(successor.id, pending.id) is not None
+            ):
+                # A deployment with Factory off can admit despite retained closure labels.
+                app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+                admitted_after_transfer.extend(
+                    store.append(
+                        old.id,
+                        [
+                            NewConversationItem(
+                                type="message",
+                                response_id=PENDING_INPUT_RESPONSE_ID,
+                                status="in_progress",
+                                data=MessageData(
+                                    role="user",
+                                    content=[
+                                        {"type": "input_text", "text": "Accepted on rollback"}
+                                    ],
+                                ),
+                                created_by=ALICE,
+                            )
+                        ],
+                    )
+                )
+                app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": features})
+                store.update_conversation(old.id, archived=True)
+
+        observer = (
+            after_close
+            if phase == "state-background-deadline"
+            else archive_with_new_input
+            if phase == "state-owner-archive-after-transfer"
+            else after_archive
+        )
+        observed = phase in {
+            "state-background-deadline",
+            "state-retired-gate-off",
+            "state-owner-archive-after-transfer",
+        }
+        if observed:
+            sa.event.listen(Session, "after_commit", observer)
+        try:
+            if phase == "state-background-deadline":
+                recovered.start(enabled=lambda: True)
+                factory.turn_end(store.get_conversation(old.id), ALICE, "completed")
+                await poll_until_async(
+                    lambda: bool(store.get_labels(successor.id, (FINISHED,)).get(FINISHED)),
+                    timeout_s=8,
+                )
+                assert expired
+            else:
+                if phase == "state-retired-gate-off":
+                    await recovered.check(old.id, ALICE)
+                    assert not store.get_labels(successor.id, (FINISHED,)).get(FINISHED)
+                elif phase == "state-owner-archive-after-transfer":
+                    assert not await recovered.check(old.id, ALICE)
+                    [admitted] = admitted_after_transfer
+                    assert store.get_item(old.id, admitted.id) == admitted
+                    assert not store.get_labels(successor.id, (FINISHED,)).get(FINISHED)
+                assert await recovered.check(old.id, ALICE)
+            assert store.get_conversation(old.id).archived
+            assert store.list_pending_inputs(old.id) == []
+            assert store.get_item(successor.id, pending.id).data == pending.data
+            assert store.get_labels(successor.id, (FINISHED,))[FINISHED] == "1"
+            if admitted_after_transfer:
+                assert store.get_item(successor.id, admitted_after_transfer[0].id) is not None
+            if phase == "state-unknown-reservation":
+                notices = str(store.list_pending_inputs(successor.id))
+                assert "unconfirmed-input counts are unknown" in notices
+                assert "at least 0" not in notices
+            if phase == "state-retired-gate-off":
+                assert expired and not recovered.writes_enabled()
+            if phase == "state-background-deadline":
+                snapshot = (
+                    await client.get(f"/v1/sessions/{successor.id}", headers=HEADERS)
+                ).json()
+                cleared = await client.post(
+                    "/v1/sessions",
+                    json=clear_replacement_create_body(
+                        snapshot,
+                        agent_id=snapshot["agent_id"],
+                        labels=dict(snapshot["labels"]),
+                    ),
+                    headers=HEADERS,
+                )
+                assert cleared.status_code == 201, cleared.text
+        finally:
+            if observed:
+                sa.event.remove(Session, "after_commit", observer)
+            await recovered.stop()
+            await inputs.shutdown()
+        return
     if phase == "finish-source-echo":
         # A native source-ID echo must not let interrupted completion execute takeover twice.
         from omnigent.server.routes.sessions import _persist_external_conversation_item
@@ -5635,6 +6100,16 @@ async def test_lead_rollover_crash_and_delivery_contract(
     recovered = LeadRollover(
         app, app.state.session_inputs, writes_enabled=app.state.factory_rollover.writes_enabled
     )
+
+    async def finish_after_retry() -> None:
+        from tests._helpers.polling import poll_until_async
+
+        if not await recovered.check(old.id, ALICE):
+            # A refused claim can have scheduled another pass that now owns the closure.
+            await poll_until_async(
+                lambda: bool(store.get_labels(active, (FINISHED,)).get(FINISHED)), timeout_s=8
+            )
+
     clock = [0.0]
     if phase == "archive-deadline":
         recovered = LeadRollover(
@@ -5809,7 +6284,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
                         )
                     ],
                 )
-                assert await recovered.check(old.id, ALICE)
+                await finish_after_retry()
                 assert store.get_conversation(old.id).archived
                 assert store.list_pending_inputs(old.id) == []
                 assert store.get_conversation(active).labels[FINISHED] == "1"
@@ -5877,7 +6352,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
                         )
                     ],
                 )
-            assert await recovered.check(old.id, ALICE)
+            await finish_after_retry()
             assert store.get_conversation(old.id).archived
             assert store.list_pending_inputs(old.id) == []
             queued = store.list_pending_inputs(active)
@@ -6048,7 +6523,13 @@ async def test_lead_rollover_crash_and_delivery_contract(
             if phase != "archive-running":
                 assert writer.reopen_pending_inputs(old.id, attempt_id=marker)
             if phase == "archive-stale-attempt":
-                assert store.transfer_pending_inputs(old.id, active, attempt_id=uuid.uuid4().hex)
+                other_attempt = uuid.uuid4().hex
+                assert store.transfer_pending_inputs(
+                    old.id, active, close_only=True, attempt_id=other_attempt
+                )
+                assert store.transfer_pending_inputs(
+                    old.id, active, attempt_id=other_attempt, expected_input_generations=set()
+                )
                 return
             # Another replica sees the gate off, reopens and admits under the source lock.
             if replica is None:
@@ -6086,7 +6567,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
 
         sa.event.listen(Session, "after_commit", intervene_after_transfer)
         try:
-            assert await recovered.check(old.id, ALICE)
+            assert await recovered.check(old.id, ALICE) is (phase == "archive-flag")
         finally:
             sa.event.remove(Session, "after_commit", intervene_after_transfer)
         assert intervened
@@ -6130,12 +6611,17 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     PREDECESSOR: active,
                 },
             )
-            file_ids, input_ids = await recovered._copy_pending_files(active, third.id)
+            next_attempt = uuid.uuid4().hex
+            assert store.transfer_pending_inputs(
+                active, third.id, close_only=True, attempt_id=next_attempt
+            )
+            file_ids, generations = await recovered._copy_pending_files(active, third.id)
             assert store.transfer_pending_inputs(
                 active,
                 third.id,
+                attempt_id=next_attempt,
                 file_id_map=file_ids,
-                expected_input_ids=input_ids,
+                expected_input_generations=generations,
             )
             saved = await session_inputs(replica).enqueue(
                 old.id,
@@ -6259,12 +6745,15 @@ async def test_lead_rollover_crash_and_delivery_contract(
         sa.event.listen(store._conv_engine, "after_cursor_execute", expire_archive)
         try:
             with recorded_statements(db_uri) as statements:
-                assert await app.state.deliver_factory_turn(
-                    store.get_conversation(active),
-                    "A ticket needs attention",
-                    actor=TurnActor(ALICE),
-                    stable_id=notification_id,
-                    automatic="ticket_update",
+                assert (
+                    await app.state.deliver_factory_turn(
+                        store.get_conversation(active),
+                        "A ticket needs attention",
+                        actor=TurnActor(ALICE),
+                        stable_id=notification_id,
+                        automatic="ticket_update",
+                    )
+                    is None
                 )
         finally:
             sa.event.remove(store._conv_engine, "after_cursor_execute", expire_archive)
@@ -6388,7 +6877,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
         reads = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
         assert len(reads) == 1 and "conversation_labels" in reads[0]
     else:
-        assert await recovered.check(old.id, ALICE)
+        await finish_after_retry()
     if phase != "deleted-predecessor":
         assert store.get_conversation(old.id).archived
     # Simulate a crash after the inputs committed but before completion was recorded.

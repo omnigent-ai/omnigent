@@ -9,6 +9,7 @@ import re
 import time
 import weakref
 from collections.abc import Awaitable, Callable, Coroutine
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Literal
 from uuid import NAMESPACE_URL, uuid4, uuid5
@@ -168,6 +169,18 @@ async def restore_pending_inputs(
                 pending_inputs.mark_interrupted(session_id, [pending_id])
 
 
+_active_input_claim: ContextVar[tuple[str, StartupInputContext] | None] = ContextVar(
+    "active_startup_input_claim", default=None
+)
+
+
+def mark_startup_input_deferred(session_id: str) -> None:
+    """Mark the active claim deferred from the store's worker thread, without a read."""
+    active = _active_input_claim.get()
+    if active is not None and active[0] == session_id:
+        active[1].deferred = True
+
+
 @dataclass
 class StartupInputContext:
     """The accepted sender's identity, independent of the browser's lifetime."""
@@ -178,7 +191,7 @@ class StartupInputContext:
     input_id: str
     submitted: bool = False
     factory_level_cap: int | None = None
-    #: Set when a native continuation had closed the session's queue at the claim.
+    #: Set when a continuation or Lead handoff closed the queue at the claim.
     deferred: bool = False
 
     async def is_disconnected(self) -> bool:
@@ -192,13 +205,17 @@ class StartupInputContext:
         start_fire_stage("input_claim", session_id=session_id)
         # Read before the transition, so a switch that can't be read leaves the input queued.
         capped = self.factory_level_cap is not None and enabled(self.app, self.user_id)
-        won = await to_thread_joined(
-            store.transition_pending_input,
-            session_id,
-            self.input_id,
-            expected="in_progress",
-            status="incomplete",
-        )
+        token = _active_input_claim.set((session_id, self))
+        try:
+            won = await to_thread_joined(
+                store.transition_pending_input,
+                session_id,
+                self.input_id,
+                expected="in_progress",
+                status="incomplete",
+            )
+        finally:
+            _active_input_claim.reset(token)
         # ``capped`` implies a cap; the repeated check narrows its type.
         if won and capped and self.factory_level_cap is not None:
             # Only the claim's winner reserves, and before the prompt is sent: a claimant
@@ -1412,7 +1429,7 @@ class ManagedStartupInputs:
                 self._closed_retries.pop(key, None)
 
     def _closed_retry_wait(self, key: tuple[int, str]) -> float:
-        """Seconds before a session whose queue a continuation closed is tried again."""
+        """Seconds before retrying a queue closed by a continuation or Lead handoff."""
         retry = self._closed_retries.get(key)
         return 0.0 if retry is None else max(retry[0] - time.monotonic(), 0.0)
 

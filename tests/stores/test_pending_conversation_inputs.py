@@ -261,11 +261,33 @@ def test_fork_does_not_copy_undelivered_messages(db_uri, cancelled):
     assert "omnigent.startup" not in fork.labels
 
 
-def test_pending_payload_and_options_use_item_encoding_hooks(db_uri):
+@pytest.mark.parametrize(
+    "case",
+    [
+        "transfer",
+        "replace-before-preparation",
+        "replace-after-preparation",
+        "stale-attempt",
+        "deadline-close",
+        "deadline-transfer",
+        "deadline-archive",
+        "settled-during-preparation",
+        "closed-target",
+        "legacy-closed-target",
+        "missing-copy-snapshot",
+    ],
+)
+def test_pending_payload_and_options_use_item_encoding_hooks(db_uri, case):
     # Opaque storage and copied attachment references must survive lifecycle transfer too.
     class EncodedStore(SqlAlchemyConversationStore):
+        on_encode = None
+
         def _encode_item_data(self, data_json: str) -> str:
-            return base64.b64encode(data_json.encode()).decode("ascii")
+            encoded = base64.b64encode(data_json.encode()).decode("ascii")
+            if self.on_encode is not None:
+                callback, self.on_encode = self.on_encode, None
+                callback()
+            return encoded
 
         def _decode_item_data_batch(self, stored: list[str]) -> list[str]:
             return [base64.b64decode(value).decode() for value in stored]
@@ -327,10 +349,214 @@ def test_pending_payload_and_options_use_item_encoding_hooks(db_uri):
     [pending] = restarted.append(session.id, [opaque])
     from tests._helpers.statements import recorded_statements
 
-    with recorded_statements(engines=[restarted._conv_engine]) as statements:
-        assert restarted.transfer_pending_inputs(session.id, target.id, close_only=True)
+    prefix = PROJECT_IDENTITY_ROLLOVER_PREFIX
+    attempt = uuid4().hex
+    expected_generations = {(pending.id, pending.position)}
+    replacement = []
+
+    def replace_pending():
+        if case == "replace-before-preparation":
+            observed = restarted.get_labels(session.id, (prefix + "transfer_attempt",)).get(
+                prefix + "transfer_attempt"
+            )
+            assert restarted.reopen_pending_inputs(session.id, attempt_id=observed)
+        # With Factory off, admission ignores a retained closure. Positions still change.
+        restarted.settle_pending_inputs(session.id, cancel=True)
+        newer = opaque.model_copy(
+            update={
+                "data": opaque.data.model_copy(
+                    update={
+                        "content": [
+                            {"type": "input_text", "text": "replacement attachment"},
+                            {"type": "input_file", "file_id": replacement_file},
+                        ]
+                    }
+                )
+            }
+        )
+        replacement.extend(restarted.append(session.id, [newer]))
+        assert replacement[0].id == pending.id and replacement[0].position != pending.position
+
+    if case != "transfer":
+        from omnigent.util.session_lifecycle import SessionArchiveDeferred, session_archive_guard
+
+        replacement_file, replacement_copy = uuid4().hex, uuid4().hex
+        if case == "deadline-close":
+            allowed = [True]
+
+            def expire_close(_conn, _cursor, sql, *_args):
+                if sql.lstrip().upper().startswith(("INSERT", "UPDATE")) and (
+                    "conversation_labels" in sql
+                ):
+                    allowed[0] = False
+
+            event.listen(restarted._conv_engine, "before_cursor_execute", expire_close)
+            try:
+                with session_archive_guard(session.id, lambda: allowed[0]):
+                    with pytest.raises(SessionArchiveDeferred):
+                        restarted.transfer_pending_inputs(
+                            session.id, target.id, close_only=True, attempt_id=attempt
+                        )
+            finally:
+                event.remove(restarted._conv_engine, "before_cursor_execute", expire_close)
+            assert not allowed[0]
+            assert (
+                restarted.get_labels(
+                    session.id, (prefix + "inputs_closed", prefix + "transfer_attempt")
+                )
+                == {}
+            )
+            assert restarted.list_pending_inputs(session.id) == [pending]
+            return
         assert restarted.transfer_pending_inputs(
-            session.id, target.id, file_id_map={source_file: copied_file}
+            session.id, target.id, close_only=True, attempt_id=attempt
+        )
+        if case == "missing-copy-snapshot":
+            with recorded_statements(engines=[restarted._conv_engine]) as statements:
+                assert not restarted.transfer_pending_inputs(
+                    session.id,
+                    target.id,
+                    attempt_id=attempt,
+                    file_id_map={source_file: copied_file},
+                )
+            assert statements == []
+            assert restarted.list_pending_inputs(session.id) == [pending]
+            assert restarted.list_pending_inputs(target.id) == []
+            return
+        if case == "deadline-archive":
+            assert restarted.transfer_pending_inputs(
+                session.id,
+                target.id,
+                attempt_id=attempt,
+                file_id_map={source_file: copied_file},
+                expected_input_generations=expected_generations,
+            )
+            before = restarted.get_conversation(session.id)
+            allowed = [True]
+
+            def expire_archive(_conn, _cursor, sql, *_args):
+                if sql.lstrip().upper().startswith("UPDATE CONVERSATIONS") and "archived" in sql:
+                    allowed[0] = False
+
+            event.listen(restarted._conv_engine, "before_cursor_execute", expire_archive)
+            try:
+                with session_archive_guard(session.id, lambda: allowed[0], attempt_id=attempt):
+                    with pytest.raises(SessionArchiveDeferred):
+                        restarted.update_conversation(session.id, archived=True)
+            finally:
+                event.remove(restarted._conv_engine, "before_cursor_execute", expire_archive)
+            assert not allowed[0]
+            after = restarted.get_conversation(session.id)
+            assert not after.archived and after.labels == before.labels
+            assert restarted.list_pending_inputs(session.id) == []
+            [moved] = restarted.list_pending_inputs(target.id)
+            assert moved.id == pending.id and moved.data.content[-1]["file_id"] == copied_file
+            return
+        if case == "replace-before-preparation":
+            replace_pending()
+            attempt = uuid4().hex
+            assert restarted.transfer_pending_inputs(
+                session.id, target.id, close_only=True, attempt_id=attempt
+            )
+        elif case == "replace-after-preparation":
+            # A Factory-off replacement invalidates the already encoded generation.
+            restarted.on_encode = replace_pending
+        elif case == "stale-attempt":
+            winner = uuid4().hex
+            assert restarted.transfer_pending_inputs(
+                session.id, target.id, close_only=True, attempt_id=winner
+            )
+            assert not restarted.reopen_pending_inputs(session.id, attempt_id=attempt)
+        elif case == "settled-during-preparation":
+            restarted.on_encode = lambda: restarted.settle_pending_inputs(session.id, cancel=True)
+        elif case in {"closed-target", "legacy-closed-target"}:
+            # A successor stopped during preparation cannot receive the source queue.
+            def close_target():
+                if case == "closed-target":
+                    restarted.set_labels(target.id, {"omnigent.closed": "true"})
+                else:
+                    restarted.update_conversation(target.id, title=f"Lead:closed:{target.id}")
+
+            restarted.on_encode = close_target
+        allowed = [True]
+
+        def expire_transfer(_conn, _cursor, sql, *_args):
+            if sql.lstrip().upper().startswith("INSERT") and "conversation_items" in sql:
+                allowed[0] = False
+
+        with ExitStack() as guard:
+            if case == "deadline-transfer":
+                event.listen(restarted._conv_engine, "before_cursor_execute", expire_transfer)
+                guard.callback(
+                    event.remove, restarted._conv_engine, "before_cursor_execute", expire_transfer
+                )
+                guard.enter_context(session_archive_guard(session.id, lambda: allowed[0]))
+                guard.enter_context(pytest.raises(SessionArchiveDeferred))
+            result = restarted.transfer_pending_inputs(
+                session.id,
+                target.id,
+                file_id_map={source_file: copied_file},
+                attempt_id=attempt,
+                expected_input_generations=expected_generations,
+            )
+            assert result is (case == "settled-during-preparation")
+        assert restarted.list_pending_inputs(target.id) == []
+        if case == "deadline-transfer":
+            assert not allowed[0]
+            assert restarted.list_pending_inputs(session.id) == [pending]
+            assert restarted.get_labels(
+                session.id, (prefix + "inputs_closed", prefix + "transfer_attempt")
+            ) == {prefix + "inputs_closed": target.id, prefix + "transfer_attempt": attempt}
+        elif case == "stale-attempt":
+            assert restarted.get_labels(session.id, (prefix + "transfer_attempt",)) == {
+                prefix + "transfer_attempt": winner
+            }
+            assert restarted.list_pending_inputs(session.id) == [pending]
+            assert restarted.transfer_pending_inputs(
+                session.id,
+                target.id,
+                attempt_id=winner,
+                file_id_map={source_file: copied_file},
+                expected_input_generations=expected_generations,
+            )
+            [moved] = restarted.list_pending_inputs(target.id)
+            assert moved.data.content[-1]["file_id"] == copied_file
+        elif case == "settled-during-preparation":
+            assert restarted.list_pending_inputs(session.id) == []
+        elif case in {"closed-target", "legacy-closed-target"}:
+            assert restarted.list_pending_inputs(session.id) == [pending]
+            assert restarted.get_labels(
+                session.id, (prefix + "inputs_closed", prefix + "transfer_attempt")
+            ) == {prefix + "inputs_closed": target.id, prefix + "transfer_attempt": attempt}
+        else:
+            assert restarted.list_pending_inputs(session.id) == replacement
+            attempt = uuid4().hex
+            assert restarted.transfer_pending_inputs(
+                session.id, target.id, close_only=True, attempt_id=attempt
+            )
+            assert restarted.transfer_pending_inputs(
+                session.id,
+                target.id,
+                file_id_map={replacement_file: replacement_copy},
+                attempt_id=attempt,
+                expected_input_generations={(replacement[0].id, replacement[0].position)},
+            )
+            [moved] = restarted.list_pending_inputs(target.id)
+            assert moved.data.content == [
+                {"type": "input_text", "text": "replacement attachment"},
+                {"type": "input_file", "file_id": replacement_copy},
+            ]
+        return
+    with recorded_statements(engines=[restarted._conv_engine]) as statements:
+        assert restarted.transfer_pending_inputs(
+            session.id, target.id, close_only=True, attempt_id=attempt
+        )
+        assert restarted.transfer_pending_inputs(
+            session.id,
+            target.id,
+            file_id_map={source_file: copied_file},
+            attempt_id=attempt,
+            expected_input_generations=expected_generations,
         )
     label_reads = [
         sql.replace('"', "").replace("`", "")
@@ -353,6 +579,9 @@ def test_pending_payload_and_options_use_item_encoding_hooks(db_uri):
         {"type": "input_text", "text": "encoded attachment"},
         {"type": "input_file", "file_id": copied_file},
     ]
+    assert restarted.transfer_pending_inputs(
+        session.id, target.id, attempt_id=attempt, expected_input_generations=set()
+    )
 
 
 def test_pending_input_pages_continue_in_submission_order(db_uri):
@@ -485,7 +714,15 @@ def test_transfers_leave_only_the_bounded_pending_queue_hidden_from_history(db_u
     for _ in range(3):
         batch = store.append(source.id, [_input() for _ in range(MAX_PENDING_INPUTS)])
         attempt = uuid4().hex
-        assert store.transfer_pending_inputs(source.id, target.id, attempt_id=attempt)
+        assert store.transfer_pending_inputs(
+            source.id, target.id, close_only=True, attempt_id=attempt
+        )
+        assert store.transfer_pending_inputs(
+            source.id,
+            target.id,
+            attempt_id=attempt,
+            expected_input_generations={(item.id, item.position) for item in batch},
+        )
         assert store.reopen_pending_inputs(source.id, attempt_id=attempt)
         for item in batch:
             assert store.transition_pending_input(
