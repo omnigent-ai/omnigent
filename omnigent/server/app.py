@@ -5948,6 +5948,7 @@ def create_app(
             log tail), e.g. ``"runner process exited with code 1 ..."``.
         """
         from omnigent.runner.launch_failure import RUNNER_PROCESS_CRASH
+        from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_session
         from omnigent.server.routes.host_tunnel import log_runner_exited
         from omnigent.server.routes.sessions import _mark_runner_sessions_offline
         from omnigent.server.schemas import ErrorDetail
@@ -5968,6 +5969,19 @@ def create_app(
             affected = await asyncio.to_thread(
                 conversation_store.list_conversations_by_runner_id, runner_id
             )
+            # Independently running children may inherit their parent's host.
+            verified = []
+            for conv in affected:
+                owner = await asyncio.to_thread(
+                    routing_host_session,
+                    conv,
+                    conversation_store,
+                    max_ancestor_reads=16,
+                    label_keys=ROUTING_LABEL_KEYS,
+                )
+                if owner is not None and owner.host_id == host_id:
+                    verified.append(conv)
+            affected = verified
         except Exception:
             # Never lose the crash event to a failed session lookup.
             log_runner_exited(host_id, runner_id, error)
@@ -5983,6 +5997,7 @@ def create_app(
             fail_idle_top_level=not runner_ran,
             host_session_recoverer=host_session_recoverer,
             interrupted_at=int(time.time()),
+            reporting_host_id=host_id,
         )
 
         if app.state.factory is not None:
@@ -6432,6 +6447,7 @@ def create_app(
             create_host_tunnel_router(
                 host_registry,
                 host_store,
+                conversation_store=conversation_store,
                 auth_provider=auth_provider,
                 runner_exit_reports=runner_exit_reports,
                 on_runner_exited=_on_runner_exited,

@@ -4529,9 +4529,19 @@ async def test_factory_role_keepalive_gates(
         ).status_code == 200
     else:
         pid, _role = await _project_with_identity(client, db_uri, factory_on=gate != "project-off")
-    factory.settings.set_role_auto_start(
-        pid, _role, actor_user_id=factory.project(pid).user_id, allowed=True
-    )
+    # Seed an existing authorized role; the owner journey checks the only grant writers.
+    from omnigent.db.db_models import SqlProject, current_workspace_id
+    from omnigent.db.utils import get_or_create_engine
+    from omnigent.stores.project_store.sqlalchemy_store import encode_config
+
+    project_config = factory.project(pid).config
+    project_config["factory"]["auto_start_roles"] = sorted({LEAD_IDENTITY_UUID, _role})
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            sa.update(SqlProject)
+            .where(SqlProject.workspace_id == current_workspace_id(), SqlProject.id == pid)
+            .values(config=encode_config(project_config))
+        )
     keeper = factory.role_keepalive
     keeper.attach(lambda: None)
     try:
@@ -4840,6 +4850,42 @@ async def test_factory_role_keepalive_gates(
             assert replacement and replacement != stranded.id
             assert store.get_conversation(stranded.id).archived
             assert store.get_conversation(replacement).host_id
+            project = factory.project(pid)
+            factory._project_store.update(
+                pid,
+                user_id=ALICE,
+                config={
+                    key: value
+                    for key, value in project.config.items()
+                    if key not in ("agent_id", "workspace")
+                },
+            )
+            old_lead = store.create_conversation(
+                project_id=pid,
+                agent_id=NATIVE_AGENT_ID,
+                labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+            )
+            app.state.permission_store.grant(ALICE, old_lead.id, LEVEL_OWNER)
+            factory.identities.set_active_session(pid, LEAD_IDENTITY_UUID, old_lead.id)
+            explicit = await _start(client, pid, "orchestrator")
+            assert explicit.status_code == 200, explicit.text
+            assert explicit.json()["created"] and explicit.json()["session_id"] != old_lead.id
+            placed = store.get_conversation(explicit.json()["session_id"])
+            assert store.get_conversation(old_lead.id).archived
+            assert placed.agent_id == NATIVE_AGENT_ID and placed.host_id == host_id
+            assert placed.workspace == "/home/alice"
+            # A placed but unlaunched binding remains a join; this neighbour is not repaired here.
+            waiting = store.create_conversation(
+                project_id=pid,
+                agent_id=NATIVE_AGENT_ID,
+                host_id=host_id,
+                workspace="/home/alice",
+                labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+            )
+            factory.identities.set_active_session(pid, LEAD_IDENTITY_UUID, waiting.id)
+            joined = await _start(client, pid, "orchestrator")
+            assert joined.status_code == 200 and not joined.json()["created"], joined.text
+            assert joined.json()["session_id"] == waiting.id
             return
         if gate == "crash-interleaving":
             # SQL-boundary recovery after the reconciler's read must win over archival.
@@ -5047,15 +5093,16 @@ async def test_factory_role_keepalive_gates(
                 HostHarnessReadinessFrame,
                 HostHelloFrame,
                 HostProbeAccountsResultFrame,
+                HostRunnerExitedFrame,
                 encode_host_frame,
             )
             from tests.server.helpers import websocket_scope
             from tests.server.integration.test_sessions_permissions import _register_online_host
 
-            async def connect_host():
-                previous = app.state.host_registry.get(host_id)
-                scope = websocket_scope(f"/v1/hosts/{host_id}/tunnel")
-                scope["headers"] = [(b"x-forwarded-email", ALICE.encode())]
+            async def connect_host(connected_host_id=host_id, owner=ALICE):
+                previous = app.state.host_registry.get(connected_host_id)
+                scope = websocket_scope(f"/v1/hosts/{connected_host_id}/tunnel")
+                scope["headers"] = [(b"x-forwarded-email", owner.encode())]
                 tunnel = ApplicationCommunicator(app, scope)
                 await tunnel.send_input({"type": "websocket.connect"})
                 accepted = await tunnel.receive_output(timeout=5)
@@ -5063,7 +5110,7 @@ async def test_factory_role_keepalive_gates(
                 hello = HostHelloFrame(
                     version="0.1.0",
                     frame_protocol_version=1,
-                    name=app.state.host_store.get_host(host_id).name,
+                    name=app.state.host_store.get_host(connected_host_id).name,
                     configured_harnesses={"claude-native": False},
                 )
                 await tunnel.send_input(
@@ -5071,13 +5118,149 @@ async def test_factory_role_keepalive_gates(
                 )
                 async with asyncio.timeout(5):
                     while (
-                        connected := app.state.host_registry.get(host_id)
+                        connected := app.state.host_registry.get(connected_host_id)
                     ) is None or connected is previous:
                         await asyncio.sleep(0.01)
                 return tunnel, connected
 
             tunnel, connected = await connect_host()
             try:
+                # Tunnel provenance protects another owner's cache, grace timer and role binding.
+                from omnigent.runner.transports.ws_tunnel.frames import HelloFrame, encode_frame
+                from omnigent.server.routes import sessions
+
+                monkeypatch.setattr(sessions, "RUNNER_DISCONNECT_GRACE_S", 300.0)
+                report_token = "exit-grid-" + uuid.uuid4().hex
+                reported_runner = token_bound_runner_id(report_token)
+                root = factory.conversation_store.get_conversation(original)
+                assert factory.conversation_store.replace_runner_id(
+                    original, reported_runner, expected_runner_id=root.runner_id
+                )
+                runner_scope = websocket_scope(f"/v1/runners/{reported_runner}/tunnel")
+                runner_scope["headers"] = [
+                    (b"x-forwarded-email", ALICE.encode()),
+                    (RUNNER_TUNNEL_TOKEN_HEADER.encode(), report_token.encode()),
+                ]
+                runner_tunnel = ApplicationCommunicator(app, runner_scope)
+                await runner_tunnel.send_input({"type": "websocket.connect"})
+                accepted = await runner_tunnel.receive_output(timeout=5)
+                assert accepted["type"] == "websocket.accept", accepted
+                await runner_tunnel.send_input(
+                    {
+                        "type": "websocket.receive",
+                        "text": encode_frame(
+                            HelloFrame(
+                                runner_version="0.1.0",
+                                frame_protocol_version=1,
+                                harnesses=["claude-sdk"],
+                                envs=["os_sandbox"],
+                            )
+                        ),
+                    }
+                )
+                async with asyncio.timeout(5):
+                    while app.state.tunnel_registry.get(reported_runner) is None:
+                        await asyncio.sleep(0.01)
+                await runner_tunnel.send_input({"type": "websocket.disconnect", "code": 1000})
+                await runner_tunnel.wait(timeout=5)
+                grace = next(
+                    t
+                    for t in asyncio.all_tasks()
+                    if t.get_name() == f"runner-disconnect-grace-{reported_runner}"
+                )
+                assert not grace.done()
+                child_runner = uuid.uuid4().hex
+                child = factory.conversation_store.create_conversation(
+                    kind="sub_agent",
+                    parent_conversation_id=original,
+                    runner_id=child_runner,
+                    project_id=pid,
+                    agent_id=PROJECT_AGENT_ID,
+                )
+                for session_id in (original, child.id):
+                    factory.conversation_store.set_session_live_status(session_id, "running")
+                foreign_host = uuid.uuid4().hex
+                app.state.host_store.upsert_on_connect(foreign_host, "Bob's test host", BOB)
+                foreign_tunnel, foreign = await connect_host(foreign_host, BOB)
+                disk_barrier = HostDiskStatusFrame([HostDiskVolume("/work", 1, 2)])
+                retry_before = {key: replace(state) for key, state in keeper._retry.items()}
+                crash_before, pending_before = dict(keeper._crashed), tuple(keeper._pending)
+                try:
+                    for reporting_runner in (reported_runner, child_runner):
+                        await foreign_tunnel.send_input(
+                            {
+                                "type": "websocket.receive",
+                                "text": encode_host_frame(
+                                    HostRunnerExitedFrame(
+                                        reporting_runner, "Synthetic unauthorized report", True
+                                    )
+                                ),
+                            }
+                        )
+                        old_disk = foreign.disk_status
+                        await foreign_tunnel.send_input(
+                            {"type": "websocket.receive", "text": encode_host_frame(disk_barrier)}
+                        )
+                        async with asyncio.timeout(5):
+                            while foreign.disk_status is old_disk:
+                                await asyncio.sleep(0.01)
+                        status = await client.get(
+                            f"/v1/runners/{reporting_runner}/status", headers=AS_BOB
+                        )
+                        assert "error" not in status.json(), status.text
+                    assert not grace.done() and not grace.cancelled()
+                    assert keeper._retry == retry_before and keeper._crashed == crash_before
+                    assert tuple(keeper._pending) == pending_before
+                    assert (
+                        factory.identities.get_identity(pid, _role).active_session_id == original
+                    )
+                    for session_id in (original, child.id):
+                        observed = factory.conversation_store.get_conversation(session_id)
+                        assert not observed.archived and not observed.labels.get(
+                            "omnigent.last_task_error_code"
+                        )
+                    for reporting_runner, session_id in (
+                        (reported_runner, original),
+                        (child_runner, child.id),
+                    ):
+                        await tunnel.send_input(
+                            {
+                                "type": "websocket.receive",
+                                "text": encode_host_frame(
+                                    HostRunnerExitedFrame(
+                                        reporting_runner, "Synthetic verified report", True
+                                    )
+                                ),
+                            }
+                        )
+                        old_disk = connected.disk_status
+                        await tunnel.send_input(
+                            {"type": "websocket.receive", "text": encode_host_frame(disk_barrier)}
+                        )
+                        async with asyncio.timeout(5):
+                            while connected.disk_status is old_disk:
+                                await asyncio.sleep(0.01)
+                        observed = factory.conversation_store.get_conversation(session_id)
+                        assert observed.labels["omnigent.last_task_error_host_id"] == host_id
+                    assert grace.cancelled()
+                finally:
+                    await foreign_tunnel.send_input({"type": "websocket.disconnect", "code": 1000})
+                    await foreign_tunnel.wait(timeout=5)
+                    if not grace.done():
+                        grace.cancel()
+                        await asyncio.gather(grace, return_exceptions=True)
+                await factory.conversation_store.delete_conversation(child.id)
+                assert factory.conversation_store.replace_runner_id(
+                    original, uuid.uuid4().hex, expected_runner_id=reported_runner
+                )
+                factory.conversation_store.set_labels(
+                    original,
+                    {
+                        "omnigent.last_task_error_code": "",
+                        "omnigent.last_task_error_runner_id": "",
+                        "omnigent.last_task_error_host_id": "",
+                    },
+                )
                 for _ in range(3):
                     await keeper.run_pass()
                 factory.role_session_ended(
@@ -5264,11 +5447,32 @@ async def test_factory_role_keepalive_gates(
                 assert factory.conversation_store.replace_runner_id(
                     original, runner, expected_runner_id=None
                 )
+            for unverified_host in (None, replacement_host):
+                factory.conversation_store.set_labels(
+                    original,
+                    {
+                        "omnigent.last_task_error_code": "runner_process_crash",
+                        "omnigent.last_task_error_runner_id": runner,
+                    },
+                )
+                if unverified_host is None:
+                    factory.conversation_store.delete_label(
+                        original, "omnigent.last_task_error_host_id"
+                    )
+                else:
+                    factory.conversation_store.set_labels(
+                        original, {"omnigent.last_task_error_host_id": unverified_host}
+                    )
+                factory.wake_role_sessions(pid, reset=True)
+                await keeper.run_pass()
+                assert not factory.conversation_store.get_conversation(original).archived
+                assert factory.identities.get_identity(pid, _role).active_session_id == original
             factory.conversation_store.set_labels(
                 original,
                 {
                     "omnigent.last_task_error_code": "runner_process_crash",
                     "omnigent.last_task_error_runner_id": runner,
+                    "omnigent.last_task_error_host_id": host_id,
                 },
             )
             factory.wake_role_sessions(pid, reset=True)

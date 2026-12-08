@@ -5897,6 +5897,7 @@ async def _persist_session_status_error_labels(
     owner_runner_id: str | None = None,
     agent_name: str | None = None,
     item_id: str | None = None,
+    reporting_host_id: str | None = None,
 ) -> None:
     """
     Persist or clear the reload-visible failure detail for a session status.
@@ -5915,6 +5916,7 @@ async def _persist_session_status_error_labels(
         replacement runner surfaces its own startup failure instead of this cause.
         Callers pass the runner they already hold; ``None`` leaves it unattributed.
     :param agent_name: Agent responsible for this failure, captured before a rebind.
+    :param reporting_host_id: Verified exit-report host; absent evidence clears its provenance.
     :param item_id: Persisted item a ``runner_rejected_event`` failure refers to, so
         a client whose POST answer was lost can match the refusal to its own send.
     """
@@ -5947,6 +5949,11 @@ async def _persist_session_status_error_labels(
             _LAST_TASK_ERROR_RUNNER_ID_LABEL_KEY: "",
         }
     )
+    if error is not None and (
+        reporting_host_id is not None
+        or error.code in ("runner_process_crash", "runner_failed_to_start")
+    ):
+        updates["omnigent.last_task_error_host_id"] = reporting_host_id or ""
     try:
         await asyncio.to_thread(conversation_store.set_labels, session_id, updates)
     except Exception:  # noqa: BLE001

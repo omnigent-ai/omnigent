@@ -69,6 +69,7 @@ ROLE_LIFECYCLE_LABEL_KEYS = (
     CLOSED_LABEL_KEY,
     "omnigent.last_task_error_code",
     "omnigent.last_task_error_runner_id",
+    "omnigent.last_task_error_host_id",
 )
 
 

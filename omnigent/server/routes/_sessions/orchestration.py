@@ -5024,6 +5024,7 @@ async def _mark_runner_sessions_offline_impl(
     disconnect_evidence: Mapping[str, str] | None = None,
     host_session_recoverer: HostSessionRecoverer | None = None,
     interrupted_at: int | None = None,
+    reporting_host_id: str | None = None,
 ) -> None:
     """
     Fail the sessions a departed runner actually interrupted, with the cause.
@@ -5059,6 +5060,8 @@ async def _mark_runner_sessions_offline_impl(
         would otherwise sit silent; a sub-agent is spawned by an
         already-live runner and can never be in that state, so idle
         children are skipped either way.
+    :param reporting_host_id: Authenticated host whose runner binding was verified
+        by the caller, or ``None`` for an unverified failure report.
     :returns: None.
     """
     pending = convs
@@ -5074,6 +5077,7 @@ async def _mark_runner_sessions_offline_impl(
             disconnect_evidence=disconnect_evidence,
             host_session_recoverer=host_session_recoverer,
             interrupted_at=interrupted_at,
+            reporting_host_id=reporting_host_id,
             swept_at=swept_at,
         )
         if not pending:
@@ -5119,6 +5123,7 @@ async def _mark_runner_sessions_offline_once(
     swept_at: int,
     host_session_recoverer: HostSessionRecoverer | None = None,
     interrupted_at: int | None = None,
+    reporting_host_id: str | None = None,
 ) -> list[Conversation]:
     """Reconcile each session once and return the ones blocked by metadata errors."""
     retry: list[Conversation] = []
@@ -5255,7 +5260,11 @@ async def _mark_runner_sessions_offline_once(
             conv.id, "returned", conversation_store, turn_id=turn_id, status="failed"
         )
         await _persist_session_status_error_labels(
-            conv.id, error, conversation_store, owner_runner_id=conv.runner_id
+            conv.id,
+            error,
+            conversation_store,
+            owner_runner_id=conv.runner_id,
+            reporting_host_id=reporting_host_id,
         )
     return retry
 

@@ -71,7 +71,9 @@ class FactoryRoleKeepalive:
         self._owners: OrderedDict[tuple[int, str], str | None] = OrderedDict()
         self._pending: OrderedDict[tuple[int, str], None] = OrderedDict()
         self._retry: OrderedDict[tuple[int, str, str], _Retry] = OrderedDict()
-        self._crashed: OrderedDict[tuple[int, str, str], tuple[str, str | None]] = OrderedDict()
+        self._crashed: OrderedDict[tuple[int, str, str], tuple[str, str | None, str | None]] = (
+            OrderedDict()
+        )
         self._lock = threading.RLock()
         self._pass_lock = asyncio.Lock()
         self._wake: Callable[[], None] = lambda: None
@@ -159,7 +161,8 @@ class FactoryRoleKeepalive:
         ended = (session.id, getattr(session, "runner_id", None))
         if state.ended == ended and (
             not crashed
-            or self._crashed.get(key) == (session.id, getattr(session, "runner_id", None))
+            or self._crashed.get(key)
+            == (session.id, getattr(session, "runner_id", None), getattr(session, "host_id", None))
         ):
             return
         # Deletes carry only id/project/labels. Treat an unobserved lifetime conservatively.
@@ -170,7 +173,11 @@ class FactoryRoleKeepalive:
             state.failures, state.not_before, state.ended = 0, 0, ended
         if crashed:
             with self._lock:
-                self._crashed[key] = (session.id, getattr(session, "runner_id", None))
+                self._crashed[key] = (
+                    session.id,
+                    getattr(session, "runner_id", None),
+                    getattr(session, "host_id", None),
+                )
                 self._trim(self._crashed)
         self.wake(session.project_id)
 
@@ -286,7 +293,9 @@ class FactoryRoleKeepalive:
                 else None
             )
             crash = self._crashed.get(state_key)
-            if crash is not None and (session is None or crash != (session.id, session.runner_id)):
+            if crash is not None and (
+                session is None or crash != (session.id, session.runner_id, session.host_id)
+            ):
                 self._crashed.pop(state_key, None)
                 crash = None
             crashed = crash[0] if crash is not None else None
@@ -295,6 +304,8 @@ class FactoryRoleKeepalive:
                 and session.labels.get("omnigent.last_task_error_code")
                 in ("runner_process_crash", "runner_failed_to_start")
                 and session.labels.get("omnigent.last_task_error_runner_id") == session.runner_id
+                and session.host_id is not None
+                and session.labels.get("omnigent.last_task_error_host_id") == session.host_id
             ):
                 crashed = session.id
                 self.ended(session, crashed=True)

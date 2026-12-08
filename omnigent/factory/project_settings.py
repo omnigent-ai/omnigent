@@ -631,7 +631,10 @@ class SqlAlchemyFactorySettingsStore:
             raise OmnigentError("Identity not found", code=ErrorCode.NOT_FOUND)
         if not isinstance(allowed, bool):
             raise _invalid("Automatic role starts must be allowed or disallowed")
-        if source_session_id is not None and self._session_ids.to_stored(source_session_id) is None:
+        if (
+            source_session_id is not None
+            and self._session_ids.to_stored(source_session_id) is None
+        ):
             raise OmnigentError("A verified source session is required", code=ErrorCode.FORBIDDEN)
         expected = self._session_ids.to_stored(expected_session_id)
         if expected_session_id is not None and expected is None:

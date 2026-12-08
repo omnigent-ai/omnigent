@@ -6289,29 +6289,50 @@ class SqlAlchemyConversationStore(ConversationStore):
         return statuses
 
     def get_runner_host_ids(self, runner_id: str) -> list[str]:
-        """Resolve legacy runner-only clients through the existing runner index."""
-        # One statement keeps a consistent snapshot during concurrent runner rotation.
-        # Discovery has its own safety budget; mutation source lookups stay smaller.
+        """Resolve direct and inherited hosts through a bounded runner-index scan."""
+        from omnigent.runner.routing import ROUTING_LABEL_KEYS, routing_host_session
+
         with self._session("resolve_runner_host") as session:
-            rows = (
-                session.execute(
-                    select(SqlConversationMetadata.host_id)
-                    .where(
-                        SqlConversationMetadata.workspace_id == current_workspace_id(),
-                        SqlConversationMetadata.runner_id == runner_id,
-                    )
-                    .order_by(SqlConversationMetadata.id)
-                    .limit(_RUNNER_HOST_LOOKUP_LIMIT + 1)
+            rows = session.execute(
+                select(SqlConversationMetadata.id, SqlConversationMetadata.host_id)
+                .where(
+                    SqlConversationMetadata.workspace_id == current_workspace_id(),
+                    SqlConversationMetadata.runner_id == runner_id,
                 )
-                .scalars()
-                .all()
-            )
-        host_ids = sorted({host_id for host_id in rows if host_id is not None})
+                .order_by(SqlConversationMetadata.id)
+                .limit(_RUNNER_HOST_LOOKUP_LIMIT + 1)
+            ).all()
+        host_ids = sorted({host_id for _, host_id in rows if host_id is not None})
         if len(host_ids) > 1:
             return host_ids[:2]
         if len(rows) > _RUNNER_HOST_LOOKUP_LIMIT:
             raise ValueError("Runner host lookup exceeds the safety limit; launch a new runner")
-        return host_ids
+
+        def read_stored_conversation(conversation_id: str) -> Conversation | None:
+            # Metadata and ancestor pointers use storage IDs, even in public-ID adapters.
+            return SqlAlchemyConversationStore.get_conversation(
+                self, conversation_id, label_keys=ROUTING_LABEL_KEYS
+            )
+
+        effective_hosts = set(host_ids)
+        for conversation_id, host_id in rows:
+            if host_id is not None:
+                continue
+            conv = read_stored_conversation(conversation_id)
+            if conv is None or conv.runner_id != runner_id:
+                continue
+            owner = routing_host_session(
+                conv,
+                self,
+                max_ancestor_reads=16,
+                label_keys=ROUTING_LABEL_KEYS,
+                read_conversation=read_stored_conversation,
+            )
+            if owner is not None and owner.host_id is not None:
+                effective_hosts.add(owner.host_id)
+                if len(effective_hosts) > 1:
+                    return sorted(effective_hosts)[:2]
+        return sorted(effective_hosts)
 
     def touch_profile_runner_liveness(self, runner_id: str, now: int) -> None:
         def write(session: Session) -> None:

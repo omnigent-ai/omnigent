@@ -114,6 +114,7 @@ from omnigent.stores.host_store import HostStore
 if TYPE_CHECKING:
     from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup
     from omnigent.server.managed_hosts import ManagedSandboxDeployment
+    from omnigent.stores.conversation_store import ConversationStore
 
 _logger = logging.getLogger(__name__)
 
@@ -173,6 +174,7 @@ def create_host_tunnel_router(
     host_registry: HostRegistry,
     host_store: HostStore,
     *,
+    conversation_store: ConversationStore | None = None,
     auth_provider: AuthProvider | None = None,
     on_host_connect: Callable[[str, str | None], Awaitable[None]] | None = None,
     on_host_disconnect: Callable[[str, str | None], Awaitable[None]] | None = None,
@@ -200,6 +202,7 @@ def create_host_tunnel_router(
         header authenticates via
         :meth:`HostStore.resolve_launch_token` instead of
         *auth_provider* (sandboxes have no user credentials).
+    :param conversation_store: Optional read-only runner-host lookup for exit reports.
     :param auth_provider: Optional auth provider for user identity.
         When set, the authenticated user is recorded as the host
         owner.
@@ -586,6 +589,7 @@ def create_host_tunnel_router(
                         on_host_update,
                         on_session_recovery,
                         on_host_readiness_change=on_host_readiness_change,
+                        conversation_store=conversation_store,
                     ),
                     name=f"host-receive:{host_id}",
                 )
@@ -909,6 +913,7 @@ async def _receive_loop(
     on_session_recovery: Callable[[HostConnection, list[str]], Coroutine[Any, Any, None]]
     | None = None,
     on_host_readiness_change: Callable[[str, str | None], Awaitable[None]] | None = None,
+    conversation_store: ConversationStore | None = None,
 ) -> None:
     """Receive host frames and route results to pending futures.
 
@@ -929,6 +934,7 @@ async def _receive_loop(
         ``None`` skips it.
     :param on_host_readiness_change: Callback for changed launch readiness;
         telemetry and repeated readiness reports do not fire it.
+    :param conversation_store: Optional read-only runner-host lookup for exit reports.
     """
     # Per-request reassembly of chunked import sessions; buffers die with the
     # connection, so a tunnel drop can never leak a partial session.
@@ -1074,6 +1080,27 @@ async def _receive_loop(
             continue
 
         if isinstance(frame, HostRunnerExitedFrame):
+            if conversation_store is not None:
+                try:
+                    host_ids = await asyncio.to_thread(
+                        conversation_store.get_runner_host_ids, frame.runner_id
+                    )
+                except Exception:
+                    _logger.exception(
+                        "Dropping runner exit report because its host binding could not be "
+                        "verified for %s/%s",
+                        host_id,
+                        frame.runner_id,
+                    )
+                    continue
+                if host_ids and host_id not in host_ids:
+                    _logger.warning(
+                        "Dropping runner exit report from a host outside the runner's "
+                        "bindings: %s/%s",
+                        host_id,
+                        frame.runner_id,
+                    )
+                    continue
             # One-way report: a runner this host spawned died unexpectedly. Stash
             # the cause so the runner status endpoint can answer "offline, and
             # here is why" to the client still waiting for the runner to connect.
