@@ -236,36 +236,40 @@ export function useSendCommentsToAgent(sessionId: string, agentId: string) {
       comment_ids: string[];
       instruction?: string;
       mark_addressed?: boolean;
+      delivery_error?: "inline";
     }) => {
+      const { delivery_error: _deliveryError, ...request } = payload;
       const res = await authenticatedFetch(
         `/v1/sessions/${encodeURIComponent(sessionId)}/comments/send`,
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(payload),
+          body: JSON.stringify(request),
         },
       );
       if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+      void queryClient.invalidateQueries({ queryKey: ["comments", sessionId] });
       return (await res.json()) as {
         formatted_message: string;
         sent_comment_ids: string[];
       };
     },
-    onSuccess: async (data) => {
+    onSuccess: async (data, payload) => {
       let deliveryError: string | undefined;
       await useChatStore.getState().send(data.formatted_message, agentId, undefined, {
         ...(gridEnabled ? { pinnedConversationId: sessionId } : {}),
-        onError: (message) => {
-          deliveryError = message;
-        },
-        onDenied: () => {
-          deliveryError = "Message delivery denied by policy.";
-        },
+        ...(payload.delivery_error === "inline"
+          ? {
+              onError: (message: string) => {
+                deliveryError = message;
+              },
+              onDenied: () => {
+                deliveryError = "Message delivery denied by policy.";
+              },
+            }
+          : {}),
       });
       if (deliveryError !== undefined) throw new Error(deliveryError);
-      void queryClient.invalidateQueries({
-        queryKey: ["comments", sessionId],
-      });
     },
   });
 }

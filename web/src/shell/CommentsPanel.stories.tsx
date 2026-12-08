@@ -1,4 +1,5 @@
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { QueryClient } from "@tanstack/react-query";
+import { StoryQueryRouter } from "@/storybook/StoryProviders";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { CommentSenderProvider } from "@/hooks/CommentSenderContext";
@@ -173,54 +174,55 @@ const threadComment = comment({
   last_reply: { author_kind: "user", created_at: 1_718_450_580_000_000 },
   body: "Why sort by character offset rather than line number?",
 });
-const threadClient = new QueryClient({ defaultOptions: { queries: { staleTime: Infinity } } });
-threadClient.setQueryData<CommentReply[]>(
-  [
-    "comments",
-    threadComment.conversation_id,
-    "replies",
-    threadComment.id,
-    threadComment.updated_at,
-  ],
-  [
-    {
-      comment_id: threadComment.id,
-      conversation_id: threadComment.conversation_id,
-      id: "reply-1",
-      author_kind: "agent",
-      created_by: null,
-      body: "The offsets keep comments in file order, including multi-line selections.",
-      created_at: 1_718_450_400_000_000,
-    },
-    {
-      comment_id: threadComment.id,
-      conversation_id: threadComment.conversation_id,
-      id: "reply-2",
-      author_kind: "user",
-      created_by: null,
-      body: "What about two comments with the same start?",
-      created_at: 1_718_450_460_000_000,
-    },
-    {
-      comment_id: threadComment.id,
-      conversation_id: threadComment.conversation_id,
-      id: "reply-3",
-      author_kind: "agent",
-      created_by: null,
-      body: "Ties keep creation order.",
-      created_at: 1_718_450_520_000_000,
-    },
-    {
-      comment_id: threadComment.id,
-      conversation_id: threadComment.conversation_id,
-      id: "reply-4",
-      author_kind: "user",
-      created_by: "reviewer@example.com",
-      body: "A short comment in the code would help the next reader.",
-      created_at: 1_718_450_580_000_000,
-    },
-  ],
-);
+function seedThread(queryClient: QueryClient) {
+  queryClient.setQueryData<CommentReply[]>(
+    [
+      "comments",
+      threadComment.conversation_id,
+      "replies",
+      threadComment.id,
+      threadComment.updated_at,
+    ],
+    [
+      {
+        comment_id: threadComment.id,
+        conversation_id: threadComment.conversation_id,
+        id: "reply-1",
+        author_kind: "agent",
+        created_by: null,
+        body: "The offsets keep comments in file order, including multi-line selections.",
+        created_at: 1_718_450_400_000_000,
+      },
+      {
+        comment_id: threadComment.id,
+        conversation_id: threadComment.conversation_id,
+        id: "reply-2",
+        author_kind: "user",
+        created_by: null,
+        body: "What about two comments with the same start?",
+        created_at: 1_718_450_460_000_000,
+      },
+      {
+        comment_id: threadComment.id,
+        conversation_id: threadComment.conversation_id,
+        id: "reply-3",
+        author_kind: "agent",
+        created_by: null,
+        body: "Ties keep creation order.",
+        created_at: 1_718_450_520_000_000,
+      },
+      {
+        comment_id: threadComment.id,
+        conversation_id: threadComment.conversation_id,
+        id: "reply-4",
+        author_kind: "user",
+        created_by: "reviewer@example.com",
+        body: "A short comment in the code would help the next reader.",
+        created_at: 1_718_450_580_000_000,
+      },
+    ],
+  );
+}
 
 export const ReplyThread: Story = {
   parameters: { threadDemo: true },
@@ -238,11 +240,11 @@ export const ReplyThread: Story = {
   decorators: [
     (Story) => (
       <CapabilitiesProvider info={{ ...FALLBACK_SERVER_INFO, comment_replies: true }}>
-        <QueryClientProvider client={threadClient}>
+        <StoryQueryRouter seed={seedThread}>
           <CommentSenderProvider sessionId="conversation-story" agentId="agent-story">
             <Story />
           </CommentSenderProvider>
-        </QueryClientProvider>
+        </StoryQueryRouter>
       </CapabilitiesProvider>
     ),
   ],

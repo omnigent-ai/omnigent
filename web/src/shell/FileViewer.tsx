@@ -478,7 +478,7 @@ export function FileViewer(props: FileViewerProps) {
       sessionId={props.conversationId}
       agentId={props.agentId === undefined ? agentId : props.agentId}
     >
-      <CommentThreadDraftProvider key={props.conversationId}>
+      <CommentThreadDraftProvider key={props.conversationId} sessionId={props.conversationId}>
         <FileViewerBody {...props} />
       </CommentThreadDraftProvider>
     </CommentSenderProvider>

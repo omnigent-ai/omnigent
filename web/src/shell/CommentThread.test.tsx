@@ -1,3 +1,4 @@
+import { conversationRegistry } from "@/store/conversationRegistry";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { useSendCommentsToAgent } from "@/hooks/useComments";
 import { CommentThreadDraftProvider } from "@/hooks/CommentThreadDraftContext";
@@ -57,10 +58,6 @@ vi.mock("@/hooks/CommentSenderContext", () => ({
 vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () => ({ comment_send_cards: mocks.cards }),
 }));
-vi.mock("@/hooks/useConversationEntryState", () => ({
-  useConversationEntryValue: (_id: string, select: (state: typeof mocks.turn) => unknown) =>
-    select(mocks.turn),
-}));
 vi.mock("@/lib/identity", () => ({
   getCurrentAuthorId: () => "viewer@example.com",
   authenticatedFetch: (...args: unknown[]) => mocks.format(...args),
@@ -76,6 +73,7 @@ const comment = {
 } as Comment;
 const now = new Date("2024-06-15T12:00:00Z");
 function panel(props = {}) {
+  act(() => conversationRegistry.acquire("session").setState(mocks.turn));
   return <CommentThread comment={comment} selected canEdit canAddress now={now} {...props} />;
 }
 function reply(id: string, author_kind: "user" | "agent", created_by: string | null): CommentReply {
@@ -90,6 +88,7 @@ function reply(id: string, author_kind: "user" | "agent", created_by: string | n
   };
 }
 beforeEach(() => {
+  conversationRegistry.clear();
   mocks.cards = false;
   mocks.turn = { status: "idle", sessionStatus: "idle", activeResponse: null };
   mocks.query.mockClear();
@@ -145,26 +144,36 @@ it("keeps drafts on Cancel and Escape and saves Reply without sending", async ()
   await waitFor(() => expect(mocks.add).toHaveBeenCalledWith("Follow up"));
   expect(mocks.send).not.toHaveBeenCalled();
 });
-it("saves before Ask agent sends only this comment", async () => {
-  let resolveSave!: (value: object) => void;
-  mocks.add.mockReturnValue(
-    new Promise((resolve) => {
-      resolveSave = resolve;
-    }),
-  );
-  render(panel());
-  const input = screen.getByRole("textbox");
-  fireEvent.focus(input);
-  fireEvent.change(input, { target: { value: "Explain this" } });
-  fireEvent.click(screen.getByText("Ask agent"));
-  expect(mocks.add).toHaveBeenCalledWith("Explain this");
-  expect(mocks.send).not.toHaveBeenCalled();
-  await act(async () => resolveSave({}));
-  await waitFor(() => expect(mocks.send).toHaveBeenCalledWith({ comment_ids: ["comment"] }));
-  expect(mocks.add.mock.invocationCallOrder[0]).toBeLessThan(
-    mocks.send.mock.invocationCallOrder[0]!,
-  );
-});
+it.each([false, true])(
+  "saves before Ask agent sends only this comment (cards=%s)",
+  async (cards) => {
+    mocks.cards = cards;
+    let resolveSave!: (value: object) => void;
+    mocks.add.mockReturnValue(
+      new Promise((resolve) => {
+        resolveSave = resolve;
+      }),
+    );
+    render(panel());
+    const input = screen.getByRole("textbox");
+    fireEvent.focus(input);
+    fireEvent.change(input, { target: { value: "Explain this" } });
+    fireEvent.click(screen.getByText("Ask agent"));
+    expect(mocks.add).toHaveBeenCalledWith("Explain this");
+    expect(mocks.send).not.toHaveBeenCalled();
+    await act(async () => resolveSave({}));
+    await waitFor(() =>
+      expect(mocks.send).toHaveBeenCalledWith({
+        comment_ids: ["comment"],
+        delivery_error: "inline",
+        ...(cards ? { mark_addressed: false } : {}),
+      }),
+    );
+    expect(mocks.add.mock.invocationCallOrder[0]).toBeLessThan(
+      mocks.send.mock.invocationCallOrder[0]!,
+    );
+  },
+);
 it("preserves failed drafts and never sends after failed POST", async () => {
   mocks.add.mockRejectedValue(new Error("Reply cap reached"));
   render(panel());
@@ -378,7 +387,7 @@ it("focuses the first revealed reply and resets disclosure while retaining draft
   expect(screen.getByRole("textbox")).toHaveValue("");
 });
 
-it.each(["success", "save failure", "send failure"])(
+it.each(["success", "save failure", "send failure", "turn ends while unmounted"])(
   "retains submission ownership across card unmount/remount (%s)",
   async (outcome) => {
     let resolve!: (value: object) => void;
@@ -387,11 +396,20 @@ it.each(["success", "save failure", "send failure"])(
       resolve = accept;
       reject = fail;
     });
-    if (outcome === "send failure") mocks.send.mockReturnValue(deferred);
+    if (outcome === "send failure" || outcome === "turn ends while unmounted")
+      mocks.send.mockReturnValue(deferred);
     else mocks.add.mockReturnValue(deferred);
+    if (outcome === "turn ends while unmounted")
+      mocks.turn = {
+        status: "streaming",
+        sessionStatus: "running",
+        activeResponse: { responseId: "own-turn", state: "streaming", error: null },
+      };
     const user = userEvent.setup();
     const parent = (visible = true) => (
-      <CommentThreadDraftProvider>{visible ? panel() : null}</CommentThreadDraftProvider>
+      <CommentThreadDraftProvider sessionId="session">
+        {visible ? panel() : null}
+      </CommentThreadDraftProvider>
     );
     const view = render(parent());
     await user.type(screen.getByRole("textbox"), "Original draft");
@@ -407,12 +425,28 @@ it.each(["success", "save failure", "send failure"])(
     expect(mocks.add).toHaveBeenCalledOnce();
     view.rerender(parent(false));
     await act(async () => {
-      if (outcome === "success") resolve({});
+      if (outcome === "success" || outcome === "turn ends while unmounted") resolve({});
       else reject(new Error("Unavailable"));
     });
+    if (outcome === "turn ends while unmounted") {
+      act(() =>
+        conversationRegistry.acquire("session").setState({
+          status: "idle",
+          sessionStatus: "idle",
+          activeResponse: { responseId: "own-turn", state: "completed", error: null },
+        }),
+      );
+      mocks.turn = {
+        status: "streaming",
+        sessionStatus: "running",
+        activeResponse: { responseId: "unrelated", state: "streaming", error: null },
+      };
+    }
     view.rerender(parent());
+    expect(screen.queryByText("Agent is replying…")).toBeNull();
     expect(screen.getByRole("textbox")).not.toHaveAttribute("readonly");
-    if (outcome === "success") expect(screen.getByRole("textbox")).toHaveValue("");
+    if (outcome === "success" || outcome === "turn ends while unmounted")
+      expect(screen.getByRole("textbox")).toHaveValue("");
     else
       expect(screen.getByRole("alert")).toHaveTextContent(
         outcome === "send failure"
@@ -470,12 +504,6 @@ async function askAgent() {
   fireEvent.click(screen.getByText("Ask agent"));
   await waitFor(() => expect(mocks.send).toHaveBeenCalledOnce());
 }
-it("keeps Ask agent comments Open only on capable servers", async () => {
-  mocks.cards = true;
-  render(panel());
-  await askAgent();
-  expect(mocks.send).toHaveBeenCalledWith({ comment_ids: ["comment"], mark_addressed: false });
-});
 it.each(["completed", "failed", "cancelled", "incomplete"] as const)(
   "retains replying across selection and clears when the turn is %s",
   async (state) => {
@@ -499,28 +527,37 @@ it.each(["completed", "failed", "cancelled", "incomplete"] as const)(
     expect(screen.queryByText("Agent is replying…")).toBeNull();
   },
 );
-it.each(["summary", "loaded replies"])(
-  "clears replying on a newer agent reply from %s",
-  async (source) => {
+it.each(
+  ["summary", "loaded replies"].flatMap((source) =>
+    [-86400000, 86400000].map((skew) => [source, skew] as const),
+  ),
+)(
+  "clears replying on a newer agent reply from %s with browser clock skew %s",
+  async (source, skew) => {
+    vi.spyOn(Date, "now").mockReturnValue(now.getTime() + skew);
     mocks.turn.status = "streaming";
-    const view = render(panel());
+    const baseline = now.getTime() * 1000;
+    const currentComment = {
+      ...comment,
+      last_reply: { author_kind: "agent" as const, created_at: baseline },
+    };
+    mocks.add.mockResolvedValue({ created_at: baseline + 1 });
+    const view = render(panel({ comment: currentComment }));
     await askAgent();
     await screen.findByText("Agent is replying…");
-    const created_at = Date.now() * 1000 + 1000000;
+    view.rerender(panel({ comment: currentComment }));
+    expect(screen.getByText("Agent is replying…")).toBeTruthy();
+    const created_at = baseline + 2;
     if (source === "summary")
       view.rerender(
-        panel({
-          comment: {
-            ...comment,
-            last_reply: { author_kind: "agent", created_at },
-          },
-        }),
+        panel({ comment: { ...currentComment, last_reply: { author_kind: "agent", created_at } } }),
       );
     else {
       mocks.replies = [...mocks.replies, { ...reply("new", "agent", null), created_at }];
-      view.rerender(panel());
+      view.rerender(panel({ comment: currentComment }));
     }
     expect(screen.queryByText("Agent is replying…")).toBeNull();
+    vi.restoreAllMocks();
   },
 );
 it("clears deselected requests on idle and keeps another comment independent", async () => {
@@ -536,13 +573,5 @@ it("clears deselected requests on idle and keeps another comment independent", a
   view.rerender(panel({ selected: false }));
   mocks.turn.status = "streaming";
   view.rerender(panel());
-  expect(screen.queryByText("Agent is replying…")).toBeNull();
-});
-it("does not show replying after a failed Ask agent", async () => {
-  mocks.turn.status = "streaming";
-  mocks.send.mockRejectedValue(new Error("Unavailable"));
-  render(panel());
-  await askAgent();
-  await screen.findByRole("alert");
   expect(screen.queryByText("Agent is replying…")).toBeNull();
 });

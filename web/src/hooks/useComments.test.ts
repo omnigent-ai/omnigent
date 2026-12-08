@@ -400,14 +400,8 @@ describe("useSendCommentsToAgent", () => {
     if (gridEnabled)
       expect(sendMock).toHaveBeenCalledWith("please address these", "ag_1", undefined, {
         pinnedConversationId: "conv_1",
-        onError: expect.any(Function),
-        onDenied: expect.any(Function),
       });
-    else
-      expect(sendMock).toHaveBeenCalledWith("please address these", "ag_1", undefined, {
-        onError: expect.any(Function),
-        onDenied: expect.any(Function),
-      });
+    else expect(sendMock).toHaveBeenCalledWith("please address these", "ag_1", undefined, {});
     expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: ["comments", "conv_1"] });
   });
 
@@ -420,10 +414,33 @@ describe("useSendCommentsToAgent", () => {
       else options.onDenied();
     });
     const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const invalidated = vi.spyOn(queryClient, "invalidateQueries");
     const { result } = renderSend(queryClient);
-    await expect(result.current.mutateAsync({ comment_ids: ["c1"] })).rejects.toThrow(
+    await expect(
+      result.current.mutateAsync({ comment_ids: ["c1"], delivery_error: "inline" }),
+    ).rejects.toThrow(
       failure === "error" ? "Agent unavailable" : "Message delivery denied by policy.",
     );
+    expect(invalidated).toHaveBeenCalledWith({ queryKey: ["comments", "conv_1"] });
+    expect(JSON.parse(fetchMock.mock.calls[0]![1].body)).toEqual({ comment_ids: ["c1"] });
+  });
+
+  it("leaves Address All delivery failures to the chat store and refreshes saved status", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ formatted_message: "msg", sent_comment_ids: ["c1"] }),
+    );
+    const queryClient = new QueryClient();
+    const invalidated = vi.spyOn(queryClient, "invalidateQueries");
+    const defaultRecovery = vi.fn();
+    sendMock.mockImplementation(async (_text, _agent, _files, options) => {
+      expect(options.onError).toBeUndefined();
+      expect(options.onDenied).toBeUndefined();
+      defaultRecovery();
+    });
+    const { result } = renderSend(queryClient);
+    await result.current.mutateAsync({ comment_ids: ["c1"] });
+    expect(defaultRecovery).toHaveBeenCalledOnce();
+    expect(invalidated).toHaveBeenCalledWith({ queryKey: ["comments", "conv_1"] });
   });
 
   it("throws on non-2xx and never dispatches to the agent", async () => {

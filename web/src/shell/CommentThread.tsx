@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { BotIcon, WandSparklesIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import type { Comment } from "@/hooks/useComments";
@@ -14,7 +14,6 @@ import { useCommentThreadDraft } from "@/hooks/CommentThreadDraftContext";
 import { hasCommandModifier } from "@/lib/hotkeys";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { useConversationEntryValue } from "@/hooks/useConversationEntryState";
 import { avatarStyle, formatCommentTime } from "./commentPresentation";
 
 const EMPTY_REPLIES: CommentReply[] = [];
@@ -46,66 +45,50 @@ export function CommentThread(props: CommentThreadProps) {
 }
 
 function ThreadDraft({ comment, selected, onSelect, ...props }: CommentThreadProps) {
-  const [{ body, error, pending, awaitingAgent }, draft] = useCommentThreadDraft(
+  const [{ body, error, pending, awaitingAgent }, draft, awaitAgentReply] = useCommentThreadDraft(
     comment.conversation_id,
     comment.id,
   );
   const setBody = (nextBody: string) => draft.setState({ body: nextBody });
   const setError = (nextError: string | null) => draft.setState({ error: nextError });
-  const setAwaitingAgent = useCallback(
-    (next: { sentAt: number; responseId: string | null } | null) =>
-      draft.setState({ awaitingAgent: next }),
-    [draft],
-  );
   const focusOnOpen = useRef(false);
   const addReply = useAddCommentReply(comment.conversation_id, comment.id);
   const sender = useOptionalCommentSender();
   const count = comment.reply_count ?? 0;
   const serverInfo = useServerInfo();
-  const working = useConversationEntryValue(
-    comment.conversation_id,
-    (state) =>
-      state.status === "streaming" ||
-      state.sessionStatus === "running" ||
-      state.sessionStatus === "waiting",
-  );
-  const activeResponse = useConversationEntryValue(
-    comment.conversation_id,
-    (state) => state.activeResponse,
-  );
   useEffect(() => {
-    if (!awaitingAgent) return;
     if (
-      !working ||
-      (comment.last_reply?.author_kind === "agent" &&
-        comment.last_reply.created_at > awaitingAgent.sentAt) ||
-      (activeResponse && activeResponse.state !== "streaming") ||
-      (awaitingAgent.responseId !== null && activeResponse?.responseId !== awaitingAgent.responseId)
+      awaitingAgent &&
+      comment.last_reply?.author_kind === "agent" &&
+      comment.last_reply.created_at > awaitingAgent.afterReplyAt
     )
-      setAwaitingAgent(null);
-    else if (activeResponse && awaitingAgent.responseId === null)
-      setAwaitingAgent({ ...awaitingAgent, responseId: activeResponse.responseId });
-  }, [awaitingAgent, working, activeResponse, comment.last_reply, setAwaitingAgent]);
+      draft.setState({ awaitingAgent: null });
+  }, [awaitingAgent, comment.last_reply, draft]);
 
-  async function submit(askAgent: boolean) {
+  async function submit(askAgent: boolean, latestReplyAt: number) {
     if (!body.trim() || draft.getState().pending || !props.canEdit) return false;
     const submittedBody = body;
     draft.setState({ pending: true });
     setError(null);
     let saved = false;
     try {
-      await addReply.mutateAsync(submittedBody.trim());
+      const savedReply = await addReply.mutateAsync(submittedBody.trim());
       saved = true;
       if (draft.getState().body === submittedBody) setBody("");
       if (askAgent && props.canAddress && sender) {
-        const sentAt = Date.now() * 1000;
+        const afterReplyAt = Math.max(
+          latestReplyAt,
+          comment.last_reply?.created_at ?? 0,
+          savedReply.created_at ?? 0,
+        );
         await sender.mutateAsync({
           comment_ids: [comment.id],
+          delivery_error: "inline",
           ...(serverInfo !== "loading" && serverInfo.comment_send_cards
             ? { mark_addressed: false }
             : {}),
         });
-        setAwaitingAgent({ sentAt, responseId: null });
+        awaitAgentReply(draft, afterReplyAt);
       }
       return true;
     } catch (failure) {
@@ -137,8 +120,8 @@ function ThreadDraft({ comment, selected, onSelect, ...props }: CommentThreadPro
           onFocusHandled={() => {
             focusOnOpen.current = false;
           }}
-          awaitingAgentSince={awaitingAgent?.sentAt ?? null}
-          onAgentReply={() => setAwaitingAgent(null)}
+          awaitingAgentAfter={awaitingAgent?.afterReplyAt ?? null}
+          onAgentReply={() => draft.setState({ awaitingAgent: null })}
         />
       ) : (
         <button
@@ -178,7 +161,7 @@ function SelectedThread({
   hasSender,
   focusOnOpen,
   onFocusHandled,
-  awaitingAgentSince,
+  awaitingAgentAfter,
   onAgentReply,
 }: Omit<CommentThreadProps, "selected"> & {
   body: string;
@@ -186,11 +169,11 @@ function SelectedThread({
   error: string | null;
   setError: (error: string | null) => void;
   pending: boolean;
-  submit: (askAgent: boolean) => Promise<boolean>;
+  submit: (askAgent: boolean, latestReplyAt: number) => Promise<boolean>;
   hasSender: boolean;
   focusOnOpen: boolean;
   onFocusHandled: () => void;
-  awaitingAgentSince: number | null;
+  awaitingAgentAfter: number | null;
   onAgentReply: () => void;
 }) {
   const repliesQuery = useCommentReplies(
@@ -221,18 +204,18 @@ function SelectedThread({
   const replies = repliesQuery.data ?? EMPTY_REPLIES;
   useEffect(() => {
     if (
-      awaitingAgentSince !== null &&
+      awaitingAgentAfter !== null &&
       replies.some(
-        (reply) => reply.author_kind === "agent" && reply.created_at > awaitingAgentSince,
+        (reply) => reply.author_kind === "agent" && reply.created_at > awaitingAgentAfter,
       )
     )
       onAgentReply();
-  }, [awaitingAgentSince, replies, onAgentReply]);
+  }, [awaitingAgentAfter, replies, onAgentReply]);
   const canSubmit = !!body.trim() && !pending;
 
   async function submit(askAgent: boolean) {
     if (!canSubmit) return;
-    const success = await save(askAgent);
+    const success = await save(askAgent, Math.max(0, ...replies.map((reply) => reply.created_at)));
     if (success) {
       if (document.activeElement !== textarea.current) setExpanded(false);
     } else {
@@ -324,7 +307,7 @@ function SelectedThread({
           </div>
         </div>
       ))}
-      {awaitingAgentSince !== null && (
+      {awaitingAgentAfter !== null && (
         <div role="status" className="flex items-center gap-2 text-xs text-muted-foreground">
           <BotIcon className="size-4 text-primary" />
           <span className="animate-pulse">•••</span>
