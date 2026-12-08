@@ -641,7 +641,8 @@ function FactoryProjectHome({
                 canEdit={canEditBoard(level)}
                 ownerHandoffsAvailable={settings.data.ticket_owner_handoffs === true}
                 permissionLevel={level}
-                activityPaused={chatSessionId !== null}
+                // A chat, or a phone's full-screen tool, covers the ticket's activity.
+                activityPaused={chatSessionId !== null || (phone && selectedTool !== null)}
                 onClose={closePanel}
                 returnFocusSessionId={
                   chatReturn?.ticketId === ticketId ? chatReturn.sessionId : null

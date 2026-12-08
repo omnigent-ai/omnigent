@@ -4839,6 +4839,43 @@ describe("Factory project tools", () => {
     expect(await screen.findByRole("dialog", { name: "Team" })).toBeInTheDocument();
   });
 
+  it("doesn't read or mark a ticket's activity while a phone's tool covers it", async () => {
+    viewport.phone = true;
+    vi.mocked(useProjectFolderMenu).mockReturnValue({
+      actions: {
+        openRename: () => undefined,
+        openSettings: () => undefined,
+        openDelete: () => undefined,
+        onMenuOpen: () => undefined,
+        onMenuClose: () => undefined,
+        onCloseAutoFocus: () => undefined,
+      },
+      dialogs: null,
+    } as unknown as ReturnType<typeof useProjectFolderMenu>);
+    try {
+      const recorded = serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+      // No chat: only Team covers the ticket.
+      renderHome(true, `/projects/Payments?ticket=${TICKET_ID}&tool=team`, {
+        factoryAvailable: true,
+      });
+      const team = await screen.findByRole("tabpanel", { name: "Team" });
+      const coveredTicket = await screen.findByTestId("factory-ticket-panel");
+      // The covered ticket has rendered, so its activity would have been read by now.
+      expect(await within(coveredTicket).findByText("It loops after sign-in.")).toBeInTheDocument();
+      const activity = () =>
+        recorded.filter(
+          (request) => request.path.includes("/events") || request.path.endsWith("/seen"),
+        );
+      expect(activity()).toEqual([]);
+      fireEvent.click(within(team).getByRole("button", { name: "Close team" }));
+      await waitFor(() =>
+        expect(recorded.some((request) => request.path.endsWith("/seen"))).toBe(true),
+      );
+    } finally {
+      viewport.phone = false;
+    }
+  });
+
   it("has no tool rail on a phone, and the project menu opens Files and Team full-screen", async () => {
     viewport.phone = true;
     vi.mocked(useProjectFolderMenu).mockReturnValue({
