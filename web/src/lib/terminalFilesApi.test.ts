@@ -110,17 +110,41 @@ describe("sendTerminalFile", () => {
     ).rejects.toThrow("aborted");
   });
 
+  // The resend reports from zero, so an earlier full upload isn't counted as staged.
   it("waits and tries again while another of the session's files is in flight", async () => {
     vi.useFakeTimers();
     vi.mocked(authenticatedFetch)
       .mockResolvedValueOnce(json(429, { detail: { code: "busy", message: "Busy." } }))
       .mockResolvedValueOnce(json(200, { path: "/staged/a.png" }));
+    const onUploadProgress = vi.fn();
 
-    const sending = sendTerminalFile("conv_1", "terminal_bash_s1", new File(["x"], "a.png"));
+    const sending = sendTerminalFile("conv_1", "terminal_bash_s1", new File(["x"], "a.png"), {
+      onUploadProgress,
+    });
     await vi.advanceTimersByTimeAsync(1_000);
 
     expect(await sending).toEqual({ ok: true, path: "/staged/a.png" });
     expect(authenticatedFetch).toHaveBeenCalledTimes(2);
+    expect(onUploadProgress).toHaveBeenCalledWith(0, null);
+  });
+
+  it("stops waiting when cancelled during the wait, and sends nothing more", async () => {
+    vi.useFakeTimers();
+    vi.mocked(authenticatedFetch).mockResolvedValue(
+      json(429, { detail: { code: "busy", message: "Busy." } }),
+    );
+    const controller = new AbortController();
+
+    const sending = sendTerminalFile("conv_1", "terminal_bash_s1", new File(["x"], "a.png"), {
+      signal: controller.signal,
+    });
+    const settled = expect(sending).rejects.toThrow();
+    await vi.advanceTimersByTimeAsync(500);
+    controller.abort();
+    await settled;
+    await vi.advanceTimersByTimeAsync(10_000);
+
+    expect(authenticatedFetch).toHaveBeenCalledTimes(1);
   });
 
   it("gives up after a few busy answers", async () => {
@@ -134,24 +158,5 @@ describe("sendTerminalFile", () => {
 
     expect(await sending).toMatchObject({ ok: false, code: "busy" });
     expect(authenticatedFetch).toHaveBeenCalledTimes(6);
-  });
-});
-
-describe("sendTerminalFile progress across a busy resend", () => {
-  it("reports the resend from zero, so an earlier full upload isn't counted as staged", async () => {
-    vi.useFakeTimers();
-    vi.mocked(authenticatedFetch)
-      .mockResolvedValueOnce(json(429, { detail: { code: "busy", message: "Busy." } }))
-      .mockResolvedValueOnce(json(200, { path: "/staged/a.png" }));
-    const onUploadProgress = vi.fn();
-
-    const sending = sendTerminalFile("conv_1", "terminal_bash_s1", new File(["x"], "a.png"), {
-      onUploadProgress,
-    });
-    await vi.advanceTimersByTimeAsync(1_000);
-    await sending;
-
-    expect(onUploadProgress).toHaveBeenCalledWith(0, null);
-    vi.useRealTimers();
   });
 });

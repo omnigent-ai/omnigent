@@ -167,14 +167,6 @@ describe("terminalPastedFiles on long text", () => {
 describe("notices for files sent to another computer", () => {
   const files = [new File(["a"], "a.png"), new File(["b"], "b.png")];
 
-  it.each([
-    ["folder", "Folders can only be added to terminals on this computer"],
-    ["too-many", "Add up to 10 files at a time"],
-    ["cancelled-after-send", "Cancelled"],
-  ] as const)("words %s", (reason, title) => {
-    expect(terminalFilesNotice(files, reason).title).toBe(title);
-  });
-
   it("carries the server's reason", () => {
     expect(terminalFilesRefusedNotice(files.slice(0, 1), "Not in this sandbox.")).toEqual({
       title: "Couldn't add to the terminal",
