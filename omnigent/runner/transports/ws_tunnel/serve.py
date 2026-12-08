@@ -1221,6 +1221,7 @@ async def _serve_tunnel_once(
     # name the workspace or it routes to the account. Both empty for
     # single-workspace hosts / local unauthenticated runs.
     from omnigent.cli_auth import databricks_request_headers
+    from omnigent.telemetry.request_headers import pop_client_user_agent
 
     headers: dict[str, str] = {"Origin": OMNIGENT_INTERNAL_WS_ORIGIN}
     # Co-locate this runner's tunnel with its host's on one server replica: the
@@ -1232,6 +1233,8 @@ async def _serve_tunnel_once(
     )
     if tunnel_token:
         headers[RUNNER_TUNNEL_TOKEN_HEADER] = tunnel_token
+    # websockets adds its own User-Agent on top of additional_headers; send only ours.
+    user_agent = pop_client_user_agent(headers)
     # Verifying SSL context from a real CA bundle for wss:// — a bare default
     # context loads zero roots on uv / python-build-standalone Pythons (no
     # OpenSSL default cert path). Local runners use ws:// and pass ssl=None.
@@ -1268,6 +1271,7 @@ async def _serve_tunnel_once(
         websockets.connect(
             tunnel_url,
             additional_headers=headers,
+            user_agent_header=user_agent,
             open_timeout=_RUNNER_TUNNEL_OPEN_TIMEOUT_S,
             close_timeout=close_timeout,
             max_size=RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
@@ -1380,6 +1384,8 @@ async def _serve_tunnel_once(
         # Recovery can await work sent through this tunnel, including when
         # events use HTTP. Keep receiving requests and pings while it runs.
         reconnect_task = asyncio.ensure_future(on_ready()) if on_ready is not None else None
+        from omnigent.inner._proc import process_age_ms
+
         _logger.info(
             "runner %s connected to %s",
             runner_id,
@@ -1394,7 +1400,7 @@ async def _serve_tunnel_once(
                 attempt=attempt,
                 downtime_s=_round_seconds(downtime_s),
                 # Spawn-to-connected time of a fresh runner (fork or exec included).
-                process_age_ms=None if reconnect else _process_age_ms(),
+                process_age_ms=None if reconnect else process_age_ms(),
                 pid=os.getpid(),
                 **diagnostics.snapshot(),
             ),
@@ -1660,7 +1666,7 @@ async def _send_hello(
         pass
 
     from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
-    from omnigent.host.frames import CAP_MCP_REGISTRY
+    from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME, CAP_MCP_REGISTRY, CAP_TCP_EGRESS
     from omnigent.inner.native_attachments import (
         CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
         CAP_FILESYSTEM_ATTACHMENTS,
@@ -1676,7 +1682,9 @@ async def _send_hello(
                     CAP_FILESYSTEM_ATTACHMENTS,
                     CAP_FILESYSTEM_ATTACHMENT_DELIVERY,
                     CAP_MCP_REGISTRY,
+                    CAP_TCP_EGRESS,
                     CAP_SIDE_CHAT_SETTINGS,
+                    CAP_CODEX_SIDE_CHAT_RESUME,
                     CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS,
                     *([EVENT_INGEST_CAPABILITY] if event_dispatcher is not None else []),
                 ],
@@ -2173,39 +2181,3 @@ class _CloseDetails:
 def _round_seconds(value: float | None) -> float | None:
     """Round a duration for a debug-log attribute; ``None`` passes through."""
     return None if value is None else round(value, 3)
-
-
-def _process_age_ms() -> int | None:
-    """Milliseconds since this process was created, or ``None`` if unknown.
-
-    On Linux both readings come from the kernel's boot-relative clock, so the
-    age is exact to a clock tick. psutil's creation time there is built on a
-    whole-second boot timestamp, which can be off by up to a second.
-    """
-    linux_age = _linux_process_age_ms()
-    if linux_age is not None:
-        return linux_age
-    import psutil
-
-    try:
-        created_at = psutil.Process().create_time()
-    except psutil.Error:
-        return None
-    return round((time.time() - created_at) * 1000)
-
-
-def _linux_process_age_ms(proc_root: str = "/proc") -> int | None:
-    """Process age from ``/proc/uptime`` and ``/proc/self/stat``; ``None`` off Linux.
-
-    :param proc_root: The procfs mount, e.g. ``"/proc"``; tests point it elsewhere.
-    """
-    try:
-        with open(f"{proc_root}/uptime", encoding="ascii") as uptime_file:
-            uptime_s = float(uptime_file.read().split()[0])
-        with open(f"{proc_root}/self/stat", encoding="ascii") as stat_file:
-            # Field 22 (starttime), counted after the parenthesized command name.
-            start_ticks = int(stat_file.read().rsplit(")", 1)[1].split()[19])
-        ticks_per_s = os.sysconf("SC_CLK_TCK")
-    except (OSError, ValueError, IndexError):
-        return None
-    return round((uptime_s - start_ticks / ticks_per_s) * 1000)

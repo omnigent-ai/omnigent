@@ -1,8 +1,10 @@
 """Tests for DatabricksExecutor with a mock OpenAI client."""
 
 import asyncio
+import builtins
 import datetime as dt
 import json
+import os
 import sys
 import threading
 import unittest
@@ -1129,6 +1131,7 @@ def test_read_databrickscfg_missing_profile_uses_ambient_credentials(
             return {"Authorization": "Bearer ambient-bearer-token"}
 
     monkeypatch.setattr(_sdk_config_mod, "Config", _AmbientOnlyConfig)
+    monkeypatch.setenv("DATABRICKS_HOST", "https://ambient.example.com")
 
     creds = _read_databrickscfg("no-such-profile-xyz")
 
@@ -1236,6 +1239,7 @@ def test_read_databrickscfg_missing_profile_service_principal_via_ambient(
             return {"Authorization": "Bearer sp-m2m-access-token"}
 
     monkeypatch.setattr(_sdk_config_mod, "Config", _SPAmbientConfig)
+    monkeypatch.setenv("DATABRICKS_HOST", "https://sp-workspace.example.com")
 
     creds = _read_databrickscfg("missing-named-profile")
 
@@ -1247,6 +1251,111 @@ def test_read_databrickscfg_missing_profile_service_principal_via_ambient(
         f"Expected SP workspace host; got {creds.host!r}."
     )
     assert creds.token == "sp-m2m-access-token", f"Expected M2M bearer token; got {creds.token!r}."
+
+
+def test_no_ambient_databricks_source_skips_the_sdk(
+    tmp_path: _Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clean_databricks_env: None,
+) -> None:
+    """With no config file and no ``DATABRICKS_*`` variable, the SDK is never consulted.
+
+    A host without Databricks credentials would otherwise pay the SDK's
+    import on its way to the server for a lookup that cannot succeed.
+    """
+    from omnigent.inner.databricks_executor import DatabricksAuthError, _resolve_databricks_auth
+
+    for name in [name for name in os.environ if name.startswith("DATABRICKS_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(tmp_path))
+
+    def _unexpected_config(*_args: Any, **_kwargs: Any) -> None:
+        raise AssertionError("the SDK was consulted with nothing to resolve")
+
+    monkeypatch.setattr(_sdk_config_mod, "Config", _unexpected_config)
+    real_import = builtins.__import__
+
+    def _import_without_the_sdk(name: str, *args: Any, **kwargs: Any) -> Any:
+        # The import is the cost being avoided, so it must not even be attempted.
+        if name.startswith("databricks.sdk"):
+            raise AssertionError(f"{name} was imported with nothing to resolve")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", _import_without_the_sdk)
+
+    assert _read_databrickscfg(None) is None
+    assert _read_databrickscfg("dev") is None
+    with pytest.raises(DatabricksAuthError, match="databricks auth login -p dev"):
+        _resolve_databricks_auth("dev")
+
+
+def test_a_databricks_config_file_alone_consults_the_sdk(
+    tmp_path: _Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clean_databricks_env: None,
+) -> None:
+    """An existing config file is enough for the SDK to be asked, even with no variables set."""
+    for name in [name for name in os.environ if name.startswith("DATABRICKS_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".databrickscfg").write_text("[DEFAULT]\n")
+
+    class _Config:
+        host = "https://file.example.com"
+
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def authenticate(self) -> dict[str, str]:
+            return {"Authorization": "Bearer from-file"}
+
+    monkeypatch.setattr(_sdk_config_mod, "Config", _Config)
+
+    creds = _read_databrickscfg(None)
+
+    assert creds is not None
+    assert creds.token == "from-file"
+
+
+@pytest.mark.parametrize(
+    "serving_env",
+    [
+        {"IS_IN_DB_MODEL_SERVING_ENV": "true"},
+        {"IS_IN_DATABRICKS_MODEL_SERVING_ENV": "true"},
+        {"DB_MODEL_SERVING_HOST_URL": "https://serving.example.com"},
+    ],
+)
+def test_model_serving_environment_alone_consults_the_sdk(
+    tmp_path: _Path,
+    monkeypatch: pytest.MonkeyPatch,
+    clean_databricks_env: None,
+    serving_env: dict[str, str],
+) -> None:
+    """Model Serving credentials come with no config file and no ``DATABRICKS_*`` variable."""
+    from omnigent.inner.databricks_executor import _resolve_databricks_auth
+
+    for name in [name for name in os.environ if name.startswith("DATABRICKS_")]:
+        monkeypatch.delenv(name)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    for name, value in serving_env.items():
+        monkeypatch.setenv(name, value)
+
+    class _Config:
+        host = "https://serving.example.com"
+
+        def __init__(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def authenticate(self) -> dict[str, str]:
+            return {"Authorization": "Bearer from-serving"}
+
+    monkeypatch.setattr(_sdk_config_mod, "Config", _Config)
+
+    creds = _read_databrickscfg(None)
+    assert creds is not None
+    assert creds.token == "from-serving"
+    _auth, resolved_host = _resolve_databricks_auth(None)
+    assert resolved_host == "https://serving.example.com"
 
 
 def test_read_databrickscfg_oauth_profile_returns_fresh_bearer(
@@ -1333,6 +1442,7 @@ def test_resolve_databricks_auth_returns_bearer_auth_and_host(
             return {"Authorization": "Bearer fresh-tok"}
 
     monkeypatch.setattr(_sdk_config_mod, "Config", lambda **_kw: _FakeConfig())
+    monkeypatch.setenv("DATABRICKS_HOST", "https://ambient.example.com")
 
     auth, host = _resolve_databricks_auth("dev")
     assert isinstance(auth, _DatabricksBearerAuth)
@@ -1457,6 +1567,7 @@ def test_resolve_databricks_auth_explicit_profile_not_found_raises(
     monkeypatch.setattr(_sdk_config_mod, "Config", _config_factory)
     monkeypatch.setattr(db_exec, "_read_databrickscfg", lambda _p: None)
     monkeypatch.delenv("DATABRICKS_CONFIG_PROFILE", raising=False)
+    monkeypatch.setenv("DATABRICKS_HOST", "https://ambient.example.com")
 
     with pytest.raises(DatabricksAuthError, match="databricks auth login -p dev"):
         _resolve_databricks_auth("dev")
@@ -1529,6 +1640,48 @@ def test_bearer_auth_raises_on_expired_refresh_token():
     with pytest.raises(DatabricksAuthError, match="databricks auth login -p dogfood"):
         gen = auth.auth_flow(request)
         next(gen)
+
+
+@pytest.mark.parametrize("credentials_available", [True, False])
+async def test_bearer_auth_keeps_async_requests_responsive(credentials_available):
+    """A credential lookup can wait while the HTTP client's loop keeps running."""
+    import httpx
+
+    from omnigent.inner.databricks_executor import DatabricksAuthError, _DatabricksBearerAuth
+    from tests.budgets import budget
+
+    loop = asyncio.get_running_loop()
+    started = asyncio.Event()
+    release = threading.Event()
+    released = []
+
+    class WaitingConfig:
+        def authenticate(self):
+            loop.call_soon_threadsafe(started.set)
+            released.append(release.wait(timeout=budget(3)))
+            if not credentials_available:
+                raise ValueError("credentials unavailable")
+            return {"Authorization": "Bearer refreshed"}
+
+    async with httpx.AsyncClient(
+        auth=_DatabricksBearerAuth(WaitingConfig(), profile_name="dev"),
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, text=request.headers["Authorization"])
+        ),
+    ) as client:
+        request = asyncio.create_task(client.get("https://example.invalid"))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=budget(2))
+            assert not request.done()
+        finally:
+            release.set()
+            if credentials_available:
+                response = await request
+                assert response.text == "Bearer refreshed"
+            else:
+                with pytest.raises(DatabricksAuthError, match="databricks auth login -p dev"):
+                    await request
+    assert released == [True]
 
 
 def test_claude_sdk_executor_reuses_api_key_helper_between_turns(
@@ -3080,6 +3233,70 @@ def test_reused_token_source_re_resolves_when_cached_auth_goes_stale(
     assert len(cfgs) == (2 if credentials_repaired else 3)
 
 
+@pytest.mark.parametrize(
+    ("initial_host", "next_host"),
+    [
+        (None, "https://workspace.example.test"),
+        ("https://old.example.test", "https://workspace.example.test"),
+        ("https://old.example.test", None),
+    ],
+    ids=["paired", "repaired", "removed"],
+)
+@pytest.mark.parametrize("available", [True, False], ids=["available", "unavailable"])
+def test_reused_token_source_follows_saved_workspace_changes(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: _Path,
+    initial_host: str | None,
+    next_host: str | None,
+    available: bool,
+) -> None:
+    """Re-login changes the source even when the SDK config file is unchanged."""
+    from omnigent import cli_auth
+    from omnigent.inner.databricks_executor import (
+        DatabricksAuthError,
+        _DatabricksBearerAuth,
+        _ReusedDatabricksTokenSource,
+    )
+
+    monkeypatch.setattr(cli_auth, "_token_file_path", lambda: tmp_path / "auth_tokens.json")
+    server = "https://server.example.test"
+    if initial_host is not None:
+        cli_auth.store_databricks_auth(server, initial_host)
+
+    class _Cfg:
+        def __init__(self, token: str) -> None:
+            self.token = token
+
+        def authenticate(self) -> dict[str, str]:
+            return {"Authorization": f"Bearer {self.token}"}
+
+    resolutions: list[str | None] = []
+
+    def _resolve(profile=None, *, host=None):
+        assert profile is None
+        resolutions.append(host)
+        if len(resolutions) > 1 and not available:
+            raise DatabricksAuthError("workspace credentials unavailable")
+        return _DatabricksBearerAuth(_Cfg(f"token-{len(resolutions)}")), host
+
+    monkeypatch.setattr("omnigent.inner.databricks_executor._resolve_databricks_auth", _resolve)
+    source = _ReusedDatabricksTokenSource(server)
+    assert source.current_token() == "token-1"
+    assert source.current_token() == "token-1"
+    assert resolutions == [initial_host]
+
+    if next_host is None:
+        cli_auth.clear_token(server)
+    else:
+        cli_auth.store_databricks_auth(server, next_host)
+
+    assert source.current_token() == ("token-2" if available else None)
+    assert resolutions == [initial_host, next_host]
+    if available:
+        assert source.current_token() == "token-2"
+        assert len(resolutions) == 2
+
+
 def test_reused_token_source_retries_resolution_after_failure(monkeypatch):
     """A failed resolution is retried on the next mint."""
     from omnigent.inner.databricks_executor import (
@@ -3314,6 +3531,48 @@ def test_reused_token_source_adopt_keeps_the_resolution_time_config_file(
     assert source._cached is not None and source._cached[0] is current, (
         "auth adopted from the current file must be reused"
     )
+
+
+def test_reused_token_source_adopt_keeps_resolution_time_workspace(
+    tmp_path: _Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Auth verified before re-login cannot be adopted for the new workspace."""
+    from omnigent import cli_auth
+    from omnigent.inner.databricks_executor import (
+        _DatabricksBearerAuth,
+        _resolve_databricks_auth,
+        _ReusedDatabricksTokenSource,
+    )
+
+    monkeypatch.setattr(cli_auth, "_token_file_path", lambda: tmp_path / "auth_tokens.json")
+    server = "https://server.example.test"
+    old_host = "https://old.example.test"
+    new_host = "https://workspace.example.test"
+
+    class _Cfg:
+        def __init__(self, token: str) -> None:
+            self.token = token
+
+        def authenticate(self) -> dict[str, str]:
+            return {"Authorization": f"Bearer {self.token}"}
+
+    def _discover(profile=None, *, host=None, workspace_id=None):
+        token = "old-token" if host == old_host else "new-token"
+        return _DatabricksBearerAuth(_Cfg(token)), host
+
+    monkeypatch.setattr("omnigent.inner.databricks_executor._discover_databricks_auth", _discover)
+    cli_auth.store_databricks_auth(server, old_host)
+    verified, _ = _resolve_databricks_auth(host=old_host)
+    cli_auth.store_databricks_auth(server, new_host)
+
+    source = _ReusedDatabricksTokenSource(server)
+    source.adopt(verified)
+    assert source.current_token() == "new-token"
+
+    current, _ = _resolve_databricks_auth(host=new_host)
+    source.adopt(current)
+    assert source.current_token() == "new-token"
+    assert source._cached is not None and source._cached[0] is current
 
 
 def test_reused_token_source_re_resolves_adopted_auth_without_provenance(
