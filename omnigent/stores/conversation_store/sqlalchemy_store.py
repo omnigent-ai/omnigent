@@ -33,6 +33,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.engine import CursorResult
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import QueryableAttribute, Session, load_only
 from sqlalchemy.orm.attributes import flag_modified
 from sqlalchemy.sql.selectable import Subquery
@@ -8048,11 +8049,12 @@ class SqlAlchemyConversationStore(ConversationStore):
             failed or lost the role's compare-and-set.
         :returns: ``True`` if the conversation existed,
             ``False`` otherwise.
+        :raises SQLAlchemyError: When deleting the conversation rows fails, which
+            leaves the conversation in place; a later cleanup failure is logged.
         """
-        # Public deletion removes AP rows first so the conversation is immediately unreachable;
-        # Omnigent-side rows (metadata/comments/policies/permissions) are cleaned up
-        # second. A failure of the second transaction leaves orphaned Omnigent rows
-        # for a conversation that no longer exists — an acceptable best-effort tradeoff.
+        # Public deletion removes AP rows first so the conversation is immediately unreachable.
+        # Metadata and journal cleanup runs after deletion; failures are logged because the
+        # conversation is already gone.
         # Agent rows are never deleted here: agents outlive the sessions using them
         # and only an explicit agent removal deletes one.
 
@@ -8254,8 +8256,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             subtree_ids: list[str],
             retained_tasks: dict[str, str],
             deleted_labels: dict[str, dict[str, str]],
-        ) -> list[DeletedConversation]:
-            deleted_conversations: list[DeletedConversation] = []
+            deleted_conversations: list[DeletedConversation],
+        ) -> None:
             for batch_ids in batched(subtree_ids, _DELETE_METADATA_BATCH_SIZE):
                 deleted_conversations.extend(
                     run_write_transaction(
@@ -8266,7 +8268,6 @@ class SqlAlchemyConversationStore(ConversationStore):
                         ),
                     )
                 )
-            return deleted_conversations
 
         ap_result = run_write_transaction(
             self._conv_session_immediate,
@@ -8276,8 +8277,16 @@ class SqlAlchemyConversationStore(ConversationStore):
         if ap_result is None:
             return False
         subtree_ids, retained_tasks, deleted_labels = ap_result
-        deleted_conversations = cleanup_metadata(subtree_ids, retained_tasks, deleted_labels)
-        self._delete_session_journals(subtree_ids)
+        # Batches that committed before a failure still notify their hooks.
+        deleted_conversations: list[DeletedConversation] = []
+        try:
+            cleanup_metadata(subtree_ids, retained_tasks, deleted_labels, deleted_conversations)
+            self._delete_session_journals(subtree_ids)
+        except SQLAlchemyError:
+            _logger.exception(
+                "Deleted conversation %s but failed to clean up its remaining rows",
+                conversation_id,
+            )
         if deleted_conversations:
             from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 
