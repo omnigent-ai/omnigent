@@ -10190,9 +10190,9 @@ async def _dispatch_session_event_to_runner_impl(
                             # A joined admission can belong to a concurrent forward even
                             # when this cancelled request created its in-memory bubble.
                             settlement_owner = pending_owner
-                            if admitted is not None and admitted.deduplicated:
-                                # A durable echo settles stale memory borrowed from another
-                                # request, but must not clear a newer in-memory generation.
+                            if admitted is not None:
+                                # Durable settlement clears borrowed memory after an echo
+                                # or a refused forward, without clearing a newer generation.
                                 observed = input_delivery.get("delivery_attempt_id")
                                 if isinstance(observed, str):
                                     settlement_owner = observed

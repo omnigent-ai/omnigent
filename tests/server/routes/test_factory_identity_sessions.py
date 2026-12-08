@@ -4021,6 +4021,7 @@ async def test_role_handoff_is_only_executable_after_binding(
         "native-retry-restart",
         "native-retry-admission",
         "native-retry-owner-cancelled",
+        "native-retry-borrower-refused",
         "native-confirmed-retry",
         "native-confirmed-stale-memory",
         "native-duplicate-ack",
@@ -4308,7 +4309,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
             )
             store.update_conversation(old.id, cost_control_mode_override="on", model_override=None)
 
-        async def persist_echo() -> None:
+        async def persist_echo(content: list[dict[str, Any]] | None = None) -> None:
             await _persist_external_conversation_item(
                 old.id,
                 store.get_conversation(old.id),
@@ -4322,7 +4323,10 @@ async def test_lead_rollover_crash_and_delivery_contract(
                             if phase == "native-duplicate-ack"
                             else {}
                         ),
-                        "item_data": {"role": "user", "content": body["data"]["content"]},
+                        "item_data": {
+                            "role": "user",
+                            "content": body["data"]["content"] if content is None else content,
+                        },
                     },
                 ),
                 store,
@@ -4352,7 +4356,10 @@ async def test_lead_rollover_crash_and_delivery_contract(
                                 "accepted_delivery_attempt_id": seen[0]["delivery_attempt_id"],
                             },
                         )
-                    if phase == "native-forward-failed" and len(seen) == 1:
+                    if (
+                        phase in {"native-forward-failed", "native-retry-borrower-refused"}
+                        and len(seen) == 1
+                    ):
                         return httpx.Response(409, json={"detail": "Runner refused input"})
                     if phase in {"native-server-error", "native-cancelled-5xx"}:
                         return httpx.Response(500, json={"detail": "Internal server error"})
@@ -4429,6 +4436,12 @@ async def test_lead_rollover_crash_and_delivery_contract(
                 )
             body = _message("Native work during retirement")
             body["data"]["stable_id"] = stable_id
+            if phase == "native-retry-borrower-refused":
+                attached = factory.file_store.create(
+                    "refused.txt", 7, "text/plain", session_id=old.id
+                )
+                factory.artifact_store.put(attached.blob_key or attached.id, b"refused")
+                body["data"]["content"].append({"type": "input_file", "file_id": attached.id})
             headers = {
                 "X-Forwarded-Email": ALICE,
                 RUNNER_TUNNEL_TOKEN_HEADER: native_token,
@@ -4495,7 +4508,11 @@ async def test_lead_rollover_crash_and_delivery_contract(
             admission_paused = asyncio.Event()
             admission_release = threading.Event()
             retrying = None
-            if phase in {"native-retry-admission", "native-retry-owner-cancelled"}:
+            if phase in {
+                "native-retry-admission",
+                "native-retry-owner-cancelled",
+                "native-retry-borrower-refused",
+            }:
                 from omnigent.db.query_context import current_query_name
 
                 loop = asyncio.get_running_loop()
@@ -4530,7 +4547,11 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     assert store.get_item(old.id, stable_id).response_id == "native-echo"
                     assert store.list_pending_inputs(old.id) == []
                     return
-                if phase in {"native-retry-admission", "native-retry-owner-cancelled"}:
+                if phase in {
+                    "native-retry-admission",
+                    "native-retry-owner-cancelled",
+                    "native-retry-borrower-refused",
+                }:
                     from tests._helpers.polling import poll_until_async
 
                     await asyncio.wait_for(admission_paused.wait(), timeout=10)
@@ -4541,6 +4562,28 @@ async def test_lead_rollover_crash_and_delivery_contract(
                         (retrying, reached), timeout=10, return_when=asyncio.FIRST_COMPLETED
                     )
                     assert done
+                    if phase == "native-retry-borrower-refused":
+                        await asyncio.wait_for(arrived.wait(), timeout=10)
+                        admission_release.set()
+                        assert (await sending).status_code == 202
+                        assert len(pending_inputs.snapshot_for(old.id)) == 1
+                        release.set()
+                        assert (await retrying).status_code == 502
+                        assert len(seen) == 1
+                        assert store.get_item(old.id, stable_id) is None
+                        assert pending_inputs.snapshot_for(old.id) == []
+                        unrelated = [
+                            {"type": "input_text", "text": "Typed directly in the terminal"}
+                        ]
+                        await persist_echo(unrelated)
+                        [echo] = [
+                            item
+                            for item in store.list_items(old.id).data
+                            if item.response_id == "native-echo"
+                        ]
+                        assert echo.data.content == unrelated
+                        assert attached.id not in echo.data.model_dump_json()
+                        return
                     if phase == "native-retry-owner-cancelled":
                         await asyncio.wait_for(arrived.wait(), timeout=10)
                         sending.cancel()
@@ -5096,7 +5139,11 @@ async def test_lead_rollover_crash_and_delivery_contract(
                 admission_release.set()
                 if retrying is not None:
                     await asyncio.gather(retrying, return_exceptions=True)
-                if phase in {"native-retry-admission", "native-retry-owner-cancelled"}:
+                if phase in {
+                    "native-retry-admission",
+                    "native-retry-owner-cancelled",
+                    "native-retry-borrower-refused",
+                }:
                     sa.event.remove(sa.Engine, "before_cursor_execute", hold_admission)
                 binding_release.set()
                 if rolling is not None:
