@@ -1105,10 +1105,91 @@ describe("SpaceFrame", () => {
       // Answered elsewhere: the server stops counting it, the card closes, the frame hears both.
       setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
       await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
-      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
-        expect.objectContaining({ token, answered: true }),
-      ]);
+      await waitFor(() => {
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: true }),
+        ]);
+      });
       expect(eventsOf("sessions.pendingInput")).toEqual([expect.objectContaining({ items: [] })]);
+    });
+
+    it("asks the frame to return focus when the viewer closes the sheet with Escape", async () => {
+      const { eventsOf, allow, show } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+      // The sheet takes focus when it opens, so Escape reaches it.
+      fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: false }),
+        ]),
+      );
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputFocus")).toEqual([
+          expect.objectContaining({ token }),
+        ]),
+      );
+    });
+
+    it("doesn't ask for focus back when focus moves out of the space during the settling delay", async () => {
+      const { eventsOf, allow, show } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+      const elsewhere = document.createElement("input");
+      document.body.append(elsewhere);
+      fireEvent.keyDown(document.activeElement as Element, { key: "Escape" });
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      act(() => elsewhere.focus());
+      await new Promise((resolve) => {
+        setTimeout(resolve, 150);
+      });
+      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+        expect.objectContaining({ token, answered: false }),
+      ]);
+      expect(eventsOf("sessions.pendingInputFocus")).toEqual([]);
+      expect(document.activeElement).toBe(elsewhere);
+      elsewhere.remove();
+    });
+
+    it("doesn't ask for focus back when the viewer's focus is elsewhere as the sheet closes", async () => {
+      const { eventsOf, allow, show, setCounts } = connectWithPendingInput({
+        local: { sess_1: 1 },
+        server: { sess_1: 1 },
+      });
+
+      await allow("p1");
+      const token = await show("s1", "sess_1");
+      await screen.findByTestId("space-pending-input-popover");
+      const elsewhere = document.createElement("input");
+      document.body.append(elsewhere);
+      act(() => elsewhere.focus());
+
+      // Answered elsewhere while the viewer types somewhere else: the frame is not asked for focus.
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
+      await waitFor(() => expect(screen.queryByTestId("space-pending-input-popover")).toBeNull());
+      await waitFor(() => {
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: true }),
+        ]);
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 150);
+      });
+      expect(eventsOf("sessions.pendingInputFocus")).toEqual([]);
+      expect(document.activeElement).toBe(elsewhere);
+      elsewhere.remove();
     });
 
     it("doesn't call a session answered when it only left the loaded rows", async () => {
@@ -1409,9 +1490,16 @@ describe("SpaceFrame", () => {
 
       // Closed by the viewer before any answer landed: not answered.
       fireEvent.click(screen.getByRole("button", { name: "Close" }));
-      expect(eventsOf("sessions.pendingInputClosed")).toEqual([
-        expect.objectContaining({ token, answered: false }),
-      ]);
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputClosed")).toEqual([
+          expect.objectContaining({ token, answered: false }),
+        ]),
+      );
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInputFocus")).toEqual([
+          expect.objectContaining({ token }),
+        ]),
+      );
     });
 
     it("keeps a call waiting with no deadline while the viewer decides, then answers it", async () => {

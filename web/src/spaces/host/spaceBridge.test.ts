@@ -1224,8 +1224,12 @@ describe("startSpaceBridge", () => {
         expect.any(AbortSignal),
       );
       bridge.pendingInputClosed("t1", true);
+      bridge.returnPendingInputFocus("t1");
       expect(events(port, "sessions.pendingInputClosed")).toEqual([
         { v: 1, kind: "event", event: "sessions.pendingInputClosed", token: "t1", answered: true },
+      ]);
+      expect(events(port, "sessions.pendingInputFocus")).toEqual([
+        { v: 1, kind: "event", event: "sessions.pendingInputFocus", token: "t1" },
       ]);
     });
 

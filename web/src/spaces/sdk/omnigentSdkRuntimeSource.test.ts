@@ -1959,6 +1959,247 @@ describe("omnigent SDK pending input", () => {
     await expect(shown).resolves.toEqual({ answered: true });
   });
 
+  describe("focus after the answer UI closes", () => {
+    // Focus waits for the space to settle its re-render, so a negative check waits past that.
+    const FOCUS_SETTLE_MS = 150;
+    /** A stand-in element the viewer clicked, whose focus the runtime can return to. */
+    function focusableTrigger() {
+      return { isConnected: true, focus: vi.fn() };
+    }
+    const anchor = {
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1, height: 1 }),
+    } as unknown as Element;
+
+    async function showFrom(trigger: ReturnType<typeof focusableTrigger> | null) {
+      const document = { visibilityState: "visible", activeElement: trigger as unknown };
+      const runtime = loadRuntime({ document: document as unknown as Document });
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      const shown = client.sessions.showPendingInput("s1", { anchor });
+      await vi.waitFor(() =>
+        expect(lastFrameMessage(hostPort)).toMatchObject({
+          method: "sessions.v1.showPendingInput",
+        }),
+      );
+      respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "t1" } });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      return { hostPort, client, shown, document };
+    }
+
+    it("focuses the element that opened it when the host asks for focus back", async () => {
+      const trigger = focusableTrigger();
+      const { hostPort, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: true,
+      });
+      await expect(shown).resolves.toEqual({ answered: true });
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await vi.waitFor(() => expect(trigger.focus).toHaveBeenCalledTimes(1));
+    });
+
+    it("focuses the supplied anchor when document.body remained active on open", async () => {
+      const body = { isConnected: true, focus: vi.fn() };
+      const anchorButton = {
+        isConnected: true,
+        focus: vi.fn(),
+        getBoundingClientRect: () => ({ left: 10, top: 20, width: 40, height: 20 }),
+      };
+      const document = {
+        visibilityState: "visible",
+        body,
+        activeElement: body as unknown,
+      };
+      const runtime = loadRuntime({ document: document as unknown as Document });
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      const shown = client.sessions.showPendingInput("s1", {
+        anchor: anchorButton as unknown as Element,
+      });
+      await vi.waitFor(() =>
+        expect(lastFrameMessage(hostPort)).toMatchObject({
+          method: "sessions.v1.showPendingInput",
+        }),
+      );
+      respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "t1" } });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+      await expect(shown).resolves.toEqual({ answered: false });
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await vi.waitFor(() => expect(anchorButton.focus).toHaveBeenCalledTimes(1));
+      expect(body.focus).not.toHaveBeenCalled();
+    });
+
+    it("leaves focus alone when the close did not come from the viewer's focus", async () => {
+      const trigger = focusableTrigger();
+      const { hostPort, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+
+      await expect(shown).resolves.toEqual({ answered: false });
+      await new Promise((resolve) => {
+        setTimeout(resolve, FOCUS_SETTLE_MS);
+      });
+      expect(trigger.focus).not.toHaveBeenCalled();
+    });
+
+    it("focuses the control now at the anchor's spot when the one that opened it was re-rendered on close", async () => {
+      const replacement = { isConnected: true, focus: vi.fn(), closest: () => replacement };
+      const opener = { isConnected: true, focus: vi.fn() };
+      const document = {
+        visibilityState: "visible",
+        activeElement: opener as unknown,
+        elementFromPoint: vi.fn(() => replacement),
+      };
+      const runtime = loadRuntime({ document: document as unknown as Document });
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      const shown = client.sessions.showPendingInput("s1", {
+        anchor: {
+          getBoundingClientRect: () => ({ left: 10, top: 20, width: 40, height: 20 }),
+        } as unknown as Element,
+      });
+      // Replace the opener in the close continuation, as templates do when redrawing after close.
+      const redrawn = shown.then(() => {
+        opener.isConnected = false;
+      });
+      await vi.waitFor(() =>
+        expect(lastFrameMessage(hostPort)).toMatchObject({
+          method: "sessions.v1.showPendingInput",
+        }),
+      );
+      respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "t1" } });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+      await expect(shown).resolves.toEqual({ answered: false });
+      await redrawn;
+
+      // Once the redraw has replaced the opener, the host asks the frame to restore focus.
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await vi.waitFor(() => expect(replacement.focus).toHaveBeenCalledTimes(1));
+      expect(opener.focus).not.toHaveBeenCalled();
+      expect(document.elementFromPoint).toHaveBeenCalledWith(30, 30);
+    });
+
+    it("does not focus an element that has left the document", async () => {
+      const trigger = { isConnected: false, focus: vi.fn() };
+      const { hostPort, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: true,
+      });
+      await expect(shown).resolves.toEqual({ answered: true });
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      expect(trigger.focus).not.toHaveBeenCalled();
+    });
+
+    it("leaves focus where the viewer moved it before the restore runs", async () => {
+      const trigger = focusableTrigger();
+      const other = focusableTrigger();
+      const { hostPort, document, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+      await expect(shown).resolves.toEqual({ answered: false });
+      document.activeElement = other;
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      expect(trigger.focus).not.toHaveBeenCalled();
+      expect(other.focus).not.toHaveBeenCalled();
+    });
+
+    it("ignores a stale focus restoration event delivered after the client is disposed", async () => {
+      const trigger = focusableTrigger();
+      const { hostPort, client, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+      await expect(shown).resolves.toEqual({ answered: false });
+      client.dispose();
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      expect(trigger.focus).not.toHaveBeenCalled();
+    });
+  });
+
   it("settles an open answer UI as not answered when the client is disposed", async () => {
     const runtime = loadRuntime();
     const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
