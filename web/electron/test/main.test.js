@@ -743,6 +743,8 @@ function loadNavigationHarness({
     },
     "./hostIdentity": {
       ...require("../src/hostIdentity"),
+      isHostThisMachine: (input) =>
+        require("../src/hostIdentity").isHostThisMachine(input, localHostCli),
       createHostThisMachineChecker: () =>
         require("../src/hostIdentity").createHostThisMachineChecker({
           cli: localHostCli,
@@ -929,7 +931,8 @@ describe("Arca extend IPC", () => {
     const features = h.ipc.get("omnigent:get-desktop-features");
     const event = { sender: h.webContents, senderFrame: { url: serverUrl } };
     assert.deepEqual(
-      { ...features(event) },
+      // A copy in this realm: the handler's nested values come from the harness's context.
+      JSON.parse(JSON.stringify(features(event))),
       {
         databricksInternalFeatures: true,
         canExtendArca: true,
@@ -941,6 +944,7 @@ describe("Arca extend IPC", () => {
         trustedRemoteLocalhostPreview: true,
         floatingComposer: true,
         floatingComposerShortcut: true,
+        terminalLocalPaths: { version: 1 },
       },
     );
     assert.deepEqual(await extend(event, "overnight"), { ok: true, shutdownAt: null });
@@ -6104,6 +6108,7 @@ describe("browser-view teardown on server change (src/main.js)", () => {
         trustedRemoteLocalhostPreview: true,
         floatingComposer: true,
         floatingComposerShortcut: true,
+        terminalLocalPaths: { version: 1 },
       },
     );
   });
@@ -8058,6 +8063,43 @@ describe("main-owned local host eligibility", () => {
         .hostIsThisMachine,
       false,
     );
+  });
+});
+
+describe("Terminal local paths host check", () => {
+  it("answers changed when enrollment ends during the stat, inside the host cache window", async (t) => {
+    const serverUrl = "https://server.example";
+    const dropped = path.join(fs.mkdtempSync(path.join(os.tmpdir(), "omnigent-drop-")), "a.txt");
+    fs.writeFileSync(dropped, "x");
+    t.after(() => fs.rmSync(path.dirname(dropped), { recursive: true, force: true }));
+    let enrolled = true;
+    const h = loadNavigationHarness({
+      serverUrl,
+      // The clock never moves, so a cached answer would still be fresh at the second check.
+      localHostNow: () => 0,
+      localHostCli: {
+        readLocalHostId: () => "local",
+        liveDaemonRecordFor: () => {
+          const record = enrolled ? { host_id: "local" } : null;
+          // The host leaves the server right after the first check, while main stats the item.
+          enrolled = false;
+          return record;
+        },
+      },
+    });
+    t.after(h.cleanup);
+    h.webContents.mainFrame ??= { url: `${serverUrl}/c/conv_1` };
+    h.api.registerIpc();
+    const ask = h.ipc.get("omnigent:terminal-local-paths");
+    const event = { sender: h.webContents, senderFrame: h.webContents.mainFrame };
+
+    const answer = await ask(event, {
+      requestId: "drop-1",
+      sessionHostId: "local",
+      paths: [dropped],
+    });
+
+    assert.deepEqual(JSON.parse(JSON.stringify(answer)), { ok: false, refused: "changed" });
   });
 });
 

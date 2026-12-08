@@ -9,12 +9,14 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@/components/ui/button";
 import { CommentsPanel } from "@/shell/CommentsPanel";
 import type { Space, SpaceContent } from "@/spaces/api/spaceApi";
+import { endSpaceOpening } from "@/lib/spaceRailTabs";
 import { SpaceFrame } from "@/spaces/host/SpaceFrame";
 import { openSpaceSession } from "@/spaces/host/spaceSession";
 import { SPACE_SDK_VERSION } from "@/spaces/sdk/spaceProtocol";
 import { SpaceBuildingState } from "./SpaceBuildingState";
 import { SpaceErrorNotice } from "./SpaceErrorNotice";
 import { SpaceCommentsButton } from "./SpaceToolbar";
+import { TemplateDraftBanner } from "./TemplateDraftBanner";
 import { spaceErrorMessage, useSpaceNavigate } from "./spaceNavigation";
 import { SPACES_KEY, permissionsKey, spaceContentKey, spaceContentQuery } from "./spaceQueries";
 import { useSpaceComments } from "./useSpaceComments";
@@ -97,6 +99,14 @@ function PublishedSpace({
   useEffect(() => {
     if (content.data && !content.isPlaceholderData) onContentLoaded?.(content.data);
   }, [content.data, content.isPlaceholderData, onContentLoaded]);
+  // A page that can't be shown mounts no frame, so nothing else would end a space's opening screen
+  // (see `beginSpaceOpening`): the notice it shows instead must be seen.
+  const unshown =
+    (content.isError && usedContent === undefined) ||
+    (shownContent !== undefined && shownContent.sdk_version !== SPACE_SDK_VERSION);
+  useEffect(() => {
+    if (unshown) endSpaceOpening(space.id);
+  }, [unshown, space.id]);
 
   // A used page keeps its frame when a refresh fails: the error would replace it and lose the draft.
   if (content.isError && usedContent === undefined) {
@@ -250,6 +260,12 @@ export function SpaceView({
       {renderToolbar(<SpaceCommentsButton comments={comments} buttonRef={commentsButtonRef} />)}
     </div>
   );
+  // An unpublished space shows its building state, which mounts no frame, so a space opened from a
+  // link in this tab stops waiting for one (see `beginSpaceOpening`).
+  const unpublished = !space.published_revision;
+  useEffect(() => {
+    if (unpublished) endSpaceOpening(space.id);
+  }, [unpublished, space.id]);
   const reload = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: [...SPACES_KEY, "content", space.id] });
     onReloadSpace();
@@ -281,6 +297,9 @@ export function SpaceView({
       {/* Below md the panel stacks under the space; from md it sits beside it. */}
       <div className="flex min-h-0 flex-1 flex-col md:flex-row">
         <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+          {space.pending_revision_id && (
+            <TemplateDraftBanner space={space} onPublished={onReloadSpace} />
+          )}
           {space.published_revision ? (
             <PublishedSpace
               // A new revision of this space keeps its state; another space, or the viewer's

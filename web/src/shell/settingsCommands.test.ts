@@ -6,6 +6,7 @@ import { currentChoiceLabel, listedChoices, matchedChoice } from "@/store/palett
 import {
   appearanceModeSetting,
   paneCornersSetting,
+  pullRequestOpenDestinationSetting,
   stickyScrollSetting,
   terminalThemeSetting,
 } from "./settingsCommands";
@@ -94,5 +95,34 @@ describe("settings rows", () => {
     setting.choose(matchedChoice(setting, "off")!);
     expect(write).toHaveBeenCalledExactlyOnceWith(false);
     expect(isCommandListed(stickyScrollSetting(true, false).availability)).toBe(false);
+  });
+
+  it("names where pull requests open, with Automatic's live value, only with Pull Requests v2", () => {
+    const write = vi.fn();
+    const automatic = pullRequestOpenDestinationSetting(
+      { available: true, intent: "automatic", automatic: "omnigent" },
+      write,
+    );
+    expect(automatic.label).toBe("Open pull requests in");
+    expect(listedChoices(automatic).map((choice) => choice.label)).toEqual([
+      "Automatic (Omnigent)",
+      "Omnigent",
+      "GitHub",
+    ]);
+    const chosen = pullRequestOpenDestinationSetting({
+      available: true,
+      intent: "github",
+      automatic: "omnigent",
+    });
+    expect(currentChoiceLabel(chosen)).toBe("GitHub");
+    automatic.choose(matchedChoice(automatic, "github")!);
+    automatic.choose("elsewhere");
+    expect(write).toHaveBeenCalledExactlyOnceWith("github");
+    const off = pullRequestOpenDestinationSetting({
+      available: false,
+      intent: "automatic",
+      automatic: "github",
+    });
+    expect(isCommandListed(off.availability)).toBe(false);
   });
 });

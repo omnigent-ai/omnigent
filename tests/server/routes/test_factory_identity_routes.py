@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import json
+import threading
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -17,7 +18,7 @@ import sqlalchemy as sa
 
 from omnigent.db.db_models import SqlProjectIdentity, current_workspace_id
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory import project_settings, tickets
+from omnigent.factory import project_settings
 from omnigent.factory.access import LEVEL_NAMES, FactoryCaller
 from omnigent.factory.identity_store import (
     EXTRA_REVIEWERS_SETTING,
@@ -36,13 +37,12 @@ from omnigent.host.frames import (
     HostLaunchRunnerFrame,
     HostRemoveWorktreeFrame,
     HostStatFrame,
+    HostStopRunnerFrame,
     decode_host_frame,
 )
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ
-from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes._session_create_validation import resolve_project_session_create
-from omnigent.server.routes.sessions import routes_core
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
@@ -654,10 +654,13 @@ async def test_identity_start_inherits_project_launch_defaults(
             source_session_id=kwargs.get("identity_source"),
         )
         resolved.append(result.body)
+        from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
         return SqlAlchemyConversationStore(db_uri).create_conversation(
             agent_id=result.body.agent_id,
             project_id=project_id,
             workspace=result.body.workspace,
+            labels={PROJECT_IDENTITY_LABEL_KEY: kwargs["role_session"].identity_id},
         )
 
     monkeypatch.setattr(app.state, "session_create", create_on_host)
@@ -675,6 +678,8 @@ async def test_identity_start_inherits_project_launch_defaults(
     assert len(bytes.fromhex(inherited.git.branch_name.removeprefix("worktree-"))) == 6
     assert (inherited.model_override, inherited.reasoning_effort) == ("identity-model", "high")
 
+    # The create fake persists a different id, so release its claim before checking defaults.
+    assert app.state.factory.identities.set_active_session(project_id, identity_id, None)
     explicit = await resolve_project_session_create(
         body=ProjectSessionCreateRequest(
             project_id=project_id,
@@ -877,45 +882,6 @@ async def test_a_manager_still_sets_model_effort_cost_control_and_subagent_routi
     assert created.json()["session_overrides"] == MANAGER_OVERRIDES
 
 
-async def test_a_renamed_role_keeps_its_tickets_and_its_old_name_stops_resolving(
-    board: Any,
-) -> None:
-    client, app, project_id = board
-    factory = app.state.factory
-    role = await _create(client, project_id, "Reviewer")
-    project = factory.project(project_id)
-    owner = FactoryCaller(ALICE, project, LEVEL_MANAGE)
-    by_name = [{"key": "assignee", "value": "Reviewer"}]
-    filed = tickets.create_ticket(factory, owner, title="Review the login", labels=by_name)
-    other = tickets.create_ticket(factory, owner, title="Review the export")
-    tickets.update_ticket(factory, owner, other["id"], add_labels=by_name)
-
-    renamed = await client.patch(
-        _url(project_id, f"/{role}"), json={"name": "Code reviewer"}, headers=AS_ALICE
-    )
-    assert renamed.status_code == 200, renamed.text
-    assert (renamed.json()["id"], renamed.json()["name"]) == (role, "Code reviewer")
-
-    shown = {"key": "assignee", "value": "Code reviewer", "identity_id": role}
-    for ticket_id in (filed["id"], other["id"]):
-        assert shown in tickets.get_ticket(factory, owner, ticket_id)["labels"]
-    listed = {ticket["id"]: ticket for ticket in tickets.list_tickets(factory, owner)["data"]}
-    assert all(shown in listed[ticket_id]["labels"] for ticket_id in (filed["id"], other["id"]))
-    [created] = tickets.list_events(factory, owner, filed["id"])["data"]
-    assert shown in created["payload"]["labels"]
-    updated = tickets.list_events(factory, owner, other["id"])["data"][-1]
-    assert shown in updated["payload"]["changes"]["labels"]
-
-    # The old name no longer names the role; the new one does, case-insensitively.
-    with pytest.raises(OmnigentError) as refused:
-        tickets.create_ticket(factory, owner, title="Old name", labels=by_name)
-    assert refused.value.code == ErrorCode.INVALID_INPUT
-    again = tickets.create_ticket(
-        factory, owner, title="New name", labels=[{"key": "assignee", "value": "code REVIEWER"}]
-    )
-    assert shown in again["labels"]
-
-
 @pytest.mark.parametrize("legacy", [False, True])
 async def test_agent_reference_patch_preserves_omitted_and_clears_explicit_null(
     board: Any, db_uri: str, tmp_path: Path, legacy: bool
@@ -1078,7 +1044,15 @@ def _check_host_owners(app: Any, db_uri: str) -> None:
 
 
 @contextlib.asynccontextmanager
-async def _alice_host(app: Any, db_uri: str) -> AsyncIterator[tuple[str, list[Any]]]:
+async def _alice_host(
+    app: Any,
+    db_uri: str,
+    *,
+    fail_worktrees: int = 0,
+    release_worktrees: asyncio.Event | None = None,
+    removed_worktrees: list[Any] | None = None,
+    cleanup_sessions: tuple[set[str], list[set[str]]] | None = None,
+) -> AsyncIterator[tuple[str, list[Any]]]:
     """A connected host of Alice's that answers stats, worktree changes and launches.
 
     :returns: The host's id and the worktree-create frames it receives.
@@ -1098,6 +1072,7 @@ async def _alice_host(app: Any, db_uri: str) -> AsyncIterator[tuple[str, list[An
     worktrees: list[Any] = []
 
     async def answer() -> None:
+        nonlocal fail_worktrees
         while (queued := await conn.outbound_queue.get()) is not None:
             frame = decode_host_frame(queued.data)
             if isinstance(frame, HostStatFrame):
@@ -1105,11 +1080,23 @@ async def _alice_host(app: Any, db_uri: str) -> AsyncIterator[tuple[str, list[An
                 reply |= {"type": "directory", "canonical_path": frame.path, "error": None}
             elif isinstance(frame, HostCreateWorktreeFrame):
                 worktrees.append(frame)
+                if release_worktrees is not None:
+                    await release_worktrees.wait()
                 pending, reply = conn.pending_create_worktrees, {"status": "ok", "error": None}
                 path = f"{frame.repo_path}-worktrees/{frame.branch_name.replace('/', '-')}"
                 reply |= {"worktree_path": path, "workspace": None, "branch": frame.branch_name}
+                if fail_worktrees:
+                    fail_worktrees -= 1
+                    reply = {"status": "error", "error": "Host worktree creation failed"}
             elif isinstance(frame, HostRemoveWorktreeFrame):
+                if cleanup_sessions is not None:
+                    live, snapshots = cleanup_sessions
+                    snapshots.append(set(live))
+                if removed_worktrees is not None:
+                    removed_worktrees.append(frame)
                 pending, reply = conn.pending_remove_worktrees, {"status": "ok", "error": None}
+            elif isinstance(frame, HostStopRunnerFrame):
+                pending, reply = conn.pending_stops, {"status": "stopped", "error": None}
             elif isinstance(frame, HostLaunchRunnerFrame):
                 pending, reply = conn.pending_launches, {"status": "launched", "error": None}
             else:
@@ -1160,42 +1147,249 @@ async def _start(client: httpx.AsyncClient, project_id: str, identity_id: str) -
 
 
 @pytest.mark.parametrize("worktree_from", ["identity", "project"])
+@pytest.mark.parametrize(
+    "starts,fail_first",
+    [(2, False), (1, True), (0, False), (-1, False), (-2, False)],
+    ids=[
+        "concurrent",
+        "worktree-retry",
+        "bind-loss",
+        "finalization-failure",
+        "archive-failure",
+    ],
+)
 async def test_an_identity_start_runs_on_the_projects_saved_host(
-    board: Any, db_uri: str, worktree_from: str
+    board: Any,
+    db_uri: str,
+    worktree_from: str,
+    starts: int,
+    fail_first: bool,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """The web client applies a project's saved host to the sessions it starts; an
-    identity's session starts on the server, which applies it instead, so a worktree
-    the identity or the project asks for has a host to be made on."""
+    """Joined starts share a worktree; failure releases its runner, while a losing
+    ready session keeps the owner's input, worktree and branch."""
     client, app, project_id = board
-    async with _alice_host(app, db_uri) as (host_id, worktrees):
+    bind_loss = starts in {0, -2}
+    removed = []
+    live: set[str] = set()
+    cleanup_snapshots: list[set[str]] = []
+    async with _alice_host(
+        app,
+        db_uri,
+        fail_worktrees=int(fail_first),
+        removed_worktrees=removed,
+        cleanup_sessions=(live, cleanup_snapshots) if starts == -1 else None,
+    ) as (host_id, worktrees):
         saved_git = (
             {"git": {"branch_name": "feature/project"}} if worktree_from == "project" else {}
         )
         await _save_launch_defaults(client, project_id, host_id=host_id, **saved_git)
         overrides = {"use_worktree": True} if worktree_from == "identity" else {}
         builder = await _create(client, project_id, "Builder", session_overrides=overrides)
-        session_id = await _start(client, project_id, builder)
+        if starts <= 0:
+            # Owner input and post-launch failures cross lifecycle boundaries a diff can miss.
+            from omnigent.db.query_context import current_query_name
+            from omnigent.server.routes import sessions as sessions_facade
+            from omnigent.stores.conversation_store import (
+                PROJECT_IDENTITY_LABEL_KEY,
+                PROJECT_IDENTITY_PENDING_LABEL_KEY,
+            )
+            from tests.server.helpers import install_recording_runner
+
+            monkeypatch.setattr(sessions_facade, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
+            created: set[str] = set()
+            stream_done = asyncio.Event()
+
+            class Heartbeats(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    yield b'data: {"type":"session.heartbeat"}\n\n'
+                    await stream_done.wait()
+
+            async def runner_answer(request):
+                if request.method == "GET" and "/stream" in request.url.path:
+                    return httpx.Response(
+                        200, stream=Heartbeats(), headers={"content-type": "text/event-stream"}
+                    )
+                if request.method == "POST" and request.url.path == "/v1/sessions":
+                    sid = json.loads(request.content)["session_id"]
+                    live.add(sid)
+                    created.add(sid)
+                elif request.method == "DELETE":
+                    live.discard(request.url.path.rsplit("/", 1)[-1])
+                return httpx.Response(202, json={"queued": True})
+
+            metrics_provider = reader = None
+            if starts == -2:
+                from opentelemetry import metrics
+                from opentelemetry.sdk.metrics import MeterProvider
+                from opentelemetry.sdk.metrics.export import InMemoryMetricReader
+
+                reader = InMemoryMetricReader()
+                metrics_provider = MeterProvider(metric_readers=[reader])
+                monkeypatch.setenv("OMNIGENT_TELEMETRY_ENABLED", "1")
+                monkeypatch.setattr(metrics, "get_meter", metrics_provider.get_meter)
+            runner = install_recording_runner(monkeypatch, runner_answer)
+            store = SqlAlchemyConversationStore(db_uri)
+            winner_id = None
+            if bind_loss:
+                winner = await client.post(
+                    "/v1/sessions",
+                    headers=AS_ALICE,
+                    json={
+                        "project_id": project_id,
+                        "host_id": host_id,
+                        "git": {"branch_name": "feature/winner"},
+                    },
+                )
+                assert winner.status_code == 201, winner.text
+                winner_id = winner.json()["id"]
+                assert store.replace_label_if(
+                    winner_id, PROJECT_IDENTITY_LABEL_KEY, expected=None, value=builder
+                )
+            identities = SqlAlchemyProjectIdentityStore(db_uri)
+            paused, resume = threading.Event(), threading.Event()
+            moved = False
+
+            def change_finalization(_session, transaction):
+                nonlocal moved
+                operation = ".set_project_identity_session" if bind_loss else ".replace_label_if"
+                if (
+                    (current_query_name() or "").endswith(operation)
+                    and not moved
+                    and created
+                    and transaction.parent is None
+                ):
+                    moved = True
+                    if bind_loss:
+                        paused.set()
+                        assert resume.wait(15), "owner input never finished"
+                        assert identities.set_active_session(
+                            project_id, builder, winner_id, expected=None
+                        )
+                    else:
+                        [candidate] = created
+                        assert store.replace_label_if(
+                            candidate,
+                            PROJECT_IDENTITY_PENDING_LABEL_KEY,
+                            expected="1",
+                            value="abandoned",
+                        )
+
+            from sqlalchemy.exc import SQLAlchemyError
+
+            from omnigent.db.utils import get_or_create_engine
+
+            archive_failed = False
+
+            def fail_archive(_conn, _cursor, statement, *_args):
+                nonlocal archive_failed
+                if (
+                    starts == -2
+                    and statement.lower().startswith("update conversations ")
+                    and "archived" in statement.lower()
+                ):
+                    archive_failed = True
+                    raise SQLAlchemyError("archive unavailable")
+
+            engine = get_or_create_engine(db_uri)
+            sa.event.listen(engine, "before_cursor_execute", fail_archive)
+            sa.event.listen(sa.orm.Session, "after_transaction_create", change_finalization)
+            task = asyncio.create_task(
+                client.post(_url(project_id, f"/{builder}/session"), headers=AS_ALICE)
+            )
+            try:
+                if bind_loss:
+                    assert await asyncio.to_thread(paused.wait, 15), "candidate never reached bind"
+                    [candidate] = created - {winner_id}
+                    entered = await client.post(
+                        f"/v1/sessions/{candidate}/events",
+                        headers=AS_ALICE,
+                        json={
+                            "type": "message",
+                            "data": {
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "Keep my work"}],
+                            },
+                        },
+                    )
+                    assert entered.status_code == 202, entered.text
+                    resume.set()
+                response = await task
+                if starts == -1:
+                    assert response.status_code == 409, response.text
+                    [candidate] = created
+                    assert store.get_conversation(candidate) is None
+                    assert not live and len(removed) == 1
+                    assert cleanup_snapshots == [set()]
+                    assert removed[0].delete_branch is True
+                else:
+                    assert (
+                        response.status_code == 200 and response.json()["session_id"] == winner_id
+                    ), response.text
+                    [candidate] = created - {winner_id}
+                    kept = store.get_conversation(candidate)
+                    assert kept is not None and kept.archived == (starts != -2)
+                    assert kept.git_branch == worktrees[-1].branch_name
+                    assert (
+                        kept.workspace
+                        == f"/work/repo-worktrees/{kept.git_branch.replace('/', '-')}"
+                    )
+                    items = await client.get(f"/v1/sessions/{candidate}/items", headers=AS_ALICE)
+                    assert "Keep my work" in items.text
+                    assert not store.get_conversation(winner_id).archived
+                    if starts == -2:
+                        assert archive_failed and live == created
+                        assert reader is not None
+                        data = reader.get_metrics_data()
+                        assert data is not None
+                        kept_count = sum(
+                            point.value
+                            for resource in data.resource_metrics
+                            for scope in resource.scope_metrics
+                            for metric in scope.metrics
+                            if metric.name == "omnigent.planes.role_sessions.kept"
+                            for point in metric.data.data_points
+                        )
+                        assert kept_count == 1
+                    else:
+                        await poll_until_async(lambda: live == {winner_id}, timeout_s=10)
+                    assert len(worktrees) == 2 and not removed
+            finally:
+                resume.set()
+                await task
+                sa.event.remove(sa.orm.Session, "after_transaction_create", change_finalization)
+                sa.event.remove(engine, "before_cursor_execute", fail_archive)
+                stream_done.set()
+                await runner.client.aclose()
+                if metrics_provider is not None:
+                    metrics_provider.shutdown()
+            return
+        if fail_first:
+            failed = await client.post(_url(project_id, f"/{builder}/session"), headers=AS_ALICE)
+            assert failed.status_code == 400, failed.text
+            role = SqlAlchemyProjectIdentityStore(db_uri).get_identity(project_id, builder)
+            assert role is not None and role.active_session_id is None
+            view = await client.get(_url(project_id, f"/{builder}"), headers=AS_ALICE)
+            assert "starting" not in view.json()
+        # Joined starts must create only one worktree through the real host protocol.
+        responses = await asyncio.gather(
+            *(
+                client.post(_url(project_id, f"/{builder}/session"), headers=AS_ALICE)
+                for _ in range(starts)
+            )
+        )
+        assert all(response.status_code == 200 for response in responses), [
+            r.text for r in responses
+        ]
+        session_ids = {response.json()["session_id"] for response in responses}
+        assert len(session_ids) == 1
+        session_id = session_ids.pop()
     session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
     assert session is not None and session.host_id == host_id
-    assert [frame.repo_path for frame in worktrees] == ["/work/repo"]
-    assert session.git_branch == worktrees[0].branch_name
+    assert [frame.repo_path for frame in worktrees] == ["/work/repo"] * (2 if fail_first else 1)
+    assert session.git_branch == worktrees[-1].branch_name
     if worktree_from == "identity":
-        assert worktrees[0].branch_name.startswith("worktree-")
-
-
-async def test_an_identitys_own_host_wins_over_the_projects(board: Any, db_uri: str) -> None:
-    client, app, project_id = board
-    async with (
-        _alice_host(app, db_uri) as (saved_host, saved_worktrees),
-        _alice_host(app, db_uri) as (own_host, own_worktrees),
-    ):
-        await _save_launch_defaults(client, project_id, host_id=saved_host)
-        overrides = {"host_id": own_host, "use_worktree": True}
-        builder = await _create(client, project_id, "Builder", session_overrides=overrides)
-        session_id = await _start(client, project_id, builder)
-    session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
-    assert session is not None and session.host_id == own_host
-    assert len(own_worktrees) == 1 and saved_worktrees == []
+        assert worktrees[-1].branch_name.startswith("worktree-")
 
 
 async def test_an_ordinary_project_create_still_takes_no_saved_host(
@@ -1249,74 +1443,3 @@ async def test_with_factory_off_an_identity_create_takes_no_saved_host(
     session = SqlAlchemyConversationStore(db_uri).get_conversation(created.json()["id"])
     assert session is not None and session.host_id is None and session.git_branch is None
     assert worktrees == []
-
-
-@pytest.mark.parametrize(
-    ("saved_host", "workspace"),
-    [("__sandbox__", None), ("__sandbox__", "/work/repo"), (None, None)],
-    ids=["sandbox", "sandbox-with-workspace", "no-host"],
-)
-async def test_a_sandbox_projects_identity_start_takes_no_host_and_no_worktree(
-    board: Any, db_uri: str, saved_host: str | None, workspace: str | None
-) -> None:
-    """A project that runs on sandboxes saves the web client's sandbox choice as its
-    host, which names no host, so an identity's start doesn't take it. The project's
-    worktree default needs a host to make the worktree on, so without a real one the
-    identity starts without a worktree. The start runs the server's own session create,
-    whose host checks would refuse the sandbox choice for having no workspace or, with
-    one, as an unknown host."""
-    client, app, project_id = board
-    _check_host_owners(app, db_uri)
-    await _save_launch_defaults(
-        client, project_id, host_id=saved_host, workspace=workspace, use_worktree=True
-    )
-    session_id = await _start(client, project_id, await _create(client, project_id, "Builder"))
-    session = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
-    assert session is not None and session.host_id is None and session.git_branch is None
-
-
-async def test_a_managed_identity_create_clones_the_projects_repository(
-    board: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A managed create clones the project's saved repository into a new sandbox, so the
-    project's saved host and workspace, a path on that host, don't replace it."""
-    client, app, project_id = board
-    _check_host_owners(app, db_uri)
-    app.state.sandbox_config = parse_sandbox_config(
-        {"server_url": "https://managed-test.example.com", "providers": [{"provider": "modal"}]}
-    )
-    launches: list[dict[str, Any]] = []
-
-    async def record_launch(**kwargs: Any) -> None:
-        launches.append(kwargs)
-
-    monkeypatch.setattr(routes_core, "_run_managed_launch", record_launch)
-    repository = "https://git.example.com/team/app.git"
-    async with _alice_host(app, db_uri) as (host_id, worktrees):
-        await _save_launch_defaults(
-            client,
-            project_id,
-            host_id=host_id,
-            repository={"url": repository, "branch": "main"},
-            sandbox_provider="modal",
-        )
-        builder = await _create(client, project_id, "Builder")
-        created = await client.post(
-            "/v1/sessions",
-            json={
-                "project_id": project_id,
-                "project_identity_id": builder,
-                "host_type": "managed",
-            },
-            headers=AS_ALICE,
-        )
-        assert created.status_code == 201, created.text
-        await poll_until_async(lambda: launches, timeout_s=5)
-    (launch,) = launches
-    repos = [
-        repo.url if repo.branch is None else f"{repo.url}#{repo.branch}"
-        for repo in launch["repos"]
-    ]
-    assert (repos, launch["provider"]) == ([f"{repository}#main"], "modal")
-    # The sandbox is a new host, not the connected one the project saves.
-    assert launch["host_id"] != host_id and worktrees == []

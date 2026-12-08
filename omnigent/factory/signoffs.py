@@ -25,11 +25,18 @@ from typing import Any
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.access import FactoryCaller
 from omnigent.factory.stages import Stage
+from omnigent.factory.ticket_kinds import DEFAULT_LANDING_KINDS, normalize_kind
+from omnigent.factory.work_rules import (
+    WORK_RULES_SETTING,
+    has_default_landing,
+    landing_policy,
+    project_work_rules,
+)
 from omnigent.server.auth import LEVEL_MANAGE
 
 NEEDS_HUMAN_LABEL = "needs-human"
 KIND_LABEL = "kind"
-KINDS = ("fix", "perf", "ux", "feature")
+KINDS = DEFAULT_LANDING_KINDS
 FEATURE_KIND = "feature"
 RISK_LABEL = "risk"
 RISK_OK_LABEL = "risk-ok"
@@ -55,26 +62,27 @@ def is_outside_requester(requested_by: str | None) -> bool:
     return bool(requested_by) and str(requested_by).startswith(OUTSIDE_REQUESTER_PREFIX)
 
 
-def _needs_product_ok(
-    values: Mapping[str, str], requested_by: str | None, owner: str | None
-) -> bool:
-    """Another requester's feature lands only with a Manager's ``product-ok``."""
-    return requested_by != owner and values.get(KIND_LABEL, "").strip().lower() == FEATURE_KIND
-
-
 def pending_sign_offs(
-    labels: Iterable[Mapping[str, Any]], *, requested_by: str | None, owner: str | None
+    labels: Iterable[Mapping[str, Any]],
+    *,
+    requested_by: str | None,
+    owner: str | None,
+    settings: Mapping[str, Any] | None = None,
 ) -> list[str]:
     """The sign-offs a ticket still owes, in :data:`GATE_LABELS` order."""
     values = label_values(labels)
-    pending: list[str] = []
-    if RISK_LABEL in values and RISK_OK_LABEL not in values:
-        pending.append(RISK_OK_LABEL)
-    if _needs_product_ok(values, requested_by, owner) and PRODUCT_OK_LABEL not in values:
-        pending.append(PRODUCT_OK_LABEL)
-    if is_outside_requester(requested_by) and OWNER_OK_LABEL not in values:
-        pending.append(OWNER_OK_LABEL)
-    return pending
+    policy_settings = settings or {}
+    # Unreadable policy cannot remove the human gates that predate work rules.
+    if project_work_rules(policy_settings).error:
+        policy_settings = {}
+    profile, _ = landing_policy(values.get(KIND_LABEL, ""), requested_by, owner, policy_settings)
+    required = set(profile.requires)
+    if RISK_LABEL in values:
+        required.add(RISK_OK_LABEL)
+    if is_outside_requester(requested_by):
+        required.add(OWNER_OK_LABEL)
+    # Landing blocks, review and commit matching never change a human ask's routing.
+    return [key for key in GATE_LABELS if key in required and key not in values]
 
 
 def _forbidden(message: str) -> OmnigentError:
@@ -148,6 +156,7 @@ def land_gate(
     requested_by: str | None,
     owner: str | None,
     sha: str | None = None,
+    settings: Mapping[str, Any] | None = None,
 ) -> LandDecision:
     """Whether a ticket with *labels*, in *stage*, may land commit *sha* (or its approved one).
 
@@ -174,9 +183,36 @@ def land_gate(
         reasons.append(
             f"It has {RISK_LABEL}: {values[RISK_LABEL]}; a Manager must add {RISK_OK_LABEL}"
         )
-    if requested_by != owner:
-        kind = values.get(KIND_LABEL, "").strip().lower()
-        if kind not in KINDS:
+    profile, issue = landing_policy(
+        values.get(KIND_LABEL, ""), requested_by, owner, settings or {}
+    )
+    explicit = (
+        settings is not None
+        and WORK_RULES_SETTING in settings
+        and not has_default_landing(settings)
+    )
+    if explicit:
+        if issue:
+            reasons.append(issue)
+        for requirement in (PRODUCT_OK_LABEL, RISK_OK_LABEL, OWNER_OK_LABEL):
+            if requirement not in profile.requires:
+                continue
+            if requirement == RISK_OK_LABEL and RISK_LABEL in values:
+                continue
+            if requirement == OWNER_OK_LABEL:
+                if is_outside_requester(requested_by):
+                    continue
+                missing = not commit or values.get(requirement) != commit
+            else:
+                missing = requirement not in values
+            if missing:
+                reasons.append(
+                    f"Work rules for kind {normalize_kind(values.get(KIND_LABEL, ''))!r} "
+                    f"require {requirement}"
+                )
+    elif requested_by != owner:
+        kind = normalize_kind(values.get(KIND_LABEL, ""))
+        if not profile.allowed:
             reasons.append(
                 f"The owner didn't request it, so it needs a {KIND_LABEL} label "
                 f"({', '.join(KINDS)})"

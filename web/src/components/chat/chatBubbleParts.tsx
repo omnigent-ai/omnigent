@@ -35,7 +35,6 @@ import type { LucideIcon } from "lucide-react";
 import { LOOP_TIMER_ORIGIN } from "@/lib/sessionTimersApi";
 import { Avatar, AvatarFallback } from "@/components/ui/avatar";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
-import { askUserQuestionPayloadOf } from "@/lib/askUserQuestion";
 import { userColor, userColorTint, userInitials } from "@/lib/userBadge";
 import {
   Message,
@@ -67,6 +66,8 @@ import {
 } from "@/components/blocks/StatusBlocks";
 import { SystemMessageView } from "@/components/blocks/SystemMessage";
 import { ActivityNotice } from "@/components/blocks/TaskActivityMessage";
+import { TicketUpdatePreview } from "./TicketUpdateCards";
+import { parseTicketUpdateMessage } from "@/lib/ticketUpdateMessage";
 import {
   isSystemUserContent,
   parseSystemMessage,
@@ -587,18 +588,6 @@ export function collectPendingElicitations(bubbles: Bubble[]): ElicitationItem[]
     }
   }
   return pending;
-}
-
-// Keyboard input drives the newest pending AskUserQuestion. A newer one still
-// awaiting delivery holds the keys, so older questions stay inert.
-export function keyboardActiveQuestionId(pending: ElicitationItem[]): string | null {
-  for (let index = pending.length - 1; index >= 0; index -= 1) {
-    const item = pending[index]!;
-    if (askUserQuestionPayloadOf(item) === null) continue;
-    const awaitingDelivery = item.nativeDelivery && item.nativeDelivery.state !== "ready";
-    return awaitingDelivery ? null : item.elicitationId;
-  }
-  return null;
 }
 
 // Drop the pending elicitation cards from the transcript bubbles so they
@@ -1215,7 +1204,13 @@ function useMessageActionVisibility(persistentOnMobile = false, persistentOnDesk
 // How a composer reply quote is serialized into the sent text (see serializeReplyDraft).
 const REPLY_QUOTE_PARAGRAPH = /(^|\n\n)> /;
 
-function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
+function UserBubble({
+  bubble,
+  skipTicketUpdates = false,
+}: {
+  bubble: Extract<Bubble, { kind: "user" }>;
+  skipTicketUpdates?: boolean;
+}) {
   // Scoped so a side-chat bubble builds attachment URLs against the CHILD, not
   // the main conversation the root store projects.
   const sessionId = useScopedConversationId();
@@ -1249,6 +1244,10 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   const fileChips = bubble.content.filter(
     (c): c is Extract<MessageContentBlock, { type: "input_file" }> => c.type === "input_file",
   );
+  const ticketUpdate =
+    !skipTicketUpdates && !origin && !isShellCommand && !images.length && !fileChips.length
+      ? parseTicketUpdateMessage(text)
+      : null;
   // "@"-tagged files and sessions ride in as text markers; render them as
   // inline pills where they sit in the sentence.
   const renderedText = isShellCommand ? text : userMarkdownText(bubble.content);
@@ -1284,6 +1283,19 @@ function UserBubble({ bubble }: { bubble: Extract<Bubble, { kind: "user" }> }) {
   if (!origin && images.length === 0 && fileChips.length === 0) {
     const parsed = parseSystemMessage(text);
     if (parsed) return <SystemMessageView message={parsed} />;
+  }
+  if (ticketUpdate && !bubble.pending && !bubble.undelivered) {
+    return (
+      <TicketUpdatePreview
+        message={ticketUpdate}
+        messageId={bubble.itemId}
+        author={bubble.createdBy}
+        systemText={joinTextBlocks(bubble.content)}
+        sessionId={sessionId}
+        createdAtS={bubble.createdAtS}
+        fallback={<UserBubble bubble={bubble} skipTicketUpdates />}
+      />
+    );
   }
   // Parsed from the rendered text, so its words keep their mention pills.
   const designRequest = isShellCommand || origin ? null : parseDesignRequest(renderedText);

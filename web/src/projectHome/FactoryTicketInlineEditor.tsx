@@ -1,4 +1,4 @@
-import { useId, type FormEvent, type KeyboardEvent, type Ref } from "react";
+import { useId, type FormEvent, type KeyboardEvent, type Ref, type ReactNode } from "react";
 import { PencilIcon, PlusIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -53,7 +53,7 @@ export function FactoryTicketTitle({
         maxLength={160}
         required
         disabled={busy}
-        className="min-w-0 flex-1 font-semibold"
+        className="h-auto min-h-9 min-w-0 flex-1 py-1 text-xl font-semibold md:text-xl"
         onChange={(event) => onChange(event.target.value)}
         onKeyDown={(event) => cancelOnEscape(event, busy, onCancel)}
       />
@@ -62,7 +62,7 @@ export function FactoryTicketTitle({
   return (
     <h2
       aria-label={title}
-      className="min-w-0 flex-1 text-base leading-snug font-semibold wrap-anywhere"
+      className="flex min-w-0 items-start gap-2 text-xl leading-snug font-semibold wrap-anywhere"
     >
       {canEdit ? (
         <button
@@ -70,11 +70,11 @@ export function FactoryTicketTitle({
           type="button"
           aria-label={`Edit title: ${title}`}
           disabled={busy}
-          className="group inline-flex max-w-full items-start gap-2 rounded-sm text-left outline-none hover:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
+          className="group flex w-full min-w-0 items-start gap-2 rounded-sm text-left outline-none hover:text-muted-foreground focus-visible:ring-2 focus-visible:ring-ring disabled:opacity-50"
           onClick={() => onStart("title")}
         >
-          <span className="min-w-0">{title}</span>
-          <PencilIcon aria-hidden className="mt-0.5 size-3.5 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 flex-1">{title}</span>
+          <PencilIcon aria-hidden className="mt-1 size-4 shrink-0 text-muted-foreground" />
         </button>
       ) : (
         title
@@ -90,6 +90,8 @@ export function FactoryTicketDescription({
   formId,
   inputRef,
   sessionId,
+  projectId,
+  renderMediaEditor,
   saving,
   canSave = true,
   error,
@@ -108,6 +110,8 @@ export function FactoryTicketDescription({
   formId: string;
   inputRef?: Ref<HTMLTextAreaElement>;
   sessionId?: string | null;
+  projectId?: string;
+  renderMediaEditor?: (editor: ReactNode) => ReactNode;
   saving: boolean;
   canSave?: boolean;
   error?: string;
@@ -117,10 +121,23 @@ export function FactoryTicketDescription({
   const hintId = useId();
   const errorId = useId();
   const empty = !description.trim();
+  const descriptionInput = (
+    <Textarea
+      ref={inputRef}
+      aria-label="Description"
+      aria-describedby={error ? `${hintId} ${errorId}` : hintId}
+      value={value}
+      maxLength={3000}
+      rows={6}
+      placeholder="Describe the work…"
+      disabled={busy}
+      onChange={(event) => onChange(event.target.value)}
+    />
+  );
   return (
     <section aria-label="Description" className="flex min-w-0 flex-col gap-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <h3 className="text-sm font-medium text-muted-foreground">Description</h3>
+        <h3 className="text-base font-semibold">Description</h3>
         {canEdit && !editing && !empty && (
           <Button
             ref={triggerRef}
@@ -143,17 +160,7 @@ export function FactoryTicketDescription({
           className="flex min-w-0 flex-col gap-3"
           aria-busy={saving}
         >
-          <Textarea
-            ref={inputRef}
-            aria-label="Description"
-            aria-describedby={error ? `${hintId} ${errorId}` : hintId}
-            value={value}
-            maxLength={3000}
-            rows={6}
-            placeholder="Describe the work…"
-            disabled={busy}
-            onChange={(event) => onChange(event.target.value)}
-          />
+          {renderMediaEditor ? renderMediaEditor(descriptionInput) : descriptionInput}
           <div className="flex flex-wrap items-center justify-end gap-2">
             <p id={hintId} className="mr-auto text-xs text-muted-foreground">
               Markdown supported
@@ -169,7 +176,9 @@ export function FactoryTicketDescription({
       ) : (
         <div data-testid="factory-ticket-description" className="min-w-0">
           {!empty ? (
-            <TicketMarkdown sessionId={sessionId}>{description}</TicketMarkdown>
+            <TicketMarkdown sessionId={sessionId} projectId={projectId}>
+              {description}
+            </TicketMarkdown>
           ) : canEdit ? (
             <Button
               ref={triggerRef}

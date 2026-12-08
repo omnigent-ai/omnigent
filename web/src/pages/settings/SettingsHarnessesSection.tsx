@@ -1,3 +1,5 @@
+import { useHostDiskStatus } from "@/hooks/useHostDiskStatus";
+import { hostDiskWarning } from "@/lib/hostDiskStatus";
 import { useEffect, useId, useMemo, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import {
@@ -156,8 +158,13 @@ export const SettingsHarnessesSection = () => {
     () => sortedHosts.filter((h) => h.status === "online"),
     [sortedHosts],
   );
-  const selectedHost =
+  const listedHost =
     onlineHosts.find((h) => h.host_id === selectedHostId) ?? onlineHosts[0] ?? null;
+  const { data: diskStatus } = useHostDiskStatus(listedHost?.host_id, listedHost);
+  const selectedHost = useMemo(
+    () => (listedHost ? { ...listedHost, disk_status: diskStatus } : null),
+    [listedHost, diskStatus],
+  );
   useRefreshHarnessAccounts(
     selectedHost?.host_id ?? null,
     canSetup && selectedHost?.harness_accounts_supported === true,
@@ -278,6 +285,7 @@ export const SettingsHarnessesSection = () => {
               </Tabs>
             </div>
           </SettingsItem>
+          {selectedHost && hostDiskWarning(selectedHost) && <MachineField host={selectedHost} />}
           {!selectedHost && <NoHostNotice loading={hostsLoading} />}
           {filtered.length === 0 && (
             <p className="text-ui text-muted-foreground">
@@ -807,7 +815,7 @@ function HarnessDetail({
           </div>
         </div>
       </div>
-      {host && canSetup && <MachineField host={host} />}
+      {host && (canSetup || hostDiskWarning(host)) && <MachineField host={host} />}
     </>
   );
   const credentialCard = (
@@ -942,11 +950,29 @@ function isCredentialProblem(reason: string | null): boolean {
 }
 
 function MachineField({ host }: { host: Host }) {
+  const warning = hostDiskWarning(host);
   return (
     <div className="mt-6 grid max-w-xl grid-cols-[8rem_1fr] items-center gap-3">
       <span className="text-ui text-muted-foreground">Machine</span>
       <div className="rounded-lg border border-border bg-muted/30 px-3 py-2 text-ui">
         {host.name}
+        {warning && (
+          <div role="status" className="mt-2 text-amber-600 dark:text-amber-500">
+            <p className="flex items-center gap-1.5 font-medium">
+              <TriangleAlertIcon className="size-4" aria-hidden />
+              {warning}
+            </p>
+            {host.disk_status?.volumes
+              .filter((v) => v.level !== "normal")
+              .map((v) => (
+                <p key={v.path} className="mt-1 text-xs">
+                  {v.path}: {(v.free_bytes / 1024 ** 3).toFixed(1)} GiB free of{" "}
+                  {(v.total_bytes / 1024 ** 3).toFixed(0)} GiB.
+                </p>
+              ))}
+            <p className="mt-1 text-xs">Free space to keep git writes and sessions working.</p>
+          </div>
+        )}
       </div>
     </div>
   );

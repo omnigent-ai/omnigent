@@ -16,6 +16,7 @@ from omnigent.entities import Conversation
 from omnigent.errors import SESSION_AGENT_MISSING_MESSAGE, ErrorCategory, ErrorCode, ErrorImpact
 from omnigent.runner.session_init_protocol import build_runner_session_init_payload
 from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_provenance import with_execution_source
 from omnigent.update_check import _read_build_info
 
 if TYPE_CHECKING:
@@ -293,8 +294,13 @@ class RunnerSessionInitializer:
                             host_registry=None,
                             tunnel_registry=self._registry,
                         )
-                session_payload = await with_session_instructions(
-                    payload, conversation, store_slots=store_slots
+                session_payload = await with_execution_source(
+                    await with_session_instructions(
+                        payload, conversation, store_slots=store_slots
+                    ),
+                    conversation,
+                    conversations=self._conversation_store,
+                    store_slots=store_slots,
                 )
                 self.require_generation(runner_id, runner_client, generation)
                 return await self._post_initialize(

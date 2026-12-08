@@ -1,7 +1,8 @@
-// Files pasted or dropped on a terminal: what the page tells the user while terminals can't
-// take files yet. Text pastes never come here; they stay with the terminal engine.
+// Files pasted or dropped on a terminal: which gestures are file gestures, and what the page
+// tells the user about them. Text pastes never come here; they stay with the terminal engine.
 
 import { attachmentFilename, clipboardFiles } from "./attachments";
+import { TERMINAL_FILES_PER_GESTURE } from "./terminalFilesApi";
 
 export interface TerminalFilesNotice {
   title: string;
@@ -97,25 +98,128 @@ export function terminalFileItemsLabel(names: readonly string[]): string {
   return `${first} and ${names.length - 1} more`;
 }
 
+/** Why files pasted or dropped on a terminal weren't added to its input. */
+export type TerminalFilesNoticeReason =
+  /** The terminal can't take these files: a paste, or a session that isn't on this machine. */
+  | "unsupported"
+  | "read-only"
+  /** A name holds a character no terminal input can carry safely. */
+  | "unsafe-name"
+  /** The drop's terminal reconnected, ended or changed while its paths were looked up. */
+  | "abandoned"
+  | "failed"
+  /** A folder was dropped on a terminal on another computer; only its files could be sent. */
+  | "folder"
+  /** More files than one drop or paste may send. */
+  | "too-many"
+  /** Cancelled after some files had already reached the terminal's computer. */
+  | "cancelled-after-send"
+  /** Dropped before the desktop app knew whether the terminal's session runs on this computer. */
+  | "not-ready";
+
 /** What a paste or drop of `files` on a terminal says, as nothing is added to its input. */
 export function terminalFilesNotice(
   files: readonly File[],
-  { readOnly }: { readOnly: boolean },
+  reason: TerminalFilesNoticeReason,
 ): TerminalFilesNotice {
   const names = files.map(attachmentFilename);
+  const several = names.length > 1;
   const label = terminalFileItemsLabel(names);
-  const wasnt = names.length > 1 ? "weren't" : "wasn't";
-  if (readOnly) {
-    return {
-      title: "This terminal is view-only",
-      description: `You can't type in it, so ${label} ${wasnt} added.`,
-    };
+  const wasnt = several ? "weren't" : "wasn't";
+  const it = several ? "them" : "it";
+  switch (reason) {
+    case "read-only":
+      return {
+        title: "This terminal is view-only",
+        description: `You can't type in it, so ${label} ${wasnt} added.`,
+      };
+    case "unsafe-name":
+      return {
+        title: "This name can't be typed safely",
+        description: `${label} ${wasnt} added because a name has characters a terminal can't take, such as control or invisible characters. Rename ${it}, or attach ${it} in the chat instead.`,
+      };
+    case "abandoned":
+      return {
+        title: "The drop stopped",
+        description: `${label} ${wasnt} added because the terminal changed while ${several ? "they were" : "it was"} being added. Drop ${it} again.`,
+      };
+    case "failed":
+      return {
+        title: "Couldn't add the dropped items",
+        description: `${label} ${wasnt} added. Try dropping ${it} again.`,
+      };
+    case "unsupported":
+      return {
+        title: "Files can't be added to a terminal yet",
+        description: `${label} ${wasnt} added. Attach ${it} in the chat instead.`,
+      };
+    case "folder":
+      return {
+        title: "Folders can only be added to terminals on this computer",
+        description: `${label} ${wasnt} added. Drop the files inside instead.`,
+      };
+    case "too-many":
+      return {
+        title: `Add up to ${TERMINAL_FILES_PER_GESTURE} files at a time`,
+        description: `${label} ${wasnt} added.`,
+      };
+    case "cancelled-after-send":
+      return {
+        title: "Cancelled",
+        description: `Nothing was typed. ${FILES_LEFT_NOTE}`,
+      };
+    case "not-ready":
+      return {
+        title: "The terminal isn't ready for drops yet",
+        description: `${label} ${wasnt} added. Drop ${it} again in a moment.`,
+      };
   }
+}
+
+const FILES_LEFT_NOTE =
+  "Files already sent stay on the terminal's computer until the terminal closes.";
+
+/** `notice`, saying files already sent stay on the terminal's computer when any did. */
+export function withFilesLeftNote(notice: TerminalFilesNotice, sent: number): TerminalFilesNotice {
+  if (sent <= 0) return notice;
+  return { ...notice, description: `${notice.description} ${FILES_LEFT_NOTE}` };
+}
+
+/** What a send that the server or the terminal's computer refused says. */
+export function terminalFilesRefusedNotice(
+  files: readonly File[],
+  message: string,
+  sent = 0,
+): TerminalFilesNotice {
+  const names = files.map(attachmentFilename);
+  const several = names.length > 1;
+  return withFilesLeftNote(
+    {
+      title: "Couldn't add to the terminal",
+      description: `${terminalFileItemsLabel(names)} ${several ? "weren't" : "wasn't"} added. ${message}`,
+    },
+    sent,
+  );
+}
+
+/** The progress notice while files go to the terminal's computer. */
+export function terminalFilesSendingNotice(
+  files: readonly File[],
+  progress: { index: number; count: number; sent: number; total: number },
+): TerminalFilesNotice {
+  const name = attachmentFilename(files[progress.index] ?? files[0]);
+  const percent = progress.total > 0 ? Math.floor((progress.sent / progress.total) * 100) : 0;
   return {
-    title: "Files can't be added to a terminal yet",
-    description: `${label} ${wasnt} added. Attach ${names.length > 1 ? "them" : "it"} in the chat instead.`,
+    title: progress.count > 1 ? `Adding ${progress.index + 1} of ${progress.count}` : "Adding file",
+    description: `Sending ${name} to the terminal's computer… ${percent}%`,
   };
 }
 
-/** The drop cue's label while a file drag is over a terminal. */
+/** The drop cue's label while a file drag is over a terminal that can't take it. */
 export const TERMINAL_FILE_DROP_LABEL = "Files can't be added to a terminal yet";
+
+/** The drop cue's label over a terminal on this machine, where a drop types the items' paths. */
+export const TERMINAL_LOCAL_PATH_DROP_LABEL = "Drop to add the path";
+
+/** The drop cue's label over a terminal on another computer, where files are sent and typed. */
+export const TERMINAL_FILE_SEND_DROP_LABEL = "Drop to add the file";
