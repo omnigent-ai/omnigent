@@ -6651,11 +6651,14 @@ async def test_agents_cannot_reach_an_automations_permissions(
     assert _task_grantees(db_uri, task_id) == ["bob@example.com"]
 
 
-def _agent_headers(db_uri: str) -> dict[str, str]:
-    """Headers of an agent tool call from a session Alice owns, on its bound runner."""
+def _agent_headers(db_uri: str, **fields: Any) -> dict[str, str]:
+    """Headers of an agent tool call from a session Alice owns, on its bound runner.
+
+    :param fields: Fields of the calling session, e.g. its ``labels``.
+    """
     token = "scheduled-approval-token"
     conversations = SqlAlchemyConversationStore(db_uri)
-    source = conversations.create_conversation()
+    source = conversations.create_conversation(**fields)
     SqlAlchemyPermissionStore(db_uri).grant("alice@example.com", source.id, 4)
     conversations.set_runner_id(source.id, token_bound_runner_id(token))
     return {
@@ -6784,6 +6787,47 @@ async def test_scoped_agents_cannot_schedule_new_session_automations(
         "scheduled_tasks"
     ]
     assert [task["id"] for task in tasks] == [task_id]
+
+
+@pytest.mark.parametrize("auth_app", [True], indirect=True)
+@pytest.mark.parametrize("operation", ["create", "clone", "update", "run", "delete"])
+async def test_only_a_roles_own_session_changes_automations_for_it(
+    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, operation: str
+) -> None:
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
+
+    task_id = await _create_task(auth_client)
+    url = f"/v1/scheduled-tasks/{task_id}"
+    before = (await auth_client.get(url, headers=_headers())).json()
+    auth_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory,automations_v2"}
+    )
+    role = _agent_headers(db_uri, labels={PROJECT_IDENTITY_LABEL_KEY: uuid.uuid4().hex})
+    side_chat = _agent_headers(db_uri, side_chat_parent_id=role[ORCHESTRATION_SOURCE_HEADER])
+    helper = _agent_headers(db_uri, parent_conversation_id=side_chat[ORCHESTRATION_SOURCE_HEADER])
+
+    async def request(headers: dict[str, str]) -> httpx.Response:
+        if operation == "create":
+            return await auth_client.post(
+                "/v1/scheduled-tasks", json=_create_body(), headers=headers
+            )
+        if operation in {"clone", "run"}:
+            return await auth_client.post(f"{url}/{operation}", headers=headers)
+        if operation == "update":
+            return await auth_client.patch(url, json={"name": "Renamed"}, headers=headers)
+        return await auth_client.delete(url, headers=headers)
+
+    for caller in (side_chat, helper):
+        refused = await request(caller)
+        assert refused.status_code == 403, refused.text
+        assert "role's own session" in refused.text
+        assert role[ORCHESTRATION_SOURCE_HEADER] in refused.text
+    assert (await auth_client.get(url, headers=_headers())).json() == before
+    listed = (await auth_client.get("/v1/scheduled-tasks", headers=_headers())).json()
+    assert [task["id"] for task in listed["scheduled_tasks"]] == [task_id]
+    assert SqlAlchemyScheduledTaskStore(db_uri).list_pending_runs() == []
+    allowed = await request(role)
+    assert allowed.status_code in (200, 202), allowed.text
 
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)

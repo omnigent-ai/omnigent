@@ -43,6 +43,7 @@ from omnigent.entities.scheduled_task import (
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
+from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime import pending_elicitations
 from omnigent.server.agent_session_scope import (
     agent_scope_enabled,
@@ -1002,6 +1003,34 @@ def create_scheduled_tasks_router(
 
     _reject_proactive_agent = reject_proactive_agent_id
 
+    async def _refuse_role_side_chat(request: Request, owner: str, action: str) -> None:
+        """Refuse an agent in a side chat of a project role, or under one.
+
+        Only the role's own session changes automations for it; see
+        :meth:`~omnigent.factory.runtime.FactoryRuntime.require_coordination`.
+        """
+        factory = getattr(request.app.state, "factory", None)
+        if (
+            factory is None
+            or not factory.may_be_enabled()
+            or ORCHESTRATION_SOURCE_HEADER not in request.headers
+        ):
+            return
+
+        def refuse() -> None:
+            source_id = require_agent_origin(
+                request,
+                action=_AGENT_AUTOMATION_ACTION,
+                owner=owner,
+                auth_provider=auth_provider,
+                conversation_store=conversation_store,
+                permission_store=permission_store,
+                required=True,
+            )
+            factory.require_coordination(source_id, action)
+
+        await asyncio.to_thread(refuse)
+
     def _refuse_timer(task: ScheduledTask) -> None:
         """Raise a 400 for a timer: it keeps the schedule its agent set until cancelled.
 
@@ -1666,6 +1695,7 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
+        await _refuse_role_side_chat(request, owner, "Creating automations")
         await require_automation_scope(request, body.session_id, body.project_id, rrule=body.rrule)
         _reject_proactive_agent(body.agent_id)
         workflow: Workflow | None = None
@@ -2404,6 +2434,7 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(task)
+        await _refuse_role_side_chat(request, owner, "Running automations")
         restricted = await require_automation_scope(request, task.session_id, task.project_id)
         authorized_session = task.session_id if restricted else None
         if getattr(request.app.state, "scheduled_task_dispatch_enabled", False):
@@ -2457,6 +2488,7 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
+        await _refuse_role_side_chat(request, owner, "Changing automations")
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         stored = _require_owned(scheduled_task_id, owner_id)
         await require_automation_scope(
@@ -2814,6 +2846,7 @@ def create_scheduled_tasks_router(
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
+        await _refuse_role_side_chat(request, owner, "Deleting automations")
         await require_automation_scope(request, task.session_id, task.project_id)
         from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY
 

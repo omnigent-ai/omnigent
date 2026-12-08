@@ -84,6 +84,7 @@ from omnigent.stores.project_store.access import (
 )
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.uuid import normalize_uuid
 
 if TYPE_CHECKING:
     from fastapi import FastAPI, Request
@@ -154,6 +155,22 @@ class IdentitySessionLive(OmnigentError):
             code=ErrorCode.CONFLICT,
         )
         self.session_id = session_id
+
+
+class RoleSideChatRefused(OmnigentError):
+    """A side chat of a role, or a session under one, tried to act for the role.
+
+    :param action: What was refused, e.g. ``"Filing tickets"``.
+    :param role_session_id: The session the side chat was forked from, which it may ask.
+    """
+
+    def __init__(self, action: str, role_session_id: str) -> None:
+        super().__init__(
+            f"{action} is for the role's own session, {role_session_id}; "
+            "a side chat of it can read and comment. Ask that session instead",
+            code=ErrorCode.FORBIDDEN,
+        )
+        self.role_session_id = role_session_id
 
 
 @dataclass(frozen=True)
@@ -1137,11 +1154,7 @@ class FactoryRuntime:
                 if role_requires_approval(current.labels) or (
                     source is not None and role_requires_approval(source.labels)
                 ):
-                    raise OmnigentError(
-                        f"{action} is for the role's own session, {source_id}; "
-                        "a side chat of it can read and comment. Ask that session instead",
-                        code=ErrorCode.FORBIDDEN,
-                    )
+                    raise RoleSideChatRefused(action, source_id)
                 if source is not None:
                     visit(source)
             creator_id = current.labels.get(CREATED_BY_SESSION_LABEL_KEY)
@@ -1165,6 +1178,18 @@ class FactoryRuntime:
         source = load(source_session_id)
         if source is not None:
             visit(source)
+
+    def require_message_target(self, source_session_id: str, target_session_id: str) -> None:
+        """Let a role's side chat, or a session under one, message only that role's session.
+
+        :raises OmnigentError: ``FORBIDDEN`` for any other target, or an ancestry that
+            can't be checked, as :meth:`require_coordination` decides.
+        """
+        try:
+            self.require_coordination(source_session_id, "Messaging other sessions")
+        except RoleSideChatRefused as refused:
+            if normalize_uuid(refused.role_session_id) != normalize_uuid(target_session_id):
+                raise
 
     def check_identity_start(
         self,
