@@ -433,6 +433,10 @@ class SqlAlchemyProjectStore(ProjectStore):
 
     def delete(self, project_id: str, *, user_id: str | None) -> bool:
         """Delete an owned project. Idempotent; returns ``False`` if not found."""
+        # The transaction verifies this user is the owner before running cleanup.
+        cleanup_enabled = deployment_gate_enabled(
+            lambda: self._factory_enabled_for(user_id), "factory"
+        )
 
         def write(session: Session) -> bool | None:
             row = session.get(
@@ -469,9 +473,7 @@ class SqlAlchemyProjectStore(ProjectStore):
                     return None
                 cleanup = (
                     getattr(self._access_provider, "cleanup_project_grants", None)
-                    if deployment_gate_enabled(
-                        lambda: self._factory_enabled_for(row.user_id), "factory"
-                    )
+                    if cleanup_enabled
                     else None
                 )
                 if cleanup is not None and not cleanup(project_entity(row), session=session):
