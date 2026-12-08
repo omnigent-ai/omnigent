@@ -519,6 +519,8 @@ function FactoryProjectHome({
         ) : (
           <FactoryTeamPanel
             projectId={projectId}
+            owner={owner}
+            reviewWorkflow={reviewWorkflow}
             focusOnOpen={loadedTool !== "team"}
             onClose={closeTool}
             onEditTeam={(memberId) => setTeamDialogMember(memberId ?? LEAD_IDENTITY_ID)}

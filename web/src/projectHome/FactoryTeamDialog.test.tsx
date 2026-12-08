@@ -1711,6 +1711,13 @@ describe("Factory routing and opt-in", () => {
       expect(within(boardStatus).queryByRole("combobox")).not.toBeInTheDocument();
       expect(within(setupStatus).getByText("No reviewer set")).toBeInTheDocument();
 
+      // The Team panel the board's status points to shows the same reviewer status.
+      fireEvent.click(await screen.findByRole("tab", { name: "Team" }));
+      const teamStatus = await within(
+        await screen.findByRole("tabpanel", { name: "Team" }),
+      ).findByRole("region", { name: "Agent review" });
+      expect(within(teamStatus).getByText("No reviewer set")).toBeInTheDocument();
+      expect(within(teamStatus).queryByRole("combobox")).not.toBeInTheDocument();
       const initialDialog = await openTeam();
       pick(initialDialog, "Routing");
       expect(within(initialDialog).getByText("No reviewer set")).toBeInTheDocument();
@@ -1724,6 +1731,7 @@ describe("Factory routing and opt-in", () => {
       );
       expect(within(boardStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
       expect(within(setupStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
+      expect(within(teamStatus).getByText("Reviewer: Reviewer")).toBeInTheDocument();
       expect(writes(recorded).at(-1)).toEqual({
         method: "PUT",
         path: `${PROJECT}/factory/reviewer`,
