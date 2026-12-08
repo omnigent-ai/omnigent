@@ -69,7 +69,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { ExtensionCatalogProvider } from "@/extensions/ExtensionProvider";
 import type { ExtensionCatalogItem } from "@/extensions/types";
 import { factoryKeys, listIdentities } from "@/lib/factoryApi";
-import { FactorySessionIdentity } from "@/projectHome/FactorySessionIdentity";
+import { Transcript, type TranscriptProps } from "@/components/chat/Transcript";
 
 // Project mocks are declared via vi.hoisted so they exist before the hoisted
 // vi.mock factory runs. projectsMock is mutated per-test to drive project
@@ -580,14 +580,40 @@ describe("Sidebar session list", () => {
       agentName: "codex-native-ui",
       harness: "codex-native",
     });
-    const chatTree = (info: ServerInfo) => (
+    const { conversationId, loadingConversation } = useChatStore.getState();
+    onTestFinished(() => useChatStore.setState({ conversationId, loadingConversation }));
+    useChatStore.setState({ conversationId: role.id, loadingConversation: true });
+    const transcriptProps: TranscriptProps = {
+      setConversationEl: vi.fn(),
+      containerEl: null,
+      scroller: null,
+      setScroller: vi.fn(),
+      sendScrollNonce: 0,
+      hasMoreHistory: false,
+      loadingMoreHistory: false,
+      isMobileViewport: false,
+      showsWorking: false,
+      agentsError: null,
+      sandboxLaunching: false,
+      spacerMeasureRef: { current: null },
+    };
+    const chatTree = (info: ServerInfo, hasMoreHistory = false) => (
       <QueryClientProvider client={sidebar.queryClient}>
         <CapabilitiesProvider info={info}>
-          <FactorySessionIdentity sessionId={role.id} />
+          <TooltipProvider>
+            <MemoryRouter>
+              <Transcript {...transcriptProps} hasMoreHistory={hasMoreHistory} />
+            </MemoryRouter>
+          </TooltipProvider>
         </CapabilitiesProvider>
       </QueryClientProvider>
     );
     const chat = render(chatTree(enabledInfo));
+    expect(screen.queryByRole("img", { name: "Reviewer agent" })).not.toBeInTheDocument();
+    chat.rerender(chatTree(enabledInfo, true));
+    act(() => useChatStore.setState({ loadingConversation: false }));
+    expect(screen.queryByRole("img", { name: "Reviewer agent" })).not.toBeInTheDocument();
+    chat.rerender(chatTree(enabledInfo));
     const chatAvatar = within(screen.getByRole("img", { name: "Reviewer agent" })).getByTestId(
       "factory-avatar",
     );
