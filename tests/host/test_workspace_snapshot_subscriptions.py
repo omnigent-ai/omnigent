@@ -239,25 +239,37 @@ def test_a_caller_who_reads_slowly_keeps_the_newest_progress_and_the_result() ->
     assert kept == [*phases[-7:], CapturePhase.DONE]  # nothing goes in after the end
 
 
+def _refuse_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    async def refuse(*_args: object, **_kwargs: object) -> None:
+        raise AssertionError("a reused answer ran Git")
+
+    monkeypatch.setattr(GitRepository, "run_unchecked", refuse)
+    monkeypatch.setattr(GitRepository, "run", refuse)
+
+
 async def test_asking_again_within_seconds_of_a_capture_answers_with_it(
     stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    """Counted from when the capture finished, however long its publication took."""
     root, checkout = await _edited(tmp_path)
     clock = [0.0]
     snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
+    monkeypatch.setattr(snapshot_capture.time, "time", lambda: clock[0])
+    real_publish = snapshot_capture.publish
+
+    async def slow_publish(*args: Any, **kwargs: Any) -> Any:
+        clock[0] += snapshot_capture.REUSE_WITHIN_S
+        return await real_publish(*args, **kwargs)
+
+    monkeypatch.setattr(snapshot_capture, "publish", slow_publish)
     gate = _Gate(monkeypatch)
     gate.release()
     captured = (await _collect(await snapshots.request_capture(checkout, root)))[-1]
     assert captured.snapshot is not None
 
-    clock[0] = captured.snapshot.captured_at + snapshot_capture.REUSE_WITHIN_S - 1
+    clock[0] += snapshot_capture.REUSE_WITHIN_S - 1
     with monkeypatch.context() as no_git:
-
-        async def refuse(*_args: object, **_kwargs: object) -> None:
-            raise AssertionError("a reused answer ran Git")
-
-        no_git.setattr(GitRepository, "run_unchecked", refuse)
-        no_git.setattr(GitRepository, "run", refuse)
+        _refuse_git(no_git)
         again = await _collect(await snapshots.request_capture(checkout, root))
     clock[0] += 1
     later = await _collect(await snapshots.request_capture(checkout, root))
@@ -266,6 +278,29 @@ async def test_asking_again_within_seconds_of_a_capture_answers_with_it(
     assert again[0].reused and again[0].snapshot == captured.snapshot
     assert later[-1].phase is CapturePhase.DONE and not later[-1].reused
     assert gate.runs == 2
+
+
+async def test_asking_again_soon_after_a_checkout_with_no_commit_was_captured_reuses_it(
+    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root = tmp_path / "repo"
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    (root / "a.txt").write_text("new\n")
+    checkout = await _discover(root)
+    snapshots = WorkingCopySnapshots(stores, clock=lambda: 0.0)
+    gate = _Gate(monkeypatch)
+    gate.release()
+    captured = (await _collect(await snapshots.request_capture(checkout, root)))[-1]
+    assert captured.phase is CapturePhase.DONE and captured.snapshot is None
+
+    _refuse_git(monkeypatch)
+    again = await _collect(await snapshots.request_capture(checkout, root))
+
+    assert [(each.phase, each.reused, each.snapshot) for each in again] == [
+        (CapturePhase.DONE, True, None)
+    ]
+    assert gate.runs == 1
 
 
 async def test_after_a_timeout_asking_never_skips_the_wait(
@@ -337,14 +372,15 @@ async def test_a_stream_ends_at_its_limit_and_asking_again_joins_the_same_captur
     stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     root, checkout = await _edited(tmp_path)
-    monkeypatch.setattr(snapshot_subscriptions, "STREAM_LIMIT_S", 0.3)
-    monkeypatch.setattr(snapshot_subscriptions, "HEARTBEAT_S", 0.05)
     snapshots = WorkingCopySnapshots(stores)
     gate = _Gate(monkeypatch)
     snapshots.latest(checkout, root)  # the capture starts, so its store is made, first
     await gate.started(1)
 
-    first = await _collect(await snapshots.request_capture(checkout, root))
+    with monkeypatch.context() as short:  # only the first stream ends early
+        short.setattr(snapshot_subscriptions, "STREAM_LIMIT_S", 0.3)
+        short.setattr(snapshot_subscriptions, "HEARTBEAT_S", 0.05)
+        first = await _collect(await snapshots.request_capture(checkout, root))
     again = await snapshots.request_capture(checkout, root)
     gate.release()
     rest = await _collect(again)

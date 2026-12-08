@@ -461,6 +461,8 @@ class _Checkout:
     failures: int = 0
     timeouts: int = 0  # captures in a row that ran out of time
     retry_after: float = 0.0  # after a failed capture, none starts before this
+    # When the last capture finished, published or with no commit to capture, for reuse.
+    finished_at: float | None = None
     store: GitRepository | None = field(default=None, repr=False)
     # The store the snapshot lives in; when it's made again, the snapshot is gone with it.
     store_record: SnapshotStore | None = field(default=None, repr=False)
@@ -498,6 +500,7 @@ class _Checkout:
 
     def drop_snapshot(self) -> None:
         self.snapshot = None
+        self.finished_at = None
         self.store = None
         self.store_record = None
         self.kept = []
@@ -601,13 +604,12 @@ class WorkingCopySnapshots:
     def _reusable(self, state: _Checkout) -> bool:
         """Whether an asked-for capture answers with the last one: idle, current and recent."""
         now = self._clock()
-        snapshot = state.snapshot
         return (
             not state.running()
             and now >= state.retry_after
-            and snapshot is not None
+            and state.finished_at is not None
             and not state.stale
-            and now - snapshot.captured_at < REUSE_WITHIN_S
+            and now - state.finished_at < REUSE_WITHIN_S
         )
 
     def _subscribe(self, state: _Checkout, subscription: Subscription) -> CaptureHandle:
@@ -773,6 +775,7 @@ class WorkingCopySnapshots:
                 state.failures = 0
                 state.timeouts = 0
                 state.retry_after = 0.0
+                state.finished_at = self._clock()
                 self._finish(state, follow=state.again and reruns < MAX_RERUNS)
             except HeadMoved:
                 state.again = True  # nothing published: everyone waiting follows the rerun
