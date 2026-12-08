@@ -86,6 +86,7 @@ GOOSE_NATIVE_TERMINAL_ROLE = "goose-native"
 ANTIGRAVITY_NATIVE_TERMINAL_ROLE = "antigravity-native"
 QWEN_NATIVE_TERMINAL_ROLE = "qwen-native"
 COPILOT_NATIVE_TERMINAL_ROLE = "copilot-native"
+GENIE_NATIVE_TERMINAL_ROLE = "genie-native"
 KIMI_NATIVE_TERMINAL_ROLE = "kimi-native"
 HERMES_NATIVE_TERMINAL_ROLE = "hermes-native"
 DEVIN_NATIVE_TERMINAL_ROLE = "devin-native"
@@ -109,6 +110,7 @@ _STATUS_EMITTING_TERMINAL_ROLES: frozenset[str] = frozenset(
         GOOSE_NATIVE_TERMINAL_ROLE,
         QWEN_NATIVE_TERMINAL_ROLE,
         COPILOT_NATIVE_TERMINAL_ROLE,
+        GENIE_NATIVE_TERMINAL_ROLE,
         KIMI_NATIVE_TERMINAL_ROLE,
         HERMES_NATIVE_TERMINAL_ROLE,
         # devin-native is deliberately ABSENT: its hook stream carries exact turn
