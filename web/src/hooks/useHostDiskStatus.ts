@@ -6,7 +6,11 @@ import type { Host } from "./useHosts";
 
 const REPORT_LIFETIME_MS = 10 * 60_000;
 
-export function useHostDiskStatus(hostId: string | null | undefined, supported: boolean) {
+export function useHostDiskStatus(
+  hostId: string | null | undefined,
+  listedHost: Host | null | undefined,
+) {
+  const supported = listedHost?.disk_status !== undefined;
   const [, expire] = useReducer((revision: number) => revision + 1, 0);
   const query = useQuery({
     queryKey: ["hosts", { diskStatusHostId: hostId }],
@@ -25,24 +29,26 @@ export function useHostDiskStatus(hostId: string | null | undefined, supported: 
     refetchOnWindowFocus: true,
     refetchInterval: hostId ? 60_000 : false,
   });
-  // Use client receipt time so server clock skew cannot prolong a cached warning.
-  const expiresAt = (query.data?.[0]?.diskStatusReceivedAt ?? 0) + REPORT_LIFETIME_MS;
+  const now = Date.now();
+  const detail = query.data?.[0];
+  const detailFresh =
+    detail?.diskStatusReceivedAt !== undefined &&
+    now < detail.diskStatusReceivedAt + REPORT_LIFETIME_MS;
+  const selectedHost = !query.isError && detailFresh ? detail : listedHost;
+  // Bound whichever source supplies the display using its browser receipt time.
+  const expiresAt =
+    selectedHost?.diskStatusReceivedAt === undefined
+      ? 0
+      : selectedHost.diskStatusReceivedAt + REPORT_LIFETIME_MS;
+  const fresh = supported && now < expiresAt;
   useEffect(() => {
-    const remaining = expiresAt - Date.now();
-    if (!supported || remaining <= 0) return;
+    if (!fresh) return;
     // A stalled refresh may never settle, so polling cannot own display expiry.
-    const timer = setTimeout(expire, remaining);
+    const timer = setTimeout(expire, Math.max(0, expiresAt - Date.now()));
     return () => clearTimeout(timer);
-  }, [expiresAt, supported]);
+  }, [expiresAt, fresh]);
 
-  const host = query.data?.[0];
-  const data = !supported
-    ? null
-    : query.isError || Date.now() >= expiresAt
-      ? undefined
-      : host?.status === "online"
-        ? (host.disk_status ?? null)
-        : null;
-  // Undefined asks consumers to use the list; null is a known empty detail report.
+  const data =
+    fresh && selectedHost?.status === "online" ? (selectedHost.disk_status ?? null) : null;
   return { ...query, data };
 }

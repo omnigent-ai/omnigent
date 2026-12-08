@@ -3,7 +3,7 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter } from "react-router-dom";
 import { afterEach, expect, it, vi } from "vitest";
-import type { Host } from "@/hooks/useHosts";
+import type { Host, HostDiskStatus } from "@/hooks/useHosts";
 import { HostBadge } from "./HostBadge";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
@@ -25,10 +25,27 @@ afterEach(() => {
   vi.useRealTimers();
 });
 
-function mountWarnings() {
+function diskReport(level: HostDiskStatus["level"]): HostDiskStatus {
+  return {
+    level,
+    // The server clock is a day ahead of the browser.
+    checked_at: Date.now() / 1000 + 86_400,
+    volumes: [
+      {
+        path: "/work",
+        free_bytes: { critical: 1, low: 5, normal: 30 }[level] * 1024 ** 3,
+        total_bytes: 100 * 1024 ** 3,
+        level,
+      },
+    ],
+  };
+}
+
+function mountWarnings(listWarns = false) {
   const state = {
     critical: true,
-    listedHost: { ...host } as Host,
+    listedHost: { ...host, disk_status: listWarns ? diskReport("critical") : null } as Host,
+    list: "ok" as "ok" | "failed" | "pending",
     detail: "ok" as "ok" | "failed" | "pending",
   };
   vi.stubGlobal("fetch", async (input: RequestInfo | URL) => {
@@ -37,25 +54,17 @@ function mountWarnings() {
       window.location.origin,
     );
     let body: unknown = { data: [], has_more: false };
-    if (url.pathname === "/v1/hosts") body = { hosts: [state.listedHost] };
+    if (url.pathname === "/v1/hosts") {
+      if (state.list === "failed") return new Response("Unavailable", { status: 503 });
+      if (state.list === "pending") return new Promise<Response>(() => {});
+      body = { hosts: [state.listedHost] };
+    }
     if (url.pathname === "/v1/hosts/disk-host") {
       if (state.detail === "failed") return new Response("Unavailable", { status: 503 });
       if (state.detail === "pending") return new Promise<Response>(() => {});
       body = {
         ...host,
-        disk_status: {
-          level: state.critical ? "critical" : "normal",
-          // The server clock is a day ahead of the browser.
-          checked_at: Date.now() / 1000 + 86_400,
-          volumes: [
-            {
-              path: "/work",
-              free_bytes: (state.critical ? 1 : 30) * 1024 ** 3,
-              total_bytes: 100 * 1024 ** 3,
-              level: state.critical ? "critical" : "normal",
-            },
-          ],
-        },
+        disk_status: diskReport(state.critical ? "critical" : "normal"),
       };
     }
     if (url.pathname === "/v1/sessions/disk-session")
@@ -111,12 +120,17 @@ it("reads host-routed detail for the badge and selected Machine warning", async 
   client.clear();
 });
 
-it.each(["failed", "pending"] as const)(
-  "expires cached warnings while the list stays healthy and detail refreshes are %s",
-  async (failure) => {
+it.each([
+  { failure: "failed", failList: false },
+  { failure: "pending", failList: false },
+  { failure: "failed", failList: true },
+  { failure: "pending", failList: true },
+] as const)(
+  "expires cached warnings with $failure refreshes (list also unavailable: $failList)",
+  async ({ failure, failList }) => {
     // A real query-cache journey guards the escaped stale-data bug across both consumers.
     vi.useFakeTimers();
-    const { client, state } = mountWarnings();
+    const { client, state } = mountWarnings(failList);
     await act(() => vi.advanceTimersByTimeAsync(100));
     await act(() => vi.advanceTimersByTimeAsync(100));
     const settings = within(screen.getByRole("region", { name: "Machine settings" }));
@@ -125,7 +139,8 @@ it.each(["failed", "pending"] as const)(
     expect(settings.getByText("Disk almost full")).toBeInTheDocument();
 
     state.detail = failure;
-    // Another replica still has no report; successful list polling must not retain the detail.
+    state.list = failList ? failure : "ok";
+    // Neither a stale detail nor a stale list may keep the warning alive.
     await act(async () => {
       void client.invalidateQueries({ queryKey: ["hosts"] });
       await vi.advanceTimersByTimeAsync(600_001);
@@ -134,7 +149,9 @@ it.each(["failed", "pending"] as const)(
     expect(settings.queryByText("Disk almost full")).toBeNull();
 
     // A current low warning from the list remains available during the detail failure.
-    state.listedHost.disk_status = { level: "low", checked_at: 1, volumes: [] };
+    await client.cancelQueries({ queryKey: ["hosts", { includeSandbox: true }] });
+    state.list = "ok";
+    state.listedHost.disk_status = diskReport("low");
     await act(async () => {
       await client.invalidateQueries({ queryKey: ["hosts", { includeSandbox: true }] });
       await vi.advanceTimersByTimeAsync(1);

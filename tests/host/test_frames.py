@@ -3264,6 +3264,9 @@ def test_disk_status_rejects_out_of_range_byte_counts(free_bytes, total_bytes) -
     with pytest.raises(ValueError):
         decode_host_frame(json.dumps(payload))
 
+
+def test_disk_status_accepts_maximum_int64_byte_counts() -> None:
+    # The valid upper boundary must remain accepted alongside the rejection grid.
     valid = HostDiskStatusFrame(
         volumes=[HostDiskVolume(path="/workspace", free_bytes=2**63 - 1, total_bytes=2**63 - 1)]
     )

@@ -162,12 +162,8 @@ export function HostBadge({
         : undefined
       : liveOnline;
 
-  const { data: diskStatus } = useHostDiskStatus(hostId, host?.disk_status !== undefined);
-  const diskWarning = hostDiskWarning(
-    host
-      ? { ...host, disk_status: diskStatus === undefined ? host.disk_status : diskStatus }
-      : undefined,
-  );
+  const { data: diskStatus } = useHostDiskStatus(hostId, host);
+  const diskWarning = hostDiskWarning(host ? { ...host, disk_status: diskStatus } : undefined);
   const badge = resolveHostBadge({ hostId, host, online });
   const { switchHostDisabledReason } = useSessionActionRestrictions(sessionId);
   const canSwitch =

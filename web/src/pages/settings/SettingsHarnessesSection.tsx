@@ -160,18 +160,9 @@ export const SettingsHarnessesSection = () => {
   );
   const listedHost =
     onlineHosts.find((h) => h.host_id === selectedHostId) ?? onlineHosts[0] ?? null;
-  const { data: diskStatus } = useHostDiskStatus(
-    listedHost?.host_id,
-    listedHost?.disk_status !== undefined,
-  );
+  const { data: diskStatus } = useHostDiskStatus(listedHost?.host_id, listedHost);
   const selectedHost = useMemo(
-    () =>
-      listedHost
-        ? {
-            ...listedHost,
-            disk_status: diskStatus === undefined ? listedHost.disk_status : diskStatus,
-          }
-        : null,
+    () => (listedHost ? { ...listedHost, disk_status: diskStatus } : null),
     [listedHost, diskStatus],
   );
   useRefreshHarnessAccounts(
