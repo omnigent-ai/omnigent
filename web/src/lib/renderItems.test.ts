@@ -17,6 +17,7 @@ import {
   routingDecisionItem,
 } from "./__fixtures__/routingDecision";
 import {
+  awaitingFirstMessage,
   type Bubble,
   type RenderItem,
   buildBubbles,
@@ -4560,5 +4561,17 @@ describe("buildBubbles — lastActivityAtS", () => {
     );
     const asst = bubbles[0] as Extract<Bubble, { kind: "assistant" }>;
     expect(asst.lastActivityAtS).toBeUndefined();
+  });
+});
+
+describe("awaitingFirstMessage", () => {
+  const user = { kind: "user", itemId: "u1", content: [] } as unknown as Bubble;
+  const greeting = { kind: "assistant", responseId: "seed", stableId: "a1" } as unknown as Bubble;
+
+  it("counts a transcript as fresh until the person writes", () => {
+    expect(awaitingFirstMessage([])).toBe(true);
+    // A new Lead's seeded greeting doesn't end the fresh state.
+    expect(awaitingFirstMessage([greeting])).toBe(true);
+    expect(awaitingFirstMessage([greeting, user])).toBe(false);
   });
 });
