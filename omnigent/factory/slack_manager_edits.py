@@ -21,7 +21,7 @@ if TYPE_CHECKING:
 
 WATCHER_SETTINGS_MESSAGE = (
     "This automation is run by the project's Slack link. "
-    "Use Project Settings to pause, resume, repair or unlink it."
+    "Use Connections to pause, resume, repair or unlink it."
 )
 
 

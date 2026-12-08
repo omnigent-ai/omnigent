@@ -569,7 +569,7 @@ async def test_generated_watcher_mutations_belong_to_settings(
             assert response.status_code == 409, response.text
             assert response.json()["error"]["message"] == (
                 "This automation is run by the project's Slack link. "
-                "Use Project Settings to pause, resume, repair or unlink it."
+                "Use Connections to pause, resume, repair or unlink it."
             )
             assert tasks.get(task.id) == task
             assert (await client.get(path)).status_code == 200

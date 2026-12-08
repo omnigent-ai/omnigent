@@ -78,7 +78,7 @@ class ManagerHostUnavailableError(OmnigentError):
 
     def __init__(self) -> None:
         super().__init__(
-            "Connect a host, then use Project Settings to repair and resume the watcher.",
+            "Connect a host, then use Connections to repair and resume the watcher.",
             code=ErrorCode.CONFLICT,
         )
 
