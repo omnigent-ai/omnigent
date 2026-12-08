@@ -59,6 +59,7 @@ from omnigent.native.native_policy_hook import (
     fail_closed_hook_output,
     hook_payload_to_evaluation_request,
     is_loopback_url,
+    policy_hook_deadline,
     policy_hook_reauth,
     post_evaluate_with_retry,
     read_relay_policy_config,
@@ -133,6 +134,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
     :param argv: CLI argv after the ``evaluate-policy`` subcommand.
     :returns: Always ``0`` — verdicts are expressed via JSON, not exit codes.
     """
+    hook_started_at = time.time()
     args = _parse_bridge_dir_args(argv, "evaluate-policy")
     payload = _read_stdin_payload()
     if payload is None:
@@ -185,6 +187,7 @@ def _main_evaluate_policy(argv: list[str]) -> int:
         _EVALUATE_POLICY_TIMEOUT_S,
         "kimi evaluate-policy hook",
         reauth=reauth,
+        absolute_deadline=policy_hook_deadline(_KIMI_HOOK_TIMEOUT_S, hook_started_at),
     )
     if resp is None or not resp.content:
         return _fail_closed(api_error or (reauth.failure_reason if reauth else None))

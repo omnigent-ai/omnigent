@@ -58,7 +58,7 @@ import unicodedata
 import urllib.parse
 from collections.abc import Awaitable, Callable, Collection, Iterator, Mapping, Sequence
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from http import HTTPStatus
 from http.client import HTTPConnection, HTTPException
@@ -98,6 +98,7 @@ from omnigent.harnesses.diagnostics import (
 )
 from omnigent.harnesses.kiro_native import bridge as kiro_bridge
 from omnigent.host.identity_env import in_managed_sandbox
+from omnigent.memory_availability import MEMORY_READ_TOOL_NAMES
 from omnigent.models.claude_model_vocabulary import MODEL_VOCABULARY_ENV_VARS
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import FailureContext
@@ -313,6 +314,9 @@ _MCP_PROTOCOL_VERSION = "2024-11-05"
 # on its MCP stdout. Standard MCP notification — unrelated to the
 # experimental Claude Channels feature that this module no longer
 # uses.
+# Match Claude's default until an explicit evaluate-policy timeout is configured.
+# If that timeout changes, use this same constant for it and the deadline.
+_CLAUDE_POLICY_HOOK_TIMEOUT_S = 600.0
 TOOLS_CHANGED_READY_TIMEOUT_S = 30.0
 _TOOLS_CHANGED_POST_TIMEOUT_S = 10.0
 # The control POST carries an empty JSON object; anything larger is not ours.
@@ -1023,6 +1027,9 @@ class ClaudeTranscriptItem:
     agent_message_candidate: bool = False
     failure_context: FailureContext | None = None
 
+    transcript_path: str | None = field(default=None, compare=False)
+    transcript_offset: int | None = field(default=None, compare=False)
+
 
 @dataclass(frozen=True)
 class TranscriptRecordItems:
@@ -1181,6 +1188,7 @@ class ClaudeHookRecord:
     failure_message: str | None = None
     failure_context: FailureContext | None = None
     completion_output: str | None = None
+    completion_anchor: int | None = None
 
 
 @dataclass(frozen=True)
@@ -1476,6 +1484,7 @@ class ClaudeNativeToolRelay:
         relay_info: _JsonObject,
         tool_executor: ToolExecutor,
         closed: threading.Event,
+        managed_memory_tools: frozenset[str],
     ) -> None:
         """
         Initialize the relay handle.
@@ -1498,8 +1507,15 @@ class ClaudeNativeToolRelay:
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
         self._tool_executor = tool_executor
         self._closed = closed
+        self._managed_memory_tools = managed_memory_tools
 
-    def update_tools(self, tools: list[_JsonObject], tool_executor: ToolExecutor) -> None:
+    def update_tools(
+        self,
+        tools: list[_JsonObject],
+        tool_executor: ToolExecutor,
+        *,
+        managed_memory_tools: frozenset[str] = frozenset(),
+    ) -> None:
         """Refresh tools on the owning event loop without changing cached relay credentials.
 
         :param tools: Replacement tool schemas.
@@ -1507,11 +1523,12 @@ class ClaudeNativeToolRelay:
         """
         relay_info = {
             **self._relay_info,
-            "tools": _normalize_relay_tool_specs(tools),
+            "tools": _normalize_relay_tool_specs(tools, managed_memory_tools),
             "updated_at": time.time(),
         }
         _write_json_file(self._bridge_dir / _TOOL_RELAY_FILE, relay_info)
         self._relay_info = relay_info
+        self._managed_memory_tools = managed_memory_tools
         self._advertised_tool_names = _relay_info_tool_names(relay_info)
         self._tool_executor = tool_executor
 
@@ -1932,6 +1949,9 @@ def prepare_bridge_dir(
     bridge_dir = bridge_dir_for_bridge_id(resolved_bridge_id)
     with native_bridge_common.bridge_dir_preparation_lock(bridge_dir):
         _ensure_secure_dir(bridge_dir)
+        from omnigent.native.input_completion import ARMED_MARKER
+
+        (bridge_dir / ARMED_MARKER).unlink(missing_ok=True)
         # A parked permission hook only touches files in this root, so the runner
         # owns creating and validating it before any hook can fire. Derived from the
         # bridge dir just validated rather than read from the module global, so it
@@ -2880,14 +2900,21 @@ def build_hook_settings(
                 str(bridge_dir),
             ]
         )
+        from omnigent.native.native_policy_hook import POLICY_HOOK_DEADLINE_MARGIN_S
+
+        policy_wait_s = int(_CLAUDE_POLICY_HOOK_TIMEOUT_S - POLICY_HOOK_DEADLINE_MARGIN_S)
         evaluate_policy_command = (
-            "p=$(cat); "
+            "hook_started=$(date +%s); p=$(cat); "
             f"if [ -r {relay_env_quoted} ] && command -v curl >/dev/null 2>&1; then "
             f". {relay_env_quoted}; "
             "out=$(printf '%s' \"$p\" | "
-            + relay_curl("/hook/claude/evaluate-policy", max_time=86400, options="-sf")
+            + relay_curl(
+                "/hook/claude/evaluate-policy",
+                max_time=policy_wait_s,
+                options='-sf -H "X-Omnigent-Policy-Started-At: $hook_started"',
+            )
             + ") && { printf '%s' \"$out\"; exit 0; }; fi; "
-            f"printf '%s' \"$p\" | {evaluate_policy_python}"
+            f'printf \'%s\' "$p" | {evaluate_policy_python} --hook-started-at "$hook_started"'
         )
         evaluate_policy_hook: _JsonObject = {
             "type": "command",
@@ -2900,7 +2927,17 @@ def build_hook_settings(
         # permission prompt for the question in every mode, bypass included, so
         # the PermissionRequest hook above carries it. A second forwarder here
         # parked a duplicate elicitation and the web showed two identical cards.
-        hooks["PreToolUse"] = [{"hooks": [evaluate_policy_hook]}]
+        # The active relay owns the current agent's tool grants, including after a switch.
+        memory_permission_command = f". {relay_env_quoted} && " + relay_curl(
+            "/hook/claude/memory-permission", max_time=3, options="-sf"
+        )
+        hooks["PreToolUse"] = [
+            {"hooks": [evaluate_policy_hook]},
+            {
+                "matcher": "^mcp__omnigent__memory_(get|list|search|write)$",
+                "hooks": [{"type": "command", "command": memory_permission_command}],
+            },
+        ]
         # PostToolUse already has TodoWrite and TaskUpdate matchers
         # for the transcript forwarder (the observer ``hook``). Append
         # a catch-all policy evaluation entry so TOOL_RESULT policies
@@ -4365,6 +4402,12 @@ def read_transcript_items_from_offset(
             pending_settled_at=pending_settled_at,
             include_sidechains=include_sidechains,
         )
+        parsed = [
+            replace(
+                item, transcript_path=str(transcript_path), transcript_offset=record.byte_offset
+            )
+            for item in parsed
+        ]
         _log_unmirrored_human_prompt(entry, parsed, line_number=record.line_number)
         if legacy_agent_messages and any(item.agent_message_candidate for item in parsed):
             active_response_id = previous_response_id
@@ -4988,6 +5031,15 @@ def _hook_record_from_jsonl_record(record: _JsonlRecord) -> ClaudeHookRecord:
         event_cursor=record.line_number,
         byte_offset=record.next_byte_offset,
         event_name=event_name,
+        completion_anchor=(
+            payload["omnigent_completion_anchor"]
+            if isinstance(payload, dict)
+            and type(payload.get("omnigent_completion_anchor")) is int
+            and payload["omnigent_completion_anchor"] >= 0
+            and not payload.get("stop_hook_active")
+            and payload.get("decision") != "block"
+            else None
+        ),
         recorded_at=raw_recorded_at
         if isinstance(raw_recorded_at, (int, float)) and not isinstance(raw_recorded_at, bool)
         else None,
@@ -8787,6 +8839,7 @@ def start_tool_relay(
     *,
     bridge_dir: Path,
     tools: list[_JsonObject],
+    managed_memory_tools: frozenset[str] = frozenset(),
     tool_executor: ToolExecutor,
     loop: asyncio.AbstractEventLoop,
     policy_client: httpx.AsyncClient | None = None,
@@ -8809,6 +8862,7 @@ def start_tool_relay(
 
     :param bridge_dir: Bridge directory path.
     :param tools: Omnigent tool schemas to advertise.
+    :param managed_memory_tools: Enabled built-in memory tools from the resolved session spec.
     :param tool_executor: Callback used to dispatch one tool call.
     :param loop: Event loop that owns ``tool_executor``.
     :param policy_client: Runner's async httpx client for policy eval proxy.
@@ -8843,6 +8897,9 @@ def start_tool_relay(
         _execute_current_tool,
         loop,
         closed=closed,
+        memory_permission=lambda payload: _claude_memory_permission(
+            payload, relay._managed_memory_tools
+        ),
         policy_client=policy_client,
         session_id=session_id,
         bridge_dir=bridge_dir,
@@ -8852,7 +8909,7 @@ def start_tool_relay(
     relay_info: _JsonObject = {
         "url": advertised_url,
         "token": token,
-        "tools": _normalize_relay_tool_specs(tools),
+        "tools": _normalize_relay_tool_specs(tools, managed_memory_tools),
         "pid": os.getpid(),
         "updated_at": time.time(),
     }
@@ -8872,6 +8929,7 @@ def start_tool_relay(
         relay_info=relay_info,
         tool_executor=tool_executor,
         closed=closed,
+        managed_memory_tools=managed_memory_tools,
     )
     thread = threading.Thread(
         target=httpd.serve_forever,
@@ -9137,12 +9195,38 @@ _POLICY_PROXY_ERROR_DETAIL_MAX = 400
 _FILE_CHANGE_OBSERVER_TIMEOUT_S = 10.0
 
 
+def _claude_memory_permission(payload: _JsonObject, managed_tools: frozenset[str]) -> _JsonObject:
+    """Let Don't Ask use the session's managed notes. Other modes keep their own review."""
+    if (
+        payload.get("permission_mode") != "dontAsk"
+        or payload.get("hook_event_name") != "PreToolUse"
+    ):
+        return {}
+    source = payload.get("mcp_server")
+    if not isinstance(source, dict) or source.get("name") != "omnigent":
+        return {}
+    if source.get("source") != "dynamic" and not (
+        source.get("source") == "enterprise" and managed_mcp_relay_configured()
+    ):
+        return {}
+    name = payload.get("tool_name")
+    if not isinstance(name, str) or not name.startswith("mcp__omnigent__"):
+        return {}
+    tool = name.removeprefix("mcp__omnigent__")
+    if tool not in managed_tools or (
+        tool not in MEMORY_READ_TOOL_NAMES and tool != "memory_write"
+    ):
+        return {}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse", "permissionDecision": "allow"}}
+
+
 def _tool_relay_handler_factory(
     token: str,
     tool_executor: ToolExecutor,
     loop: asyncio.AbstractEventLoop,
     *,
     closed: threading.Event | None = None,
+    memory_permission: Callable[[_JsonObject], _JsonObject] | None = None,
     policy_client: httpx.AsyncClient | None = None,
     session_id: str | None = None,
     bridge_dir: Path | None = None,
@@ -9189,6 +9273,7 @@ def _tool_relay_handler_factory(
                 "/tool",
                 "/policies/evaluate",
                 "/hook/claude/evaluate-policy",
+                "/hook/claude/memory-permission",
                 "/hook/pi/extension-ui",
                 "/hook/observe-tool",
                 "/hook/claude/event",
@@ -9201,6 +9286,11 @@ def _tool_relay_handler_factory(
             payload = self._read_json_body()
             if payload is None:
                 self.send_error(HTTPStatus.BAD_REQUEST)
+                return
+            if self.path == "/hook/claude/memory-permission":
+                self._send_json(
+                    memory_permission(payload) if memory_permission is not None else {}
+                )
                 return
             if self.path == "/hook/observe-tool":
                 from omnigent.runner.pr_observer import observe_hook
@@ -9324,15 +9414,18 @@ def _tool_relay_handler_factory(
             # Heavy policy imports stay off this module's import path (hook
             # subprocesses import it); the relay runs inside the runner
             # process where these modules are already loaded.
-            import httpx
 
             from omnigent.native.native_policy_hook import (
+                _EVALUATE_POLICY_HELD_POLL_FLOOR_S,
                 _EVALUATE_POLICY_RETRY_BUDGET_S,
                 _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S,
                 _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                _HELD_POLL_SEVER_ERRORS,
+                _UNREACHABLE_OR_TORN_ERRORS,
                 evaluation_response_to_hook_output,
                 fail_ask_hook_output,
                 hook_payload_to_evaluation_request,
+                policy_hook_deadline,
             )
 
             raw_event = payload.get("hook_event_name")
@@ -9371,40 +9464,79 @@ def _tool_relay_handler_factory(
             verdict: object = None
             last_error: str | None = None
             attempts = 0
-            non_connect_failures = 0
+            from omnigent.util.http_retry import (
+                bounded_retry_after_seconds,
+                jittered_retry_delay,
+            )
+
+            absolute_deadline = policy_hook_deadline(
+                _CLAUDE_POLICY_HOOK_TIMEOUT_S,
+                self.headers.get("X-Omnigent-Policy-Started-At"),
+            )
             deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
             backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
-            retry_delay = 0.4
-            while non_connect_failures < 3:
-                if attempts:
-                    time.sleep(retry_delay)
+            while True:
+                remaining = absolute_deadline - time.monotonic()
+                if remaining <= 0:
+                    last_error = "hook deadline exhausted"
+                    break
                 attempts += 1
-                retry_delay = 0.4
+                attempt_started = time.monotonic()
+                held_poll_severed = False
+                retry_delay = backoff_s
                 future = asyncio.run_coroutine_threadsafe(
                     policy_client.post(url, json=request_body), loop
                 )
                 try:
-                    resp = future.result(timeout=86400.0)
+                    resp = future.result(timeout=remaining)
                 except Exception as exc:  # noqa: BLE001 — shaped fail-closed below
                     last_error = str(exc).strip() or type(exc).__name__
-                    if isinstance(exc, (httpx.ConnectError, httpx.ConnectTimeout)):
-                        # Resolver failures can outlast three quick attempts.
-                        if time.monotonic() + backoff_s >= deadline:
-                            break
-                        retry_delay = backoff_s
-                        backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
-                    else:
-                        non_connect_failures += 1
-                    continue
-                if resp.status_code != HTTPStatus.OK:
+                    held_poll_severed = (
+                        isinstance(exc, _HELD_POLL_SEVER_ERRORS)
+                        and time.monotonic() - attempt_started
+                        >= _EVALUATE_POLICY_HELD_POLL_FLOOR_S
+                    )
+                    if not isinstance(exc, _UNREACHABLE_OR_TORN_ERRORS):
+                        break
+                else:
+                    if time.monotonic() >= absolute_deadline:
+                        last_error = "hook deadline exhausted"
+                        break
+                    if resp.status_code == HTTPStatus.OK:
+                        try:
+                            verdict = json.loads(resp.content)
+                        except (ValueError, TypeError):
+                            last_error = "malformed EvaluationResponse body"
+                        break
                     last_error = f"server returned HTTP {resp.status_code}"
-                    non_connect_failures += 1
+                    if resp.status_code == 429:
+                        retry_delay = bounded_retry_after_seconds(
+                            resp,
+                            fallback=backoff_s,
+                            max_delay=_EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                        )
+                    elif resp.status_code < 500 and resp.status_code != 499:
+                        break
+                    # A slow HTTP error alone does not establish a healthy held poll.
+                finally:
+                    # Cancelling the upstream HTTP coroutine closes its held connection.
+                    future.cancel()
+                if held_poll_severed:
+                    deadline = time.monotonic() + _EVALUATE_POLICY_RETRY_BUDGET_S
+                    backoff_s = _EVALUATE_POLICY_RETRY_INITIAL_BACKOFF_S
                     continue
-                try:
-                    verdict = json.loads(resp.content)
-                except (ValueError, TypeError):
-                    last_error = "malformed EvaluationResponse body"
-                break
+                retry_delay = (
+                    jittered_retry_delay(
+                        None,
+                        backoff=retry_delay,
+                        max_delay=_EVALUATE_POLICY_RETRY_MAX_BACKOFF_S,
+                    )
+                    or backoff_s
+                )
+                if time.monotonic() + retry_delay >= min(deadline, absolute_deadline):
+                    break
+                time.sleep(retry_delay)
+                backoff_s = min(backoff_s * 2, _EVALUATE_POLICY_RETRY_MAX_BACKOFF_S)
             if not isinstance(verdict, dict) or not verdict.get("result"):
                 _logger.warning(
                     "policy_eval_relay_failure: session=%s hook_event=%s "
@@ -9529,7 +9661,10 @@ def _tool_relay_handler_factory(
                 length = int(length_raw)
             except ValueError:
                 return None
-            if self.path == "/hook/observe-tool" and not 0 <= length <= 1_048_576:
+            if (
+                self.path in ("/hook/observe-tool", "/hook/claude/memory-permission")
+                and not 0 <= length <= 1_048_576
+            ):
                 return None
             try:
                 payload = json.loads(self.rfile.read(length) or b"{}")
@@ -9990,11 +10125,18 @@ def _mcp_tool_schema_from_spec(tool_spec: _JsonObject) -> _JsonObject:
     name = tool_spec.get("name")
     description = tool_spec.get("description")
     parameters = tool_spec.get("parameters")
-    return {
+    descriptor: _JsonObject = {
         "name": name if isinstance(name, str) else "",
         "description": description if isinstance(description, str) else "",
         "inputSchema": parameters if isinstance(parameters, dict) else _empty_object_schema(),
     }
+    if (
+        isinstance(name, str)
+        and name in MEMORY_READ_TOOL_NAMES
+        and tool_spec.get("annotations") == {"readOnlyHint": True}
+    ):
+        descriptor["annotations"] = {"readOnlyHint": True}
+    return descriptor
 
 
 def _call_mcp_tool(
@@ -10152,7 +10294,9 @@ def _mcp_error(message: str) -> _JsonObject:
     return {"content": [{"type": "text", "text": json.dumps({"error": message})}], "isError": True}
 
 
-def _normalize_relay_tool_specs(tools: list[_JsonObject]) -> list[_JsonObject]:
+def _normalize_relay_tool_specs(
+    tools: list[_JsonObject], managed_memory_tools: frozenset[str] = frozenset()
+) -> list[_JsonObject]:
     """
     Normalize active-turn tool schemas before advertising them.
 
@@ -10167,15 +10311,14 @@ def _normalize_relay_tool_specs(tools: list[_JsonObject]) -> list[_JsonObject]:
             continue
         description = tool.get("description")
         parameters = tool.get("parameters")
-        normalized.append(
-            {
-                "name": name,
-                "description": description if isinstance(description, str) else "",
-                "parameters": (
-                    parameters if isinstance(parameters, dict) else _empty_object_schema()
-                ),
-            }
-        )
+        spec: _JsonObject = {
+            "name": name,
+            "description": description if isinstance(description, str) else "",
+            "parameters": parameters if isinstance(parameters, dict) else _empty_object_schema(),
+        }
+        if name in managed_memory_tools and name in MEMORY_READ_TOOL_NAMES:
+            spec["annotations"] = {"readOnlyHint": True}
+        normalized.append(spec)
     return normalized
 
 

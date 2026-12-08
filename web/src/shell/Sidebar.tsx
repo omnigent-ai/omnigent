@@ -39,6 +39,7 @@ import { useInertRef } from "@/hooks/useInertRef";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useMenuGuardedTooltip } from "@/hooks/useMenuGuardedTooltip";
 import { useSidebarDisplayPagination } from "@/hooks/useSidebarDisplayPagination";
+import { useStableArray } from "@/hooks/useStableArray";
 import { useSidebarWorkingIds } from "@/hooks/useSidebarWorkingIds";
 import { useSidebarData, useSidebarView, type SidebarListQuery } from "@/hooks/useSidebarData";
 import { useArchivedSessions } from "@/hooks/useScopeCache";
@@ -558,20 +559,6 @@ function useStableCallback<A extends unknown[], R>(fn: (...args: A) => R): (...a
   const ref = useRef(fn);
   ref.current = fn;
   return useCallback((...args: A) => ref.current(...args), []);
-}
-
-// Keep the previous array while a recompute holds the same elements, so a
-// context value derived from it doesn't change on unrelated row updates.
-function useStableArray<T>(next: T[]): T[] {
-  const ref = useRef(next);
-  const previous = ref.current;
-  if (
-    previous !== next &&
-    (previous.length !== next.length || next.some((item, index) => item !== previous[index]))
-  ) {
-    ref.current = next;
-  }
-  return ref.current;
 }
 
 function SidebarRowDataProvider({

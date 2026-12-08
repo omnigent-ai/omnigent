@@ -556,6 +556,9 @@ export function SpaceFrame({
             ...(request.schedule ? { schedule: request.schedule } : {}),
           });
           return true;
+        case "openUrl":
+          window.open(request.url, "_blank", "noopener,noreferrer");
+          return true;
         case "openSession":
           if (request.display === "panel") {
             // The session opens with this space in its side panel, linked there first (the
@@ -1225,12 +1228,14 @@ export function SpaceFrame({
           <DialogFooter>
             <Button
               variant="outline"
+              className="mobile-touch-target"
               componentId="spaces.sessions_access.decline"
               onClick={() => settleSessionsAccess(false)}
             >
               Don’t allow
             </Button>
             <Button
+              className="mobile-touch-target"
               componentId="spaces.sessions_access.allow"
               onClick={() => settleSessionsAccess(true)}
             >

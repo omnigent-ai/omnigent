@@ -18,6 +18,7 @@ import { Spinner } from "@/components/ui/spinner";
 import {
   factoryKeys,
   markTicketSeen,
+  type TicketReadPages,
   type ProjectIdentity,
   type TicketEvent,
   type TicketLabel,
@@ -164,7 +165,7 @@ export function FactoryTicketActivity({
   const recordAdjustment = useCallback((scroller: HTMLElement) => {
     programmaticScroll.current = { scroller, top: scroller.scrollTop };
   }, []);
-  useMarkSeen(projectId, ticketId, entries.at(-1)?.position);
+  useMarkSeen(projectId, ticketId, entries.at(-1)?.position, viewerId);
   const keepPlace = useKeepPlaceWhenEarlierLoads(
     listRef,
     entries[0]?.position,
@@ -457,11 +458,16 @@ function ActivityPageLoader({
 }
 
 /** Mark only the rendered boundary read; a partial legacy page keeps the unread dot. */
-function useMarkSeen(projectId: string, ticketId: string, lastPosition: number | undefined) {
+function useMarkSeen(
+  projectId: string,
+  ticketId: string,
+  lastPosition: number | undefined,
+  viewerId: string | null,
+) {
   const queryClient = useQueryClient();
   useEffect(() => {
     if (lastPosition === undefined) return;
-    const laneKey = [...factoryKeys.board(projectId), "lane"];
+    const laneKey = [...factoryKeys.boardView(projectId, viewerId, {}), "lane"];
     markTicketSeen(projectId, ticketId, lastPosition)
       .then(async ({ seen_position }) => {
         // A stale lane response must not restore a marker the server acknowledged.
@@ -474,6 +480,25 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
           queryKey: laneKey,
           predicate: (query) => interruptedKeys.has(query.queryHash),
         });
+        queryClient.setQueriesData<TicketReadPages>(
+          { queryKey: factoryKeys.boardReadState(projectId, viewerId) },
+          (pages) =>
+            pages &&
+            Object.fromEntries(
+              Object.entries(pages).map(([cursor, rows]) => [
+                cursor,
+                rows.map((row) => {
+                  if (row.ticket_id !== ticketId) return row;
+                  const effectiveSeen = Math.max(row.seen_position ?? -1, seen_position);
+                  return {
+                    ...row,
+                    seen_position: effectiveSeen,
+                    unread: row.last_position > effectiveSeen,
+                  };
+                }),
+              ]),
+            ),
+        );
         queryClient.setQueriesData<InfiniteData<LanePage>>(
           { queryKey: laneKey },
           (data) =>
@@ -518,5 +543,5 @@ function useMarkSeen(projectId: string, ticketId: string, lastPosition: number |
       })
       // A read marker that doesn't stick leaves the dot; the ticket still reads fine.
       .catch(() => undefined);
-  }, [projectId, ticketId, lastPosition, queryClient]);
+  }, [projectId, ticketId, lastPosition, queryClient, viewerId]);
 }
