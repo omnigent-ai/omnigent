@@ -149,6 +149,7 @@ from omnigent.server.scheduled.schedule import (
     is_trigger_automation,
     joins_session_sandbox,
     manual_session_id,
+    original_trigger_key,
     strip_trigger_header,
     task_timezone,
     timer_origin,
@@ -298,9 +299,12 @@ class _FireResult(Enum):
 class _CannotLaunchScheduledFire(RuntimeError):
     """A fire cannot start because its target or launch settings are not usable."""
 
-    def __init__(self, message: str, *, error_code: str) -> None:
+    def __init__(
+        self, message: str, *, error_code: str, status: Literal["failed", "skipped"] = "failed"
+    ) -> None:
         super().__init__(message)
         self.error_code = error_code
+        self.status = status
 
 
 @dataclass
@@ -340,6 +344,8 @@ class FireDeps:
     # Who owns a single-user task's projects and open tabs: "local" behind an
     # auth provider, ``None`` on a server without one.
     single_user_owner: str | None = RESERVED_USER_LOCAL
+    # Embedders may retain immediate failure; the app supplies the configured grace.
+    host_reconnect_grace_s: float = 0.0
 
 
 @dataclass
@@ -590,6 +596,60 @@ def _task_event(task: ScheduledTask) -> SessionEventInput:
     )
 
 
+def build_on_missed(deps: FireDeps) -> Callable[[ScheduledTask, int], Awaitable[None]]:
+    """Report a gap in legacy timers once, without replaying agent work."""
+    from omnigent.server.scheduled.rrule import get_next_fire_time
+
+    async def on_missed(task: ScheduledTask, observed_at: int) -> None:
+        with workspace_scope(task.workspace_id):
+            store = deps.scheduled_task_store
+            current = await asyncio.to_thread(store.get, task.id)
+            if current is None or current.state != "active" or current.kind == "timer":
+                return
+            # Later firings must not move this observation's accounting watermark.
+            runs, _ = await asyncio.to_thread(
+                store.list_runs, task.id, limit=1, scheduled_through=observed_at
+            )
+            after = max(task.created_at, task.updated_at or 0, task.last_run_at or 0)
+            if runs:
+                latest = runs[0]
+                after = max(after, latest.scheduled_at, latest.fired_at or 0)
+                if latest.error_code == "schedule_missed":
+                    after = max(after, latest.finished_at or 0)
+            missed = get_next_fire_time(
+                task.rrule, datetime.fromtimestamp(after, UTC), task_timezone(task)
+            )
+            if missed is None or missed.timestamp() > observed_at:
+                return
+            scheduled_at = int(missed.timestamp())
+            run_id = uuid.uuid5(
+                uuid.NAMESPACE_URL,
+                f"scheduled-missed:{task.workspace_id}:{task.id}:{scheduled_at}",
+            ).hex
+            if await asyncio.to_thread(store.get_run, run_id) is not None:
+                return
+            try:
+                await asyncio.to_thread(
+                    store.create_run,
+                    run_id,
+                    task.id,
+                    "failed",
+                    scheduled_at,
+                    finished_at=observed_at,
+                    error=(
+                        f"Scheduled occurrences from {missed.isoformat()} through "
+                        f"{datetime.fromtimestamp(observed_at, UTC).isoformat()} were missed "
+                        "while the scheduler was unavailable. No catch-up run was launched."
+                    ),
+                    error_code="schedule_missed",
+                )
+            except IntegrityError:
+                if await asyncio.to_thread(store.get_run, run_id) is None:
+                    raise
+
+    return on_missed
+
+
 def build_on_fire(
     deps: FireDeps,
     *,
@@ -733,6 +793,7 @@ def build_run_now(
         returns ``True`` if a fire was started, ``False`` if it was skipped
         (row gone, or a fire for that task is already in flight).
     """
+    deps = replace(deps, host_reconnect_grace_s=0)
     fire_dispatch = _build_fire_dispatch(deps, launch_dispatch)
 
     async def run_now(
@@ -948,6 +1009,12 @@ async def _run_fire_for_task(
             )
             return
     if task.continues_session:
+        if not managed:
+            try:
+                await _await_host_reconnect(deps, task)
+            except _CannotLaunchScheduledFire as exc:
+                await recorder.finish(exc.status, error=str(exc), error_code=exc.error_code)
+                return
         await _continue_session(
             deps, task, fire_dispatch.reuse or _make_reuse_dispatch(deps), recorder
         )
@@ -989,7 +1056,7 @@ async def _run_fire_for_task(
         effective = await _resolve_effective_task(deps, task)
     except _CannotLaunchScheduledFire as exc:
         _logger.warning("scheduled fire: task %s cannot launch: %s", task.id, exc)
-        await recorder.finish("failed", error=str(exc), error_code=exc.error_code)
+        await recorder.finish(exc.status, error=str(exc), error_code=exc.error_code)
         return
 
     start_fire_stage("input_validation")
@@ -1054,6 +1121,8 @@ async def _run_fire_for_task(
     except _CannotLaunchScheduledFire as exc:
         _logger.warning("scheduled fire: task %s cannot launch: %s", task.id, exc)
         await recorder.finish("failed", error=str(exc), error_code=exc.error_code)
+        if exc.error_code == "workflow_missing":
+            await asyncio.to_thread(deps.scheduled_task_store.update, task.id, state="paused")
         return
     except Exception:
         _logger.exception("scheduled fire: failed to create session for task %s", task.id)
@@ -1219,6 +1288,11 @@ async def _task_workflow(deps: FireDeps, task: ScheduledTask) -> Workflow | None
     workflow_id = await asyncio.to_thread(task_workflow_id, task)
     if workflow_id is None:
         return None
+    return await _load_task_workflow(deps, task, workflow_id)
+
+
+async def _load_task_workflow(deps: FireDeps, task: ScheduledTask, workflow_id: str) -> Workflow:
+    """Authorize the saved workflow at the point its contents are needed."""
     if not workflows_enabled(deps.app_state):
         raise _CannotLaunchScheduledFire(
             "this automation runs a saved workflow, but workflows are disabled on this server",
@@ -1252,6 +1326,8 @@ async def _start_workflow_run(
     :raises _CannotLaunchScheduledFire: With ``workflow_plan_failed``, whose message
         leaves out the storage error, which can carry SQL; the server log keeps it.
     """
+    # Host reconnects and session preparation may outlive a workflow grant.
+    workflow = await _load_task_workflow(deps, task, workflow.id)
     try:
         await initialize_workflow_plan(
             deps.conversation_store, conv, workflow, user_id=task.user_id
@@ -1896,9 +1972,11 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
             )
         return replace(task, host_id=None, workspace=None)
 
-    host_id = task.host_id
+    host_id = await _await_host_reconnect(deps, task)
     if host_id is None:
-        host_id = await _resolve_owner_host(deps, task)
+        host_id = task.host_id
+        if host_id is None:
+            host_id = await _resolve_owner_host(deps, task)
     workspace = task.workspace
     if workspace is None:
         # Authorize a PINNED host's ownership BEFORE the home-dir stat below.
@@ -1921,12 +1999,95 @@ async def _resolve_effective_task(deps: FireDeps, task: ScheduledTask) -> Schedu
     return replace(task, host_id=host_id, workspace=workspace)
 
 
+def _online_owner_hosts(deps: FireDeps, task: ScheduledTask) -> list[str]:
+    """Snapshot eligible live candidates in activity order on this replica."""
+    registry = deps.host_registry
+    if registry is None:
+        return []
+    owner = task.user_id or RESERVED_USER_LOCAL
+    connections = ((host_id, registry.get(host_id)) for host_id in registry.online_host_ids())
+    eligible = (
+        (host_id, conn)
+        for host_id, conn in connections
+        if conn is not None
+        and (conn.owner == owner or (task.user_id is None and conn.owner is None))
+        and (task.user_id is None or conn.account_generation == task.account_generation)
+        and not conn.registered_with_managed_token
+    )
+    return [
+        host_id
+        for host_id, _ in sorted(
+            eligible, key=lambda candidate: candidate[1].last_frame_at, reverse=True
+        )
+    ]
+
+
+async def _await_host_reconnect(deps: FireDeps, task: ScheduledTask) -> str | None:
+    """Wait briefly for an eligible host and return its reusable selection."""
+    registry, store = deps.host_registry, deps.host_store
+    grace_s = deps.host_reconnect_grace_s
+    if registry is None or store is None or grace_s <= 0:
+        return None
+
+    async def available_host() -> str | None:
+        if task.host_id is not None:
+            return task.host_id if registry.get(task.host_id) is not None else None
+        try:
+            return await _resolve_owner_host(deps, task)
+        except _CannotLaunchScheduledFire as exc:
+            if exc.error_code != "no_online_host":
+                raise
+            return None
+
+    # Reuse unpinned selection's keyed authorization instead of reading it twice.
+    host_id = await available_host()
+    if host_id is not None:
+        return host_id
+    if task.host_id is not None:
+        await _authorize_pinned_host(deps, task, task.host_id)
+    _logger.info("scheduled fire: task %s waiting up to %.0fs for its host", task.id, grace_s)
+    before_wait = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
+    deadline = time.monotonic() + grace_s
+    while (remaining := deadline - time.monotonic()) > 0:
+        await asyncio.sleep(min(1.0, remaining))
+        host_id = await available_host()
+        if host_id is not None:
+            break
+    current = await asyncio.to_thread(deps.scheduled_task_store.get, task.id)
+    if current is None or before_wait is None or current.state == "deleted":
+        raise _CannotLaunchScheduledFire(
+            "The automation was deleted while waiting for its host.",
+            error_code="task_unavailable",
+            status="skipped",
+        )
+    # Scheduling cursors and accounting timestamps do not change launch settings.
+    current = replace(
+        current,
+        next_run_at=before_wait.next_run_at,
+        last_run_at=before_wait.last_run_at,
+        last_run_conversation_id=before_wait.last_run_conversation_id,
+        updated_at=before_wait.updated_at,
+    )
+    if current != before_wait:
+        raise _CannotLaunchScheduledFire(
+            "The automation changed while waiting for its host; this run was skipped.",
+            error_code="task_changed",
+            status="skipped",
+        )
+    if is_proactive_task(current):
+        skip = await asyncio.to_thread(fire_skip_reason, deps.app_state, deps.agent_store, current)
+        if skip is not None:
+            raise _CannotLaunchScheduledFire(
+                skip, error_code="proactive_agent_off", status="skipped"
+            )
+    return host_id
+
+
 async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
     """Pick the owner's most-recently-active online host for an unpinned task.
 
-    ``list_hosts`` returns the owner's hosts most-recently-active first and
-    includes offline ones, so the first that is live in the registry is the
-    natural default. First-online is the v1 tiebreak.
+    Discovery uses this replica's live connections. Each candidate is checked
+    once by its unique key, so refusals cannot restart an unbounded search.
 
     Server-managed sandbox hosts (``sandbox_provider`` set) are skipped: they
     are launch targets the server creates on demand, not machines a
@@ -1940,17 +2101,14 @@ async def _resolve_owner_host(deps: FireDeps, task: ScheduledTask) -> str:
             "connected host registry/store is not configured",
             error_code="host_registry_unavailable",
         )
-    owner = task.user_id or RESERVED_USER_LOCAL
-    hosts = await asyncio.to_thread(deps.host_store.list_hosts, owner)
-    for host in hosts:
-        # Skip stale-generation hosts (owner account rotated) and server-managed
-        # sandbox hosts (never silently reuse a warm interactive sandbox).
-        if task.user_id is not None and host.account_generation != task.account_generation:
+    for host_id in _online_owner_hosts(deps, task):
+        try:
+            await _authorize_pinned_host(deps, task, host_id)
+        except _CannotLaunchScheduledFire as exc:
+            _logger.debug("scheduled fire: task %s skips host %s: %s", task.id, host_id, exc)
             continue
-        if getattr(host, "sandbox_provider", None) is not None:
-            continue
-        if deps.host_registry.get(host.host_id) is not None:
-            return str(host.host_id)
+        if deps.host_registry.get(host_id) is not None:
+            return host_id
     raise _CannotLaunchScheduledFire(
         "no online host is available for the scheduled task owner",
         error_code="no_online_host",
@@ -3714,8 +3872,11 @@ class ClaimedRunExecutor:
                     self._fire_dispatch.reuse or _make_reuse_dispatch(self._deps),
                 )
                 return
+            deps = self._deps
+            if original_trigger_key(lease.run.trigger_key or "").startswith("manual:"):
+                deps = replace(deps, host_reconnect_grace_s=0)
             await _run_fire_for_task(
-                self._deps,
+                deps,
                 task,
                 self._fire_dispatch,
                 recorder,
