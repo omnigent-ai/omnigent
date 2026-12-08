@@ -61,6 +61,7 @@ from omnigent.harnesses.claude_native.bridge import (
     write_resume_cost_baseline,
 )
 from omnigent.harnesses.claude_native.diagnostics import ClaudeDebugLogFollower
+from omnigent.harnesses.claude_native.input_completion import ClaudeInputBoundaries
 from omnigent.harnesses.claude_native.message_display_hook import MESSAGE_DELTAS_FILE
 from omnigent.harnesses.claude_native.status import sync_raw_status_context
 from omnigent.inner.hook_scripts.subagent_router import AGENT_TOOL_NAMES
@@ -83,6 +84,7 @@ from omnigent.native.failure_telemetry import (
     native_failure_id,
     normalize_failure_context,
 )
+from omnigent.native.input_completion import armed, observe
 from omnigent.process_logging import harness_stderr_capture_enabled
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runtime.tool_output import cap_tool_output
@@ -967,6 +969,9 @@ class _ForwardDedupeState:
     recorded_token_usage: dict[str, int] | None = None
     observed_model: str | None = None
     posted_model: str | None = None
+    input_boundaries: ClaudeInputBoundaries = field(
+        default_factory=ClaudeInputBoundaries, compare=False, repr=False
+    )
     observed_title: str | None = None
     posted_title: str | None = None
     # Last DISPLAY cost (USD) POSTed as ``cumulative_cost_usd`` — the
@@ -5133,6 +5138,19 @@ async def _forward_available_status_events(
                     }
                 )
                 _logger.debug("Claude hook failure telemetry failed: %s", type(exc).__name__)
+        boundary = None
+        if (
+            armed(session_id)
+            and record.event_name == "Stop"
+            and record.completion_anchor is not None
+            and record.transcript_path == read_transcript_path(bridge_dir)
+        ):
+            boundary = await asyncio.to_thread(
+                dedupe.input_boundaries.candidate,
+                str(record.transcript_path),
+                record.completion_anchor,
+            )
+            observe(session_id, "claude_boundary", boundary)
         try:
             await post_external_session_status(
                 client,
@@ -5800,6 +5818,7 @@ async def _forward_available_items(
                 client,
                 session_id=session_id,
                 item=item,
+                input_boundaries=dedupe.input_boundaries,
             )
         except httpx.HTTPError as exc:
             decision = retry_tracker.record_failure(retry_key, exc, session_id=session_id)
@@ -6262,6 +6281,7 @@ async def _post_external_conversation_item(
     *,
     session_id: str,
     item: ClaudeTranscriptItem,
+    input_boundaries: ClaudeInputBoundaries | None = None,
 ) -> None:
     """
     Post one mirrored transcript item to the Sessions API.
@@ -6276,6 +6296,19 @@ async def _post_external_conversation_item(
 
     _log_transcript_failure(session_id, item)
     item_data = item.data
+    receipt = None
+    if (
+        armed(session_id)
+        and input_boundaries is not None
+        and item.transcript_path is not None
+        and item.transcript_offset is not None
+        and item.item_type == "message"
+        and item.data.get("role") == "user"
+    ):
+        receipt = await asyncio.to_thread(
+            input_boundaries.receipt, item.transcript_path, item.transcript_offset
+        )
+        observe(session_id, "claude_receipt", {**receipt, "source_id": item.source_id})
     # The server caps output after body validation; cap the mirror before upload
     # so a large tool result can reach that handler. The native transcript stays full.
     if item.item_type == "function_call_output" and isinstance(
@@ -6318,6 +6351,16 @@ async def _post_external_conversation_item(
             },
         )
         resp.raise_for_status()
+
+    if (
+        receipt is not None
+        and input_boundaries is not None
+        and item.transcript_path is not None
+        and item.transcript_offset is not None
+    ):
+        await asyncio.to_thread(
+            input_boundaries.acknowledge, item.transcript_path, item.transcript_offset
+        )
 
 
 async def _post_external_output_text_delta(

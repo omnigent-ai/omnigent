@@ -25,7 +25,7 @@ import re
 import shutil
 import subprocess
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Mapping
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -639,6 +639,15 @@ def git_session(built_spa: None, tmp_path: Path) -> Iterator[tuple[str, str]]:
     ``main`` has one commit, tagged ``v1.0``, and is ``origin``'s default branch;
     ``feature`` adds two more, the last with the longer file.
     """
+    with git_session_on_host(tmp_path) as session:
+        yield session
+
+
+@contextlib.contextmanager
+def git_session_on_host(
+    tmp_path: Path, host_env: Mapping[str, str | None] | None = None
+) -> Iterator[tuple[str, str]]:
+    """:func:`git_session`'s session, with ``host_env`` added to the host's environment."""
     repository = tmp_path / "repository"
     repository.mkdir()
     origin = tmp_path / "origin.git"
@@ -667,7 +676,7 @@ def git_session(built_spa: None, tmp_path: Path) -> Iterator[tuple[str, str]]:
         server_runner(tmp_path / "stack", server_env=server_env) as stack,
         httpx.Client(base_url=stack.base_url, timeout=60.0, trust_env=False) as client,
     ):
-        stack.start_host()
+        stack.start_host(env=host_env)
         agents = client.get("/v1/agents", params={"limit": 100})
         agents.raise_for_status()
         # An SDK agent needs no CLI on the host, and no turn runs here.

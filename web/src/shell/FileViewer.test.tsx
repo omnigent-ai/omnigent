@@ -2057,7 +2057,6 @@ describe("FileViewer Escape ownership", () => {
           ]}
           onSubmit={vi.fn()}
           onReject={onReject}
-          keyboardActive
         />
       </>,
     );
@@ -2073,7 +2072,7 @@ describe("FileViewer Escape ownership", () => {
   });
 
   it.each([true, false])(
-    "leaves Escape to a question typed into after the viewer (syncUrl=%s)",
+    "leaves Escape to a question typed into after the viewer without declining it (syncUrl=%s)",
     (syncUrl) => {
       useCommentsMock.mockReturnValue(makeCommentsQuery([]));
       const onClose = vi.fn();
@@ -2088,7 +2087,6 @@ describe("FileViewer Escape ownership", () => {
             ]}
             onSubmit={vi.fn()}
             onReject={onReject}
-            keyboardActive
           />
         </>,
       );
@@ -2096,7 +2094,7 @@ describe("FileViewer Escape ownership", () => {
       fireEvent.focusIn(custom);
       custom.focus();
       fireEvent.keyDown(custom, { key: "Escape" });
-      expect(onReject).toHaveBeenCalledOnce();
+      expect(onReject).not.toHaveBeenCalled();
       expect(onClose).not.toHaveBeenCalled();
     },
   );

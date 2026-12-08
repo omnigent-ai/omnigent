@@ -6,14 +6,16 @@ real host whose ``gh`` is the stand-in in ``_pull_request_page_gh.py``. A draft 
 marks it ready through the host, and the list's Link a PR button and ⌘K open the link picker,
 which links a pasted PR through the host. The list shows each PR's diff size and last update
 from the host's stats read, newest update first, and a merged PR in the theme's merged
-purple. A PR opened from the list shows full width, and the list shows beside it only once
-shown in that tab, which keeps it. A PR link in the chat opens a menu that shows the PR in a
-sidebar tab. A push while Changes is open keeps the previous push's changes, marked Outdated,
-until the new ones load, and its file filters stay across Overview and Back. With
-``pull_requests_v2`` off, the same host's session shows the classic page in the tabs sidebar,
-and a checkout with no remote says so there instead of pointing at sign-in. On a server with
-sidebar v2 and Pull Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes,
-and Automatic turns them off again.
+purple. A PR's Overview names its base branch, then its head (a fork's as ``owner:branch``),
+whose name it copies. A PR opened from the list shows full width, and the list shows beside it
+only once shown in that tab, which keeps it. A PR link in the chat opens a menu that shows the
+PR in a sidebar tab. A push while Changes is open keeps the previous push's changes, marked
+Outdated, until the new ones load, its file filters stay across Overview and Back, and a narrow
+rail gathers its toolbar's filters and view toggles into Diff options. With ``pull_requests_v2``
+off, the same host's session shows the classic page in the tabs sidebar, and a checkout with
+no remote says so there instead of pointing at sign-in. On a server with sidebar v2 and Pull
+Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes, and Automatic turns
+them off again.
 
 All pull requests in a PR tab opened from a chat link steps that same tab to the list.
 """
@@ -39,6 +41,7 @@ from tests._helpers.polling import poll_until
 from tests._helpers.server_runner import server_runner
 from tests.e2e_ui._quick_pick_palette import run_palette_command
 from tests.e2e_ui.conftest import _BUILD_OUTPUT, open_right_rail
+from tests.e2e_ui.files._files_page import set_rail_width
 from tests.e2e_ui.github._gh_shim import gh_calls
 from tests.e2e_ui.github._pull_request_page_gh import (
     HEAD,
@@ -108,6 +111,8 @@ def _pull_request_stack(
     other_logins: list[str] | None = None,
     revisions: dict[str, dict[str, object]] = _REVISIONS,
     remote: bool = True,
+    head_owner: str | None = None,
+    head_ref: str | None = None,
 ) -> Iterator[PullRequestSession]:
     """A session on a real host, in a checkout of the PR's branch.
 
@@ -121,6 +126,8 @@ def _pull_request_stack(
     :param other_logins: More github.com accounts gh is signed in to, not active.
     :param revisions: The PR's files and patch, by head.
     :param remote: Whether the checkout has its ``origin`` remote on github.com.
+    :param head_owner: The owner of the fork the PR's head branch is in.
+    :param head_ref: The head branch's name as GitHub reports it.
     """
     workspace = tmp_path / "workspace"
     for args in (
@@ -154,6 +161,8 @@ def _pull_request_stack(
         merged=merged,
         stats=stats,
         other_logins=other_logins,
+        head_owner=head_owner,
+        head_ref=head_ref,
     )
     write_fake_gh(binary, {**config, "revisions": revisions})
     server_env = {
@@ -423,6 +432,45 @@ def test_a_merged_pull_request_shows_in_the_themes_merged_purple(
         _assert_no_gh_call_failed(session.gh_binary)
 
 
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_the_overview_names_base_then_head_and_copies_the_head_branch(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """A fork's long head branch reads after its base; Copy branch name copies the branch alone."""
+    page.emulate_media(color_scheme=color_scheme)
+    branch = "teach-the-parser-to-strip-input-before-it-splits-each-line-into-words"
+    with _pull_request_stack(tmp_path, head_owner="alice", head_ref=branch) as session:
+        page.context.grant_permissions(
+            ["clipboard-read", "clipboard-write"], origin=session.base_url
+        )
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        branches = sidebar.get_by_role("group", name=f"Merges alice:{branch} into main")
+        expect(branches.filter(visible=True)).to_have_count(1, timeout=60_000)
+        branches = branches.filter(visible=True)
+        line = branches.locator("xpath=..")
+        # The default rail is narrow: the long head truncates inside the line rather than widen it.
+        assert line.evaluate("el => el.scrollWidth <= el.clientWidth")
+        expect(branches.get_by_text(f"alice:{branch}", exact=True)).to_have_attribute(
+            "title", f"alice:{branch}"
+        )
+
+        branches.get_by_role("button", name="Copy branch name").click()
+        expect(page.get_by_text("Copied the branch name")).to_be_visible()
+        assert page.evaluate("navigator.clipboard.readText()") == branch
+
+        # With room, the branches and the change's size share one line.
+        sidebar.get_by_role("button", name="Full screen").click()
+        size = line.get_by_text(re.compile(r"^\+\d+$"))
+        expect(size).to_be_visible()
+        branches_box, size_box = branches.bounding_box(), size.bounding_box()
+        assert branches_box is not None and size_box is not None
+        middle = branches_box["y"] + branches_box["height"] / 2
+        assert abs(middle - (size_box["y"] + size_box["height"] / 2)) < 4
+        expect(line).not_to_contain_text("files")
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
 def _open_listed_pull_request(
     sidebar: Locator, number: int, list_root: Locator | None = None
 ) -> None:
@@ -577,6 +625,54 @@ def test_a_chat_pull_request_link_shows_its_hover_card(
     expect(card).to_be_visible(timeout=30_000)
     expect(card.get_by_test_id("pull-request-reference-card-title")).to_have_text(_TITLE)
     expect(card.get_by_test_id("pull-request-reference-card-state")).to_have_text("Open")
+    # A click on the link opens the sidebar, so the card offers the PR's other place.
+    expect(card.get_by_test_id("pull-request-reference-open-on-provider")).to_have_text(
+        "Open on GitHub"
+    )
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_a_plain_click_on_a_chat_pull_request_link_shows_it_in_the_sidebar(
+    page: Page, pull_request_session: PullRequestSession
+) -> None:
+    """A plain click on the agent's PR link shows the PR in a sidebar tab, not on GitHub.
+
+    Choosing GitHub in Settings › General › Open pull requests in makes the same click open
+    GitHub, and the hover card then offers the sidebar instead.
+    """
+    session = pull_request_session
+    link = _open_chat_pull_request_link(page, session)
+    expect(link).to_have_attribute("data-pull-request-state", "open", timeout=30_000)
+    pages_before = len(page.context.pages)
+    link.click()
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.locator(".pr-page-header[data-sections]")).to_be_visible(timeout=60_000)
+    expect(sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")).to_be_visible(
+        timeout=60_000
+    )
+    assert len(page.context.pages) == pages_before
+
+    page.goto(f"{session.base_url}/settings/general#pull-request-open-destination")
+    select = page.get_by_test_id("pull-request-open-destination-select")
+    expect(select).to_have_text("Automatic (Omnigent)", timeout=30_000)
+    select.click()
+    page.get_by_test_id("pull-request-open-destination-github").click()
+    expect(select).to_have_text("GitHub")
+
+    page.goto(f"{session.base_url}/c/{session.session_id}")
+    link = page.get_by_role("link", name="the fix")
+    expect(link).to_have_attribute("data-pull-request-state", "open", timeout=60_000)
+    page.context.route(
+        _PR_URL,
+        lambda route: route.fulfill(content_type="text/html", body=f"<title>{_TITLE}</title>"),
+    )
+    with page.context.expect_page(timeout=30_000) as opened:
+        link.click()
+    expect(opened.value).to_have_url(_PR_URL)
+    expect(opened.value).to_have_title(_TITLE)
+    opened.value.close()
+    link.hover()
+    card = page.get_by_test_id("pull-request-reference-card")
     card.get_by_test_id("pull-request-reference-open-in-sidebar").click()
     sidebar = page.get_by_role("complementary", name="Workspace")
     expect(sidebar.get_by_role("link", name=f"Open {_REPO} #{_NUMBER} on GitHub")).to_be_visible(
@@ -698,6 +794,51 @@ def test_changes_keeps_the_previous_push_until_the_new_one_loads(
     expect(sidebar.get_by_text("Outdated", exact=True)).to_have_count(0)
     expect(sidebar.get_by_text("Updating to the latest push…")).to_have_count(0)
     page.screenshot(path=str(tmp_path / "changes-latest-push.png"), animations="disabled")
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
+def test_a_narrow_changes_toolbar_gathers_its_filters_and_views_into_diff_options(
+    page: Page, pull_request_session: PullRequestSession, tmp_path: Path
+) -> None:
+    """In a narrow rail, Changes' toolbar keeps the counts, find and the tree, and its
+    filters and view toggles move into Diff options."""
+    session = pull_request_session
+    sidebar = _open_pull_request_list(page, session)
+    row = _row_in_group(sidebar, "Open")
+    expect(row).to_be_visible(timeout=60_000)
+    row.get_by_text(_TITLE, exact=True).click()
+    set_rail_width(page, sidebar, 360)
+    sections = sidebar.get_by_role("combobox", name=re.compile("section", re.IGNORECASE))
+    changes_tab = sidebar.get_by_role("tab", name=re.compile(r"^Changes"))
+    # The header shows its tabs, or at this width folds them into a picker, once the PR loads.
+    expect(changes_tab.or_(sections)).to_be_visible(timeout=60_000)
+    if changes_tab.is_visible():
+        changes_tab.click()
+    else:
+        sections.click()
+        page.get_by_role("option", name=re.compile(r"^Changes")).click()
+    toolbar = sidebar.get_by_role("toolbar", name="Diff review")
+    expect(toolbar.get_by_test_id("diff-review-viewed-progress")).to_have_text(
+        "0 / 1 viewed", timeout=60_000
+    )
+    toolbar.screenshot(path=str(tmp_path / "pull-request-toolbar-360.png"), animations="disabled")
+    for gathered in ("Filter changed files", "Hide whitespace changes", "More view options"):
+        expect(toolbar.get_by_role("button", name=gathered)).to_have_count(0)
+    expect(toolbar.get_by_role("button", name="Find in changes")).to_be_visible()
+
+    options = toolbar.get_by_role("button", name="Diff options")
+    options.click()
+    menu = page.get_by_role("menu", name="Diff options")
+    skip_tests = menu.get_by_role("menuitemradio", name="Skip test files")
+    skip_tests.click()
+    # The menu stays open to show the choice, as the filter menu does on a wide review.
+    expect(skip_tests).to_have_attribute("aria-checked", "true")
+    expect(menu).to_be_visible()
+    page.screenshot(path=str(tmp_path / "pull-request-diff-options.png"), animations="disabled")
+    page.keyboard.press("Escape")
+    expect(menu).to_have_count(0)
+    # The filter shows on the button that now holds it.
+    expect(options).to_have_attribute("data-state", "on")
     _assert_no_gh_call_failed(session.gh_binary)
 
 
@@ -965,4 +1106,4 @@ def test_an_empty_list_links_a_pasted_pr_in_place(
 @pytest.fixture(autouse=True)
 def _no_live_github(page: Page) -> None:
     """Nothing in these journeys may reach github.com from the browser."""
-    page.route(re.compile(r"^https://(api\.)?github\.com/"), lambda route: route.abort())
+    page.context.route(re.compile(r"^https://(api\.)?github\.com/"), lambda route: route.abort())

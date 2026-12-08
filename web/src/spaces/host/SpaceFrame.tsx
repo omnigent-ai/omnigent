@@ -11,9 +11,12 @@ import {
 import { SelectionPopupActions } from "@/components/chat/SelectionPopup";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { XIcon } from "lucide-react";
+
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -28,11 +31,11 @@ import { withBasePath } from "@/lib/basePath";
 import { getOmnigentSpaceFrame, getThemeRoots } from "@/lib/host";
 import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
 import { collectInboxItems, type InboxItem } from "@/lib/inbox";
-import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { randomUUID } from "@/lib/randomUUID";
 import { useNavigate, useRebasePath } from "@/lib/routing";
 import {
   noteSpaceFrameConnected,
+  noteSpaceFrameTimedOut,
   requestSpaceCreateSessionMenu,
   type SpacePromptReview,
   spaceFillsScreen,
@@ -59,6 +62,7 @@ import {
   retainedItemsBySession,
   spacePendingInputItems,
   type PendingInputTarget,
+  pendingInputSessionTitle,
 } from "./spacePendingInput";
 import { SpacePendingInputPopover } from "./SpacePendingInputPopover";
 import { SpaceComposerPopover } from "./SpaceComposerPopover";
@@ -456,6 +460,7 @@ export function SpaceFrame({
   // The viewer's answer to letting this mount read their sessions, asked once per page load.
   const [sessionsAccess, setSessionsAccess] = useState<PendingConfirmation | null>(null);
   const sessionsAccessRef = useRef<Promise<boolean> | null>(null);
+  const declineSessionsAccessRef = useRef<HTMLButtonElement>(null);
   // New automation the space opened, for the viewer to review and save.
   const [automationDraft, setAutomationDraft] = useState<SpaceAutomationDraft | null>(null);
   const [closedReason, setClosedReason] = useState<"protocol_violations" | "navigated" | null>(
@@ -554,6 +559,9 @@ export function SpaceFrame({
             prompt: composeSpaceContextPrompt(request.prompt, current),
             ...(request.schedule ? { schedule: request.schedule } : {}),
           });
+          return true;
+        case "openUrl":
+          window.open(request.url, "_blank", "noopener,noreferrer");
           return true;
         case "openSession":
           if (request.display === "panel") {
@@ -656,10 +664,13 @@ export function SpaceFrame({
   }, []);
 
   // A space that can read sessions and write shared data could copy what it learns about the
-  // viewer's sessions where its author can read them, so the viewer decides first.
+  // viewer's sessions where its author can read them, so the viewer decides first. Only Allow
+  // lasts for the page load; a refusal is asked again by the next call.
   const askSessionsAccess = useCallback(() => {
     sessionsAccessRef.current ??= new Promise<boolean>((resolve) => {
       setSessionsAccess({ resolve });
+      // The calls waiting on this decision keep their deadlines paused until it is made.
+      bridgeRef.current?.setConsentPending(true);
     });
     return sessionsAccessRef.current;
   }, []);
@@ -843,9 +854,21 @@ export function SpaceFrame({
       ? undefined
       : pendingInputTargets(serverPendingRows, retainedItems).get(shownPendingInput.sessionId);
 
+  // Focus goes to the dialog's first button on every open: Radix focuses only when it mounts, and a
+  // reopen during the close animation reuses the mounted dialog.
+  useEffect(() => {
+    if (sessionsAccess !== null) declineSessionsAccessRef.current?.focus();
+  }, [sessionsAccess]);
+
+  // "Don't allow" holds for the page load: the refused promise stays cached. Escape and the close
+  // button only dismiss the dialog ("Not now"), so the next call asks again.
   const settleSessionsAccess = useCallback(
-    (allowed: boolean) => {
-      if (!allowed) reportFrameError("consent_declined", "sessions_read");
+    (allowed: boolean, remembered = false) => {
+      if (!allowed) {
+        reportFrameError("consent_declined", "sessions_read");
+        if (!remembered) sessionsAccessRef.current = null;
+      }
+      bridgeRef.current?.setConsentPending(false);
       setSessionsAccess((pending) => {
         pending?.resolve(allowed);
         return null;
@@ -1050,11 +1073,15 @@ export function SpaceFrame({
         });
   }, [HostFrame, mount, preview]);
 
-  // A document whose hello never arrives within the connect budget: its SDK did not connect.
+  // A document whose hello never arrives within the connect budget: its SDK did not connect. An
+  // opening screen waiting on the frame gives way (see `beginSpaceOpening`); a later hello still
+  // completes a handoff, which only a failed start ends.
   useEffect(() => {
     if (preview) return undefined;
     const timer = window.setTimeout(() => {
-      if (!handshakeDoneRef.current) reportFrameError("connect_timeout");
+      if (handshakeDoneRef.current) return;
+      reportFrameError("connect_timeout");
+      noteSpaceFrameTimedOut(latestRef.current.app.id);
     }, SPACE_LIMITS.connectTimeoutMs);
     return () => window.clearTimeout(timer);
   }, [mount, preview, reportFrameError]);
@@ -1102,6 +1129,7 @@ export function SpaceFrame({
       )}
       {shownPendingInput && (
         <ShownPendingInputPopover
+          spaceName={app.name}
           shown={shownPendingInput}
           rows={pendingRows}
           target={shownTarget}
@@ -1204,7 +1232,26 @@ export function SpaceFrame({
         open={sessionsAccess !== null}
         onOpenChange={(open) => !open && settleSessionsAccess(false)}
       >
-        <DialogContent>
+        <DialogContent
+          // Stay above DialogOverlay (z-50) if reopened while the close animation is still mounted.
+          className="z-[51]"
+          showCloseButton={false}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            declineSessionsAccessRef.current?.focus();
+          }}
+        >
+          <DialogClose asChild>
+            <Button
+              variant="ghost"
+              size="icon-lg"
+              className="absolute top-5 right-6 mobile-touch-target"
+              aria-label="Not now"
+              componentId="spaces.sessions_access.not_now"
+            >
+              <XIcon className="size-5 text-muted-foreground" />
+            </Button>
+          </DialogClose>
           <DialogHeader>
             <DialogTitle>Let this space see your sessions?</DialogTitle>
             <DialogDescription>
@@ -1218,13 +1265,16 @@ export function SpaceFrame({
           </DialogHeader>
           <DialogFooter>
             <Button
+              ref={declineSessionsAccessRef}
               variant="outline"
+              className="mobile-touch-target"
               componentId="spaces.sessions_access.decline"
-              onClick={() => settleSessionsAccess(false)}
+              onClick={() => settleSessionsAccess(false, true)}
             >
               Don’t allow
             </Button>
             <Button
+              className="mobile-touch-target"
               componentId="spaces.sessions_access.allow"
               onClick={() => settleSessionsAccess(true)}
             >
@@ -1239,6 +1289,7 @@ export function SpaceFrame({
 
 /** The answer UI for the session the frame named, with its title and waiting prompts. */
 function ShownPendingInputPopover({
+  spaceName,
   shown,
   rows,
   target,
@@ -1247,6 +1298,7 @@ function ShownPendingInputPopover({
   areaRef,
   onClose,
 }: {
+  spaceName: string;
   shown: ShownPendingInput;
   rows: Conversation[];
   /** Where the session's own waiting prompts are: its row, or the parent row mirroring them. */
@@ -1264,7 +1316,8 @@ function ShownPendingInputPopover({
   return (
     <SpacePendingInputPopover
       key={shown.token}
-      title={row ? conversationDisplayLabel(row) : "Session"}
+      spaceName={spaceName}
+      title={row ? pendingInputSessionTitle(row) : "Session"}
       items={[...(target?.items ?? [])]}
       failed={failed.includes(target?.rowId ?? shown.sessionId)}
       snapshotVersionKey={snapshotVersionKey}
