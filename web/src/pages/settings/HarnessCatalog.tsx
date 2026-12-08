@@ -19,7 +19,9 @@ import {
   INVENTORY_COUNT_SEPARATOR,
   INVENTORY_KIND_LABELS,
   type InventoryPageHarnessId,
+  type PluginPageHarnessId,
   type McpServerListEntry,
+  hasPluginPage,
   isSkillPageHarness,
   MCP_SERVER_LIST_ENTRIES,
   SKILL_PAGE_FAMILIES,
@@ -228,7 +230,7 @@ export function HarnessCatalog({
         }}
       />
     );
-  if (open && entries.plugin)
+  if (open && entries.plugin && hasPluginPage(entries.harness))
     return (
       <PluginPage
         host={host}
@@ -243,6 +245,7 @@ export function HarnessCatalog({
       />
     );
 
+  const tabKinds = hasPluginPage(entries.harness) ? KINDS : KINDS.filter((k) => k.id !== "plugins");
   const ownList = (kind: CatalogKind, count: number, list: ReactNode) => {
     const noun = KINDS.find((k) => k.id === kind)?.noun;
     if (loading) return <Notice>Loading {noun}…</Notice>;
@@ -277,18 +280,16 @@ export function HarnessCatalog({
           className="w-full justify-start border-b border-border px-0"
           {...settingsControlProps(HARNESS_DETAIL_ENTRIES.entry(entries.harness), "tab")}
         >
-          {KINDS.map((k) =>
-            k.id === "plugins" && !entries.plugin ? null : (
-              <TabsTrigger
-                key={k.id}
-                value={k.id}
-                className="flex-none"
-                data-testid={`harness-tab-${k.id}`}
-              >
-                {loading ? k.label : `${k.label}${INVENTORY_COUNT_SEPARATOR}${own[k.id].length}`}
-              </TabsTrigger>
-            ),
-          )}
+          {tabKinds.map((k) => (
+            <TabsTrigger
+              key={k.id}
+              value={k.id}
+              className="flex-none"
+              data-testid={`harness-tab-${k.id}`}
+            >
+              {loading ? k.label : `${k.label}${INVENTORY_COUNT_SEPARATOR}${own[k.id].length}`}
+            </TabsTrigger>
+          ))}
           <TabsTrigger value="settings" className="flex-none" data-testid="harness-tab-settings">
             Settings
           </TabsTrigger>
@@ -325,7 +326,7 @@ export function HarnessCatalog({
             </SettingsDataRegion>,
           )}
         </TabsContent>
-        {entries.plugin && (
+        {hasPluginPage(entries.harness) && (
           <TabsContent value="plugins">
             {ownList(
               "plugins",
@@ -462,7 +463,7 @@ function PluginPage({
 }: {
   host: Host;
   entry: HarnessPluginEntry;
-  harness: InventoryPageHarnessId;
+  harness: PluginPageHarnessId;
   plugin: InventoryPlugin;
   mcps: InventoryMcpServer[];
   onBack: () => void;

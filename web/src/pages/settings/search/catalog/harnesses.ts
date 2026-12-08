@@ -283,9 +283,11 @@ export function isInventoryPageHarness(harness: string): harness is InventoryPag
   return (INVENTORY_PAGE_HARNESSES as readonly string[]).includes(harness);
 }
 
-// OMP reports its native skills and MCP servers, but not a plugin inventory.
-function hasPluginPage(harness: InventoryPageHarnessId): boolean {
-  return harness !== "omp-native";
+/** The inventory harnesses with a plugin page; OMP reports no plugin inventory. */
+export type PluginPageHarnessId = Exclude<InventoryPageHarnessId, "omp-native">;
+
+export function hasPluginPage(harness: string): harness is PluginPageHarnessId {
+  return isInventoryPageHarness(harness) && harness !== "omp-native";
 }
 
 /**

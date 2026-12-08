@@ -269,6 +269,8 @@ def register_hooks_routes(
 
     @router.post(
         "/sessions/{session_id}/hooks/omp-child",
+        # Internal harness callback webhook — hidden from the public API reference.
+        include_in_schema=False,
         response_model=None,
         dependencies=[Depends(require_json_content_type)],
     )
@@ -340,6 +342,8 @@ def register_hooks_routes(
 
     @router.post(
         "/sessions/{session_id}/hooks/omp-session",
+        # Internal harness callback webhook — hidden from the public API reference.
+        include_in_schema=False,
         response_model=None,
         dependencies=[Depends(require_json_content_type)],
     )
@@ -1255,14 +1259,19 @@ def register_hooks_routes(
         )
         result = await engine.evaluate(ctx, read_only=is_read_only)
 
-        # Native result hooks can withhold output, so their ASK must park just
-        # like pre-execution gates. Never return a raw ASK as implicit consent.
-        if result.action == PolicyAction.ASK and phase in (
-            Phase.TOOL_CALL,
-            Phase.TOOL_RESULT,
-            Phase.LLM_REQUEST,
-            Phase.REQUEST,
+        # OMP's result hook can withhold output, so its result ASK parks like a
+        # pre-execution gate; other harnesses keep receiving the raw result ASK.
+        parked_phases: tuple[Phase, ...] = (Phase.TOOL_CALL, Phase.LLM_REQUEST, Phase.REQUEST)
+        if (
+            result.action == PolicyAction.ASK
+            and phase == Phase.TOOL_RESULT
+            and await asyncio.to_thread(
+                _resolve_harness, conv, agent_store=agent_store, agent_cache=agent_cache
+            )
+            == "omp-native"
         ):
+            parked_phases = (*parked_phases, Phase.TOOL_RESULT)
+        if result.action == PolicyAction.ASK and phase in parked_phases:
             if is_read_only:
                 # Read-only callers must not enter the ASK gate — parking
                 # creates an elicitation (a server-side mutation). Return
@@ -1285,12 +1294,7 @@ def register_hooks_routes(
                     # while waiting for it, so the two can't deadlock.
                     engine = await _build_policy_engine_serialized(session_id, _build_engine)
                     result = await engine.evaluate(ctx, read_only=is_read_only)
-                    if result.action == PolicyAction.ASK and phase in (
-                        Phase.TOOL_CALL,
-                        Phase.TOOL_RESULT,
-                        Phase.LLM_REQUEST,
-                        Phase.REQUEST,
-                    ):
+                    if result.action == PolicyAction.ASK and phase in parked_phases:
                         try:
                             approved = await _hold_native_ask_gate(
                                 request,
