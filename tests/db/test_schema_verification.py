@@ -99,7 +99,10 @@ def test_project_plane_checks_existing_database_revision(
 
 
 @pytest.mark.parametrize("boundary", ["primary", "conversation"])
-def test_isolation_verification_gate_is_read_on_each_use(tmp_path, monkeypatch, boundary):
+@pytest.mark.parametrize("live_provider", [False, True])
+def test_isolation_verification_gate_is_read_on_each_use(
+    tmp_path, monkeypatch, boundary, live_provider
+):
     # A real SQLite connection supplies the two CockroachDB-specific query results.
     from omnigent.db import utils
 
@@ -114,22 +117,36 @@ def test_isolation_verification_gate_is_read_on_each_use(tmp_path, monkeypatch, 
             return "SELECT 'serializable'", ()
         return statement, parameters
 
+    scenarios = (
+        ("", None, False),
+        ("core_hardening", None, True),
+        ("-core_hardening", None, False),
+        ("", True, True),
+        ("core_hardening", False, False),
+    )
+    if live_provider:
+        enabled = False
+
+        class LiveFlags(FeatureFlags):
+            def enabled(self, feature: Feature) -> bool:
+                return enabled if feature == Feature.CORE_HARDENING else super().enabled(feature)
+
+        register_process_feature_flags(LiveFlags())
+        scenarios = (("", None, False), ("", None, True), ("", None, False))
+
     try:
         with recorded_statements(engines=[engine]) as statements:
             sa.event.listen(engine, "before_cursor_execute", isolation_results, retval=True)
-            for features, registered, enabled in (
-                ("", None, False),
-                ("core_hardening", None, True),
-                ("-core_hardening", None, False),
-                ("", True, True),
-                ("core_hardening", False, False),
-            ):
+            for features, registered, enabled in scenarios:
                 monkeypatch.setenv("OMNIGENT_FEATURES", features)
-                register_process_feature_flags(
-                    None
-                    if registered is None
-                    else FeatureFlags(frozenset({Feature.CORE_HARDENING} if registered else ()))
-                )
+                if not live_provider:
+                    register_process_feature_flags(
+                        None
+                        if registered is None
+                        else FeatureFlags(
+                            frozenset({Feature.CORE_HARDENING} if registered else ())
+                        )
+                    )
                 statements.clear()
                 message = "requires READ COMMITTED" if enabled else "requires a ready"
                 with pytest.raises(RuntimeError, match=message):

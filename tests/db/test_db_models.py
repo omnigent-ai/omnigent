@@ -217,6 +217,30 @@ class TestSqlAgent:
             assert loaded is not None
             assert loaded.description == value
 
+    def test_cached_description_bind_follows_one_live_provider(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        """A cached MySQL processor must follow live flips without registering again."""
+        monkeypatch.setenv("OMNIGENT_FEATURES", "")
+        enabled = False
+
+        class LiveFlags(FeatureFlags):
+            def enabled(self, feature: Feature) -> bool:
+                return enabled if feature == Feature.CORE_HARDENING else super().enabled(feature)
+
+        register_process_feature_flags(LiveFlags())
+        dialect = mysql.dialect()
+        column_type = SqlAgent.__table__.c.description.type
+        processor = column_type.dialect_impl(dialect).bind_processor(dialect)
+        assert processor is not None
+        value = _incompressible_text(100_000)
+        for enabled in (False, True, False):
+            if enabled:
+                with pytest.raises(ValueError, match="size limit"):
+                    processor(value)
+            else:
+                assert len(processor(value)) > 65_535
+
     def test_session_scoped_agent_kind(self, db_uri: str) -> None:
         """A session-scoped agent is stored with kind='session'."""
         engine = get_or_create_engine(db_uri)
