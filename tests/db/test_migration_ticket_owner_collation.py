@@ -244,10 +244,6 @@ def test_the_migrated_column_matches_the_model_on_mysql(engine: Engine) -> None:
         pytest.skip("the collation variant applies only to MySQL")
     _migrate_on_one_connection(engine, _REVISION)
     copy = SqlProjectTicket.__table__.to_metadata(sa.MetaData(), name="project_tickets_from_model")
-    copy.indexes.remove(
-        next(index for index in copy.indexes if index.name == "uq_project_tickets_number")
-    )
-    copy._columns.remove(copy.c.number)
     # Copies lose the SQLite-only guard on these checks, and MySQL check names are
     # unique per database, so build the copy without them.
     for constraint in list(copy.constraints):
