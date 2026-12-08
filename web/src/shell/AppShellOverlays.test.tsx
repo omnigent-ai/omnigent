@@ -12,7 +12,9 @@ vi.mock("./CommandPalette", () => ({
   ),
 }));
 vi.mock("@/components/KeyboardShortcutsDialog", () => ({ KeyboardShortcutsDialog: () => null }));
-vi.mock("@/components/onboarding/HostImportReview", () => ({ ImportReviewGate: () => null }));
+vi.mock("@/components/onboarding/HostImportReview", () => ({
+  ImportReviewGate: () => <div data-testid="import-review-gate" />,
+}));
 vi.mock("./RecentSessionsSwitcher", () => ({
   RecentSessionsSwitcher: ({ enabled }: { enabled: boolean }) => (
     <div data-testid="recent-sessions-switcher" data-enabled={String(enabled)} />
@@ -77,11 +79,11 @@ beforeEach(() => {
 async function renderOverlays(
   features: Record<string, boolean> | "loading",
   sessionSearch = false,
+  embedded = false,
 ) {
   const serverInfo =
     features === "loading" ? ("loading" as const) : ({ features } as unknown as ServerInfo);
   const props: AppShellOverlaysProps = {
-    isEmbedded: false,
     serverInfo,
     sessionSearch,
     commandPaletteOpen: true,
@@ -96,11 +98,15 @@ async function renderOverlays(
   };
   const { AppShellOverlays } = await import("./AppShellOverlays");
   const { CapabilitiesProvider } = await import("@/lib/CapabilitiesContext");
+  const { EmbeddedProvider } = await import("@/lib/embedded");
+  const overlays = (
+    <CapabilitiesProvider info={serverInfo}>
+      <AppShellOverlays {...props} />
+    </CapabilitiesProvider>
+  );
   return render(
     <QueryClientProvider client={new QueryClient()}>
-      <CapabilitiesProvider info={serverInfo}>
-        <AppShellOverlays {...props} />
-      </CapabilitiesProvider>
+      {embedded ? <EmbeddedProvider>{overlays}</EmbeddedProvider> : overlays}
     </QueryClientProvider>,
   );
 }
@@ -192,5 +198,13 @@ describe("AppShellOverlays pull request link picker", () => {
     });
     expect(queryByTestId("pull-request-link-overlays")).toBeNull();
     expect([...loaded]).toEqual([]);
+  });
+});
+
+describe("AppShellOverlays import review", () => {
+  // The desktop app loads a managed server's page embedded in the workspace UI.
+  it.each([false, true])("mounts the import review gate (embedded: %s)", async (embedded) => {
+    const { getByTestId } = await renderOverlays({}, false, embedded);
+    expect(getByTestId("import-review-gate")).toBeTruthy();
   });
 });
