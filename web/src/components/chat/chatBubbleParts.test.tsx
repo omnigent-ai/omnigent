@@ -656,6 +656,40 @@ describe("UserBubble literal text", () => {
     },
   );
 
+  it.each(["x".repeat(6000), "line\n".repeat(1100)])(
+    "keeps valid long thread envelopes as cards without exposing instructions (%#)",
+    (body) => {
+      const text = commentThreadFence(
+        commentThreadSnapshot({ comment: { ...commentThreadSnapshot().comment, body } }),
+      );
+      render(
+        <MemoryRouter>
+          <QueryClientProvider client={new QueryClient()}>
+            <ConversationScopeContext.Provider value="thread-session">
+              <BubbleView
+                bubble={{
+                  kind: "user",
+                  itemId: "long-token-thread",
+                  content: [{ type: "input_text", text }],
+                }}
+                isLastAssistant={false}
+              />
+            </ConversationScopeContext.Provider>
+          </QueryClientProvider>
+        </MemoryRouter>,
+      );
+      const card = screen.getByRole("region", { name: "Comment thread preview" });
+      expect(within(card).getByRole("link", { name: "Open comment" })).toHaveAttribute(
+        "href",
+        "/c/thread-session?file=src%2Fexample.ts&comment=comment-1",
+      );
+      expect(card).toHaveTextContent(body.slice(0, 30).trim().replace(/\s+/g, " "));
+      expect(screen.getByTestId("message-bubble")).not.toHaveTextContent("instruction");
+      expect(screen.getByTestId("message-bubble")).not.toHaveTextContent("reply_to_comment");
+      if (body.startsWith("x")) expect(card.querySelector(".plain-text-fallback")).not.toBeNull();
+    },
+  );
+
   it("hides an incomplete collapsed thread snapshot until the full prompt is expanded", async () => {
     const user = userEvent.setup();
     const text = commentThreadFence(

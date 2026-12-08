@@ -86,3 +86,36 @@ export function parseCommentThread(code: string): CommentThreadSnapshot | null {
     return null;
   }
 }
+
+/** Find complete top-level thread fences before whole-message Markdown size guards. */
+export function commentThreadEnvelopes(text: string) {
+  const envelopes: { start: number; end: number; thread: CommentThreadSnapshot }[] = [];
+  let open: { start: number; contentStart: number; delimiter: string; language: string } | null =
+    null;
+  const fences = /^ {0,3}(`{3,}|~{3,})([^\r\n]*)\r?$/gm;
+  for (const match of text.matchAll(fences)) {
+    const delimiter = match[1]!;
+    const language = match[2]!.trim();
+    if (!open) {
+      if (delimiter[0] === "`" && language.includes("`")) continue;
+      open = {
+        start: match.index,
+        contentStart: match.index + match[0].length + 1,
+        delimiter,
+        language,
+      };
+    } else if (
+      language === "" &&
+      delimiter[0] === open.delimiter[0] &&
+      delimiter.length >= open.delimiter.length
+    ) {
+      if (open.language === COMMENT_THREAD_LANGUAGE) {
+        const thread = parseCommentThread(text.slice(open.contentStart, match.index));
+        if (thread)
+          envelopes.push({ start: open.start, end: match.index + match[0].length, thread });
+      }
+      open = null;
+    }
+  }
+  return envelopes;
+}

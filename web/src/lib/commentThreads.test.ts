@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
-import { commentThreadSnapshot } from "@/test/commentThreads";
-import { parseCommentThread } from "./commentThreads";
+import { commentThreadFence, commentThreadSnapshot } from "@/test/commentThreads";
+import { commentThreadEnvelopes, parseCommentThread } from "./commentThreads";
 
 describe("parseCommentThread", () => {
   it("preserves fenced text, unicode, coordinates and replies but drops instructions", () => {
@@ -93,5 +93,28 @@ describe("parseCommentThread", () => {
     expect(
       parseCommentThread(JSON.stringify({ ...commentThreadSnapshot(), ...change })),
     ).toBeNull();
+  });
+});
+
+describe("commentThreadEnvelopes", () => {
+  it("extracts adjacent valid envelopes without changing surrounding text", () => {
+    const snapshot = commentThreadSnapshot();
+    const fence = commentThreadFence(snapshot);
+    const text = `Before\n\n${fence}\n\n${fence}\nAfter`;
+    const envelopes = commentThreadEnvelopes(text);
+    expect(envelopes).toHaveLength(2);
+    for (const envelope of envelopes) {
+      expect(text.slice(envelope.start, envelope.end)).toBe(fence);
+      expect(envelope.thread).toEqual(parseCommentThread(JSON.stringify(snapshot)));
+      expect(envelope.thread).not.toHaveProperty("instruction");
+    }
+    expect(text.slice(0, envelopes[0]!.start)).toBe("Before\n\n");
+    expect(text.slice(envelopes[1]!.end)).toBe("\nAfter");
+  });
+
+  it("leaves nested examples and invalid envelopes to ordinary Markdown", () => {
+    const fence = commentThreadFence();
+    expect(commentThreadEnvelopes(`\`\`\`\`text\n${fence}\n\`\`\`\``)).toEqual([]);
+    expect(commentThreadEnvelopes("```omnigent-comment-thread\n{}\n```")).toEqual([]);
   });
 });
