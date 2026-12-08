@@ -1008,6 +1008,7 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
         "retried_withdrawn",
         "retried_missing_marker",
         "retry_during_receipt",
+        "settled_before_next_stamp",
     ],
 )
 async def test_saved_input_receipt_deadline_survives_restarts(
@@ -1081,6 +1082,7 @@ async def test_saved_input_receipt_deadline_survives_restarts(
         *,
         created_by: str | None = None,
         extra_content: list[dict[str, Any]] | None = None,
+        origin: str | None = None,
     ) -> None:
         current = store.get_conversation(conv.id)
         assert current is not None
@@ -1094,6 +1096,7 @@ async def test_saved_input_receipt_deadline_survives_restarts(
                     "item_data": {
                         "role": "user",
                         "content": [{"type": "input_text", "text": text}, *(extra_content or [])],
+                        "origin": origin,
                     },
                     "source_id": source,
                     "response_id": "native_turn",
@@ -1184,6 +1187,7 @@ async def test_saved_input_receipt_deadline_survives_restarts(
                         "native:retried",
                         created_by="terminal@example.test",
                         extra_content=terminal_files,
+                        origin="terminal-source",
                     )
                 )
                 try:
@@ -1230,7 +1234,9 @@ async def test_saved_input_receipt_deadline_survives_restarts(
             assert saved is not None and saved.status == "failed"
             [typed] = [row for row in store.list_items(conv.id).data if row.type == "message"]
             assert typed.created_by == "terminal@example.test"
-            assert typed.data.origin is None
+            assert typed.data.origin == (
+                "terminal-source" if restart_at == "retry_during_receipt" else None
+            )
             assert typed.data.content == [
                 {"type": "input_text", "text": "[Attached: /tmp/note.txt]\nfirst saved message"},
                 *(terminal_files if restart_at == "retry_during_receipt" else []),
@@ -1286,7 +1292,7 @@ async def test_saved_input_receipt_deadline_survives_restarts(
                 row["pending_id"] for row in (await service.snapshot(conv.id))[1]
             ]
             return
-        if restart_at in {"late_receipt", "two_expired"}:
+        if restart_at in {"late_receipt", "two_expired", "settled_before_next_stamp"}:
             now += 600
             sleeps[-1][1].set()
             await asyncio.gather(*service._receipt_watches.values())
@@ -1337,6 +1343,7 @@ async def test_saved_input_receipt_deadline_survives_restarts(
             assert store.get_item(conv.id, first.id) is None
             assert store.get_item(conv.id, second.id).status == "in_progress"
             [delivered] = [row for row in store.list_items(conv.id).data if row.type == "message"]
+            assert delivered.id != first.id
             assert delivered.created_by == "sender@example.test"
             assert delivered.data.origin == "loop"
             assert delivered.data.content[0] == content[-1]
@@ -1348,6 +1355,68 @@ async def test_saved_input_receipt_deadline_survives_restarts(
                 conv.id, first.id, pending_inputs.make_pending_id(conv.id, first.id)
             )
             assert len(sleeps) == sleep_count
+            if restart_at == "settled_before_next_stamp":
+                # A stop between claim and stamp must not let an older receipt jam the queue.
+                third = await service.enqueue(
+                    conv.id,
+                    SessionEventInput(
+                        type="message",
+                        data={
+                            "role": "user",
+                            "content": [{"type": "input_text", "text": "third saved message"}],
+                        },
+                    ),
+                    user_id="sender@example.test",
+                    headers=Headers(),
+                    first=False,
+                )
+                assert store.transition_pending_input(
+                    conv.id, second.id, expected="in_progress", status="incomplete"
+                )
+                now += 120
+                service = await restart()
+                service._watch_receipt(conv.id, second.id)
+                await poll_until_async(
+                    lambda: len(sleeps) == sleep_count + 1 or not service._receipt_watches,
+                    timeout_s=2,
+                )
+                assert len(sleeps) == sleep_count + 1
+                assert sleeps[-1][0] == 600.0
+                assert store.get_item(conv.id, second.id).status == "incomplete"
+                assert store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,)) == {
+                    startup_inputs.SENT_AT_LABEL: delivered.id
+                }
+                now += 600
+                sleeps[-1][1].set()
+                await asyncio.gather(*service._receipt_watches.values())
+                queued, failed = await service.snapshot(conv.id)
+                assert [row["pending_id"] for row in failed] == [
+                    pending_inputs.make_pending_id(conv.id, second.id)
+                ]
+                assert [row["pending_id"] for row in queued] == [
+                    pending_inputs.make_pending_id(conv.id, third.id)
+                ]
+                assert await StartupInputContext(app, Headers(), third.created_by, third.id).claim(
+                    store, conv.id
+                )
+                await restore_pending_inputs(store, conv.id)
+                await receipt("third saved message", "native:third")
+                assert store.get_item(conv.id, third.id) is None
+                assert store.get_item(conv.id, second.id).status == "failed"
+                messages = [
+                    row
+                    for row in store.list_items(conv.id, order="asc").data
+                    if row.type == "message"
+                ]
+                assert [
+                    next(
+                        block["text"]
+                        for block in row.data.content
+                        if block["type"] == "input_text"
+                    )
+                    for row in messages
+                ] == ["[Attached: /tmp/note.txt]\nfirst   saved message", "third saved message"]
+                return
             assert (await service.snapshot(conv.id))[1] == []
             return
 

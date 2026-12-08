@@ -1420,12 +1420,17 @@ class ManagedStartupInputs:
         )
         if conv is None:
             return
+        saved = await asyncio.to_thread(self.conversations.get_item, session_id, item_id)
+        if (
+            saved is None
+            or saved.response_id != PENDING_INPUT_RESPONSE_ID
+            or saved.status != "incomplete"
+        ):
+            return
         now = time.time()
         sent_at = now
         value = conv.labels.get(SENT_AT_LABEL, "")
         attempt = _parse_sent_attempt(value)
-        if attempt is not None and attempt[1] is None:
-            return
         if attempt is not None and attempt[0] == item_id and attempt[1] is not None:
             sent_at = min(now, attempt[1])
         elif not value:
