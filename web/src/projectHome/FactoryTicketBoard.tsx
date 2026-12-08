@@ -543,7 +543,6 @@ function FactoryProjectHome({
                   Files
                 </Button>
               }
-              connectionsButton={null}
               overlayClearance={overlayClearance}
             />
           </TicketCardRelationsProvider>
@@ -681,7 +680,6 @@ const DRAG_CLICK_SUPPRESS_MS = 250;
 export function FactoryTicketBoard({
   teamButton,
   filesButton,
-  connectionsButton,
   betaViews,
   viewNavigation,
   summaryOpen,
@@ -710,7 +708,6 @@ export function FactoryTicketBoard({
   canEdit: boolean;
   teamButton: ReactNode;
   filesButton: ReactNode;
-  connectionsButton?: ReactNode;
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
   /** Whether the settings list the groups; from a server that omits them, nothing is known. */
@@ -914,7 +911,6 @@ export function FactoryTicketBoard({
       )}
       {teamButton}
       {filesButton}
-      {connectionsButton}
       {betaViews}
       {move.isError && (
         <p role="alert" className="text-sm text-destructive">
