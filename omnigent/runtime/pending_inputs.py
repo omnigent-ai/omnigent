@@ -126,9 +126,9 @@ from omnigent.entities.conversation import message_label
 from omnigent.inner.native_attachments import ATTACHMENT_MARKER_STRIP_PATTERN
 from omnigent.native.input_diagnostics import input_attributes, log_input_event
 
-# Active pending work expires after ten minutes, or once its session leaves its
-# turn. Forwarded shell correlation survives that lease under the
-# per-conversation cap for delayed mirrors.
+# Active pending work expires after ten minutes; a session still mid-turn keeps
+# its queued messages until that turn ends. Forwarded shell correlation survives
+# that lease under the per-conversation cap for delayed mirrors.
 _TTL_S: float = 600.0
 
 # Hard cap on unheld queued entries per conversation, enforced by
