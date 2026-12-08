@@ -5,7 +5,7 @@ import logging
 import math
 import time
 from abc import ABC, abstractmethod
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Literal, TypedDict
 
@@ -16,6 +16,7 @@ from omnigent.entities import (
     NewConversationItem,
     PagedList,
 )
+from omnigent.errors import restart_on_stale_cursor
 from omnigent.session_import import IMPORT_PROVENANCE_LABEL_KEYS
 from omnigent.session_recovery import SessionRecovery
 from omnigent.stores.conversation_store.activity_error import (
@@ -1027,6 +1028,54 @@ class ConversationStore(ABC):
         the workspace/parent/creation-time/ID index.
         """
         ...
+
+    @restart_on_stale_cursor
+    def find_child_conversations_by_labels(
+        self,
+        parent_conversation_id: str,
+        labels: Mapping[str, Collection[str]],
+        *,
+        limit: int | None = None,
+    ) -> list[Conversation]:
+        """
+        Return the parent's sub-agent children that carry one of the given labels.
+
+        A child matches when its value for some key in *labels* is one of that
+        key's values. Archived children are left out, and matches come in the
+        order :meth:`list_conversations` lists the parent's children, newest
+        first, so the first match is the one a full listing reaches first.
+
+        A store should answer this without reading every sibling; this default
+        pages through :meth:`list_conversations`.
+
+        :param parent_conversation_id: Parent conversation id, e.g.
+            ``"conv_parent987"``.
+        :param labels: Accepted values per label key, e.g.
+            ``{"omnigent.claude_native.subagent_id": ["a5c7effac5a9a35ab"]}``.
+            A key with no values matches nothing.
+        :param limit: Stop after this many matches; ``None`` returns every match.
+        :returns: The matching children, newest first.
+        """
+        wanted = {key: frozenset(values) for key, values in labels.items() if values}
+        matches: list[Conversation] = []
+        if not wanted:
+            return matches
+        after: str | None = None
+        while True:
+            page = self.list_conversations(
+                kind="sub_agent",
+                parent_conversation_id=parent_conversation_id,
+                limit=100,
+                after=after,
+            )
+            for child in page.data:
+                if any(child.labels.get(key) in values for key, values in wanted.items()):
+                    matches.append(child)
+                    if limit is not None and len(matches) >= limit:
+                        return matches
+            if not page.has_more or page.last_id is None:
+                return matches
+            after = page.last_id
 
     def list_project_conversation_ids_page(
         self,

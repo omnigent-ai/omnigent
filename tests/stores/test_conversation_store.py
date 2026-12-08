@@ -10902,3 +10902,136 @@ def test_family_membership_is_independent_of_labels(conversation_store) -> None:
         source.id,
         sibling.id,
     }
+
+
+# ── find_child_conversations_by_labels ──────────────
+
+
+def _seed_labelled_children(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> tuple[Conversation, Conversation]:
+    """
+    Seed two parents whose children tie on ``created_at``, repeat label values
+    and include archived rows, plus a grandchild carrying a matching label.
+    """
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    parent = store.create_conversation()
+    other = store.create_conversation()
+    first_child = None
+    for index in range(230):
+        # Ten children per second, so listing order falls back to the tiebreaker.
+        monkeypatch.setattr(store_mod, "now_epoch", lambda second=1_000 + index // 10: second)
+        child = store.create_conversation(
+            parent_conversation_id=(other if index % 23 == 0 else parent).id,
+            title=f"worker:{index}",
+        )
+        first_child = first_child or child
+        labels = {"native.task": f"task-{index % 40}"}
+        if index % 3 == 0:
+            labels["native.call"] = f"call-{index % 25}"
+        store.set_labels(child.id, labels)
+        if index % 7 == 0:
+            store.update_conversation(child.id, archived=True)
+    assert first_child is not None
+    grandchild = store.create_conversation(parent_conversation_id=first_child.id, title="nested:1")
+    store.set_labels(grandchild.id, {"native.task": "task-1"})
+    return parent, other
+
+
+@pytest.mark.parametrize("limit", [None, 1, 3])
+def test_find_child_conversations_by_labels_matches_paging_the_listing(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    limit: int | None,
+) -> None:
+    """
+    The indexed lookup returns what paging ``list_conversations`` returns: the
+    same rows, newest first with the listing's tiebreaker, without archived
+    children, another parent's children or grandchildren.
+    """
+    from omnigent.stores.conversation_store import ConversationStore
+
+    parent, other = _seed_labelled_children(conversation_store, monkeypatch)
+    queries: list[dict[str, list[str]]] = [
+        {"native.task": ["task-1"]},
+        {"native.task": ["task-0", "task-7"]},
+        {"native.task": [f"task-{index}" for index in range(40)]},
+        {"native.task": ["task-3", "absent"], "native.call": ["call-3", "call-4"]},
+        {"native.call": [f"call-{index}" for index in range(25)]},
+        {"native.task": []},
+        {"absent.key": ["task-1"]},
+    ]
+    for owner in (parent, other):
+        for labels in queries:
+            expected = ConversationStore.find_child_conversations_by_labels(
+                conversation_store, owner.id, labels, limit=limit
+            )
+            assert (
+                conversation_store.find_child_conversations_by_labels(
+                    owner.id, labels, limit=limit
+                )
+                == expected
+            )
+    # The seed exercises duplicates and archived rows rather than matching trivially.
+    duplicates = ConversationStore.find_child_conversations_by_labels(
+        conversation_store, parent.id, {"native.task": ["task-1"]}
+    )
+    assert len(duplicates) > 1
+    assert all(not child.archived for child in duplicates)
+
+
+def test_find_child_conversations_by_labels_loads_only_the_matches(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    parent, _ = _seed_labelled_children(conversation_store, monkeypatch)
+    hydrated: list[list[str]] = []
+    get_conversations = conversation_store.get_conversations
+
+    def record_hydration(conversation_ids: list[str], **kwargs: Any) -> dict[str, Conversation]:
+        hydrated.append(list(conversation_ids))
+        return get_conversations(conversation_ids, **kwargs)
+
+    monkeypatch.setattr(conversation_store, "get_conversations", record_hydration)
+    monkeypatch.setattr(
+        conversation_store, "list_conversations", MagicMock(side_effect=AssertionError("listed"))
+    )
+    [child] = conversation_store.find_child_conversations_by_labels(
+        parent.id, {"native.task": ["task-2"]}, limit=1
+    )
+    assert child.labels["native.task"] == "task-2"
+    assert hydrated == [[child.id]]
+
+
+def test_child_label_lookup_seeks_the_parent_index_and_label_keys(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    if conversation_store._engine.dialect.name != "sqlite":
+        pytest.skip("SQLite query-plan assertion")
+    parent, _ = _seed_labelled_children(conversation_store, monkeypatch)
+    queries: list[tuple[str, Any]] = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if statement.lstrip().upper().startswith("SELECT"):
+            queries.append((statement, parameters))
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        conversation_store._child_conversation_ids_with_labels(
+            parent.id, {"native.task": ["task-0"], "native.call": ["call-0"]}
+        )
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+    with conversation_store._conv_engine.connect() as conn:
+        plans = [
+            str(conn.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters).all())
+            for statement, parameters in queries
+        ]
+    pages = [plan for plan in plans if "idx_conversations_parent" in plan]
+    probes = [plan for plan in plans if "conversation_labels" in plan]
+    # 220 children, two label keys: three 100-row pages, each probed by primary key.
+    assert len(pages) == len(probes) == 3, plans
+    assert len(plans) == len(pages) + len(probes), plans
+    for plan in probes:
+        assert "workspace_id=? AND conversation_id=? AND key=?" in plan, plan
+    assert not any("SCAN" in plan for plan in plans), plans
