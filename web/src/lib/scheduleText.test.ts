@@ -259,7 +259,7 @@ describe("describeSchedule", () => {
     "FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=9,10,11,12,13,14,15,16,17;BYMINUTE=0",
     "FREQ=DAILY;BYHOUR=9;BYMINUTE=0,30",
     "FREQ=DAILY;BYDAY=MO;BYHOUR=9;BYMINUTE=0",
-    "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+    "FREQ=MONTHLY;BYDAY=1MO,-1FR;BYHOUR=9;BYMINUTE=0",
     "FREQ=MONTHLY;BYDAY=MO,TU,WE,TH,FR;BYSETPOS=-1;BYHOUR=9;BYMINUTE=0",
     "FREQ=MONTHLY;BYMONTHDAY=-1;BYHOUR=9;BYMINUTE=0",
     "FREQ=MONTHLY;BYMONTH=1,4,7,10;BYMONTHDAY=1;BYHOUR=9;BYMINUTE=0",
@@ -277,6 +277,24 @@ describe("describeSchedule", () => {
     expect(describeSchedule("FREQ=WEEKLY;BYDAY=MO,TU,WE,TH,FR;BYHOUR=8;BYMINUTE=0")).toBe(
       "Weekdays at 8:00 AM",
     );
+  });
+
+  it.each([
+    ["FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0", "Monthly on the 1st Monday at 9:00 AM"],
+    [
+      "FREQ=MONTHLY;INTERVAL=2;BYDAY=-1FR;BYHOUR=9;BYMINUTE=0",
+      "Every 2 months on the last Friday at 9:00 AM",
+    ],
+    [
+      "FREQ=MONTHLY;BYDAY=MO;BYSETPOS=2;BYHOUR=9;BYMINUTE=0",
+      "Monthly on the 2nd Monday at 9:00 AM",
+    ],
+    [
+      "FREQ=YEARLY;BYMONTH=3;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+      "Yearly in March on the 1st Monday at 9:00 AM",
+    ],
+  ])("describes the custom weekday pattern %s", (rule, expected) => {
+    expect(describeSchedule(rule)).toBe(expected);
   });
 
   it("renders a daily rule", () => {

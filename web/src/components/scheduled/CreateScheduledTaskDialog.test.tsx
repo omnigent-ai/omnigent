@@ -1766,9 +1766,11 @@ describe("CreateScheduledTaskDialog edit mode for agent-written rules", () => {
     expect(updateMutateAsync.mock.calls[0][0].input.rrule).toBe(rrule);
   });
 
-  it("opens a rule the visual controls can't show as RRULE text and keeps it on save", async () => {
+  it.each([
     // Reordered, lower-case and zero-padded, so a rebuilt rule would differ byte for byte.
-    const rrule = "byminute=00;FREQ=WEEKLY;BYHOUR=09,10,11,12,13,14,15,16,17;byday=MO,TU,WE,TH,FR";
+    "byminute=00;FREQ=WEEKLY;BYHOUR=09,10,11,12,13,14,15,16,17;byday=MO,TU,WE,TH,FR",
+    "FREQ=MONTHLY;BYDAY=1MO,-1FR;BYHOUR=9;BYMINUTE=0",
+  ])("keeps a loaded nonvisual rule on save after requesting Visual: %s", async (rrule) => {
     render(
       <CreateScheduledTaskDialog
         open
@@ -1781,10 +1783,95 @@ describe("CreateScheduledTaskDialog edit mode for agent-written rules", () => {
     expect(screen.getByRole("tab", { name: "RRULE" })).toHaveAttribute("aria-selected", "true");
     expect(screen.getByLabelText("RRULE string")).toHaveValue(rrule.toUpperCase());
     expect(screen.queryByTestId("schedule-error")).not.toBeInTheDocument();
+    await userEvent.click(screen.getByRole("tab", { name: "Visual" }));
+    expect(screen.getByRole("tab", { name: "RRULE" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByLabelText("RRULE string")).toHaveValue(rrule.toUpperCase());
+    expect(screen.getByRole("status")).toHaveTextContent("This rule can't be edited visually.");
+    await userEvent.click(screen.getByRole("tab", { name: "RRULE" }));
+    expect(screen.getByLabelText("RRULE string")).toHaveValue(rrule.toUpperCase());
     fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Renamed" } });
     fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
     await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
     expect(updateMutateAsync.mock.calls[0][0].input.rrule).toBe(rrule);
+  });
+
+  it.each([
+    [
+      "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+      "Monthly",
+      "First",
+      "Monday",
+      "FREQ=MONTHLY;INTERVAL=1;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+    ],
+    [
+      "FREQ=MONTHLY;BYDAY=-1FR;BYHOUR=9;BYMINUTE=0;COUNT=3",
+      "Monthly",
+      "Last",
+      "Friday",
+      "FREQ=MONTHLY;INTERVAL=1;BYDAY=-1FR;BYHOUR=9;BYMINUTE=0",
+    ],
+    [
+      "FREQ=YEARLY;BYMONTH=3;BYDAY=2TU;BYHOUR=9;BYMINUTE=0;UNTIL=20281231T235959Z",
+      "Yearly",
+      "Second",
+      "Tuesday",
+      "FREQ=YEARLY;INTERVAL=1;BYMONTH=3;BYDAY=2TU;BYHOUR=9;BYMINUTE=0",
+    ],
+  ])(
+    "opens %s in RRULE and supports custom visual editing without changing it on save",
+    async (rrule, frequency, ordinal, weekday, recurringRule) => {
+      render(
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={vi.fn()}
+          editingTask={scheduledTask({ rrule, timezone: "America/New_York" })}
+        />,
+      );
+      openAutomationSection("Schedule");
+      expect(screen.getByRole("tab", { name: "RRULE" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByLabelText("RRULE string")).toHaveValue(recurringRule);
+      await userEvent.click(screen.getByRole("tab", { name: "Visual" }));
+      expect(screen.getByRole("tab", { name: "Visual" })).toHaveAttribute("aria-selected", "true");
+      expect(screen.getByLabelText("Frequency")).toHaveTextContent("Custom schedule");
+      expect(screen.getByLabelText("Repeat unit")).toHaveTextContent(frequency);
+      expect(screen.getByLabelText("Week of month")).toHaveTextContent(ordinal);
+      expect(screen.getByLabelText("Day of week")).toHaveTextContent(weekday);
+      expect(
+        screen.queryByRole("button", { name: "Replace with visual schedule" }),
+      ).not.toBeInTheDocument();
+      await userEvent.click(screen.getByRole("tab", { name: "RRULE" }));
+      await userEvent.click(screen.getByRole("tab", { name: "Visual" }));
+      expect(screen.getByLabelText("Week of month")).toHaveTextContent(ordinal);
+      expect(screen.getByLabelText("Day of week")).toHaveTextContent(weekday);
+      fireEvent.change(screen.getByLabelText("Automation title"), { target: { value: "Renamed" } });
+      fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+      await waitFor(() => expect(updateMutateAsync).toHaveBeenCalledTimes(1));
+      expect(updateMutateAsync.mock.calls[0][0].input).toMatchObject({
+        rrule,
+        timezone: "America/New_York",
+      });
+    },
+  );
+
+  it("reopens a saved ordinal weekday rule in RRULE after using Visual", async () => {
+    const task = scheduledTask({ rrule: "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0" });
+    const onOpenChange = vi.fn();
+    const dialog = (open: boolean) => (
+      <CreateScheduledTaskDialog open={open} onOpenChange={onOpenChange} editingTask={task} />
+    );
+    const view = render(dialog(true));
+    openAutomationSection("Schedule");
+    expect(screen.getByRole("tab", { name: "RRULE" })).toHaveAttribute("aria-selected", "true");
+    await userEvent.click(screen.getByRole("tab", { name: "Visual" }));
+    expect(screen.getByLabelText("Week of month")).toHaveTextContent("First");
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    view.rerender(dialog(false));
+    view.rerender(dialog(true));
+    openAutomationSection("Schedule");
+    expect(screen.getByRole("tab", { name: "RRULE" })).toHaveAttribute("aria-selected", "true");
+    expect(screen.getByLabelText("RRULE string")).toHaveValue(
+      "FREQ=MONTHLY;INTERVAL=1;BYDAY=1MO;BYHOUR=9;BYMINUTE=0",
+    );
   });
 });
 
@@ -2565,10 +2652,49 @@ describe("CreateScheduledTaskDialog submit", () => {
       target: { value: "FREQ=MONTHLY;BYDAY=1MO;BYHOUR=9;BYMINUTE=0" },
     });
     await userEvent.click(screen.getByRole("tab", { name: "Visual" }));
-    // No visual control names "the first Monday", so the previous visual schedule returns.
-    expect(screen.getByRole("radio", { name: "Every week" })).toHaveAttribute(
-      "aria-checked",
-      "true",
+    expect(screen.getByLabelText("Frequency")).toHaveTextContent("Custom schedule");
+    expect(screen.getByLabelText("Repeat unit")).toHaveTextContent("Monthly");
+    expect(screen.getByLabelText("Week of month")).toHaveTextContent("First");
+    expect(screen.getByLabelText("Day of week")).toHaveTextContent("Monday");
+  });
+
+  it("explicitly replaces a loaded nonvisual rule only when requested", async () => {
+    render(
+      <CreateScheduledTaskDialog
+        open
+        onOpenChange={vi.fn()}
+        editingTask={scheduledTask({ rrule: "FREQ=MONTHLY;BYDAY=1MO,-1FR;BYHOUR=9;BYMINUTE=0" })}
+      />,
+    );
+    openAutomationSection("Schedule");
+    await userEvent.click(screen.getByRole("tab", { name: "Visual" }));
+    await userEvent.click(screen.getByRole("button", { name: "Replace with visual schedule" }));
+    expect(screen.getByRole("tab", { name: "Visual" })).toHaveAttribute("aria-selected", "true");
+    await userEvent.click(screen.getByRole("tab", { name: "RRULE" }));
+    expect(screen.getByLabelText("RRULE string")).toHaveValue("FREQ=DAILY;BYHOUR=9;BYMINUTE=0");
+  });
+
+  it("creates a last-Friday schedule through the custom visual controls", async () => {
+    renderDialog();
+    fireEvent.change(screen.getByLabelText("Automation title"), {
+      target: { value: "Monthly review" },
+    });
+    fireEvent.change(screen.getByLabelText("Instructions"), {
+      target: { value: "Prepare the monthly review." },
+    });
+    selectSchedulePreset("Custom schedule");
+    fireEvent.keyDown(screen.getByLabelText("Repeat unit"), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: "Monthly" }));
+    fireEvent.keyDown(screen.getByLabelText("Monthly pattern"), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: "Weekday of the month" }));
+    fireEvent.keyDown(screen.getByLabelText("Week of month"), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: "Last" }));
+    fireEvent.keyDown(screen.getByLabelText("Day of week"), { key: "Enter" });
+    fireEvent.click(await screen.findByRole("option", { name: "Friday" }));
+    fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
+    await waitFor(() => expect(mutateAsync).toHaveBeenCalledTimes(1));
+    expect(mutateAsync.mock.calls[0][0].rrule).toBe(
+      "FREQ=MONTHLY;INTERVAL=1;BYDAY=-1FR;BYHOUR=9;BYMINUTE=0",
     );
   });
 

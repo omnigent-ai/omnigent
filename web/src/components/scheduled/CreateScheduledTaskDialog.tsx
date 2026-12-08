@@ -405,6 +405,7 @@ export function CreateScheduledTaskDialog({
   const [systemPrompt, setSystemPrompt] = useState<string | null>(null);
   const promptFieldsRef = useRef<HTMLDivElement>(null);
   const [schedule, setSchedule] = useState<ScheduleModel>(DEFAULT_SCHEDULE_MODEL);
+  const [scheduleEditor, setScheduleEditor] = useState<"visual" | "rule">("visual");
   const [timezone, setTimezone] = useState(localTimezone);
   const [costLimit, setCostLimit] = useState("");
 
@@ -724,6 +725,7 @@ export function CreateScheduledTaskDialog({
         // The server withholds a trigger's rule when it decides when the trigger polls.
         const ruleless = editingTask.rrule === null;
         setSchedule(parsedSchedule ?? (ruleless ? defaultTriggerSchedule : DEFAULT_SCHEDULE_MODEL));
+        setScheduleEditor(parsedSchedule?.monthWeekday ? "rule" : "visual");
         setScheduleUnsupported(parsedSchedule === null && !ruleless);
         setHostId(editingTask.hostId ?? "");
         setWorkspace(savedWorkspace);
@@ -769,6 +771,7 @@ export function CreateScheduledTaskDialog({
           !(initialTrigger && !sourceSession) && initialSchedule
             ? parseRRuleToScheduleModel(initialSchedule)
             : null;
+        setScheduleEditor(prefilled?.monthWeekday ? "rule" : "visual");
         setSchedule(
           initialTrigger && !sourceSession
             ? defaultTriggerSchedule
@@ -2066,6 +2069,8 @@ export function CreateScheduledTaskDialog({
               timezone={timezone}
               onTimezoneChange={setTimezone}
               model={schedule}
+              editor={scheduleEditor}
+              onEditorChange={setScheduleEditor}
               anchoredScheduling={anchoredScheduling}
               sessionMode={sessionMode}
               executionTarget={executionTarget}
@@ -2159,7 +2164,9 @@ export function CreateScheduledTaskDialog({
                             </Tooltip>
                             <PopoverContent
                               align="end"
-                              className="menu-surface w-[max(var(--radix-popover-trigger-width),20rem)] max-w-[calc(100vw-2rem)] gap-0 p-0 ring-0"
+                              collisionPadding={12}
+                              data-testid="task-schedule-popover"
+                              className="menu-surface max-h-[min(32rem,var(--radix-popover-content-available-height))] w-[max(var(--radix-popover-trigger-width),20rem)] max-w-[calc(100vw-2rem)] gap-0 overflow-y-auto overscroll-contain p-0 ring-0"
                               onPointerDownOutside={keepParentPopoverOpenForNestedMenu}
                               onFocusOutside={keepParentPopoverOpenOnFocus}
                               onInteractOutside={keepParentPopoverOpenForNestedMenu}
@@ -2654,7 +2661,10 @@ export function CreateScheduledTaskDialog({
                                 </PopoverTrigger>
                                 <PopoverContent
                                   align="end"
-                                  className="menu-surface w-[max(var(--radix-popover-trigger-width),20rem)] max-w-[calc(100vw-2rem)] gap-0 p-0 ring-0"
+                                  side="top"
+                                  collisionPadding={12}
+                                  data-testid="task-schedule-popover"
+                                  className="menu-surface max-h-[min(32rem,var(--radix-popover-content-available-height))] w-[max(var(--radix-popover-trigger-width),20rem)] max-w-[calc(100vw-2rem)] gap-0 overflow-y-auto overscroll-contain p-0 ring-0"
                                   onPointerDownOutside={keepParentPopoverOpenForNestedMenu}
                                   onFocusOutside={keepParentPopoverOpenOnFocus}
                                   onInteractOutside={keepParentPopoverOpenForNestedMenu}
