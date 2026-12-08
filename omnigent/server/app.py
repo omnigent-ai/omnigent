@@ -5979,7 +5979,7 @@ def create_app(
                     max_ancestor_reads=16,
                     label_keys=ROUTING_LABEL_KEYS,
                 )
-                if owner is not None and owner.host_id == host_id:
+                if owner is None or owner.host_id in (None, host_id):
                     verified.append(conv)
             affected = verified
         except Exception:
