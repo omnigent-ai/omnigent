@@ -79,7 +79,6 @@ beforeEach(() => {
 async function renderOverlays(
   features: Record<string, boolean> | "loading",
   sessionSearch = false,
-  embedded = false,
 ) {
   const serverInfo =
     features === "loading" ? ("loading" as const) : ({ features } as unknown as ServerInfo);
@@ -98,15 +97,11 @@ async function renderOverlays(
   };
   const { AppShellOverlays } = await import("./AppShellOverlays");
   const { CapabilitiesProvider } = await import("@/lib/CapabilitiesContext");
-  const { EmbeddedProvider } = await import("@/lib/embedded");
-  const overlays = (
-    <CapabilitiesProvider info={serverInfo}>
-      <AppShellOverlays {...props} />
-    </CapabilitiesProvider>
-  );
   return render(
     <QueryClientProvider client={new QueryClient()}>
-      {embedded ? <EmbeddedProvider>{overlays}</EmbeddedProvider> : overlays}
+      <CapabilitiesProvider info={serverInfo}>
+        <AppShellOverlays {...props} />
+      </CapabilitiesProvider>
     </QueryClientProvider>,
   );
 }
@@ -202,9 +197,9 @@ describe("AppShellOverlays pull request link picker", () => {
 });
 
 describe("AppShellOverlays import review", () => {
-  // The desktop app loads a managed server's page embedded in the workspace UI.
-  it.each([false, true])("mounts the import review gate (embedded: %s)", async (embedded) => {
-    const { getByTestId } = await renderOverlays({}, false, embedded);
+  // Embedded pages too: the desktop app shows a managed server inside the workspace UI.
+  it("always mounts the import review gate", async () => {
+    const { getByTestId } = await renderOverlays({});
     expect(getByTestId("import-review-gate")).toBeTruthy();
   });
 });
