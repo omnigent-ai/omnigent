@@ -18,6 +18,7 @@ from omnigent.host.workspace_git.snapshot_subscriptions import (
     CapturePhase,
     CaptureProblem,
     CaptureUpdate,
+    Subscription,
 )
 from tests._helpers.polling import poll_until_async
 from tests.host.test_workspace_git_runner import _discover, _git, _repository
@@ -147,6 +148,64 @@ async def test_a_caller_who_staged_a_change_mid_capture_follows_one_more_capture
     assert gate.runs == 3
 
 
+async def test_a_caller_whose_head_moved_mid_capture_follows_one_more_capture(
+    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """HEAD moves without the index changing, after the running capture has read HEAD."""
+    root, checkout = await _edited(tmp_path)
+    snapshots = WorkingCopySnapshots(stores)
+    read_head, release = asyncio.Event(), asyncio.Event()
+    real = snapshot_capture.capture
+    runs = []
+
+    async def after_reading_head(*args: Any, **kwargs: Any) -> Any:
+        runs.append(1)
+        if len(runs) == 1:
+            kwargs["on_head"](_git(root, "rev-parse", "HEAD").strip())
+            read_head.set()
+            await release.wait()
+        return await real(*args, **kwargs)
+
+    monkeypatch.setattr(snapshot_capture, "capture", after_reading_head)
+    first = _following(await snapshots.request_capture(checkout, root))
+    await asyncio.wait_for(read_head.wait(), 10)
+    same_head = _following(await snapshots.request_capture(checkout, root))
+    tree = _git(root, "rev-parse", "HEAD^{tree}").strip()
+    moved = _git(root, "commit-tree", tree, "-p", "HEAD", "-m", "moved").strip()
+    _git(root, "update-ref", "HEAD", moved)  # the index file stays as it was
+    head_moved = _following(await snapshots.request_capture(checkout, root))
+    release.set()
+
+    one, same, follow = [(await each)[-1] for each in (first, same_head, head_moved)]
+    assert one.capture_id == same.capture_id
+    assert follow.capture_id != one.capture_id and follow.phase is CapturePhase.DONE
+    assert follow.snapshot is not None and follow.snapshot.head == moved
+    assert len(runs) == 2
+
+
+async def test_a_final_update_queued_at_the_stream_limit_arrives_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The reader paused past the limit while the capture finished: it gets the end as is."""
+    now = [100.0]
+    monkeypatch.setattr(snapshot_subscriptions.time, "monotonic", lambda: now[0])
+    subscription = Subscription(None, None, joined=False)
+    handle = CaptureHandle(subscription)
+    subscription.put(CaptureUpdate("1", CapturePhase.QUEUED))
+    stream = handle.updates()
+    assert (await anext(stream)).phase is CapturePhase.QUEUED
+
+    subscription.put(CaptureUpdate("1", CapturePhase.PUBLISHING))
+    subscription.put(CaptureUpdate("1", CapturePhase.DONE))
+    now[0] += snapshot_subscriptions.STREAM_LIMIT_S + 1
+    rest = [update async for update in stream]
+
+    assert [(each.phase, each.still_running) for each in rest] == [
+        (CapturePhase.PUBLISHING, False),
+        (CapturePhase.DONE, False),
+    ]
+
+
 async def test_a_caller_who_leaves_never_stops_the_capture(
     stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -165,18 +224,18 @@ async def test_a_caller_who_leaves_never_stops_the_capture(
     assert snapshots.published(checkout) is not None
 
 
-async def test_a_caller_who_reads_slowly_keeps_the_newest_progress_and_the_result(
-    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root, checkout = await _edited(tmp_path)
-    monkeypatch.setattr(snapshot_subscriptions, "_QUEUE_SIZE", 2)
-    snapshots = WorkingCopySnapshots(stores)
+def test_a_caller_who_reads_slowly_keeps_the_newest_progress_and_the_result() -> None:
+    subscription = Subscription(None, None, joined=False)
+    phases = [CapturePhase.QUEUED, CapturePhase.SCANNING] * 5 + [CapturePhase.RECORDING]
 
-    handle = await snapshots.request_capture(checkout, root)
-    await poll_until_async(lambda: not snapshots.capturing(checkout), timeout_s=30)
-    updates = await _collect(handle)
+    for phase in [*phases, CapturePhase.DONE, CapturePhase.FAILED]:
+        subscription.put(CaptureUpdate("1", phase))
 
-    assert [update.phase for update in updates] == [CapturePhase.PUBLISHING, CapturePhase.DONE]
+    kept = []
+    while not subscription.queue.empty():
+        kept.append(subscription.queue.get_nowait().phase)
+    assert len(kept) == snapshot_subscriptions._QUEUE_SIZE == 8
+    assert kept == [*phases[-7:], CapturePhase.DONE]  # nothing goes in after the end
 
 
 async def test_asking_again_within_seconds_of_a_capture_answers_with_it(
@@ -191,7 +250,14 @@ async def test_asking_again_within_seconds_of_a_capture_answers_with_it(
     assert captured.snapshot is not None
 
     clock[0] = captured.snapshot.captured_at + snapshot_capture.REUSE_WITHIN_S - 1
-    again = await _collect(await snapshots.request_capture(checkout, root))
+    with monkeypatch.context() as no_git:
+
+        async def refuse(*_args: object, **_kwargs: object) -> None:
+            raise AssertionError("a reused answer ran Git")
+
+        no_git.setattr(GitRepository, "run_unchecked", refuse)
+        no_git.setattr(GitRepository, "run", refuse)
+        again = await _collect(await snapshots.request_capture(checkout, root))
     clock[0] += 1
     later = await _collect(await snapshots.request_capture(checkout, root))
 
@@ -235,11 +301,17 @@ async def test_after_another_failure_asking_skips_the_wait_at_most_every_few_sec
     snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
     runs = []
 
-    async def fails(*_args: object, **_kwargs: object) -> None:
+    failing = [True]
+    real_capture = snapshot_capture.capture
+
+    async def fails(*args: Any, **kwargs: Any) -> Any:
         runs.append(1)
-        raise GitError(GitProblem.FAILED)
+        if failing[0]:
+            raise GitError(GitProblem.FAILED)
+        return await real_capture(*args, **kwargs)
 
     monkeypatch.setattr(snapshot_capture, "capture", fails)
+    monkeypatch.setattr(snapshot_capture.time, "time", lambda: clock[0])
     answers = []
     for step in (0, 0, 0, snapshot_capture.RETRY_BYPASS_INTERVAL_S):
         clock[0] += step
@@ -248,6 +320,16 @@ async def test_after_another_failure_asking_skips_the_wait_at_most_every_few_sec
     assert [each.problem for each in answers] == [CaptureProblem.GIT_FAILED] * 4
     assert [each.capture_id != "" for each in answers] == [True, True, False, True]
     assert len(runs) == 3
+
+    # The next skip succeeds; asking again at once reuses it, not the earlier failure.
+    failing[0] = False
+    clock[0] += snapshot_capture.RETRY_BYPASS_INTERVAL_S
+    recovered = (await _collect(await snapshots.request_capture(checkout, root)))[-1]
+    again = await _collect(await snapshots.request_capture(checkout, root))
+
+    assert recovered.phase is CapturePhase.DONE and not recovered.reused
+    assert [(each.phase, each.reused) for each in again] == [(CapturePhase.DONE, True)]
+    assert len(runs) == 4
 
 
 async def test_a_stream_ends_at_its_limit_and_asking_again_joins_the_same_capture(
@@ -273,25 +355,6 @@ async def test_a_stream_ends_at_its_limit_and_asking_again_joins_the_same_captur
     assert rest[-1].phase is CapturePhase.DONE and gate.runs == 1
 
 
-async def test_a_checkout_that_keeps_moving_ends_the_stream_with_the_last_snapshot(
-    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    root, checkout = await _edited(tmp_path)
-    snapshots = WorkingCopySnapshots(stores)
-    runs = []
-
-    async def head_moves(*_args: object, **_kwargs: object) -> None:
-        runs.append(1)
-        raise HeadMoved
-
-    monkeypatch.setattr(snapshot_capture, "capture", head_moves)
-    updates = await _collect(await snapshots.request_capture(checkout, root))
-
-    assert len(runs) == 1 + snapshot_capture.MAX_RERUNS
-    assert updates[-1].phase is CapturePhase.DONE and updates[-1].reused
-    assert len({update.capture_id for update in updates}) == len(runs)
-
-
 async def test_shutdown_tells_every_caller_the_capture_is_gone(
     stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -306,6 +369,50 @@ async def test_shutdown_tells_every_caller_the_capture_is_gone(
     for follower in followers:
         last = (await follower)[-1]
         assert (last.phase, last.problem) == (CapturePhase.FAILED, CaptureProblem.UNAVAILABLE)
+
+
+async def test_shutdown_before_a_capture_takes_its_first_step_still_tells_its_callers(
+    stores: SnapshotStores, tmp_path: Path
+) -> None:
+    root, checkout = await _edited(tmp_path)
+    snapshots = WorkingCopySnapshots(stores)
+    handle = await snapshots.request_capture(checkout, root)  # its task hasn't run yet
+
+    await snapshots.cancel_captures()
+
+    assert [(each.phase, each.problem) for each in await _collect(handle)][-1] == (
+        CapturePhase.FAILED,
+        CaptureProblem.UNAVAILABLE,
+    )
+    assert snapshots._checkouts[checkout.top_level].subscriptions == []
+
+
+async def test_a_request_still_reading_head_at_shutdown_starts_no_capture(
+    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    root, checkout = await _edited(tmp_path)
+    snapshots = WorkingCopySnapshots(stores)
+    reading, release = asyncio.Event(), asyncio.Event()
+    real_head = snapshot_capture._head
+
+    async def held_head(repository: GitRepository) -> str | None:
+        reading.set()
+        await release.wait()
+        return await real_head(repository)
+
+    monkeypatch.setattr(snapshot_capture, "_head", held_head)
+    pending = asyncio.ensure_future(snapshots.request_capture(checkout, root))
+    await asyncio.wait_for(reading.wait(), 10)
+
+    await snapshots.cancel_captures()
+    release.set()
+    answer = await _collect(await pending)
+
+    assert [(each.phase, each.problem) for each in answer] == [
+        (CapturePhase.FAILED, CaptureProblem.UNAVAILABLE)
+    ]
+    assert not snapshots.capturing(checkout)
+    assert snapshots.latest(checkout, root) is None and not snapshots.capturing(checkout)
 
 
 async def test_callers_past_the_checkout_or_host_limit_are_told_to_ask_later(
@@ -362,13 +469,18 @@ async def test_callers_asking_at_once_never_exceed_the_limits(
     await snapshots.cancel_captures()
 
 
-async def test_asking_again_for_a_checkout_still_changing_answers_with_its_last_snapshot(
+async def test_a_checkout_still_changing_ends_the_stream_and_answers_with_its_last_snapshot(
     stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Asking can't restart a capture that just gave up on an agent committing in a loop."""
+    """E.g. an agent committing in a loop: the stream ends, and asking can't restart it."""
     root, checkout = await _edited(tmp_path)
     clock = [1000.0]
+    monkeypatch.setattr(snapshot_capture.time, "time", lambda: clock[0])
     snapshots = WorkingCopySnapshots(stores, clock=lambda: clock[0])
+    published = (await _collect(await snapshots.request_capture(checkout, root)))[-1].snapshot
+    assert published is not None and published.commit is not None
+    (root / "a.txt").write_text("edited again\n")
+    clock[0] += snapshot_capture.REUSE_WITHIN_S
     runs = []
 
     async def head_moves(*_args: object, **_kwargs: object) -> None:
@@ -376,16 +488,21 @@ async def test_asking_again_for_a_checkout_still_changing_answers_with_its_last_
         raise HeadMoved
 
     monkeypatch.setattr(snapshot_capture, "capture", head_moves)
-    await _collect(await snapshots.request_capture(checkout, root))
+    updates = await _collect(await snapshots.request_capture(checkout, root))
     ran = len(runs)
+
+    assert ran == 1 + snapshot_capture.MAX_RERUNS
+    assert (updates[-1].phase, updates[-1].reused) == (CapturePhase.DONE, True)
+    assert updates[-1].snapshot == published  # the last one published, not a new one
+    assert len({update.capture_id for update in updates}) == ran
     answers = []
     for step in (0, snapshot_capture.RETRY_BYPASS_INTERVAL_S, snapshot_capture.REFRESH_AFTER_S):
         clock[0] += step
         answers.append(await _collect(await snapshots.request_capture(checkout, root)))
 
-    assert [[(each.phase, each.reused) for each in answer] for answer in answers[:2]] == [
-        [(CapturePhase.DONE, True)]
-    ] * 2
+    assert [
+        [(each.phase, each.reused, each.snapshot) for each in answer] for answer in answers[:2]
+    ] == [[(CapturePhase.DONE, True, published)]] * 2
     assert len(runs) == 2 * ran  # once the wait ended, asking captured again
 
 

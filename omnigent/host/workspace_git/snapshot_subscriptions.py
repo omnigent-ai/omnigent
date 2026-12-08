@@ -146,8 +146,14 @@ class CaptureHandle:
             while True:
                 left = ends - time.monotonic()
                 if left <= 0:
+                    # What already arrived goes out as it is, the final message included.
+                    while not subscription.queue.empty():
+                        update = subscription.queue.get_nowait()
+                        yield update
+                        if update.final:
+                            return
                     last = subscription.last
-                    if last is not None:
+                    if last is not None and not last.final:
                         yield replace(last, still_running=True)
                     return
                 try:

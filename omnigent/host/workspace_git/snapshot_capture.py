@@ -524,6 +524,7 @@ class WorkingCopySnapshots:
         self._clock = clock
         self._checkouts: dict[Path, _Checkout] = {}
         self._capture_ids = itertools.count(1)
+        self._closed = False  # shutting down: no capture starts, no caller is let in
 
     def latest(self, checkout: GitRepository, workspace: Path) -> WorkingCopySnapshot | None:
         """The last published snapshot for ``checkout``, starting a capture when one is due.
@@ -550,12 +551,19 @@ class WorkingCopySnapshots:
         most once per :data:`RETRY_BYPASS_INTERVAL_S`. A checkout still changing after the
         rerun cap answers with its last snapshot until its wait ends.
         """
+        if self._closed:
+            return _answer(CapturePhase.FAILED, problem=CaptureProblem.UNAVAILABLE)
         state = self._checkouts.setdefault(checkout.top_level, _Checkout())
         path = self._stores.path_for(checkout.top_level)
         if await asyncio.to_thread(reachable_by_sandboxes, path, workspace):
             return _answer(CapturePhase.FAILED, problem=CaptureProblem.UNAVAILABLE)
+        if self._reusable(state):
+            # A capture finished seconds ago: answer with it, without running Git.
+            return _answer(CapturePhase.DONE, snapshot=state.snapshot, reused=True)
         index_state = _index_state(checkout.git_directory)
         head = await _head(checkout)
+        if self._closed:  # shut down while HEAD was read
+            return _answer(CapturePhase.FAILED, problem=CaptureProblem.UNAVAILABLE)
         # Counted after the awaits: from here on nothing yields before the caller subscribes.
         open_on_host = sum(len(each.subscriptions) for each in self._checkouts.values())
         if (
@@ -583,14 +591,22 @@ class WorkingCopySnapshots:
             if now - state.last_bypass < RETRY_BYPASS_INTERVAL_S:
                 return _answer(CapturePhase.FAILED, problem=state.last_problem)
             state.last_bypass = now
-        elif (
-            state.snapshot is not None
-            and not state.stale
-            and now - state.snapshot.captured_at < REUSE_WITHIN_S
-        ):
+        elif self._reusable(state):
             return _answer(CapturePhase.DONE, snapshot=state.snapshot, reused=True)
         self._start(state, checkout, workspace)
         return self._subscribe(state, Subscription(index_state, head, joined=False))
+
+    def _reusable(self, state: _Checkout) -> bool:
+        """Whether an asked-for capture answers with the last one: idle, current and recent."""
+        now = self._clock()
+        snapshot = state.snapshot
+        return (
+            not state.running()
+            and now >= state.retry_after
+            and snapshot is not None
+            and not state.stale
+            and now - snapshot.captured_at < REUSE_WITHIN_S
+        )
 
     def _subscribe(self, state: _Checkout, subscription: Subscription) -> CaptureHandle:
         state.subscriptions.append(subscription)
@@ -604,6 +620,8 @@ class WorkingCopySnapshots:
 
     def _start(self, state: _Checkout, checkout: GitRepository, workspace: Path) -> None:
         """Start a capture of ``checkout``: the one way a capture begins."""
+        if self._closed:
+            return
         state.started_index = _index_state(checkout.git_directory)
         state.again = False
         state.still_changing = False
@@ -651,7 +669,12 @@ class WorkingCopySnapshots:
         return state is not None and state.failures > 0
 
     async def cancel_captures(self) -> None:
-        """Cancel every capture still running, and wait until each has stopped."""
+        """Stop every capture, wait until each has, and tell every caller still waiting.
+
+        No capture starts and no caller is let in afterwards, including a request that was
+        still reading HEAD when this began.
+        """
+        self._closed = True
         running = [
             state.capturing
             for state in self._checkouts.values()
@@ -659,7 +682,11 @@ class WorkingCopySnapshots:
         ]
         for task in running:
             task.cancel()
-        await asyncio.gather(*running, return_exceptions=True)  # each tells its callers
+        await asyncio.gather(*running, return_exceptions=True)
+        # A capture cancelled before its first step never ran its own cleanup.
+        for state in self._checkouts.values():
+            state.tell(CapturePhase.FAILED, problem=CaptureProblem.UNAVAILABLE)
+            state.subscriptions.clear()
 
     def mark_stale(self, checkout: GitRepository) -> None:
         """Capture ``checkout`` again on the next request."""
@@ -739,9 +766,11 @@ class WorkingCopySnapshots:
                     state.snapshot = snapshot
                     state.store = repository
                     state.stale = False
-                # Finished, with or without a first commit to capture: no failure in a row.
+                # Finished, with or without a first commit to capture: no failure in a row,
+                # and no wait left from one; a stop at the rerun cap sets its own below.
                 state.failures = 0
                 state.timeouts = 0
+                state.retry_after = 0.0
                 self._finish(state, follow=state.again and reruns < MAX_RERUNS)
             except HeadMoved:
                 state.again = True  # nothing published: everyone waiting follows the rerun
