@@ -231,8 +231,9 @@ the header menu), and each place is a separate entry point.
   sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
   `web/src/projectHome/FactorySmokeJourneys.test.tsx` for the main board,
   detail, activity and mention flows).
-  When beta is available, the board's spend control is marked **Beta** and shows
-  the last seven UTC days of approximate spend. Its daily breakdown identifies
+  When beta is available, the spend control in the project title row on desktop
+  and the board controls row on phones is marked **Beta** and shows the last seven
+  UTC days of approximate spend. Its daily breakdown identifies
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.

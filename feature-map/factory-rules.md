@@ -56,7 +56,7 @@ Open an enabled Factory project and select Rules. Choose a section in Rules'
 navigation, or use Copy URL in Ownership & access to share that section.
 An authorized Edit link opens the existing dialog. Switch views with an
 unsent ticket comment or chat message, then return: the open panel and draft remain.
-Use the header ticket search to return to matching tickets on Board.
+Use ticket search in the board controls row to return to matching tickets on Board.
 
 ## Driving it with the repro environment
 

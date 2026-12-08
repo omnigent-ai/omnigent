@@ -161,6 +161,7 @@ function serve({ enabled = true, betaAvailable = true, headerControls = false } 
     shareGate: null as Promise<void> | null,
     refuseShare: false,
     requests: [] as string[],
+    ticketQueries: [] as URLSearchParams[],
   };
   const settings = () => ({
     enabled: state.enabled,
@@ -224,6 +225,8 @@ function serve({ enabled = true, betaAvailable = true, headerControls = false } 
     if (path === `${PROJECT}/factory`) {
       if (state.settingsGate) await state.settingsGate;
       if (method === "PUT") state.enabled = body.enabled;
+      if (method === "GET" && !state.enabled)
+        return json({ error: { code: "not_found", message: "Project not found" } }, 404);
       return json(settings());
     }
     if (path === `${PROJECT}/factory/stages` && method === "PUT") {
@@ -251,12 +254,14 @@ function serve({ enabled = true, betaAvailable = true, headerControls = false } 
           more: false,
         })),
       });
-    if (path === `${PROJECT}/tickets`)
+    if (path === `${PROJECT}/tickets`) {
+      state.ticketQueries.push(new URLSearchParams(requestUrl.search));
       return json(
         page(
           requestUrl.searchParams.get("stage_id") === state.ticket.stage_id ? [state.ticket] : [],
         ),
       );
+    }
     if (path === `${PROJECT}/read-state`)
       return json(
         page([
@@ -1045,7 +1050,7 @@ it("reads activity, loads earlier history and follows an output link", async () 
 });
 
 it.each(["", "login"])(
-  "uses both header rows to filter, search, open a result and save a stage name (pending query %j)",
+  "uses both header rows and preserves settings drafts (pending query %j)",
   async (pendingQuery) => {
     // One HTTP journey catches header controls losing the board state or permission gates.
     const server = serve({ headerControls: true });
@@ -1077,7 +1082,38 @@ it.each(["", "login"])(
     expect(header.getByRole("button", { name: "New ticket" })).toBeVisible();
     expect(header.getByRole("button", { name: "Connections" })).toBeVisible();
     expect(header.queryByRole("searchbox")).toBeNull();
-    const controls = within(screen.getByRole("region", { name: "Board controls" }));
+    // A saved Factory toggle must not remount the real header's unsaved settings form.
+    fireEvent.click(header.getByRole("button", { name: "Project settings" }));
+    const settingsDialog = await screen.findByRole("dialog", { name: "Project settings" });
+    const settingsFields = within(settingsDialog);
+    const worktree = settingsFields.getByTestId("project-settings-worktree");
+    if (worktree.getAttribute("aria-checked") !== "true") fireEvent.click(worktree);
+    const branch = settingsFields.getByTestId("project-settings-base-branch");
+    fireEvent.change(branch, { target: { value: "unsaved-header-branch" } });
+    const toggleFactory = async (enabled: boolean) => {
+      await waitFor(() =>
+        expect(settingsFields.getByRole("switch", { name: "Factory" })).toBeEnabled(),
+      );
+      fireEvent.click(settingsFields.getByRole("switch", { name: "Factory" }));
+      await waitFor(() =>
+        expect(settingsFields.getByRole("switch", { name: "Factory" })).toHaveAttribute(
+          "aria-checked",
+          String(enabled),
+        ),
+      );
+      await waitFor(() => {
+        const newTicketButton = header.queryByText("New ticket");
+        if (enabled) expect(newTicketButton).not.toBeNull();
+        else expect(newTicketButton).toBeNull();
+      });
+      expect(screen.getByRole("dialog", { name: "Project settings" })).toBe(settingsDialog);
+      expect(branch).toHaveValue("unsaved-header-branch");
+      expect(server.enabled).toBe(enabled);
+    };
+    await toggleFactory(false);
+    await toggleFactory(true);
+    fireEvent.click(settingsFields.getByRole("button", { name: "Cancel" }));
+    const controls = within(await screen.findByRole("region", { name: "Board controls" }));
     expect(controls.getByRole("navigation", { name: "Project views" })).toBeVisible();
     const filters = within(controls.getByRole("group", { name: "Filter tickets" }));
     expect(filters.getByRole("button", { name: "All tickets" })).toHaveAttribute(
@@ -1091,8 +1127,31 @@ it.each(["", "login"])(
     );
     fireEvent.click(filters.getByRole("button", { name: "Yours" }));
     expect(filters.getByRole("button", { name: "Yours" })).toHaveAttribute("aria-pressed", "true");
+    await waitFor(() =>
+      expect(
+        server.ticketQueries.some(
+          (params) => params.get("needs") === "input" && params.get("owner") === OWNER,
+        ),
+      ).toBe(true),
+    );
+    const beforeReset = server.ticketQueries.length;
     fireEvent.click(filters.getByRole("button", { name: "All tickets" }));
     expect(filters.getByRole("button", { name: "Yours" })).toHaveAttribute("aria-pressed", "false");
+    expect(filters.getByRole("button", { name: "Needs input" })).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+    expect(filters.getByRole("button", { name: "All tickets" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    await waitFor(() =>
+      expect(
+        server.ticketQueries
+          .slice(beforeReset)
+          .some((params) => !params.has("needs") && !params.has("owner")),
+      ).toBe(true),
+    );
     fireEvent.pointerDown(controls.getByRole("button", { name: "Group tickets into lanes" }), {
       button: 0,
     });
