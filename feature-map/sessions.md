@@ -238,8 +238,15 @@ the header menu), and each place is a separate entry point.
   read it. Disabled beta and older servers without beta availability show no
   spend control.
   The board’s **Team** button opens the roles and role-session controls, starting
-  on the Lead.
-  Under **Reviews changes**, the project owner can use **Add reviewer** and each
+  on the Lead, whose instructions are its **Charter**. Its list runs **New team
+  member** (Managers and the owner), the Lead, the roles, a **Retired** group
+  whose **Restore** brings a role back, and **Routing**. A new member can start
+  from a role template (**Blank**, **Reviewer**, **Designer**, **PM**,
+  **Engineer**) that fills in its name and instructions, then **Add member**.
+  A member's name is edited in its header, and its agent and session settings
+  fold under **Agent & model**, marked **Project defaults** or **Custom**.
+  Under **Routing**, **Receives routed events** picks the router, and under
+  **Reviews changes**, the project owner can use **Add reviewer** and each
   role's **Remove** button to keep an ordered list of up to five reviewers.
   Any selected reviewer can approve changes; tickets entering review go to the
   first listed role. Additional reviewers must be roles created by a person.
