@@ -4992,6 +4992,80 @@ async def test_handle_stop_terminates_process(tmp_path: Path) -> None:
     assert "runner_aaa" not in host._runners
 
 
+@pytest.mark.parametrize(
+    ("launches", "stopped", "still_open"),
+    [
+        # A relaunch's retired runner: conv_a's latest launch is runner_new.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_a")], "runner_old", {"conv_a"}),
+        # /clear continued conv_a as conv_fork on runner_old; conv_fork moved on since.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_fork")], "runner_old", {"conv_fork"}),
+        # The last runner of both stops.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_b")], "runner_old", set()),
+        # conv_a reopened on runner_new while runner_old keeps serving conv_fork,
+        # then runner_new stops: conv_a ends though runner_old's launch still names it.
+        ([("runner_old", "conv_a"), ("runner_new", "conv_a")], "runner_new", {"conv_fork"}),
+    ],
+    ids=[
+        "relaunch-retires-old-runner",
+        "clear-successor-moved-on",
+        "last-runner-stops",
+        "reopened-after-clear",
+    ],
+)
+async def test_handle_stop_closes_chrome_tabs_only_when_the_session_ends(
+    tmp_path: Path, launches: list[tuple[str, str]], stopped: str, still_open: set[str]
+) -> None:
+    """Stopping a runner ends the sessions it is the current runner for.
+
+    That is the runner launched for a session last, else the one that last
+    showed its tabs, as after /clear continued a session on it.
+    """
+    from omnigent.host.chrome_browser_host import ChromeBrowserHost
+    from omnigent.runner.chrome_browser_state import (
+        ChromeBrowserState,
+        read_state,
+        update_state,
+    )
+
+    chrome = ChromeBrowserHost(tmp_path, binary="chrome")
+    chrome.prepare()
+
+    def record(state: ChromeBrowserState) -> None:
+        state.tabs.update({"conv_a": ["tab-a"], "conv_fork": ["tab-fork"]})
+        # /clear continued conv_a as conv_fork on runner_old, which showed both.
+        state.session_runners.update({"conv_a": "runner_old", "conv_fork": "runner_old"})
+
+    update_state(chrome.state_file, record)
+    host = _make_host_process()
+    host._chrome_browser = chrome
+    procs = []
+    try:
+        for runner_id, session_id in launches:
+            proc = subprocess.Popen(
+                ["sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            )
+            procs.append(proc)
+            host._runners[runner_id] = _RunnerHandle(
+                proc=proc, log_path=tmp_path / f"{runner_id}.log", session_id=session_id
+            )
+
+        result = await host._handle_stop(
+            HostStopRunnerFrame(request_id="req_stop", runner_id=stopped)
+        )
+
+        assert result.status == "stopped"
+        state = read_state(chrome.state_file)
+        assert set(state.tabs) == still_open
+        # Chrome isn't running, so the ended sessions' tabs wait, unclaimable, for a retry.
+        tab_of = {"conv_a": "tab-a", "conv_fork": "tab-fork"}
+        assert set(state.closing_tabs) == {tab_of[s] for s in tab_of.keys() - still_open}
+    finally:
+        for proc in procs:
+            proc.kill()
+            proc.wait()
+        await chrome.stop()
+
+
 async def test_handle_stop_unknown_runner() -> None:
     """
     Verify that _handle_stop returns status='failed' for an
@@ -5253,6 +5327,28 @@ def test_reap_orphans_never_steals_tracked_runner_exit_code(tmp_path: Path) -> N
     assert runner.poll() == 42, "reaper corrupted the tracked runner's exit code"
 
     runner.wait()
+
+
+def test_reap_orphans_never_steals_the_host_owned_chrome_exit_code() -> None:
+    """The host's Chrome supervisor reads Chrome's exit code; the reaper leaves it."""
+
+    class _Chrome:
+        child_pid: int | None = None
+
+    host = _make_host_process()
+    chrome = subprocess.Popen(["python3", "-c", "import sys; sys.exit(42)"])
+    host._chrome_browser = _Chrome()  # type: ignore[assignment]
+    host._chrome_browser.child_pid = chrome.pid
+    import psutil
+
+    deadline = time.monotonic() + 5.0
+    while time.monotonic() < deadline and psutil.Process(chrome.pid).status() != "zombie":
+        host._reap_orphans_once()
+        time.sleep(0.05)
+    # Chrome has exited and is reapable; the reaper must still leave it.
+    host._reap_orphans_once()
+
+    assert chrome.wait(timeout=5) == 42
 
 
 def test_reaper_does_not_steal_host_owned_subprocess_exit_code(tmp_path: Path) -> None:
@@ -5703,6 +5799,7 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
         "OMNIGENT_DEBUG_LOG_CLIENT_SECRET_COMMAND": "credential-helper --format raw",
         "OMNIGENT_MCP_AUTH_STATUS_FILE": "/srv/omnigent/mcp-auth-status.json",
         "OMNIGENT_CHROME_BROWSER_CDP_URL": "http://127.0.0.1:9222",
+        "OMNIGENT_CHROME_BROWSER_STATE_FILE": "/srv/omnigent/chrome-browser/state.json",
     }
 
     env = _build_runner_env(
@@ -5753,6 +5850,8 @@ def test_build_runner_env_allowlists_host_env_and_strips_secrets(tmp_path: Path)
     assert env["OMNIGENT_MCP_AUTH_STATUS_FILE"] == "/srv/omnigent/mcp-auth-status.json"
     # The runner's Chrome browser bridge attaches to this loopback DevTools address.
     assert env["OMNIGENT_CHROME_BROWSER_CDP_URL"] == "http://127.0.0.1:9222"
+    # ...and records which session owns which tab in the host's state file.
+    assert env["OMNIGENT_CHROME_BROWSER_STATE_FILE"] == "/srv/omnigent/chrome-browser/state.json"
     # KUBECONFIG is a filesystem path (not a secret) — kubectl, helm, k9s
     # need it to resolve the user's cluster contexts and namespaces.
     assert env["KUBECONFIG"] == "/home/alice/.kube/config"

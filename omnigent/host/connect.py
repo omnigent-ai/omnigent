@@ -15,6 +15,7 @@ import contextlib
 import errno
 import functools
 import importlib
+import itertools
 import json
 import logging
 import os
@@ -259,6 +260,7 @@ from omnigent.util.tunnel_limits import (
 from omnigent.version import VERSION
 
 if TYPE_CHECKING:
+    from omnigent.host.chrome_browser_host import ChromeBrowserHost
     from omnigent.host.mcp_tools import HostMcpTools
     from omnigent.host.workspace_binding import WorkspaceSocketBinding
     from omnigent.host.workspace_service import WorkspaceSocket
@@ -895,6 +897,9 @@ _RUNNER_ENV_ALLOWLIST: frozenset[str] = frozenset(
         # Loopback DevTools address (not a secret) of the Chrome the Chrome
         # browser tab shows; runners need it to attach.
         "OMNIGENT_CHROME_BROWSER_CDP_URL",
+        # Path of the host-owned Chrome's state file, where runners record
+        # which session owns which tab.
+        "OMNIGENT_CHROME_BROWSER_STATE_FILE",
     }
     # Windows system / profile constants (SYSTEMROOT is mandatory for Winsock,
     # USERPROFILE for Path.home(), etc.); a no-op on POSIX. See _platform.
@@ -1275,6 +1280,10 @@ def _with_model_configuration_source(
     return [{**model, "source": source} for model in models]
 
 
+# Orders runner handles by launch; see _RunnerHandle.launch_order.
+_RUNNER_LAUNCH_ORDER = itertools.count()
+
+
 @dataclass
 class _RunnerHandle:
     """A spawned runner subprocess and where its output lands.
@@ -1295,6 +1304,8 @@ class _RunnerHandle:
         or superseded launches, even after the exit watcher pops them.
     :param create_time: Process start time recorded while the runner was
         alive, used to reject a reused PID before signalling a forked runner.
+    :param launch_order: Increases with each handle, so the latest launch for
+        a session can be told from an older runner that still names it.
     """
 
     proc: subprocess.Popen[bytes] | ZygoteRunnerProc
@@ -1303,6 +1314,7 @@ class _RunnerHandle:
     connect_marker: Path | None = None
     stop_requested: bool = False
     create_time: float | None = None
+    launch_order: int = dataclass_field(default_factory=lambda: next(_RUNNER_LAUNCH_ORDER))
 
 
 @dataclass(frozen=True)
@@ -1376,6 +1388,7 @@ class HostProcess:
         lifecycle_lock: DaemonLifecycleLock | None = None,
         interactive_shells: list[str] | None = None,
         server_still_ours: Callable[[], bool] | None = None,
+        chrome_browser: ChromeBrowserHost | None = None,
     ) -> None:
         """Initialize the host process.
 
@@ -1389,7 +1402,10 @@ class HostProcess:
         :param server_still_ours: For a local-mode host, reports whether the
             local server it started is still the one on ``server_url``; while
             it is ``False`` each attempt is treated as refused instead of dialing.
+        :param chrome_browser: The Chrome this host owns for the Chrome browser
+            tab, or ``None`` when host-owned Chrome is off.
         """
+        self._chrome_browser = chrome_browser
         self._identity = identity
         self._server_url = server_url.rstrip("/")
         self._server_still_ours = server_still_ours
@@ -1612,6 +1628,10 @@ class HostProcess:
         zygote_pid = self._zygote.unreaped_pid if self._zygote is not None else None
         if zygote_pid is not None:
             pids.add(zygote_pid)
+        # asyncio collects the host-owned Chrome's exit; the supervisor reads its code.
+        chrome_pid = self._chrome_browser.child_pid if self._chrome_browser is not None else None
+        if chrome_pid is not None:
+            pids.add(chrome_pid)
         pids.update(
             pid
             for active in self._active_harness_logins.values()
@@ -2685,6 +2705,22 @@ class HostProcess:
         # freeze the daemon's control handler.
         await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
         _logger.info("Stopped runner %s", frame.runner_id)
+        if self._chrome_browser is not None:
+            # Sessions whose current runner this was end; their tabs go with them. A
+            # session's latest launch decides, so a relaunch keeps its session's tabs.
+            launches = sorted(
+                [*self._runners.items(), (frame.runner_id, handle)],
+                key=lambda item: item[1].launch_order,
+            )
+            latest_launches = {
+                launched.session_id: launched_id
+                for launched_id, launched in launches
+                if launched.session_id
+            }
+            try:
+                await self._chrome_browser.close_runner_tabs(frame.runner_id, latest_launches)
+            except Exception:
+                _logger.warning("Could not close the session's Chrome tabs", exc_info=True)
         _print_host_status(
             f"  ↓ Runner stopped: {frame.runner_id}",
             runner_id=frame.runner_id,
@@ -5379,6 +5415,8 @@ class HostProcess:
             watch_for_resume(self._on_resume_from_suspend), name="host-suspend-watch"
         )
         self._workspace_binding = self._bind_workspace_socket()
+        if self._chrome_browser is not None:
+            await self._chrome_browser.start()
         # Warm the runner zygote now: start() blocks on its one-time import
         # of the runner graph (~1-2s), which otherwise lands inside the first
         # session launch of the daemon's life. Best-effort — a failure
@@ -5656,6 +5694,9 @@ class HostProcess:
                 with contextlib.suppress(asyncio.CancelledError, Exception):
                     await watcher
             self._cleanup_runners()
+            if self._chrome_browser is not None:
+                with contextlib.suppress(Exception):
+                    await self._chrome_browser.stop()
             # Final drain: _cleanup_runners has just reaped the tracked
             # runners via Popen, so any of their still-orphaned tool
             # grandchildren are now reapable and no tracked pid can be stolen.
@@ -6774,6 +6815,7 @@ def run_host_process(
     lifecycle_lock: DaemonLifecycleLock | None = None,
     interactive_shells: list[str] | None = None,
     server_still_ours: Callable[[], bool] | None = None,
+    chrome_browser: bool = False,
 ) -> None:
     """Entry point for ``omnigent host``.
 
@@ -6794,6 +6836,8 @@ def run_host_process(
     :param interactive_shells: Optional shell inventory override for tests.
         By default the host discovers its installed shells once at startup.
     :param server_still_ours: Local-mode ownership check; see :class:`HostProcess`.
+    :param chrome_browser: Run a host-owned Chrome for the Chrome browser tab
+        (``--chrome-browser``), as the ``host.chrome_browser: host`` setting does.
     :raises SystemExit: With :data:`HOST_FATAL_EXIT_CODE` when the tunnel
         fails permanently (auth / authorization / outdated server, or a
         loopback server that is gone). The actionable cause is printed
@@ -6839,6 +6883,7 @@ def run_host_process(
             lifecycle_lock=lifecycle_lock,
             interactive_shells=interactive_shells,
             server_still_ours=server_still_ours,
+            chrome_browser=chrome_browser,
         )
     except BaseException as exc:
         # A stop signal already being handled owns the exit: never returns then.
@@ -6889,6 +6934,7 @@ def _serve_host_until_exit(
     lifecycle_lock: DaemonLifecycleLock | None,
     interactive_shells: list[str] | None,
     server_still_ours: Callable[[], bool] | None = None,
+    chrome_browser: bool = False,
 ) -> bool:
     """Run the host until it exits; see :func:`run_host_process`.
 
@@ -6973,6 +7019,26 @@ def _serve_host_until_exit(
     configure_host_databricks(server_url, identity.host_id)
     _generate_ucode_configs()
 
+    from omnigent.host.chrome_browser_host import (
+        ChromeProfileInUseError,
+        configure_chrome_browser_host,
+    )
+    from omnigent.process_logging import data_dir
+
+    # Before anything spawns runners, which read the Chrome's address from the env.
+    chrome_browser_host: ChromeBrowserHost | None = None
+    try:
+        chrome_browser_host = configure_chrome_browser_host(
+            data_dir(), config_path=path, requested=chrome_browser
+        )
+    except ChromeProfileInUseError as exc:
+        # Launching would kill the other host's Chrome and wipe its tab records.
+        _print_host_status(f"✗ Chrome browser: {exc}", stderr=True)
+    if chrome_browser_host is not None:
+        _print_host_status(f"Chrome browser: host-owned Chrome on {chrome_browser_host.cdp_url}")
+        # A stop signal ends the host without its async teardown; stop Chrome then too.
+        crash_reporting.set_signal_exit_callback(chrome_browser_host.stop_for_signal_exit)
+
     if lifecycle_lock is None and daemon_target is not None:
         lifecycle_lock = DaemonLifecycleLock.for_target(daemon_target)
     host = HostProcess(
@@ -6981,6 +7047,7 @@ def _serve_host_until_exit(
         lifecycle_lock=lifecycle_lock,
         interactive_shells=interactive_shells,
         server_still_ours=server_still_ours,
+        chrome_browser=chrome_browser_host,
     )
     crash_reporting.set_hangup_callback(host.signal_runners_finish_work)
     try:
@@ -7003,4 +7070,5 @@ def _serve_host_until_exit(
         # Serving is over: drop the callback so a hangup during the exit-drain
         # window cannot signal runners through a torn-down host.
         crash_reporting.set_hangup_callback(None)
+        crash_reporting.set_signal_exit_callback(None)
     return host.lifecycle_lost

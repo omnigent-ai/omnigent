@@ -10463,6 +10463,17 @@ def _host_stop_command(explicit_server: str | None) -> str:
         "launching the browser login flow. Use this in scripts and CI."
     ),
 )
+@click.option(
+    "--chrome-browser",
+    "chrome_browser",
+    is_flag=True,
+    default=False,
+    help=(
+        "Run a Chrome owned by this host for the Chrome browser tab, with its own "
+        "profile. Same as `chrome_browser: host` under `host:` in config.yaml, "
+        "which also covers background and desktop-started hosts."
+    ),
+)
 @click.pass_context
 def host(
     ctx: click.Context,
@@ -10471,6 +10482,7 @@ def host(
     no_open: bool,
     open_in_desktop: bool,
     non_interactive: bool,
+    chrome_browser: bool,
 ) -> None:
     """
     Register this machine as a host with a server.
@@ -10511,6 +10523,8 @@ def host(
     :param non_interactive: When ``True``, never launch the browser login
         for an un-authed remote server — fail with the ``omnigent login``
         hint instead.
+    :param chrome_browser: When ``True``, this foreground host runs its own
+        Chrome for the Chrome browser tab.
     """
     ctx.ensure_object(dict)
     ctx.obj["server"] = server
@@ -10530,6 +10544,11 @@ def host(
     # the sign-in pre-flight.
     remote_mode = bool(server)
 
+    if background and chrome_browser:
+        raise click.UsageError(
+            "--chrome-browser applies to a foreground host. For a background host, set "
+            "`chrome_browser: host` under `host:` in config.yaml."
+        )
     if background:
         _run_background_host(
             server,
@@ -10605,7 +10624,10 @@ def host(
             cfg=cfg,
         )
         run_host_process(
-            server_url=server, daemon_target=target, server_still_ours=server_still_ours
+            server_url=server,
+            daemon_target=target,
+            server_still_ours=server_still_ours,
+            chrome_browser=chrome_browser,
         )
         stopped_cleanly = True
     except KeyboardInterrupt:
