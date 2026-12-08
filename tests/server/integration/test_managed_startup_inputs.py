@@ -1010,6 +1010,7 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
         "retry_during_receipt",
         "settled_before_next_stamp",
         "two_replica_retry",
+        "stale_rollback_before_stamp",
     ],
 )
 async def test_saved_input_receipt_deadline_survives_restarts(
@@ -1147,6 +1148,80 @@ async def test_saved_input_receipt_deadline_survives_restarts(
         assert await context.claim(store, conv.id)
         service._watch_receipt(conv.id, first.id)
         await poll_until_async(lambda: len(sleeps) == 1, timeout_s=2)
+        if restart_at == "stale_rollback_before_stamp":
+            # Recovery must never see a new claim carrying its rolled-back attempt's stamp.
+            from sqlalchemy import event
+            from sqlalchemy.orm import Session
+
+            stamp = store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))[
+                startup_inputs.SENT_AT_LABEL
+            ]
+
+            def fail_cleanup(_conn, _cursor, statement, _params, _execution, _many):
+                if (
+                    statement.lstrip().upper().startswith("SELECT")
+                    and "conversation_labels" in statement
+                ):
+                    raise RuntimeError("cleanup read unavailable")
+
+            event.listen(store._conv_engine, "before_cursor_execute", fail_cleanup)
+            try:
+                await context._unclaim(store, conv.id, sent_attempt=stamp)
+            finally:
+                event.remove(store._conv_engine, "before_cursor_execute", fail_cleanup)
+            assert store.get_item(conv.id, first.id).status == "in_progress"
+            assert (
+                store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))[
+                    startup_inputs.SENT_AT_LABEL
+                ]
+                == stamp
+            )
+            assert (
+                sum(
+                    "Unable to clear hand-off time" in record.getMessage()
+                    for record in caplog.records
+                )
+                == 1
+            )
+            await service.shutdown()
+            now += 700
+            recovered = ManagedStartupInputs(SqlAlchemyConversationStore(db_uri), HostRegistry())
+            services.append(recovered)
+            entered, release = threading.Event(), threading.Event()
+
+            def pause_after_claim(_session):
+                if not entered.is_set():
+                    entered.set()
+                    assert release.wait(10), "new claim was not released"
+
+            event.listen(Session, "after_commit", pause_after_claim)
+            claiming = asyncio.create_task(
+                StartupInputContext(app, Headers(), first.created_by, first.id).claim(
+                    store, conv.id
+                )
+            )
+            try:
+                assert await asyncio.to_thread(entered.wait, 10), "new claim did not commit"
+                recovered._watch_receipt(conv.id, first.id)
+                await poll_until_async(
+                    lambda: (
+                        len(sleeps) > 1 and (sleeps[-1][0] > 0 or not recovered._receipt_watches)
+                    ),
+                    timeout_s=5,
+                )
+                assert store.get_item(conv.id, first.id).status == "incomplete"
+                assert sleeps[-1][0] == 600.0
+                assert (
+                    store.get_labels(conv.id, (startup_inputs.SENT_AT_LABEL,))[
+                        startup_inputs.SENT_AT_LABEL
+                    ]
+                    != stamp
+                )
+            finally:
+                release.set()
+                await claiming
+                event.remove(Session, "after_commit", pause_after_claim)
+            return
         if restart_at == "two_replica_retry":
             # A recovered watcher must not use an old attempt's deadline to fail a retry.
             from sqlalchemy import event
@@ -2779,15 +2854,6 @@ async def test_saved_delivery_identifies_failed_boundary(
             "omnigent.server.routes.sessions._get_runner_client",
             AsyncMock(side_effect=ConnectionError("runner unavailable")),
         )
-    elif failed_stage == "input_claim":
-        original = env.conv_store.transition_pending_input
-
-        def fail_claim(*args, **kwargs):
-            if kwargs.get("status") == "incomplete":
-                raise RuntimeError("claim unavailable")
-            return original(*args, **kwargs)
-
-        monkeypatch.setattr(env.conv_store, "transition_pending_input", fail_claim)
     elif failed_stage == "dispatch_bookkeeping":
         from omnigent.server.routes._sessions import orchestration
 
@@ -2810,64 +2876,52 @@ async def test_saved_delivery_identifies_failed_boundary(
         )
     try:
         startup = env.app.state.startup_inputs
-        if timestamp_fault:
+        if timestamp_fault or failed_stage == "input_claim":
             from sqlalchemy import event
 
             from omnigent.server.startup_inputs import SENT_AT_LABEL
 
-            timestamp_failed = False
-            rollback_failed = False
+            claim_failed = False
 
-            def fail_timestamp_write(_conn, _cursor, statement, _params, execution, _many):
-                nonlocal timestamp_failed, rollback_failed
+            def fail_claim_transaction(_conn, _cursor, statement, _params, execution, _many):
+                nonlocal claim_failed
                 sql = statement.lstrip().upper()
+                matches_stage = (
+                    sql.startswith("SELECT")
+                    if failed_stage == "input_claim"
+                    else sql.startswith(("INSERT", "UPDATE"))
+                )
                 if (
-                    not timestamp_failed
-                    and sql.startswith(("INSERT", "UPDATE"))
+                    not claim_failed
+                    and matches_stage
                     and any(
                         SENT_AT_LABEL in parameters.values()
                         for parameters in execution.compiled_parameters
                     )
                 ):
-                    timestamp_failed = True
-                    raise RuntimeError("timestamp write unavailable")
-                if (
-                    timestamp_failed
-                    and not rollback_failed
-                    and sql.startswith("SELECT")
-                    and "FROM CONVERSATION_LABELS" in sql
-                ):
-                    rollback_failed = True
-                    raise RuntimeError("rollback label read unavailable")
+                    claim_failed = True
+                    raise RuntimeError("claim transaction unavailable")
 
             event.listen(
-                env.conv_store._conv_engine, "before_cursor_execute", fail_timestamp_write
+                env.conv_store._conv_engine, "before_cursor_execute", fail_claim_transaction
             )
             try:
                 await startup._deliver(env.app, session_id, entry)
             finally:
                 event.remove(
-                    env.conv_store._conv_engine, "before_cursor_execute", fail_timestamp_write
+                    env.conv_store._conv_engine, "before_cursor_execute", fail_claim_transaction
                 )
             saved = env.conv_store.get_item(session_id, entry.id)
             assert saved is not None and saved.status == "in_progress"
-            assert timestamp_failed and rollback_failed
+            assert claim_failed
+            assert env.conv_store.get_labels(session_id, (SENT_AT_LABEL,)) == {}
             assert not [event for event in forwarded if event.get("type") == "message"]
             assert not [
                 item for item in env.conv_store.list_items(session_id).data if item.type == "error"
             ]
             assert startup._closed_retry_wait((current_workspace_id(), session_id)) > 0
             assert "input stays queued" in caplog.text
-            assert (
-                len(
-                    [
-                        record
-                        for record in caplog.records
-                        if "Unable to clear hand-off time" in record.getMessage()
-                    ]
-                )
-                == 1
-            )
+            assert "Unable to clear hand-off time" not in caplog.text
             await startup._deliver(env.app, session_id, entry)
             await startup._deliver(env.app, session_id, entry)
             assert len([event for event in forwarded if event.get("type") == "message"]) == 1

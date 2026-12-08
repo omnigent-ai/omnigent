@@ -258,13 +258,26 @@ class StartupInputContext:
         start_fire_stage("input_claim", session_id=session_id)
         # Read before the transition, so a switch that can't be read leaves the input queued.
         capped = self.factory_level_cap is not None and enabled(self.app, self.user_id)
-        won = await to_thread_joined(
-            store.transition_pending_input,
-            session_id,
-            self.input_id,
-            expected="in_progress",
-            status="incomplete",
-        )
+        sent_attempt = f"{self.input_id}:{time.time()}:{uuid4().hex}"
+        try:
+            labels = await to_thread_joined(store.get_labels, session_id, (SENT_AT_LABEL,))
+            won = await to_thread_joined(
+                store.transition_pending_input,
+                session_id,
+                self.input_id,
+                expected="in_progress",
+                status="incomplete",
+                delivery_claim=DeliveryClaim(
+                    session_id, SENT_AT_LABEL, labels.get(SENT_AT_LABEL), sent_attempt
+                ),
+            )
+        except Exception:
+            _logger.exception(
+                "Unable to claim saved message for session %s; input stays queued", session_id
+            )
+            won = False
+        if not won:
+            self.deferred = True
         # ``capped`` implies a cap; the repeated check narrows its type.
         if won and capped and self.factory_level_cap is not None:
             # Only the claim's winner reserves, and before the prompt is sent: a claimant
@@ -279,7 +292,7 @@ class StartupInputContext:
                 self.deferred = await to_thread_joined(inputs_closed, store, session_id)
             except BaseException:
                 self.deferred = False
-                await self._unclaim(store, session_id)
+                await self._unclaim(store, session_id, sent_attempt=sent_attempt)
                 raise
             if self.deferred:
                 # The terminal is moving to a new session, which this input must not
@@ -290,25 +303,7 @@ class StartupInputContext:
                     self.input_id,
                     session_id,
                 )
-                await self._unclaim(store, session_id)
-                won = False
-        if won:
-            sent_attempt = f"{self.input_id}:{time.time()}:{uuid4().hex}"
-            try:
-                # Persist before handing off, including a send whose reply never comes.
-                await to_thread_joined(
-                    store.set_labels,
-                    session_id,
-                    {SENT_AT_LABEL: sent_attempt},
-                )
-            except BaseException as exc:
                 await self._unclaim(store, session_id, sent_attempt=sent_attempt)
-                if not isinstance(exc, Exception):
-                    raise
-                _logger.exception(
-                    "Unable to save hand-off time for session %s; input stays queued", session_id
-                )
-                self.deferred = True
                 won = False
         self.submitted = won
         if self.submitted:
@@ -327,6 +322,8 @@ class StartupInputContext:
             status="in_progress",
         )
         if sent_attempt is not None:
+            # A stale stamp on a queued row is harmless: the next claim replaces it
+            # atomically with its own stamp, and expiry checks both state and stamp.
             try:
                 labels = await to_thread_joined(store.get_labels, session_id, (SENT_AT_LABEL,))
                 if labels.get(SENT_AT_LABEL) == sent_attempt:

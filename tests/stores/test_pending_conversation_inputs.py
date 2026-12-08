@@ -50,6 +50,35 @@ def test_expiry_claim_mismatch_leaves_input_and_label_unchanged(db_uri):
     assert store.get_labels(conversation.id, (label_key,)) == {label_key: "attempt-b"}
 
 
+def test_claim_inserts_stamp_only_when_label_is_absent(db_uri):
+    # A refused initial stamp must leave both the saved input and the label untouched.
+    store = SqlAlchemyConversationStore(db_uri)
+    conversation = store.create_conversation()
+    [saved] = store.append(conversation.id, [_input()])
+    label_key = "omnigent.startup.sent"
+    claim = DeliveryClaim(conversation.id, label_key, None, "new-attempt")
+    store.set_labels(conversation.id, {label_key: "old-attempt"})
+    assert not store.transition_pending_input(
+        conversation.id,
+        saved.id,
+        expected="in_progress",
+        status="incomplete",
+        delivery_claim=claim,
+    )
+    assert store.get_item(conversation.id, saved.id) == saved
+    assert store.get_labels(conversation.id, (label_key,)) == {label_key: "old-attempt"}
+    store.delete_label(conversation.id, label_key)
+    assert store.transition_pending_input(
+        conversation.id,
+        saved.id,
+        expected="in_progress",
+        status="incomplete",
+        delivery_claim=claim,
+    )
+    assert store.get_item(conversation.id, saved.id).status == "incomplete"
+    assert store.get_labels(conversation.id, (label_key,)) == {label_key: "new-attempt"}
+
+
 def test_restart_and_concurrent_submission_claims(db_uri, monkeypatch):
     first = SqlAlchemyConversationStore(db_uri)
     second = SqlAlchemyConversationStore(db_uri)

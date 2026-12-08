@@ -33,7 +33,7 @@ class DeliveryClaim:
 
     conversation_id: str
     label_key: str
-    expected: str
+    expected: str | None
     completed: str
 
 
@@ -671,6 +671,7 @@ class ConversationStore(ABC):
 
         A lost delivery claim changes neither the label nor the input. The completed
         label value may equal the expected value to fence without replacing it.
+        An expected label value of None requires absence and inserts the completed value.
         A None status discards a canceled, unsent input.
         """
         raise NotImplementedError

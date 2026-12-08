@@ -733,6 +733,23 @@ def _dialect_upsert_labels(
 
 
 def _apply_delivery_claim(session: Session, claim: DeliveryClaim) -> bool:
+    if claim.expected is None:
+        from sqlalchemy.exc import IntegrityError
+
+        try:
+            with session.begin_nested():
+                session.execute(
+                    insert(SqlConversationLabel).values(
+                        workspace_id=current_workspace_id(),
+                        conversation_id=claim.conversation_id,
+                        key=claim.label_key,
+                        value=claim.completed,
+                        updated_at=now_epoch(),
+                    )
+                )
+        except IntegrityError:
+            return False
+        return True
     changed = cast(
         "CursorResult[Any]",
         session.execute(
