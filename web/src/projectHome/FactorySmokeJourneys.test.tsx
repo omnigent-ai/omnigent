@@ -461,6 +461,7 @@ it.each(["owner", "shared", "factory-off", "automations-off", "projects-off", "u
         projectId={PROJECT_ID}
         projectName="Payments"
         owner={mode !== "shared"}
+        slackAvailable={false}
         onOpenSlackSettings={() => undefined}
       />,
       undefined,
@@ -488,6 +489,7 @@ it.each(["owner", "shared", "factory-off", "automations-off", "projects-off", "u
     }
     await screen.findAllByText("No automations configured.");
     expect(taskReads()).toHaveLength(1);
+    expect(screen.getByRole("button", { name: "Manage channel links" })).toBeDisabled();
     fireEvent.click(screen.getByRole("button", { name: "Connections" }));
     await act(() => view.client.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY }));
     expect(taskReads()).toHaveLength(1);
@@ -518,6 +520,7 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
   server.taskRows = [
     { ...base, id: "never", name: "New source" },
     { ...base, id: "paused", name: "Paused source", state: "paused" },
+    { ...base, id: "unknown", name: "Unknown source", state: "", last_run_status: "" },
     {
       ...base,
       id: "completed",
@@ -547,18 +550,20 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
   );
   fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
   await screen.findByText("New source");
-  for (const text of [
-    "State: Active",
-    "State: Completed",
-    "State: Paused",
-    "Last run: Never run",
-    "Last run: Succeeded",
-    "Last run: Failed",
-    "Last run: Running",
-    "Last run: Scheduled",
-    "Last run: Incomplete",
-  ])
-    expect(screen.getAllByText(text).length).toBeGreaterThan(0);
+  for (const [name, state, lastRun] of [
+    ["New source", "Active", "Never run"],
+    ["Paused source", "Paused", "Never run"],
+    ["Finite source", "Completed", "Succeeded"],
+    ["Unknown source", "Unavailable", "Unavailable"],
+    ["failed source", "Active", "Failed"],
+    ["running source", "Active", "Running"],
+    ["scheduled source", "Active", "Scheduled"],
+    ["incomplete source", "Active", "Incomplete"],
+  ]) {
+    const row = within(screen.getByText(name).parentElement!);
+    expect(row.getByText(`State: ${state}`)).toBeVisible();
+    expect(row.getByText(`Last run: ${lastRun}`)).toBeVisible();
+  }
   expect(screen.queryByText("Someone else's source")).toBeNull();
   expect(screen.queryByText("Another project")).toBeNull();
   expect(screen.queryByText("PRIVATE provider detail")).toBeNull();
@@ -588,6 +593,14 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
   expect(server.requests.some((request) => request.startsWith("POST"))).toBe(false);
   fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
   await waitFor(() => expect(screen.getByRole("button", { name: "Connections" })).toHaveFocus());
+  // Follow the real board handoff so a wired callback alone cannot satisfy this journey.
+  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
+  fireEvent.click(await screen.findByRole("button", { name: "Manage channel links" }));
+  const settings = await screen.findByRole("dialog", { name: "Project settings" });
+  expect(await within(settings).findByText("Slack channels")).toBeVisible();
+  await waitFor(() =>
+    expect(screen.queryByRole("heading", { name: "Connections", hidden: true })).toBeNull(),
+  );
 });
 
 it("opens a ticket, edits it, mentions a role and attaches a pull request", async () => {
