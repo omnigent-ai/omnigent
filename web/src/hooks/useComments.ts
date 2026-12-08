@@ -229,7 +229,8 @@ export function useUpdateComment(sessionId: string) {
  * `null` as "no agent, hide the button".
  */
 export function useSendCommentsToAgent(sessionId: string, agentId: string) {
-  const gridEnabled = isFeatureEnabled(useServerInfo(), "grid_sessions_display_ui");
+  const serverInfo = useServerInfo();
+  const gridEnabled = isFeatureEnabled(serverInfo, "grid_sessions_display_ui");
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (payload: {
@@ -244,7 +245,12 @@ export function useSendCommentsToAgent(sessionId: string, agentId: string) {
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(request),
+          body: JSON.stringify({
+            ...request,
+            ...(serverInfo !== "loading" && serverInfo.comment_send_cards
+              ? { format: "cards" }
+              : {}),
+          }),
         },
       );
       if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);

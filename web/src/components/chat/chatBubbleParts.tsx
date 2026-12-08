@@ -45,6 +45,7 @@ import {
   type MessageResponseProps,
 } from "@/components/ai-elements/message";
 import { Shimmer } from "@/components/ai-elements/shimmer";
+import { renderCommentThread } from "./CommentThreadPreview";
 import { renderLocalReviewComment } from "./LocalReviewCommentPreview";
 import { omitIncompleteLocalReviewComment } from "@/lib/localReviewComments";
 import { DesignRequestBody } from "@/components/BrowserPane/designTools/DesignRequestMessage";
@@ -1122,6 +1123,7 @@ function UserMessageMarkdown({ text, leadingCommand }: { text: string; leadingCo
       linkPullRequestRefs
       remarkRehypeOptions={USER_MESSAGE_REMARK_REHYPE_OPTIONS}
       renderLocalReviewComment={renderLocalReviewComment}
+      renderCommentThread={renderCommentThread}
       leadingCommand={leadingCommand}
     >
       {text}

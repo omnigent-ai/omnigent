@@ -13,7 +13,7 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/routing";
-import { createContext, useContext, useMemo, useState } from "react";
+import { Fragment, createContext, useContext, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   BotIcon,
@@ -27,6 +27,7 @@ import { toast } from "sonner";
 import { defaultRemarkPlugins } from "streamdown";
 import remarkBreaks from "remark-breaks";
 import { normalizeExplicitMathDelimiters } from "@/components/ai-elements/mathMarkdown";
+import { commentThreadEnvelopes } from "@/lib/commentThreads";
 import { MessageResponse } from "@/components/ai-elements/message";
 import {
   parsePullRequestRefHref,
@@ -1242,6 +1243,35 @@ export function FilePathAwareMessageResponse({
     [isString, children],
   );
   if (pathological) {
+    const renderThread = props.renderCommentThread;
+    const envelopes = renderThread ? commentThreadEnvelopes(children as string) : [];
+    if (renderThread && envelopes.length) {
+      const text = children as string;
+      const renderText = (value: string, first = false) =>
+        value && (
+          <FilePathAwareMessageResponse
+            {...props}
+            breaks={breaks}
+            literalHtml={literalHtml}
+            leadingCommand={first ? leadingCommand : undefined}
+            isStreaming={isStreaming}
+            linkPullRequestRefs={linkPullRequestRefs}
+          >
+            {value}
+          </FilePathAwareMessageResponse>
+        );
+      return (
+        <div className={props.className}>
+          {envelopes.map(({ start, thread }, index) => (
+            <Fragment key={start}>
+              {renderText(text.slice(envelopes[index - 1]?.end ?? 0, start), index === 0)}
+              {renderThread(thread)}
+            </Fragment>
+          ))}
+          {renderText(text.slice(envelopes[envelopes.length - 1]!.end))}
+        </div>
+      );
+    }
     return <PlainTextFallback text={children as string} className={props.className} />;
   }
 

@@ -9,6 +9,11 @@ the header menu), and each place is a separate entry point.
 
 ## Sub-features
 
+- `comment-thread-cards`: With `comment_send_cards`, **Address All** sends file
+  comment threads as chat cards. Each card's **Open comment** link returns to
+  that file and comment in the current session. See
+  [File comment replies](markdown-editor.md#file-comment-replies) for thread controls.
+
 - `siblings`: **Add nested agent** creates a private, fresh conversation in the
   same sidebar family. Its composer follows the server's Add Agent destination
   policy and offers only the clicked member's ephemeral host among existing

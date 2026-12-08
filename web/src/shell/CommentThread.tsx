@@ -9,12 +9,11 @@ import {
   type CommentReply,
 } from "@/hooks/useCommentReplies";
 import { useOptionalCommentSender } from "@/hooks/CommentSenderContext";
-import { getCurrentAuthorId } from "@/lib/identity";
 import { useCommentThreadDraft } from "@/hooks/CommentThreadDraftContext";
 import { hasCommandModifier } from "@/lib/hotkeys";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { avatarStyle, formatCommentTime } from "./commentPresentation";
+import { avatarStyle, formatCommentTime, ownsReply, replyName } from "./commentPresentation";
 
 const EMPTY_REPLIES: CommentReply[] = [];
 
@@ -25,19 +24,6 @@ interface CommentThreadProps {
   canAddress: boolean;
   now: Date;
   onSelect?: () => void;
-}
-
-function ownsReply(reply: Pick<CommentReply, "author_kind" | "created_by">) {
-  return (
-    reply.author_kind === "user" &&
-    (reply.created_by == null || reply.created_by === getCurrentAuthorId())
-  );
-}
-
-function replyName(reply: Pick<CommentReply, "author_kind" | "created_by">) {
-  if (reply.author_kind === "agent") return reply.created_by ?? "Agent";
-  if (ownsReply(reply) || reply.created_by === null) return "You";
-  return reply.created_by;
 }
 
 export function CommentThread(props: CommentThreadProps) {
