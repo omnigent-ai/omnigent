@@ -103,6 +103,7 @@ from omnigent.server.routes.sessions import announce_projects_changed
 from omnigent.server.schemas import (
     ApplySetupRequest,
     CreateProjectRequest,
+    ImportSetupRequest,
     ProjectIdentityBranchRequest,
     ProjectIdentityBranchResponse,
     ProjectIdentityRequest,
@@ -592,6 +593,13 @@ def _open_assigned_titles(tickets: Any, project: Project, name: str) -> list[str
         if not page.get("has_more"):
             return titles
         after = page.get("last_id")
+
+
+def role_summary_line(instructions: str) -> str:
+    """A role's first sentence, at most 200 characters, as its one-line summary."""
+    text = " ".join(instructions.split())
+    sentence = re.split(r"(?<=[.!?])\s", text, maxsplit=1)[0] if text else ""
+    return sentence if len(sentence) <= 200 else f"{sentence[:199].rstrip()}…"
 
 
 def setup_outcome_text(results: list[dict[str, Any]]) -> str:
@@ -1573,6 +1581,150 @@ def create_projects_router(
                 "in person",
                 code=ErrorCode.FORBIDDEN,
             )
+
+    async def _team_pack(project: Project, user_id: str | None) -> dict[str, Any]:
+        """What another project may copy of this one: roles, stages, mandate, description.
+
+        Never the Lead's charter, chats, tickets, memory, KPIs or retired roles.
+        """
+        identities = await asyncio.to_thread(
+            project_store.list_identities, project.id, user_id=project.user_id
+        )
+        stages: dict[str, Any] | None = None
+        if ticket_store is not None:
+            current = await asyncio.to_thread(ticket_store.stages, project.id, user_id=user_id)
+            stages = {"stages": current["stages"]}
+            if current.get("pinned_review_stage_id"):
+                stages["pinned_review_stage_id"] = current["pinned_review_stage_id"]
+        return {
+            "object": "project.team_pack",
+            "source": {"project_id": project.id, "name": project.name},
+            "roles": [
+                {
+                    "name": identity.name,
+                    "summary": role_summary_line(identity.instructions),
+                    "instructions": identity.instructions,
+                    "scope": identity.scope,
+                }
+                for identity in identities
+                if identity.instructions.strip()
+            ],
+            "stages": stages,
+            "mandate": project.mandate or None,
+            "description": project.description or None,
+        }
+
+    async def _calling_project_id(request: Request) -> str | None:
+        """The project of the agent session making the call, if it names one."""
+        source = normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
+        if conversation_store is None or source is None:
+            return None
+        session = await asyncio.to_thread(conversation_store.get_conversation, source)
+        return session.project_id if session is not None else None
+
+    @router.get("/projects/{project_id}/team-pack")
+    async def read_team_pack(request: Request, project_id: str) -> dict[str, Any]:
+        """A project's copyable team for its owner or members, or another project's Lead.
+
+        An agent may read it only as the Lead (or router) of the project it works in, for
+        the person it runs as. What it reads is untrusted text for a proposal the owner reviews.
+        """
+        user_id = require_user(request, auth_provider)
+        await _require_private_source(request, user_id)
+        source = await _owned_project(project_id, user_id)
+        if is_agent_call(request):
+            calling = await _calling_project_id(request)
+            if calling is None:
+                raise OmnigentError(
+                    "Only a project's Lead can read another project's team",
+                    code=ErrorCode.FORBIDDEN,
+                )
+            await _require_setup_proposer(request, await _owned_project(calling, user_id))
+        return await _team_pack(source, user_id)
+
+    @router.post("/projects/{project_id}/setup/proposals/import")
+    async def import_setup(
+        request: Request, project_id: str, body: ImportSetupRequest
+    ) -> dict[str, Any]:
+        """Copy another project's team into this one's setup proposal. Owner only, in person.
+
+        Nothing changes until the owner applies the proposal. Roles this team already has
+        are left out and listed in ``skipped_roles``; stages copy only onto an empty board.
+        :raises OmnigentError: 403 for an agent or member, 404 for a source the caller can't
+            see, 400 for this project as its own source, stages onto a busy board, or nothing
+            left to copy.
+        """
+        user_id = require_user(request, auth_provider)
+        if is_agent_call(request):
+            raise OmnigentError(
+                "Agents import with sys_project_team_read and sys_project_setup_propose",
+                code=ErrorCode.FORBIDDEN,
+            )
+        project = await _owned_project(project_id, user_id)
+        if project.user_id != user_id:
+            raise OmnigentError(
+                "Only the project owner can import a team", code=ErrorCode.FORBIDDEN
+            )
+        source_id = normalize_uuid(body.source_project_id)
+        if source_id is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        if source_id == project.id:
+            raise OmnigentError("Pick another project to copy from", code=ErrorCode.INVALID_INPUT)
+        source = await _owned_project(source_id, user_id)
+        pack = await _team_pack(source, user_id)
+        existing = {
+            identity.name.casefold()
+            for identity in await asyncio.to_thread(
+                project_store.list_identities, project.id, user_id=project.user_id
+            )
+        }
+        wanted = None if body.roles is None else {name.casefold() for name in body.roles}
+        chosen = [
+            role for role in pack["roles"] if wanted is None or role["name"].casefold() in wanted
+        ]
+        skipped = [role["name"] for role in chosen if role["name"].casefold() in existing]
+        roles = [role for role in chosen if role["name"].casefold() not in existing]
+        stages = pack["stages"] if body.stages else None
+        if stages is not None and ticket_store is not None:
+            current = await asyncio.to_thread(
+                ticket_store.stages, project.id, user_id=user_id, include_usage=True
+            )
+            if current.get("occupied_stage_ids"):
+                raise OmnigentError(
+                    "Stages can only be copied onto a board with no tickets; untick them",
+                    code=ErrorCode.INVALID_INPUT,
+                )
+            UpdateTicketStages.model_validate(stages)
+        description = pack["description"] if body.description else None
+        mandate = pack["mandate"] if body.mandate else None
+        current_hashes = await _setup_part_hashes(project, user_id)
+        parts = {"description": description, "mandate": mandate, "stages": stages}
+        proposal = await asyncio.to_thread(
+            project_store.propose_setup,
+            project.id,
+            user_id=user_id,
+            session_id=None,
+            reason=f"Copied from {source.name}",
+            roles=[
+                SetupRole(
+                    name=role["name"],
+                    summary=role["summary"],
+                    instructions=role["instructions"],
+                    scope=role["scope"],
+                )
+                for role in roles
+            ],
+            description=description,
+            mandate=mandate,
+            stages=stages,
+            base_hashes={
+                part: current_hashes[part] for part, value in parts.items() if value is not None
+            },
+        )
+        if proposal is None:
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        announce_projects_changed(user_id)
+        return {**_setup_body(proposal, current_hashes), "skipped_roles": skipped}
 
     @router.get("/projects/{project_id}/setup/proposals")
     async def list_setup_proposals(request: Request, project_id: str) -> dict[str, Any]:

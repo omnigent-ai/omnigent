@@ -106,6 +106,7 @@ _ALWAYS_PRESENT_TOOLS: frozenset[str] = frozenset(
         "sys_project_identity_update",
         "sys_project_identity_propose",
         "sys_project_setup_propose",
+        "sys_project_team_read",
         "sys_project_identity_retire",
         "sys_project_identity_session",
         "sys_project_identity_branch",

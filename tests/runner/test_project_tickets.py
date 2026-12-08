@@ -463,6 +463,7 @@ async def test_source_errors_are_reported_without_writes(status, project_id, nam
         ("sys_ticket_get", {"ticket_id": TICKET}),
         ("sys_ticket_push_prefix", {}),
         ("sys_project_identity_list", {}),
+        ("sys_project_team_read", {"project": "Other project"}),
         (
             "sys_project_file_view",
             {"url": f"/v1/projects/{PROJECT}/ticket-attachments/{TICKET}/content"},
@@ -481,6 +482,7 @@ async def test_read_only_tools_only_send_gets(name, args):
         "sys_ticket_get",
         "sys_ticket_push_prefix",
         "sys_project_deploy_status",
+        "sys_project_team_read",
         "sys_project_identity_list",
         "sys_project_artifact_list",
         "sys_project_file_view",
@@ -505,7 +507,7 @@ async def test_read_only_tools_only_send_gets(name, args):
 
 
 def test_tool_schemas_have_no_project_override_delete_or_notification_switch():
-    assert len(TICKET_TOOLS) == 40
+    assert len(TICKET_TOOLS) == 41
     for tool in TICKET_TOOLS.values():
         properties = tool().get_schema()["function"]["parameters"]["properties"]
         assert (

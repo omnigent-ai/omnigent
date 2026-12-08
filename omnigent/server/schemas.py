@@ -7016,6 +7016,25 @@ class ProposeSetupRequest(BaseModel):
     stages: UpdateTicketStages | None = None
 
 
+class ImportSetupRequest(BaseModel):
+    """Copy another project's team into a setup proposal the owner then reviews.
+
+    :param source_project_id: The project to copy from; the caller must own it or be a member.
+    :param roles: Names of its roles to copy; ``None`` copies every role this team lacks.
+    :param stages: Copy its board stages; only onto a board with no tickets.
+    :param mandate: Copy its mandate, replacing this project's.
+    :param description: Copy its description, replacing this project's.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    source_project_id: str = Field(min_length=1, max_length=64)
+    roles: list[str] | None = Field(default=None, max_length=PROJECT_IDENTITY_MAX_COUNT)
+    stages: bool = True
+    mandate: bool = False
+    description: bool = False
+
+
 class ApplySetupRequest(BaseModel):
     """Which parts of a pending setup the owner applies, with any persona edits.
 
