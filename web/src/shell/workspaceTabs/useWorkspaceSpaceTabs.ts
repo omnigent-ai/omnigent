@@ -255,29 +255,22 @@ export function useWorkspaceSpaceTabs({
     openSpaceTab,
   ]);
 
-  // The viewer's own choice of a space tab is the spaces code's choice too.
   const selectSpaceRef = useRef(spaceRail.select);
   selectSpaceRef.current = spaceRail.select;
   const railSelected = spaceRail.selected;
-  useEffect(() => {
-    // The store moved on since this render, such as a removal landing; the next render tells.
-    if (store.selectedTabId() !== selectedTabId) return;
-    const marker = selectedSpaceKey === null ? null : `${conversationId}\n${selectedSpaceKey}`;
-    if (marker === syncedRef.current) return;
-    syncedRef.current = marker;
-    if (selectedSpaceKey !== null && selectedSpaceKey !== railSelected)
-      selectSpaceRef.current(selectedSpaceKey);
-  }, [conversationId, selectedSpaceKey, railSelected, store, selectedTabId]);
 
-  // And the spaces code's choice, from a request or a link, selects its tab.
+  // The spaces code's choice, from a request or a link, selects its tab. Runs before the strip's
+  // own choice is told to it below, so a pick the strip made meanwhile can't undo the request.
   useEffect(() => {
     const request = showRequestRef.current;
     // A request made in this commit's effects waits for the render with its choice.
     if (request === null || request.sequence !== renderedRequest || railSelected === null) return;
     const target = tabs.find((tab) => spaceKeyOfTab(tab) === railSelected);
     const current = store.selectedTabId();
-    // The viewer chose another tab meanwhile: theirs stands.
-    if (current !== request.from && current !== target?.id) {
+    // The viewer chose another tab meanwhile: theirs stands. A tab the strip picked for itself,
+    // where none was selected or the selected one went (as on first load), isn't their choice.
+    const fromStays = request.from !== null && tabs.some((tab) => tab.id === request.from);
+    if (fromStays && current !== request.from && current !== target?.id) {
       showRequestRef.current = null;
       return;
     }
@@ -285,7 +278,21 @@ export function useWorkspaceSpaceTabs({
     showRequestRef.current = null;
     syncedRef.current = `${conversationId}\n${railSelected}`;
     if (current !== target.id) store.select(target.id);
-  }, [renderedRequest, railSelected, tabs, store, conversationId]);
+    // On the selected tab too, so a viewer's pick while the request waits for its tab ends it.
+  }, [renderedRequest, railSelected, tabs, store, conversationId, selectedTabId]);
+
+  // The viewer's own choice of a space tab is the spaces code's choice too, once no request of its
+  // own is waiting for its tab.
+  useEffect(() => {
+    // The store moved on since this render, such as a removal landing; the next render tells.
+    if (store.selectedTabId() !== selectedTabId) return;
+    if (showRequestRef.current !== null) return;
+    const marker = selectedSpaceKey === null ? null : `${conversationId}\n${selectedSpaceKey}`;
+    if (marker === syncedRef.current) return;
+    syncedRef.current = marker;
+    if (selectedSpaceKey !== null && selectedSpaceKey !== railSelected)
+      selectSpaceRef.current(selectedSpaceKey);
+  }, [conversationId, selectedSpaceKey, railSelected, store, selectedTabId]);
 
   const fullScreen = canFullScreen && maximized && selectedSpaceKey !== null;
   const renderSpace = spaceRail.render;

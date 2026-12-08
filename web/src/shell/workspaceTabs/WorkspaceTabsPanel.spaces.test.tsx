@@ -270,6 +270,30 @@ describe("space tabs in the tabs sidebar", () => {
     await waitFor(() => expect(onToggleMaximized).toHaveBeenCalled());
   });
 
+  it("keeps a link's space selected and full screen when it isn't the session's first", async () => {
+    shown = [BOARD, REPORT];
+    const onToggleMaximized = vi.fn();
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    renderWithSpaces(<WorkspaceTabsPanel {...panelProps({ onToggleMaximized })} />, {
+      queryClient,
+      path: `/c/${SESSION}?space=report`,
+    });
+    const tab = (name: RegExp) => within(workspaceTabs()).findByRole("tab", { name });
+    await waitFor(async () => expect(await tab(/Report/)).toHaveAttribute("aria-selected", "true"));
+    await waitFor(() => expect(onToggleMaximized).toHaveBeenCalled());
+    // Once the strip and the spaces code have settled, the link's space is still the one shown.
+    await act(
+      () =>
+        new Promise<void>((resolve) => {
+          setTimeout(resolve, 100);
+        }),
+    );
+    expect(await tab(/Report/)).toHaveAttribute("aria-selected", "true");
+    expect(await tab(/Board/)).toHaveAttribute("aria-selected", "false");
+    expect(screen.getByLabelText("location")).toHaveTextContent(`/c/${SESSION}?space=report`);
+    expect(useSpaceRailRequest.getState().fullScreenSpaceId).toBe("report");
+  });
+
   it("hides a space from the session when its tab closes", async () => {
     renderPanel();
     const tab = await within(workspaceTabs()).findByRole("tab", { name: /Board/ });
