@@ -1008,10 +1008,15 @@ def create_scheduled_tasks_router(
         Only the role's own session changes automations for it; see
         :meth:`~omnigent.factory.runtime.FactoryRuntime.require_coordination`. A request
         naming no session speaks for every session its runner hosts, so it is refused
-        if any of them is such a side chat, or if they can't all be read.
+        if any of them is such a side chat, or if they can't all be read. Only the owner
+        starts a side chat of their session, so an owner without Factory has none.
         """
         factory = getattr(request.app.state, "factory", None)
-        if factory is None or not factory.may_be_enabled() or not request_from_agent(request):
+        if (
+            factory is None
+            or not factory.enabled_for(_project_owner(owner))
+            or not request_from_agent(request)
+        ):
             return
 
         def refuse() -> None:

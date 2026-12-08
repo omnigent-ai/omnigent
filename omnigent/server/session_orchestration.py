@@ -258,7 +258,7 @@ def require_orchestration_source(
             raise OmnigentError("Choose another session", code=ErrorCode.INVALID_INPUT)
         # A role's side chat reports to the role's session; only that session acts for it.
         factory = getattr(request.app.state, "factory", None)
-        if factory is not None and factory.may_be_enabled():
+        if factory is not None and factory.enabled_for(user_id):
             factory.require_message_target(source.id, target.id)
     return source
 

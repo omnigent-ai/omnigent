@@ -1141,7 +1141,11 @@ class FactoryRuntime:
             return sessions[session_id]
 
         def role_session(source_id: str) -> str | None:
-            """The session holding the role up *source_id*'s side-chat sources, if any."""
+            """The session holding the role up *source_id*'s lineage, if any.
+
+            Follows side-chat sources, then execution parents, then creators, as the
+            restriction does.
+            """
             walked: set[str] = set()
             current_id: str | None = source_id
             while current_id and current_id not in walked:
@@ -1151,8 +1155,11 @@ class FactoryRuntime:
                     return None
                 if PROJECT_IDENTITY_LABEL_KEY in current.labels:
                     return current.id
-                current_id = current.side_chat_parent_id or current.labels.get(
-                    SIDE_CHAT_SOURCE_LABEL_KEY
+                current_id = (
+                    current.side_chat_parent_id
+                    or current.labels.get(SIDE_CHAT_SOURCE_LABEL_KEY)
+                    or current.parent_conversation_id
+                    or current.labels.get(CREATED_BY_SESSION_LABEL_KEY)
                 )
             return None
 
@@ -1200,8 +1207,11 @@ class FactoryRuntime:
     def require_message_target(self, source_session_id: str, target_session_id: str) -> None:
         """Let a role's side chat, or a session under one, message only that role's session.
 
+        A session in a role's lineage carries the role's approval label, so an ancestry
+        that can't be read restricts only a session that carries it.
+
         :raises OmnigentError: ``FORBIDDEN`` for any other target, or an ancestry that
-            can't be checked, as :meth:`require_coordination` decides.
+            can't be checked for a session carrying the label.
         """
         try:
             self.require_coordination(source_session_id, "Messaging other sessions")
@@ -1209,6 +1219,10 @@ class FactoryRuntime:
             if refused.role_session_id is None or normalize_uuid(
                 refused.role_session_id
             ) != normalize_uuid(target_session_id):
+                raise
+        except OmnigentError:
+            source = self._sessions.get_conversation(source_session_id) if self._sessions else None
+            if source is None or role_requires_approval(source.labels):
                 raise
 
     def check_identity_start(

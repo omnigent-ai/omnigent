@@ -143,6 +143,62 @@ def test_role_sdk_permission_uses_the_effective_harness(
         assert rejected.value.code == ErrorCode.INVALID_INPUT
 
 
+def _message_runtime(sessions: dict[str, Conversation]) -> FactoryRuntime:
+    conversations = Mock(spec=ConversationStore)
+    conversations.get_conversation.side_effect = sessions.get
+    return FactoryRuntime(
+        "sqlite://",
+        enabled_for=lambda owner: True,
+        access_provider=DefaultProjectAccessProvider(),
+        conversation_store=conversations,
+        session_owner=lambda session: "owner",
+    )
+
+
+def _sessions(*names: str) -> dict[str, Conversation]:
+    return {
+        name: Conversation(
+            id=name, root_conversation_id=name, created_at=0, updated_at=0, project_id="project"
+        )
+        for name in names
+    }
+
+
+@pytest.mark.parametrize("restricted", [False, True])
+def test_a_worker_whose_creator_is_gone_messages_unless_it_is_in_a_roles_lineage(
+    restricted: bool,
+) -> None:
+    """An ordinary worker outlives its creator; one a role's side chat started carries
+    the role's approval label, so its unreadable ancestry still refuses."""
+    sessions = _sessions("worker", "other")
+    sessions["worker"].labels[CREATED_BY_SESSION_LABEL_KEY] = "deleted-creator"
+    if restricted:
+        sessions["worker"].labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
+    runtime = _message_runtime(sessions)
+    if restricted:
+        with pytest.raises(OmnigentError) as refused:
+            runtime.require_message_target("worker", "other")
+        assert refused.value.code == ErrorCode.FORBIDDEN
+    else:
+        runtime.require_message_target("worker", "other")
+
+
+def test_a_side_chat_of_a_helper_under_a_role_side_chat_may_message_the_role() -> None:
+    """role -> side chat -> its execution helper -> a side chat of the helper."""
+    sessions = _sessions("role", "side", "helper", "helper_side", "other")
+    sessions["role"].labels[PROJECT_IDENTITY_LABEL_KEY] = "identity"
+    sessions["helper"].parent_conversation_id = "side"
+    for name, source in (("side", "role"), ("helper_side", "helper")):
+        sessions[name].labels[SIDE_CHAT_SOURCE_LABEL_KEY] = source
+    for name in ("side", "helper", "helper_side"):
+        sessions[name].labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] = "1"
+    runtime = _message_runtime(sessions)
+    runtime.require_message_target("helper_side", "role")
+    for target in ("helper", "side", "other"):
+        with pytest.raises(OmnigentError, match="role's own session, role;"):
+            runtime.require_message_target("helper_side", target)
+
+
 @pytest.mark.parametrize("root_holds_role", [True, False])
 def test_a_nested_side_chat_may_message_only_the_role_it_came_from(root_holds_role: bool) -> None:
     """Forks inherit the approval label, so the target is the role up the chain."""
