@@ -135,12 +135,24 @@ def input_content(item: ConversationItem) -> list[dict[str, Any]]:
 async def late_native_receipt(
     store: ConversationStore, session_id: str, text: str
 ) -> ConversationItem | None:
-    """Find the oldest failed saved input whose late transcript echo matches."""
+    """Find the oldest matching failed input with durable receipt-expiry evidence."""
     for item in await asyncio.to_thread(store.list_pending_inputs, session_id):
         if item.status == "failed" and pending_inputs.mirror_matches_content(
             text, input_content(item)
         ):
-            return item
+            # Only receipt expiry writes this input's deterministic failure item.
+            failure = await asyncio.to_thread(
+                store.get_item,
+                session_id,
+                uuid5(NAMESPACE_URL, f"startup-failure:{session_id}:unconfirmed_{item.id}").hex,
+            )
+            if (
+                failure is not None
+                and failure.response_id == f"startup_unconfirmed_{item.id}"
+                and isinstance(failure.data, ErrorData)
+                and failure.data.code == "startup_input_failed"
+            ):
+                return item
     return None
 
 
@@ -238,10 +250,14 @@ class StartupInputContext:
                 await self._unclaim(store, session_id)
                 won = False
         if won:
-            # Persist before handing off, including a send whose reply never comes.
-            await to_thread_joined(
-                store.set_labels, session_id, {SENT_AT_LABEL: f"{self.input_id}:{time.time()}"}
-            )
+            try:
+                # Persist before handing off, including a send whose reply never comes.
+                await to_thread_joined(
+                    store.set_labels, session_id, {SENT_AT_LABEL: f"{self.input_id}:{time.time()}"}
+                )
+            except BaseException:
+                await self._unclaim(store, session_id)
+                raise
         self.submitted = won
         if self.submitted:
             start_fire_stage("prompt_send", session_id=session_id)

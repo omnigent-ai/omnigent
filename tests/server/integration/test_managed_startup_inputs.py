@@ -996,7 +996,15 @@ async def test_stop_rechecks_a_claim_that_committed_after_its_initial_snapshot(
 
 
 @pytest.mark.parametrize(
-    "restart_at", ["before_handoff", "awaiting_receipt", "overdue", "late_receipt"]
+    "restart_at",
+    [
+        "before_handoff",
+        "awaiting_receipt",
+        "overdue",
+        "late_receipt",
+        "timestamp_write_failed",
+        "never_submitted",
+    ],
 )
 async def test_saved_input_receipt_deadline_survives_restarts(
     db_uri: str, monkeypatch: pytest.MonkeyPatch, restart_at: str
@@ -1062,7 +1070,7 @@ async def test_saved_input_receipt_deadline_survives_restarts(
         await restore_pending_inputs(recovered.conversations, conv.id)
         return recovered
 
-    async def receipt(text: str, source: str) -> None:
+    async def receipt(text: str, source: str, *, created_by: str | None = None) -> None:
         current = store.get_conversation(conv.id)
         assert current is not None
         await _persist_external_conversation_item(
@@ -1081,13 +1089,52 @@ async def test_saved_input_receipt_deadline_survives_restarts(
                 },
             ),
             store,
+            created_by=created_by,
         )
 
     try:
+        if restart_at == "never_submitted":
+            # An unsent failure must keep its retry and cannot donate files or authorship.
+            await service.release_held_inputs(conv.id, "Launch withdrawn", move_claim=None)
+            await receipt(
+                "first saved message", "native:typed", created_by="terminal@example.test"
+            )
+            saved = store.get_item(conv.id, first.id)
+            assert saved is not None and saved.status == "failed"
+            [typed] = [row for row in store.list_items(conv.id).data if row.type == "message"]
+            assert typed.created_by == "terminal@example.test"
+            assert typed.data.content == [{"type": "input_text", "text": "first saved message"}]
+            assert typed.data.origin is None
+            assert pending_inputs.make_pending_id(conv.id, first.id) in [
+                row["pending_id"] for row in (await service.snapshot(conv.id))[1]
+            ]
+            assert await service.retry(conv.id)
+            assert store.get_item(conv.id, first.id).status == "in_progress"
+            return
         if restart_at == "before_handoff":
             service = await restart()
             assert [row.id for row in store.list_pending_inputs(conv.id)] == [first.id, second.id]
         context = StartupInputContext(app, Headers(), first.created_by, first.id)
+        if restart_at == "timestamp_write_failed":
+            # A failed label transaction must not strand the separately committed claim.
+            from sqlalchemy import event
+
+            def fail_timestamp_write(_conn, _cursor, statement, _params, execution, _many):
+                if statement.lstrip().upper().startswith(("INSERT", "UPDATE")) and any(
+                    startup_inputs.SENT_AT_LABEL in parameters.values()
+                    for parameters in execution.compiled_parameters
+                ):
+                    raise RuntimeError("timestamp write unavailable")
+
+            event.listen(store._conv_engine, "before_cursor_execute", fail_timestamp_write)
+            try:
+                with pytest.raises(RuntimeError, match="timestamp write unavailable"):
+                    await context.claim(store, conv.id)
+            finally:
+                event.remove(store._conv_engine, "before_cursor_execute", fail_timestamp_write)
+            assert not context.submitted
+            assert store.get_item(conv.id, first.id).status == "in_progress"
+            assert not [row for row in store.list_items(conv.id).data if row.type == "message"]
         assert await context.claim(store, conv.id)
         service._watch_receipt(conv.id, first.id)
         await poll_until_async(lambda: len(sleeps) == 1, timeout_s=2)
