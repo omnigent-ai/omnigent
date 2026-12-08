@@ -24,6 +24,7 @@ from omnigent.runner.identity import (
 )
 from omnigent.runner.proxy_mcp_manager import ProxyMcpManager
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.feature_flags import Feature, FeatureFlags
 from omnigent.server.routes._sessions.common import _TURN_ACTOR_LABEL, _TURN_LEVEL_CAP_LABEL
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.spec.types import AgentSpec, MCPServerConfig
@@ -183,6 +184,38 @@ async def test_gated_off_sessions_are_offered_no_tools_and_run_no_factory_query(
     assert listed.status_code == (403 if features else 404)
     assert not any(table in statement for statement in statements for table in FACTORY_TABLES)
     assert not any(re.search(r"\b(files|comments)\b", statement) for statement in statements)
+
+
+@pytest.mark.parametrize(
+    ("endpoint", "status"), [("/v1/factory/mcp", 404), ("/v1/mcp/_omnigent_factory", 403)]
+)
+@pytest.mark.parametrize("method", ["initialize", "tools/list", "tools/call"])
+async def test_factory_mcp_disabled_after_registration_reads_no_storage(
+    client_for: Any,  # noqa: F811
+    db_uri: str,
+    endpoint: str,
+    status: int,
+    method: str,
+) -> None:
+    # A dynamic provider keeps the route registered while off; every RPC must stop before SQL.
+    class DisabledFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return False
+
+    client = client_for("factory")
+    flags = DisabledFlags()
+    assert flags.may_be_enabled(Feature.FACTORY)
+    client._transport.app.state.feature_flags = flags
+    with recorded_statements(db_uri) as statements:
+        response = await _rpc(
+            client,
+            {ORCHESTRATION_SOURCE_HEADER: "a" * 32, RUNNER_TUNNEL_TOKEN_HEADER: "runner-token"},
+            method,
+            {"name": "ticket_list", "arguments": {}},
+            endpoint=endpoint,
+        )
+    assert response.status_code == status, response.text
+    assert statements == []
 
 
 async def test_tools_call_the_board_in_process_as_the_session(

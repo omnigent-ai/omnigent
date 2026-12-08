@@ -22,7 +22,7 @@ from omnigent.planes.api import (
     TurnDeliveryRequest,
 )
 from omnigent.planes.http_client import _record_kept_role_session
-from omnigent.server.feature_flags import deployment_gate_enabled
+from omnigent.server.feature_flags import deployment_gate_enabled, factory_enabled
 from omnigent.server.schemas import ProjectSessionCreateRequest
 from omnigent.server.startup_inputs import ManagedStartupInputs, deliver_turn
 from omnigent.stores import ConversationStore
@@ -125,7 +125,11 @@ class InProcessTurnDelivery:
     async def withdraw_forwards(
         self, session_id: str, workspace_id: int, project_id: str, binding_id: str
     ) -> int:
-        if self._inputs is None or workspace_id != current_workspace_id():
+        if (
+            self._inputs is None
+            or workspace_id != current_workspace_id()
+            or not factory_enabled(self._app.state.feature_flags)
+        ):
             return 0
         dropped = await withdraw_link_forwards(self._inputs, session_id, project_id, binding_id)
         return dropped or 0

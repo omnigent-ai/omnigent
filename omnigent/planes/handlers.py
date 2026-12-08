@@ -26,7 +26,11 @@ from omnigent.planes.api import (
     WithdrawForwardsReply,
     WithdrawForwardsRequest,
 )
-from omnigent.server.feature_flags import deployment_gate_enabled, factory_may_be_enabled
+from omnigent.server.feature_flags import (
+    deployment_gate_enabled,
+    factory_enabled,
+    factory_may_be_enabled,
+)
 from omnigent.server.startup_inputs import deliver_turn_result, session_inputs
 
 _logger = logging.getLogger(__name__)
@@ -159,7 +163,7 @@ def create_session_plane_app(session_app: Any, *, auth: PlaneAuth) -> FastAPI:
         from omnigent.planes.inprocess import withdraw_link_forwards
 
         with workspace_scope(body.workspace_id):
-            if not factory_may_be_enabled(session_app.state.feature_flags):
+            if not factory_enabled(session_app.state.feature_flags):
                 return _error(404, "gone", "Factory delivery is disabled")
             inputs = session_inputs(session_app)
             if inputs is None:

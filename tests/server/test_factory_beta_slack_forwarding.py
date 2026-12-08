@@ -35,7 +35,7 @@ from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL as TARGET_LA
 from omnigent.factory.slack_trigger import ManagerPlacement
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ, RESERVED_USER_PUBLIC
-from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.server.feature_flags import Feature, FeatureFlags, resolve_feature_flags
 from omnigent.server.scheduled import fire
 from omnigent.server.scheduled.dispatch_scheduler import StartupLease
 from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
@@ -713,6 +713,25 @@ def _fake_runner(monkeypatch: pytest.MonkeyPatch, sent: list[dict[str, Any]]) ->
 
     monkeypatch.setattr("omnigent.server.routes.sessions._get_runner_client", runner_client)
     return runner
+
+
+@pytest.mark.asyncio
+async def test_disabled_project_dispatch_withdraws_nothing_and_reads_no_storage(
+    manager: Any,
+) -> None:
+    # Rollback must stop a stale unlink before Lead lookup or session-plane dispatch.
+    class DisabledFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return False
+
+    env = manager
+    project = env.factory.project(env.project)
+    env.app.state.feature_flags = DisabledFlags()
+    assert env.app.state.feature_flags.may_be_enabled(Feature.FACTORY)
+    with recorded_statements(env.db_uri) as statements:
+        dropped = await forwarding.drop_queued_forwards(env.app, project, env.binding)
+    assert dropped == 0
+    assert statements == []
 
 
 @pytest.mark.asyncio

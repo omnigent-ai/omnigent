@@ -697,7 +697,7 @@ async def _queue_forward(inputs: ManagedStartupInputs, session_id: str, binding:
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("form", ["inprocess", "http"])
-@pytest.mark.parametrize("target", ["lead", "other-project", "other-workspace"])
+@pytest.mark.parametrize("target", ["lead", "other-project", "other-workspace", "flag-off"])
 async def test_withdrawing_forwards_drops_only_that_links_unclaimed_forwards(
     runtime_init: None, db_uri: str, tmp_path: Path, form: str, target: str
 ) -> None:
@@ -730,12 +730,23 @@ async def test_withdrawing_forwards_drops_only_that_links_unclaimed_forwards(
                 )
             else:
                 delivery = InProcessTurnDelivery(app, inputs)
-            dropped = await delivery.withdraw_forwards(
-                conv.id,
-                WORKSPACE + 1 if target == "other-workspace" else WORKSPACE,
-                "b" * 32 if target == "other-project" else PROJECT,
-                link,
-            )
+            if target == "flag-off":
+                # Dynamic providers may allow Factory elsewhere; the receiver must do no SQL here.
+                class DisabledFlags(FeatureFlags):
+                    def enabled(self, feature: Feature) -> bool:
+                        return False
+
+                app.state.feature_flags = DisabledFlags()
+                assert app.state.feature_flags.may_be_enabled(Feature.FACTORY)
+            with recorded_statements(db_uri) as statements:
+                dropped = await delivery.withdraw_forwards(
+                    conv.id,
+                    WORKSPACE + 1 if target == "other-workspace" else WORKSPACE,
+                    "b" * 32 if target == "other-project" else PROJECT,
+                    link,
+                )
+            if target == "flag-off":
+                assert statements == []
             kept = {claimed: "incomplete", other: "in_progress"}
             if target != "lead":
                 kept[waiting] = "in_progress"

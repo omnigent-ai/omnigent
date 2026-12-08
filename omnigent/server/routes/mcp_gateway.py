@@ -4,10 +4,11 @@ from __future__ import annotations
 
 from typing import Annotated, Any
 
-from fastapi import APIRouter, Depends, Header, Request, Response
+from fastapi import APIRouter, Depends, Header, HTTPException, Request, Response
 
 from omnigent.mcp_selection import FACTORY_MCP_SERVICE
 from omnigent.server.agent_session_scope import require_session_scope
+from omnigent.server.feature_flags import factory_enabled as factory_flag_enabled
 from omnigent.server.mcp_policy_adapter import McpPolicyAdapter
 from omnigent.server.mcp_registry import McpUpstreamError
 from omnigent.server.mcp_validation import validate_rpc_header, validate_tool_call
@@ -30,6 +31,12 @@ def create_mcp_gateway_router(
         *,
         bound_runner_only: bool = False,
     ) -> Response:
+        if service_id == FACTORY_MCP_SERVICE and not factory_flag_enabled(
+            request.app.state.feature_flags
+        ):
+            if bound_runner_only:
+                raise HTTPException(404, "MCP service is unavailable")
+            raise HTTPException(403, "Factory isn't on for this session")
         early_refusal = await adapter.preflight(
             request, service_id, bound_runner_only=bound_runner_only
         )

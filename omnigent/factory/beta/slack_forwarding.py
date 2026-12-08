@@ -19,6 +19,7 @@ from omnigent.factory.session_messaging import (
     link_context,
 )
 from omnigent.factory.slack_trigger import factory_target
+from omnigent.server.feature_flags import factory_enabled
 from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
     scheduled_task_owner_id,
@@ -47,6 +48,8 @@ async def drop_queued_forwards(app: Any, project: Project, binding_id: str) -> i
 
     from omnigent.db.db_models import current_workspace_id
 
+    if not factory_enabled(app.state.feature_flags):
+        return 0
     withdraw = getattr(getattr(app.state, "turn_delivery", None), "withdraw_forwards", None)
     if withdraw is None:
         _logger.warning("The session plane can't withdraw queued forwards; skipped")
