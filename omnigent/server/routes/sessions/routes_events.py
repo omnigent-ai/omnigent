@@ -350,6 +350,7 @@ from omnigent.session_event_batch import (
 from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
+    PROJECT_IDENTITY_LABEL_KEY,
     RUNNER_LIVENESS_TTL_S,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_PENDING_RUN_LABEL_PREFIX,
@@ -2863,7 +2864,10 @@ def register_events_routes(
                 enabled=background_session_titles_enabled(request.headers),
                 on_direct_input=_direct_input,
                 recover_native_admissions=(
-                    lambda: factory_enabled(request.app.state.feature_flags)
+                    lambda: (
+                        bool(conv.labels.get(PROJECT_IDENTITY_LABEL_KEY))
+                        and factory_enabled(request.app.state.feature_flags)
+                    )
                 )
                 if getattr(request.app.state, "feature_flags", None) is not None
                 else None,

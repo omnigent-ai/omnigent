@@ -1911,7 +1911,7 @@ async def test_refused_input_does_not_hold_back_the_next_one(
         await runner.aclose()
 
 
-@pytest.mark.parametrize("gates", ["writes-on", "writes-off", "factory-off"])
+@pytest.mark.parametrize("gates", ["writes-on", "writes-off", "factory-off", "plain-session"])
 async def test_cold_native_echo_precedes_recovery_without_startup_label(
     startup_env: _Env, db_uri: str, monkeypatch: pytest.MonkeyPatch, gates: str
 ) -> None:
@@ -1919,12 +1919,16 @@ async def test_cold_native_echo_precedes_recovery_without_startup_label(
     from sqlalchemy import event
 
     from omnigent.db.query_context import current_query_name
+    from omnigent.factory.identity_store import LEAD_IDENTITY_UUID
     from omnigent.server import startup_inputs
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 
     env = startup_env
     session_id = await _create(env, name=CLAUDE_NATIVE_CODING_AGENT.agent_name, initial_input=None)
     env.conv_store.set_host_id(session_id, uuid4().hex, "/tmp/managed-workspace")
     env.conv_store.delete_label(session_id, STARTUP_LABEL)
+    if gates != "plain-session":
+        env.conv_store.set_labels(session_id, {PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID})
     env.app.state.feature_flags = resolve_feature_flags(
         {"OMNIGENT_FEATURES": "factory,factory_lead_rollover_writes"}
     )
@@ -1956,7 +1960,7 @@ async def test_cold_native_echo_precedes_recovery_without_startup_label(
     env.app.state.feature_flags = resolve_feature_flags(
         {
             "OMNIGENT_FEATURES": "factory,factory_lead_rollover_writes"
-            if gates == "writes-on"
+            if gates in {"writes-on", "plain-session"}
             else "factory"
             if gates == "writes-off"
             else ""
@@ -2002,7 +2006,7 @@ async def test_cold_native_echo_precedes_recovery_without_startup_label(
         )
         for sql, bound in statements
     )
-    if gates == "factory-off":
+    if gates in {"factory-off", "plain-session"}:
         assert discoveries == []
         assert [item.id for item in env.conv_store.list_pending_inputs(session_id)] == [
             admitted.id
