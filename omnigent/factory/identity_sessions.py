@@ -379,35 +379,11 @@ async def start_identity_session(
                 factory._sessions.get_conversation, started.session_id
             )
             if session is not None and session.host_id is not None:
-                from omnigent.server.routes.sessions import (
-                    _get_runner_client,
-                    ensure_runner_connected,
-                )
+                from omnigent.planes.inprocess import ensure_role_session_runner
 
-                runner_router = request.app.state.runner_router
-                runner_client = await _get_runner_client(
-                    session.id, runner_router, conversation=session
+                await ensure_role_session_runner(
+                    request, session, factory._sessions, snapshot.name
                 )
-                if runner_client is None:
-                    if request.app.state.host_registry.get(session.host_id) is None:
-                        raise OmnigentError(
-                            f"Connect a host to start the {snapshot.name}",
-                            code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
-                        )
-                    runner_client, _ = await ensure_runner_connected(
-                        session_id=session.id,
-                        conv=session,
-                        app_state=request.app.state,
-                        conversation_store=factory._sessions,
-                        runner_router=runner_router,
-                        raise_host_refusal=True,
-                        request=request,
-                    )
-                    if runner_client is None:
-                        raise OmnigentError(
-                            "The role session's runner is unavailable; retry the request",
-                            code=ErrorCode.RUNNER_UNAVAILABLE,
-                        )
     else:
         role_sessions = request.app.state.role_sessions
         pending = asyncio.create_task(role_sessions.create(create_request))
