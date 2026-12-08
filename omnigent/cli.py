@@ -4863,8 +4863,9 @@ def server(
     from omnigent.server.auth import create_auth_provider
     from omnigent.server.server_config import (
         SESSION_TITLE_INSTRUCTIONS_KEY,
+        ServerConfigError,
         config_str_list,
-        load_server_config,
+        load_startup_server_config,
     )
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
     from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
@@ -4896,7 +4897,10 @@ def server(
         # Without -c, create_app gets the resolved server config (OMNIGENT_CONFIG
         # or <data_dir>/config.yaml); the user config only fills in
         # session_title_instructions when the server config leaves it unset.
-        resolved_server_config = dict(load_server_config())
+        try:
+            resolved_server_config = dict(load_startup_server_config())
+        except ServerConfigError as exc:
+            raise click.ClickException(str(exc)) from None
         title_instructions = _load_global_config().get(SESSION_TITLE_INSTRUCTIONS_KEY)
         if title_instructions is not None:
             resolved_server_config.setdefault(SESSION_TITLE_INSTRUCTIONS_KEY, title_instructions)

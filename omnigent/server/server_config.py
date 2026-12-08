@@ -72,28 +72,62 @@ def resolve_config_path() -> Path | None:
     return default if default.is_file() else None
 
 
-def load_server_config() -> dict[str, Any]:
-    """Load the resolved server config file into a dict.
+class ServerConfigError(ValueError):
+    """The selected server config file can't be read or isn't a YAML mapping."""
 
-    :returns: The parsed mapping, or an empty dict when no config file is
-        resolved. A present-but-unreadable / malformed file logs a
-        warning and returns ``{}`` rather than crashing startup — the
-        entrypoint then falls back to env + defaults.
-    """
+
+def _read_server_config(*, strict: bool) -> dict[str, Any]:
     path = resolve_config_path()
     if path is None:
         return {}
     try:
         with open(path, encoding="utf-8") as handle:
             data = yaml.safe_load(handle)
-    except (OSError, yaml.YAMLError) as exc:
+    except (OSError, UnicodeDecodeError, yaml.YAMLError) as exc:
+        if strict:
+            raise ServerConfigError(f"server config {path} could not be read: {exc}") from exc
         logger.warning("server config %s unreadable/invalid: %s — falling back to env", path, exc)
         return {}
+    if data is None:
+        return {}
     if not isinstance(data, dict):
+        if strict:
+            raise ServerConfigError(
+                f"server config {path} must be a YAML mapping, got {type(data).__name__}"
+            )
         logger.warning("server config %s is not a mapping — ignoring", path)
         return {}
     logger.info("loaded server config from %s", path)
     return data
+
+
+def load_server_config() -> dict[str, Any]:
+    """Load the resolved server config file into a dict, tolerating a bad file.
+
+    For settings re-read while the server runs. Startup reads the file with
+    :func:`load_startup_server_config`, which refuses a bad one.
+
+    :returns: The parsed mapping, or an empty dict when no config file is
+        resolved. A present-but-unreadable / malformed file logs a
+        warning and returns ``{}`` rather than failing the caller.
+    """
+    return _read_server_config(strict=False)
+
+
+def load_startup_server_config() -> dict[str, Any]:
+    """Load the resolved server config file for startup, refusing a bad one.
+
+    A file that was selected (``OMNIGENT_CONFIG``) or discovered
+    (``<data_dir>/config.yaml``) but can't be read or parsed fails startup:
+    falling back to defaults would silently drop settings such as the
+    ``data_controls`` restrictions. No resolved file is not an error.
+
+    :returns: The parsed mapping, or an empty dict when no file is resolved
+        or the file is empty.
+    :raises ServerConfigError: If the file can't be read, isn't valid YAML,
+        or its top level isn't a mapping.
+    """
+    return _read_server_config(strict=True)
 
 
 def config_str_list(value: Any) -> list[str]:

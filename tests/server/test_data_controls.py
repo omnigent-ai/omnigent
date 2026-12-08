@@ -14,6 +14,9 @@ import pytest
 from omnigent.entities.conversation import ITEM_TYPE_TO_DATA_CLS
 from omnigent.server import app as app_module
 from omnigent.server.data_controls import (
+    ALLOW_DOWNLOADS_ENV,
+    CONTENT_SECURITY_POLICY_ENV,
+    INCLUDE_OUTPUTS_ENV,
     OUTPUT_FREE_ITEM_TYPES,
     OUTPUT_ITEM_TYPES,
     OUTPUT_OMITTED,
@@ -25,6 +28,7 @@ from omnigent.server.data_controls import (
     load_data_controls,
     omit_item_outputs,
 )
+from omnigent.server.server_config import ServerConfigError
 
 
 def test_defaults_change_nothing() -> None:
@@ -165,6 +169,33 @@ def test_an_invalid_value_fails_loudly(
             {"id": "x_1", "type": "future_tool_result", "status": "completed", "data": "secret"},
             {"id": "x_1", "type": "future_tool_result", "status": "completed"},
         ),
+        # Harnesses build error text from caught exceptions, which can quote
+        # CLI stderr or pane text on any line.
+        (
+            {
+                "type": "error",
+                "source": "execution",
+                "code": "start_failed",
+                "title": "Model unavailable",
+                "message": f"Codex exited; stderr: Error ID: err_{'b' * 32} | secret"
+                f" Error ID: err_{'a' * 32}.",
+                "cause": "Model unavailable: secret",
+                "remediation": "Run `secret-token-cmd`.",
+            },
+            {
+                "type": "error",
+                "source": "execution",
+                "code": "start_failed",
+                "title": "Model unavailable",
+                "message": f"{OUTPUT_OMITTED} Error ID: err_{'a' * 32}.",
+                "cause": None,
+                "remediation": None,
+            },
+        ),
+        (
+            {"type": "error", "source": "llm", "code": "rate_limit", "message": "Slow\rsecret"},
+            {"type": "error", "source": "llm", "code": "rate_limit", "message": OUTPUT_OMITTED},
+        ),
     ],
     ids=[
         "function-output",
@@ -175,12 +206,110 @@ def test_an_invalid_value_fails_loudly(
         "compaction",
         "slash-command",
         "unknown-type",
+        "error-with-output",
+        "error-without-id",
     ],
 )
 def test_omit_item_outputs(item: dict[str, Any], expected: dict[str, Any]) -> None:
     original = copy.deepcopy(item)
     assert omit_item_outputs(item) == expected
     assert item == original
+
+
+def _error_item(message: str) -> dict[str, Any]:
+    return {"type": "error", "source": "execution", "code": "start_failed", "message": message}
+
+
+def test_omit_item_outputs_drops_captured_native_terminal_output(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """The runner's unclassified startup failure carries the pane text; an export drops it."""
+    from omnigent.runner.native.orchestration import _native_terminal_start_error_payload
+    from omnigent.terminals.registry import TerminalExitedDuringLaunch, TerminalInstance
+
+    monkeypatch.setenv("OMNIGENT_HARNESS_STDERR_ENABLED", "1")
+    instance = TerminalInstance(
+        name="pi",
+        session_key="main",
+        socket_path=tmp_path / "terminal.sock",
+        private_dir=tmp_path,
+        command="pi",
+    )
+    instance._remember_exit_status("1 3")
+    monkeypatch.setattr(instance, "last_exit_text", lambda: "pane secret")
+    payload = _native_terminal_start_error_payload(
+        TerminalExitedDuringLaunch(instance), "Pi", session_id="conv_1"
+    )
+    assert "pane secret" in payload["message"]
+
+    error_id = payload["message"].rsplit("Error ID: ", 1)[1]
+
+    exported = omit_item_outputs(_error_item(payload["message"]))
+
+    assert exported["message"] == f"{OUTPUT_OMITTED} Error ID: {error_id}"
+
+
+@pytest.mark.asyncio
+async def test_omit_item_outputs_drops_claude_sdk_cli_stderr() -> None:
+    """A claude-sdk connect failure quotes the CLI's stderr; an export drops it."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    class _FailingClient:
+        def __init__(self, options: Any) -> None:
+            self._stderr = options.stderr
+            self._query = None
+            self._transport = None
+
+        async def connect(self) -> None:
+            self._stderr("stderr secret\n")
+            raise RuntimeError("Command failed with exit code 1")
+
+        async def disconnect(self) -> None:
+            pass
+
+    class _StubSDK:
+        ClaudeSDKClient = _FailingClient
+
+    with pytest.raises(RuntimeError) as failure:
+        await ClaudeSDKExecutor()._get_or_create_client(
+            _StubSDK,  # type: ignore[arg-type]
+            session_key="conv_1",
+            options=type("Options", (), {"stderr": None})(),
+            model=None,
+        )
+    assert "stderr secret" in str(failure.value)
+
+    exported = omit_item_outputs(_error_item(str(failure.value)))
+
+    assert exported["message"] == OUTPUT_OMITTED
+
+
+@pytest.mark.parametrize(
+    "item",
+    [
+        {"type": "function_call_output", "call_id": "c1", "output": "secret"},
+        {"type": "terminal_command", "kind": "output", "stdout": "secret", "stderr": "err"},
+        {"type": "native_tool", "item": {"type": "web_search_call", "id": "ws_1", "x": 1}},
+        {
+            "type": "compaction",
+            "summary": "Loaded the data.",
+            "last_item_id": "msg_1",
+            "token_count": 12,
+            "compacted_messages": [{"role": "tool", "content": "secret"}],
+        },
+        {"type": "slash_command", "agent": "a", "name": "status", "arguments": "", "output": "x"},
+        _error_item("Failed.\nCLI stderr:\nsecret"),
+    ],
+    ids=["function-output", "terminal-output", "native-tool", "compaction", "slash", "error"],
+)
+def test_a_redacted_item_still_imports(item: dict[str, Any]) -> None:
+    """``omnigent session import`` accepts every record an export redacted."""
+    from omnigent.cli import _import_item_payload
+
+    redacted = omit_item_outputs({"id": "item_1", "status": "completed", **item})
+    assert redacted != {"id": "item_1", "status": "completed", **item}
+
+    assert _import_item_payload(redacted)["type"] == item["type"]
 
 
 def test_every_item_type_has_an_export_decision() -> None:
@@ -296,30 +425,109 @@ def test_policy_allows_wasm_but_not_script_eval() -> None:
     assert policy["img-src"] == "'self' data: blob:"
 
 
-@pytest.mark.asyncio
-async def test_create_app_wires_the_configured_policy(
-    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """The ``data_controls`` config block reaches the SPA mount and ``/v1/info``."""
+def _create_app(db_uri: str, tmp_path: Path, server_config: dict[str, Any] | None) -> Any:
     from omnigent.runtime.agent_cache import AgentCache
     from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
     from omnigent.stores.artifact_store.local import LocalArtifactStore
     from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
     from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 
-    del runtime_init
-    monkeypatch.setattr(app_module, "_WEB_UI_DIST", _web_ui(tmp_path))
     artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
-    app = app_module.create_app(
+    return app_module.create_app(
         agent_store=SqlAlchemyAgentStore(db_uri),
         file_store=SqlAlchemyFileStore(db_uri),
         conversation_store=SqlAlchemyConversationStore(db_uri),
         artifact_store=artifact_store,
         agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
-        server_config={"data_controls": {"content_security_policy": "enforce"}},
+        server_config=server_config,
     )
+
+
+@pytest.mark.asyncio
+async def test_create_app_wires_the_configured_policy(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The ``data_controls`` config block reaches the SPA mount and ``/v1/info``."""
+    del runtime_init
+    monkeypatch.setattr(app_module, "_WEB_UI_DIST", _web_ui(tmp_path))
+    app = _create_app(db_uri, tmp_path, {"data_controls": {"content_security_policy": "enforce"}})
     root, info = await _get(app, "/", "/v1/info")
 
     assert root.headers["content-security-policy"] == content_security_policy()
     assert "content-security-policy" not in info.headers
     assert info.json()["data_controls"]["content_security_policy"] == "enforce"
+
+
+_RESTRICTED_CONFIG = (
+    "data_controls:\n"
+    "  include_outputs: never\n"
+    "  allow_downloads: false\n"
+    "  content_security_policy: enforce\n"
+)
+
+
+@pytest.fixture
+def _no_control_overrides(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    for name in (INCLUDE_OUTPUTS_ENV, ALLOW_DOWNLOADS_ENV, CONTENT_SECURITY_POLICY_ENV):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.delenv("OMNIGENT_CONFIG", raising=False)
+    monkeypatch.setenv("OMNIGENT_ADMIN_CREDENTIALS_PATH", str(tmp_path / "data" / "creds"))
+    (tmp_path / "data").mkdir()
+
+
+@pytest.mark.asyncio
+@pytest.mark.usefixtures("_no_control_overrides")
+async def test_create_app_reads_the_controls_from_the_config_file(
+    runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without a passed-in config, startup reads the selected file's restrictions."""
+    del runtime_init
+    config = tmp_path / "server.yaml"
+    config.write_text(_RESTRICTED_CONFIG)
+    monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
+
+    (info,) = await _get(_create_app(db_uri, tmp_path, None), "/v1/info")
+
+    assert info.json()["data_controls"] == {
+        "include_outputs": "never",
+        "allow_downloads": False,
+        "content_security_policy": "enforce",
+    }
+
+
+@pytest.mark.parametrize(
+    ("location", "contents", "message"),
+    [
+        ("selected", _RESTRICTED_CONFIG + "admins: [unclosed\n", "could not be read"),
+        ("discovered", _RESTRICTED_CONFIG + "admins: [unclosed\n", "could not be read"),
+        ("selected", "- data_controls\n", "must be a YAML mapping"),
+        ("selected", None, "could not be read"),
+        ("selected-directory", None, "could not be read"),
+        ("selected-bytes", None, "could not be read"),
+    ],
+    ids=["malformed", "malformed-discovered", "non-mapping", "missing", "unreadable", "not-utf8"],
+)
+@pytest.mark.usefixtures("_no_control_overrides")
+def test_create_app_refuses_a_config_file_it_cannot_use(
+    runtime_init: None,
+    db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    location: str,
+    contents: str | None,
+    message: str,
+) -> None:
+    """A selected or discovered file that can't be used stops startup, not the controls."""
+    del runtime_init
+    config = tmp_path / "data" / "config.yaml"
+    if location == "selected-directory":
+        config.mkdir()
+    if location == "selected-bytes":
+        config.write_bytes(b"data_controls:\n  include_outputs: \xff\xfe\n")
+    if contents is not None:
+        config.write_text(contents)
+    if location != "discovered":
+        monkeypatch.setenv("OMNIGENT_CONFIG", str(config))
+
+    with pytest.raises(ServerConfigError, match=message):
+        _create_app(db_uri, tmp_path, None)

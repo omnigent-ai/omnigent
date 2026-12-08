@@ -5,7 +5,7 @@ Operators of regulated deployments can keep tool outputs out of every session ex
 ## Sub-features
 
 - `export-outputs-request`: With the default `include_outputs: request`, an export carries tool outputs unless the request asks to leave them out (`?outputs=false`).
-- `export-outputs-never`: With `include_outputs: never`, every export replaces tool outputs, terminal and slash-command output and provider-native tool results with a placeholder, drops compactions' transcript copies, and reduces unknown item types to their ids. Its `session_meta` line says `"outputs_omitted": true`, and the web Export and the CLI say so.
+- `export-outputs-never`: With `include_outputs: never`, every export replaces tool outputs, terminal and slash-command output and provider-native tool results with a placeholder, drops compactions' transcript copies, keeps only an error's code, title and error ID, and reduces unknown item types to their ids. Its `session_meta` line says `"outputs_omitted": true`, and the web Export and the CLI say so.
 - `export-legacy-server`: Only when the export route answers 404 (an older server) do the web and CLI build the JSONL themselves, as before; any other refusal fails the export.
 - `downloads-off`: With `allow_downloads: false`, the full-file download stream answers 403 "Downloads are turned off on this server.", and the Files tree, Changes list, file viewer menu and recording players show no Download control.
 - `downloads-off-previews`: Text, image, PDF and notebook previews keep working through the capped viewer read; workspace recordings show that playback is unavailable; remote recordings still play.
@@ -14,7 +14,7 @@ Operators of regulated deployments can keep tool outputs out of every session ex
 - `csp-html-preview`: Under either mode, the HTML preview loads its comment bridge from a file, since the preview frame inherits the policy; its same-page link helper runs by hash.
 - `csp-extensions`: Under `enforce`, extension pages show that they can't run, since their bundle is inline script in a frame that inherits the policy.
 - `csp-dictation`: Under either mode, dictation loads its audio worklet from a built file rather than a `blob:` URL.
-- `invalid-config`: An unrecognized value stops the server at startup instead of leaving a control silently off.
+- `invalid-config`: An unrecognized value, or a selected or discovered config file the server can't read or parse, stops the server at startup instead of leaving a control silently off.
 
 ## How to get to it (user POV)
 
@@ -33,6 +33,8 @@ Preconditions: build this checkout's web UI. Server and component tests need no 
 - `/v1/info` reporting: `tests/server/integration/test_sessions_export.py::test_info_reports_the_data_controls`.
 - Paging: `tests/server/integration/test_sessions_export.py::test_reads_every_store_page_in_order`.
 - Every item type has an export decision: `tests/server/test_data_controls.py::test_every_item_type_has_an_export_decision`.
+- Captured terminal output and claude-sdk CLI stderr leave errors, and redacted records still import: `tests/server/test_data_controls.py::test_omit_item_outputs_drops_captured_native_terminal_output`, `tests/server/test_data_controls.py::test_omit_item_outputs_drops_claude_sdk_cli_stderr` and `tests/server/test_data_controls.py::test_a_redacted_item_still_imports`.
+- A config file that can't be used stops startup: `tests/server/test_data_controls.py::test_create_app_refuses_a_config_file_it_cannot_use`; a usable one applies: `tests/server/test_data_controls.py::test_create_app_reads_the_controls_from_the_config_file`.
 - CLI export through the server, the older-server fallback, and a refusal that must not fall back: `tests/host/test_cli_session_export.py::test_session_export_uses_the_server_export`, `tests/host/test_cli_session_export.py::test_session_export_writes_jsonl` and `tests/host/test_cli_session_export.py::test_session_export_fails_on_a_server_export_refusal`.
 - Web Export and its notice: `tests/e2e_ui/sessions/test_export_chat_menu.py` covers the menu item in a real browser; the server-export branch and the notice are component-tested in `web/src/shell/HeaderConversationMenu.test.tsx`.
 - Downloads refused while previews answer: `tests/server/routes/test_session_resources.py::test_filesystem_download_refused_when_downloads_are_off`.
@@ -45,7 +47,7 @@ Preconditions: build this checkout's web UI. Server and component tests need no 
 ## Gotchas
 
 - `include_outputs` governs exports only. The transcript view and the items API still show outputs, since that is where the agent's work is read.
-- `allow_downloads: false` covers the full-file stream the Download buttons and recording players use. Files a user uploaded into the conversation stay reachable at `GET .../resources/files/{id}/content`, which renders them inline and lets a rewind attach them again. Saving a code block, table or diagram from a reply copies text already on screen. Agent bundle downloads that runners need are unaffected.
+- `allow_downloads: false` covers the full-file stream the Download buttons and recording players use. Conversation attachments, including workspace files an agent copied in with `sys_upload_file`, stay reachable at `GET .../resources/files/{id}/content`, which renders them inline and lets a rewind attach them again. Saving a code block, table or diagram from a reply copies text already on screen. Agent bundle downloads that runners need are unaffected.
 - YAML reads a bare `off` as false; the server accepts that as `off`, and `true` as `enforce`.
 - Under the policy, remote images and videos (for example, in a pull request description) don't load, HTML previews can't run their own inline or remote scripts, and a browser OpenTelemetry collector on another origin is unreachable. The policy sets no `frame-ancestors`, so the VS Code extension can still embed the app. `report-only` has no reporting endpoint: violations appear only in the browser console.
 - The browser test covers neither PDFs, dictation (it needs a microphone), nor extension pages; use the human check for PDFs.

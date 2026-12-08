@@ -48,12 +48,23 @@ _FALSE_STRINGS = frozenset({"0", "false", "no", "off"})
 _NATIVE_TOOL_IDENTITY_KEYS = ("type", "id", "status", "name")
 #: Item types that carry no tool output; exports keep them unchanged.
 OUTPUT_FREE_ITEM_TYPES = frozenset(
-    {"message", "function_call", "error", "reasoning", "resource_event", "routing_decision"}
+    {"message", "function_call", "reasoning", "resource_event", "routing_decision"}
 )
 #: Item types :func:`omit_item_outputs` rewrites.
 OUTPUT_ITEM_TYPES = frozenset(
-    {"function_call_output", "terminal_command", "native_tool", "compaction", "slash_command"}
+    {
+        "function_call_output",
+        "terminal_command",
+        "native_tool",
+        "compaction",
+        "slash_command",
+        "error",
+    }
 )
+# Error fields harnesses fill from caught exceptions, which can quote CLI stderr or pane text.
+_ERROR_TEXT_KEYS = ("cause", "remediation")
+# Lets support match a redacted error to the runner log.
+_ERROR_ID = re.compile(r"\bError ID: (err_[0-9a-f]{32})\b")
 # What an item of a type neither set names keeps when outputs are left out.
 _ENVELOPE_KEYS = ("id", "type", "status", "response_id", "created_at", "created_by")
 
@@ -202,8 +213,11 @@ def omit_item_outputs(item: Mapping[str, Any]) -> dict[str, Any]:
     reads in order and ``omnigent session import`` accepts it; only the output
     text (or a provider-native tool's result) is replaced. A compaction keeps
     its summary, like any assistant text, but loses the verbatim transcript
-    copy that holds the tool results it summarized. An item type this module
-    doesn't know keeps only its envelope, so a new type fails closed.
+    copy that holds the tool results it summarized. An error keeps its code
+    and title (and the error ID its message names) but loses its message,
+    cause and remediation, which harnesses fill from caught exceptions that can
+    quote CLI stderr or terminal output. An item type this module doesn't know
+    keeps only its envelope, so a new type fails closed.
 
     :param item: One flat item from ``ConversationItem.to_api_dict``.
     :returns: The item, unchanged unless it carries a tool output.
@@ -228,6 +242,16 @@ def omit_item_outputs(item: Mapping[str, Any]) -> dict[str, Any]:
         stripped["compacted_messages"] = None
     elif item_type == "slash_command" and item.get("output") is not None:
         stripped["output"] = OUTPUT_OMITTED
+    elif item_type == "error":
+        message = item.get("message")
+        # The runner appends the real ID last; quoted output may hold older ones.
+        error_ids = _ERROR_ID.findall(message) if isinstance(message, str) else []
+        stripped["message"] = (
+            f"{OUTPUT_OMITTED} Error ID: {error_ids[-1]}." if error_ids else OUTPUT_OMITTED
+        )
+        for key in _ERROR_TEXT_KEYS:
+            if key in stripped:
+                stripped[key] = None
     return stripped
 
 

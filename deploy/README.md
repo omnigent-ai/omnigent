@@ -764,8 +764,11 @@ Both keys are served on the unauthenticated `GET /v1/info`.
 Three optional controls keep tool outputs and files from leaving through
 exports and downloads, and lock down the web UI. Set them in a `data_controls:`
 block in the same server config, or with the environment variables beside
-them, which win over the file. They take effect on the next server start, and a
-value the server doesn't recognize stops it from starting.
+them, which win over the file. They take effect on the next server start. A
+value the server doesn't recognize stops it from starting, as does a config
+file it can't read or parse (an `OMNIGENT_CONFIG` path that is missing, invalid
+YAML, or a top level that isn't a mapping), so a broken file never leaves the
+controls silently off.
 
 ```yaml
 data_controls:
@@ -780,8 +783,10 @@ data_controls:
   (`?outputs=false` leaves them out). With `never`, the server replaces every
   tool output, terminal and slash-command output and provider-native tool
   result with a placeholder, and drops the transcript copy a compaction keeps,
-  whatever the request asks for. An item type it doesn't know keeps only its
-  ids. The export keeps the messages, tool calls and compaction summaries, so
+  whatever the request asks for. An error keeps its code, title and error ID,
+  but its message becomes the placeholder and its cause and remediation are
+  dropped, since harnesses build them from failures that can quote CLI stderr
+  or terminal output. An item type it doesn't know keeps only its ids. The export keeps the messages, tool calls and compaction summaries, so
   it still reads in order and `omnigent session import` accepts it, and its
   `session_meta` line says `"outputs_omitted": true`. There is no `always`:
   forcing outputs into an export a user asked to trim protects nothing. The
@@ -793,9 +798,11 @@ data_controls:
   tree, the Changes list, the file viewer's menu and recording players.
   Previews keep working: they read through the viewer's capped JSON read.
   Workspace recordings can't be played, since a player streams the whole file
-  and offers its own save. Files a user uploaded into the conversation stay
-  reachable at `GET .../resources/files/{id}/content`, which the transcript uses
-  to render them inline and a rewind uses to attach them again. Saving a code
+  and offers its own save. Conversation attachments stay reachable at
+  `GET .../resources/files/{id}/content`, which the transcript uses to render
+  them inline and a rewind uses to attach them again. That includes files a
+  user uploaded and workspace files an agent copied into the conversation with
+  `sys_upload_file`. Saving a code
   block, table or diagram from a reply is unchanged, as it copies text already
   on screen.
 - **`content_security_policy`** sends a strict policy on the web UI's HTML

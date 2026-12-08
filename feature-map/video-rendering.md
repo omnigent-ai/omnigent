@@ -12,7 +12,7 @@ Recordings linked in chat and opened from Files render in an inline player with 
 - `recording-lifecycle`: Workspace bytes load only on Play; closing the file panel or switching files stops playback, cancels pending reads, and releases loaded media without dropping unsaved editor protection. The same viewer moves between desktop and mobile layouts.
 - `recording-actions`: Optional WebVTT chapters open in the file side panel, seek to agent actions, and highlight the current step during playback.
 - `recording-actions-scroll`: Long action lists scroll within a bounded panel instead of stretching the video card.
-- `recording-actions-download`: Download the original optional WebVTT from the recording download menu, with actions open or hidden.
+- `recording-actions-download`: Download the original optional WebVTT from the recording download menu, with actions open or hidden. When the server turns downloads off (`allow_downloads: false`), workspace recordings offer neither Play nor Download; see `data-handling-controls.md`.
 - `recording-actions-collapse`: Hide the action panel to enlarge the video, and reopen it from the shared header without resetting playback.
 
 ## How to get to it (user POV)
@@ -47,7 +47,7 @@ Preconditions: build this checkout and install its Playwright Chromium. The brow
 
 - This feature renders existing recordings and agent-supplied WebVTT chapters. Capture, automatic timestamp alignment, auto-zoom, and video transcoding are separate capabilities.
 - Actions need video-relative seconds in the companion annotation file; session timestamps alone cannot align a recording. Missing or invalid annotations preserve ordinary playback. Remote video links do not discover annotation files.
-- Browser codec support determines playback. A MOV container can contain codecs the browser cannot decode; download remains available.
+- Browser codec support determines playback. A MOV container can contain codecs the browser cannot decode; download remains available unless the server turns downloads off.
 - Workspace playback buffers the complete file in a Blob before playback. Large recordings need time and memory; bytes are released when the player unmounts.
 - Workspace playback and downloads need a runner and resume a sleeping session for callers with edit access. Host-only filesystem previews cannot provide complete video bytes.
 - Markdown link syntax is the supported transcript entry point. Raw HTML video tags and image syntax are not recording embeds.

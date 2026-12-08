@@ -2071,11 +2071,13 @@ def create_app(
         automation_trigger_poll_minutes,
         load_branding_snapshot,
         load_picker_curation,
-        load_server_config,
+        load_startup_server_config,
         session_title_instructions,
     )
 
-    resolved_server_config = load_server_config() if server_config is None else server_config
+    resolved_server_config = (
+        load_startup_server_config() if server_config is None else server_config
+    )
     branding_snapshot = load_branding_snapshot(resolved_server_config)
     picker_curation = load_picker_curation(resolved_server_config)
     data_controls = load_data_controls(resolved_server_config)

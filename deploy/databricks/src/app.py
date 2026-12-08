@@ -172,7 +172,7 @@ try:
     from omnigent.server.auth import create_auth_provider, warn_if_single_user_exposed
     from omnigent.server.managed_hosts import parse_sandbox_config
     from omnigent.server.mcp_registry import build_mcp_registry_from_env
-    from omnigent.server.server_config import config_str_list, load_server_config
+    from omnigent.server.server_config import config_str_list, load_startup_server_config
     from omnigent.util.tunnel_limits import uvicorn_tunnel_kwargs
 
     # OTel: the Databricks Apps platform auto-injects
@@ -252,7 +252,7 @@ try:
     )
     from omnigent.spec import parse_default_policies, parse_server_llm
 
-    cfg = load_server_config()
+    cfg = load_startup_server_config()
     server_llm = parse_server_llm(cfg.get("llm"))
     routing_settings = parse_routing_settings(cfg.get("routing"))
     routing_backends = _build_routing_backends(cfg, server_llm, routing_settings)

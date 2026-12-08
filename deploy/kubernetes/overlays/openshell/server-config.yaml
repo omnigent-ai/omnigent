@@ -6,7 +6,7 @@ metadata:
     app: omnigent
 data:
   config.yaml: |
-    # Server config consumed by load_server_config() via OMNIGENT_CONFIG.
+    # Server config read at startup via OMNIGENT_CONFIG.
     # Only the sandbox section is required here — secrets (DATABASE_URL,
     # cookie secret, LLM keys) stay in the environment per 12-factor.
     sandbox:

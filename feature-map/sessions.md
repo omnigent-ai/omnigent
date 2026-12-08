@@ -95,7 +95,7 @@ the header menu), and each place is a separate entry point.
   you own it. A shared session opened by direct link gets no row unless you
   have owner-level access, because the session response carries no owner.
 - `delete`: confirmed, then removed from the list and the server.
-- `export`: Export in the header menu saves the transcript as a local file.
+- `export`: Export in the header menu saves the transcript the server builds (`GET /v1/sessions/{id}/export`) as a local file, and says so when the server's data-handling controls left tool outputs out. Only an older server that answers 404 makes the web build the file itself; see `data-handling-controls.md`.
 - `unread`: Mark as unread flags a session to revisit and survives a reload,
   including for the session being viewed. Its dot appears once the turn is
   idle; approval and error indicators can take precedence. A row showing the

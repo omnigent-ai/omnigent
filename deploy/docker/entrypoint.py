@@ -121,7 +121,7 @@ def _resolve_config() -> _ResolvedConfig:
 
     from omnigent.db.utils import normalize_database_url
     from omnigent.server.paas_env import detect_base_url, resolve_bind_host
-    from omnigent.server.server_config import load_server_config
+    from omnigent.server.server_config import load_startup_server_config
 
     # ── Configuration ────────────────────────────────────────
     # Non-secret settings come from a YAML config file (default
@@ -129,7 +129,7 @@ def _resolve_config() -> _ResolvedConfig:
     # OMNIGENT_CONFIG) — the same experience a laptop gets from
     # `omnigent server -c`. Secrets stay in the environment:
     # DATABASE_URL (carries the password) and the cookie / OIDC secrets.
-    cfg = load_server_config()
+    cfg = load_startup_server_config()
 
     # DATABASE_URL is env-first (compose/PaaS inject it; it's a secret),
     # with `database_uri:` in the config as a fallback for self-managed DBs.

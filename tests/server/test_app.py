@@ -728,6 +728,7 @@ async def test_branding_snapshot_performs_no_request_time_io_or_decode(
     validations = 0
     pillow_opens = 0
     original_load = server_config_module.load_server_config
+    original_startup_load = server_config_module.load_startup_server_config
     original_read_bytes = Path.read_bytes
     original_validation = server_config_module._validated_image
     original_image_open = server_config_module.Image.open
@@ -737,6 +738,11 @@ async def test_branding_snapshot_performs_no_request_time_io_or_decode(
         nonlocal config_loads
         config_loads += 1
         return original_load()
+
+    def _counted_startup_load() -> dict[str, object]:
+        nonlocal config_loads
+        config_loads += 1
+        return original_startup_load()
 
     def _counted_read_bytes(path: Path) -> bytes:
         nonlocal logo_reads
@@ -757,6 +763,7 @@ async def test_branding_snapshot_performs_no_request_time_io_or_decode(
         return original_image_open(*args, **kwargs)
 
     monkeypatch.setattr(server_config_module, "load_server_config", _counted_load)
+    monkeypatch.setattr(server_config_module, "load_startup_server_config", _counted_startup_load)
     monkeypatch.setattr(Path, "read_bytes", _counted_read_bytes)
     monkeypatch.setattr(server_config_module, "_validated_image", _counted_validation)
     monkeypatch.setattr(server_config_module.Image, "open", _counted_image_open)

@@ -19,7 +19,8 @@ and the recording protocol for comparing revisions.
   in place, keeping the caret; unsaved edits raise a conflict instead.
 - `large-files`: files above 256 KiB open in Preview, and Edit opens editable
   source; files above 1 MiB open directly in source. Truncated files remain
-  read-only, with full-file download available.
+  read-only, with full-file download available unless the server turns
+  downloads off (`allow_downloads: false`).
 
 ## How to get to it (user POV)
 
