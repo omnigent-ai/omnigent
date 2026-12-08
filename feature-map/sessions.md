@@ -237,12 +237,14 @@ the header menu), and each place is a separate entry point.
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.
-  The board’s **Team** button opens the roles and role-session controls, starting
-  on the Lead, whose instructions are its **Charter**. Its list runs **New team
-  member** (Managers and the owner), the Lead, the roles, a **Retired** group
-  whose **Restore** brings a role back, and **Routing**. A new member can start
-  from a role template (**Blank**, **Reviewer**, **Designer**, **PM**,
-  **Engineer**) that fills in its name and instructions, then **Add member**.
+  The board’s **Team** tool, on the rail beside it (`?tool=team`), lists the
+  Lead and the active roles, each opening its session; a role with none says
+  **No session**. **Edit team** opens the roles and role-session controls,
+  starting on the Lead, whose instructions are its **Charter**. Its list runs
+  **New team member** (Managers and the owner), the Lead, the roles, a
+  **Retired** group whose **Restore** brings a role back, and **Routing**. A new
+  member can start from a role template (**Blank**, **Reviewer**, **Designer**,
+  **PM**, **Engineer**) that fills in its name and instructions, then **Add member**.
   A member's name is edited in its header, and its agent and session settings
   fold under **Agent & model**, marked **Project defaults** or **Custom**. With
   beta available, a selected role other than the Lead also shows its own KPI
@@ -279,10 +281,12 @@ the header menu), and each place is a separate entry point.
   list, grant and revoke Viewer, Editor and Manager access. The smoke journey covers an owner granting
   and revoking Editor access. The server refuses levels its sharing mode
   disallows (`tests/server/routes/test_factory_routes.py`).
-  **Files**, immediately after **Team** (`?view=files`), opens a closable panel
-  beside the board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and folder
-  navigation. Narrow screens cover the board while keeping it mounted; closing
-  Files restores the same board context. Ticket detail
+  **Files**, on the same rail (`?tool=files`), opens a closable panel beside the
+  board, with a loaded-file count, Upload, a New menu (Folder… and Link…) and
+  folder navigation. Old `?view=files` links open it in place, keeping their
+  folder. Files hides behind an open ticket and returns when the ticket closes.
+  On phones, the project’s ⋯ menu opens Files or Team full-screen, keeping the
+  board mounted; closing it restores the same board context. Ticket detail
   lists its attachment history, including unavailable deleted files. Viewers
   preview raster images, PDFs, Markdown and text or download files; Editors
   upload, move, delete and review them. HTML and SVG offer download only.

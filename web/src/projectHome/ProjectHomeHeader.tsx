@@ -2,6 +2,7 @@ import {
   BellIcon,
   BellOffIcon,
   Columns3Icon,
+  FolderIcon,
   MessageCirclePlusIcon,
   MoreHorizontalIcon,
   PencilIcon,
@@ -11,6 +12,7 @@ import {
   Settings2Icon,
   ShareIcon,
   Trash2Icon,
+  UsersIcon,
   XIcon,
 } from "lucide-react";
 import { useCallback, useRef, useState } from "react";
@@ -38,7 +40,7 @@ import { MobileHeaderButton } from "@/shell/MobileHeaderButton";
 import { MOBILE_GLASS_SURFACE } from "@/shell/mobileGlass";
 import { SessionMenuHeader } from "@/shell/SessionMenuHeader";
 import { useProjectFolderMenu } from "@/shell/Sidebar";
-import { projectHomePath } from "./projectHomeNavigation";
+import { projectHomePath, projectToolSearch } from "./projectHomeNavigation";
 import { useFactoryFeature, useFactoryProject } from "./useFactoryProject";
 import { FactoryProjectActions } from "./FactoryProjectActions";
 import { FactoryPhoneSearch } from "./FactoryPhoneSearch";
@@ -222,6 +224,8 @@ function ProjectHomeActionsMenu({
 }) {
   const isMobile = useIsMobileViewport();
   const navigate = useNavigate();
+  const [searchParams] = useSearchParams();
+  const replaceSearchParams = useReplaceSearchParams();
   const { projectId, config } = useProjectHomeConfig(projectName);
   const { actions, dialogs } = useProjectFolderMenu(
     projectName,
@@ -331,6 +335,29 @@ function ProjectHomeActionsMenu({
           }}
         >
           {isMobile && <SessionMenuHeader title={projectName} />}
+          {/* Phones have no tool rail, so the menu opens the Files and Team tools. */}
+          {isMobile && factory.projectId !== null && (
+            <>
+              <DropdownMenuItem
+                className={itemClass}
+                onSelect={() => {
+                  // Files hides behind the composer, as it does behind a ticket.
+                  useProjectComposerStore.getState().setOpen(false);
+                  replaceSearchParams(projectToolSearch(searchParams, "files"));
+                }}
+              >
+                <FolderIcon className="size-3.5" />
+                Files
+              </DropdownMenuItem>
+              <DropdownMenuItem
+                className={itemClass}
+                onSelect={() => replaceSearchParams(projectToolSearch(searchParams, "team"))}
+              >
+                <UsersIcon className="size-3.5" />
+                Team
+              </DropdownMenuItem>
+            </>
+          )}
           {ownerActions && (
             <DropdownMenuItem className={itemClass} onSelect={actions.openRename}>
               <PencilIcon className="size-3.5" />

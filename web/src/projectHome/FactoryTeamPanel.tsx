@@ -1,0 +1,102 @@
+// A Factory project's team beside its board: the Lead and the active roles, each opening
+// its session. Editing the team opens the Team dialog, which keeps its own permissions.
+
+import { useEffect, useRef } from "react";
+import { useQuery } from "@tanstack/react-query";
+import { ChevronRightIcon, XIcon } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { Spinner } from "@/components/ui/spinner";
+import { factoryKeys, listIdentities, type ProjectIdentity } from "@/lib/factoryApi";
+import { Link } from "@/lib/routing";
+import { FactoryAvatar } from "./FactoryAvatar";
+
+const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
+
+export function FactoryTeamPanel({
+  projectId,
+  onClose,
+  onEditTeam,
+}: {
+  projectId: string;
+  onClose: () => void;
+  onEditTeam: () => void;
+}) {
+  const identities = useQuery({
+    queryKey: factoryKeys.identities(projectId),
+    queryFn: () => listIdentities(projectId),
+  });
+  const heading = useRef<HTMLHeadingElement>(null);
+  useEffect(() => {
+    heading.current?.focus();
+  }, []);
+  const all = identities.data?.data ?? [];
+  // Retired roles start no sessions, so they stay in the Team dialog only.
+  const members = [
+    ...all.filter((identity) => identity.is_lead),
+    ...all.filter((identity) => !identity.is_lead && !identity.retired),
+  ];
+  return (
+    <div className="flex min-h-0 min-w-0 flex-1 flex-col">
+      <header className="flex shrink-0 items-center gap-2 border-b px-4 py-3">
+        <h2 ref={heading} tabIndex={-1} className="mr-auto text-base font-medium outline-none">
+          Team
+        </h2>
+        <Button size="icon-sm" variant="ghost" aria-label="Close team" onClick={onClose}>
+          <XIcon className="size-4" />
+        </Button>
+      </header>
+      <div className="flex min-h-0 flex-1 flex-col gap-3 overflow-auto p-4">
+        {identities.isError && (
+          <div role="alert" className="flex flex-col items-start gap-2 text-sm">
+            <span className="text-muted-foreground">Couldn’t load this project’s team.</span>
+            <Button variant="outline" size="sm" onClick={() => void identities.refetch()}>
+              Try again
+            </Button>
+          </div>
+        )}
+        {identities.isPending && (
+          <Spinner className="size-5 text-muted-foreground" aria-label="Loading team" />
+        )}
+        {identities.data !== undefined && (
+          <ul aria-label="Team members" className="flex flex-col gap-1">
+            {members.map((identity) => (
+              <li key={identity.id}>
+                <TeamMemberRow identity={identity} />
+              </li>
+            ))}
+          </ul>
+        )}
+        <Button variant="outline" size="sm" className="self-start" onClick={onEditTeam}>
+          Edit team
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+function TeamMemberRow({ identity }: { identity: ProjectIdentity }) {
+  const sessionId = identity.active_session_id;
+  const name = (
+    <>
+      <FactoryAvatar name={identity.name} colorKey={identity.id} />
+      <span className="min-w-0 flex-1 truncate">{identity.name}</span>
+    </>
+  );
+  if (!sessionId) {
+    return (
+      <div className={ROW_CLASS}>
+        {name}
+        <span className="shrink-0 text-xs text-muted-foreground">No session</span>
+      </div>
+    );
+  }
+  return (
+    <Link
+      to={`/c/${encodeURIComponent(sessionId)}`}
+      className={`${ROW_CLASS} hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none`}
+    >
+      {name}
+      <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
+    </Link>
+  );
+}
