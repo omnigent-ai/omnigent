@@ -160,6 +160,22 @@ describe("the header's account", () => {
     expect(screen.queryByRole("button")).toBeNull();
   });
 
+  it("says why there's no switch when the host offers only one account", () => {
+    const only = [{ login: "octo", active: true, state: "success", host: "github.com" }];
+    const { unmount } = renderTrigger(account({ accounts: only }));
+    const label = screen.getByLabelText("Changes as @octo");
+    const why = "The only GitHub account this session's host offers";
+    expect(label).toHaveAttribute("title", `Changes as @octo. ${why}`);
+    expect(label).toHaveAccessibleDescription(why);
+    unmount();
+
+    // Where the host can't switch at all, there's no other account to explain.
+    served.methods = new Set();
+    renderTrigger(account({ accounts: only }));
+    expect(screen.getByLabelText("Changes as @octo")).toHaveAttribute("title", "Changes as @octo");
+    expect(screen.getByLabelText("Changes as @octo")).not.toHaveAttribute("aria-description");
+  });
+
   it("names a managed user's login and offers to switch to the host's other account", async () => {
     // What the host reports for gh's two github.com accounts, the active one a managed user's.
     const hostAccounts = [

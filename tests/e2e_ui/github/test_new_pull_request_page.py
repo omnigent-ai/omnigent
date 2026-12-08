@@ -1006,6 +1006,32 @@ def test_the_header_names_a_managed_users_account_and_offers_the_other(
     _assert_no_gh_call_failed(session.gh_binary)
 
 
+@pytest.mark.parametrize("scheme", ["light", "dark"])
+def test_the_header_says_why_it_offers_no_switch_with_one_account(
+    page: Page, pull_request_session: PullRequestSession, tmp_path: Path, scheme: str
+) -> None:
+    """With one gh account on the session's host, the header names it as the only one offered."""
+    page.emulate_media(color_scheme=scheme)  # type: ignore[arg-type]
+    session = pull_request_session
+    sidebar = _open_pull_request_list(page, session)
+    row = _row_in_group(sidebar, "Open")
+    expect(row).to_be_visible(timeout=60_000)
+    row.get_by_text(_TITLE, exact=True).click()
+    label = sidebar.get_by_label("Changes as @contributor", exact=True)
+    expect(label).to_be_visible(timeout=60_000)
+    label.hover()
+    page.screenshot(path=str(tmp_path / f"one-account-{scheme}.png"), animations="disabled")
+    expect(label).to_have_attribute(
+        "title",
+        "Changes as @contributor. The only GitHub account this session's host offers",
+    )
+    expect(label).to_have_attribute(
+        "aria-description", "The only GitHub account this session's host offers"
+    )
+    expect(sidebar.get_by_role("button", name=re.compile(r"^Changes as"))).to_have_count(0)
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
 def test_a_sub_agents_pr_points_to_the_sub_agent_that_linked_it(
     page: Page, sub_agent_pull_request_session: SubAgentPullRequestSession
 ) -> None:
