@@ -662,8 +662,14 @@ def test_a_plain_click_on_a_chat_pull_request_link_shows_it_in_the_sidebar(
     page.goto(f"{session.base_url}/c/{session.session_id}")
     link = page.get_by_role("link", name="the fix")
     expect(link).to_have_attribute("data-pull-request-state", "open", timeout=60_000)
+    page.context.route(
+        _PR_URL,
+        lambda route: route.fulfill(content_type="text/html", body=f"<title>{_TITLE}</title>"),
+    )
     with page.context.expect_page(timeout=30_000) as opened:
         link.click()
+    expect(opened.value).to_have_url(_PR_URL)
+    expect(opened.value).to_have_title(_TITLE)
     opened.value.close()
     link.hover()
     card = page.get_by_test_id("pull-request-reference-card")
@@ -1100,4 +1106,4 @@ def test_an_empty_list_links_a_pasted_pr_in_place(
 @pytest.fixture(autouse=True)
 def _no_live_github(page: Page) -> None:
     """Nothing in these journeys may reach github.com from the browser."""
-    page.route(re.compile(r"^https://(api\.)?github\.com/"), lambda route: route.abort())
+    page.context.route(re.compile(r"^https://(api\.)?github\.com/"), lambda route: route.abort())
