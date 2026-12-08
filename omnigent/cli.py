@@ -4985,9 +4985,17 @@ def server(
         # below is the server path for the bare ``server`` group.
         return
 
+    from omnigent.server.feature_flags import resolve_feature_flags, two_plane_enabled
+
+    split_enabled = two_plane_enabled(resolve_feature_flags())
+    if (two_process or plane_child or plane != "all") and not split_enabled:
+        raise click.UsageError("Separate planes require OMNIGENT_FEATURES=two_plane.")
+
     from omnigent.planes import supervisor
 
-    child_transport = supervisor.consume_child_transport(supervised=plane_child)
+    child_transport = (
+        supervisor.consume_child_transport(supervised=plane_child) if split_enabled else None
+    )
     if child_transport is not None:
         supervisor.watch_parent(child_transport.parent_fd)
         database_uri = child_transport.database_uri or database_uri

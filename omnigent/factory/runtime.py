@@ -66,6 +66,7 @@ from omnigent.planes.api import CostEvent, SessionEvents, TurnEndedEvent
 from omnigent.planes.http_client import _record_kept_role_session
 from omnigent.planes.session_events import SessionEventSender
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
+from omnigent.server.feature_flags import deployment_gate_enabled
 from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.conversation_store import (
     CREATED_BY_SESSION_LABEL_KEY,
@@ -784,18 +785,27 @@ class FactoryRuntime:
 
     # ── Session hooks ───────────────────────────────────────────────────────
 
-    def start_session_events(self, receiver: SessionEvents) -> None:
+    def start_session_events(
+        self, receiver: SessionEvents, *, enabled: Callable[[], bool]
+    ) -> None:
         """Use a remote receiver instead of local callbacks in the session plane.
 
         All mode never calls this method, so its direct hooks keep their timing.
         The existing project gate still runs before anything enters the queue.
         """
-        if not self.may_be_enabled() or self._session_event_sender is not None:
+        if (
+            not deployment_gate_enabled(enabled, "two_plane")
+            or not self.may_be_enabled()
+            or self._session_event_sender is not None
+        ):
             return
         from omnigent.planes.inprocess import InProcessSessionEvents
 
         sender = SessionEventSender(
-            receiver, enabled=self.session_events_open, fallback=InProcessSessionEvents(self)
+            receiver,
+            enabled=self.session_events_open,
+            fallback=InProcessSessionEvents(self),
+            deployment_enabled=enabled,
         )
         sender.start()
         self._session_event_sender = sender
@@ -808,6 +818,10 @@ class FactoryRuntime:
         sender = self._session_event_sender
         if sender is not None:
             await sender.stop()
+
+    def _live_session_event_sender(self) -> SessionEventSender | None:
+        sender = self._session_event_sender
+        return sender if sender is not None and sender.deployment_enabled() else None
 
     def on_cost_delta(
         self,
@@ -870,7 +884,7 @@ class FactoryRuntime:
         self, conversation: Conversation, owner_id: str | None, delta_usd: float
     ) -> None:
         """:class:`~omnigent.server.session_hooks.SessionHooks`: runs on the hook worker."""
-        sender = self._session_event_sender
+        sender = self._live_session_event_sender()
         if (
             sender is not None or self._has_eligible_hooks(self._cost_callbacks)
         ) and self.session_active(conversation, owner_id):
@@ -910,7 +924,7 @@ class FactoryRuntime:
     ) -> Conversation | None:
         """Retain an observed boundary, or capture it while handling the terminal event."""
         if (
-            self._session_event_sender is None
+            self._live_session_event_sender() is None
             and not self._has_eligible_hooks(self._turn_callbacks)
         ) or not self.may_be_enabled():
             return None
@@ -934,7 +948,7 @@ class FactoryRuntime:
         """Resolve the current owner while retaining the captured transcript boundary."""
         if (
             (
-                self._session_event_sender is None
+                self._live_session_event_sender() is None
                 and not self._has_eligible_hooks(self._turn_callbacks)
             )
             or not self.may_be_enabled()
@@ -956,13 +970,13 @@ class FactoryRuntime:
         with account_authority_scope(owner_id, account_generation(owner_id) if owner_id else None):
             if (
                 (
-                    self._session_event_sender is not None
+                    self._live_session_event_sender() is not None
                     or self._has_eligible_hooks(self._turn_callbacks)
                 )
                 and self.may_be_enabled()
                 and self.session_active(conversation, owner_id)
             ):
-                sender = self._session_event_sender
+                sender = self._live_session_event_sender()
                 if sender is not None and sender.remote_ready(conversation.project_id):
                     assert conversation.project_id is not None
                     sender.enqueue(

@@ -1,6 +1,68 @@
 """Read-only views of stores owned by the other plane."""
 
+from collections.abc import Callable
 from typing import Any, TypeVar, cast
+
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from omnigent.server.feature_flags import FeatureFlags, two_plane_enabled
+
+
+class TwoPlaneMiddleware:
+    """Close split listeners before request work and activate senders on enabled traffic."""
+
+    def __init__(
+        self,
+        app: ASGIApp,
+        *,
+        feature_flags: Callable[[], FeatureFlags],
+        on_enabled: Callable[[], None],
+    ) -> None:
+        self.app = app
+        self._feature_flags = feature_flags
+        self._on_enabled = on_enabled
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] in ("http", "websocket"):
+            if not two_plane_enabled(self._feature_flags()):
+                if scope["type"] == "websocket":
+                    await send({"type": "websocket.close", "code": 1013})
+                else:
+                    await JSONResponse(
+                        {"detail": "Separate planes are disabled"}, status_code=503
+                    )(scope, receive, send)
+                return
+            self._on_enabled()
+            if scope["type"] == "websocket":
+                closed = False
+
+                async def close() -> None:
+                    nonlocal closed
+                    if not closed:
+                        closed = True
+                        await send({"type": "websocket.close", "code": 1013})
+
+                async def gated_receive() -> Any:
+                    if not two_plane_enabled(self._feature_flags()):
+                        await close()
+                        return {"type": "websocket.disconnect", "code": 1013}
+                    message = await receive()
+                    if not two_plane_enabled(self._feature_flags()):
+                        await close()
+                        return {"type": "websocket.disconnect", "code": 1013}
+                    return message
+
+                async def gated_send(message: Any) -> None:
+                    if not two_plane_enabled(self._feature_flags()):
+                        await close()
+                    elif not closed:
+                        await send(message)
+
+                await self.app(scope, gated_receive, gated_send)
+                return
+        await self.app(scope, receive, send)
+
 
 # Add a Factory store to session when its last writing route or worker moves out.
 READ_ONLY_STORES = {

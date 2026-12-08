@@ -273,6 +273,7 @@ async def test_forwarding_preserves_agent_origin(
     db_uri: str, monkeypatch: pytest.MonkeyPatch, loopback: bool, prefix: str, caller: str
 ) -> None:
     # Peer propagation must preserve legacy local access without trusting public spoofed headers.
+    monkeypatch.setenv("OMNIGENT_FEATURES", "two_plane")
     import httpx
     from fastapi import FastAPI
     from starlette.responses import JSONResponse

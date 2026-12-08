@@ -143,7 +143,7 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
             project_store=SqlAlchemyProjectStore(db_uri),
             host_store=HostStore(db_uri),
             auth_provider=UnifiedAuthProvider(source="header") if authenticated else None,
-            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features}),
+            feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": features + ",two_plane"}),
             plane=plane,
         )
         client = httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test")
@@ -423,6 +423,27 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
         )
 
 
+async def test_two_plane_off_keeps_role_creation_local(client_for: Any, db_uri: str) -> None:
+    # A remote client injected into all mode must not change the legacy local start.
+    public = client_for("factory")
+    project_id, identity_id = await _project_with_identity(public, db_uri, factory_on=True)
+    app = public._transport.app
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    requests = []
+
+    def remote(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return httpx.Response(503)
+
+    app.state.role_sessions = HttpRoleSessions(
+        token="role-test-token", transport=httpx.MockTransport(remote)
+    )
+    response = await _start(public, project_id, identity_id)
+    assert response.status_code == 200, response.text
+    assert response.json()["created"]
+    assert requests == []
+
+
 @pytest.mark.parametrize(
     ("state", "form"),
     [
@@ -462,6 +483,7 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
         for form in ("inprocess", "http")
         if (state, form) != ("deadline-cancel", "http")
     ]
+    + [("deadline-plane-off", "http")]
     + [("placed-lead-no-runner", form) for form in ("inprocess", "http")]
     + [("placed-lead-other-replica", "inprocess"), ("placed-lead-managed-offline", "inprocess")],
 )
@@ -696,12 +718,16 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                     assert not store.list_conversations(limit=10, include_archived=True).data
                     return
                 finishers = list(app.state.factory._role_finishers.values())
+                if state == "deadline-plane-off":
+                    app.state.feature_flags = resolve_feature_flags(
+                        {"OMNIGENT_FEATURES": "factory"}
+                    )
                 release.set()
                 await asyncio.wait_for(asyncio.gather(*finishers), 5)
 
                 def resolved():
                     rows = store.list_conversations(limit=10, include_archived=True).data
-                    if state in {"deadline-expired", "deadline-limit"}:
+                    if state in {"deadline-expired", "deadline-limit", "deadline-plane-off"}:
                         return (
                             len(rows) == 1
                             and PROJECT_IDENTITY_PENDING_LABEL_KEY not in rows[0].labels
@@ -720,7 +746,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 await poll_until_async(resolved, timeout_s=5)
                 rows = store.list_conversations(limit=10, include_archived=True).data
                 bound = identities.get_identity(project_id, identity_id).active_session_id
-                if state in {"deadline-expired", "deadline-limit"}:
+                if state in {"deadline-expired", "deadline-limit", "deadline-plane-off"}:
                     assert len(rows) == 1 and bound is None and not rows[0].archived
                 elif winner is not None:
                     assert bound == winner.id and not store.get_conversation(winner.id).archived
@@ -1460,6 +1486,7 @@ async def test_role_session_golden_requests_and_replies(client_for: Any, db_uri:
             token="role-test-token", transport=httpx.ASGITransport(app=internal)
         ) as client,
     ):
+        client.deployment_enabled = True
         for file in sorted(fixtures.glob("role-*.request.json")):
             wire = json.loads(file.read_text())
             reply = json.loads(file.with_name(file.name.replace(".request", ".reply")).read_text())
@@ -1700,6 +1727,7 @@ async def test_http_role_create_preserves_revoked_account_authority(
             provider.shutdown()
         return
     async with HttpRoleSessions(token="role-test-token", transport=RevokedInTransit()) as plane:
+        plane.deployment_enabled = True
         primed = None
         if phase == "after-create":
             from omnigent.db.query_context import current_query_name
@@ -1841,6 +1869,7 @@ async def test_http_role_create_routes_to_the_saved_host(
         assert refusal.json()["code"] == ErrorCode.WRONG_REPLICA
         assert refusal.json()["slice_key"] is None
         async with HttpRoleSessions(token="role-test-token", transport=RoutedPlane()) as plane:
+            plane.deployment_enabled = True
             reply = await plane.create(body)
         assert reply.session_id and not reply.joined
         assert (

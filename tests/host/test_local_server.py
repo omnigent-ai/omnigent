@@ -24,6 +24,12 @@ import omnigent
 from omnigent.host import local_server
 
 
+@pytest.fixture(autouse=True)
+def enable_two_plane(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Existing pair journeys exercise the enabled split; off-state rows override this.
+    monkeypatch.setenv("OMNIGENT_FEATURES", "two_plane")
+
+
 def test_local_server_url_if_healthy_returns_url_when_alive_and_healthy(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
@@ -155,7 +161,9 @@ def test_local_server_url_if_healthy_none_when_no_pidfile(
     "context",
     [
         "single",
+        "single-flag-off",
         "pair-daemon",
+        "pair-flag-off",
         "pair-runner",
         "pair-missing-record",
         "single-local-optout",
@@ -169,6 +177,8 @@ def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_p
     from omnigent.host.daemon_lifecycle import DAEMON_CONFIG_SIG_ENV_VAR
     from omnigent.planes.supervisor import _identity
 
+    if context == "single-flag-off":
+        monkeypatch.setenv("OMNIGENT_FEATURES", "")
     pair = not context.startswith("single")
     monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "user"))
@@ -244,6 +254,13 @@ def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_p
             "HTTPTransport",
             lambda **kwargs: httpx.MockTransport(lambda request: httpx.Response(401)),
         )
+        if context == "pair-flag-off":
+            monkeypatch.setenv("OMNIGENT_FEATURES", "")
+            with pytest.raises(click.ClickException, match="Stop it explicitly"):
+                local_server.ensure_local_omnigent_server()
+            assert (tmp_path / "local_server.pid").exists()
+            assert (tmp_path / "plane-pair.json").exists()
+            return
         if context == "pair-daemon":
             daemon_env = _build_host_daemon_env(server_url=None)
             daemon_env[DAEMON_CONFIG_SIG_ENV_VAR] = local_server.server_config_signature(
@@ -264,7 +281,10 @@ def test_ensure_local_omnigent_server_reuses_without_spawning(monkeypatch, tmp_p
                 from omnigent.server.feature_flags import resolve_feature_flags
 
                 current = "usage_page" in resolve_feature_flags().enabled_names()
-                monkeypatch.setenv("OMNIGENT_FEATURES", "-usage_page" if current else "usage_page")
+                monkeypatch.setenv(
+                    "OMNIGENT_FEATURES",
+                    "two_plane,-usage_page" if current else "two_plane,usage_page",
+                )
             else:
                 monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "0")
             if context == "pair-runtime-drift":

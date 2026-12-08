@@ -25,12 +25,13 @@ class _Transport:
         self.batches: list[tuple[str, SessionEventsRequest]] = []
         self.received = asyncio.Event()
         self.lost = False
+        self.probes: list[str] = []
 
     def ready(self) -> bool:
         return True
 
     async def probe(self, project_id: str) -> None:
-        pass
+        self.probes.append(project_id)
 
     async def send(self, project_id: str, request: SessionEventsRequest) -> None:
         self.batches.append((project_id, request))
@@ -44,10 +45,124 @@ def _event(index: int) -> TurnEndedEvent:
 
 
 @pytest.mark.asyncio
+async def test_two_plane_off_grid_and_live_sender(db_uri: str) -> None:
+    # Combined dispatch and scheduler budgets catch off-state work outside the sender itself.
+    from datetime import date
+    from threading import enumerate as threads
+
+    board = _Board(db_uri)
+    runtime = board.factory
+    project = board.project()
+    conversation = board.conversations.get_conversation(board.session(project))
+    assert conversation is not None
+    transport = _Transport()
+    enabled = False
+    sender = SessionEventSender(transport, deployment_enabled=lambda: enabled)
+    loop = asyncio.get_running_loop()
+    try:
+        before_tasks = asyncio.all_tasks()
+        before_timers = set(vars(loop)["_scheduled"])
+        before_threads = set(threads())
+        with recorded_statements(db_uri) as statements:
+            for path in ("start", "cost", "capture", "stored", "turn", "sender"):
+                if path == "start":
+                    runtime.start_session_events(transport, enabled=lambda: enabled)
+                elif path == "cost":
+                    runtime.cost_delta(conversation, None, 0.001)
+                elif path == "capture":
+                    assert (
+                        runtime.capture_turn_end(
+                            conversation.id,
+                            None,
+                            board.conversations,
+                            before_position=None,
+                            last_item_id=None,
+                            capture_current=True,
+                        )
+                        is None
+                    )
+                elif path == "stored":
+                    runtime.stored_turn_end(conversation, None, "completed", board.conversations)
+                elif path == "turn":
+                    runtime.turn_end(conversation, None, "completed")
+                else:
+                    sender.start()
+                    assert not sender.remote_ready(project.id)
+                    sender.enqueue(project.id, _event(0))
+                    await sender.flush()
+                assert statements == [], path
+                assert asyncio.all_tasks() == before_tasks, path
+                assert set(vars(loop)["_scheduled"]) == before_timers, path
+                assert set(threads()) == before_threads, path
+        assert sender._task is None
+        assert runtime._session_event_sender is None
+        enabled = True
+        runtime.start_session_events(transport, enabled=lambda: enabled)
+        live_sender = runtime._session_event_sender
+        assert live_sender is not None
+        enabled = False
+        with recorded_statements(db_uri) as statements:
+            runtime.cost_delta(conversation, None, 0.001)
+            runtime.turn_end(conversation, None, "completed")
+            runtime.stored_turn_end(conversation, None, "completed", board.conversations)
+        assert statements == []
+        assert not live_sender._queue
+        await runtime.stop_session_events()
+        enabled = True
+        assert sender.remote_ready(project.id)
+        sender.enqueue(
+            project.id,
+            CostEvent(
+                session_id=conversation.id,
+                owner_id=None,
+                root_session_id=conversation.id,
+                day=date(2026, 12, 6),
+                micro_usd=1000,
+            ),
+        )
+        await sender.flush()
+        assert len(transport.batches) == 1
+        # Starting from an event schedules the timer only after the gate opens.
+        await asyncio.sleep(0)
+        assert sender._task is not None
+        enabled = False
+        with recorded_statements(db_uri) as statements:
+            await sender.flush()
+        assert statements == []
+    finally:
+        await sender.stop()
+        runtime.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["probe", "send"])
+async def test_live_disable_during_project_check_stops_transport(boundary: str) -> None:
+    # The project predicate crosses a thread boundary where a live flag can change.
+    enabled = True
+
+    def project_enabled(project_id: str) -> bool:
+        nonlocal enabled
+        enabled = False
+        return True
+
+    transport = _Transport()
+    sender = SessionEventSender(
+        transport, enabled=project_enabled, deployment_enabled=lambda: enabled
+    )
+    if boundary == "probe":
+        assert sender.remote_ready("project")
+    else:
+        sender.enqueue("project", _event(0))
+    await sender.flush()
+    assert transport.probes == []
+    assert transport.batches == []
+
+
+@pytest.mark.asyncio
 async def test_overflow_preserves_newest_events_and_workspace_groups() -> None:
     # Overflow and mixed tenants interact across flushes, beyond a single enqueue's diff.
     transport = _Transport()
-    sender = SessionEventSender(transport)
+    sender = SessionEventSender(transport, deployment_enabled=True)
     from datetime import date
 
     for index in range(1051):
@@ -102,7 +217,7 @@ async def test_flushes_at_threshold_or_after_one_second(
     transport = _Transport()
     if count == 50:
         monkeypatch.setattr("omnigent.planes.session_events.FLUSH_SECONDS", 60.0)
-    sender = SessionEventSender(transport)
+    sender = SessionEventSender(transport, deployment_enabled=True)
     if flush_failure:
         # An unexpected flush error must not kill the only consumer of future events.
         original_flush = sender.flush
@@ -140,7 +255,7 @@ async def test_gate_and_direct_hook_equivalence(db_uri: str, remote: bool) -> No
     if remote:
         runtime._background_enabled = lambda: False
         runtime.start_beta_hooks()
-        runtime.start_session_events(transport)
+        runtime.start_session_events(transport, enabled=lambda: True)
     try:
         if remote:
             # The sender still captures with usage closed and no eligible local consumer.
@@ -260,9 +375,12 @@ async def test_gate_and_direct_hook_equivalence_during_version_skew(
 
     runtime.start_beta_hooks()
     async with HttpSessionEvents(
-        token="plane-token", transport=httpx.MockTransport(server), clock=lambda: now[0]
+        deployment_enabled=True,
+        token="plane-token",
+        transport=httpx.MockTransport(server),
+        clock=lambda: now[0],
     ) as receiver:
-        runtime.start_session_events(receiver)
+        runtime.start_session_events(receiver, enabled=lambda: True)
         sender = runtime._session_event_sender
         assert sender is not None
         try:
@@ -343,7 +461,7 @@ async def test_captured_account_generation_survives_delivery(
     runtime.on_cost_delta(write_scope, enabled=lambda: True)
     transport = _Transport()
     if form != "local":
-        runtime.start_session_events(transport)
+        runtime.start_session_events(transport, enabled=lambda: True)
 
     def emit() -> None:
         if kind == "turn":
@@ -373,10 +491,14 @@ async def test_captured_account_generation_survives_delivery(
             if form == "http":
                 app = SimpleNamespace(
                     state=SimpleNamespace(
-                        factory=runtime, feature_flags=FeatureFlags(frozenset({Feature.FACTORY}))
+                        factory=runtime,
+                        feature_flags=FeatureFlags(
+                            frozenset({Feature.FACTORY, Feature.TWO_PLANE})
+                        ),
                     )
                 )
                 receiver = HttpSessionEvents(
+                    deployment_enabled=True,
                     token="plane-token",
                     transport=httpx.ASGITransport(
                         app=create_project_plane_app(app, auth=SharedTokenAuth("plane-token"))
@@ -443,12 +565,15 @@ async def test_receiver_preserves_turn_deduplication_and_cost_day(
 
             app = SimpleNamespace(
                 state=SimpleNamespace(
-                    factory=runtime, feature_flags=FeatureFlags(frozenset({Feature.FACTORY}))
+                    factory=runtime,
+                    feature_flags=FeatureFlags(frozenset({Feature.FACTORY, Feature.TWO_PLANE})),
                 )
             )
             internal = create_project_plane_app(app, auth=SharedTokenAuth("plane-token"))
             receiver = HttpSessionEvents(
-                token="plane-token", transport=httpx.ASGITransport(app=internal)
+                deployment_enabled=True,
+                token="plane-token",
+                transport=httpx.ASGITransport(app=internal),
             )
         await receiver.send(project.id, request)
         await receiver.send(project.id, request)
@@ -494,14 +619,16 @@ async def test_private_event_auth_gate_and_validation_grid(
 
     class WorkspaceFlags(FeatureFlags):
         def enabled(self, feature: Feature) -> bool:
-            return feature is Feature.FACTORY and current_workspace_id() == 41
+            return feature is Feature.TWO_PLANE or (
+                feature is Feature.FACTORY and current_workspace_id() == 41
+            )
 
         def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
             return self.enabled(feature)
 
     class OwnerFlags(WorkspaceFlags):
         def enabled(self, feature: Feature) -> bool:
-            return False
+            return feature is Feature.TWO_PLANE
 
         def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
             return (
@@ -510,8 +637,8 @@ async def test_private_event_auth_gate_and_validation_grid(
                 and user_id == project.user_id
             )
 
-    flags = WorkspaceFlags(frozenset({Feature.FACTORY}))
-    app = _app(db_uri, tmp_path, "factory")
+    flags = WorkspaceFlags(frozenset({Feature.FACTORY, Feature.TWO_PLANE}))
+    app = _app(db_uri, tmp_path, "factory,two_plane")
     internal = create_project_plane_app(app, auth=SharedTokenAuth("plane-token"))
     path = f"/internal/v1/projects/{project.id}/session-events"
     try:
@@ -522,6 +649,7 @@ async def test_private_event_auth_gate_and_validation_grid(
                 (None, flags, [], 401),
                 ("wrong", flags, [], 401),
                 ("plane-token", FeatureFlags(), [], 503),
+                ("plane-token", FeatureFlags(frozenset({Feature.FACTORY})), [], 503),
                 ("plane-token", flags, [{}], 422),
                 ("plane-token", flags, [_event(0).model_dump()] * 51, 422),
                 ("plane-token", flags, [], 200),
@@ -578,7 +706,7 @@ async def test_http_batches_are_not_retried(failure: str | int) -> None:
         return httpx.Response(int(failure), json={})
 
     async with HttpSessionEvents(
-        token="plane-token", transport=httpx.MockTransport(server)
+        deployment_enabled=True, token="plane-token", transport=httpx.MockTransport(server)
     ) as client:
         request = SessionEventsRequest(workspace_id=0, events=[_event(0)])
         if failure == 200:
@@ -604,7 +732,8 @@ async def test_event_fixture_replays_through_client_and_handler(db_uri: str) -> 
         project = board.project()
     app = SimpleNamespace(
         state=SimpleNamespace(
-            factory=board.factory, feature_flags=FeatureFlags(frozenset({Feature.FACTORY}))
+            factory=board.factory,
+            feature_flags=FeatureFlags(frozenset({Feature.FACTORY, Feature.TWO_PLANE})),
         )
     )
     internal = create_project_plane_app(app, auth=SharedTokenAuth("plane-token"))
@@ -620,7 +749,9 @@ async def test_event_fixture_replays_through_client_and_handler(db_uri: str) -> 
                 )
                 assert response.status_code == 200 and response.json() == reply
             async with HttpSessionEvents(
-                token="plane-token", transport=httpx.ASGITransport(app=internal)
+                deployment_enabled=True,
+                token="plane-token",
+                transport=httpx.ASGITransport(app=internal),
             ) as client:
                 await client.send(project.id, SessionEventsRequest.model_validate(wire))
     finally:
@@ -652,7 +783,7 @@ async def test_only_enabled_session_plane_starts_injected_sender(
     from tests.server.test_factory_lifecycle import _app
 
     transport = _Transport()
-    app = _app(db_uri, tmp_path, features, plane=plane, session_events=transport)
+    app = _app(db_uri, tmp_path, features + ",two_plane", plane=plane, session_events=transport)
     for _cycle in range(2):
         before = len(transport.batches)
         async with app.router.lifespan_context(app):

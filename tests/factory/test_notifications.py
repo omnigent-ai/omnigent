@@ -1548,6 +1548,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
             from omnigent.planes.session_events import SessionEventSender
 
             async with HttpSessionEvents(
+                deployment_enabled=True,
                 token="plane-token",
                 transport=httpx.MockTransport(
                     lambda request: httpx.Response(
@@ -1556,7 +1557,7 @@ async def test_pending_comments_recover_on_the_replica_owning_the_responder(
                     )
                 ),
             ) as client:
-                sender = SessionEventSender(client)
+                sender = SessionEventSender(client, deployment_enabled=True)
                 sender.enqueue(
                     project.id,
                     TurnEndedEvent(

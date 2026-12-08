@@ -41,6 +41,8 @@ class _Server(ShutdownSignalingServer):
 def install_forwarding(app: Any, plane: str, transport: ChildTransport) -> None:
     """Wire the private project route boundary or the session-side forwarder."""
     from omnigent.planes.forwarding import ProjectForwarder, ProjectRoutesOnly
+    from omnigent.planes.guards import TwoPlaneMiddleware
+    from omnigent.server.feature_flags import resolve_feature_flags
 
     base_path = app.state.base_path
     if plane == "project":
@@ -58,6 +60,11 @@ def install_forwarding(app: Any, plane: str, transport: ChildTransport) -> None:
             token=transport.token,
             base_path=base_path,
         )
+    app.add_middleware(
+        TwoPlaneMiddleware,
+        feature_flags=lambda: getattr(app.state, "feature_flags", None) or resolve_feature_flags(),
+        on_enabled=lambda: None,
+    )
 
 
 async def serve(

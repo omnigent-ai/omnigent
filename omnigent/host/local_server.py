@@ -659,13 +659,18 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
         within the startup timeout, or if port contention persists after
         a free-port respawn.
     """
+    from omnigent.server.feature_flags import resolve_feature_flags, two_plane_enabled
+
+    split_enabled = two_plane_enabled(resolve_feature_flags())
+    if two_process and not split_enabled:
+        raise click.ClickException("Separate planes require OMNIGENT_FEATURES=two_plane.")
     desired_sig = server_config_signature(two_process=two_process)
     desired_base_path = _resolve_effective_base_path()
     reused = local_server_url_if_healthy()
     if reused is not None:
         current_sig = _read_local_server_sig()
         reuse_pair = False
-        pair_record = current_sig == server_config_signature(two_process=True)
+        pair_record = split_enabled and current_sig == server_config_signature(two_process=True)
         if not pair_record and current_sig != desired_sig:
             from omnigent.planes.supervisor import recorded_local_pair
 
@@ -674,6 +679,11 @@ def ensure_local_omnigent_server(*, two_process: bool = False) -> LocalServerSta
                 _local_data_dir(), signature=current_sig, pid=existing[0]
             )
         if pair_record:
+            if not split_enabled:
+                raise click.ClickException(
+                    "A two-process server is already running while two_plane is disabled. "
+                    "Stop it explicitly before starting a single-process server."
+                )
             from omnigent.planes.supervisor import adoptable
 
             if not (_local_data_dir() / "plane-pair.json").exists():

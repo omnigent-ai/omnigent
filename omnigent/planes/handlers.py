@@ -26,7 +26,7 @@ from omnigent.planes.api import (
     WithdrawForwardsReply,
     WithdrawForwardsRequest,
 )
-from omnigent.server.feature_flags import factory_may_be_enabled
+from omnigent.server.feature_flags import factory_may_be_enabled, two_plane_enabled
 from omnigent.server.startup_inputs import deliver_turn_result, session_inputs
 
 _logger = logging.getLogger(__name__)
@@ -73,6 +73,8 @@ def _create_internal_app(
     async def authenticate(request: Request, call_next: Any) -> Any:
         if not auth.authenticate(request.headers):
             return _error(401, "unauthorized", "Plane authentication failed")
+        if not two_plane_enabled(owner_app.state.feature_flags):
+            return _error(503, "retry", "Separate planes are disabled")
         if not factory_may_be_enabled(owner_app.state.feature_flags):
             if request.url.path.rstrip("/") == "/internal/v1/role-sessions":
                 return _error(503, "retry", "Role session creation is unavailable")

@@ -136,6 +136,7 @@ from omnigent.server.feature_flags import (
     factory_enabled,
     harness_install_enabled,
     resolve_feature_flags,
+    two_plane_enabled,
 )
 from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
 from omnigent.server.managed_hosts import ManagedSandboxDeployment
@@ -2322,6 +2323,9 @@ def create_app(
     """
     if plane not in ("all", "session", "project"):
         raise ValueError("plane must be session, project or all")
+    resolved_feature_flags = feature_flags or resolve_feature_flags()
+    if plane != "all" and not two_plane_enabled(resolved_feature_flags):
+        raise ValueError("Separate planes require the two_plane feature flag")
     from omnigent.planes.guards import CONVERSATION_READS, guard_store
 
     conversation_store = guard_store(
@@ -2353,7 +2357,6 @@ def create_app(
     title_instructions = session_title_instructions(resolved_server_config)
     trigger_poll_minutes = automation_trigger_poll_minutes(resolved_server_config)
     read_only_hosts = read_only_code_hosts(resolved_server_config)
-    resolved_feature_flags = feature_flags or resolve_feature_flags()
     if harness_install is None:
         app_harness_install: bool | Callable[[], bool] = resolved_feature_flags.enabled(
             Feature.HARNESS_INSTALL
@@ -2692,7 +2695,9 @@ def create_app(
 
         if app.state.factory is not None:
             if plane == "session" and session_events is not None:
-                app.state.factory.start_session_events(session_events)
+                app.state.factory.start_session_events(
+                    session_events, enabled=lambda: two_plane_enabled(app.state.feature_flags)
+                )
             app.state.factory.start_beta_hooks()
         app.state.factory_retention_task = (
             app.state.factory.start_beta_retention(enabled=factory_background_open)
@@ -6809,7 +6814,20 @@ def create_app(
     app.add_middleware(_RejectInternalPathsMiddleware, base_path=resolved_base_path)
 
     if plane != "all":
+        from omnigent.planes.guards import TwoPlaneMiddleware
         from omnigent.planes.routes import PROJECT_SERVED_NOW, SHARED_ROUTES, route_identity
+
+        def start_plane_events() -> None:
+            if plane == "session" and session_events is not None and app.state.factory is not None:
+                app.state.factory.start_session_events(
+                    session_events, enabled=lambda: two_plane_enabled(app.state.feature_flags)
+                )
+
+        app.add_middleware(
+            TwoPlaneMiddleware,
+            feature_flags=lambda: app.state.feature_flags,
+            on_enabled=start_plane_events,
+        )
 
         app.state.project_served_routes = tuple(
             route for route in app.routes if route_identity(route) in PROJECT_SERVED_NOW

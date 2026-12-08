@@ -29,6 +29,7 @@ from omnigent.planes.api import (
     WithdrawForwardsRequest,
 )
 from omnigent.runtime.telemetry import telemetry_guarded
+from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enabled
 
 _logger = logging.getLogger(__name__)
 
@@ -181,6 +182,7 @@ class HttpRoleSessions(_HttpPlaneClient):
     """Start a role session, preserving its join key across bounded retries."""
 
     _timeout = 40.0
+    deployment_enabled: DeploymentGate = False
 
     async def discard(self, session_id: str) -> None:
         """Keep the unused session until a remote discard endpoint is available."""
@@ -188,6 +190,8 @@ class HttpRoleSessions(_HttpPlaneClient):
         _logger.debug("Remote discard is unavailable; keeping role session %s", session_id)
 
     async def create(self, request: RoleSessionRequest) -> RoleSessionReply:
+        if not deployment_gate_enabled(self.deployment_enabled, "two_plane"):
+            raise OmnigentError("Separate planes are disabled", code=ErrorCode.RUNNER_UNAVAILABLE)
         if self._clock() < self._auth_retry_at:
             raise OmnigentError("Plane authentication failed", code=ErrorCode.FORBIDDEN)
         if request.authority is None:
@@ -197,6 +201,10 @@ class HttpRoleSessions(_HttpPlaneClient):
         try:
             async with asyncio.timeout(self._timeout):
                 for attempt in range(2):
+                    if not deployment_gate_enabled(self.deployment_enabled, "two_plane"):
+                        raise OmnigentError(
+                            "Separate planes are disabled", code=ErrorCode.RUNNER_UNAVAILABLE
+                        )
                     try:
                         response = await self._client.post(
                             "/internal/v1/role-sessions",
@@ -330,6 +338,7 @@ class HttpSessionEvents:
         base_url: str = "http://project-plane",
         transport: httpx.AsyncBaseTransport | None = None,
         clock: Callable[[], float] = time.monotonic,
+        deployment_enabled: DeploymentGate = False,
     ) -> None:
         if not token:
             raise ValueError("A nonempty plane token is required")
@@ -343,8 +352,11 @@ class HttpSessionEvents:
         self._clock = clock
         self._auth_retry_at = 0.0
         self._capability = (False, 0.0)
+        self.deployment_enabled = deployment_enabled
 
     def ready(self) -> bool:
+        if not deployment_gate_enabled(self.deployment_enabled, "two_plane"):
+            return False
         supported, expires = self._capability
         return supported and self._clock() < expires
 
@@ -356,6 +368,8 @@ class HttpSessionEvents:
         return None
 
     async def probe(self, project_id: str) -> None:
+        if not deployment_gate_enabled(self.deployment_enabled, "two_plane"):
+            return
         if self._clock() < self._capability[1]:
             return
         supported = False
@@ -377,6 +391,8 @@ class HttpSessionEvents:
 
     async def send(self, project_id: str, request: SessionEventsRequest) -> None:
         await self.probe(project_id)
+        if not deployment_gate_enabled(self.deployment_enabled, "two_plane"):
+            return
         if not self.ready():
             raise SessionEventsUnsupported("Session events have not been advertised")
         if self._clock() < self._auth_retry_at:

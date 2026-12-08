@@ -36,6 +36,7 @@ from omnigent.planes.api import (
 )
 from omnigent.planes.http_client import HttpRoleSessions, _record_kept_role_session
 from omnigent.server.auth import RESERVED_USER_LOCAL
+from omnigent.server.feature_flags import two_plane_enabled
 from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_LABEL_KEY,
 )
@@ -191,7 +192,19 @@ async def start_identity_session(
         raise OmnigentError(
             "Only the project owner can start an identity's session", code=ErrorCode.FORBIDDEN
         )
-    if request.app.state.role_sessions is None:
+
+    def selected_role_sessions() -> RoleSessions | None:
+        if not two_plane_enabled(request.app.state.feature_flags):
+            return request.app.state.role_session_create
+        selected = request.app.state.role_sessions
+        if isinstance(selected, HttpRoleSessions):
+            selected.deployment_enabled = lambda: two_plane_enabled(
+                request.app.state.feature_flags
+            )
+        return selected
+
+    role_sessions = selected_role_sessions()
+    if role_sessions is None:
         raise OmnigentError(
             "The project plane needs a session-plane client to start role sessions",
             code=ErrorCode.RUNNER_UNAVAILABLE,
@@ -371,10 +384,7 @@ async def start_identity_session(
     )
     if isinstance(create_request, RoleSessionReply):
         started = await _ready_role_session(factory, project.id, snapshot.id, create_request)
-        if (
-            not isinstance(request.app.state.role_sessions, HttpRoleSessions)
-            and factory._sessions is not None
-        ):
+        if not isinstance(role_sessions, HttpRoleSessions) and factory._sessions is not None:
             session = await asyncio.to_thread(
                 factory._sessions.get_conversation, started.session_id
             )
@@ -385,10 +395,24 @@ async def start_identity_session(
                     request, session, factory._sessions, snapshot.name
                 )
     else:
-        role_sessions = request.app.state.role_sessions
+        role_sessions = selected_role_sessions()
+        if role_sessions is None:
+            raise OmnigentError(
+                "Role session creation is unavailable", code=ErrorCode.RUNNER_UNAVAILABLE
+            )
         pending = asyncio.create_task(role_sessions.create(create_request))
 
+        def plane_recovery_enabled() -> bool:
+            if not isinstance(role_sessions, HttpRoleSessions) or two_plane_enabled(
+                request.app.state.feature_flags
+            ):
+                return True
+            _record_kept_role_session()
+            return False
+
         async def finish_pending() -> None:
+            if not plane_recovery_enabled():
+                return
             remote = isinstance(role_sessions, HttpRoleSessions)
             while True:
                 try:
@@ -398,13 +422,19 @@ async def start_identity_session(
                     if not remote or exc.code != ErrorCode.RUNNER_UNAVAILABLE:
                         raise
                     # Retry only this key; an HTTP reply can no longer prove private creation.
+                    if not plane_recovery_enabled():
+                        return
                     await asyncio.sleep(1)
+                    if not plane_recovery_enabled():
+                        return
                     try:
                         ready = await role_sessions.create(create_request)
                         break
                     except OmnigentError as retry:
                         if retry.code != ErrorCode.RUNNER_UNAVAILABLE:
                             raise
+            if not plane_recovery_enabled():
+                return
             if remote:
                 ready = ready.model_copy(update={"joined": True})
             await _adopt_role_session(
@@ -440,6 +470,11 @@ async def start_identity_session(
                 "The role session is still starting; retry the request",
                 code=ErrorCode.RUNNER_UNAVAILABLE,
             ) from exc
+        if not plane_recovery_enabled():
+            raise OmnigentError(
+                "The role session is still starting; retry the request",
+                code=ErrorCode.RUNNER_UNAVAILABLE,
+            )
         started = await _adopt_role_session(
             factory, role_sessions, project.id, snapshot.id, expected, started
         )

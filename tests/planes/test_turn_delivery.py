@@ -104,7 +104,7 @@ async def test_delivery_acceptance_grid(
                 assert meta is not None
                 meta.live_status = 32767
         inputs = ManagedStartupInputs(store, HostRegistry())
-        app = _app(db_uri, tmp_path, "factory", host_sharded=True)
+        app = _app(db_uri, tmp_path, "factory,two_plane", host_sharded=True)
         app.state.session_inputs = inputs
         app.state.tunnel_registry = (
             {"plane-runner": object()}
@@ -220,7 +220,8 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, p
     inputs = ManagedStartupInputs(store, HostRegistry())
     app = SimpleNamespace(
         state=SimpleNamespace(
-            session_inputs=inputs, feature_flags=FeatureFlags(frozenset({Feature.FACTORY}))
+            session_inputs=inputs,
+            feature_flags=FeatureFlags(frozenset({Feature.FACTORY, Feature.TWO_PLANE})),
         )
     )
     internal = create_session_plane_app(app, auth=SharedTokenAuth(TOKEN))
@@ -243,7 +244,7 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, p
         )
         assert response.status_code == 404 and response.json()["code"] == "not_found"
         assert response.headers["X-Omnigent-Plane-Api"] == PLANE_API_VERSION
-        app.state.feature_flags = FeatureFlags()
+        app.state.feature_flags = FeatureFlags(frozenset({Feature.TWO_PLANE}))
         with recorded_statements(db_uri) as statements:
             response = await client.post(
                 path,
@@ -260,7 +261,9 @@ async def test_authentication_precedes_body_and_workspace_queries(db_uri: str, p
                 return feature is Feature.FACTORY and current_workspace_id() != WORKSPACE + 1
 
             def enabled(self, feature: Feature) -> bool:
-                return feature is Feature.FACTORY and current_workspace_id() == WORKSPACE
+                return feature is Feature.TWO_PLANE or (
+                    feature is Feature.FACTORY and current_workspace_id() == WORKSPACE
+                )
 
         app.state.feature_flags = WorkspaceFlags()
         with recorded_statements(db_uri) as statements:
@@ -294,7 +297,7 @@ async def test_golden_requests_and_replies(
     with workspace_scope(WORKSPACE):
         store = SqlAlchemyConversationStore(db_uri)
         inputs = ManagedStartupInputs(store, HostRegistry())
-        app = _app(db_uri, tmp_path, "factory", host_sharded=True)
+        app = _app(db_uri, tmp_path, "factory,two_plane", host_sharded=True)
         app.state.session_inputs = inputs
         app.state.tunnel_registry = {}
         SqlAlchemyProjectStore(db_uri).create(PROJECT, "Golden project", None)
@@ -577,6 +580,8 @@ def test_v1_wire_fixtures_are_immutable() -> None:
         ("future-minor-422", 1),
         ("request-error", 2),
         ("discard", 0),
+        ("flag-off", 0),
+        ("flag-during-retry", 1),
     ],
 )
 async def test_role_transport_failure_grid_preserves_the_claim(
@@ -589,6 +594,9 @@ async def test_role_transport_failure_grid_preserves_the_claim(
 
     def server(request: httpx.Request) -> httpx.Response:
         attempts.append(json.loads(request.content)["start_key"])
+        if failure == "flag-during-retry":
+            client.deployment_enabled = False
+            return httpx.Response(503)
         if failure == "timeout":
             raise httpx.ReadTimeout("Acknowledgement lost", request=request)
         if failure == "invalid-reply":
@@ -621,6 +629,7 @@ async def test_role_transport_failure_grid_preserves_the_claim(
         title="Role",
     )
     async with HttpRoleSessions(token=TOKEN, transport=httpx.MockTransport(server)) as client:
+        client.deployment_enabled = failure != "flag-off"
         if failure == "discard":
             # The split's intentional leftover must be counted without sending a delete.
             from opentelemetry import metrics
@@ -711,7 +720,7 @@ async def test_withdrawing_forwards_drops_only_that_links_unclaimed_forwards(
         store = SqlAlchemyConversationStore(db_uri)
         conv = store.create_conversation(project_id=PROJECT, agent_id=uuid.uuid4().hex)
         inputs = ManagedStartupInputs(store, HostRegistry())
-        app = _app(db_uri, tmp_path, "factory", host_sharded=True)
+        app = _app(db_uri, tmp_path, "factory,two_plane", host_sharded=True)
         app.state.session_inputs = inputs
         delivery: InProcessTurnDelivery | HttpTurnDelivery | None = None
         try:
@@ -763,7 +772,7 @@ async def test_golden_withdraw_forwards_request_and_reply(
         store = SqlAlchemyConversationStore(db_uri)
         conv = store.create_conversation(project_id=PROJECT, agent_id=uuid.uuid4().hex)
         inputs = ManagedStartupInputs(store, HostRegistry())
-        app = _app(db_uri, tmp_path, "factory", host_sharded=True)
+        app = _app(db_uri, tmp_path, "factory,two_plane", host_sharded=True)
         app.state.session_inputs = inputs
         internal = create_session_plane_app(app, auth=SharedTokenAuth(TOKEN))
         try:
@@ -848,7 +857,7 @@ async def test_a_cancelled_withdrawal_still_reports_each_committed_removal(
         store = SqlAlchemyConversationStore(db_uri)
         conv = store.create_conversation(project_id=PROJECT, agent_id=uuid.uuid4().hex)
         inputs = ManagedStartupInputs(store, HostRegistry())
-        app = _app(db_uri, tmp_path, "factory", host_sharded=True)
+        app = _app(db_uri, tmp_path, "factory,two_plane", host_sharded=True)
         app.state.session_inputs = inputs
         ids = [
             await _queue_forward(inputs, conv.id, link) for _ in range(2 if held == "later" else 1)

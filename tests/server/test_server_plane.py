@@ -8,7 +8,7 @@ from typing import Any
 
 import httpx
 import pytest
-from fastapi import FastAPI, Request
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.planes.guards import CONVERSATION_READS, PlaneWriteError
@@ -32,7 +32,7 @@ def plane_app(runtime_init: None, db_uri: str, tmp_path: Path, monkeypatch: pyte
     opened = []
 
     def build(plane: str | None, features: str = "factory") -> FastAPI:
-        app, _ = _app(db_uri, tmp_path, features, plane=plane)
+        app, _ = _app(db_uri, tmp_path, features + ",two_plane", plane=plane)
         opened.append(app)
         return app
 
@@ -50,6 +50,116 @@ def _routes(app: FastAPI) -> list[tuple[str, tuple[str, ...], Any]]:
         )
         for route in app.routes
     ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("plane", ["session", "project"])
+@pytest.mark.parametrize("protocol", ["http", "websocket"])
+@pytest.mark.parametrize("forwarded", [False, True])
+async def test_live_plane_request_gate_is_inert(
+    plane_app, db_uri: str, plane, protocol, forwarded
+) -> None:
+    # Raw ASGI budgets catch WebSocket bypasses and middleware tasks hidden by HTTP tests.
+    import asyncio
+    from threading import enumerate as threads
+
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from tests._helpers.statements import recorded_statements
+
+    app = plane_app(plane)
+    if forwarded:
+        from omnigent.planes.listeners import install_forwarding
+        from omnigent.planes.supervisor import ChildTransport
+
+        install_forwarding(
+            app,
+            plane,
+            ChildTransport(
+                "plane-test-token", "unused-session.sock", "unused-project.sock", -1, None
+            ),
+        )
+    app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+    messages = []
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        messages.append(message)
+
+    before_tasks = asyncio.all_tasks()
+    before_timers = set(vars(asyncio.get_running_loop())["_scheduled"])
+    before_threads = set(threads())
+    with recorded_statements(db_uri) as statements:
+        await app(
+            {
+                "type": protocol,
+                "path": "/v1/projects/missing/factory",
+                "method": "GET",
+                "headers": [],
+            },
+            receive,
+            send,
+        )
+    assert statements == []
+    assert asyncio.all_tasks() == before_tasks
+    assert set(vars(asyncio.get_running_loop())["_scheduled"]) == before_timers
+    assert set(threads()) == before_threads
+    if protocol == "http":
+        assert messages[0]["status"] == 503
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory,two_plane"})
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            assert (
+                await client.get("/health", headers={"X-Omnigent-Plane-Token": "plane-test-token"})
+            ).status_code == 200
+    else:
+        assert messages == [{"type": "websocket.close", "code": 1013}]
+
+        if forwarded and plane == "project":
+            return
+
+        @app.websocket("/gate-probe")
+        async def probe(websocket: WebSocket):
+            await websocket.accept()
+            try:
+                while True:
+                    await websocket.send_text(await websocket.receive_text())
+            except WebSocketDisconnect:
+                pass
+
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory,two_plane"})
+        messages.clear()
+        incoming = [
+            {"type": "websocket.connect"},
+            {"type": "websocket.receive", "text": "allowed"},
+            {"type": "websocket.receive", "text": "blocked"},
+        ]
+
+        async def live_receive():
+            return incoming.pop(0)
+
+        async def live_send(message):
+            messages.append(message)
+            if message.get("text") == "allowed":
+                app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+
+        await app(
+            {
+                "type": "websocket",
+                "path": "/gate-probe",
+                "headers": [],
+                "query_string": b"",
+                "scheme": "ws",
+                "subprotocols": [],
+            },
+            live_receive,
+            live_send,
+        )
+        assert [message.get("text") for message in messages if "text" in message] == ["allowed"]
+        assert messages[-1] == {"type": "websocket.close", "code": 1013}
+        assert incoming == [{"type": "websocket.receive", "text": "blocked"}]
 
 
 def test_default_and_all_mount_the_same_routes(plane_app, monkeypatch) -> None:

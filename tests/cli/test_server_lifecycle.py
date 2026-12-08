@@ -15,6 +15,40 @@ from omnigent.cli import _HostDaemonRecord, _SessionPagesResult, cli
 from omnigent.host.local_server import LocalServerInfo, LocalServerStartup
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--two-process"],
+        ["--plane", "session"],
+        ["--plane", "project"],
+        ["--plane-child", "--plane", "session"],
+    ],
+)
+async def test_two_plane_off_refuses_before_startup(monkeypatch, args) -> None:
+    # Early CLI rejection must precede imports that open stores or start child watchers.
+    import asyncio
+    import threading
+
+    from sqlalchemy import Engine
+
+    from tests._helpers.statements import recorded_statements
+
+    monkeypatch.setenv("OMNIGENT_FEATURES", "")
+    loop = asyncio.get_running_loop()
+    before_tasks = asyncio.all_tasks()
+    before_timers = set(vars(loop)["_scheduled"])
+    before_threads = set(threading.enumerate())
+    with recorded_statements(engines=[Engine]) as statements:
+        result = CliRunner().invoke(cli, ["server", *args])
+    assert result.exit_code == 2, result.output
+    assert "OMNIGENT_FEATURES=two_plane" in result.output
+    assert statements == []
+    assert asyncio.all_tasks() == before_tasks
+    assert set(vars(loop)["_scheduled"]) == before_timers
+    assert set(threading.enumerate()) == before_threads
+
+
 @pytest.mark.parametrize("drain_s", [0.0, 5.0, 20.0])
 def test_pair_shutdown_covers_application_drain(drain_s):
     # The process deadline must cover lifespan work after uvicorn's separate connection drain.
@@ -452,6 +486,12 @@ def test_pair_configuration_resolution(tmp_path, monkeypatch, db_uri, case):
     assert resolved["cfg"] == {} and resolved["config_path"] is None
     assert os.environ["OMNIGENT_CONFIG"] == str(config)
     return
+
+
+@pytest.fixture(autouse=True)
+def enable_two_plane(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Existing pair journeys exercise the enabled split; off-state rows override this.
+    monkeypatch.setenv("OMNIGENT_FEATURES", "two_plane")
 
 
 def _record(

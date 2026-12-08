@@ -57,7 +57,7 @@ def test_two_process_planes_share_data_without_sharing_routes_or_workers(
         if key in {"PATH", "LANG", "OMNIGENT_RUNNER_HOST_OWNS_GLOBAL_CLEANUP"}
     }
     server_env = {
-        "OMNIGENT_FEATURES": "factory",
+        "OMNIGENT_FEATURES": "factory,two_plane",
         "OMNIGENT_RUNNER_ZYGOTE": "0",
         "OMNIGENT_RUNNER_HOST_OWNS_GLOBAL_CLEANUP": "1",
     }
@@ -441,7 +441,7 @@ if "--plane" in sys.argv:
             "OMNIGENT_CONFIG_HOME": str(root / "config"),
             "OMNIGENT_AUTH_ENABLED": "0",
             "OMNIGENT_RUNNER_ZYGOTE": "0",
-            "OMNIGENT_FEATURES": "factory",
+            "OMNIGENT_FEATURES": "factory,two_plane",
         }
         plain_command = [sys.executable, "-m", "omnigent.cli", "server", "--no-open"]
         command = [*plain_command, "--two-process"]
