@@ -9,6 +9,7 @@ import subprocess
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from connectrpc.code import Code
@@ -242,6 +243,15 @@ async def test_a_checkout_whose_store_was_evicted_reads_as_pending_then_shows_it
     (other / "a.txt").write_text("edited\n")
     assert (await _captured(first)).base.snapshot.commit
     await _captured(other)  # its store takes the only place, so the first checkout's goes
+    # The recapture the next read starts waits, so both reads see it pending.
+    release = asyncio.Event()
+    real_capture = snapshot_capture.capture
+
+    async def held(*args: Any, **kwargs: Any) -> Any:
+        await release.wait()
+        return await real_capture(*args, **kwargs)
+
+    monkeypatch.setattr(snapshot_capture, "capture", held)
 
     returning = await _changes(first)
     listed = await list_branch_commits(first, _commits_request())
@@ -249,6 +259,7 @@ async def test_a_checkout_whose_store_was_evicted_reads_as_pending_then_shows_it
     for snapshot in (returning.base.snapshot, listed.working_copy):
         assert not snapshot.commit and snapshot.captured_at_unix == 0 and snapshot.capturing
     assert list(returning.files) == []
+    release.set()
     recaptured = await _captured(first)
     assert recaptured.base.snapshot.commit and recaptured.base.snapshot.captured_at_unix > 0
     assert [file.path for file in recaptured.files] == ["new.txt"]
