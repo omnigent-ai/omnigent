@@ -308,6 +308,9 @@ function onboardingMockSearch() {
 function loadSetupPage(win, search = "") {
   cancelReconnect(win);
   abortConnectionAttempt(win);
+  setupRunners.delete(win.webContents);
+  const state = windows.get(win);
+  if (state) state.setupHandoff = undefined;
   // Fold in the dev-only onboarding mock (env-driven); caller params win on
   // conflict. No-op in packaged builds / when the mock is off.
   const mock = onboardingMockSearch();
@@ -1584,6 +1587,9 @@ function applyDockIcon() {
  *   this window is pinned to, or null while it shows the bundled setup page.
  * @property {boolean} ephemeral True for multi-server windows whose
  *   connection must not be persisted to settings.
+ * @property {boolean} [onboarding] Setup started without a saved server.
+ * @property {{ origin: string, completed: boolean, runner?: "local" | "remote" }} [setupHandoff]
+ *   Pending setup choice, published only when the chosen server's page commits.
  * @property {number} badgeCount The unread count this window's SPA last
  *   reported. Each SPA instance reports its server's app-wide unread count,
  *   so the OS badge aggregates per distinct ORIGIN (not per window — two
@@ -2377,23 +2383,43 @@ function resolveConnectTarget(url, options) {
   return expandDatabricksWorkspaceUrl(managedTarget ?? normalizeUrl(url), options);
 }
 
-/**
- * Persist the runner connected during onboarding for `serverUrl`'s origin, for
- * the server page to take once (omnigent:take-onboarding-runner).
- *
- * @param {string} serverUrl
- * @param {"local" | "remote"} runner
- */
-function rememberOnboardingRunner(serverUrl, runner) {
-  const origin = originOf(serverUrl);
-  if (!origin) return;
-  const settings = loadSettings();
-  settings.onboarding_runner = { origin, runner, at: Date.now() };
-  saveSettings(settings);
+const ONBOARDING_HANDOFF_TTL_MS = 10 * 60 * 1000;
+const setupRunners = new WeakMap();
+
+function recordSetupHandoff(win, origin) {
+  const state = windows.get(win);
+  const handoff = state?.setupHandoff;
+  if (!handoff || !origin || origin !== state.origin || origin !== handoff.origin) return;
+  state.setupHandoff = undefined;
+  state.onboarding = false;
+  try {
+    const settings = loadSettings();
+    settings.onboarding_runner = { ...handoff, at: Date.now() };
+    saveSettings(settings);
+  } catch {
+    diagnostics.record("onboarding_handoff_not_recorded");
+  }
 }
 
-/** How long a recorded onboarding runner waits for its server page to take it. */
-const ONBOARDING_RUNNER_TTL_MS = 10 * 60 * 1000;
+function takeSetupHandoff(event) {
+  if (!isPinnedOriginSender(event)) return null;
+  const settings = loadSettings();
+  const pending = settings.onboarding_runner;
+  if (!pending) return null;
+  const origin = pinnedOrigin(BrowserWindow.fromWebContents(event.sender));
+  if (pending.origin !== origin) {
+    diagnostics.record("onboarding_handoff_origin_mismatch");
+    return null;
+  }
+  delete settings.onboarding_runner;
+  saveSettings(settings);
+  if (!(typeof pending.at === "number" && Date.now() - pending.at < ONBOARDING_HANDOFF_TTL_MS)) {
+    diagnostics.record("onboarding_handoff_expired");
+    return null;
+  }
+  const runner = pending.runner === "local" || pending.runner === "remote" ? pending.runner : null;
+  return { completed: pending.completed === true, runner };
+}
 
 /**
  * CLI command for desktop host enrollment on `serverUrl`. Managed
@@ -2834,7 +2860,10 @@ async function loadServerUrl(
           pinWindow(win, resolvedOrigin, attempt);
           setWindowServerUrl(win, serverUrl);
           const settings = loadSettings();
-          if (interactive && !windows.get(win)?.ephemeral) settings.server_url = serverUrl;
+          if (interactive && !windowState?.ephemeral) settings.server_url = serverUrl;
+          if (windowState?.setupHandoff?.origin === entered.origin) {
+            windowState.setupHandoff.origin = resolvedOrigin;
+          }
           // The onboarding runner was recorded for the entered host; hand it to this one.
           if (settings.onboarding_runner?.origin === entered.origin) {
             settings.onboarding_runner.origin = resolvedOrigin;
@@ -3080,7 +3109,10 @@ function registerNavigationFallbacks(win) {
   win.webContents.on("did-navigate", (_event, url, httpResponseCode, httpStatusText) => {
     const navigation = ++navigations;
     latestPageLoaded = httpResponseCode < 400;
-    if (httpResponseCode < 400) return;
+    if (httpResponseCode < 400) {
+      recordSetupHandoff(win, originOf(url));
+      return;
+    }
     const state = windows.get(win);
     const failedOrigin = originOf(url ?? "");
     if (failedOrigin !== state?.origin) return;
@@ -3263,6 +3295,7 @@ function createWindow(targetUrl, opts = {}) {
     // commands; ``loadUrl`` (possibly /c/<id>) is what gets loaded below.
     serverUrl: destination ? serverUrl : null,
     ephemeral,
+    onboarding: !ephemeral && !destination && !originOf(saved),
     role,
     ...(sessionWindowId ? { sessionWindowId } : {}),
     badgeCount: 0,
@@ -4241,6 +4274,8 @@ function changeServer() {
     saveSettings(settings);
   }
   if (win) {
+    const state = windows.get(win);
+    if (state && !ephemeral) state.onboarding = true;
     pinWindow(win, null); // back on the setup page → no trusted origin
     void loadSetupPage(win, ephemeral ? "ephemeral=1" : "");
   }
@@ -5108,6 +5143,8 @@ function registerIpc() {
     if (typeof requestId !== "string" || !attempt?.pending || attempt.requestId !== requestId)
       return false;
     abortConnectionAttempt(win, "Sign-in cancelled");
+    const state = windows.get(win);
+    if (state) state.setupHandoff = undefined;
     pinWindow(win, null);
     setWindowServerUrl(win, null);
     win.webContents.stop();
@@ -5131,6 +5168,8 @@ function registerIpc() {
       throw new Error("Invalid connection request ID");
     }
     cancelReconnect(win);
+    const state = windows.get(win);
+    if (state) state.setupHandoff = undefined;
     const attempt = beginConnectionAttempt(win, requestId);
     const signal = attempt.controller.signal;
     reportConnectionProgress(win, attempt, "connecting");
@@ -5143,13 +5182,26 @@ function registerIpc() {
 
       // Multi-server windows connect without touching the saved server —
       // the connection lives and dies with the window.
-      const ephemeral = Boolean(win && windows.get(win)?.ephemeral);
+      const ephemeral = Boolean(state?.ephemeral);
       if (!ephemeral) {
         const settings = loadSettings();
         // The saved default persists immediately even if this load fails:
         // the failure fallback keeps it pre-filled so Connect retries it.
         settings.server_url = target;
         saveSettings(settings);
+        const origin = originOf(target);
+        const picked = setupRunners.get(event.sender);
+        setupRunners.delete(event.sender);
+        const runner = picked?.origin === origin ? picked.runner : undefined;
+        if (state) {
+          state.setupHandoff =
+            origin && (state.onboarding || runner)
+              ? { origin, completed: state.onboarding === true, runner }
+              : undefined;
+        }
+        if (state?.onboarding && !state.setupHandoff) {
+          diagnostics.record("onboarding_handoff_not_recorded");
+        }
       }
       const resolvedServerUrl = await loadServerUrl(win, target, undefined, {
         interactive: true,
@@ -5173,6 +5225,9 @@ function registerIpc() {
       }
       return {};
     } catch (error) {
+      if (state && connectionAttempts.get(win) === attempt && !reconnectOverlay.isShown(win)) {
+        state.setupHandoff = undefined;
+      }
       if (error.name === "AbortError") return { cancelled: true };
       // The overlay now covers this page and reconnects on its own.
       if (reconnectOverlay.isShown(win)) return { reconnecting: true };
@@ -5353,6 +5408,7 @@ function registerIpc() {
     if (runner !== "local" && runner !== "remote") throw new TypeError("unknown runner");
     if (typeof url !== "string") throw new TypeError("connect-runner requires a URL string");
     // One attempt per window; Cancel, a newer attempt, or closing the window aborts it.
+    setupRunners.delete(event.sender);
     runnerConnects.get(event.sender)?.abort();
     const controller = new AbortController();
     runnerConnects.set(event.sender, controller);
@@ -5391,7 +5447,7 @@ function registerIpc() {
       }
       const result = await connectOnboardingArca(target, log, event.sender);
       if (signal.aborted) return canceled;
-      if (result.ok) rememberOnboardingRunner(target, runner);
+      if (result.ok) setupRunners.set(event.sender, { origin: originOf(target), runner });
       return result;
     }
     const cliCommand = hostCliCommand(target);
@@ -5426,7 +5482,7 @@ function registerIpc() {
     if (signal.aborted) return canceled;
     if (result.ok) {
       log("Connected this laptop.");
-      rememberOnboardingRunner(target, runner);
+      setupRunners.set(event.sender, { origin: originOf(target), runner });
     }
     return { ok: result.ok, error: result.error };
   }
@@ -6124,21 +6180,11 @@ function registerIpc() {
     };
   });
 
-  // SPA → the runner picked during onboarding for this window's server, handed
-  // over once so the new-session picker can preselect it.
-  ipcMain.handle("omnigent:take-onboarding-runner", (event) => {
-    if (!isPinnedOriginSender(event)) return null;
-    const settings = loadSettings();
-    const pending = settings.onboarding_runner;
-    if (pending?.origin !== pinnedOrigin(BrowserWindow.fromWebContents(event.sender))) return null;
-    delete settings.onboarding_runner;
-    saveSettings(settings);
-    // A choice the page never took (the user quit onboarding) goes stale.
-    if (!(typeof pending.at === "number" && Date.now() - pending.at < ONBOARDING_RUNNER_TTL_MS)) {
-      return null;
-    }
-    return pending.runner === "local" || pending.runner === "remote" ? pending.runner : null;
-  });
+  ipcMain.handle("omnigent:take-onboarding-handoff", takeSetupHandoff);
+  ipcMain.handle(
+    "omnigent:take-onboarding-runner",
+    (event) => takeSetupHandoff(event)?.runner ?? null,
+  );
 
   // SPA (in-app Settings → Local CLI) → is the CLI installed and runnable,
   // plus the resolved path / version / source. Read-only; pinned-origin gated.

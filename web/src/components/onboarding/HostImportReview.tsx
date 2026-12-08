@@ -15,7 +15,11 @@ import {
 } from "@/lib/importReviewState";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { isElectronShell, takeOnboardingRunner, type OnboardingRunner } from "@/lib/nativeBridge";
+import {
+  isElectronShell,
+  takeOnboardingCompletion,
+  type OnboardingRunner,
+} from "@/lib/nativeBridge";
 
 function InventoryModal({
   hostId,
@@ -65,47 +69,57 @@ export function ImportReviewGate() {
     <>
       <OnboardingImportReview />
       {target !== null && (
-        <RequestedImportReview key={target.hostId ?? target.runner} target={target} />
+        <RequestedImportReview
+          key={target.hostId ?? target.runner ?? "onboarding"}
+          target={target}
+        />
       )}
     </>
   );
 }
 
-/** Requests a review of the runner desktop onboarding handed over, once per page load. */
 function OnboardingImportReview() {
   const asked = useRef(false);
   useEffect(() => {
     if (asked.current || !isElectronShell()) return;
     asked.current = true;
-    void takeOnboardingRunner("importReview").then((runner) => {
-      if (runner) requestImportReview({ runner });
+    void takeOnboardingCompletion().then((handoff) => {
+      if (handoff) {
+        requestImportReview(handoff.runner ? { runner: handoff.runner } : { onboarding: true });
+      }
     });
   }, []);
   return null;
 }
 
-/** Where a runner-only review stands once the shell and host list answer. */
-type RunnerReviewTarget =
+type ReviewTargetResolution =
   | { status: "loading" }
   | { status: "waiting" }
   | { status: "found"; hostId: string }
-  | { status: "abandoned" };
+  | { status: "abandoned"; reason: "no_identity" | "no_host_id" | "ambiguous" };
 
 function resolveReviewTarget(
-  runner: OnboardingRunner,
+  runner: OnboardingRunner | undefined,
   identity: { hostId: string | null } | null | undefined,
   hosts: Host[] | undefined,
-): RunnerReviewTarget {
+): ReviewTargetResolution {
   if (identity === undefined || hosts === undefined) return { status: "loading" };
+  if (!runner) {
+    const online = hosts.filter((host) => host.status === "online");
+    const host = online.find((candidate) => candidate.host_id === identity?.hostId) ?? online[0];
+    return host ? { status: "found", hostId: host.host_id } : { status: "waiting" };
+  }
   // Without this machine's identity, "remote" could mistake it for the other host.
-  if (identity === null) return { status: "abandoned" };
+  if (identity === null) return { status: "abandoned", reason: "no_identity" };
   // "local" names this machine even before it's online, so the review can wait for it.
   if (runner === "local") {
-    return identity.hostId ? { status: "found", hostId: identity.hostId } : { status: "abandoned" };
+    return identity.hostId
+      ? { status: "found", hostId: identity.hostId }
+      : { status: "abandoned", reason: "no_host_id" };
   }
   // The shell hands "remote" over once Arca reports online, so a lone other host is Arca.
   const resolved = resolveRunnerHost("remote", identity.hostId, hosts);
-  if (resolved.ambiguous) return { status: "abandoned" };
+  if (resolved.ambiguous) return { status: "abandoned", reason: "ambiguous" };
   return resolved.hostId ? { status: "found", hostId: resolved.hostId } : { status: "waiting" };
 }
 
@@ -119,10 +133,8 @@ function connectingMessage(host: Host | null, runner: ImportReviewTarget["runner
 }
 
 /**
- * Shows only the requested host, loading until it connects; never another host.
- * A runner-only request waits, without a time limit, until that runner's host
- * can be identified, and shows nothing if several hosts could be it or this
- * device already reviewed it.
+ * Pins one host per request. Without a runner, stays hidden until a host is
+ * online and its inventory has loaded.
  */
 function RequestedImportReview({ target }: { target: ImportReviewTarget }) {
   const { data: hosts } = useHosts();
@@ -139,17 +151,46 @@ function RequestedImportReview({ target }: { target: ImportReviewTarget }) {
       setFound({ hostId: resolvedHostId, reviewed: importsReviewed(resolvedHostId) });
     }
   }, [resolvedHostId]);
-  const abandoned = resolution?.status === "abandoned" || found?.reviewed === true;
+  const giveUpReason = found?.reviewed
+    ? "already_reviewed"
+    : resolution?.status === "abandoned"
+      ? resolution.reason
+      : null;
   useEffect(() => {
-    if (abandoned) clearImportReviewRequest();
-  }, [abandoned]);
+    if (!giveUpReason) return;
+    console.info("[import_review] skipped", giveUpReason);
+    clearImportReviewRequest();
+  }, [giveUpReason]);
 
   const hostId = target.hostId ?? found?.hostId ?? null;
   const host = hosts?.find((candidate) => candidate.host_id === hostId) ?? null;
-  const inventory = useHarnessInventory(abandoned ? null : host, { awaitConnection: true });
+  const runnerless = !target.runner && target.hostId === undefined;
+  const [ready, setReady] = useState(false);
+  const inventory = useHarnessInventory(giveUpReason ? null : host, {
+    awaitConnection: !runnerless || !ready,
+  });
+  useEffect(() => {
+    if (runnerless && inventory.status === "ready") setReady(true);
+  }, [runnerless, inventory.status]);
+  let unresolvedReason: string | null = null;
+  if (resolution?.status === "loading" || resolution?.status === "waiting") {
+    unresolvedReason =
+      identity == null ? "no_identity" : identity.hostId === null ? "no_host_id" : "no_online_host";
+  } else if (runnerless && !ready && !giveUpReason && hostId !== null) {
+    unresolvedReason = host?.status === "online" ? "inventory_pending" : "no_online_host";
+  }
+  useEffect(() => {
+    if (!unresolvedReason) return;
+    const onPageHide = () => console.info("[import_review] skipped", unresolvedReason);
+    window.addEventListener("pagehide", onPageHide);
+    return () => window.removeEventListener("pagehide", onPageHide);
+  }, [unresolvedReason]);
+
+  if (runnerless && !ready) return null;
   // Opens once the host is settled or still connecting, so an ambiguous or
   // already reviewed host never flashes open.
-  if (abandoned || resolution?.status === "loading" || resolution?.status === "found") return null;
+  if (giveUpReason || resolution?.status === "loading" || resolution?.status === "found")
+    return null;
   return (
     <InventoryModal
       hostId={hostId}

@@ -296,6 +296,7 @@ contextBridge.exposeInMainWorld("omnigentDesktop", {
   /** The runner picked during onboarding for this server ("local" |
    *  "remote"), returned once, else null. */
   takeOnboardingRunner: () => ipcRenderer.invoke("omnigent:take-onboarding-runner"),
+  takeOnboardingHandoff: () => ipcRenderer.invoke("omnigent:take-onboarding-handoff"),
   /**
    * Server picker data: the current origin plus organization-provided and
    * recently-connected server URLs. Resolves null off a connected server.
