@@ -15,9 +15,11 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import inspect
 import json
 import logging
+import sys
 import time
 from array import array
 from collections import deque
@@ -30,11 +32,13 @@ from websockets.exceptions import ConnectionClosed
 
 from omnigent.server.dictation import SAMPLE_RATE
 from omnigent.server.voice import (
-    OPENAI_LIVE_TRANSCRIPTION_MODEL,
+    OPENAI_MANUAL_ONLY_STT_MODELS,
     PROVIDER_ELEVENLABS,
     PROVIDER_OPENAI,
     CloudProviderConfig,
+    VoiceServerConfig,
     build_tls_ssl_context,
+    is_openai_manual_only_stt_model,
     normalize_keyterms,
     normalize_language,
     resolve_turn_detection,
@@ -49,6 +53,8 @@ ELEVENLABS_PCM_RATE = SAMPLE_RATE  # 16 kHz native
 
 MAX_EVENT_QUEUE_SIZE = 128
 MAX_DEDUP_SEGMENTS = 256
+MAX_ITEM_DELTA_CHARS = 16_384
+MAX_STT_FRAME_BYTES = 65_536
 MAX_AUDIO_SECONDS = 600.0
 OPENAI_MIN_COMMIT_BYTES = OPENAI_PCM_RATE * 2 // 10
 ELEVENLABS_MANUAL_WINDOW_BYTES = 30 * ELEVENLABS_PCM_RATE * 2
@@ -94,6 +100,8 @@ class Pcm16Resampler:
         samples.frombytes(buf)
         if not samples:
             return b""
+        if sys.byteorder != "little":
+            samples.byteswap()
 
         # Prepend previous tail sample so interpolation across chunk boundary is continuous.
         if self._prev_sample is not None:
@@ -120,6 +128,8 @@ class Pcm16Resampler:
 
         self._pos = pos - limit
         self._prev_sample = work[-1]
+        if sys.byteorder != "little":
+            out.byteswap()
         return out.tobytes()
 
     def flush(self) -> bytes:
@@ -134,6 +144,8 @@ class Pcm16Resampler:
             out.append(self._prev_sample)
         self._prev_sample = None
         self._pos = 0.0
+        if sys.byteorder != "little":
+            out.byteswap()
         return out.tobytes()
 
 
@@ -279,22 +291,26 @@ def openai_realtime_close_error(exc: ConnectionClosed) -> VoiceProviderError:
 WsConnector = Callable[[str, dict[str, str], float], Awaitable[Any]]
 
 
+@functools.lru_cache(maxsize=1)
+def _ws_headers_kwarg() -> str:
+    import websockets
+
+    sig = inspect.signature(websockets.connect)
+    return "additional_headers" if "additional_headers" in sig.parameters else "extra_headers"
+
+
 async def default_ws_connect(url: str, headers: dict[str, str], open_timeout: float) -> Any:
     """Connect an async WebSocket using verified TLS for ``wss://`` endpoints."""
     import websockets
 
-    sig = inspect.signature(websockets.connect)
     kwargs: dict[str, Any] = {
         "ssl": build_tls_ssl_context(url),
         "logger": _transport_logger,
         "open_timeout": open_timeout,
         "close_timeout": 3.0,
         "max_size": 4 * 1024 * 1024,
+        _ws_headers_kwarg(): headers,
     }
-    if "additional_headers" in sig.parameters:
-        kwargs["additional_headers"] = headers
-    else:
-        kwargs["extra_headers"] = headers
     return await websockets.connect(url, **kwargs)
 
 
@@ -381,10 +397,12 @@ class _CloudSTTStreamBase:
             return ""
         except VoiceProviderError:
             raise
-        except TimeoutError as exc:
-            raise VoiceProviderError("timeout", "Timed out finalizing dictation.") from exc
-        except Exception as exc:
-            raise VoiceProviderError("connection_failed", "Failed to finalize dictation.") from exc
+        except TimeoutError:
+            raise VoiceProviderError("timeout", "Timed out finalizing dictation.") from None
+        except Exception:  # noqa: BLE001 - sanitize transport error
+            raise VoiceProviderError(
+                "connection_failed", "Failed to finalize dictation."
+            ) from None
         finally:
             await self.close()
 
@@ -437,6 +455,7 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
         base_url: str,
         api_key: str,
         options: STTStreamOptions,
+        manual_only_models: tuple[str, ...] = tuple(OPENAI_MANUAL_ONLY_STT_MODELS),
         connect_timeout_s: float = DEFAULT_CONNECT_TIMEOUT_S,
         stop_timeout_s: float = DEFAULT_STOP_TIMEOUT_S,
         ws_connector: WsConnector | None = None,
@@ -450,10 +469,12 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
         self._base_url = base_url
         self._api_key = api_key
         self._options = options
+        self._manual_only_models = manual_only_models
         self._resampler = Pcm16Resampler(in_rate=SAMPLE_RATE, out_rate=OPENAI_PCM_RATE)
         self._emitted_segments: set[str] = set()
         self._emitted_segment_order: deque[str] = deque()
-        self._item_deltas: dict[str, str] = {}
+        self._item_deltas: dict[str, list[str]] = {}
+        self._item_delta_chars: dict[str, int] = {}
         self._successors: dict[str | None, str] = {}
         self._transcripts: dict[str, str] = {}
         self._last_item: str | None = None
@@ -464,7 +485,7 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
 
     def _build_session_update(self) -> dict[str, Any]:
         model = self._options.model
-        live = model == OPENAI_LIVE_TRANSCRIPTION_MODEL
+        live = is_openai_manual_only_stt_model(model, prefixes=self._manual_only_models)
         transcription: dict[str, Any] = {"model": model}
         if self._options.language:
             language = self._options.language.lower()
@@ -514,23 +535,30 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
         headers = {"Authorization": f"Bearer {self._api_key}"}
         try:
             self._ws = await self._ws_connector(url, headers, self._connect_timeout_s)
-        except Exception as exc:
+        except TimeoutError:
+            raise VoiceProviderError(
+                "timeout", "Timed out connecting to OpenAI transcription."
+            ) from None
+        except Exception as exc:  # noqa: BLE001 - sanitize transport error
             status_code = getattr(exc, "status_code", None)
             if status_code is None and hasattr(exc, "response"):
                 status_code = getattr(exc.response, "status_code", None)
             code, msg = classify_provider_error(provider=PROVIDER_OPENAI, status_code=status_code)
-            raise VoiceProviderError(code, msg) from exc
+            raise VoiceProviderError(code, msg) from None
 
         try:
-            await self._ws.send(json.dumps(self._build_session_update()))
             deadline = time.monotonic() + self._connect_timeout_s
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError
+            await asyncio.wait_for(
+                self._ws.send(json.dumps(self._build_session_update())),
+                timeout=remaining,
+            )
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise VoiceProviderError(
-                        "timeout",
-                        "Timed out waiting for OpenAI transcription session handshake.",
-                    )
+                    raise TimeoutError
                 raw = await asyncio.wait_for(self._ws.recv(), timeout=remaining)
                 if not isinstance(raw, str):
                     continue
@@ -552,6 +580,18 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
             await self.close()
             if isinstance(exc, ConnectionClosed):
                 raise openai_realtime_close_error(exc) from None
+            if isinstance(exc, TimeoutError):
+                raise VoiceProviderError(
+                    "timeout",
+                    "Timed out waiting for OpenAI transcription session handshake.",
+                ) from None
+            if isinstance(exc, (asyncio.CancelledError, VoiceProviderError)):
+                raise
+            if isinstance(exc, Exception):
+                raise VoiceProviderError(
+                    "connection_failed",
+                    "Failed to initialize OpenAI transcription session.",
+                ) from None
             raise
 
         self._started = True
@@ -585,6 +625,19 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
                     "OpenAI transcription connection closed unexpectedly.",
                 )
 
+    def _record_successor(self, prev_item_id: str | None, item_id: str) -> None:
+        if prev_item_id == self._last_item or prev_item_id not in self._emitted_segments:
+            target_prev = prev_item_id
+        else:
+            target_prev = self._last_item
+        seen: set[str | None] = set()
+        while target_prev in self._successors and self._successors[target_prev] != item_id:
+            if target_prev in seen:
+                break
+            seen.add(target_prev)
+            target_prev = self._successors[target_prev]
+        self._successors[target_prev] = item_id
+
     def _handle_vendor_event(self, event: Mapping[str, Any]) -> None:
         etype = str(event.get("type", ""))
         if etype == "conversation.item.input_audio_transcription.delta":
@@ -592,8 +645,20 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
             delta = str(event.get("delta") or "")
             if not delta:
                 return
-            accumulated = self._item_deltas.get(item_id, "") + delta
-            self._item_deltas[item_id] = accumulated
+            if item_id not in self._item_deltas:
+                if len(self._item_deltas) >= MAX_DEDUP_SEGMENTS:
+                    oldest = next(iter(self._item_deltas))
+                    self._item_deltas.pop(oldest, None)
+                    self._item_delta_chars.pop(oldest, None)
+                self._item_deltas[item_id] = []
+                self._item_delta_chars[item_id] = 0
+            used = self._item_delta_chars[item_id]
+            remaining_chars = MAX_ITEM_DELTA_CHARS - used
+            if remaining_chars > 0:
+                clipped = delta[:remaining_chars]
+                self._item_deltas[item_id].append(clipped)
+                self._item_delta_chars[item_id] = used + len(clipped)
+            accumulated = "".join(self._item_deltas[item_id])
             self._emit_partial(accumulated.strip(), segment_id=item_id or None)
             return
 
@@ -601,6 +666,9 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
             item_id = event.get("item_id")
             if item_id is not None:
                 self._vad_items.add(str(item_id))
+                if len(self._vad_items) > MAX_DEDUP_SEGMENTS:
+                    self._emit_error("transcript_overflow", "Too many pending dictation segments.")
+                    return
             audio_end = event.get("audio_end_ms")
             if isinstance(audio_end, (int, float)) and not isinstance(audio_end, bool):
                 self._vad_audio_end_ms = int(audio_end)
@@ -617,13 +685,16 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
             if item_id in self._emitted_segments:
                 return
             if etype == "input_audio_buffer.committed":
-                self._successors[event.get("previous_item_id")] = item_id
+                raw_prev = event.get("previous_item_id")
+                prev_item_id = str(raw_prev) if raw_prev not in (None, "") else None
+                self._record_successor(prev_item_id, item_id)
                 if item_id in self._vad_items:
                     self._vad_items.remove(item_id)
                 else:
                     self._awaiting_commit = False
             else:
                 self._item_deltas.pop(item_id, None)
+                self._item_delta_chars.pop(item_id, None)
                 self._transcripts[item_id] = str(event.get("transcript") or "")
             while (
                 item := self._successors.get(self._last_item)
@@ -674,23 +745,27 @@ class _OpenAIRealtimeSTTStream(_CloudSTTStreamBase):
         self._check_audio_budget(data)
         if not data or self._closed or self._stopping or self._ws is None:
             return
-        resampled = self._resampler.process(data)
-        if not resampled:
-            return
-        payload = {
-            "type": "input_audio_buffer.append",
-            "audio": base64.b64encode(resampled).decode("ascii"),
-        }
-        try:
-            await self._ws.send(json.dumps(payload))
-            self._appended_pcm_bytes += len(resampled)
-        except Exception as exc:
-            self._emit_error(
-                "connection_failed", "Failed to stream audio to OpenAI transcription."
-            )
-            raise VoiceProviderError(
-                "connection_failed", "Failed to stream audio to OpenAI transcription."
-            ) from exc
+        for offset in range(0, len(data), MAX_STT_FRAME_BYTES):
+            if self._closed or self._stopping or self._ws is None:
+                return
+            part = data[offset : offset + MAX_STT_FRAME_BYTES]
+            resampled = await asyncio.to_thread(self._resampler.process, part)
+            if not resampled:
+                continue
+            payload = {
+                "type": "input_audio_buffer.append",
+                "audio": base64.b64encode(resampled).decode("ascii"),
+            }
+            try:
+                await self._ws.send(json.dumps(payload))
+                self._appended_pcm_bytes += len(resampled)
+            except Exception:  # noqa: BLE001 - sanitize transport error
+                self._emit_error(
+                    "connection_failed", "Failed to stream audio to OpenAI transcription."
+                )
+                raise VoiceProviderError(
+                    "connection_failed", "Failed to stream audio to OpenAI transcription."
+                ) from None
 
     async def _flush(self) -> None:
         ws = self._ws
@@ -813,14 +888,18 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
         headers = {"xi-api-key": self._api_key}
         try:
             self._ws = await self._ws_connector(url, headers, self._connect_timeout_s)
-        except Exception as exc:
+        except TimeoutError:
+            raise VoiceProviderError(
+                "timeout", "Timed out connecting to ElevenLabs transcription."
+            ) from None
+        except Exception as exc:  # noqa: BLE001 - sanitize transport error
             status_code = getattr(exc, "status_code", None)
             if status_code is None and hasattr(exc, "response"):
                 status_code = getattr(exc.response, "status_code", None)
             code, msg = classify_provider_error(
                 provider=PROVIDER_ELEVENLABS, status_code=status_code
             )
-            raise VoiceProviderError(code, msg) from exc
+            raise VoiceProviderError(code, msg) from None
 
         try:
             waiting_for_keyterms = False
@@ -828,10 +907,7 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
             while True:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise VoiceProviderError(
-                        "timeout",
-                        "Timed out waiting for ElevenLabs transcription handshake.",
-                    )
+                    raise TimeoutError
                 raw = await asyncio.wait_for(self._ws.recv(), timeout=remaining)
                 if not isinstance(raw, str):
                     continue
@@ -851,13 +927,19 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
                         )
                     if self._options.enable_logging is not False or not self._options.keyterms:
                         break
-                    await self._ws.send(
-                        json.dumps(
-                            {
-                                "message_type": "update_keyterms",
-                                "keyterms": self._options.keyterms,
-                            }
-                        )
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise TimeoutError
+                    await asyncio.wait_for(
+                        self._ws.send(
+                            json.dumps(
+                                {
+                                    "message_type": "update_keyterms",
+                                    "keyterms": self._options.keyterms,
+                                }
+                            )
+                        ),
+                        timeout=remaining,
                     )
                     waiting_for_keyterms = True
                 elif waiting_for_keyterms and kind == "keyterms_updated":
@@ -866,8 +948,26 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
                     raise VoiceProviderError(
                         "invalid_keyterms", "ElevenLabs rejected the dictation vocabulary."
                     )
-        except BaseException:
+        except BaseException as exc:
             await self.close()
+            if isinstance(exc, ConnectionClosed):
+                reason = exc.rcvd.reason if exc.rcvd is not None else None
+                code, msg = classify_provider_error(
+                    provider=PROVIDER_ELEVENLABS, vendor_code=reason
+                )
+                raise VoiceProviderError(code, msg) from None
+            if isinstance(exc, TimeoutError):
+                raise VoiceProviderError(
+                    "timeout",
+                    "Timed out waiting for ElevenLabs transcription handshake.",
+                ) from None
+            if isinstance(exc, (asyncio.CancelledError, VoiceProviderError)):
+                raise
+            if isinstance(exc, Exception):
+                raise VoiceProviderError(
+                    "connection_failed",
+                    "Failed to initialize ElevenLabs transcription session.",
+                ) from None
             raise
 
         self._started = True
@@ -955,10 +1055,10 @@ class _ElevenLabsScribeSTTStream(_CloudSTTStreamBase):
                     }
                 )
             )
-        except Exception as exc:
+        except Exception:  # noqa: BLE001 - sanitize transport error
             raise VoiceProviderError(
                 "connection_failed", "Failed to stream audio to ElevenLabs transcription."
-            ) from exc
+            ) from None
 
     async def _flush(self) -> None:
         if self._uncommitted_bytes:
@@ -994,6 +1094,7 @@ class OpenAIRealtimeSTTEngine:
             base_url=self._config.base_url,
             api_key=api_key,
             options=resolved,
+            manual_only_models=self._config.manual_only_stt_models,
             connect_timeout_s=self._config.timeout_s,
             ws_connector=self._ws_connector,
         )
@@ -1046,10 +1147,13 @@ def _resolve_stt_options(
     keyterms = normalize_keyterms(options.keyterms) if options else ()
     try:
         turn_detection = resolve_turn_detection(
-            config.provider_id, model, options.turn_detection if options else None
+            config.provider_id,
+            model,
+            options.turn_detection if options else None,
+            manual_only_models=config.manual_only_stt_models,
         )
     except ValueError as exc:
-        raise VoiceProviderError("invalid_turn_detection", str(exc)) from exc
+        raise VoiceProviderError("invalid_turn_detection", str(exc)) from None
     return STTStreamOptions(
         model=model,
         language=language,
@@ -1059,6 +1163,26 @@ def _resolve_stt_options(
         if options and options.enable_logging is not None
         else config.enable_logging,
     )
+
+
+CloudEngineFactory = Callable[[CloudProviderConfig], AsyncDictationEngine]
+
+_CLOUD_STT_ENGINES: dict[str, CloudEngineFactory] = {
+    PROVIDER_OPENAI: OpenAIRealtimeSTTEngine,
+    PROVIDER_ELEVENLABS: ElevenLabsScribeSTTEngine,
+}
+
+
+def get_cloud_engine(name: str, config: VoiceServerConfig) -> AsyncDictationEngine:
+    """Resolve an enabled cloud streaming STT adapter by provider name."""
+    factory = _CLOUD_STT_ENGINES.get(name)
+    provider = config.cloud_provider(name)
+    if factory is None or provider is None:
+        raise VoiceProviderError("unsupported_provider", "Unknown cloud dictation provider.")
+    reason = provider.disabled_reason(voice_enabled=config.enabled, allow_cloud=config.allow_cloud)
+    if reason:
+        raise VoiceProviderError(reason, f"Cloud transcription unavailable: {reason}")
+    return factory(provider)
 
 
 def _safe_json_loads(raw: str) -> dict[str, Any] | None:

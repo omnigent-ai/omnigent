@@ -8,7 +8,6 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
-from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.onboarding.secrets import load_secret, store_secret
 from omnigent.server.auth import UnifiedAuthProvider
 from omnigent.server.routes.voice import create_voice_router
@@ -17,7 +16,9 @@ from omnigent.server.voice import (
     ELEVENLABS_API_KEY_ENV,
     OPENAI_API_KEY_ENV,
     PROVIDER_OPENAI,
+    REASON_CREDENTIAL_UNAVAILABLE,
     load_voice_config,
+    voice_capabilities,
 )
 
 
@@ -28,14 +29,6 @@ class _FixedUserAuthProvider:
     def get_user_id(self, request: object) -> str:
         del request
         return self._user_id
-
-
-class _StubPermissionStore:
-    def __init__(self, admins: set[str]) -> None:
-        self._admins = admins
-
-    def is_admin(self, user_id: str) -> bool:
-        return user_id in self._admins
 
 
 @pytest.fixture(autouse=True)
@@ -57,7 +50,6 @@ def test_voice_provider_credential_write_only_lifecycle_and_admin_guard(
     admin_app.include_router(
         create_voice_router(
             auth_provider=UnifiedAuthProvider("header", local_single_user=True),
-            permission_store=_StubPermissionStore({"admin-user"}),  # type: ignore[arg-type]
         ),
         prefix="/v1",
     )
@@ -108,7 +100,6 @@ def test_voice_provider_credential_write_only_lifecycle_and_admin_guard(
     member_app.include_router(
         create_voice_router(
             auth_provider=_FixedUserAuthProvider("admin-user"),
-            permission_store=_StubPermissionStore({"admin-user"}),  # type: ignore[arg-type]
         ),
         prefix="/v1",
     )
@@ -118,15 +109,14 @@ def test_voice_provider_credential_write_only_lifecycle_and_admin_guard(
             p for p in caps["transcription_providers"] if p["id"] == PROVIDER_OPENAI
         )
         assert openai_member["can_manage_credentials"] is False
-        with pytest.raises(OmnigentError) as exc:
+        assert (
             tc.put(
                 "/v1/voice/providers/openai/credential",
                 json={"api_key": "sk-blocked-member-key-123456"},
-            )
-        assert exc.value.code == ErrorCode.FORBIDDEN
-        with pytest.raises(OmnigentError) as exc:
-            tc.delete("/v1/voice/providers/openai/credential")
-        assert exc.value.code == ErrorCode.FORBIDDEN
+            ).status_code
+            == 403
+        )
+        assert tc.delete("/v1/voice/providers/openai/credential").status_code == 403
 
 
 def test_config_owned_credential_never_falls_back(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -174,21 +164,19 @@ def test_accounts_mode_cannot_manage_keys_on_a_local_server(
     app.include_router(
         create_voice_router(
             auth_provider=accounts,
-            permission_store=_StubPermissionStore(set()),  # type: ignore[arg-type]
         )
     )
     with TestClient(app) as tc:
         caps = tc.get("/voice/capabilities").json()
         assert not any(p.get("can_manage_credentials") for p in caps["synthesis_providers"])
         for method in ("PUT", "DELETE"):
-            with pytest.raises(OmnigentError) as denied:
-                tc.request(
-                    method, "/voice/providers/openai/credential", json={"api_key": "example-value"}
-                )
-            assert denied.value.code == ErrorCode.FORBIDDEN
+            resp = tc.request(
+                method, "/voice/providers/openai/credential", json={"api_key": "example-value"}
+            )
+            assert resp.status_code == 403
 
 
-def test_authenticated_server_without_permission_store_cannot_write_keys(
+def test_authenticated_non_local_user_cannot_write_keys(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
@@ -196,9 +184,8 @@ def test_authenticated_server_without_permission_store_cannot_write_keys(
     app.include_router(
         create_voice_router(auth_provider=_FixedUserAuthProvider("member")), prefix="/v1"
     )
-    with TestClient(app) as tc, pytest.raises(OmnigentError) as denied:
-        tc.delete("/v1/voice/providers/openai/credential")
-    assert denied.value.code == ErrorCode.FORBIDDEN
+    with TestClient(app) as tc:
+        assert tc.delete("/v1/voice/providers/openai/credential").status_code == 403
 
 
 def test_configured_keychain_entry_cannot_be_removed(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -220,7 +207,7 @@ def test_configured_keychain_entry_cannot_be_removed(monkeypatch: pytest.MonkeyP
         assert load_secret(name) == "example-key"
 
 
-def test_inaccessible_stored_key_does_not_use_an_ambient_account(
+def test_locked_keyring_falls_back_to_env_and_reports_unavailable_for_keychain_ref(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     import keyring.errors
@@ -232,5 +219,79 @@ def test_inaccessible_stored_key_does_not_use_an_ambient_account(
         raise keyring.errors.KeyringLocked()
 
     monkeypatch.setattr(keyring, "get_password", locked)
+
+    # Without api_key_ref, locked keyring still falls back to configured env vars.
     cfg = load_voice_config({"voice": {"allow_cloud": True}})
-    assert cfg.openai and cfg.openai.resolve_api_key() is None
+    assert cfg.openai is not None
+    assert cfg.openai.credential() == ("ambient-example", "env")
+
+    # Without api_key_ref and without env vars, locked keyring reports credential_unavailable.
+    monkeypatch.delenv(OPENAI_API_KEY_ENV)
+    caps = voice_capabilities({"voice": {"allow_cloud": True}}, single_user=True)
+    openai_cap = next(p for p in caps["transcription_providers"] if p["id"] == "openai")
+    assert openai_cap["available"] is False
+    assert openai_cap["credential_source"] == "unavailable"
+    assert openai_cap["unavailable_reason"] == REASON_CREDENTIAL_UNAVAILABLE
+
+    # Explicit api_key_ref="keychain:..." on a locked keyring reports credential_unavailable
+    # (not api_key_missing) and does NOT fall back to env vars.
+    monkeypatch.setenv(OPENAI_API_KEY_ENV, "ambient-example")
+    for ref in ("keychain:voice_openai_api_key", "keychain:custom_openai_secret"):
+        ref_caps = voice_capabilities(
+            {"voice": {"providers": {"openai": {"api_key_ref": ref}}}},
+            single_user=True,
+        )
+        ref_cap = next(p for p in ref_caps["transcription_providers"] if p["id"] == "openai")
+        assert ref_cap["available"] is False
+        assert ref_cap["credential_source"] == "config"
+        assert ref_cap["unavailable_reason"] == REASON_CREDENTIAL_UNAVAILABLE
+
+
+def test_corrupt_secrets_json_returns_503_and_credential_routes_enforce_origin_and_size(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """PUT/DELETE return 503 on corrupt secrets.json, enforce trusted Origin, and cap body size."""
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    config_home = tmp_path / "omnigent-config"
+    config_home.mkdir(parents=True, exist_ok=True)
+    (config_home / "secrets.json").write_text("{not-valid-json")
+
+    app = FastAPI()
+    app.include_router(create_voice_router(), prefix="/v1")
+    with TestClient(app) as tc:
+        # Untrusted cross-site Origin is rejected on both PUT and DELETE.
+        assert (
+            tc.put(
+                "/v1/voice/providers/openai/credential",
+                json={"api_key": "sk-valid-key-1234567890"},
+                headers={"Origin": "https://evil.example"},
+            ).status_code
+            == 403
+        )
+        assert (
+            tc.delete(
+                "/v1/voice/providers/openai/credential",
+                headers={"Origin": "https://evil.example"},
+            ).status_code
+            == 403
+        )
+
+        # Oversized body (> 4 KiB) is rejected with 413 before full parsing.
+        assert (
+            tc.put(
+                "/v1/voice/providers/openai/credential",
+                content='{"api_key":"' + ("a" * 5000) + '"}',
+                headers={"Content-Type": "application/json"},
+            ).status_code
+            == 413
+        )
+
+        # Corrupt secrets.json maps JSONDecodeError to 503 (not 400) on PUT and DELETE.
+        assert (
+            tc.put(
+                "/v1/voice/providers/openai/credential",
+                json={"api_key": "sk-valid-key-1234567890"},
+            ).status_code
+            == 503
+        )
+        assert tc.delete("/v1/voice/providers/openai/credential").status_code == 503

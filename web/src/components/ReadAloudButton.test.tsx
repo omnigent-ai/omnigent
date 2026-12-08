@@ -1,4 +1,5 @@
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { Profiler } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import type * as Identity from "@/lib/identity";
@@ -11,6 +12,9 @@ const mocks = vi.hoisted(() => ({
   fetch: vi.fn(),
   cloud: false,
   ready: true,
+  olderServer404: false,
+  voiceEnabled: true,
+  scope: "test",
   ttsProfile: "custom",
   serverInfo: {
     dictation_available: false,
@@ -77,21 +81,30 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock("@/lib/voicePreferences", async (importOriginal) => {
   const original = await importOriginal<typeof VoicePreferences>();
-  const preferences = () => ({
-    ...original.DEFAULT_VOICE_PREFERENCES,
-    stt_language: "ja",
-    tts_profile: mocks.cloud ? mocks.ttsProfile : "local",
-    tts_provider: mocks.cloud ? "openai" : "browser",
-    cloud_opt_in: mocks.cloud,
-  });
+  const preferences = () =>
+    mocks.olderServer404
+      ? original.DEFAULT_VOICE_PREFERENCES
+      : {
+          ...original.DEFAULT_VOICE_PREFERENCES,
+          stt_language: "ja",
+          tts_profile: mocks.cloud ? mocks.ttsProfile : "local",
+          tts_provider: mocks.cloud ? "openai" : "browser",
+          cloud_opt_in: mocks.cloud,
+        };
+  const capabilities = () =>
+    mocks.olderServer404 ? null : { ...mocks.serverInfo.voice, enabled: mocks.voiceEnabled };
   return {
     ...original,
-    useVoiceScope: () => "test",
-    voiceScopeKey: () => "test",
-    useLiveVoiceCapabilities: () => mocks.serverInfo.voice,
+    useVoiceScope: () => mocks.scope,
+    voiceScopeKey: () => mocks.scope,
+    useLiveVoiceCapabilities: capabilities,
     useVoicePreferences: preferences,
     confirmedVoiceSettings: () =>
-      mocks.ready ? { preferences: preferences(), capabilities: mocks.serverInfo.voice } : null,
+      mocks.olderServer404
+        ? { preferences: original.DEFAULT_VOICE_PREFERENCES, capabilities: null }
+        : mocks.ready
+          ? { preferences: preferences(), capabilities: capabilities() }
+          : null,
   };
 });
 
@@ -114,6 +127,9 @@ describe("ReadAloudButton", () => {
   beforeEach(() => {
     mocks.cloud = false;
     mocks.ready = true;
+    mocks.olderServer404 = false;
+    mocks.voiceEnabled = true;
+    mocks.scope = "test";
     mocks.ttsProfile = "custom";
     getVoices.mockReturnValue([remoteVoice, localVoice]);
     stopReadAloud();
@@ -385,5 +401,217 @@ describe("ReadAloudButton", () => {
     await waitFor(() => expect(cancel).toHaveBeenCalledOnce());
     expect(pauseSpy).toHaveBeenCalledOnce();
     expect(revokeSpy).toHaveBeenCalledWith("blob:voice-test");
+  });
+
+  it("transitions suspended AudioContext to ready instead of hanging, then resumes on click", async () => {
+    mocks.cloud = true;
+    const start = vi.fn();
+    let resumeAttempt = 0;
+    const contextState = { value: "suspended" };
+    vi.stubGlobal(
+      "AudioContext",
+      class {
+        get state() {
+          return contextState.value;
+        }
+        currentTime = 0;
+        destination = {};
+        resume = vi.fn(() => {
+          resumeAttempt += 1;
+          if (resumeAttempt === 1) {
+            // Simulate autoplay block: never settles outside user gesture.
+            return new Promise<void>(() => {});
+          }
+          contextState.value = "running";
+          return Promise.resolve();
+        });
+        close = vi.fn().mockResolvedValue(undefined);
+        createBuffer = () => ({ duration: 2 / 24000, getChannelData: () => new Float32Array(2) });
+        createBufferSource = () => Object.assign(new EventTarget(), { connect: vi.fn(), start });
+      },
+    );
+
+    const wav = new Uint8Array(48);
+    const view = new DataView(wav.buffer);
+    wav.set(new TextEncoder().encode("RIFF"));
+    wav.set(new TextEncoder().encode("WAVEfmt "), 8);
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 1, true);
+    view.setUint32(24, 24000, true);
+    view.setUint16(34, 16, true);
+    wav.set(new TextEncoder().encode("data"), 36);
+    view.setInt16(44, 1024, true);
+    view.setInt16(46, -1024, true);
+    mocks.fetch.mockResolvedValue(new Response(wav, { headers: { "Content-Type": "audio/wav" } }));
+
+    render(
+      <TooltipProvider>
+        <ReadAloudButton messageId="autoplay-blocked" text="Hello from turn mode." />
+      </TooltipProvider>,
+    );
+    const button = screen.getByTestId("read-aloud-message");
+    fireEvent.click(button);
+    await waitFor(() => expect(button).toHaveAttribute("data-read-aloud-state", "ready"));
+    expect(start).not.toHaveBeenCalled();
+
+    // User clicks Play: resumes inside gesture without a second TTS request.
+    fireEvent.click(button);
+    await waitFor(() => expect(button).toHaveAttribute("data-read-aloud-state", "playing"));
+    expect(start).toHaveBeenCalledOnce();
+    expect(mocks.fetch).toHaveBeenCalledOnce();
+  });
+
+  it("allows local browser TTS on older 404 servers", () => {
+    mocks.olderServer404 = true;
+    render(
+      <TooltipProvider>
+        <ReadAloudButton messageId="legacy" text="Works on older server." />
+      </TooltipProvider>,
+    );
+    const btn = screen.getByTestId("read-aloud-message");
+    fireEvent.click(btn);
+    expect(speakSpy).toHaveBeenCalledOnce();
+    expect(btn).toHaveAttribute("data-read-aloud-state", "playing");
+  });
+
+  it("hides ReadAloudButton when voice capabilities report enabled === false", () => {
+    mocks.voiceEnabled = false;
+    const { container } = render(
+      <TooltipProvider>
+        <ReadAloudButton messageId="disabled" text="Should be hidden." />
+      </TooltipProvider>,
+    );
+    expect(container).toBeEmptyDOMElement();
+  });
+
+  it("does not play audio if the active voice scope changes while /v1/voice/tts is in flight", async () => {
+    mocks.cloud = true;
+    const playSpy = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal(
+      "Audio",
+      class {
+        play = playSpy;
+        pause = vi.fn();
+      },
+    );
+    vi.stubGlobal("MediaSource", undefined);
+    vi.stubGlobal("AudioContext", undefined);
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static override createObjectURL = () => "blob:voice-scope";
+        static override revokeObjectURL = vi.fn();
+      },
+    );
+
+    let resolveFetch!: (res: Response) => void;
+    mocks.fetch.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolveFetch = resolve;
+        }),
+    );
+
+    render(
+      <TooltipProvider>
+        <ReadAloudButton messageId="scope-switch" text="Cross-host reply." />
+      </TooltipProvider>,
+    );
+    const btn = screen.getByTestId("read-aloud-message");
+    fireEvent.click(btn);
+    await waitFor(() => expect(mocks.fetch).toHaveBeenCalledOnce());
+
+    // Switch host/account before response resolves.
+    mocks.scope = "other-host";
+    resolveFetch(new Response("ID3", { headers: { "Content-Type": "audio/mpeg" } }));
+    await waitFor(() => expect(btn).toHaveAttribute("data-read-aloud-state", "idle"));
+    expect(playSpy).not.toHaveBeenCalled();
+  });
+
+  it("matches Android underscore locale tags, keeps stable ARIA name, and isolates per-message re-renders", () => {
+    const underscoreLang = navigator.language.replace("-", "_");
+    const androidLocalVoice = { lang: underscoreLang, localService: true };
+    getVoices.mockReturnValue([androidLocalVoice]);
+    const siblingRenders = vi.fn();
+
+    render(
+      <TooltipProvider>
+        <ReadAloudButton messageId="msg-a" text="First reply." />
+        <Profiler id="sibling" onRender={siblingRenders}>
+          <ReadAloudButton messageId="msg-b" text="Second reply." />
+        </Profiler>
+      </TooltipProvider>,
+    );
+
+    const buttons = screen.getAllByRole("button", { name: "Read aloud" });
+    expect(buttons).toHaveLength(2);
+    siblingRenders.mockClear();
+
+    fireEvent.click(buttons[0]);
+    expect(speakSpy).toHaveBeenCalledOnce();
+    expect(speakSpy.mock.calls[0][0].voice).toBe(androidLocalVoice);
+    // Stable accessible name + aria-pressed avoids "Stop reading aloud, pressed" double negation.
+    expect(buttons[0]).toHaveAccessibleName("Read aloud");
+    expect(buttons[0]).toHaveAttribute("aria-pressed", "true");
+    // Sibling bubble did not re-render when msg-a started playing.
+    expect(siblingRenders).not.toHaveBeenCalled();
+  });
+
+  it("falls back to HTMLAudioElement when audio/wav header is not PCM16 mono", async () => {
+    mocks.cloud = true;
+    const playSpy = vi.fn().mockResolvedValue(undefined);
+    const contextClose = vi.fn().mockResolvedValue(undefined);
+    vi.stubGlobal(
+      "AudioContext",
+      class {
+        state = "running";
+        currentTime = 0;
+        destination = {};
+        resume = vi.fn().mockResolvedValue(undefined);
+        close = contextClose;
+      },
+    );
+    vi.stubGlobal("MediaSource", undefined);
+    vi.stubGlobal(
+      "Audio",
+      class {
+        play = playSpy;
+        pause = vi.fn();
+      },
+    );
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static override createObjectURL = () => "blob:wav-fallback";
+        static override revokeObjectURL = vi.fn();
+      },
+    );
+
+    // Stereo WAV header (channels = 2): not streamable PCM16 mono, should fall back cleanly.
+    const stereoWav = new Uint8Array(48);
+    const view = new DataView(stereoWav.buffer);
+    stereoWav.set(new TextEncoder().encode("RIFF"));
+    stereoWav.set(new TextEncoder().encode("WAVEfmt "), 8);
+    view.setUint32(16, 16, true);
+    view.setUint16(20, 1, true);
+    view.setUint16(22, 2, true);
+    view.setUint32(24, 44100, true);
+    view.setUint16(34, 16, true);
+    stereoWav.set(new TextEncoder().encode("data"), 36);
+    mocks.fetch.mockResolvedValue(
+      new Response(stereoWav, { headers: { "Content-Type": "audio/wav" } }),
+    );
+
+    render(
+      <TooltipProvider>
+        <ReadAloudButton messageId="stereo-wav" text="Stereo fallback." />
+      </TooltipProvider>,
+    );
+    const btn = screen.getByTestId("read-aloud-message");
+    fireEvent.click(btn);
+    await waitFor(() => expect(btn).toHaveAttribute("data-read-aloud-state", "playing"));
+    expect(contextClose).toHaveBeenCalledOnce();
+    expect(playSpy).toHaveBeenCalledOnce();
   });
 });

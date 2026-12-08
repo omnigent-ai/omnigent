@@ -16,9 +16,10 @@ Two backends, picked transparently:
   :data:`_KEYRING_SERVICE`.
 - **A ``0600`` JSON file** at ``<config_home>/secrets.json`` (a flat
   ``{name: secret}`` mapping). Used when the user forces it via
-  ``OMNIGENT_DISABLE_KEYRING`` or the operation permits file fallback.
-  Updates replace the file atomically with
-  mode ``0600`` so other users on a shared host cannot read it.
+  ``OMNIGENT_DISABLE_KEYRING`` or a keyring call raises
+  :class:`keyring.errors.KeyringError` (e.g. a headless box with no
+  unlocked keyring backend). The file is created with — and re-chmod'd
+  to — mode ``0600`` so other users on a shared host cannot read it.
 
 ``keyring`` is a dependency, but it has no usable backend on every host
 (headless Linux without a Secret Service, locked keyrings, CI); the file
@@ -80,7 +81,10 @@ def _use_keyring() -> bool:
     """Return whether the OS-keychain backend should be used.
 
     The keychain backend is used unless the user forces the file backend
-    via :data:`_DISABLE_KEYRING_ENV`. Each operation handles keyring failures.
+    via :data:`_DISABLE_KEYRING_ENV`. A failure *inside* a keyring call (a
+    :class:`keyring.errors.KeyringError`, e.g. a locked or headless
+    backend) is handled at the call site by falling back to the file
+    backend, not here.
 
     :returns: ``True`` unless ``OMNIGENT_DISABLE_KEYRING`` is truthy.
     """
@@ -91,7 +95,10 @@ def active_backend() -> str:
     """Return the secret backend currently in effect, for diagnostics.
 
     Used by the readout / setup command to tell the user where their
-    secrets are stored. The result reflects the configured backend preference.
+    secrets are stored. This reflects the *configured* preference (keyring
+    when importable and not disabled), not whether a specific keyring call
+    would succeed — a transient keyring failure falls back to the file
+    backend at the call site.
 
     :returns: :data:`KEYRING_BACKEND` (``"keyring"``) or
         :data:`FILE_BACKEND` (``"file"``).
@@ -157,12 +164,15 @@ def _update_file_secret(name: str, value: str | None) -> None:
 def store_secret(name: str, value: str, *, require_keyring_confirmation: bool = False) -> None:
     """Store *value* under *name*, using the active backend.
 
-    By default, a keyring failure falls back to the ``0600`` JSON file.
+    Tries the OS keychain when enabled; on a :class:`keyring.errors.KeyringError`
+    (e.g. a locked or absent keyring) it transparently falls back to the
+    ``0600`` JSON file so the secret is never lost to a keyring hiccup.
 
     :param name: The stable secret name, matching the ``<name>`` in a
         ``keychain:<name>`` reference, e.g. ``"anthropic"``.
     :param value: The secret value to store, e.g. ``"sk-ant-..."``.
-    :param require_keyring_confirmation: Fail if an enabled keyring backend
+    :param require_keyring_confirmation: Fail with
+        :attr:`ErrorCode.STORAGE_UNAVAILABLE` if an enabled keyring backend
         rejects the write. A disabled or absent backend uses the file.
     """
     if _use_keyring():
@@ -173,7 +183,7 @@ def store_secret(name: str, value: str, *, require_keyring_confirmation: bool = 
         except _KEYRING_ERRORS:
             if require_keyring_confirmation:
                 raise OmnigentError(
-                    "Could not update the OS keyring.", code=ErrorCode.INVALID_INPUT
+                    "Could not update the OS keyring.", code=ErrorCode.STORAGE_UNAVAILABLE
                 ) from None
         else:
             if require_keyring_confirmation and os.path.exists(_secrets_path()):
@@ -220,7 +230,18 @@ def load_secret(name: str, *, include_file_if_missing: bool = False) -> str | No
 
 
 def delete_secret(name: str, *, require_keyring_confirmation: bool = False) -> None:
-    """Delete from the active backend. Confirmed deletion also clears the file copy."""
+    """Delete the secret stored under *name*, if present.
+
+    Tries the OS keychain when enabled; on a :class:`keyring.errors.KeyringError`
+    (which includes ``PasswordDeleteError`` for an absent entry) it falls
+    back to the file backend. Deleting a name that does not exist is a
+    no-op in either backend.
+
+    :param name: The stable secret name to delete, e.g. ``"anthropic"``.
+    :param require_keyring_confirmation: Also clear the file copy and raise
+        :attr:`ErrorCode.STORAGE_UNAVAILABLE` if an enabled keyring backend
+        cannot confirm deletion.
+    """
     if _use_keyring():
         try:
             try:
@@ -239,6 +260,7 @@ def delete_secret(name: str, *, require_keyring_confirmation: bool = False) -> N
             if require_keyring_confirmation:
                 _update_file_secret(name, None)
                 raise OmnigentError(
-                    "Could not confirm deletion from the OS keyring.", code=ErrorCode.INVALID_INPUT
+                    "Could not confirm deletion from the OS keyring.",
+                    code=ErrorCode.STORAGE_UNAVAILABLE,
                 ) from None
     _update_file_secret(name, None)

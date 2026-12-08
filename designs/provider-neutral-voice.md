@@ -40,9 +40,11 @@ workspace, session policy or task lifecycle.
 
 ## Existing seams and compatibility
 
-The main server registers OpenAI and ElevenLabs alongside the synchronous
-engines in the [server dictation registry](server-dictation.md#engine--omnigentserverdictationpy).
-Both cloud adapters run in the server process. An asynchronous handle receives
+The main server resolves OpenAI and ElevenLabs streaming STT adapters in
+`omnigent/server/voice_stt.py`, keeping the synchronous local engine registry
+in [server dictation](server-dictation.md#engine--omnigentserverdictationpy)
+focused on local and remote worker engines. Both cloud adapters run in the
+server process. An asynchronous handle receives
 transcript events independently of audio writes, so a final segment can arrive
 while the speaker pauses. OpenAI's adapter resamples the client's 16 kHz
 mono PCM audio to 24 kHz across chunk boundaries. ElevenLabs Scribe accepts
@@ -140,7 +142,7 @@ loading arbitrary code or accepting arbitrary provider URLs from clients.
 | Provider | Dictation | Read aloud | Conversation |
 | --- | --- | --- | --- |
 | Browser / existing local sherpa / remote | Existing paths | Browser synthesis where available | Cascaded, optional |
-| OpenAI | Realtime transcription, configurable model (initial candidate `gpt-live-transcribe`) | Dedicated TTS API | GPT-Live client delegation (full duplex); Realtime turn-based later if useful |
+| OpenAI | Realtime transcription, configurable model (initial candidate `gpt-live-transcribe`) | Realtime WebSocket (`/v1/realtime`, e.g. `gpt-realtime-2.1-mini`) | GPT-Live client delegation (full duplex, Part 2 follow-up); Realtime turn-based later if useful |
 | ElevenLabs | Scribe realtime, configurable model (initial candidate `scribe_v3_live`; v2 available) | Streaming TTS | Cascaded first; native ElevenAgents only after private delegation and lifecycle spike |
 | Deepgram / other STT | Future adapter | Not implied | Via cascade if supported |
 | Cartesia / Kokoro / other TTS | Not implied | Future adapter | Via cascade if supported |
@@ -176,25 +178,40 @@ selected model. For credits linked to ChatGPT Pro, use a key from the linked
 Platform organization. On a single-user server, the operator can save, replace
 or remove a write-only key under **Settings → Voice → Server providers**.
 Omnigent uses its OS keychain or its owner-only (`0600`) `secrets.json`
-fallback. On a shared server, supply keys in the server environment (`OPENAI_API_KEY` or
-`ELEVENLABS_API_KEY`) or set `voice.providers.<provider>.api_key_ref` to a
-secret reference. A configured reference takes precedence over a saved key,
-and a saved key takes precedence over the environment. Keep raw keys out of
-client configuration. Voice requests use server credentials and the caller's
+fallback. On a shared server, supply keys in the server environment
+(`OMNIGENT_VOICE_OPENAI_API_KEY` / `OPENAI_API_KEY` or
+`OMNIGENT_VOICE_ELEVENLABS_API_KEY` / `ELEVENLABS_API_KEY`, with the
+`OMNIGENT_VOICE_*` variables taking precedence) or set
+`voice.providers.<provider>.api_key_ref` to a secret reference. A configured
+reference takes precedence over a saved key, and a saved key takes precedence
+over the environment (when an OS keyring is locked and no `api_key_ref` is
+configured, environment variables remain usable as fallback). Keep raw keys out
+of client configuration. Voice requests use server credentials and the caller's
 workspace and identity.
 
 Shared servers allow cloud selections through named profiles by default.
-Set `voice.allow_cloud: true` to also allow custom cloud selections, or
-`voice.allow_cloud: false` to block both. Setting `OMNIGENT_VOICE_ALLOW_CLOUD=0`
-also blocks both. Each caller must opt in before starting a cloud request.
-The server does not switch to another paid provider on failure.
+`voice.allow_cloud` (or `OMNIGENT_VOICE_ALLOW_CLOUD`) is strictly boolean and
+enables or blocks all cloud voice features. Set `voice.allow_custom_cloud: true`
+(or `OMNIGENT_VOICE_ALLOW_CUSTOM_CLOUD=1`) on a shared server to also allow
+custom cloud provider/model/voice selections outside named profiles; single-user
+servers allow custom cloud selections whenever `allow_cloud` is enabled. Each
+caller must opt in before starting a cloud request. The server does not switch
+to another paid provider on failure.
+
+Model and voice lists advertised for cloud providers act as open-by-default UI
+presets unless an operator pins explicit allowlists in YAML
+(`voice.providers.<provider>.stt_models`, `tts_models`, or `voices`). Unpinned
+providers validate identifier syntax, advertise `allows_custom_models` /
+`allows_custom_voices`, and pass novel upstream IDs through (including OpenAI
+custom `voice_*` IDs serialized as `{"id": ...}` on the Realtime wire format).
 
 `GET /v1/voice/capabilities` reports the profiles, data destinations, models,
-voices and unavailability reasons. A ready cloud provider has a credential.
-The provider checks model access when used. Use `GET /v1/settings/voice` to
-read the caller's non-secret preferences and `PUT` on the same path to update
-them. `POST /v1/voice/tts` streams audio for an authenticated caller. For request schemas,
-including the write-only credential routes, see the [OpenAPI specification](../openapi.json).
+voices, custom-selection flags, and unavailability reasons. A ready cloud
+provider has a credential. The provider checks model access when used. Use
+`GET /v1/settings/voice` to read the caller's non-secret preferences and `PUT`
+on the same path to update them. `POST /v1/voice/tts` streams audio for an
+authenticated caller. For request schemas, including the write-only credential
+routes, see the [OpenAPI specification](../openapi.json).
 
 ### Transport and normalized events
 

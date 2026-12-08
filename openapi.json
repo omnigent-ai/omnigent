@@ -17841,11 +17841,7 @@
           },
           "tts_provider": {
             "default": "browser",
-            "enum": [
-              "browser",
-              "openai",
-              "elevenlabs"
-            ],
+            "maxLength": 64,
             "title": "Tts Provider",
             "type": "string"
           },
@@ -17874,6 +17870,7 @@
         "type": "object"
       },
       "VoiceTTSRequestBody": {
+        "additionalProperties": false,
         "description": "Request payload for `POST /v1/voice/tts`.",
         "properties": {
           "model": {

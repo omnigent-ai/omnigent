@@ -181,8 +181,9 @@ def test_confirmed_delete_attempts_both_backends(
 
     monkeypatch.setattr(keyring, "delete_password", remove)
     if locked:
-        with pytest.raises(OmnigentError):
+        with pytest.raises(OmnigentError) as raised:
             secrets.delete_secret(name, require_keyring_confirmation=True)
+        assert raised.value.code == ErrorCode.STORAGE_UNAVAILABLE
     else:
         secrets.delete_secret(name, require_keyring_confirmation=True)
         assert name not in keychain
@@ -258,7 +259,34 @@ def test_locked_keyring_cannot_shadow_a_successful_voice_rotation(
         raise keyring.errors.KeyringLocked()
 
     monkeypatch.setattr(keyring, "set_password", locked)
-    with pytest.raises(OmnigentError):
+    with pytest.raises(OmnigentError) as raised:
         store_voice_credential("openai", "replacement")
+    assert raised.value.code == ErrorCode.STORAGE_UNAVAILABLE
     monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
     assert secrets.load_secret("voice_openai_api_key") is None
+
+
+def test_write_private_file_closes_descriptor_and_cleans_up_if_fdopen_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    from omnigent.util.private_file import write_private_file
+
+    closed_fds: list[int] = []
+    real_close = os.close
+
+    def tracking_close(fd: int) -> None:
+        closed_fds.append(fd)
+        real_close(fd)
+
+    def failing_fdopen(fd: int, *args: object, **kwargs: object) -> object:
+        raise OSError("simulated fdopen failure")
+
+    monkeypatch.setattr(os, "close", tracking_close)
+    monkeypatch.setattr(os, "fdopen", failing_fdopen)
+
+    target = tmp_path / "secrets.json"
+    with pytest.raises(OSError, match="simulated fdopen failure"):
+        write_private_file(target, b"{}")
+
+    assert len(closed_fds) == 1
+    assert list(tmp_path.iterdir()) == []

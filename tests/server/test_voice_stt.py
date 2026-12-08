@@ -26,7 +26,6 @@ from urllib.parse import parse_qs, urlsplit
 import pytest
 
 from omnigent.server import voice
-from omnigent.server.dictation import get_cloud_engine
 from omnigent.server.voice import (
     ALLOW_CLOUD_ENV,
     ELEVENLABS_API_KEY_ENV,
@@ -45,6 +44,7 @@ from omnigent.server.voice_stt import (
     STTStreamOptions,
     VoiceProviderError,
     default_ws_connect,
+    get_cloud_engine,
 )
 
 
@@ -913,3 +913,212 @@ async def test_stt_adapter_resilience_future_models_pinning_and_tolerant_events(
             STTStreamOptions(model="gpt-transcribe-2099")
         )
     assert pinned_err.value.code == "model_unavailable"
+
+
+@pytest.mark.parametrize("provider", [PROVIDER_OPENAI, PROVIDER_ELEVENLABS])
+@pytest.mark.parametrize("failure_mode", ["recv_timeout", "send_timeout"])
+async def test_stt_handshake_timeouts_raise_voice_provider_error(
+    monkeypatch: pytest.MonkeyPatch, provider: str, failure_mode: str
+) -> None:
+    """STT handshake recv/send timeouts convert to VoiceProviderError and close WS."""
+    monkeypatch.setenv(OPENAI_API_KEY_ENV, "test-openai-key")
+    monkeypatch.setenv(ELEVENLABS_API_KEY_ENV, "test-el-key")
+
+    class _HangingWs(_ScriptedFakeWs):
+        async def send(self, data: str) -> None:
+            if failure_mode == "send_timeout":
+                await asyncio.sleep(5.0)
+            await super().send(data)
+
+    ws = _HangingWs()
+    if provider == PROVIDER_ELEVENLABS and failure_mode == "send_timeout":
+        ws.push({"message_type": "session_started", "config": {"enable_logging": False}})
+
+    async def connect(*args: object) -> _HangingWs:
+        return ws
+
+    cfg = load_voice_config()
+    assert cfg.openai is not None and cfg.elevenlabs is not None
+    if provider == PROVIDER_OPENAI:
+        stream = OpenAIRealtimeSTTEngine(cfg.openai, ws_connector=connect).create_async_stream()
+    else:
+        stream = ElevenLabsScribeSTTEngine(
+            cfg.elevenlabs, ws_connector=connect
+        ).create_async_stream(STTStreamOptions(enable_logging=False, keyterms=("Omnigent",)))
+    stream._connect_timeout_s = 0.05
+
+    with pytest.raises(VoiceProviderError) as exc:
+        await stream.start()
+    assert exc.value.code == "timeout"
+    assert ws.closed
+
+
+async def test_elevenlabs_handshake_connection_closed_converts_to_voice_provider_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """ElevenLabs handshake ConnectionClosed maps to VoiceProviderError instead of escaping raw."""
+    from websockets.exceptions import ConnectionClosedError
+    from websockets.frames import Close
+
+    monkeypatch.setenv(ELEVENLABS_API_KEY_ENV, "test-el-key")
+    ws = _ScriptedFakeWs()
+    ws.push_error(ConnectionClosedError(Close(3000, "unauthorized"), None))
+
+    async def connect(*args: object) -> _ScriptedFakeWs:
+        return ws
+
+    cfg = load_voice_config().elevenlabs
+    assert cfg is not None
+    stream = ElevenLabsScribeSTTEngine(cfg, ws_connector=connect).create_async_stream()
+    with pytest.raises(VoiceProviderError) as exc:
+        await stream.start()
+    assert exc.value.code == "auth_failed"
+    assert ws.closed
+
+
+async def test_openai_stt_empty_and_duplicate_previous_item_id_and_bounded_state(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Empty/duplicate previous_item_id never stalls; deltas and VAD state stay bounded."""
+    from omnigent.server.voice_stt import MAX_DEDUP_SEGMENTS, MAX_ITEM_DELTA_CHARS
+
+    monkeypatch.setenv(OPENAI_API_KEY_ENV, "test-openai-key")
+    ws = _ScriptedFakeWs(
+        on_send=lambda sock, msg: (
+            sock.push({"type": "session.updated"}) if msg.get("type") == "session.update" else None
+        )
+    )
+
+    async def connect(*args: object) -> _ScriptedFakeWs:
+        return ws
+
+    cfg = load_voice_config().openai
+    assert cfg is not None
+    stream = OpenAIRealtimeSTTEngine(cfg, ws_connector=connect).create_async_stream(
+        STTStreamOptions(model="gpt-4o-transcribe")
+    )
+    await stream.start()
+
+    # Empty string previous_item_id normalizes to None; duplicate previous_item_id chains cleanly.
+    ws.push({"type": "input_audio_buffer.committed", "item_id": "a", "previous_item_id": ""})
+    ws.push({"type": "input_audio_buffer.committed", "item_id": "b", "previous_item_id": ""})
+    ws.push(
+        {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "b",
+            "transcript": "Second.",
+        }
+    )
+    ws.push(
+        {
+            "type": "conversation.item.input_audio_transcription.completed",
+            "item_id": "a",
+            "transcript": "First.",
+        }
+    )
+    events = stream.events()
+    first = await asyncio.wait_for(anext(events), timeout=2.0)
+    second = await asyncio.wait_for(anext(events), timeout=2.0)
+    assert [(first.kind, first.text), (second.kind, second.text)] == [
+        ("final", "First."),
+        ("final", "Second."),
+    ]
+
+    # Per-item delta chars and key count stay bounded.
+    stream._handle_vendor_event(
+        {
+            "type": "conversation.item.input_audio_transcription.delta",
+            "item_id": "huge",
+            "delta": "x" * (MAX_ITEM_DELTA_CHARS + 500),
+        }
+    )
+    assert stream._item_delta_chars["huge"] == MAX_ITEM_DELTA_CHARS
+    for idx in range(MAX_DEDUP_SEGMENTS + 10):
+        stream._handle_vendor_event(
+            {
+                "type": "conversation.item.input_audio_transcription.delta",
+                "item_id": f"item-{idx}",
+                "delta": "a",
+            }
+        )
+    assert len(stream._item_deltas) <= MAX_DEDUP_SEGMENTS
+
+    # _vad_items overflow emits transcript_overflow error.
+    for idx in range(MAX_DEDUP_SEGMENTS + 2):
+        stream._handle_vendor_event(
+            {"type": "input_audio_buffer.speech_stopped", "item_id": f"vad-{idx}"}
+        )
+    assert stream._error is not None and stream._error.code == "transcript_overflow"
+    await stream.close()
+
+
+async def test_openai_dated_live_transcribe_snapshot_uses_manual_mode_and_wire_schema(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Dated snapshots like gpt-live-transcribe-2026-06 match prefix capability checks."""
+    monkeypatch.setenv(OPENAI_API_KEY_ENV, "test-openai-key")
+    cfg = load_voice_config().openai
+    assert cfg is not None
+
+    with pytest.raises(VoiceProviderError, match="manual commits"):
+        OpenAIRealtimeSTTEngine(cfg).create_async_stream(
+            STTStreamOptions(model="gpt-live-transcribe-2026-06", turn_detection="server_vad")
+        )
+
+    ws = _ScriptedFakeWs(
+        on_send=lambda sock, msg: (
+            sock.push({"type": "session.updated"}) if msg.get("type") == "session.update" else None
+        )
+    )
+
+    async def connect(*args: object) -> _ScriptedFakeWs:
+        return ws
+
+    stream = OpenAIRealtimeSTTEngine(cfg, ws_connector=connect).create_async_stream(
+        STTStreamOptions(
+            model="gpt-live-transcribe-2026-06", language="en", keyterms=("Omnigent",)
+        )
+    )
+    await stream.start()
+    await stream.close()
+    audio_in = ws.sent[0]["session"]["audio"]["input"]
+    assert audio_in["turn_detection"] is None
+    assert audio_in["transcription"] == {
+        "model": "gpt-live-transcribe-2026-06",
+        "languages": ["en"],
+        "keywords": ["Omnigent"],
+    }
+
+
+def test_invalid_voice_model_ids_are_dropped_with_warnings(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """normalize_voice_settings and load_voice_config reject path-traversal model IDs and warn."""
+    normalized = voice.normalize_voice_settings(
+        {"stt_model": "../bad", "tts_model": "bad..model", "tts_voice": "bad/voice"}
+    )
+    assert normalized["stt_model"] is None
+    assert normalized["tts_model"] is None
+    assert normalized["tts_voice"] is None
+
+    caplog.set_level(logging.WARNING, logger="omnigent.server.voice")
+    cfg = load_voice_config(
+        {
+            "voice": {
+                "default_profile": "missing",
+                "providers": {
+                    "openai": {"stt_models": ["../bad", "gpt-4o-transcribe"]},
+                },
+                "profiles": {
+                    "bad_profile": {"transcription": {"provider": "openai", "model": "../evil"}},
+                },
+            }
+        }
+    )
+    assert cfg.openai is not None
+    assert cfg.openai.stt_models == ("gpt-4o-transcribe",)
+    assert "bad_profile" not in cfg.profiles
+    assert cfg.default_profile == "local"
+    assert any("ignoring invalid voice model id" in rec.message for rec in caplog.records)
+    assert any("ignoring invalid voice profile" in rec.message for rec in caplog.records)
+    assert any("ignoring unknown voice.default_profile" in rec.message for rec in caplog.records)

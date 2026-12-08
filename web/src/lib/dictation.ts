@@ -263,16 +263,18 @@ export class DictationSession {
 
     let ws: WebSocket | null = null;
     let audioContext: AudioContext | null = null;
+    let markClosed: (() => void) | null = null;
     try {
       if (signal?.aborted) throw new DOMException("Dictation cancelled", "AbortError");
       ws = new WebSocket(socketUrl);
       ws.binaryType = "arraybuffer";
-      await waitForReady(ws);
+      await waitForReady(ws, signal);
+      if (signal?.aborted) throw new DOMException("Dictation cancelled", "AbortError");
       // Detect a close during the async audio-graph setup below: the
       // handler-swap in the constructor would otherwise never see it and
       // start() would resolve a dead session that silently drops audio.
       let closedDuringSetup = false;
-      const markClosed = () => {
+      markClosed = () => {
         closedDuringSetup = true;
       };
       ws.addEventListener("close", markClosed);
@@ -286,6 +288,7 @@ export class DictationSession {
         audioContext = new AudioContext();
       }
       await audioContext.audioWorklet.addModule(workletUrl());
+      if (signal?.aborted) throw new DOMException("Dictation cancelled", "AbortError");
       const source = audioContext.createMediaStreamSource(mediaStream);
       const node = new AudioWorkletNode(audioContext, "omnigent-pcm16-downsampler");
       // The worklet only renders while it reaches the destination; route
@@ -297,11 +300,14 @@ export class DictationSession {
       mute.connect(audioContext.destination);
 
       ws.removeEventListener("close", markClosed);
+      markClosed = null;
+      if (signal?.aborted) throw new DOMException("Dictation cancelled", "AbortError");
       if (closedDuringSetup || ws.readyState !== WebSocket.OPEN) {
         throw new Error("dictation connection closed during setup");
       }
       return new DictationSession(events, ws, mediaStream, audioContext, node);
     } catch (error) {
+      if (ws && markClosed) ws.removeEventListener("close", markClosed);
       for (const track of mediaStream.getTracks()) track.stop();
       if (audioContext && audioContext.state !== "closed") void audioContext.close();
       ws?.close();
@@ -394,30 +400,46 @@ export class DictationSession {
  * close (typed {@link DictationBusyError} for the 1013 at-capacity close),
  * or timeout.
  */
-function waitForReady(ws: WebSocket): Promise<void> {
+function waitForReady(ws: WebSocket, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException("Dictation cancelled", "AbortError"));
+  }
   return new Promise((resolve, reject) => {
+    const cleanup = () => {
+      clearTimeout(timer);
+      ws.onmessage = null;
+      ws.onerror = null;
+      ws.onclose = null;
+      signal?.removeEventListener("abort", onAbort);
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException("Dictation cancelled", "AbortError"));
+    };
     const timer = setTimeout(() => {
+      cleanup();
       reject(new Error("dictation server did not become ready"));
     }, READY_TIMEOUT_MS);
+    signal?.addEventListener("abort", onAbort, { once: true });
     ws.onmessage = (msg) => {
       if (typeof msg.data !== "string") return;
       const event = parseDictationEvent(msg.data);
       if (event?.type === "ready") {
-        clearTimeout(timer);
+        cleanup();
         resolve();
       } else if (event?.type === "error") {
         // The engine failed to initialize; surface its message rather
         // than the generic close that follows.
-        clearTimeout(timer);
+        cleanup();
         reject(new DictationProviderError(event.message));
       }
     };
     ws.onerror = () => {
-      clearTimeout(timer);
+      cleanup();
       reject(new Error("dictation connection failed"));
     };
     ws.onclose = (event) => {
-      clearTimeout(timer);
+      cleanup();
       reject(
         event.code === WS_CLOSE_TRY_AGAIN_LATER
           ? new DictationBusyError("dictation is at capacity")

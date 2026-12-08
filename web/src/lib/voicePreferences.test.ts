@@ -5,13 +5,19 @@ import * as identity from "./identity";
 import * as host from "./host";
 import {
   DEFAULT_VOICE_PREFERENCES,
+  buildDictationStartOptions,
+  confirmedVoiceSettings,
+  fetchVoiceCapabilities,
+  fetchVoiceSettings,
+  getVoiceConfigStatus,
+  isCloudVoiceProvider,
+  normalizeVoicePreferences,
+  parseServerPreferences,
+  readVoicePreferences,
   resetVoicePreferencesCache,
   resolveEffectiveStt,
   resolveEffectiveTts,
   sanitizeTextForSpeech,
-  fetchVoiceSettings,
-  normalizeVoicePreferences,
-  readVoicePreferences,
   saveVoiceSettings,
 } from "./voicePreferences";
 
@@ -549,5 +555,163 @@ describe("upstream resilience for custom models, voices, and advertised speed bo
     expect(tts.model).toBe("gpt-tts-2099");
     expect(tts.voice).toBe("juniper");
     expect(tts.speed).toBe(1.75);
+  });
+
+  it("accepts open provider IDs from newer servers and derives cloud status from descriptor.external_data", () => {
+    const parsed = parseServerPreferences({
+      ...DEFAULT_VOICE_PREFERENCES,
+      stt_profile: "custom",
+      tts_profile: "custom",
+      stt_provider: "deepgram",
+      tts_provider: "cartesia",
+      cloud_opt_in: true,
+    });
+    expect(parsed.stt_provider).toBe("deepgram");
+    expect(parsed.tts_provider).toBe("cartesia");
+
+    expect(() =>
+      parseServerPreferences({ ...DEFAULT_VOICE_PREFERENCES, stt_provider: "" }),
+    ).toThrow("invalid voice settings");
+    expect(() =>
+      parseServerPreferences({ ...DEFAULT_VOICE_PREFERENCES, tts_provider: "../evil" }),
+    ).toThrow("invalid voice settings");
+
+    expect(isCloudVoiceProvider("deepgram", { external_data: true })).toBe(true);
+    expect(isCloudVoiceProvider("local-whisper", { external_data: false })).toBe(false);
+    expect(isCloudVoiceProvider("browser", { external_data: true })).toBe(false);
+    expect(isCloudVoiceProvider("openai")).toBe(true);
+    expect(isCloudVoiceProvider("sherpa")).toBe(false);
+  });
+
+  it("pins provider alongside named profiles in buildDictationStartOptions", () => {
+    expect(
+      buildDictationStartOptions(
+        { stt_profile: "corporate" },
+        { provider: "openai", model: "gpt-live-transcribe", language: "en" },
+      ),
+    ).toEqual({
+      profile: "corporate",
+      provider: "openai",
+      model: "gpt-live-transcribe",
+      language: "en",
+    });
+    expect(
+      buildDictationStartOptions(
+        { stt_profile: "auto-named" },
+        { provider: "auto", model: null, language: null },
+      ),
+    ).toEqual({ profile: "auto-named", provider: "auto" });
+    expect(
+      buildDictationStartOptions(
+        { stt_profile: "local" },
+        { provider: "auto", model: null, language: null },
+      ),
+    ).toBeUndefined();
+  });
+});
+
+describe("voicePreferences F4 save resilience and F5 older-server / retry semantics", () => {
+  it("preserves cloud_opt_in when a non-opt-in save fails", async () => {
+    const optedIn = { ...DEFAULT_VOICE_PREFERENCES, cloud_opt_in: true, tts_speed: 1.0 };
+    vi.spyOn(identity, "authenticatedFetch")
+      .mockResolvedValueOnce(Response.json(optedIn))
+      .mockResolvedValueOnce(
+        Response.json({ error: { message: "Transient error" } }, { status: 503 }),
+      );
+    await fetchVoiceSettings();
+    expect(readVoicePreferences().cloud_opt_in).toBe(true);
+
+    await expect(saveVoiceSettings({ tts_speed: 1.25 })).rejects.toThrow("Transient error");
+    expect(readVoicePreferences().cloud_opt_in).toBe(true);
+    expect(readVoicePreferences().tts_speed).toBe(1.0);
+  });
+
+  it("fails closed only while an explicit cloud_opt_in=false save is in flight", async () => {
+    const optedIn = { ...DEFAULT_VOICE_PREFERENCES, cloud_opt_in: true };
+    let finishOptOut!: (res: Response) => void;
+    vi.spyOn(identity, "authenticatedFetch")
+      .mockResolvedValueOnce(Response.json(optedIn))
+      .mockResolvedValueOnce(Response.json(SAMPLE_CAPS))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishOptOut = resolve;
+          }),
+      );
+    await Promise.all([fetchVoiceSettings(), fetchVoiceCapabilities()]);
+    expect(confirmedVoiceSettings()?.preferences.cloud_opt_in).toBe(true);
+
+    const optOutPromise = saveVoiceSettings({ cloud_opt_in: false });
+    expect(readVoicePreferences().cloud_opt_in).toBe(false);
+    expect(confirmedVoiceSettings()?.preferences.cloud_opt_in).toBe(false);
+
+    await vi.waitFor(() => expect(finishOptOut).toBeTypeOf("function"));
+    finishOptOut(Response.json({ ...optedIn, cloud_opt_in: false }));
+    await optOutPromise;
+    expect(readVoicePreferences().cloud_opt_in).toBe(false);
+  });
+
+  it("applies every succeeded FIFO save even if a later queued save fails", async () => {
+    const initial = { ...DEFAULT_VOICE_PREFERENCES, cloud_opt_in: true, tts_speed: 1.0 };
+    const afterFirst = { ...initial, tts_speed: 1.25 };
+    let finishFirst!: (res: Response) => void;
+    vi.spyOn(identity, "authenticatedFetch")
+      .mockResolvedValueOnce(Response.json(initial))
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            finishFirst = resolve;
+          }),
+      )
+      .mockResolvedValueOnce(
+        Response.json({ error: { message: "Second save failed" } }, { status: 503 }),
+      );
+
+    await fetchVoiceSettings();
+    const first = saveVoiceSettings({ tts_speed: 1.25 });
+    const second = saveVoiceSettings({ stt_keyterms: ["Omnigent"] });
+
+    await vi.waitFor(() => expect(finishFirst).toBeTypeOf("function"));
+    finishFirst(Response.json(afterFirst));
+    await first;
+    await expect(second).rejects.toThrow("Second save failed");
+
+    expect(readVoicePreferences().tts_speed).toBe(1.25);
+    expect(readVoicePreferences().cloud_opt_in).toBe(true);
+    expect(readVoicePreferences().stt_keyterms).toEqual([]);
+  });
+
+  it("reports unsupported on older 404 servers and allows local browser defaults", async () => {
+    vi.spyOn(identity, "authenticatedFetch").mockResolvedValue(
+      new Response("Not Found", { status: 404 }),
+    );
+    await Promise.all([fetchVoiceSettings(), fetchVoiceCapabilities()]);
+    expect(getVoiceConfigStatus()).toBe("unsupported");
+    expect(confirmedVoiceSettings()).toEqual({
+      preferences: DEFAULT_VOICE_PREFERENCES,
+      capabilities: null,
+    });
+  });
+
+  it("reports error on transient 5xx failures and recovers cleanly on retry", async () => {
+    const spy = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockResolvedValueOnce(new Response("Unavailable", { status: 503 }))
+      .mockResolvedValueOnce(new Response("Unavailable", { status: 503 }));
+
+    await Promise.all([fetchVoiceSettings(), fetchVoiceCapabilities()]);
+    expect(getVoiceConfigStatus()).toBe("error");
+    expect(confirmedVoiceSettings()).toBeNull();
+
+    spy
+      .mockResolvedValueOnce(Response.json(DEFAULT_VOICE_PREFERENCES))
+      .mockResolvedValueOnce(Response.json(SAMPLE_CAPS));
+    await Promise.all([fetchVoiceSettings(), fetchVoiceCapabilities()]);
+    expect(getVoiceConfigStatus()).toBe("ready");
+    expect(confirmedVoiceSettings()?.capabilities).toMatchObject({
+      enabled: true,
+      allow_cloud: true,
+      default_profile: "local",
+    });
   });
 });
