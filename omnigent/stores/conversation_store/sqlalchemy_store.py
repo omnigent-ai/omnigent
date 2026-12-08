@@ -1994,7 +1994,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                     hits.update(
                         child_id
                         for child_id, key, value in session.execute(probe).all()
-                        if value in wanted[key]
+                        # A case-insensitive collation also returns keys that differ only in case.
+                        if value in wanted.get(key, ())
                     )
             matches.extend(
                 (row.created_at, row.tiebreaker, child_id)

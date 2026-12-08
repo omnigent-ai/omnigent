@@ -10981,18 +10981,26 @@ def test_find_child_conversations_by_labels_matches_paging_the_listing(
     assert all(not child.archived for child in duplicates)
 
 
+def _record_hydration(
+    store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> list[list[str]]:
+    """Record the ids each ``get_conversations`` call hydrates."""
+    hydrated: list[list[str]] = []
+    get_conversations = store.get_conversations
+
+    def record(conversation_ids: list[str], **kwargs: Any) -> dict[str, Conversation]:
+        hydrated.append(list(conversation_ids))
+        return get_conversations(conversation_ids, **kwargs)
+
+    monkeypatch.setattr(store, "get_conversations", record)
+    return hydrated
+
+
 def test_find_child_conversations_by_labels_loads_only_the_matches(
     conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     parent, _ = _seed_labelled_children(conversation_store, monkeypatch)
-    hydrated: list[list[str]] = []
-    get_conversations = conversation_store.get_conversations
-
-    def record_hydration(conversation_ids: list[str], **kwargs: Any) -> dict[str, Conversation]:
-        hydrated.append(list(conversation_ids))
-        return get_conversations(conversation_ids, **kwargs)
-
-    monkeypatch.setattr(conversation_store, "get_conversations", record_hydration)
+    hydrated = _record_hydration(conversation_store, monkeypatch)
     monkeypatch.setattr(
         conversation_store, "list_conversations", MagicMock(side_effect=AssertionError("listed"))
     )
@@ -11013,19 +11021,35 @@ def test_find_child_conversations_by_labels_hydrates_matches_in_batches(
     expected = ConversationStore.find_child_conversations_by_labels(
         conversation_store, parent.id, labels
     )
-    hydrated: list[list[str]] = []
-    get_conversations = conversation_store.get_conversations
-
-    def record_hydration(conversation_ids: list[str], **kwargs: Any) -> dict[str, Conversation]:
-        hydrated.append(list(conversation_ids))
-        return get_conversations(conversation_ids, **kwargs)
-
-    monkeypatch.setattr(conversation_store, "get_conversations", record_hydration)
+    hydrated = _record_hydration(conversation_store, monkeypatch)
     assert conversation_store.find_child_conversations_by_labels(parent.id, labels) == expected
     assert len(expected) > 100
     assert [len(batch) for batch in hydrated] == [100] * (len(expected) // 100) + [
         len(expected) % 100
     ]
+
+
+def test_find_child_conversations_by_labels_ignores_keys_that_differ_in_case(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A key that only a case-insensitive collation equates is a non-match, as in the listing."""
+    from omnigent.stores.conversation_store import ConversationStore
+
+    parent = conversation_store.create_conversation()
+    upper = conversation_store.create_conversation(
+        parent_conversation_id=parent.id, title="worker:upper"
+    )
+    conversation_store.set_labels(upper.id, {"NATIVE.TASK": "task-1"})
+    exact = conversation_store.create_conversation(
+        parent_conversation_id=parent.id, title="worker:exact"
+    )
+    conversation_store.set_labels(exact.id, {"native.task": "task-1"})
+    labels = {"native.task": ["task-1"]}
+    found = conversation_store.find_child_conversations_by_labels(parent.id, labels)
+    assert [child.id for child in found] == [exact.id]
+    assert found == ConversationStore.find_child_conversations_by_labels(
+        conversation_store, parent.id, labels
+    )
 
 
 def test_child_label_lookup_runs_each_page_in_its_own_transaction(
