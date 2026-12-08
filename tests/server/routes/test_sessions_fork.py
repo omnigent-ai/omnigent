@@ -15,6 +15,7 @@ import httpx
 import pytest
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from sqlalchemy.exc import OperationalError
 from starlette.testclient import TestClient
 
 from omnigent.db.utils import builtin_agent_id
@@ -3034,7 +3035,21 @@ async def test_cross_user_fork_without_an_artifact_store_fails_before_forking() 
 
 
 @pytest.mark.asyncio
-async def test_failed_cross_user_fork_removes_its_copied_bundle() -> None:
+@pytest.mark.parametrize(
+    ("failure", "message"),
+    [
+        (RuntimeError("database unavailable"), None),
+        (
+            OperationalError("INSERT", {}, Exception(2013, "Lost connection to MySQL server")),
+            "Couldn't copy this session's history. Try again, or start a new session"
+            " and ask the agent to load context from this one.",
+        ),
+    ],
+    ids=["unexpected", "database-dropped-copy"],
+)
+async def test_failed_cross_user_fork_removes_its_copied_bundle(
+    failure: Exception, message: str | None
+) -> None:
     """The copy's blob is written just before the fork; a failed fork deletes it."""
     original = "30f9aa4d441e344d3eb273f8cc13e4a5/e70dc208"
     artifacts = _ArtifactStore({original: b"bundle-bytes"})
@@ -3049,7 +3064,7 @@ async def test_failed_cross_user_fork_removes_its_copied_bundle() -> None:
     client, conv_store = _cross_user_fork(artifact_store=artifacts)
 
     def failing_fork(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("database unavailable")
+        raise failure
 
     conv_store.fork_conversation = failing_fork  # type: ignore[method-assign]
     resp = client.post(
@@ -3059,6 +3074,8 @@ async def test_failed_cross_user_fork_removes_its_copied_bundle() -> None:
     )
 
     assert resp.status_code == 500, resp.text
+    if message is not None:
+        assert resp.json()["error"] == {"code": "internal_error", "message": message}
     assert len(written) == 1 and not written[0].startswith("30f9aa4d"), written
     assert set(artifacts.blobs) == {original}, "the unused copy must be deleted"
 

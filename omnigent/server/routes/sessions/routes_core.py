@@ -28,6 +28,7 @@ from fastapi import (
 )
 from fastapi.responses import Response
 from pydantic import ValidationError
+from sqlalchemy.exc import OperationalError
 from starlette.datastructures import UploadFile as StarletteUploadFile
 from starlette.requests import HTTPConnection
 
@@ -6456,6 +6457,13 @@ def register_core_routes(
             raise OmnigentError(
                 str(exc),
                 code=ErrorCode.INVALID_INPUT,
+            ) from exc
+        except OperationalError as exc:
+            await drop_unused_copy()
+            raise OmnigentError(
+                "Couldn't copy this session's history. Try again, or start a new session"
+                " and ask the agent to load context from this one.",
+                code=ErrorCode.INTERNAL_ERROR,
             ) from exc
         except Exception:
             await drop_unused_copy()

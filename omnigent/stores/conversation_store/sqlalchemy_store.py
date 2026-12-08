@@ -74,6 +74,7 @@ from omnigent.db.utils import (
     SchemaPolicy,
     _supports_fts5,
     build_search_snippet,
+    delete_fts_by_conversation,
     delete_fts_by_conversation_ids,
     ensure_fts_table,
     extract_search_text,
@@ -198,6 +199,10 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _FAMILY_READ_BATCH_SIZE = 10
+# A fork writes its copied items in transactions of at most this many rows and
+# roughly this many payload characters, so a long session never needs one huge write.
+_FORK_ITEM_COPY_BATCH = 200
+_FORK_ITEM_COPY_BATCH_CHARS = 1_000_000
 _RECOVERY_LABEL_KEYS = tuple(
     RECOVERY_LABEL_PREFIX + field.name for field in fields(SessionRecovery)
 )
@@ -918,6 +923,28 @@ def _fetch_search_snippets(
         if snippet is not None:
             out[conv_id] = snippet
     return out
+
+
+def _fork_item_batches(rows: list[dict[str, Any]]) -> Iterator[slice]:
+    """
+    Split a fork's copied item rows into bounded write transactions.
+
+    :param rows: Prepared ``conversation_items`` values in copy order.
+    :returns: Consecutive slices within the fork copy bounds; a row larger than
+        the character bound gets a slice of its own.
+    """
+    start = 0
+    size = 0
+    for index, row in enumerate(rows):
+        row_size = len(row["data"]) + len(row["search_text"] or "")
+        if index > start and (
+            index - start == _FORK_ITEM_COPY_BATCH or size + row_size > _FORK_ITEM_COPY_BATCH_CHARS
+        ):
+            yield slice(start, index)
+            start, size = index, 0
+        size += row_size
+    if start < len(rows):
+        yield slice(start, len(rows))
 
 
 def _to_item(row: SqlConversationItem, data_json: str) -> ConversationItem:
@@ -6976,7 +7003,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         ``terminal_launch_args``, and (unless overridden)
         ``agent_id``, copies each item with a fresh ID and position
         while preserving its original timestamp, and inserts FTS records
-        for each copied item. Identity-bound
+        for each copied item. Items are written in bounded transactions
+        before the conversation row, so a partial copy is never reachable
+        and a failed one is removed. Identity-bound
         columns (``external_session_id``, ``workspace``,
         ``git_branch``) are deliberately NOT copied — a fork is a
         fresh session that re-binds those on its own launch. Source
@@ -7719,16 +7748,19 @@ class SqlAlchemyConversationStore(ConversationStore):
                 raise LookupError(f"conversation not found: {source_conversation_id!r}")
             new_conv = SqlConversation(**new_conv_values)
             session.add(new_conv)
-            for item_values in prepared_item_rows:
-                session.add(SqlConversationItem(**item_values))
-            insert_fts_bulk(session, fts_rows)
             if fork_labels:
                 _upsert_labels(session, new_conv_id, fork_labels, now)
             return new_conv
 
-        # Journal rows are invisible until the conversation is published. A failed
-        # batch must not expose a fork with only part of its plan history.
+        def stage_items(session: Session, batch: slice) -> None:
+            for item_values in prepared_item_rows[batch]:
+                session.add(SqlConversationItem(**item_values))
+            insert_fts_bulk(session, fts_rows[batch])
+
+        # Journal rows and items are invisible until the conversation is published.
+        # A failed batch must not expose a fork with only part of its history.
         reserve_fork_journal(self._session_immediate, new_conv_id)
+        staged_item_count = 0
         try:
             if copy_journal:
                 copy_journal_for_fork(
@@ -7737,12 +7769,24 @@ class SqlAlchemyConversationStore(ConversationStore):
                     new_conv_id,
                     through_entry_ids=journal_through,
                 )
+            for batch in _fork_item_batches(prepared_item_rows):
+                staged_item_count = batch.stop
+                run_write_transaction(
+                    self._conv_session_immediate,
+                    "copy_fork_items_batch",
+                    lambda session, batch=batch: stage_items(session, batch),
+                )
             new_conv = run_write_transaction(
                 self._conv_session_immediate,
                 "insert_fork_conversation",
                 insert_ap,
             )
         except BaseException:
+            # Release the journal reservation last, so a retry of this id cannot
+            # stage over items that are still being removed.
+            self._discard_fork_items(
+                new_conv_id, [row["id"] for row in prepared_item_rows[:staged_item_count]]
+            )
             discard_fork_journal(self._session_immediate, new_conv_id)
             raise
 
@@ -7807,6 +7851,32 @@ class SqlAlchemyConversationStore(ConversationStore):
         )
 
         return _to_conversation(new_conv, fork_meta, fork_labels)
+
+    def _discard_fork_items(self, fork_id: str, item_ids: list[str]) -> None:
+        """
+        Remove an unpublished fork's staged items in bounded transactions.
+
+        :param fork_id: The fork whose conversation row was never written.
+        :param item_ids: Ids of the items whose copy transaction was attempted.
+        """
+        for batch in batched(item_ids, _FORK_ITEM_COPY_BATCH):
+            run_write_transaction(
+                self._conv_session_immediate,
+                "discard_fork_items_batch",
+                lambda session, batch=batch: session.execute(
+                    delete(SqlConversationItem).where(
+                        SqlConversationItem.workspace_id == current_workspace_id(),
+                        SqlConversationItem.conversation_id == fork_id,
+                        SqlConversationItem.id.in_(batch),
+                    )
+                ),
+            )
+        if item_ids:
+            run_write_transaction(
+                self._conv_session_immediate,
+                "discard_fork_item_search_rows",
+                lambda session: delete_fts_by_conversation(session, fork_id),
+            )
 
     def list_session_roots_for_agent(self, agent_id: str, limit: int) -> list[str]:
         """

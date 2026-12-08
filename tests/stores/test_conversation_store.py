@@ -16,7 +16,7 @@ from unittest.mock import MagicMock
 
 import pytest
 from sqlalchemy import event, text
-from sqlalchemy.exc import DBAPIError
+from sqlalchemy.exc import DBAPIError, OperationalError
 from sqlalchemy.orm import Session
 
 from omnigent.db.utils import get_or_create_engine
@@ -6079,6 +6079,125 @@ def test_fork_batches_item_inserts(
         assert conversation_store.list_items(fork.id).data == []
 
 
+def _lost_connection(statement: str, parameters: Any) -> OperationalError:
+    """The error MySQL drivers raise when the server drops a connection mid-query."""
+    return OperationalError(
+        statement, parameters, Exception(2013, "Lost connection to MySQL server during query")
+    )
+
+
+def test_fork_of_a_long_session_copies_its_items_in_bounded_transactions(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """A long fork succeeds when the database drops any transaction writing too many items."""
+    source = conversation_store.create_conversation()
+    source_items = conversation_store.append(
+        source.id,
+        [_user_message("x" * 20_000, response_id=f"resp_large_{index}") for index in range(40)]
+        + [_user_message(f"item {index}", response_id=f"resp_{index}") for index in range(300)],
+    )
+    written = {"rows": 0, "chars": 0}
+
+    def end_transaction(_conn) -> None:
+        written.update(rows=0, chars=0)
+
+    def drop_oversized_transaction(_conn, _cursor, statement, parameters, context, executemany):
+        if not (
+            context.isinsert and context.compiled.statement.table.name == "conversation_items"
+        ):
+            return
+        rows = parameters if executemany else [parameters]
+        written["rows"] += len(rows)
+        written["chars"] += sum(
+            len(value)
+            for row in rows
+            for value in (row.values() if isinstance(row, dict) else row)
+            if isinstance(value, str)
+        )
+        if written["rows"] > 250 or written["chars"] > 1_500_000:
+            raise _lost_connection(statement, parameters)
+
+    engine = conversation_store._conv_engine
+    listeners = [
+        ("before_cursor_execute", drop_oversized_transaction),
+        ("commit", end_transaction),
+        ("rollback", end_transaction),
+    ]
+    for name, listener in listeners:
+        event.listen(engine, name, listener)
+    try:
+        fork = conversation_store.fork_conversation(source.id)
+    finally:
+        for name, listener in listeners:
+            event.remove(engine, name, listener)
+
+    copied = conversation_store.list_items(fork.id, limit=1000).data
+    assert [item.data for item in copied] == [item.data for item in source_items]
+    assert [item.response_id for item in copied] == [item.response_id for item in source_items]
+
+
+@pytest.mark.parametrize("failed_write", ["copy_fork_items_batch", "insert_fork_conversation"])
+def test_a_failed_fork_copy_leaves_no_partial_fork(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+    failed_write: str,
+) -> None:
+    """Items staged before a failed batch or publish are removed, and the same id can retry."""
+    from sqlalchemy import func, select
+
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.db import current_query_name
+    from omnigent.db.db_models import SqlConversationItem, SqlSessionJournalHead
+
+    monkeypatch.setattr(store_mod, "_FORK_ITEM_COPY_BATCH", 2)
+    source = conversation_store.create_conversation()
+    source_items = conversation_store.append(
+        source.id,
+        [_user_message(f"item {index}", response_id=f"resp_{index}") for index in range(5)],
+    )
+    fork_id = uuid.uuid4().hex
+    item_writes = 0
+
+    def interrupt(_conn, _cursor, statement, parameters, context, _executemany):
+        nonlocal item_writes
+        if not (current_query_name() or "").endswith(failed_write) or not context.isinsert:
+            return
+        if context.compiled.statement.table.name == "conversation_items":
+            item_writes += 1
+        if failed_write == "insert_fork_conversation" or item_writes == 2:
+            raise _lost_connection(statement, parameters)
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", interrupt)
+    try:
+        with pytest.raises(OperationalError, match="Lost connection"):
+            conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", interrupt)
+
+    assert conversation_store.get_conversation(fork_id) is None
+    for engine, model in (
+        (conversation_store._conv_engine, SqlConversationItem),
+        (conversation_store._engine, SqlSessionJournalHead),
+    ):
+        with Session(engine) as session:
+            remaining = session.scalar(
+                select(func.count()).select_from(model).where(model.conversation_id == fork_id)
+            )
+        assert (model.__tablename__, remaining) == (model.__tablename__, 0)
+    if conversation_store._conv_engine.dialect.name == "sqlite":
+        with conversation_store._conv_engine.connect() as connection:
+            search_rows = connection.execute(
+                text("SELECT COUNT(*) FROM conversation_items_fts WHERE conversation_id = :id"),
+                {"id": fork_id},
+            ).scalar_one()
+        assert search_rows == 0
+
+    fork = conversation_store.fork_conversation(source.id, conversation_id=fork_id)
+    copied = conversation_store.list_items(fork.id).data
+    assert [item.data for item in copied] == [item.data for item in source_items]
+    assert conversation_store.list_items(source.id).data == source_items
+
+
 @pytest.mark.parametrize("up_to_response_id", [None, "resp_001", "resp_002"])
 def test_fork_conversation_preserves_item_timestamps(
     conversation_store: SqlAlchemyConversationStore,
@@ -8046,7 +8165,8 @@ def test_fork_retry_reuses_prepared_ids_and_encoded_payloads(
 
     fork = store.fork_conversation(source.id)
 
-    assert retrying_ap_maker.attempts == 2
+    # The item batch is replayed once, then the conversation row is published.
+    assert retrying_ap_maker.attempts == 3
     # Copied payloads reuse the source's stored encoding verbatim (only
     # compaction payloads re-encode, and this source has none), so a retry
     # replays SQL alone: zero decode/encode hook calls on either attempt.
