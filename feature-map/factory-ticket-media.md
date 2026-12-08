@@ -32,8 +32,11 @@ The ticket's activity shows it as an external link; each create still files a ne
 
 Open a Factory project as an Editor and choose New ticket from the header or an
 empty stage lane. Add a title, description
-and media, then Create ticket. On an existing ticket choose Edit description or
-use the comment composer. Viewers can read existing media but cannot upload.
+and media, then Create ticket. On an existing ticket, choose the title or its pencil
+in the ticket body to edit its title, or choose Edit description. The title in the
+compact top bar is read-only. The title pencil focuses the Title input; Escape
+cancels idle edits and returns focus to that title button. You can also use the
+comment composer. Viewers can read existing media but cannot upload or edit.
 Videos also open from the project's Files view using its existing file viewer.
 
 ### Completed-ticket final update
