@@ -13,6 +13,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 
 from omnigent.harnesses.diagnostics import sanitize_diagnostic_text
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 
 CERTIFICATE_FAILURE_CODE = "model_endpoint_certificate_rejected"
 CERTIFICATE_FAILURE_TITLE = "Codex can't reach its model endpoint"
@@ -56,7 +57,7 @@ _TRACING_TARGET = re.compile(
 )
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;]*m")
 # MCP-client targets: their TLS failures concern an MCP server, not the model endpoint.
-_NON_MODEL_TARGET_PREFIXES = ("codex_mcp", "codex_rmcp_client", "rmcp")
+_NON_MODEL_TARGET_PREFIXES = ("codex_mcp", "rmcp")
 
 
 @dataclass(frozen=True)
@@ -94,8 +95,14 @@ def detect_certificate_failure(text: str | None) -> CertificateFailure | None:
     if not text:
         return None
     target = _TRACING_TARGET.match(_ANSI_ESCAPE.sub("", text))
-    if target is not None and target.group("target").startswith(_NON_MODEL_TARGET_PREFIXES):
-        return None
+    if target is not None:
+        target_name = target.group("target")
+        if target_name.startswith(_NON_MODEL_TARGET_PREFIXES):
+            return None
+        if target_name.startswith("codex_rmcp_client") and resolve_feature_flags().enabled(
+            Feature.CORE_HARDENING
+        ):
+            return None
     expired = _CERTIFICATE_EXPIRED.search(text) is not None
     if not expired and _CERTIFICATE_REJECTED.search(text) is None:
         return None

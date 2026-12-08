@@ -84,9 +84,23 @@ _MODEL_EXPIRED_LINE = (
         "certificate verify failed: unable to get local issuer certificate",
     ],
 )
-def test_detect_certificate_failure_ignores_mcp_client_lines(line: str) -> None:
-    """An MCP server's certificate failure says nothing about the model endpoint."""
-    assert detect_certificate_failure(line) is None
+@pytest.mark.parametrize(
+    "flag", [None, "-core_hardening", "core_hardening"], ids=["default-off", "explicit-off", "on"]
+)
+def test_detect_certificate_failure_ignores_mcp_client_lines(
+    line: str, monkeypatch: pytest.MonkeyPatch, flag: str | None
+) -> None:
+    """The optional classifier excludes the newer MCP target only when enabled."""
+    if flag is None:
+        monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_FEATURES", flag)
+    failure = detect_certificate_failure(line)
+    if "codex_rmcp_client" in line and flag != "core_hardening":
+        assert failure is not None
+        assert failure.expired is False
+    else:
+        assert failure is None
 
 
 def test_detect_certificate_failure_keeps_model_client_tracing_lines() -> None:
