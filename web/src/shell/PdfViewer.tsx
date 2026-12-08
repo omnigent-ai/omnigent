@@ -138,6 +138,7 @@ function PdfCommentHighlights({
 /** Project previews supply their permission level without a session lookup. */
 export function PdfDocumentViewer({
   data,
+  conversationId,
   comments = EMPTY_COMMENTS,
   activeSelection = null,
   onSetActiveSelection,
@@ -145,6 +146,7 @@ export function PdfDocumentViewer({
   selectionActionContainer,
 }: Omit<PdfViewerProps, "conversationId" | "data"> & {
   data: FileContentResponse | Blob;
+  conversationId?: string;
   canComment: boolean;
   selectionActionContainer?: HTMLElement | null;
 }) {
