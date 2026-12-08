@@ -150,7 +150,9 @@ async def _drive_forwarder_through_a_stall(
     real_post = fwd._post_external_conversation_item
     stalled_once = {"done": False}
 
-    async def _post_with_one_stall(client: Any, *, session_id: str, item: Any) -> None:
+    async def _post_with_one_stall(
+        client: Any, *, session_id: str, item: Any, input_boundaries: Any = None
+    ) -> None:
         text = json.dumps(item.data)
         # First attempt at BRAVO: never return, so the iteration deadline
         # cancels this await -- exactly a slow/hung production POST. ALPHA has
@@ -158,7 +160,9 @@ async def _drive_forwarder_through_a_stall(
         if _MARKER_BRAVO in text and not stalled_once["done"]:
             stalled_once["done"] = True
             await asyncio.Event().wait()
-        await real_post(client, session_id=session_id, item=item)
+        await real_post(
+            client, session_id=session_id, item=item, input_boundaries=input_boundaries
+        )
 
     fwd._post_external_conversation_item = _post_with_one_stall
     # 2.0s is comfortably longer than the localhost preamble + ALPHA's post, so

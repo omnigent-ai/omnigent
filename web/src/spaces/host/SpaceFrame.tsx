@@ -11,9 +11,12 @@ import {
 import { SelectionPopupActions } from "@/components/chat/SelectionPopup";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { Alert, AlertDescription, AlertTitle } from "@/components/ui/alert";
+import { XIcon } from "lucide-react";
+
 import { Button } from "@/components/ui/button";
 import {
   Dialog,
+  DialogClose,
   DialogContent,
   DialogDescription,
   DialogFooter,
@@ -25,13 +28,14 @@ import { useAutomationsEnabled, type Conversation } from "@/hooks/useConversatio
 import { SidebarDataContext } from "@/hooks/useSidebarData";
 import { cn } from "@/lib/utils";
 import { withBasePath } from "@/lib/basePath";
-import { getOmnigentSpaceFrame } from "@/lib/host";
+import { getOmnigentSpaceFrame, getThemeRoots } from "@/lib/host";
+import { UI_FONT_SIZE_MOBILE_QUERY } from "@/lib/uiFontPreferences";
 import { collectInboxItems, type InboxItem } from "@/lib/inbox";
-import { conversationDisplayLabel } from "@/shell/sidebarNav";
 import { randomUUID } from "@/lib/randomUUID";
 import { useNavigate, useRebasePath } from "@/lib/routing";
 import {
   noteSpaceFrameConnected,
+  noteSpaceFrameTimedOut,
   requestSpaceCreateSessionMenu,
   type SpacePromptReview,
   spaceFillsScreen,
@@ -44,7 +48,7 @@ import type {
   SpacePendingInputShowRequest,
   SpaceSelection,
 } from "./spaceBridge";
-import { BridgeError, startSpaceBridge } from "./spaceBridge";
+import { BridgeError, SELECTION_TEXT_LIMIT, startSpaceBridge } from "./spaceBridge";
 import { SPACE_CACHED_READS_MAX_BYTES, spaceWatchCache } from "./spaceWatchCache";
 import {
   composeSpaceContextPrompt,
@@ -52,12 +56,13 @@ import {
   spaceNewSessionUrl,
   spaceSessionUrl,
 } from "./spacePages";
-import { createPreviewRpc } from "./previewRpc";
+import { type PreviewRecords, createPreviewRpc } from "./previewRpc";
 import {
   pendingInputTargets,
   retainedItemsBySession,
   spacePendingInputItems,
   type PendingInputTarget,
+  pendingInputSessionTitle,
 } from "./spacePendingInput";
 import { SpacePendingInputPopover } from "./SpacePendingInputPopover";
 import { SpaceComposerPopover } from "./SpaceComposerPopover";
@@ -76,20 +81,35 @@ import {
   spaceSelectionQuote,
 } from "./spaceSession";
 import type { Space, SpaceContent } from "../api/spaceApi";
-import { callSpaceRpc, getSpaceActionProgress, listViewerSessions } from "../api/spaceApi";
+import {
+  callSpaceRpc,
+  getSpaceActionProgress,
+  listViewerSessions,
+  reportSpaceFrameError,
+} from "../api/spaceApi";
 import type {
   SpaceCapability,
+  SpaceFrameErrorCategory,
   SpaceInitContext,
   SpaceMethod,
   SpaceSessionListRequest,
+  SpaceTheme,
 } from "../sdk/spaceProtocol";
 import {
   SPACE_CONNECT_MESSAGE_TYPE,
+  SPACE_ERROR_CODES,
   SPACE_HELLO_MESSAGE_TYPE,
   SPACE_LEAVING_MESSAGE_TYPE,
+  SPACE_LIMITS,
   SPACE_PROTOCOL_VERSION,
 } from "../sdk/spaceProtocol";
+import {
+  createFrameErrorReporter,
+  isFrameErrorReportFor,
+  type FrameErrorReporter,
+} from "./spaceFrameErrors";
 import { buildOmnigentSdkBootstrapScript } from "../sdk/omnigentSdkRuntimeSource";
+import { SPACE_DESIGN_KIT_CSS, readSpaceTheme } from "../sdk/spaceDesignKit";
 
 /**
  * Policy for the uploaded document. Inline script and style only (the space is one
@@ -120,15 +140,56 @@ export const SPACE_FRAME_SANDBOX = "allow-scripts";
 const LEADING_DOCTYPE = /^\s*<!doctype[^>]*>/i;
 
 /**
- * The frame's document: the CSP and SDK bootstrap precede the space's content (after its
- * doctype, for standards mode), and DNS prefetching is off. A later frame navigation closes the
- * bridge (`handleFrameLoad`).
+ * The frame's document: the CSP, the design kit and the SDK bootstrap precede the space's content
+ * (after its doctype, for standards mode), and DNS prefetching is off. The kit's token values
+ * arrive from the host after connecting. A later frame navigation closes the bridge
+ * (`handleFrameLoad`).
  */
 export function buildSpaceFrameDocument(html: string, bootstrapScript: string): string {
   const doctype = LEADING_DOCTYPE.exec(html)?.[0].trim() ?? "<!DOCTYPE html>";
   const body = html.replace(LEADING_DOCTYPE, "");
   const policy = SPACE_CONTENT_SECURITY_POLICY.replace(/"/g, "&quot;");
-  return `${doctype}<meta http-equiv="Content-Security-Policy" content="${policy}"><meta http-equiv="x-dns-prefetch-control" content="off"><script>${bootstrapScript}</script>\n${body}`;
+  return `${doctype}<meta http-equiv="Content-Security-Policy" content="${policy}"><meta http-equiv="x-dns-prefetch-control" content="off"><style id="omni-kit">${SPACE_DESIGN_KIT_CSS}</style><style id="omni-theme"></style><script>${bootstrapScript}</script>\n${body}`;
+}
+
+/**
+ * The app's current look. An embedded app puts its theme on scoped roots rather than on the
+ * document, so the innermost root holds the values and the scheme may be on either root.
+ */
+export function currentSpaceTheme(): SpaceTheme {
+  const roots = getThemeRoots();
+  const root = roots[roots.length - 1] ?? document.documentElement;
+  // The document's own size is fixed for the layout grid; the app's text size lives on the body.
+  const text = root === document.documentElement ? document.body : root;
+  return readSpaceTheme({
+    root,
+    dark: roots.some((candidate) => candidate.classList.contains("dark")),
+    text,
+    computed: (element) => getComputedStyle(element as Element),
+  });
+}
+
+/**
+ * Calls `onChange` when a theme root or the document's own look changes, including the app's
+ * text size crossing its desktop/mobile breakpoint. Returns a stop function.
+ */
+export function watchSpaceTheme(onChange: () => void): () => void {
+  const observer = new MutationObserver(onChange);
+  const targets = new Set<Element>([document.documentElement, ...getThemeRoots()]);
+  for (const target of targets) {
+    observer.observe(target, {
+      attributes: true,
+      attributeFilter: ["class", "data-theme", "style"],
+    });
+  }
+  // The app's mobile breakpoint (index.css `--breakpoint-md`) changes the body's text size.
+  const mobileQuery =
+    typeof window.matchMedia === "function" ? window.matchMedia(UI_FONT_SIZE_MOBILE_QUERY) : null;
+  mobileQuery?.addEventListener("change", onChange);
+  return () => {
+    observer.disconnect();
+    mobileQuery?.removeEventListener("change", onChange);
+  };
 }
 
 /**
@@ -264,6 +325,8 @@ export interface SpaceFrameProps {
   onRevisionChanged: () => void;
   /** A template preview: data lives in memory, and actions, navigation and selections are off. */
   preview?: boolean;
+  /** A preview's starting records. Remount the frame (by `key`) to start it with other records. */
+  previewRecords?: PreviewRecords;
   /**
    * The session the space shows beside, in that session's side panel. Its actions and quotes go
    * there; without it they go to the viewer's space session.
@@ -357,6 +420,8 @@ function elicitationKey(raw: Record<string, unknown>): string {
 
 // How long a read of the sessions waiting for input waits for their prompts' kinds to load.
 const PENDING_INPUT_KINDS_WAIT_MS = 5_000;
+// How long the space gets to re-render the control that opened an answer sheet before focus returns.
+const PENDING_INPUT_FOCUS_RETURN_MS = 100;
 
 interface FrameMount {
   frameId: string;
@@ -376,12 +441,14 @@ export function SpaceFrame({
   content,
   onRevisionChanged,
   preview = false,
+  previewRecords,
   sessionId,
   onAddComment,
   commentsStacked = false,
 }: SpaceFrameProps) {
   const HostFrame = getOmnigentSpaceFrame();
-  const previewRpc = useMemo(() => createPreviewRpc(), []);
+  // A preview's data is seeded once, when its frame mounts; a new set of records remounts it.
+  const [previewRpc] = useState(() => createPreviewRpc(undefined, previewRecords));
   const colorScheme = useResolvedThemeMode();
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const frameWindowRef = useRef<Window | null>(null);
@@ -395,6 +462,7 @@ export function SpaceFrame({
   // The viewer's answer to letting this mount read their sessions, asked once per page load.
   const [sessionsAccess, setSessionsAccess] = useState<PendingConfirmation | null>(null);
   const sessionsAccessRef = useRef<Promise<boolean> | null>(null);
+  const declineSessionsAccessRef = useRef<HTMLButtonElement>(null);
   // New automation the space opened, for the viewer to review and save.
   const [automationDraft, setAutomationDraft] = useState<SpaceAutomationDraft | null>(null);
   const [closedReason, setClosedReason] = useState<"protocol_violations" | "navigated" | null>(
@@ -404,6 +472,22 @@ export function SpaceFrame({
   // Read through refs so a re-render (for example a theme toggle) does not tear down the port.
   const latestRef = useRef({ app, content, onRevisionChanged, colorScheme, sessionId });
   latestRef.current = { app, content, onRevisionChanged, colorScheme, sessionId };
+
+  // Errors this mount reports to the server, checked and throttled. A new mount gets a new
+  // reporter (see the effect below); a preview reports nothing.
+  const reporterRef = useRef<FrameErrorReporter | null>(null);
+  const reportFrameError = useCallback(
+    (category: SpaceFrameErrorCategory, detail?: string) => {
+      if (!preview) reporterRef.current?.report(category, detail);
+    },
+    [preview],
+  );
+
+  // A change of the app's scheme or palette reaches the frame live, without reloading it.
+  useEffect(() => watchSpaceTheme(() => bridgeRef.current?.setTheme(currentSpaceTheme())), []);
+  useEffect(() => {
+    bridgeRef.current?.setTheme(currentSpaceTheme());
+  }, [colorScheme]);
 
   const htmlContent = useMemo(
     () => buildSpaceFrameDocument(content.html, buildOmnigentSdkBootstrapScript(mount)),
@@ -477,6 +561,9 @@ export function SpaceFrame({
             prompt: composeSpaceContextPrompt(request.prompt, current),
             ...(request.schedule ? { schedule: request.schedule } : {}),
           });
+          return true;
+        case "openUrl":
+          window.open(request.url, "_blank", "noopener,noreferrer");
           return true;
         case "openSession":
           if (request.display === "panel") {
@@ -568,6 +655,10 @@ export function SpaceFrame({
     }
     return selectionPopupPosition(area, selection.rect);
   }, [selection]);
+  const selectionAnnouncement =
+    selection === null
+      ? ""
+      : `Text selected. Actions: Reply, Ask in side chat${onAddComment ? ", Add comment" : ""}.`;
 
   const actionProgress = useCallback(async (actionIds: string[], signal: AbortSignal) => {
     const items = await getSpaceActionProgress(latestRef.current.app.id, actionIds, signal);
@@ -575,10 +666,13 @@ export function SpaceFrame({
   }, []);
 
   // A space that can read sessions and write shared data could copy what it learns about the
-  // viewer's sessions where its author can read them, so the viewer decides first.
+  // viewer's sessions where its author can read them, so the viewer decides first. Only Allow
+  // lasts for the page load; a refusal is asked again by the next call.
   const askSessionsAccess = useCallback(() => {
     sessionsAccessRef.current ??= new Promise<boolean>((resolve) => {
       setSessionsAccess({ resolve });
+      // The calls waiting on this decision keep their deadlines paused until it is made.
+      bridgeRef.current?.setConsentPending(true);
     });
     return sessionsAccessRef.current;
   }, []);
@@ -615,6 +709,9 @@ export function SpaceFrame({
   const snapshotVersionKey = pendingApprovals.versionKey;
   // The server's counts, before answers in flight are subtracted: a confirmed answer.
   const serverPendingRows = sidebar?.serverInboxRows ?? NO_ROWS;
+  const serverPendingInputKey = JSON.stringify(
+    spacePendingInputItems(serverPendingRows, retainedItems),
+  );
   const pendingLatest = {
     items: pendingInputItems,
     rows: pendingRows,
@@ -634,9 +731,6 @@ export function SpaceFrame({
     kindsWaitersRef.current = [];
     for (const resolve of waiters) resolve();
   });
-  useEffect(() => {
-    if (pendingInputActive) bridgeRef.current?.setPendingInput(pendingLatestRef.current.items);
-  }, [pendingInputActive, pendingInputKey]);
 
   // Whether a session waits, with answers in flight subtracted or (`confirmed`) by the server's
   // count: `unknown` when the session isn't among the loaded rows (for example, pushed out of the
@@ -671,6 +765,33 @@ export function SpaceFrame({
     (waitingSessionId: string) => sessionState(waitingSessionId) === "waiting",
     [sessionState],
   );
+  // Sessions observed waiting while subscribed. A session is reported as answered only once the
+  // server's count confirms it (not while an answer is still in flight), and `unknown` (evicted
+  // from the loaded rows) drops it without reporting an answer.
+  const observedWaitingRef = useRef(new Set<string>());
+  useEffect(() => {
+    if (!pendingInputActive) return;
+    const latest = pendingLatestRef.current;
+    // Record which parent row mirrors each waiting child before it leaves, so answering it outside
+    // the space's popover still resolves as answered instead of unknown.
+    for (const [targetId, target] of pendingInputTargets(latest.serverRows, latest.bySession)) {
+      if (target.rowId !== targetId) mirroredUnderRef.current.set(targetId, target.rowId);
+    }
+    const items = latest.items;
+    const observed = observedWaitingRef.current;
+    for (const item of items) observed.add(item.sessionId);
+    const answered: string[] = [];
+    for (const waitingId of [...observed]) {
+      const state = sessionState(waitingId, { confirmed: true });
+      if (state === "answered") {
+        answered.push(waitingId);
+        observed.delete(waitingId);
+      } else if (state === "unknown") {
+        observed.delete(waitingId);
+      }
+    }
+    bridgeRef.current?.setPendingInput(items, answered);
+  }, [pendingInputActive, pendingInputKey, serverPendingInputKey, sessionState]);
 
   const readPendingInput = useCallback(
     async (signal: AbortSignal) => {
@@ -699,18 +820,29 @@ export function SpaceFrame({
 
   const [shownPendingInput, setShownPendingInput] = useState<ShownPendingInput | null>(null);
   const shownPendingInputRef = useRef<ShownPendingInput | null>(null);
-  const closePendingInput = useCallback(() => {
-    const shown = shownPendingInputRef.current;
-    if (!shown) return;
-    shownPendingInputRef.current = null;
-    setShownPendingInput(null);
-    // Answered only once the server's count says so: a failed answer still waits, and a session
-    // no longer loaded may still wait.
-    bridgeRef.current?.pendingInputClosed(
-      shown.token,
-      sessionState(shown.sessionId, { confirmed: true }) === "answered",
-    );
-  }, [sessionState]);
+  // `returnFocus` asks the space to focus the element that opened the answer UI again.
+  const closePendingInput = useCallback(
+    (returnFocus = false) => {
+      const shown = shownPendingInputRef.current;
+      if (!shown) return;
+      shownPendingInputRef.current = null;
+      setShownPendingInput(null);
+      // Answered only once the server's count says so: a failed answer still waits, and a session
+      // no longer loaded may still wait.
+      const answered = sessionState(shown.sessionId, { confirmed: true }) === "answered";
+      // Resolve showPendingInput right away so the space redraws before focus is restored.
+      bridgeRef.current?.pendingInputClosed(shown.token, answered);
+      if (!returnFocus) return;
+      // After the space's close redraw settles, restore focus only if focus stayed in the space frame.
+      window.setTimeout(() => {
+        const spaceFrame = frameHostRef.current?.querySelector("iframe");
+        if (spaceFrame != null && document.activeElement === spaceFrame) {
+          bridgeRef.current?.returnPendingInputFocus(shown.token);
+        }
+      }, PENDING_INPUT_FOCUS_RETURN_MS);
+    },
+    [sessionState],
+  );
 
   const showPendingInput = useCallback(
     async (request: SpacePendingInputShowRequest, signal: AbortSignal) => {
@@ -753,7 +885,9 @@ export function SpaceFrame({
     shownPendingInput !== null &&
     sessionState(shownPendingInput.sessionId, { confirmed: true }) === "waiting";
   useEffect(() => {
-    if (shownPendingInput !== null && !shownSessionWaits) closePendingInput();
+    if (shownPendingInput !== null && !shownSessionWaits) {
+      closePendingInput(false);
+    }
   }, [closePendingInput, shownPendingInput, shownSessionWaits]);
 
   // The open card follows the server's counts, so an answer in flight keeps its card until confirmed.
@@ -762,12 +896,28 @@ export function SpaceFrame({
       ? undefined
       : pendingInputTargets(serverPendingRows, retainedItems).get(shownPendingInput.sessionId);
 
-  const settleSessionsAccess = useCallback((allowed: boolean) => {
-    setSessionsAccess((pending) => {
-      pending?.resolve(allowed);
-      return null;
-    });
-  }, []);
+  // Focus goes to the dialog's first button on every open: Radix focuses only when it mounts, and a
+  // reopen during the close animation reuses the mounted dialog.
+  useEffect(() => {
+    if (sessionsAccess !== null) declineSessionsAccessRef.current?.focus();
+  }, [sessionsAccess]);
+
+  // "Don't allow" holds for the page load: the refused promise stays cached. Escape and the close
+  // button only dismiss the dialog ("Not now"), so the next call asks again.
+  const settleSessionsAccess = useCallback(
+    (allowed: boolean, remembered = false) => {
+      if (!allowed) {
+        reportFrameError("consent_declined", "sessions_read");
+        if (!remembered) sessionsAccessRef.current = null;
+      }
+      bridgeRef.current?.setConsentPending(false);
+      setSessionsAccess((pending) => {
+        pending?.resolve(allowed);
+        return null;
+      });
+    },
+    [reportFrameError],
+  );
 
   const connect = useCallback(
     (frameWindow: Window) => {
@@ -778,6 +928,7 @@ export function SpaceFrame({
       const latest = latestRef.current;
       const context: SpaceInitContext = {
         protocol: SPACE_PROTOCOL_VERSION,
+        theme: currentSpaceTheme(),
         app: { id: latest.app.id, name: latest.app.name },
         revisionId: latest.content.revision_id,
         // Space code never learns who the viewer is: the server's space-scoped ID and a real
@@ -843,10 +994,16 @@ export function SpaceFrame({
         onSelection: preview ? undefined : showSelection,
         listSessions: preview ? undefined : listSessions,
         pendingInput: preview ? undefined : { read: readPendingInput, show: showPendingInput },
-        onRevisionChanged: () => latestRef.current.onRevisionChanged(),
+        onRevisionChanged: () => {
+          reportFrameError("revision_changed", "REVISION_CHANGED");
+          latestRef.current.onRevisionChanged();
+        },
+        onRpcFailed: (code) =>
+          reportFrameError("rpc_failed", SPACE_ERROR_CODES.has(code) ? code : "other"),
         onClosed: (reason) => {
           if (reason === "protocol_violations") {
             setClosedReason("protocol_violations");
+            reportFrameError("protocol_violations", "protocol_violations");
           }
         },
       });
@@ -870,6 +1027,7 @@ export function SpaceFrame({
       preview,
       previewRpc,
       readPendingInput,
+      reportFrameError,
       requestAction,
       showPendingInput,
       showSelection,
@@ -893,6 +1051,11 @@ export function SpaceFrame({
         stopLeavingFrame();
         return;
       }
+      if (isFrameErrorReportFor(data, mount)) {
+        // Only enumerated values pass; the reporter checks them and the throttle.
+        if (!preview) reporterRef.current?.report(data.category, data.detail);
+        return;
+      }
       if (handshakeDoneRef.current || !isHelloFor(data, mount.frameId, mount.nonce)) {
         return;
       }
@@ -904,7 +1067,7 @@ export function SpaceFrame({
       pendingHelloRef.current = undefined;
       connect(frameWindow);
     },
-    [connect, mount, stopLeavingFrame],
+    [connect, mount, preview, stopLeavingFrame],
   );
 
   const handleFrameLoad = useCallback(
@@ -933,13 +1096,37 @@ export function SpaceFrame({
     });
   }, [appId, preview]);
 
-  // A new mount is a new document: start its handshake from scratch.
+  // A new mount is a new document: start its handshake from scratch, with its own reports.
   useEffect(() => {
     handshakeDoneRef.current = false;
     loadsRef.current = 0;
     frameWindowRef.current = HostFrame ? null : (iframeRef.current?.contentWindow ?? null);
     pendingHelloRef.current = undefined;
-  }, [HostFrame, mount]);
+    // A preview's frame reports nothing: its space is a template's, not a viewer's.
+    reporterRef.current = preview
+      ? null
+      : createFrameErrorReporter({
+          send: ({ category, detail }) => {
+            void reportSpaceFrameError(latestRef.current.app.id, {
+              category,
+              ...(detail !== undefined ? { detail } : {}),
+            }).catch(() => undefined);
+          },
+        });
+  }, [HostFrame, mount, preview]);
+
+  // A document whose hello never arrives within the connect budget: its SDK did not connect. An
+  // opening screen waiting on the frame gives way (see `beginSpaceOpening`); a later hello still
+  // completes a handoff, which only a failed start ends.
+  useEffect(() => {
+    if (preview) return undefined;
+    const timer = window.setTimeout(() => {
+      if (handshakeDoneRef.current) return;
+      reportFrameError("connect_timeout");
+      noteSpaceFrameTimedOut(latestRef.current.app.id);
+    }, SPACE_LIMITS.connectTimeoutMs);
+    return () => window.clearTimeout(timer);
+  }, [mount, preview, reportFrameError]);
 
   // The default frame's messages; a host frame reports its own through `onMessage`.
   useEffect(() => {
@@ -984,6 +1171,7 @@ export function SpaceFrame({
       )}
       {shownPendingInput && (
         <ShownPendingInputPopover
+          spaceName={app.name}
           shown={shownPendingInput}
           rows={pendingRows}
           target={shownTarget}
@@ -993,12 +1181,21 @@ export function SpaceFrame({
           onClose={closePendingInput}
         />
       )}
+      {/* The selection actions render in a portal; this announces them for screen readers. */}
+      <div role="status" className="sr-only">
+        {selectionAnnouncement}
+      </div>
       {popupPosition && (
         <SelectionPopupActions
           position={popupPosition}
           onReply={() => quoteSelection("reply")}
           onAskInSideChat={() => quoteSelection("side_chat")}
           onAddComment={onAddComment && selection ? () => onAddComment(selection) : undefined}
+          note={
+            selection !== null && selection.text.length >= SELECTION_TEXT_LIMIT
+              ? "Quoted up to 4,000 characters; the end of a longer selection is left out."
+              : undefined
+          }
         />
       )}
       {closedReason === "protocol_violations" && (
@@ -1050,6 +1247,8 @@ export function SpaceFrame({
               ref={iframeRef}
               id={mount.frameId}
               title={title}
+              // A preview's frame is not a tab stop, so Tab moves on from the dialog's controls.
+              tabIndex={preview ? -1 : undefined}
               sandbox={SPACE_FRAME_SANDBOX}
               allow=""
               referrerPolicy="no-referrer"
@@ -1075,7 +1274,26 @@ export function SpaceFrame({
         open={sessionsAccess !== null}
         onOpenChange={(open) => !open && settleSessionsAccess(false)}
       >
-        <DialogContent>
+        <DialogContent
+          // Stay above DialogOverlay (z-50) if reopened while the close animation is still mounted.
+          className="z-[51]"
+          showCloseButton={false}
+          onOpenAutoFocus={(event) => {
+            event.preventDefault();
+            declineSessionsAccessRef.current?.focus();
+          }}
+        >
+          <DialogClose asChild>
+            <Button
+              variant="ghost"
+              size="icon-lg"
+              className="absolute top-5 right-6 mobile-touch-target"
+              aria-label="Not now"
+              componentId="spaces.sessions_access.not_now"
+            >
+              <XIcon className="size-5 text-muted-foreground" />
+            </Button>
+          </DialogClose>
           <DialogHeader>
             <DialogTitle>Let this space see your sessions?</DialogTitle>
             <DialogDescription>
@@ -1088,10 +1306,22 @@ export function SpaceFrame({
             </DialogDescription>
           </DialogHeader>
           <DialogFooter>
-            <Button variant="outline" onClick={() => settleSessionsAccess(false)}>
+            <Button
+              ref={declineSessionsAccessRef}
+              variant="outline"
+              className="mobile-touch-target"
+              componentId="spaces.sessions_access.decline"
+              onClick={() => settleSessionsAccess(false, true)}
+            >
               Don’t allow
             </Button>
-            <Button onClick={() => settleSessionsAccess(true)}>Allow</Button>
+            <Button
+              className="mobile-touch-target"
+              componentId="spaces.sessions_access.allow"
+              onClick={() => settleSessionsAccess(true)}
+            >
+              Allow
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -1101,6 +1331,7 @@ export function SpaceFrame({
 
 /** The answer UI for the session the frame named, with its title and waiting prompts. */
 function ShownPendingInputPopover({
+  spaceName,
   shown,
   rows,
   target,
@@ -1109,6 +1340,7 @@ function ShownPendingInputPopover({
   areaRef,
   onClose,
 }: {
+  spaceName: string;
   shown: ShownPendingInput;
   rows: Conversation[];
   /** Where the session's own waiting prompts are: its row, or the parent row mirroring them. */
@@ -1117,7 +1349,7 @@ function ShownPendingInputPopover({
   failed: readonly string[];
   snapshotVersionKey: string;
   areaRef: RefObject<HTMLElement | null>;
-  onClose: () => void;
+  onClose: (returnFocus: boolean) => void;
 }) {
   // A child session is titled by the row that mirrors its prompts.
   const row =
@@ -1126,7 +1358,8 @@ function ShownPendingInputPopover({
   return (
     <SpacePendingInputPopover
       key={shown.token}
-      title={row ? conversationDisplayLabel(row) : "Session"}
+      spaceName={spaceName}
+      title={row ? pendingInputSessionTitle(row) : "Session"}
       items={[...(target?.items ?? [])]}
       failed={failed.includes(target?.rowId ?? shown.sessionId)}
       snapshotVersionKey={snapshotVersionKey}

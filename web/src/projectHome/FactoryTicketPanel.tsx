@@ -1,14 +1,32 @@
-// A ticket's detail beside the board: its description, open ask, linked sessions
-// and activity. Editors edit, move and comment; everyone else reads.
+// A ticket's detail beside the board: its description, open ask, labels, roles and
+// sessions, related tickets and activity. Editors edit, move, label and comment;
+// everyone else reads.
 
-import { useEffect, useId, useRef, useState, type FormEvent } from "react";
-import { useInfiniteQuery, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { PencilIcon, RotateCcwIcon } from "lucide-react";
+import {
+  useCallback,
+  useEffect,
+  useId,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type FormEvent,
+  type KeyboardEvent,
+  type RefObject,
+} from "react";
+import { createPortal, flushSync } from "react-dom";
+import {
+  useIsMutating,
+  useMutation,
+  useMutationState,
+  useQuery,
+  useQueryClient,
+  type MutationKey,
+} from "@tanstack/react-query";
+import { RotateCcwIcon } from "lucide-react";
+import { useChangeStatus } from "@/components/pendingChange/changeStatus";
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
 import { Spinner } from "@/components/ui/spinner";
-import { Textarea } from "@/components/ui/textarea";
 import {
   Select,
   SelectContent,
@@ -18,26 +36,80 @@ import {
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useViewerId } from "@/hooks/useViewerId";
+import { useWorkspaceDraftOwner } from "@/lib/workspaceDraftOwner";
+import { canReturnFocusTo } from "@/lib/focusReturn";
+import {
+  isComposerAltNewlineKey,
+  isComposerSendKey,
+  readSubmitWithModEnter,
+} from "@/lib/composerSendShortcutPreferences";
+import { insertComposerText } from "@/lib/composerText";
+import { isImeCompositionKeyEvent } from "@/lib/ime";
 import {
   commentOnTicket,
+  reassignTicketOwner,
+  canManageShares,
+  type TicketOwnerChange,
   factoryKeys,
   getTicket,
-  listTicketSessions,
   updateTicket,
   writeErrorMessage,
   type FactoryStage,
   type Ticket,
   type TicketEdit,
+  type ProjectIdentity,
 } from "@/lib/factoryApi";
 import { activeStages, endStages, isEndStage } from "@/lib/factoryStages";
-import { Link } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
-import { sessionUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { factoryUpdatesSocket } from "@/lib/sessionUpdatesSocket";
+import { useSearchParams } from "@/lib/routing";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
+import { CopyTicketLinkButton, FactoryRelatedTickets } from "./FactoryRelatedTickets";
+import { RoleMentionTextarea } from "./FactoryRoleMentions";
+import { StageIcon } from "./FactoryStageAppearance";
+import { FactoryTicketActivity, parseEventPosition } from "./FactoryTicketActivity";
+import { useInitialUnreadPosition } from "./FactoryTicketUnreadDivider";
+import { FactoryTicketAttachments } from "./FactoryTicketAttachments";
+import { FactoryTicketDecision } from "./FactoryTicketDecisionPanel";
+import { FactoryTicketFinalResult } from "./FactoryTicketFinalResult";
+import {
+  TicketAssigneePicker,
+  TicketLabelChips,
+  TicketLabelEditor,
+} from "./FactoryTicketLabelControls";
 import { FactoryTicketLayout } from "./FactoryTicketLayout";
-import { FactoryTicketActivity } from "./FactoryTicketActivity";
+import {
+  FactoryTicketTitle,
+  FactoryTicketDescription,
+  type TicketEditField,
+} from "./FactoryTicketInlineEditor";
+import { FactoryTicketPullRequests, refreshTicketPullRequests } from "./FactoryTicketPullRequests";
+import { FactoryTicketRoles, useFactoryIdentities, useSessionReadable } from "./FactoryTicketRoles";
+import {
+  clearSentFactoryDrafts,
+  dropDraftsOnRefusal,
+  dropFactoryDrafts,
+  factoryDraftSender,
+  useFactoryDraft,
+  useFactoryDraftValue,
+  type FactoryDraftSender,
+} from "./factoryTicketDrafts";
 
-export { eventSummary } from "./FactoryTicketActivity";
+import { FactoryTicketOwner } from "./FactoryTicketOwner";
+import { FactoryTicketMediaEditor, useFactoryTicketMedia } from "./FactoryTicketMediaEditor";
+
+import { ticketMediaEditorText, replaceTicketMediaText } from "./factoryTicketMediaFormat";
+import { FactoryTicketSpend } from "./FactoryTicketSpend";
+
+const NO_RELATED: string[] = [];
+const NO_ROLES: ProjectIdentity[] = [];
+
+interface PullRequestAttachmentVariables {
+  url: string;
+  sender: FactoryDraftSender;
+}
 
 interface TicketPanelLayoutProps {
   boardHref: string;
@@ -50,44 +122,134 @@ export function FactoryTicketPanel({
   projectId,
   ticketId,
   stages,
+  stageSettingsFingerprint,
   canEdit,
+  ownerHandoffsAvailable = false,
+  activityPaused = false,
+  returnFocusSessionId = null,
+  onFocusReturned,
+  permissionLevel,
   ...layout
 }: {
   projectId: string;
   ticketId: string;
   stages: FactoryStage[];
+  stageSettingsFingerprint?: string;
   canEdit: boolean;
+  ownerHandoffsAvailable?: boolean;
+  /** While a chat covers the ticket, its activity unmounts, so nothing marks it read. */
+  activityPaused?: boolean;
+  /** The role chat just closed, whose card takes focus back. */
+  returnFocusSessionId?: string | null;
+  onFocusReturned?: () => void;
+  permissionLevel?: number;
 } & TicketPanelLayoutProps) {
   const client = useQueryClient();
-  const editor = useTicketEditor(projectId, ticketId);
-  const {
-    formId,
-    editing,
-    setEditing,
-    title,
-    setTitle,
-    description,
-    setDescription,
-    edit,
-    changeStage,
-    writePending,
-  } = editor;
+  const [attachmentContainer] = useState(() => document.createElement("div"));
+  const attachmentFocus = useRef<HTMLElement | null>(null);
+  const placeAttachments = useCallback(
+    (target: HTMLDivElement | null) => {
+      const active = document.activeElement;
+      if (active instanceof HTMLElement && attachmentContainer.contains(active))
+        attachmentFocus.current = active;
+      if (!target) return;
+      // React owns the portal's children; only its otherwise-empty host moves between columns.
+      target.appendChild(attachmentContainer);
+      attachmentFocus.current?.focus({ preventScroll: true });
+      attachmentFocus.current = null;
+    },
+    [attachmentContainer],
+  );
+  const [search] = useSearchParams();
+  // A role chat can change data while ticket activity is paused.
+  // Refresh the ticket, attachments, linked pull requests and statuses on return.
+  const wasPaused = useRef(activityPaused);
+  useEffect(() => {
+    if (wasPaused.current && !activityPaused) {
+      void client.invalidateQueries({
+        queryKey: factoryKeys.ticket(projectId, ticketId),
+        exact: true,
+      });
+      void client.invalidateQueries({
+        queryKey: factoryKeys.ticketAttachments(projectId, ticketId),
+        exact: true,
+      });
+      void refreshTicketPullRequests(client, projectId, ticketId);
+    }
+    wasPaused.current = activityPaused;
+  }, [activityPaused, client, projectId, ticketId]);
+  const editor = useTicketEditor(projectId, ticketId, canEdit && !activityPaused);
+  const viewerId = useViewerId();
+  const identities = useFactoryIdentities(projectId);
+  const assigneeLabelId = useId();
+  const ownerReloadKey = factoryKeys.ticketOwnerReload(projectId, ticketId);
+  const ownerWrite = useTicketWrite(projectId, ticketId, async (change: TicketOwnerChange) => {
+    try {
+      return await reassignTicketOwner(projectId, ticketId, change);
+    } catch (error) {
+      if (error instanceof ApiError && error.status === 409)
+        client.setQueryData(ownerReloadKey, error);
+      throw error;
+    }
+  });
+  const labelWrite = useTicketWrite(projectId, ticketId, (changes: TicketEdit) =>
+    updateTicket(projectId, ticketId, changes),
+  );
+  const assigneeWrite = useTicketWrite(projectId, ticketId, (changes: TicketEdit) =>
+    updateTicket(projectId, ticketId, changes),
+  );
+  const answer = useTicketWrite(projectId, ticketId, (text: string) =>
+    commentOnTicket(projectId, ticketId, text),
+  );
+  const attachKey = [...factoryKeys.ticket(projectId, ticketId), "attach-pull-request"];
+  const attachWrite = useTicketWrite(
+    projectId,
+    ticketId,
+    ({ url }: PullRequestAttachmentVariables) =>
+      updateTicket(projectId, ticketId, { outputs: [{ type: "pull_request", url }] }),
+    {
+      mutationKey: attachKey,
+      onDone: ({ url, sender }) =>
+        clearSentFactoryDrafts(projectId, ticketId, { pullRequestUrl: url }, sender),
+    },
+  );
+  const attaching = useIsMutating({ mutationKey: attachKey }) > 0;
+  const attachmentResult = useMutationState({
+    filters: { mutationKey: attachKey, exact: true },
+    select: (mutation) => ({
+      error: mutation.state.status === "error" ? mutation.state.error : undefined,
+      variables: mutation.state.variables as PullRequestAttachmentVariables | undefined,
+    }),
+  }).at(-1);
+  async function attachPullRequest(url: string): Promise<boolean> {
+    if (!canEdit || client.isMutating({ mutationKey: attachKey }) > 0) return false;
+    await attachWrite.mutateAsync({ url, sender: factoryDraftSender() });
+    return true;
+  }
+  // Description file paths open in the Lead's workspace once a read of its session
+  // succeeds; a refusal or deletion unbinds them, a transient failure doesn't.
+  const leadId = identities.data?.data.find((role) => role.is_lead)?.active_session_id ?? null;
+  const leadSessionId = useSessionReadable(leadId) ? leadId : null;
+  const { formId, editing, setEditing, setTitle, setDescription, changeStage, writePending } =
+    editor;
   const removalRevision = useRef(0);
   const ticketKey = `${projectId}:${ticketId}`;
   const [removedKey, setRemovedKey] = useState<string | null>(null);
   const unavailable = removedKey === ticketKey;
   useEffect(() => {
-    return sessionUpdatesSocket.subscribe((frame) => {
+    return factoryUpdatesSocket.subscribe((frame) => {
       if (
         frame.type === "ticket_removed" &&
         frame.project_id === projectId &&
         frame.ticket_id === ticketId
       ) {
         removalRevision.current += 1;
-        setRemovedKey(`${projectId}:${ticketId}`);
+        // Disable the query before shared draft notifications can render it again.
+        flushSync(() => setRemovedKey(`${projectId}:${ticketId}`));
+        dropFactoryDrafts(projectId, ticketId);
         setEditing(false);
-        setTitle("");
-        setDescription("");
+        setTitle(null);
+        setDescription(null);
         // Details can still be loading before activity subscribes.
         client.removeQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
       }
@@ -95,11 +257,37 @@ export function FactoryTicketPanel({
   }, [projectId, ticketId, client, setEditing, setTitle, setDescription]);
   const ticketQuery = useQuery({
     queryKey: factoryKeys.ticket(projectId, ticketId),
-    queryFn: () => getTicket(projectId, ticketId),
+    queryFn: async () => {
+      // Whoever reads the ticket is whose unsent comment a refusal drops, even after a switch.
+      const reader = factoryDraftSender();
+      const ownerConflict = client.getQueryData(ownerReloadKey);
+      try {
+        const ticket = await getTicket(projectId, ticketId);
+        // An older in-flight read cannot clear a later conflict.
+        if (ownerConflict && client.getQueryData(ownerReloadKey) === ownerConflict)
+          client.setQueryData(ownerReloadKey, null);
+        return ticket;
+      } catch (error) {
+        dropDraftsOnRefusal(error, reader, projectId, ticketId);
+        throw error;
+      }
+    },
     enabled: !unavailable,
   });
+  const updateDescriptionMedia = (update: (current: string) => string) =>
+    ticketQuery.data && editor.change(ticketQuery.data, "description", update);
+  const descriptionMedia = useFactoryTicketMedia(
+    projectId,
+    ticketId,
+    "description",
+    updateDescriptionMedia,
+  );
   const accessLost =
     ticketQuery.error instanceof ApiError && [401, 403, 404].includes(ticketQuery.error.status);
+  useEffect(() => {
+    if (accessLost) setEditing(false);
+  }, [accessLost, setEditing]);
+  const commentBox = useRef<HTMLTextAreaElement>(null);
   const ticket = unavailable || accessLost ? undefined : ticketQuery.data;
   if (!ticket) {
     return (
@@ -132,188 +320,327 @@ export function FactoryTicketPanel({
   const stage = stages.find((candidate) => candidate.id === ticket.stage_id);
   // Reopen moves a finished ticket to the first active stage, where tickets start.
   const reopenTo = activeStages(stages)[0];
+  const { title, description } = editor.fields(ticket);
   function save(event: FormEvent) {
     event.preventDefault();
-    if (canEdit && title.trim() && !writePending) edit.mutate({ title: title.trim(), description });
+    if (canEdit && ticket && !descriptionMedia.isBlocked() && description.length <= 3000)
+      editor.save(ticket);
   }
-  const properties = (
-    <div className="space-y-5">
-      <dl className="grid grid-cols-[auto_minmax(0,1fr)] items-center gap-x-4 gap-y-3 text-sm">
-        <dt className="text-muted-foreground">Stage</dt>
-        <dd data-testid="factory-ticket-stage" className="flex min-w-0 items-center gap-2">
-          {canEdit ? (
-            <Select
-              value={ticket.stage_id}
-              disabled={writePending}
-              onValueChange={(value) => changeStage.mutate(value)}
-            >
-              <SelectTrigger aria-label="Stage" size="sm" className="min-w-0 flex-1">
-                <SelectValue>{stage?.name ?? ticket.stage_id}</SelectValue>
-              </SelectTrigger>
-              <SelectContent position="popper" side="bottom" align="start">
-                {activeStages(stages).length > 0 && (
-                  <SelectGroup>
-                    {activeStages(stages).map((candidate) => (
-                      <SelectItem key={candidate.id} value={candidate.id}>
-                        {candidate.name}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                )}
-                {endStages(stages).length > 0 && (
-                  <SelectGroup>
-                    <SelectLabel>Finish as</SelectLabel>
-                    {endStages(stages).map((candidate) => (
-                      <SelectItem key={candidate.id} value={candidate.id}>
-                        {candidate.name}
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                )}
-              </SelectContent>
-            </Select>
-          ) : (
-            <Badge variant="outline">{stage?.name ?? ticket.stage_id}</Badge>
-          )}
-          {canEdit && reopenTo !== undefined && isEndStage(stages, stage) && (
-            <Button
-              size="sm"
-              variant="outline"
-              className="shrink-0"
-              disabled={writePending}
-              title={`Move back to ${reopenTo.name}`}
-              onClick={() => changeStage.mutate(reopenTo.id)}
-            >
-              <RotateCcwIcon aria-hidden /> Reopen
-            </Button>
-          )}
-        </dd>
-        {ticket.requested_by && (
-          <>
-            <dt className="text-muted-foreground">Requested by</dt>
-            <dd className="min-w-0 break-words">{ticket.requested_by}</dd>
-          </>
-        )}
-        <dt className="text-muted-foreground">Updated</dt>
-        <dd>
-          <SessionUpdatedLabel updatedAt={ticket.updated_at} />
-        </dd>
-        {typeof ticket.completed_at === "number" && (
-          <>
-            <dt className="text-muted-foreground">Finished</dt>
-            <dd data-testid="factory-ticket-finished">
-              <SessionUpdatedLabel updatedAt={ticket.completed_at} />
-            </dd>
-          </>
-        )}
-        {ticket.labels.length > 0 && (
-          <>
-            <dt className="self-start text-muted-foreground">Labels</dt>
-            <dd className="flex min-w-0 flex-wrap gap-1.5">
-              {ticket.labels.map((label) => (
-                <Badge
-                  key={label.key}
-                  variant="secondary"
-                  className="max-w-full whitespace-normal break-words"
+  const barPrefix = [
+    ticket.number != null ? `T-${ticket.number}` : null,
+    stage?.name ?? ticket.stage_id,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const attachments = (
+    <FactoryTicketAttachments
+      projectId={projectId}
+      ticketId={ticketId}
+      canEdit={canEdit}
+      level={permissionLevel}
+    />
+  );
+  const properties = (twoColumns: boolean) => (
+    <>
+      <section aria-label="Ticket details" className="w-full">
+        <dl className="flex flex-wrap items-center gap-x-3 gap-y-2 text-sm group-data-[columns=2]/ticket:grid group-data-[columns=2]/ticket:grid-cols-[auto_minmax(0,1fr)] group-data-[columns=2]/ticket:gap-y-3">
+          <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
+            <dt className="sr-only group-data-[columns=2]/ticket:not-sr-only group-data-[columns=2]/ticket:text-muted-foreground">
+              Stage
+            </dt>
+            <dd data-testid="factory-ticket-stage" className="flex min-w-0 items-center gap-2">
+              {canEdit ? (
+                <Select
+                  value={ticket.stage_id}
+                  disabled={writePending}
+                  onValueChange={(value) => changeStage.mutate(value)}
                 >
-                  {label.key}: {label.value}
+                  <SelectTrigger aria-label="Stage" size="sm" className="min-w-0 flex-1">
+                    <SelectValue>
+                      <span className="flex min-w-0 items-center gap-1.5">
+                        <StageIcon stage={stage} />
+                        <span className="truncate">{stage?.name ?? ticket.stage_id}</span>
+                      </span>
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent position="popper" side="bottom" align="start">
+                    {activeStages(stages).length > 0 && (
+                      <SelectGroup>
+                        {activeStages(stages).map((candidate) => (
+                          <SelectItem key={candidate.id} value={candidate.id}>
+                            <StageIcon stage={candidate} />
+                            {candidate.name}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    )}
+                    {endStages(stages).length > 0 && (
+                      <SelectGroup>
+                        <SelectLabel>Finish as</SelectLabel>
+                        {endStages(stages).map((candidate) => (
+                          <SelectItem key={candidate.id} value={candidate.id}>
+                            <StageIcon stage={candidate} />
+                            {candidate.name}
+                          </SelectItem>
+                        ))}
+                      </SelectGroup>
+                    )}
+                  </SelectContent>
+                </Select>
+              ) : (
+                <Badge variant="outline">
+                  <StageIcon stage={stage} />
+                  {stage?.name ?? ticket.stage_id}
                 </Badge>
-              ))}
+              )}
+              {canEdit && reopenTo !== undefined && isEndStage(stages, stage) && (
+                <Button
+                  size="sm"
+                  variant="outline"
+                  className="shrink-0"
+                  disabled={writePending}
+                  title={`Move back to ${reopenTo.name}`}
+                  onClick={() => changeStage.mutate(reopenTo.id)}
+                >
+                  <RotateCcwIcon aria-hidden /> Reopen
+                </Button>
+              )}
             </dd>
-          </>
-        )}
-      </dl>
-      <LinkedSessions projectId={projectId} ticketId={ticketId} />
-    </div>
+          </div>
+          <div className="flex min-w-0 items-center gap-2 empty:hidden group-data-[columns=2]/ticket:contents">
+            <FactoryTicketSpend projectId={projectId} ticketId={ticketId} />
+          </div>
+          {typeof ticket.completed_at === "number" && (
+            <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
+              <dt className="text-muted-foreground">Finished</dt>
+              <dd data-testid="factory-ticket-finished">
+                <SessionUpdatedLabel updatedAt={ticket.completed_at} />
+              </dd>
+            </div>
+          )}
+          <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
+            <dt id={assigneeLabelId} className="self-start text-muted-foreground">
+              Assignee
+            </dt>
+            <dd data-testid="factory-ticket-assignee" className="min-w-0">
+              <TicketAssigneePicker
+                labels={ticket.labels}
+                identities={identities.data}
+                canEdit={canEdit}
+                write={assigneeWrite}
+                labelId={assigneeLabelId}
+              />
+            </dd>
+          </div>
+          <div className="flex w-full min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
+            <FactoryTicketOwner
+              projectId={projectId}
+              ticket={ticket}
+              canManage={canManageShares(permissionLevel ?? 0) && ownerHandoffsAvailable}
+              write={ownerWrite}
+            />
+          </div>
+          {ticket.requested_by && (
+            <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
+              <dt className="text-muted-foreground">Requested by</dt>
+              <dd className="min-w-0 break-words">{ticket.requested_by}</dd>
+            </div>
+          )}
+          <div className="flex min-w-0 items-center gap-2 group-data-[columns=2]/ticket:contents">
+            <dt className="text-muted-foreground">Updated</dt>
+            <dd>
+              <SessionUpdatedLabel updatedAt={ticket.updated_at} />
+            </dd>
+          </div>
+          {(ticket.labels.length > 0 || canEdit) && (
+            <div className="flex w-full min-w-0 items-start gap-2 group-data-[columns=2]/ticket:contents">
+              <dt className="sr-only group-data-[columns=2]/ticket:not-sr-only group-data-[columns=2]/ticket:text-muted-foreground">
+                Labels
+              </dt>
+              <dd data-testid="factory-ticket-labels" className="flex min-w-0 items-start gap-1">
+                <TicketLabelChips labels={ticket.labels} ask={ticket.ask} viewerId={viewerId} />
+                {canEdit && <TicketLabelEditor labels={ticket.labels} write={labelWrite} />}
+              </dd>
+            </div>
+          )}
+        </dl>
+      </section>
+      <div className="w-full empty:hidden">
+        <FactoryTicketRoles
+          projectId={projectId}
+          ticketId={ticketId}
+          labels={ticket.labels}
+          ask={ticket.ask}
+          returnFocusSessionId={returnFocusSessionId}
+          onFocusReturned={onFocusReturned}
+        />
+      </div>
+      <div className="w-full empty:hidden">
+        <FactoryTicketPullRequests
+          projectId={projectId}
+          ticketId={ticketId}
+          attachment={
+            canEdit
+              ? {
+                  pending: attaching,
+                  error:
+                    attachmentResult?.variables?.sender.owner === factoryDraftSender().owner
+                      ? attachmentResult.error
+                      : undefined,
+                  failedUrl: attachmentResult?.variables?.url,
+                  submit: attachPullRequest,
+                }
+              : undefined
+          }
+        />
+      </div>
+      {twoColumns && <div ref={placeAttachments} className="w-full has-[>div:empty]:hidden" />}
+      <div className="w-full empty:hidden">
+        <FactoryRelatedTickets
+          projectId={projectId}
+          ticketId={ticketId}
+          relatedIds={ticket.related_ids ?? NO_RELATED}
+          stages={stages}
+        />
+      </div>
+    </>
   );
   return (
     <FactoryTicketLayout
       title={ticket.title}
       titleContent={
-        canEdit && editing ? (
-          <Input
-            aria-label="Title"
-            form={formId}
+        <div
+          className="flex min-w-0 items-baseline gap-1.5 text-sm text-muted-foreground"
+          title={`${barPrefix} · ${ticket.title}`}
+        >
+          <span className="min-w-0 max-w-[60%] shrink truncate tabular-nums">{barPrefix} · </span>
+          <span className="min-w-0 flex-1 truncate font-medium text-foreground">
+            {ticket.title}
+          </span>
+        </div>
+      }
+      heading={
+        <div className="flex w-full min-w-0 flex-col gap-2">
+          {ticket.number != null && (
+            <p className="text-sm text-muted-foreground tabular-nums">T-{ticket.number}</p>
+          )}
+          <FactoryTicketTitle
+            title={ticket.title}
             value={title}
-            maxLength={160}
-            autoFocus
-            disabled={writePending}
-            className="min-w-0 flex-1 font-medium"
-            onChange={(event) => setTitle(event.target.value)}
+            formId={formId}
+            inputRef={editor.titleInputRef}
+            triggerRef={editor.titleTriggerRef}
+            canEdit={canEdit}
+            editing={editing}
+            busy={writePending || descriptionMedia.pending}
+            onChange={(value) => editor.change(ticket, "title", value)}
+            onStart={(field) => editor.start(ticket, field)}
+            onCancel={() => {
+              if (!descriptionMedia.pending) {
+                descriptionMedia.discard();
+                editor.cancel();
+              }
+            }}
           />
-        ) : undefined
+          <div className="w-full empty:hidden">
+            {ticket.ask && (
+              <FactoryTicketDecision
+                ask={ticket.ask}
+                viewerId={viewerId}
+                requestedBy={ticket.requested_by}
+                identities={identities.data}
+                canAnswer={canEdit}
+                answer={answer}
+                onReply={() => {
+                  commentBox.current?.scrollIntoView({ block: "center" });
+                  commentBox.current?.focus();
+                }}
+              />
+            )}
+          </div>
+        </div>
       }
       properties={properties}
+      scrollKey={
+        activityPaused ? undefined : JSON.stringify(["factory-ticket", projectId, ticketId])
+      }
+      restoreScroll={parseEventPosition(search.get("event")) === null}
+      actions={<CopyTicketLinkButton ticketId={ticketId} />}
       {...layout}
     >
       {(twoColumns) => (
-        <>
-          {!twoColumns && properties}
-          <section aria-label="Description" className="flex flex-col gap-2">
-            <div className="flex items-center gap-2">
-              <h3 className="flex-1 text-sm font-medium text-muted-foreground">Description</h3>
-              {canEdit && !editing && (
-                <Button
-                  ref={editor.editButtonRef}
-                  variant="outline"
-                  size="sm"
-                  disabled={writePending}
-                  onClick={() => editor.start(ticket)}
-                >
-                  <PencilIcon /> Edit
-                </Button>
-              )}
-            </div>
-            {canEdit && editing ? (
-              <form id={formId} onSubmit={save} className="flex flex-col gap-3">
-                <Textarea
-                  aria-label="Description"
-                  value={description}
-                  maxLength={3000}
-                  rows={6}
-                  disabled={writePending}
-                  onChange={(event) => setDescription(event.target.value)}
-                />
-                <div className="flex justify-end gap-2">
-                  <Button
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    disabled={writePending}
-                    onClick={() => setEditing(false)}
-                  >
-                    Cancel
-                  </Button>
-                  <Button type="submit" size="sm" disabled={!title.trim() || writePending}>
-                    {edit.isPending ? "Saving…" : "Save"}
-                  </Button>
-                </div>
-              </form>
-            ) : (
-              <p className="text-sm whitespace-pre-wrap">
-                {ticket.description || (
-                  <span className="text-muted-foreground">No description</span>
-                )}
-              </p>
+        <div className="flex w-full min-w-0 flex-col gap-5">
+          {createPortal(attachments, attachmentContainer)}
+          <FactoryTicketDescription
+            description={ticket.description}
+            value={ticketMediaEditorText(description, projectId)}
+            title={title}
+            formId={formId}
+            inputRef={editor.descriptionInputRef}
+            triggerRef={editor.descriptionTriggerRef}
+            sessionId={leadSessionId}
+            projectId={projectId}
+            renderMediaEditor={(input) => (
+              <FactoryTicketMediaEditor
+                projectId={projectId}
+                text={description}
+                updateText={updateDescriptionMedia}
+                media={descriptionMedia}
+                disabled={writePending}
+              >
+                {input}
+              </FactoryTicketMediaEditor>
             )}
-          </section>
-          {edit.isError && <WriteError error={edit.error} />}
-          {changeStage.isError && <WriteError error={changeStage.error} />}
-          {ticket.ask && (
-            <div className="rounded-lg border border-status-yellow/40 bg-status-yellow/10 p-3 text-sm">
-              <p className="font-medium">Waiting on a person</p>
-              <p className="whitespace-pre-wrap">
-                {ticket.ask.question ?? `Needs ${ticket.ask.reason}`}
-              </p>
-            </div>
+            canEdit={canEdit}
+            editing={editing}
+            busy={writePending || descriptionMedia.pending}
+            saving={editor.saving}
+            canSave={
+              editor.isDirty(ticket) && !descriptionMedia.blocked && description.length <= 3000
+            }
+            error={
+              description.length > 3000
+                ? "Shorten the description to 3000 characters before saving."
+                : editor.error
+                  ? writeErrorMessage(editor.error)
+                  : undefined
+            }
+            onChange={(value) =>
+              updateDescriptionMedia((current) => replaceTicketMediaText(current, value, projectId))
+            }
+            onStart={(field) => editor.start(ticket, field)}
+            onSave={save}
+            onCancel={() => {
+              if (!descriptionMedia.pending) {
+                descriptionMedia.discard();
+                editor.cancel();
+              }
+            }}
+          />
+          {isEndStage(stages, stage) && (
+            <FactoryTicketFinalResult
+              projectId={projectId}
+              ticket={ticket}
+              fingerprint={stageSettingsFingerprint ?? null}
+              active={!activityPaused}
+              updating={ticketQuery.isFetching}
+              fallbackSessionId={leadSessionId}
+            />
           )}
+          {changeStage.isError && <WriteError error={changeStage.error} />}
+          {!twoColumns && <div ref={placeAttachments} className="w-full has-[>div:empty]:hidden" />}
           <TicketActivity
             projectId={projectId}
             ticketId={ticketId}
             lastPosition={ticket.last_position}
             canEdit={canEdit}
+            paused={activityPaused}
+            viewerId={viewerId}
+            fileSessionId={leadSessionId}
+            roles={identities.data?.data ?? NO_ROLES}
+            commentBox={commentBox}
           />
-        </>
+        </div>
       )}
     </FactoryTicketLayout>
   );
@@ -324,10 +651,20 @@ function useTicketWrite<TVariables>(
   projectId: string,
   ticketId: string,
   write: (variables: TVariables) => Promise<unknown>,
-  onDone?: (variables: TVariables) => void,
+  {
+    onDone,
+    mutationKey,
+    keepFailures = false,
+  }: {
+    onDone?: (variables: TVariables) => void;
+    mutationKey?: MutationKey;
+    keepFailures?: boolean;
+  } = {},
 ) {
   const queryClient = useQueryClient();
   return useMutation({
+    mutationKey,
+    ...(keepFailures ? { gcTime: Number.POSITIVE_INFINITY } : {}),
     mutationFn: write,
     onSuccess: (_result, variables) => {
       void queryClient.invalidateQueries({ queryKey: factoryKeys.ticket(projectId, ticketId) });
@@ -345,110 +682,210 @@ function WriteError({ error }: { error: unknown }) {
   );
 }
 
-function useTicketEditor(projectId: string, ticketId: string) {
+interface TicketEditFields {
+  title: string;
+  description: string;
+}
+
+interface TicketEditSubmission {
+  sent: Partial<TicketEditFields>;
+  sender: FactoryDraftSender;
+  scope: string;
+}
+
+function useTicketEditor(projectId: string, ticketId: string, active: boolean) {
   const formId = useId();
-  const [editing, setEditing] = useState(false);
-  const editButtonRef = useRef<HTMLButtonElement>(null);
-  const wasEditing = useRef(false);
-  const [title, setTitle] = useState("");
-  const [description, setDescription] = useState("");
+  const owner = useWorkspaceDraftOwner();
+  const scope = JSON.stringify([owner, projectId, ticketId]);
+  const [localEdit, setLocalEdit] = useState<
+    | (TicketEditFields & {
+        scope: string;
+        baseline: TicketEditFields;
+        draftBacked: Record<TicketEditField, boolean>;
+      })
+    | null
+  >(null);
+  const [draftTitle, setTitle] = useFactoryDraftValue(projectId, ticketId, "title");
+  const [draftDescription, setDescription] = useFactoryDraftValue(
+    projectId,
+    ticketId,
+    "description",
+  );
+  const hasDraft = draftTitle !== null || draftDescription !== null;
+  const local =
+    localEdit?.scope === scope &&
+    (hasDraft || (!localEdit.draftBacked.title && !localEdit.draftBacked.description))
+      ? localEdit
+      : null;
+  const editing = local !== null || hasDraft;
+  const setEditing = useCallback((next: boolean) => {
+    if (!next) setLocalEdit(null);
+  }, []);
+  function fields(ticket: Ticket): TicketEditFields {
+    return {
+      title:
+        draftTitle ?? (local?.draftBacked.title ? ticket.title : (local?.title ?? ticket.title)),
+      description:
+        draftDescription ??
+        (local?.draftBacked.description
+          ? ticket.description
+          : (local?.description ?? ticket.description)),
+    };
+  }
+  function differs(field: TicketEditField, value: string, baseline: TicketEditFields) {
+    return field === "title"
+      ? value.trim() !== baseline.title.trim()
+      : value !== baseline.description;
+  }
+  function changes(ticket: Ticket): Partial<TicketEditFields> {
+    const current = fields(ticket);
+    const baseline = local?.baseline ?? ticket;
+    const drafted = { title: draftTitle, description: draftDescription };
+    const sent: Partial<TicketEditFields> = {};
+    for (const field of ["title", "description"] as const) {
+      const localOnly =
+        local && !local.draftBacked[field] && differs(field, local[field], baseline);
+      if ((drafted[field] !== null || localOnly) && differs(field, current[field], baseline)) {
+        sent[field] = field === "title" ? current[field].trim() : current[field];
+      }
+    }
+    return sent;
+  }
+  function isDirty(ticket: Ticket) {
+    return Object.keys(changes(ticket)).length > 0;
+  }
+  const titleInputRef = useRef<HTMLInputElement>(null);
+  const descriptionInputRef = useRef<HTMLTextAreaElement>(null);
+  const titleTriggerRef = useRef<HTMLButtonElement>(null);
+  const descriptionTriggerRef = useRef<HTMLButtonElement>(null);
+  const focusRequest = useRef<TicketEditField | null>(null);
+  const entryField = useRef<TicketEditField>("title");
+  const wasEditing = useRef<string | null>(null);
+  const queryClient = useQueryClient();
+  const mutationKey = [...factoryKeys.ticket(projectId, ticketId), "edit"];
+  const saving = useIsMutating({ mutationKey, exact: true }) > 0;
+  const status = useChangeStatus<TicketEditSubmission>(
+    mutationKey,
+    ({ sender }) => sender.owner === owner,
+  );
+  const error = editing && status.kind === "failed" ? status.error : null;
   const edit = useTicketWrite(
     projectId,
     ticketId,
-    (changes: TicketEdit) => updateTicket(projectId, ticketId, changes),
-    () => setEditing(false),
+    ({ sent }: TicketEditSubmission) => updateTicket(projectId, ticketId, sent),
+    {
+      mutationKey,
+      keepFailures: true,
+      onDone: ({ sent, sender, scope: submittedScope }) => {
+        for (const field of ["title", "description"] as const) {
+          const value = sent[field];
+          if (value !== undefined)
+            clearSentFactoryDrafts(projectId, ticketId, { [field]: value }, sender);
+        }
+        const cache = queryClient.getMutationCache();
+        // This save is still pending here, so it becomes the one bounded success kept until
+        // this owner lands another edit. Other pending attempts remain in flight.
+        for (const mutation of cache.findAll({ mutationKey, exact: true })) {
+          const earlier = mutation.state.variables as TicketEditSubmission | undefined;
+          if (mutation.state.status !== "pending" && earlier?.sender.owner === sender.owner)
+            cache.remove(mutation);
+        }
+        setLocalEdit((current) => (current?.scope === submittedScope ? null : current));
+      },
+    },
   );
   const changeStage = useTicketWrite(projectId, ticketId, (stageId: string) =>
     updateTicket(projectId, ticketId, { stage_id: stageId }),
   );
-  const writePending = edit.isPending || changeStage.isPending;
-  useEffect(() => {
-    if (editing) wasEditing.current = true;
-    else if (wasEditing.current && !writePending) {
-      if (document.activeElement === document.body) editButtonRef.current?.focus();
-      wasEditing.current = false;
+  const writePending = saving || changeStage.isPending;
+  useLayoutEffect(() => {
+    const request = focusRequest.current;
+    focusRequest.current = null;
+    if (request && editing && active) {
+      const input = request === "title" ? titleInputRef.current : descriptionInputRef.current;
+      if (canReturnFocusTo(input)) input.focus();
     }
-  }, [editing, writePending]);
+  });
+  useEffect(() => {
+    if (editing) wasEditing.current = scope;
+    else if (wasEditing.current === scope && !writePending) {
+      const trigger =
+        entryField.current === "title" ? titleTriggerRef.current : descriptionTriggerRef.current;
+      if (active && document.activeElement === document.body && canReturnFocusTo(trigger))
+        trigger.focus();
+      wasEditing.current = null;
+    }
+  }, [active, editing, scope, writePending]);
   return {
     formId,
-    editButtonRef,
+    titleInputRef,
+    descriptionInputRef,
+    titleTriggerRef,
+    descriptionTriggerRef,
     editing,
     setEditing,
-    title,
+    fields,
     setTitle,
-    description,
     setDescription,
-    edit,
     changeStage,
     writePending,
-    start: (ticket: Ticket) => {
-      setTitle(ticket.title);
-      setDescription(ticket.description);
+    saving,
+    error,
+    start: (ticket: Ticket, field: TicketEditField) => {
+      if (writePending) return;
+      if (!editing) {
+        const baseline = { title: ticket.title, description: ticket.description };
+        setLocalEdit({
+          scope,
+          ...baseline,
+          baseline,
+          draftBacked: { title: false, description: false },
+        });
+      }
       edit.reset();
-      setEditing(true);
+      if (status.kind === "failed") status.dismiss();
+      entryField.current = field;
+      focusRequest.current = field;
+    },
+    isDirty,
+    change: (
+      ticket: Ticket,
+      field: TicketEditField,
+      update: string | ((current: string) => string),
+    ) => {
+      const baseline = local?.baseline ?? { title: ticket.title, description: ticket.description };
+      (field === "title" ? setTitle : setDescription)((current) => {
+        const value =
+          typeof update === "function" ? update(current ?? fields(ticket)[field]) : update;
+        const next = { ...fields(ticket), [field]: value };
+        const changed = differs(field, value, baseline);
+        const draftBacked = {
+          title: (local?.draftBacked.title ?? false) || draftTitle !== null,
+          description: (local?.draftBacked.description ?? false) || draftDescription !== null,
+        };
+        draftBacked[field] = changed;
+        setLocalEdit({ scope, ...next, baseline, draftBacked });
+        return changed ? value : null;
+      });
+    },
+    cancel: () => {
+      if (writePending) return;
+      setTitle(null);
+      setDescription(null);
+      setEditing(false);
+      if (status.kind === "failed") status.dismiss();
+    },
+    save: (ticket: Ticket) => {
+      if (
+        !isDirty(ticket) ||
+        !fields(ticket).title.trim() ||
+        changeStage.isPending ||
+        queryClient.isMutating({ mutationKey, exact: true }) > 0
+      )
+        return;
+      edit.mutate({ sent: changes(ticket), sender: factoryDraftSender(), scope });
     },
   };
-}
-
-function LinkedSessions({ projectId, ticketId }: { projectId: string; ticketId: string }) {
-  const sessions = useInfiniteQuery({
-    queryKey: [...factoryKeys.ticket(projectId, ticketId), "sessions"],
-    queryFn: ({ pageParam }) => listTicketSessions(projectId, ticketId, pageParam),
-    initialPageParam: null as string | null,
-    getNextPageParam: (page) => page.next_cursor,
-  });
-  function retrySessions() {
-    if (sessions.isFetchNextPageError) void sessions.fetchNextPage();
-    else void sessions.refetch();
-  }
-  const links = sessions.data?.pages.flatMap((page) => page.data) ?? [];
-  if (sessions.isError && links.length === 0) {
-    return (
-      <div role="alert" className="text-sm text-muted-foreground">
-        Couldn’t load linked sessions.
-        <Button variant="ghost" size="xs" onClick={retrySessions}>
-          Try again
-        </Button>
-      </div>
-    );
-  }
-  if (links.length === 0) return null;
-  return (
-    <section aria-label="Linked sessions" className="flex flex-col gap-1.5">
-      <h3 className="text-sm font-medium text-muted-foreground">Linked sessions</h3>
-      <ul className="flex flex-col gap-1 text-sm">
-        {links.map((link) => (
-          <li key={link.session_id}>
-            <Link
-              to={`/c/${encodeURIComponent(link.session_id)}`}
-              className="underline-offset-2 hover:underline"
-            >
-              {link.involvement || "Open session"}
-            </Link>
-          </li>
-        ))}
-      </ul>
-      {sessions.isError && (
-        <div role="alert">
-          Couldn’t load more linked sessions.
-          <Button variant="ghost" size="xs" onClick={retrySessions}>
-            Try again
-          </Button>
-        </div>
-      )}
-      {sessions.hasNextPage && (
-        <Button
-          variant="ghost"
-          size="xs"
-          className="self-start"
-          disabled={sessions.isFetchingNextPage}
-          onClick={() => void sessions.fetchNextPage()}
-        >
-          {sessions.isFetchingNextPage ? "Loading…" : "Load more linked sessions"}
-        </Button>
-      )}
-    </section>
-  );
 }
 
 function TicketActivity({
@@ -456,48 +893,115 @@ function TicketActivity({
   ticketId,
   lastPosition,
   canEdit,
+  paused,
+  viewerId,
+  fileSessionId,
+  roles,
+  commentBox,
 }: {
   projectId: string;
   ticketId: string;
   lastPosition: number;
   canEdit: boolean;
+  paused: boolean;
+  viewerId: string | null;
+  fileSessionId: string | null;
+  roles: readonly ProjectIdentity[];
+  commentBox: RefObject<HTMLTextAreaElement | null>;
 }) {
-  const [text, setText] = useState("");
+  const [text, setText] = useFactoryDraft(projectId, ticketId, "comment");
+  const isMobile = useIsMobileViewport();
+  const media = useFactoryTicketMedia(projectId, ticketId, "comment", setText);
+  const queryClient = useQueryClient();
+  // One per ticket, so a post still pending when the panel reopens, or sign-in settles, isn't
+  // made twice.
+  const mutationKey = [...factoryKeys.ticket(projectId, ticketId), "comment"];
+  const posting = useIsMutating({ mutationKey }) > 0;
+  const firstUnreadPosition = useInitialUnreadPosition(projectId, ticketId, viewerId, paused);
   const comment = useTicketWrite(
     projectId,
     ticketId,
-    (body: string) => commentOnTicket(projectId, ticketId, body),
-    (posted) => setText((current) => (current.trim() === posted ? "" : current)),
+    ({ sent }: { sent: string; sender: FactoryDraftSender }) =>
+      commentOnTicket(projectId, ticketId, sent.trim()),
+    {
+      mutationKey,
+      onDone: ({ sent, sender }) =>
+        clearSentFactoryDrafts(projectId, ticketId, { comment: sent }, sender),
+    },
   );
   function post(event: FormEvent) {
     event.preventDefault();
-    if (text.trim()) comment.mutate(text.trim());
+    // Keyboard submits can arrive while the button is disabled.
+    if (
+      canEdit &&
+      text.trim() &&
+      text.length <= 2000 &&
+      !media.isBlocked() &&
+      queryClient.isMutating({ mutationKey }) === 0
+    ) {
+      comment.mutate({ sent: text, sender: factoryDraftSender() });
+    }
+  }
+  function commentKeyDown(event: KeyboardEvent<HTMLTextAreaElement>) {
+    if (event.defaultPrevented || isImeCompositionKeyEvent(event)) return;
+    if (isComposerAltNewlineKey(event)) {
+      event.preventDefault();
+      const input = event.currentTarget;
+      const retainedLength = input.value.length - (input.selectionEnd - input.selectionStart);
+      if (input.maxLength < 0 || retainedLength < input.maxLength) insertComposerText(input, "\n");
+    } else if (isComposerSendKey(event, readSubmitWithModEnter(), isMobile)) {
+      event.preventDefault();
+      if (!event.repeat) event.currentTarget.form?.requestSubmit();
+    }
   }
   return (
     <div className="flex flex-col gap-3">
-      <FactoryTicketActivity
-        projectId={projectId}
-        ticketId={ticketId}
-        lastPosition={lastPosition}
-      />
+      {!paused && (
+        <FactoryTicketActivity
+          projectId={projectId}
+          ticketId={ticketId}
+          lastPosition={lastPosition}
+          firstUnreadPosition={firstUnreadPosition}
+          viewerId={viewerId}
+          fileSessionId={fileSessionId}
+        />
+      )}
       {canEdit && (
         <form onSubmit={post} className="flex flex-col gap-2">
-          <Textarea
-            aria-label="Comment"
-            placeholder="Add a comment"
-            value={text}
-            maxLength={2000}
-            rows={3}
-            onChange={(event) => setText(event.target.value)}
-          />
+          <FactoryTicketMediaEditor
+            projectId={projectId}
+            text={text}
+            updateText={setText}
+            media={media}
+            disabled={posting}
+          >
+            <RoleMentionTextarea
+              ref={commentBox}
+              aria-label="Comment"
+              placeholder="Add a comment; @ mentions a role"
+              value={ticketMediaEditorText(text, projectId)}
+              maxLength={2000}
+              rows={3}
+              roles={roles}
+              onValueChange={(value) =>
+                setText((current) => replaceTicketMediaText(current, value, projectId))
+              }
+              onKeyDown={commentKeyDown}
+            />
+          </FactoryTicketMediaEditor>
+          {text.length > 2000 && (
+            <p role="alert" className="text-sm text-destructive">
+              Shorten the comment to 2000 characters before posting.
+            </p>
+          )}
           {comment.isError && <WriteError error={comment.error} />}
           <Button
             type="submit"
             size="sm"
             className="self-end"
-            disabled={!text.trim() || comment.isPending}
+            disabled={!text.trim() || posting || media.blocked || text.length > 2000}
           >
-            {comment.isPending ? "Posting…" : "Comment"}
+            {posting ? "Posting…" : "Comment"}
           </Button>
         </form>
       )}

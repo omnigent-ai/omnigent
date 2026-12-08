@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import re
 import uuid
@@ -123,6 +124,20 @@ def next_timer_time(task: ScheduledTask, after: int) -> int | None:
 def scheduled_trigger_key(scheduled_at: int) -> str:
     """Canonical occurrence key, distinct from manual requests and event deliveries."""
     return f"schedule:{scheduled_at}"
+
+
+def fire_offset_seconds(task_id: str, window_s: float) -> int:
+    """A task's stable fire-stagger delay within *window_s* seconds; 0 when it is 0.
+
+    The sha256 of the task ID keeps one task's offset identical across
+    processes and replicas; ``hash()`` is randomized per process and must not
+    be used. Callers clamp *window_s* so an offset never reaches the task's
+    next occurrence.
+    """
+    window = int(window_s)
+    if window <= 0:
+        return 0
+    return int.from_bytes(hashlib.sha256(task_id.encode("utf-8")).digest()[:8], "big") % window
 
 
 def manual_trigger_key(authorized_session_id: str | None = None) -> str:

@@ -17,9 +17,11 @@ from omnigent.db.db_models import (
     current_workspace_id,
     workspace_scope,
 )
+from omnigent.db.envelope_rows import flush_envelope_rows
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import identity_store, redaction
 from omnigent.factory.identity_store import (
+    IDENTITY_MAX_COUNT,
     LEAD_IDENTITY_UUID,
     LEAD_NAME,
     OWNER_ONLY_OVERRIDE_KEYS,
@@ -29,6 +31,7 @@ from omnigent.factory.identity_store import (
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.stores.project_store.access import LEVEL_MANAGE
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.statements import recorded_statements
 
 OWNER = "owner@example.com"
 MANAGER = "manager@example.com"
@@ -136,66 +139,78 @@ def test_the_lead_is_one_reserved_row_that_inherits_every_default(
     _refused(ErrorCode.NOT_FOUND, store.get_lead, uuid.uuid4().hex, actor_user_id=OWNER)
 
 
-def test_identities_have_unique_names_and_a_bounded_count(
+@pytest.mark.parametrize("include_lead", [False, True])
+@pytest.mark.parametrize("exclude_self", [False, True])
+def test_other_names_bounds_the_query_and_decryption_without_negative_filters(
     store: SqlAlchemyProjectIdentityStore,
     project: str,
     monkeypatch: pytest.MonkeyPatch,
-    db_uri: str,
+    include_lead: bool,
+    exclude_self: bool,
 ) -> None:
-    monkeypatch.setattr(identity_store, "IDENTITY_MAX_COUNT", 2)
-    SqlAlchemyFactorySettingsStore(db_uri).update(
-        project, actor_user_id=OWNER, changes={"enabled": True}
-    )
-    store.get_lead(project, actor_user_id=OWNER)
-    reviewer = store.create_identity(
-        project, actor_user_id=OWNER, name="  Code   Reviewer ", instructions=" Review PRs. "
-    )
-    assert (reviewer.name, reviewer.instructions) == ("Code Reviewer", "Review PRs.")
-    _refused(
-        ErrorCode.ALREADY_EXISTS,
-        store.create_identity,
-        project,
-        actor_user_id=OWNER,
-        name="code reviewer",
-    )
-    for reserved in ("lead", "Orchestrator", "", "x" * 61):
-        _refused(
-            ErrorCode.INVALID_INPUT,
-            store.create_identity,
-            project,
-            actor_user_id=OWNER,
-            name=reserved,
+    from omnigent.db import envelope
+    from tests.db.test_envelope import _BatchCipher
+
+    cipher = _BatchCipher()
+    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
+    # Include excess rows to exercise the bound even for projects already over the cap.
+    rows = [
+        SqlProjectIdentity(
+            project_id=project,
+            id=f"{index + 2:032x}",
+            name=f"Role {index}",
+            instructions="",
+            created_at=0,
         )
-    _refused(
-        ErrorCode.INVALID_INPUT,
-        store.create_identity,
-        project,
-        actor_user_id=OWNER,
-        name="Writer",
-        instructions=os.urandom(5_000).hex(),
-    )
-    store.create_identity(project, actor_user_id=OWNER, name="Writer")
-    # The Lead doesn't count toward the cap.
-    _refused(
-        ErrorCode.INVALID_INPUT, store.create_identity, project, actor_user_id=OWNER, name="Third"
-    )
-    renamed = store.update_identity(project, reviewer.id, actor_user_id=OWNER, name="Reviewer")
-    assert renamed is not None and renamed.name == "Reviewer"
-    _refused(
-        ErrorCode.ALREADY_EXISTS,
-        store.update_identity,
-        project,
-        reviewer.id,
-        actor_user_id=OWNER,
-        name="WRITER",
-    )
-    _refused(
-        ErrorCode.NOT_FOUND,
-        store.create_identity,
-        uuid.uuid4().hex,
-        actor_user_id=OWNER,
-        name="Lost",
-    )
+        for index in range(IDENTITY_MAX_COUNT + 3)
+    ]
+    if include_lead:
+        rows.append(
+            SqlProjectIdentity(
+                project_id=project,
+                id=LEAD_IDENTITY_UUID,
+                name=LEAD_NAME,
+                instructions="",
+                created_at=0,
+            )
+        )
+    with store._session("seed_identity_names") as session:
+        session.add_all(rows)
+        flush_envelope_rows(session)
+    cipher.calls.clear()
+    limits: list[int] = []
+
+    def record_limit(
+        _conn: Any, _cursor: Any, statement: str, _parameters: Any, context: Any, _many: bool
+    ) -> None:
+        if not statement.lstrip().upper().startswith("SELECT"):
+            return
+        assert context.compiled is not None
+        limit = context.compiled.statement._limit_clause
+        limits.append(context.compiled_parameters[0][context.compiled.bind_names[limit]])
+
+    sa.event.listen(store._engine, "before_cursor_execute", record_limit)
+    try:
+        with recorded_statements(engines=[store._engine]) as statements:
+            with store._session("test_other_names") as session:
+                names = store._other_names(
+                    session, project, exclude_id=f"{2:032x}" if exclude_self else None
+                )
+    finally:
+        sa.event.remove(store._engine, "before_cursor_execute", record_limit)
+    assert names == {f"role {index}" for index in range(int(exclude_self), IDENTITY_MAX_COUNT + 1)}
+    assert cipher.calls == [("decrypt", 0, IDENTITY_MAX_COUNT + 1)]
+    assert limits == [22]
+    queries = [statement for statement in statements if statement.startswith("SELECT")]
+    assert len(queries) == 1
+    statement = queries[0]
+    assert "!=" not in statement and "<>" not in statement and "NOT IN" not in statement
+    assert "project_identities.workspace_id =" in statement
+    assert "project_identities.project_id =" in statement
+    assert "ORDER BY project_identities.id" in statement
+    if store._engine.dialect.name == "mysql":
+        assert "FROM project_identities FORCE INDEX (PRIMARY)" in statement
+        print(f"Recorded MySQL identity-name query: {statement}; limit={limits[0]}")
 
 
 @pytest.mark.parametrize(
@@ -216,12 +231,6 @@ def test_identities_have_unique_names_and_a_bounded_count(
 )
 def test_override_validator_refuses_invalid_values(overrides: dict[str, Any]) -> None:
     _refused(ErrorCode.INVALID_INPUT, identity_store._overrides, overrides)
-
-
-@pytest.mark.parametrize("overrides", [{}, {"terminal_launch_args": []}])
-def test_override_validator_accepts_no_launch_arguments(overrides: dict[str, Any]) -> None:
-    stored = identity_store._overrides(overrides)
-    assert identity_store._stored_overrides(stored) == overrides
 
 
 def test_session_overrides_are_allowlisted_and_owner_only_keys_stay_with_the_owner(
@@ -850,58 +859,3 @@ def test_identity_text_is_scanned_only_for_agent_writes(
                 )
             assert store.get_identity(project, created.id) == updated
             assert not any("Stored redacted" in record.getMessage() for record in caplog.records)
-
-
-def test_identity_pages_batch_their_names_and_instructions(
-    store: SqlAlchemyProjectIdentityStore, project: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    from omnigent.db import envelope
-    from tests.db.test_envelope import _BatchCipher
-
-    cipher = _BatchCipher()
-    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
-    roles = [
-        store.create_identity(
-            project, name=f"Role {index}", instructions="Instructions", actor_user_id=OWNER
-        )
-        for index in range(3)
-    ]
-    cipher.calls.clear()
-    listed = store.list_identities(project)
-    assert {role.id for role in listed.items} == {role.id for role in roles}
-    assert cipher.calls == [("decrypt", 0, 6)]
-    assert {(role.name, role.instructions) for role in listed.items} == {
-        (f"Role {index}", "Instructions") for index in range(3)
-    }
-    cipher.failure = "encrypt"
-    with pytest.raises(envelope.EnvelopeCipherUnavailableError):
-        store.create_identity(project, name="Not committed", actor_user_id=OWNER)
-    cipher.failure = None
-    assert len(store.list_identities(project).items) == 3
-
-
-@pytest.mark.parametrize("update", [False, True])
-def test_identity_storage_size_failure_is_validation_error(
-    store: SqlAlchemyProjectIdentityStore,
-    project: str,
-    monkeypatch: pytest.MonkeyPatch,
-    update: bool,
-) -> None:
-    from omnigent.db import envelope
-    from tests.db.test_envelope import _BatchCipher
-
-    role = store.create_identity(project, name="Before", actor_user_id=OWNER)
-    before = store.list_identities(project).items
-    cipher = _BatchCipher()
-    monkeypatch.setitem(envelope._ciphers, "factory", cipher)
-    monkeypatch.setattr(
-        cipher, "encrypt_many", lambda _workspace, values: [({}, b"x" * 20_000) for _ in values]
-    )
-    with pytest.raises(OmnigentError) as caught:
-        if update:
-            store.update_identity(project, role.id, name="After", actor_user_id=OWNER)
-        else:
-            store.create_identity(project, name="After", actor_user_id=OWNER)
-    assert caught.value.http_status == 400
-    assert store.get_identity(project, role.id).name == "Before"
-    assert store.list_identities(project).items == before

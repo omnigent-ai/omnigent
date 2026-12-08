@@ -12,21 +12,23 @@ export const STRIP_BUTTON_WIDTH = 20;
 /** The least the title shows at, above the floor. */
 export const STRIP_TITLE_MIN_WIDTH = 48;
 export interface PaneStripParts {
-  /** How many actions the pane has, in the order they stay: Split Right, Split Down, Maximize, Close. */
+  /** How many actions the pane has, in the order they stay: Split right, Split down, Maximize, Close. */
   actions: number;
   /** The pane is maximized and can be restored: Restore always shows. */
   restore: boolean;
-  /** Other parts that always show, such as a status or Show Chat, by width. */
+  /** Other parts that always show, such as a status or Show chat, by width. */
   fixed?: readonly number[];
 }
 
 export interface PaneStripLayout {
-  /** Below the floor: the icon and title (kept for screen readers) give way to the controls. */
+  /** Below the floor: the title (kept for screen readers) and the actions give way to the controls. */
   compact: boolean;
   /** How many of the pane's actions show as buttons, from the first; the rest give way. */
   actions: number;
   /** The title shows; otherwise it's for screen readers only. */
   title: boolean;
+  /** The row has room for the pane's icon; below the floor only a movable pane shows it, as its grip. */
+  icon: boolean;
 }
 
 /** The row's width for `parts` widths: padding, each part and the gaps between them. */
@@ -58,16 +60,19 @@ export const PANE_STRIP_MIN_WIDTH = paneStripMinWidth({
 export function paneStripLayout(paneWidth: number, parts: PaneStripParts): PaneStripLayout {
   const width = Number.isFinite(paneWidth) ? Math.max(0, Math.floor(paneWidth)) : 0;
   const base = stripRowWidth(permanentParts(parts, true));
-  if (width < base) return { compact: true, title: false, actions: 0 };
+  if (width < base) {
+    const icon = width >= stripRowWidth(permanentParts(parts, false, true));
+    return { compact: true, title: false, actions: 0, icon };
+  }
   const room = width - base;
   const actions = Math.min(parts.actions, Math.floor(room / (STRIP_BUTTON_WIDTH + STRIP_GAP)));
-  return { compact: false, title: true, actions };
+  return { compact: false, title: true, actions, icon: true };
 }
 
 /** The pixels the layout's shown parts take, the title at its least; never more than the width above the floor. */
 export function paneStripShownWidth(layout: PaneStripLayout, parts: PaneStripParts): number {
   const shown = [
-    ...permanentParts(parts, layout.title && !layout.compact, !layout.compact),
+    ...permanentParts(parts, layout.title && !layout.compact, layout.icon),
     ...Array.from({ length: layout.actions }, () => STRIP_BUTTON_WIDTH),
   ];
   return stripRowWidth(shown);

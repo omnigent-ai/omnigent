@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 
 from omnigent.spaces.access import TEMPLATE_ONLY
-from omnigent.spaces.service import SpaceService
+from omnigent.spaces.service import SpaceError, SpaceService
 from omnigent.stores.space_store import CapacityExceeded, Conflict, InvalidInput, NotFound
 from tests.spaces.conftest import READ, Fixture, person
 
@@ -56,10 +56,9 @@ def revision(service: SpaceService, app: dict, defaults=None, html="<main>v1</ma
 
 def publish_template(spaces: Fixture) -> dict:
     owner = spaces.service(1)
-    app = owner.create("Synthetic course")
+    app = owner.create("Synthetic course", as_template=True)
     created = revision(owner, app)
     app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
-    owner.set_share_mode(app["id"], {"mode": "template"})
     # Live records the template's users must never get.
     for collection, record_id, value in (
         ("courses", "live", {}),
@@ -173,18 +172,254 @@ def test_revoking_or_deleting_the_template_leaves_spaces_made_from_it(spaces: Fi
     assert ids(user, user.get(made["id"]), "lessons") == ["l1"]
 
 
-def test_share_modes_switch_only_while_unshared(spaces: Fixture) -> None:
+def test_the_share_mode_is_fixed_at_creation(spaces: Fixture) -> None:
     owner = spaces.service(1)
     app = owner.create("Synthetic board")
     assert app["share_mode"] == "space"
+    assert owner.create("Synthetic course", as_template=True)["share_mode"] == "template"
+    # Refused whether or not it is shared; naming the mode it already has changes nothing.
+    with pytest.raises(Conflict) as refused:
+        owner.set_share_mode(app["id"], {"mode": "template"})
+    assert refused.value.reason == "mode_fixed"
     spaces.access.share(app, 2, READ)
     with pytest.raises(Conflict) as refused:
         owner.set_share_mode(app["id"], {"mode": "template"})
-    assert refused.value.reason == "grants_exist"
-    spaces.access.forget(app["id"])
-    assert owner.set_share_mode(app["id"], {"mode": "template"})["share_mode"] == "template"
+    assert refused.value.reason == "mode_fixed"
+    assert owner.set_share_mode(app["id"], {"mode": "space"})["share_mode"] == "space"
     with pytest.raises(InvalidInput):
         owner.set_share_mode(app["id"], {"mode": "public"})
+
+
+def test_as_template_must_be_a_boolean(spaces: Fixture) -> None:
+    with pytest.raises(InvalidInput):
+        spaces.service(1).create("Synthetic course", as_template="yes")
+
+
+def test_an_agent_cannot_publish_a_template_but_its_owner_can(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = owner.create("Synthetic course", as_template=True)
+    created = revision(owner, app)
+    body = {"revision_id": created["id"], "if_version": None}
+    with pytest.raises(SpaceError) as refused:
+        owner.publish(app["id"], body, from_agent=True)
+    assert refused.value.status == 403 and refused.value.code == "PERMISSION_DENIED"
+    assert owner.get(app["id"])["published_revision"] is None
+
+    published = owner.publish(app["id"], body)
+    assert published["published_revision"] == created["id"]
+
+
+def test_an_agent_still_publishes_a_space(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = owner.create("Synthetic board")
+    created = revision(owner, app)
+    published = owner.publish(
+        app["id"], {"revision_id": created["id"], "if_version": None}, from_agent=True
+    )
+    assert published["published_revision"] == created["id"]
+
+
+def test_using_a_template_without_sample_data_starts_with_no_records(spaces: Fixture) -> None:
+    app = publish_template(spaces)
+    user = spaces.service(2)
+    with_samples = user.use_template(app["template_id"], {"name": "Samples"})
+    bare = user.use_template(app["template_id"], {"name": "Bare", "sample_data": False})
+
+    assert ids(user, with_samples, "courses") == ["c1"]
+    assert ids(user, bare, "courses") == [] and ids(user, bare, "lessons") == []
+    assert bare["published_revision"]
+    with pytest.raises(InvalidInput):
+        user.use_template(app["template_id"], {"sample_data": "no"})
+
+
+def test_a_grant_landing_while_a_template_is_created_removes_the_new_space(
+    spaces: Fixture,
+) -> None:
+    from omnigent.spaces import service as service_module
+
+    owner = spaces.service(1)
+    real = service_module.SpaceService._save_settings
+
+    def grant_first(self, space, **changes):  # type: ignore[no-untyped-def]
+        # An ordinary grant lands in the window before the template mode is saved.
+        if changes.get("mode") == "template":
+            spaces.access.share({"id": space.id}, 2, READ)
+        return real(self, space, **changes)
+
+    service_module.SpaceService._save_settings = grant_first  # type: ignore[method-assign]
+    try:
+        with pytest.raises(Conflict) as refused:
+            owner.create("Synthetic course", as_template=True)
+    finally:
+        service_module.SpaceService._save_settings = real  # type: ignore[method-assign]
+
+    assert refused.value.reason == "busy"
+    assert owner.list_owned()["items"] == []
+    assert spaces.access.grants == {}
+
+
+def test_a_failed_grant_check_removes_the_new_template_and_its_grants(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.spaces import service as service_module
+
+    owner = spaces.service(1)
+    real = service_module.SpaceService._save_settings
+
+    def grant_then_save(self, space, **changes):  # type: ignore[no-untyped-def]
+        if changes.get("mode") == "template":
+            spaces.access.share({"id": space.id}, 2, READ)
+        return real(self, space, **changes)
+
+    def unreadable(space_id: str, mode: str) -> bool:
+        raise OSError("grants unreadable")
+
+    monkeypatch.setattr(service_module.SpaceService, "_save_settings", grant_then_save)
+    monkeypatch.setattr(spaces.access, "has_grants_outside_mode", unreadable)
+
+    with pytest.raises(OSError):
+        owner.create("Synthetic course", as_template=True)
+    assert owner.list_owned()["items"] == []
+    assert spaces.access.grants == {}
+
+
+def test_a_template_reports_the_viewers_newest_unpublished_draft(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = owner.create("Synthetic course", as_template=True)
+    assert owner.get(app["id"])["pending_revision_id"] is None
+    first = revision(owner, app)
+    assert owner.get(app["id"])["pending_revision_id"] == first["id"]
+    published = owner.publish(app["id"], {"revision_id": first["id"], "if_version": None})
+    assert published["pending_revision_id"] is None
+    second = revision(owner, app, html="<main>v2</main>")
+    assert owner.get(app["id"])["pending_revision_id"] == second["id"]
+    # Publish the newer one, then republish the older: the newer stays published, not pending.
+    newer = owner.publish(
+        app["id"], {"revision_id": second["id"], "if_version": published["version"]}
+    )
+    assert newer["pending_revision_id"] is None
+    rolled_back = owner.publish(
+        app["id"], {"revision_id": first["id"], "if_version": newer["version"]}
+    )
+    assert rolled_back["published_revision"] == first["id"]
+    assert rolled_back["pending_revision_id"] is None
+    assert owner.get(app["id"])["pending_revision_id"] is None
+    # Only someone who may publish is told; a viewer is not.
+    spaces.access.share(app, 2, READ)
+    assert spaces.service(2).get(app["id"])["pending_revision_id"] is None
+
+
+def test_a_pending_draft_write_that_loses_to_another_upload_is_retried(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.spaces.documents import ImmutableDocumentStore
+
+    owner = spaces.service(1)
+    app = owner.create("Synthetic course", as_template=True)
+    real_create, real_replace = ImmutableDocumentStore.create, ImmutableDocumentStore.replace
+    lost = {"create": 1, "replace": 1}
+
+    def lose_once(name, real):  # type: ignore[no-untyped-def]
+        def wrapped(self, collection, *args, **kwargs):  # type: ignore[no-untyped-def]
+            # Another upload of the viewer's wrote the pending document first, once.
+            if collection == "pending" and lost[name]:
+                lost[name] -= 1
+                raise Conflict("pending changed", reason="version_mismatch")
+            return real(self, collection, *args, **kwargs)
+
+        return wrapped
+
+    monkeypatch.setattr(ImmutableDocumentStore, "create", lose_once("create", real_create))
+    monkeypatch.setattr(ImmutableDocumentStore, "replace", lose_once("replace", real_replace))
+    first = revision(owner, app)  # The pending document is created after one lost write.
+    assert owner.get(app["id"])["pending_revision_id"] == first["id"]
+    second = revision(owner, app, html="<main>v2</main>")  # Replaced after one lost write.
+    assert owner.get(app["id"])["pending_revision_id"] == second["id"]
+
+
+def test_an_ordinary_space_keeps_no_pending_draft(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from omnigent.spaces.documents import ImmutableDocumentStore
+
+    owner = spaces.service(1)
+    app = owner.create("Synthetic board")
+    writes: list[str] = []
+    real_create = ImmutableDocumentStore.create
+
+    def spy(self, collection, *args, **kwargs):  # type: ignore[no-untyped-def]
+        writes.append(collection)
+        return real_create(self, collection, *args, **kwargs)
+
+    monkeypatch.setattr(ImmutableDocumentStore, "create", spy)
+    first = revision(owner, app)
+    second = revision(owner, app, html="<main>v2</main>")
+    assert "pending" not in writes
+    assert owner.get(app["id"])["pending_revision_id"] is None
+    assert first["id"] != second["id"]
+
+
+def test_a_template_page_carries_its_page_and_defaults_and_nothing_else(spaces: Fixture) -> None:
+    app = publish_template(spaces)
+    # A newer draft, with other page and defaults, must not show on the template's page.
+    revision(spaces.service(1), app, defaults={}, html="<main>private draft</main>")
+    page = spaces.service(2).template(app["template_id"])
+    assert set(page) == {
+        "template_id",
+        "name",
+        "owner_id",
+        "owner_email",
+        "browse_url",
+        "revision",
+    }
+    assert page["revision"]["html"] == "<main>v1</main>"
+    assert page["revision"]["sdk_version"] == 1
+    assert page["revision"]["collection_defaults"] == DEFAULTS
+
+
+def test_a_viewers_templates_page_through_their_own_and_then_the_shared_ones(
+    spaces: Fixture,
+) -> None:
+    shared = publish_template(spaces)  # Its owner's, shared with person 2 as a template.
+    user = spaces.service(2)
+    for number in range(2):
+        made = user.create(f"Mine {number}", as_template=True)
+        created = revision(user, made)
+        user.publish(made["id"], {"revision_id": created["id"], "if_version": None})
+
+    # Ordinary and unpublished spaces come before the published ones in the owner's index.
+    user.create("Plain board")
+    user.create("Unpublished course", as_template=True)
+    seen: list[tuple[str, str]] = []
+    cursor = None
+    for _ in range(10):
+        page = user.templates(limit=1, cursor=cursor)
+        assert len(page["items"]) <= 1
+        seen += [(item["name"], item["shared_via"]) for item in page["items"]]
+        cursor = page["next_cursor"]
+        if cursor is None:
+            break
+    assert cursor is None
+    # The viewer's own first, in their index order, then the shared one.
+    assert [via for _, via in seen] == ["owner", "owner", "user"], shared["template_id"]
+    assert sorted(name for name, _ in seen) == [
+        "Mine 0",
+        "Mine 1",
+        "Synthetic course",
+    ]
+
+
+def test_owners_list_their_own_published_templates(spaces: Fixture) -> None:
+    owner = spaces.service(1)
+    app = publish_template(spaces)
+    owner.create("Unpublished course", as_template=True)
+    owner.create("Synthetic board")
+
+    listed = owner.templates()["items"]
+    assert [(item["template_id"], item["shared_via"]) for item in listed] == [
+        (app["template_id"], "owner")
+    ]
+    assert listed[0]["name"] == "Synthetic course" and listed[0]["owner_id"] == person(1)
 
 
 def test_a_space_mode_space_is_no_template(spaces: Fixture) -> None:
@@ -219,10 +454,9 @@ def test_drafts_stay_in_the_uploaders_own_folder_until_published(spaces: Fixture
 
 def test_the_name_lives_in_the_settings_from_create(spaces: Fixture) -> None:
     owner = spaces.service(1)
-    app = owner.create("First name")
+    app = owner.create("First name", as_template=True)
     created = revision(owner, app)
     app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
-    owner.set_share_mode(app["id"], {"mode": "template"})
     assert owner.template(app["template_id"])["name"] == "First name"
     owner.rename(app["id"], {"name": "Second name"})
     assert owner.template(app["template_id"])["name"] == "Second name"
@@ -401,6 +635,134 @@ def test_a_publish_whose_copy_fails_changes_nothing_for_template_users(
     assert user.template(app["template_id"])["revision"]["id"] == app["published_revision"]
 
 
+def test_a_publish_that_fails_after_its_copy_keeps_the_draft_pending(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The copy is made before the publication is written: when the write then fails, the
+    publication is unchanged and the draft the copy came from is still pending."""
+    from omnigent.spaces.documents import ImmutableDocumentStore
+
+    owner = spaces.service(1)
+    app = owner.create("Synthetic course", as_template=True)
+    first = revision(owner, app)
+    published = owner.publish(app["id"], {"revision_id": first["id"], "if_version": None})
+    newer = revision(owner, app, html="<main>v2</main>")
+    assert owner.get(app["id"])["pending_revision_id"] == newer["id"]
+
+    def failing_write(self, collection, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if collection == "publication":
+            raise OSError(5, "Input/output error")
+        return real_write(self, collection, *args, **kwargs)
+
+    real_write = ImmutableDocumentStore.replace
+    monkeypatch.setattr(ImmutableDocumentStore, "replace", failing_write)
+    with pytest.raises(OSError):
+        owner.publish(app["id"], {"revision_id": newer["id"], "if_version": published["version"]})
+    monkeypatch.undo()
+
+    current = owner.get(app["id"])
+    assert current["published_revision"] == first["id"]
+    assert current["pending_revision_id"] == newer["id"]
+
+
+def test_a_publish_before_or_after_a_template_is_created_leaves_no_agent_published_template(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A space is discoverable before its template mode is saved. An agent that publishes in
+    that window (the space still reads as a space) must not leave a template it published: the
+    new space is removed instead, and an agent's publish after the mode is saved is refused."""
+    from omnigent.spaces import service as service_module
+
+    owner = spaces.service(1)
+    real_make = service_module.SpaceService._make_template
+    published_meanwhile: list[str] = []
+
+    def agent_publishes_first(self, space):  # type: ignore[no-untyped-def]
+        # The window: the space exists, its mode isn't saved yet.
+        created = self.create_revision(
+            space.id, {"html": "<main/>", "sdk_version": 1, "capabilities": []}
+        )
+        published = self.publish(
+            space.id, {"revision_id": created["id"], "if_version": None}, from_agent=True
+        )
+        published_meanwhile.append(published["published_revision"])
+        return real_make(self, space)
+
+    monkeypatch.setattr(service_module.SpaceService, "_make_template", agent_publishes_first)
+    with pytest.raises(Conflict) as refused:
+        owner.create("Synthetic course", as_template=True)
+    assert refused.value.reason == "busy" and published_meanwhile
+    assert owner.list_owned()["items"] == []
+
+    monkeypatch.undo()
+    app = owner.create("Synthetic course", as_template=True)
+    created = revision(owner, app)
+    with pytest.raises(SpaceError) as after:
+        owner.publish(
+            app["id"], {"revision_id": created["id"], "if_version": None}, from_agent=True
+        )
+    assert after.value.status == 403
+
+
+def test_a_publication_keeps_a_bounded_history_and_publishing_keeps_working(
+    spaces: Fixture,
+) -> None:
+    """The publication document has a size limit, so its list of published revisions is bounded;
+    publishing many distinct revisions still works."""
+    from omnigent.spaces import service as service_module
+
+    owner = spaces.service(1)
+    app = owner.create("Synthetic course", as_template=True)
+    version = None
+    count = service_module.MAX_PUBLISHED_REVISIONS + 3
+    for number in range(count):
+        draft = revision(owner, app, html=f"<main>{number}</main>")
+        version = owner.publish(app["id"], {"revision_id": draft["id"], "if_version": version})[
+            "version"
+        ]
+    history = owner._publication(spaces.store.get(app["id"]))["value"]["published"]
+    assert len(history) == service_module.MAX_PUBLISHED_REVISIONS
+    assert owner.get(app["id"])["pending_revision_id"] is None
+
+
+def test_a_publish_that_fails_only_in_clearing_its_pending_draft_still_succeeds(
+    spaces: Fixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Clearing the pending draft is best effort. When it fails after the publication is
+    written, the publish succeeds, and rolling back to an older revision doesn't bring the
+    published draft back as pending."""
+    from omnigent.spaces.documents import ImmutableDocumentStore
+
+    owner = spaces.service(1)
+    app = owner.create("Synthetic course", as_template=True)
+    older = revision(owner, app, html="<main>older</main>")
+    first = owner.publish(app["id"], {"revision_id": older["id"], "if_version": None})
+    draft = revision(owner, app)
+    real_replace = ImmutableDocumentStore.replace
+
+    def failing_pending(self, collection, *args, **kwargs):  # type: ignore[no-untyped-def]
+        if collection == "pending":
+            raise OSError(5, "Input/output error")
+        return real_replace(self, collection, *args, **kwargs)
+
+    monkeypatch.setattr(ImmutableDocumentStore, "replace", failing_pending)
+    published = owner.publish(
+        app["id"], {"revision_id": draft["id"], "if_version": first["version"]}
+    )
+    monkeypatch.undo()
+    assert published["published_revision"] == draft["id"]
+    assert owner.get(app["id"])["pending_revision_id"] is None
+
+    # Roll back to the older revision: the draft still names its pending pointer, but it was
+    # published, so it stays absent.
+    rolled = owner.publish(
+        app["id"], {"revision_id": older["id"], "if_version": published["version"]}
+    )
+    assert rolled["published_revision"] == older["id"]
+    assert rolled["pending_revision_id"] is None
+    assert owner.get(app["id"])["pending_revision_id"] is None
+
+
 def test_shared_templates_page_without_skipping_when_one_becomes_unavailable(
     spaces: Fixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -443,10 +805,9 @@ def test_a_rename_that_stops_between_its_writes_is_repaired_on_the_next_read(
     from omnigent.spaces import service as service_module
 
     owner = spaces.service(1)
-    app = owner.create("First name")
+    app = owner.create("First name", as_template=True)
     created = revision(owner, app)
     app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
-    owner.set_share_mode(app["id"], {"mode": "template"})
     real = service_module.SpaceService._save_settings
 
     def fail_name(self, space, **changes):  # type: ignore[no-untyped-def]
@@ -506,10 +867,9 @@ def test_template_reads_lock_what_full_scope_writers_lock(spaces: Fixture) -> No
 
 def test_a_stale_read_never_undoes_a_finished_rename(spaces: Fixture) -> None:
     owner = spaces.service(1)
-    app = owner.create("First name")
+    app = owner.create("First name", as_template=True)
     created = revision(owner, app)
     app = owner.publish(app["id"], {"revision_id": created["id"], "if_version": None})
-    owner.set_share_mode(app["id"], {"mode": "template"})
     stale = spaces.store.get(app["id"])  # Read with the first name.
     owner.rename(app["id"], {"name": "Second name"})
 

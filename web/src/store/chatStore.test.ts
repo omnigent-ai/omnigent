@@ -84,7 +84,6 @@ import {
   handleSessionEvent,
   hydrateLocalConversation,
   initChatStore,
-  isListeningForInitialPrompt,
   isTempConvId,
   onPendingInitialPrompt,
   pumpStreamEvents,
@@ -4848,6 +4847,25 @@ describe("chatStore — submitApproval", () => {
     expect(useChatStore.getState().blocks[0]).toMatchObject({
       status: "pending",
       nativeDelivery: { state: "unconfirmed", attempt: "retry-1", action: "decline" },
+    });
+  });
+
+  it("keeps a verdict the server didn't take, with why, so its card can retry it", async () => {
+    useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_retry")] });
+
+    fetchMock.mockImplementationOnce(() => Promise.reject(new TypeError("Failed to fetch")));
+    await useChatStore.getState().submitApproval("elic_retry", "accept");
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "pending",
+      response: null,
+      sendFailure: { reason: "offline", action: "accept" },
+    });
+
+    fetchMock.mockImplementationOnce(() => mockResponse({}, { ok: false, status: 403 }));
+    await useChatStore.getState().submitApproval("elic_retry", "decline");
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "pending",
+      sendFailure: { reason: "forbidden", action: "decline" },
     });
   });
 
@@ -11355,12 +11373,9 @@ describe("pending initial prompt transport", () => {
   it("tells a page's listener about prompts stashed for its conversation, until it unsubscribes", () => {
     const heard: string[] = [];
     const stop = onPendingInitialPrompt("conv_listened", () => heard.push("conv_listened"));
-    expect(isListeningForInitialPrompt("conv_listened")).toBe(true);
-    expect(isListeningForInitialPrompt("conv_other")).toBe(false);
     setPendingInitialPrompt("conv_listened", { text: "first", skill: null });
     setPendingInitialPrompt("conv_other", { text: "elsewhere", skill: null });
     stop();
-    expect(isListeningForInitialPrompt("conv_listened")).toBe(false);
     setPendingInitialPrompt("conv_listened", { text: "second", skill: null });
     expect(heard).toEqual(["conv_listened"]);
     expect(consumePendingInitialPrompt("conv_listened")?.text).toBe("first");

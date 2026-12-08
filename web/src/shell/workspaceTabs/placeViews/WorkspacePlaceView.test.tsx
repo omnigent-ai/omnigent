@@ -1,10 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { useState, type ComponentProps } from "react";
+import { useContext, useState, type ComponentProps } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { TooltipProvider } from "@/components/ui/tooltip";
+import { ReviewFilterMemoryScope } from "@/components/diff-review/reviewFilterMemory";
 import { isMacPlatform } from "@/lib/hotkeys";
 import type { PullRequestPageBody } from "@/pullRequestPage/PullRequestPageBody";
 import type * as ReviewLayout from "@/components/diff-review/reviewLayout";
@@ -32,6 +33,8 @@ const captured = vi.hoisted(() => ({
   list: null as ComponentProps<typeof PullRequestPanel> | null,
   page: null as ComponentProps<typeof PullRequestPageBody> | null,
   review: null as ComponentProps<typeof ChangesReview> | null,
+  /** Whose filters the review remembers, as the review reads it. */
+  filterMemoryScope: undefined as string | null | undefined,
 }));
 
 // Unmeasured counts as wide; a test sets a width to see the narrow page's popover tree.
@@ -98,6 +101,7 @@ vi.mock("@/pullRequestPage/PullRequestPageBody", () => ({
 vi.mock("@/shell/ChangesReview", () => ({
   ChangesReview: (props: ComponentProps<typeof ChangesReview>) => {
     captured.review = props;
+    captured.filterMemoryScope = useContext(ReviewFilterMemoryScope);
     return <div data-testid="changes-review" />;
   },
 }));
@@ -149,6 +153,7 @@ function renderView(
     return (
       <WorkspacePlaceView
         conversationId="conv_1"
+        tabId="tab_1"
         place={place}
         filesTab={filesTab}
         active={active}
@@ -227,12 +232,15 @@ describe("Files tab", () => {
     expect(captured.tree?.activePath).toBeUndefined();
   });
 
-  it("opens tree clicks in this tab and ⌘-clicks in a new one", () => {
+  it("opens tree clicks in this tab, by its id, and ⌘-clicks in a new one", () => {
     const { onOpen } = renderView({ kind: "files" });
     captured.tree!.onFileSelect("src/a.ts");
     captured.tree!.onFileSelect("src/b.ts", { newTab: true });
     expect(onOpen.mock.calls).toEqual([
-      [{ place: { kind: "files", path: "src/a.ts" } }, { opener: "user", origin: "files-tree" }],
+      [
+        { place: { kind: "files", path: "src/a.ts" }, tab: "tab_1" },
+        { opener: "user", origin: "files-tree" },
+      ],
       [{ place: { kind: "files", path: "src/b.ts" } }, { opener: "user", disposition: "new" }],
     ]);
   });
@@ -322,7 +330,7 @@ describe("Files tab", () => {
   it("hides and shows the tree from the viewer's toolbar, and remembers it on this device", async () => {
     renderView({ kind: "files", path: "a.ts" });
     const toggle = within(screen.getByTestId("file-viewer")).getByRole("button", {
-      name: "Hide Files Tree",
+      name: "Hide Files tree",
     });
     expect(toggle).toHaveAttribute("aria-pressed", "true");
     await userEvent.click(toggle);
@@ -330,20 +338,34 @@ describe("Files tab", () => {
     cleanup();
     renderView({ kind: "files", path: "a.ts" });
     expect(screen.queryByTestId("file-tree")).toBeNull();
-    await userEvent.click(screen.getByRole("button", { name: "Show Files Tree" }));
+    await userEvent.click(screen.getByRole("button", { name: "Show Files tree" }));
     expect(screen.getByTestId("file-tree")).toBeInTheDocument();
   });
 
-  it("keeps the toggle when no file is open", async () => {
+  it("always shows the tree with no file open, with no toggle in the toolbar or ⌘K", () => {
+    // Hidden beside a file on this device; with no file it shows anyway.
+    window.localStorage.setItem("omnigent:files-tree-visible", "false");
     renderView({ kind: "files" });
-    await userEvent.click(screen.getByRole("button", { name: "Hide Files Tree" }));
-    expect(screen.queryByTestId("file-tree")).toBeNull();
+    expect(screen.getByTestId("file-tree")).toBeInTheDocument();
     expect(screen.getByText("Open a file")).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(Show|Hide) Files tree$/ })).toBeNull();
+    expect(toggleCommands().filter((command) => command.availability?.available)).toEqual([]);
+    pressToggleChord();
+    expect(screen.getByTestId("file-tree")).toBeInTheDocument();
   });
 
-  it("keeps Reveal Active File in ⌘K while the tree is hidden, and shows the tree for it", async () => {
+  it("is only the tree on a narrow page with no file open", () => {
+    pageWidth.value = 400;
+    renderView({ kind: "files" });
+    expect(screen.getByTestId("file-tree")).toBeInTheDocument();
+    expect(screen.queryByRole("dialog", { name: "Workspace files" })).toBeNull();
+    expect(screen.queryByText("Open a file")).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Go to file/ })).toBeNull();
+  });
+
+  it("keeps Reveal active file in ⌘K while the tree is hidden, and shows the tree for it", async () => {
     renderView({ kind: "files", path: "a.ts" });
-    await userEvent.click(screen.getByRole("button", { name: "Hide Files Tree" }));
+    await userEvent.click(screen.getByRole("button", { name: "Hide Files tree" }));
     const reveal = registeredPaletteCommands().find(
       (command) => command.label === REVEAL_ACTIVE_FILE_PALETTE_LABEL,
     );
@@ -362,7 +384,7 @@ describe("Files tab", () => {
 
   it("shows a hidden tree when a breadcrumb roots it at a folder", async () => {
     renderView({ kind: "files", path: "src/a.ts" });
-    await userEvent.click(screen.getByRole("button", { name: "Hide Files Tree" }));
+    await userEvent.click(screen.getByRole("button", { name: "Hide Files tree" }));
     act(() => showTreeRoot("conv_1", "/workspace/src"));
     expect(screen.getByTestId("file-tree")).toBeInTheDocument();
     rememberBrowseLocation("conv_1", null);
@@ -371,10 +393,10 @@ describe("Files tab", () => {
   it("hides and shows the tree from ⌘K and ⇧⌘E, with the toolbar's wording", () => {
     renderView({ kind: "files", path: "a.ts" });
     expect(toggleCommands()).toHaveLength(1);
-    expect(toggleCommands()[0]).toMatchObject({ label: "Hide Files Tree", movesFocus: true });
+    expect(toggleCommands()[0]).toMatchObject({ label: "Hide Files tree", movesFocus: true });
     act(() => toggleCommands()[0]!.run());
     expect(screen.queryByTestId("file-tree")).toBeNull();
-    expect(toggleCommands()[0]).toMatchObject({ label: "Show Files Tree" });
+    expect(toggleCommands()[0]).toMatchObject({ label: "Show Files tree" });
 
     // The chord works from an editor holding the keyboard too.
     const editor = document.createElement("textarea");
@@ -390,8 +412,8 @@ describe("Files tab", () => {
     renderView({ kind: "files", path: "b.ts" });
     expect(toggleCommands().filter((command) => command.availability?.available)).toHaveLength(1);
     pressToggleChord();
-    expect(screen.getAllByRole("button", { name: "Show Files Tree" })).toHaveLength(1);
-    expect(screen.getAllByRole("button", { name: "Hide Files Tree" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Show Files tree" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Hide Files tree" })).toHaveLength(1);
   });
 
   it("keeps the tree's options in the tree's own header, not the toolbar", () => {
@@ -416,14 +438,14 @@ describe("Files tab", () => {
 
   it("leaves the options to ⌘K while the tree is hidden", async () => {
     renderView({ kind: "files", path: "a.ts" });
-    await userEvent.click(screen.getByRole("button", { name: "Hide Files Tree" }));
+    await userEvent.click(screen.getByRole("button", { name: "Hide Files tree" }));
     expect(registeredPaletteCommands().some((row) => row.id === "files-tree-hidden")).toBe(true);
   });
 
   it("leaves the options to ⌘K on a narrow page, whose tree opens as a popover", async () => {
     pageWidth.value = 400;
     renderView({ kind: "files", path: "a.ts" });
-    await userEvent.click(screen.getByRole("button", { name: "Show Files Tree" }));
+    await userEvent.click(screen.getByRole("button", { name: "Show Files tree" }));
     expect(screen.getByRole("dialog", { name: "Workspace files" })).toBeInTheDocument();
     expect(registeredPaletteCommands().some((row) => row.id === "files-tree-hidden")).toBe(true);
   });
@@ -439,15 +461,15 @@ describe("Files tab", () => {
     );
     // The current order isn't offered again.
     expect(listed.map((row) => row.label)).toEqual([
-      "Sort Files Tree by Filename",
-      "Sort Files Tree by Size",
-      "Sort Files Tree by Type",
-      "Hide Hidden Files",
-      "Show Git-Ignored Files",
+      "Sort Files tree by filename",
+      "Sort Files tree by size",
+      "Sort Files tree by type",
+      "Hide hidden files",
+      "Show git-ignored files",
     ]);
-    act(() => listed.find((row) => row.label === "Sort Files Tree by Type")!.run());
+    act(() => listed.find((row) => row.label === "Sort Files tree by type")!.run());
     expect(fileSettings.onSortChange).toHaveBeenCalledWith("type");
-    act(() => listed.find((row) => row.label === "Hide Hidden Files")!.run());
+    act(() => listed.find((row) => row.label === "Hide hidden files")!.run());
     expect(fileSettings.onShowHiddenChange).toHaveBeenCalledWith(false);
     // The rows follow: the new order isn't offered, and hidden files can be shown again.
     expect(
@@ -455,11 +477,11 @@ describe("Files tab", () => {
         .filter((row) => row.id.startsWith("files-tree-") && row.availability?.available !== false)
         .map((row) => row.label),
     ).toEqual([
-      "Sort Files Tree by Filename",
-      "Sort Files Tree by Last edited",
-      "Sort Files Tree by Size",
-      "Show Hidden Files",
-      "Show Git-Ignored Files",
+      "Sort Files tree by filename",
+      "Sort Files tree by last edited",
+      "Sort Files tree by size",
+      "Show hidden files",
+      "Show git-ignored files",
     ]);
   });
 
@@ -471,7 +493,7 @@ describe("Files tab", () => {
     expect(window.localStorage.getItem("omnigent:files-tree-show-ignored")).toBe("true");
 
     const hide = registeredPaletteCommands().find((row) => row.id === "files-tree-ignored")!;
-    expect(hide.label).toBe("Hide Git-Ignored Files");
+    expect(hide.label).toBe("Hide git-ignored files");
     act(() => hide.run());
     expect(captured.tree!.showIgnored).toBe(false);
     expect(window.localStorage.getItem("omnigent:files-tree-show-ignored")).not.toBe("true");
@@ -489,8 +511,8 @@ describe("Files tab", () => {
     renderView({ kind: "files", path: "b.ts" }, { keyboardTarget: true });
     expect(toggleCommands().filter((command) => command.availability?.available)).toHaveLength(1);
     pressToggleChord();
-    expect(screen.getAllByRole("button", { name: "Show Files Tree" })).toHaveLength(1);
-    expect(screen.getAllByRole("button", { name: "Hide Files Tree" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Show Files tree" })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: "Hide Files tree" })).toHaveLength(1);
   });
 });
 
@@ -709,5 +731,18 @@ describe("Changes tab", () => {
     renderView({ kind: "changes" }, { onCommentOnFile });
     await screen.findByTestId("changes-review");
     expect(captured.review?.onCommentOnFile).toBe(onCommentOnFile);
+  });
+});
+
+describe("review filter memory", () => {
+  it("keeps each tab's review filters apart with Pull Requests v2, and none without it", async () => {
+    renderView({ kind: "changes" });
+    await screen.findByTestId("changes-review");
+    expect(captured.filterMemoryScope).toBeNull();
+    cleanup();
+    captured.filterMemoryScope = undefined;
+    pullRequestsV2.on = true;
+    renderView({ kind: "changes" });
+    await waitFor(() => expect(captured.filterMemoryScope).toBe("conv_1\u0000tab_1"));
   });
 });

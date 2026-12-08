@@ -315,6 +315,24 @@ describe("Project home route", () => {
     expect(await screen.findByTestId("chat-location")).toHaveTextContent("/?project=My%20Project");
     expect(screen.queryByText("project home page")).toBeNull();
   });
+  // A shared identity must survive the unrelated session-board feature and preference.
+  it.each([true, false])(
+    "keeps the shared project when session boards are off (feature %s)",
+    async (project_kanban) => {
+      localStorage.setItem(PROJECT_KANBAN_BOARD_STORAGE_KEY, "false");
+      renderRoute(
+        "/projects/My%20Project?projectId=shared-id",
+        {},
+        {
+          ...FALLBACK_SERVER_INFO,
+          factory_available: true,
+          features: { project_kanban },
+        },
+      );
+      expect(await screen.findByText("project home page")).toBeInTheDocument();
+      expect(screen.queryByTestId("chat-location")).toBeNull();
+    },
+  );
 });
 
 describe("Shell page loading", () => {
@@ -501,6 +519,11 @@ describe("Automation routes", () => {
   it("registers /tasks/:taskId while automations_v2 is on", async () => {
     renderRoute("/tasks/st_1", { automations_v2: true });
     expect(await screen.findByText("task detail page")).toBeInTheDocument();
+  });
+  it("registers /tasks/:taskId while Factory is on and automations_v2 is off", async () => {
+    renderRoute("/tasks/st_1", { factory: true, automations_v2: false });
+    expect(await screen.findByText("task detail page")).toBeInTheDocument();
+    expect(screen.queryByText("not found")).toBeNull();
   });
 });
 

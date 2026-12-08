@@ -11,7 +11,7 @@ from __future__ import annotations
 import asyncio
 import logging
 
-from fastapi import APIRouter, Query, Request
+from fastapi import APIRouter, Depends, Query, Request
 from fastapi.responses import Response
 from pydantic import BaseModel, StrictBool, StrictInt, StrictStr
 
@@ -21,6 +21,7 @@ from omnigent.entities import SpacePermission
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_READ, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._origin import require_trusted_origin
 from omnigent.server.routes.scheduled_task_permissions import (
     display_names_or_ids,
     request_from_agent,
@@ -183,7 +184,11 @@ def register_space_permissions_routes(
             next_cursor=next_cursor,
         )
 
-    @router.put("/spaces/{space_id}/permissions", response_model=SpacePermissionObject)
+    @router.put(
+        "/spaces/{space_id}/permissions",
+        response_model=SpacePermissionObject,
+        dependencies=[Depends(require_trusted_origin)],
+    )
     async def grant_space_permission(
         request: Request, space_id: str, body: SpaceGrantRequest
     ) -> SpacePermissionObject:
@@ -277,6 +282,7 @@ def register_space_permissions_routes(
         "/spaces/{space_id}/permissions/{target_user_id:path}",
         status_code=204,
         response_model=None,
+        dependencies=[Depends(require_trusted_origin)],
     )
     async def revoke_space_permission(
         request: Request, space_id: str, target_user_id: str

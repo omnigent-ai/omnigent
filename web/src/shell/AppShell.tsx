@@ -1,4 +1,5 @@
 import { withBasePath } from "@/lib/basePath";
+import { handOffClaudeDraft } from "@/lib/claudeTerminalDraft";
 import { sessionIdAtPath } from "@/lib/sessionRoutes";
 import { useWarmSwitchConversationId } from "@/lib/warmSessionSwitch";
 import {
@@ -63,6 +64,7 @@ import {
 import { conversationDisplayLabel, UNTITLED_CONVERSATION_LABEL } from "./sidebarNav";
 import { useSessionAgent } from "@/hooks/useAgents";
 import { useOpenSessionRow } from "@/hooks/useOpenSessionRow";
+import { useStableCallback } from "@/hooks/useStableCallback";
 import type { Session, SessionStatus } from "@/lib/types";
 import { useApproveHotkey } from "@/hooks/useApproveHotkey";
 import { useFloatingComposerSupport } from "@/hooks/useFloatingComposerSupport";
@@ -75,7 +77,6 @@ import { useHistoryNavigation } from "@/hooks/useHistoryNavigation";
 import { useNewSessionHotkey } from "@/hooks/useNewSessionHotkey";
 import { useNewShellHotkey } from "@/hooks/useNewShellHotkey";
 import { useSettingsHotkey } from "@/hooks/useSettingsHotkey";
-import { useIsEmbedded } from "@/lib/embedded";
 import { AgentInfoContent, agentHasInfo } from "@/components/AgentInfo";
 import { useIdleNotifications } from "@/hooks/useIdleNotifications";
 import { useSeedReadState } from "@/hooks/useUnseenConversations";
@@ -85,7 +86,10 @@ import { DesktopAppHandoffPage } from "@/components/DesktopAppHandoffPage";
 import { useDesktopAppHandoff } from "@/hooks/useDesktopAppHandoff";
 import { isDesktopLayout, useIsMobileViewport } from "@/hooks/useIsMobileViewport";
 import { isSessionWindow } from "@/lib/sessionWindow";
-import { useIsSideBySideSidebarViewport } from "@/hooks/useIsSideBySideSidebarViewport";
+import {
+  isSideBySideSidebarViewport,
+  useIsSideBySideSidebarViewport,
+} from "@/hooks/useIsSideBySideSidebarViewport";
 import { useReportLocalTimezone } from "@/hooks/useReportLocalTimezone";
 import { readFilesPanelPreferences, writeFilesPanelPreferences } from "@/lib/filesPanelPreferences";
 import { useOptimisticTitle } from "@/lib/optimisticTitles";
@@ -183,7 +187,7 @@ import { useResizableInlinePanel } from "@/hooks/useResizableInlinePanel";
 import { useResizableSidebar } from "@/hooks/useResizableSidebar";
 import { ChatHeader } from "./ChatHeader";
 import { ProjectHomeHeaderActions, ProjectHomeTitle } from "@/projectHome/ProjectHomeHeader";
-import { projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
+import { PROJECT_ID_PARAM, projectNameFromHomePath } from "@/projectHome/projectHomeNavigation";
 import { MobileHeaderControlsProvider } from "./MobileHeaderControlsSlot";
 import type {
   FilePosition,
@@ -237,6 +241,7 @@ import type { RightRailTab } from "./railTabs";
 import { requestSpaceRailTab, useSpaceRailRequest } from "@/lib/spaceRailTabs";
 import { spaceRailKey } from "@/spaces/host/spaceSession";
 import { SpaceNewSessionPanel } from "@/spaces/ui/SpaceRailTabs";
+import { SpaceOpeningScreen } from "@/spaces/ui/SpaceOpeningScreen";
 import { useSessionSpaces } from "@/spaces/ui/spaceQueries";
 import { useAdoptStartedSpaceSession } from "@/spaces/ui/useAdoptStartedSpaceSession";
 
@@ -618,6 +623,11 @@ function AppShellImpl() {
   const location = useLocation();
   const navigateTo = useNavigate();
   const rebasePath = useRebasePath();
+  // Opens a session on its own page, such as a pull request's sub-agent from a list.
+  const openSessionPage = useCallback(
+    (sessionId: string) => navigateTo(rebasePath(`/c/${encodeURIComponent(sessionId)}`)),
+    [navigateTo, rebasePath],
+  );
   const serverInfo = useServerInfo();
   const canvasMode =
     extensionId === undefined &&
@@ -1140,7 +1150,10 @@ function AppShellImpl() {
   const forkHostConv = useLoadedConversation(forkHostSessionId) ?? null;
   const projectKanban = useProjectKanbanEnabled();
   const projectHomeName =
-    extensionId === undefined && projectKanban ? projectNameFromHomePath(location.pathname) : null;
+    extensionId === undefined &&
+    (projectKanban || new URLSearchParams(location.search).has(PROJECT_ID_PARAM))
+      ? projectNameFromHomePath(location.pathname)
+      : null;
   // Beside a docked tablet sidebar the header is empty on plain pages, so they skip its clearance.
   const headerClearanceHidden =
     sideBySideSidebar && sidebarOpen && !conversationId && projectHomeName === null && !canvasMode;
@@ -1372,6 +1385,7 @@ function AppShellImpl() {
         // WebContentsView. Plain web and older desktop builds hide the "+"
         // option entirely so they never surface a dead tab whose calls no-op.
         browser: supportsBrowser(),
+        "chrome-browser": isFeatureEnabled(serverInfo, "chrome_browser"),
         // Agents tab is unconditional: the panel always lists at least
         // the main agent (its "main" row), so there's never a dead end.
         subagents: true,
@@ -1848,6 +1862,7 @@ function AppShellImpl() {
       // A space tab is a dynamic mode too; the rail falls back itself when it goes away.
       if (tab === "sidechat" || tab === "space") return tab;
       if (tab === "content-search" && serverInfo === "loading") return tab;
+      if (tab === "chrome-browser" && serverInfo === "loading") return tab;
       if (railTabsAvailable[tab]) return tab;
       return fallbackTab;
     });
@@ -2351,14 +2366,21 @@ function AppShellImpl() {
     }
     setSidebarOpen(sidebarOpenBeforeMaximizeRef.current);
   }, [setSidebarOpen]);
-  // A space opened from inside Omnigent fills the screen and leaves the sidebar as it was, open
-  // or closed, and leaving full screen leaves it as the viewer then has it. A space tab never
-  // has a file selected, so the file URL is left alone.
+  // A space opened from inside Omnigent or maximized from its right-sidebar tab fills the screen
+  // and leaves the sidebar as it was, open or closed, and leaving full screen leaves it as the
+  // viewer then has it. A space tab never has a file selected, so the file URL is left alone.
   const maximizeRightPanelKeepingSidebar = useCallback(() => {
     if (rightPanelMaximized) return;
     maximizeKeptSidebarRef.current = true;
     setRightPanelMaximized(true);
   }, [rightPanelMaximized]);
+  // A space link opened fresh in a new tab fills the screen and collapses the sidebar, without
+  // reopening the sidebar when the viewer later exits full screen.
+  const maximizeRightPanelCollapsingSidebar = useCallback(() => {
+    maximizeKeptSidebarRef.current = true;
+    setSidebarOpen(false);
+    if (!rightPanelMaximized) setRightPanelMaximized(true);
+  }, [rightPanelMaximized, setSidebarOpen]);
   const toggleRightPanelMaximized = useCallback(() => {
     if (!rightPanelMaximized) {
       maximizeKeptSidebarRef.current = false;
@@ -2391,6 +2413,9 @@ function AppShellImpl() {
   // embedded build we claim the chord ahead of any host-page ⌘K listener.
   // Bound here where the palette's open-state lives.
   const [commandPaletteOpen, setCommandPaletteOpen] = useState(false);
+  // The palette only calls these from events; one identity keeps the memoized overlays still.
+  const paletteToggleLeftSidebar = useStableCallback(toggleLeftSidebar);
+  const paletteToggleRightPanel = useStableCallback(toggleRightPanel);
   const [sessionSearch, setSessionSearch] = useState(false);
   // The palette replaces the theme and feature-flag pickers rather than stacking on them.
   useEffect(() => {
@@ -2406,6 +2431,15 @@ function AppShellImpl() {
     setSidebarOpen(false);
     setSidebarPeek(false);
   }, [setSidebarOpen]);
+  // A pinned sidebar stays put, matching a click on its own nav rows.
+  const dismissTransientSidebar = useCallback(() => {
+    setSidebarPeek(false);
+    if (isMobileViewport() && !isSideBySideSidebarViewport()) {
+      // Leaving Settings must not restore the drawer over the destination.
+      sidebarOpenBeforeSettingsRef.current = null;
+      setSidebarOpen(false);
+    }
+  }, [setSidebarOpen]);
   const handleSidebarOpen = useCallback(
     (peek = false) => {
       setSidebarOpen(!peek);
@@ -2419,7 +2453,6 @@ function AppShellImpl() {
   }, []);
   // ⌘K's Go to Session…: the open palette continues as the session switcher.
   const handleGoToSession = useCallback(() => setSessionSearch(true), []);
-  const isEmbedded = useIsEmbedded();
   useCommandPaletteHotkey(
     () => {
       setSessionSearch(false);
@@ -3280,6 +3313,14 @@ function AppShellImpl() {
   // so all surfaces share one source of truth.
   const setView = useCallback(
     (view: "chat" | "terminal") => {
+      // A user shell in the main view hides the agent's input box, so the chat draft is current.
+      const agentTerminalShown =
+        panelInitialKey === PANEL_NO_TERMINAL_KEY ||
+        (panelInitialKey !== null && isAgentTerminalKey(panelInitialKey));
+      const switching = view !== (agentTerminalShown ? "terminal" : "chat");
+      if (terminalFirst && isClaudeNative && serverConversationId && switching) {
+        handOffClaudeDraft(serverConversationId, view);
+      }
       if (view === "chat") {
         setPanelInitialKey(null);
         return;
@@ -3293,7 +3334,14 @@ function AppShellImpl() {
       // rail and must never become the main Terminal view.
       setPanelInitialKey(terminalTabKey(agentTerminal));
     },
-    [terminalFirst, agentTerminal, setPanelInitialKey],
+    [
+      isClaudeNative,
+      serverConversationId,
+      panelInitialKey,
+      terminalFirst,
+      agentTerminal,
+      setPanelInitialKey,
+    ],
   );
 
   // Shells do not make the Terminal-view toggle available: that control owns
@@ -3545,8 +3593,11 @@ function AppShellImpl() {
         filePath: selectedFilePath,
       }}
       fileViewer={fileViewerContextValue}
+      openSessionPage={openSessionPage}
     >
       <AppShellListObservers conversationId={conversationId} />
+      {/* Covers the page while a space opened from a link in this tab comes up beside its session. */}
+      <SpaceOpeningScreen />
       {/* Covers the page until the user chooses to stay in the browser. */}
       {handedOverConversation && <DesktopAppHandoffPage conversationId={handedOverConversation} />}
       {/* One for the whole window, so a grid of sidebars runs each request once. */}
@@ -3571,13 +3622,12 @@ function AppShellImpl() {
         </Suspense>
       )}
       {/* The finder serves every window with the tabs sidebar, at any width: Go to File and Search
-        Text for its session, Sessions on any page. Its code, with the preview's editor, loads only
-        then. */}
+        Text for its session. Its code, with the preview's editor, loads only then. */}
       {tabsSidebar && (
         <Suspense fallback={null}>
           <LazyGoToFileHost
             key={serverConversationId ?? "no-session"}
-            // Files and Text only where the session's files can be browsed; Sessions always.
+            // Only where the session's files can be browsed.
             sessionId={showFilesPanel ? (serverConversationId ?? null) : null}
             openFile={openFileViewer}
             showTextSearch={() => showTabsPage("content-search")}
@@ -3994,6 +4044,8 @@ function AppShellImpl() {
                     showTasksTab={railTabsAvailable.tasks}
                     showContentSearch={railTabsAvailable["content-search"]}
                     showBrowserTab={railTabsAvailable.browser}
+                    showChromeBrowser={railTabsAvailable["chrome-browser"]}
+                    chromeBrowserPending={serverInfo === "loading"}
                     onReveal={revealRightPanel}
                     onHide={rightPanelOpen ? toggleRightPanel : undefined}
                     changedCount={changedCount}
@@ -4025,6 +4077,7 @@ function AppShellImpl() {
                     maximized={rightPanelMaximized}
                     onToggleMaximized={toggleRightPanelMaximized}
                     onMaximizeKeepingSidebar={maximizeRightPanelKeepingSidebar}
+                    onMaximizeCollapsingSidebar={maximizeRightPanelCollapsingSidebar}
                     sidebarOpen={sidebarOpen}
                     onOpenSidebar={handleSidebarOpen}
                     permissionLevel={permissionLevel}
@@ -4196,13 +4249,13 @@ function AppShellImpl() {
             </Dialog>
           )}
           <AppShellOverlays
-            isEmbedded={isEmbedded}
             serverInfo={serverInfo}
             sessionSearch={sessionSearch}
             commandPaletteOpen={commandPaletteOpen}
             setCommandPaletteOpen={setCommandPaletteOpen}
-            toggleLeftSidebar={toggleLeftSidebar}
-            toggleRightPanel={toggleRightPanel}
+            toggleLeftSidebar={paletteToggleLeftSidebar}
+            toggleRightPanel={paletteToggleRightPanel}
+            dismissTransientSidebar={dismissTransientSidebar}
             goToSession={handleGoToSession}
             gridRoute={gridRoute}
             serverConversationId={serverConversationId}

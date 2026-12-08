@@ -197,8 +197,10 @@ from omnigent.server.routes._sessions.common import (
     _intentional_stop_sessions,
     _interrupt_fenced_sessions,
     _logger,
+    _next_status_intake,
     _pushed_model_options_cache,
     _session_active_response_cache,
+    _session_last_applied_intake,
     _session_mcp_startup_cache,
     _session_sandbox_status_cache,
     _session_status_cache,
@@ -331,7 +333,10 @@ from omnigent.server.session_live_state import (
     last_liveness_stamp,
 )
 from omnigent.server.session_metadata_logging import log_session_metadata
-from omnigent.server.session_orchestration import require_orchestration_source
+from omnigent.server.session_orchestration import (
+    peer_message_context,
+    require_orchestration_source,
+)
 from omnigent.server.startup_inputs import StartupDispatch, StartupInputContext, session_inputs
 from omnigent.server.subagent_activity import (
     native_subagent_terminal_status,
@@ -1240,6 +1245,24 @@ def register_events_routes(
         entries. Messages count as in flight for the whole request, including
         runner launch.
         """
+        from omnigent.tools.builtins.session_message import (
+            INVALID_SESSION_MESSAGE_TARGET,
+            SESSION_MESSAGE_ROUTER_ALIASES,
+        )
+
+        manager_alias = session_id in SESSION_MESSAGE_ROUTER_ALIASES
+        if manager_alias:
+            if isinstance(body, list) or body.type != "session_message":
+                raise OmnigentError(INVALID_SESSION_MESSAGE_TARGET, code=ErrorCode.INVALID_INPUT)
+            from omnigent.server.session_orchestration import resolve_manager_router_alias
+
+            session_id = await asyncio.to_thread(
+                resolve_manager_router_alias,
+                request,
+                _get_user_id(request, auth_provider),
+                conversation_store,
+                permission_store,
+            )
         if isinstance(body, list):
             if not body:
                 raise OmnigentError(
@@ -1290,6 +1313,7 @@ def register_events_routes(
                 body,
                 in_flight=in_flight if body.type in _IN_FLIGHT_EVENT_TYPES else None,
                 scope_checked=True,
+                manager_alias=manager_alias,
             )
 
     router.include_router(event_router)
@@ -1471,6 +1495,7 @@ def register_events_routes(
         in_flight: contextlib.ExitStack | None = None,
         *,
         scope_checked: bool = False,
+        manager_alias: bool = False,
     ) -> dict[str, bool | str]:
         """
         Submit a session event (input message, tool output,
@@ -1618,6 +1643,8 @@ def register_events_routes(
             )
         start_fire_stage("input_validation", session_id=session_id)
         peer_message = body.type == "session_message"
+        forwarding_source_id: str | None = None
+        forwarding_cap: int | None = None
         # A person writing to the session, not an agent, workflow or runner.
         human_input = (
             isinstance(request, Request)
@@ -1647,10 +1674,22 @@ def register_events_routes(
                 conversation_store,
                 permission_store,
                 target_id=session_id,
+                manager_alias=manager_alias,
             )
-            from omnigent.server.session_orchestration import orchestration_message
+            from omnigent.server.session_orchestration import (
+                orchestration_message,
+            )
 
-            body = orchestration_message(source.id, body.data.get("message"))
+            context = await asyncio.to_thread(
+                peer_message_context, request.app.state, source, session_id
+            )
+            if context is not None:
+                forwarding_source_id = source.id
+                from omnigent.server.factory_turn_cap import enabled
+
+                if enabled(request.app, user_id):
+                    forwarding_cap = LEVEL_EDIT
+            body = orchestration_message(source.id, body.data.get("message"), context=context)
         native_shell_authorized = False
         if (
             body.type == "message"
@@ -1940,25 +1979,60 @@ def register_events_routes(
             )
         )
 
+        async def refuse_forwarding_unavailable() -> None:
+            # Refuse before persisting: older startup drainers cannot revalidate Slack.
+            if forwarding_source_id is not None:
+                current_source = await asyncio.to_thread(
+                    require_orchestration_source,
+                    cast(Request, request),
+                    user_id,
+                    conversation_store,
+                    permission_store,
+                    target_id=session_id,
+                    manager_alias=manager_alias,
+                )
+                await asyncio.to_thread(
+                    peer_message_context,
+                    request.app.state,
+                    current_source,
+                    session_id,
+                    input_available=False,
+                )
+                raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
+
         async def wait_for_startup(current: Conversation) -> dict[str, Any] | None:
             """Save this input behind *current*'s startup for its launch to deliver, if it has one."""
             if not may_wait_for_startup or startup is None:
                 return None
+            # A hardened forward may join an already-ready queue. Runner liveness
+            # and native initialization are still checked before it is saved.
+            if forwarding_cap is not None and current.labels.get("omnigent.startup") == "ready":
+                return None
             if not await startup.accepts(current, request.app):
                 return None
+            await refuse_forwarding_unavailable()
             if peer_message:
-                await asyncio.to_thread(
+                current_source = await asyncio.to_thread(
                     require_orchestration_source,
                     request,
                     user_id,
                     conversation_store,
                     permission_store,
                     target_id=session_id,
+                    manager_alias=manager_alias,
+                )
+                await asyncio.to_thread(
+                    peer_message_context, request.app.state, current_source, session_id
                 )
             # Identity is needed for deferred authorization; a saved task stays
             # accepted after later sharing.
             saved = await startup.enqueue(
-                session_id, body, user_id=user_id, headers=request.headers, first=False
+                session_id,
+                body,
+                user_id=user_id,
+                headers=request.headers,
+                first=False,
+                factory_level_cap=forwarding_cap,
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -2775,6 +2849,30 @@ def register_events_routes(
             )
             return {"queued": False, "item_id": item_id}
         if body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE:
+            from omnigent.server.factory_turn_cap import enabled as forwarded_caps_enabled
+            from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+
+            receipt_enabled = forwarded_caps_enabled(request.app, user_id) and bool(
+                conv is not None and conv.labels.get(FORWARDED_INPUT_CAP_LABEL)
+            )
+
+            async def _input_receipt(input_id: str) -> None:
+                from omnigent.server.factory_turn_cap import enabled
+
+                if not enabled(request.app, user_id):
+                    return
+                source_id = body.data.get("source_id")
+                if not isinstance(source_id, str):
+                    return
+                await _forward_session_change_to_runner(
+                    session_id,
+                    runner_router,
+                    {
+                        "type": "factory_input_receipt",
+                        "input_stable_id": input_id,
+                        "source_id": source_id,
+                    },
+                )
 
             async def _direct_input() -> None:
                 # Typed in a native terminal; read the label as the item lands.
@@ -2791,6 +2889,7 @@ def register_events_routes(
                 background_title_coordinator=background_title_coordinator,
                 enabled=background_session_titles_enabled(request.headers),
                 on_direct_input=_direct_input,
+                on_input_receipt=_input_receipt if receipt_enabled else None,
             )
             return {"queued": False, "item_id": item_id}
         if body.type == _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE:
@@ -2883,6 +2982,8 @@ def register_events_routes(
                 )
             return {"queued": False}
         if body.type in (_EXTERNAL_SESSION_STATUS_TYPE, _SUBAGENT_STATUS_TYPE):
+            status_intake = _next_status_intake()
+            status_at_intake = _session_status_cache.get(session_id)
             status = body.data.get("status")
             if body.type == _SUBAGENT_STATUS_TYPE:
                 if body.data.get("idle") is not True:
@@ -2944,6 +3045,7 @@ def register_events_routes(
                     session_id,
                     "idle",
                     None,
+                    status_intake=status_intake,
                     response_id=response_id,
                     background_task_count=bg_count,
                     background_tasks=bg_tasks,
@@ -3083,6 +3185,8 @@ def register_events_routes(
                 status,
                 status_error,
                 turn_completed=turn_completed,
+                status_intake=status_intake,
+                status_at_intake=status_at_intake,
                 failure_origin="external_session_status",
                 failure_intake=failure_intake,
                 failure_context=data.get("failure_context"),
@@ -3481,6 +3585,20 @@ def register_events_routes(
                     code=ErrorCode.RUNNER_UNAVAILABLE,
                 ) from exc
             return {"queued": True, "item_id": body.data["call_id"]}
+        if forwarding_source_id is not None:
+            forwarding_client = await _get_runner_client(session_id, runner_router)
+            if forwarding_client is None:
+                await _raise_if_runner_on_another_replica(
+                    conv, request.app.state, conversation_store
+                )
+                await refuse_forwarding_unavailable()
+            forwarding_initializer = getattr(request.app.state, "runner_session_initializer", None)
+            if (
+                _is_native_terminal_session(conv)
+                and forwarding_initializer is not None
+                and not forwarding_initializer.is_initialized(conv, forwarding_client)
+            ):
+                await refuse_forwarding_unavailable()
         start_fire_stage("runner_start", session_id=session_id)
         # Whether the runner was initially unavailable or was woken below. In
         # that case the session-init handshake may still be racing the first
@@ -3488,12 +3606,16 @@ def register_events_routes(
         # a replacement.
         _runner_needs_session_init = False
         # Item event (message, function_call_output, etc.).
-        if conv.host_id is not None and await _maybe_wake_stale_resumable_managed_sandbox(
-            session_id=session_id,
-            conv=conv,
-            app_state=request.app.state,
-            conversation_store=conversation_store,
-            request=request,
+        if (
+            forwarding_source_id is None
+            and conv.host_id is not None
+            and await _maybe_wake_stale_resumable_managed_sandbox(
+                session_id=session_id,
+                conv=conv,
+                app_state=request.app.state,
+                conversation_store=conversation_store,
+                request=request,
+            )
         ):
             # A resumable managed wake may have re-launched the runner and
             # updated liveness while this handler was holding an old row.
@@ -3506,6 +3628,8 @@ def register_events_routes(
             conv = conv_after_wake
             _runner_needs_session_init = True
         runner_client = await _get_runner_client(session_id, runner_router)
+        if runner_client is None:
+            await refuse_forwarding_unavailable()
         # Managed-launch rendezvous: a ``host_type="managed"`` create
         # returns before the sandbox exists, so the first message (the
         # Web UI auto-sends the composer prompt right after navigate)
@@ -4196,13 +4320,17 @@ def register_events_routes(
                     exc_info=True,
                 )
         if peer_message:
-            await asyncio.to_thread(
+            current_source = await asyncio.to_thread(
                 require_orchestration_source,
                 cast(Request, request),
                 user_id,
                 conversation_store,
                 permission_store,
                 target_id=session_id,
+                manager_alias=manager_alias,
+            )
+            await asyncio.to_thread(
+                peer_message_context, request.app.state, current_source, session_id
             )
         start_fire_stage("prompt_prepare", session_id=session_id)
         pending_background_title = prepare_background_session_title(
@@ -4251,6 +4379,24 @@ def register_events_routes(
             if pending_background_title is not None:
                 pending_background_title.schedule(expected_seed_title=conv.title)
             return {"queued": True, "item_id": item_id}
+        if forwarding_cap is not None:
+            if startup is None:
+                raise OmnigentError(
+                    "The forwarded input's cap cannot be saved", code=ErrorCode.FORBIDDEN
+                )
+            saved = await startup.enqueue(
+                session_id,
+                body,
+                user_id=user_id,
+                headers=request.headers,
+                first=False,
+                factory_level_cap=forwarding_cap,
+            )
+            await startup.deliver_pending(request.app, session_id, conv)
+            return {
+                "queued": True,
+                "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
+            }
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,

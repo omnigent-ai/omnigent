@@ -333,6 +333,7 @@ class FakeStartupInputs:
         user_id: str | None,
         headers: Headers,
         first: bool = True,
+        factory_level_cap: int | None = None,
     ) -> None:
         self.calls.append("enqueue")
         self.enqueued.append(
@@ -585,8 +586,11 @@ class FakeHostStore:
 
 
 class FakeHostConn:
-    def __init__(self, registered_with_managed_token: bool = False) -> None:
+    def __init__(self, registered_with_managed_token: bool = False, host=None) -> None:
         self.registered_with_managed_token = registered_with_managed_token
+        self.owner = host.user_id if host is not None else None
+        self.account_generation = host.account_generation if host is not None else None
+        self.last_frame_at = 0
 
 
 class FakeHostRegistry:
@@ -594,15 +598,24 @@ class FakeHostRegistry:
         self, online: set[str] | None = None, sandbox_hosts: set[str] | None = None
     ) -> None:
         self.online = online or set()
+        self.hosts = {}
+        self.frame_times = {}
         # Hosts whose live connection authenticated with a managed launch token.
         self.sandbox_hosts = sandbox_hosts or set()
 
     def get(self, host_id: str) -> object | None:
-        if host_id in self.sandbox_hosts:
-            return FakeHostConn(registered_with_managed_token=True)
-        if host_id in self.online:
-            return FakeHostConn()
+        host = self.hosts.get(host_id)
+        if host_id in self.sandbox_hosts or host_id in self.online:
+            conn = FakeHostConn(
+                registered_with_managed_token=host_id in self.sandbox_hosts,
+                host=host,
+            )
+            conn.last_frame_at = self.frame_times.get(host_id, 0)
+            return conn
         return None
+
+    def online_host_ids(self):
+        return sorted(self.online | self.sandbox_hosts)
 
 
 class FakePolicyStore:
@@ -687,14 +700,18 @@ class FakePolicyStore:
 
 
 def _deps(sched_store: FakeScheduledTaskStore, **overrides: Any) -> FireDeps:
+    host_store = overrides.get("host_store", FakeHostStore())
+    host_registry = overrides.get("host_registry", FakeHostRegistry())
+    if isinstance(host_registry, FakeHostRegistry) and isinstance(host_store, FakeHostStore):
+        host_registry.hosts = host_store.hosts
     return FireDeps(
         scheduled_task_store=sched_store,
         agent_store=overrides.get("agent_store", FakeAgentStore()),
         conversation_store=overrides.get("conversation_store", FakeConversationStore()),
         permission_store=overrides.get("permission_store", FakePermissionStore()),
         policy_store=overrides.get("policy_store"),
-        host_store=overrides.get("host_store", FakeHostStore()),
-        host_registry=overrides.get("host_registry", FakeHostRegistry()),
+        host_store=host_store,
+        host_registry=host_registry,
         agent_cache=overrides.get("agent_cache"),
         runner_router=overrides.get("runner_router"),
         tunnel_registry=overrides.get("tunnel_registry"),
@@ -2672,18 +2689,19 @@ async def test_legacy_pinned_sandbox_fails_before_host_rpc(
 @pytest.mark.asyncio
 async def test_resolve_owner_host_skips_sandbox_hosts() -> None:
     """An unpinned connected-host fire never resolves onto an existing sandbox host."""
-    # Owner's most-recently-active online host is a managed sandbox; the next one
-    # is a real connected host. The resolver must skip the sandbox and pick the
-    # connected host rather than reusing the sandbox.
+    # Ordinary authentication does not make a stored sandbox eligible for a fire.
     hosts = {
         "sandbox_1": _FakeHost("sandbox_1", "alice@example.com", sandbox_provider="modal"),
         "host_2": _FakeHost("host_2", "alice@example.com"),
     }
+    registry = FakeHostRegistry(online={"sandbox_1", "host_2"})
+    registry.frame_times = {"sandbox_1": 2, "host_2": 1}
     deps = _deps(
         FakeScheduledTaskStore(rows={}),
         host_store=FakeHostStore(hosts),
-        host_registry=FakeHostRegistry(online={"sandbox_1", "host_2"}),
+        host_registry=registry,
     )
+    assert not registry.get("sandbox_1").registered_with_managed_token
     task = _task(user_id="alice@example.com", host_id=None)
     resolved = await fire_mod._resolve_owner_host(deps, task)
     assert resolved == "host_2"
@@ -3074,7 +3092,9 @@ async def test_continue_sends_the_prompt_into_the_session(
         worktree_root_fingerprint,
     )
 
-    session = _continued_session()
+    session = _continued_session(
+        terminal_launch_args=["--append-system-prompt=--dangerously-skip-permissions"]
+    )
     if worktree:
         session.workspace = "/repo-worktrees/previous"
         session.git_branch = "previous"
@@ -3091,7 +3111,9 @@ async def test_continue_sends_the_prompt_into_the_session(
     store = FakeScheduledTaskStore(
         rows={
             "task_1": _continuing_task(
-                base_branch="HEAD" if worktree else None, notifications=notifications
+                base_branch="HEAD" if worktree else None,
+                notifications=notifications,
+                permission_mode="auto",
             )
         }
     )
@@ -3328,6 +3350,19 @@ async def test_new_session_mode_never_keeps_the_session() -> None:
             ),
             {"permission_mode": "auto"},
             "permission_mode_not_allowed",
+        ),
+        # Launch flags that skip approval, including a prompt value that looks like a separator.
+        *(
+            (
+                _continued_session(terminal_launch_args=launch_args),
+                {"permission_mode": "auto"},
+                "permission_mode_not_allowed",
+            )
+            for launch_args in (
+                ["--permission-mode=bypassPermissions"],
+                ["--ask-for-approval=never"],
+                ["--append-system-prompt", "--", "--permission-mode", "bypassPermissions"],
+            )
         ),
         (
             _continued_session(
@@ -4763,39 +4798,120 @@ async def test_sdk_agent_default_mode_gates_a_continued_session(
         assert "spec sets permission mode 'bypassPermissions'" in store.runs[0]["error"]
 
 
-@pytest.mark.parametrize(
-    ("labels", "launch_args", "expected"),
-    [
-        ({}, None, None),
-        ({"omnigent.claude_native.permission_mode": "auto"}, None, None),
-        (
-            {"omnigent.claude_native.permission_mode": "bypassPermissions"},
-            None,
-            "bypassPermissions",
-        ),
-        ({"omnigent.claude_native.permission_mode": "dontAsk"}, None, "dontAsk"),
-        # The live label wins over the flags the session was launched with.
-        (
-            {"omnigent.claude_native.permission_mode": "auto"},
-            ["--permission-mode", "bypassPermissions"],
-            None,
-        ),
-        ({}, ["--permission-mode", "bypassPermissions"], "--permission-mode bypassPermissions"),
-        ({}, ["--dangerously-skip-permissions"], "--dangerously-skip-permissions"),
-        ({}, ["--yolo"], "--yolo"),
-        (
-            {},
-            ["--dangerously-bypass-approvals-and-sandbox"],
+_SESSION_APPROVAL_SKIPPING_MODE_CASES: list[
+    tuple[dict[str, str], list[str] | None, str | None]
+] = [
+    ({}, None, None),
+    ({"omnigent.claude_native.permission_mode": "auto"}, None, None),
+    (
+        {"omnigent.claude_native.permission_mode": "bypassPermissions"},
+        None,
+        "bypassPermissions",
+    ),
+    ({"omnigent.claude_native.permission_mode": "dontAsk"}, None, "dontAsk"),
+    # The live label wins over the flags the session was launched with.
+    (
+        {"omnigent.claude_native.permission_mode": "auto"},
+        ["--permission-mode", "bypassPermissions"],
+        None,
+    ),
+    ({}, ["--permission-mode", "bypassPermissions"], "--permission-mode bypassPermissions"),
+    ({}, ["--dangerously-skip-permissions"], "--dangerously-skip-permissions"),
+    ({}, ["--yolo"], "--yolo"),
+    (
+        {},
+        ["--dangerously-bypass-approvals-and-sandbox"],
+        "--dangerously-bypass-approvals-and-sandbox",
+    ),
+    (
+        {},
+        ["--sandbox", "read-only", "--ask-for-approval", "never"],
+        "--ask-for-approval never",
+    ),
+    ({}, ["--sandbox", "read-only", "--ask-for-approval", "on-request"], None),
+    ({CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}, None, "bypass"),
+    # The ``--option=value`` spelling launches the same mode.
+    ({}, ["--permission-mode=bypassPermissions"], "--permission-mode bypassPermissions"),
+    ({}, ["--permission-mode=dontAsk"], "--permission-mode dontAsk"),
+    (
+        {},
+        ["--sandbox=read-only", "--ask-for-approval=never"],
+        "--ask-for-approval never",
+    ),
+    ({}, ["--permission-mode=auto"], None),
+    ({}, ["--sandbox=read-only", "--ask-for-approval=on-request"], None),
+    # Check every argument, including repeated options and text after a separator.
+    *(
+        ({}, launch_args, expected)
+        for option, bypass, safe in (
+            ("--permission-mode", "bypassPermissions", "auto"),
+            ("--permission-mode", "dontAsk", "auto"),
+            ("--permission-mode", "dangerous", "auto"),
+            ("--ask-for-approval", "never", "on-request"),
+        )
+        for launch_args, expected in (
+            (["--", f"{option}={bypass}"], f"{option} {bypass}"),
+            (["--", option, bypass], f"{option} {bypass}"),
+            ([f"{option}={bypass}", f"{option}={safe}"], f"{option} {bypass}"),
+            ([option, bypass, option, safe], f"{option} {bypass}"),
+            ([f"{option}={bypass}", option, safe], f"{option} {bypass}"),
+            ([option, bypass, f"{option}={safe}"], f"{option} {bypass}"),
+        )
+    ),
+    *(
+        ({}, ["--", flag], flag)
+        for flag in (
+            "--dangerously-skip-permissions",
             "--dangerously-bypass-approvals-and-sandbox",
-        ),
-        (
-            {},
-            ["--sandbox", "read-only", "--ask-for-approval", "never"],
-            "--ask-for-approval never",
-        ),
-        ({}, ["--sandbox", "read-only", "--ask-for-approval", "on-request"], None),
-        ({CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY: "1"}, None, "bypass"),
-    ],
+            "--yolo",
+        )
+    ),
+    (
+        {},
+        ["--sandbox=danger-full-access", "--ask-for-approval=never", "--sandbox=read-only"],
+        "--sandbox danger-full-access --ask-for-approval never",
+    ),
+    (
+        {},
+        [
+            "--sandbox",
+            "danger-full-access",
+            "--ask-for-approval",
+            "never",
+            "--sandbox",
+            "read-only",
+        ],
+        "--sandbox danger-full-access --ask-for-approval never",
+    ),
+    (
+        {},
+        ["--append-system-prompt", "--", "--permission-mode", "bypassPermissions"],
+        "--permission-mode bypassPermissions",
+    ),
+    # A consumed permission token remains a known fail-closed false refusal.
+    (
+        {},
+        ["--append-system-prompt", "--permission-mode=bypassPermissions"],
+        "--permission-mode bypassPermissions",
+    ),
+    (
+        {},
+        ["--ask-for-approval", "never", "--ask-for-approval", "on-request", "-a", "never"],
+        "--ask-for-approval never",
+    ),
+    # Other options keep their values intact, even when they look like flags.
+    ({}, ["--append-system-prompt=--dangerously-skip-permissions"], None),
+    ({}, ["--system-prompt=--yolo"], None),
+    (
+        {"omnigent.claude_native.permission_mode": "auto"},
+        ["--permission-mode=bypassPermissions"],
+        None,
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("labels", "launch_args", "expected"), _SESSION_APPROVAL_SKIPPING_MODE_CASES
 )
 def test_session_approval_skipping_mode(
     labels: dict[str, str], launch_args: list[str] | None, expected: str | None
@@ -4805,12 +4921,49 @@ def test_session_approval_skipping_mode(
     assert fire_mod.session_approval_skipping_mode(conv) == expected
 
 
-def test_unattended_run_note_opens_with_the_run_time_in_utc() -> None:
-    note = fire_mod.unattended_run_note(1_794_895_414.9)
+@pytest.mark.parametrize(
+    ("launch_args", "expected"),
+    [
+        (["--permission-mode=bypassPermissions"], True),
+        (["--permission-mode=dontAsk"], True),
+        (["--ask-for-approval=never"], True),
+        (["-a", "never"], False),
+        (["--ask-for-approval", "never", "--ask-for-approval", "on-request", "-a", "never"], True),
+        (["--permission-mode=auto"], False),
+        (["--append-system-prompt=--dangerously-skip-permissions"], False),
+    ],
+)
+def test_launch_args_skip_approval_reads_permission_spellings(
+    launch_args: list[str], expected: bool
+) -> None:
+    assert fire_mod.launch_args_skip_approval(launch_args) is expected
+
+
+def test_session_approval_skipping_mode_never_misses_main() -> None:
+    for _, launch_args, _ in _SESSION_APPROVAL_SKIPPING_MODE_CASES:
+        # Compare the argument rules without live labels overriding either result.
+        args = launch_args or []
+        main_refuses = any(
+            fire_mod.launch_args_contain(args, needle)
+            for needle in fire_mod._APPROVAL_SKIPPING_LAUNCH_ARGS
+        )
+        if main_refuses:
+            conv = SimpleNamespace(labels={}, terminal_launch_args=launch_args)
+            assert fire_mod.session_approval_skipping_mode(conv) is not None, launch_args
+
+
+@pytest.mark.parametrize(
+    "scheduled,label", [(False, "Run time"), (True, "Scheduled occurrence time")]
+)
+def test_unattended_run_note_opens_with_the_run_time_in_utc(scheduled: bool, label: str) -> None:
+    # Delayed scheduled prompts must distinguish occurrence time from delivery time.
+    note = fire_mod.unattended_run_note(
+        1_794_895_414.9, **({"scheduled": True} if scheduled else {})
+    )
 
     assert note == fire_mod.UNATTENDED_RUN_NOTE.replace(
         "<omnigent-automation-context>\n",
-        "<omnigent-automation-context>\nRun time: 2026-11-17T06:03:34Z (Unix time 1794895414).\n",
+        f"<omnigent-automation-context>\n{label}: 2026-11-17T06:03:34Z (Unix time 1794895414).\n",
     )
 
 
@@ -5496,8 +5649,12 @@ async def test_a_workflow_automation_that_cannot_start_its_workflow_fails_its_ru
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("revocation", ["between-fires", "legacy-grace", "claimed-grace"])
 async def test_a_workflow_automation_stops_once_its_shared_workflow_is_unshared(
     db_uri: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    revocation: str,
 ) -> None:
     conversations = SqlAlchemyConversationStore(db_uri)
     permissions = SqlAlchemyPermissionStore(db_uri)
@@ -5514,6 +5671,147 @@ async def test_a_workflow_automation_stops_once_its_shared_workflow_is_unshared(
     permissions.grant_for_workflow("bob@example.com", workflow.id, LEVEL_READ)
     journal = open_journal_store(conversations)
     assert journal is not None
+    if revocation != "between-fires":
+        # A reconnect must not preserve a workflow grant revoked while the run waited.
+        from omnigent.db.utils import builtin_agent_id
+        from omnigent.native.native_coding_agents import CODEX_NATIVE_AGENT_NAME
+        from omnigent.runtime.agent_cache import AgentCache
+        from omnigent.server.app import _ensure_default_native_agents
+        from omnigent.server.host_registry import HostRegistry
+        from omnigent.server.scheduled.dispatch_scheduler import StartupLease
+        from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
+        from omnigent.stores.artifact_store.local import LocalArtifactStore
+        from omnigent.stores.host_store import HostStore
+        from omnigent.stores.scheduled_task_store.sqlalchemy_store import (
+            SqlAlchemyScheduledTaskStore,
+        )
+        from tests._helpers.polling import poll_until_async
+        from tests.server.scheduled.test_scheduler import FakeClock
+        from tests.server.test_host_registry import FakeWebSocket, _make_hello
+
+        agents = SqlAlchemyAgentStore(db_uri)
+        artifacts = LocalArtifactStore(str(tmp_path / "artifacts"))
+        cache = AgentCache(artifact_store=artifacts, cache_dir=tmp_path / "cache")
+        _ensure_default_native_agents(agents, artifacts, cache)
+        tasks = SqlAlchemyScheduledTaskStore(db_uri)
+        tasks.configure_dispatch(revocation == "claimed-grace")
+        task = tasks.create(
+            uuid.uuid4().hex,
+            "Shared workflow",
+            _workflow_prompt(workflow.id),
+            "FREQ=HOURLY",
+            "bob@example.com",
+            builtin_agent_id(CODEX_NATIVE_AGENT_NAME),
+            "UTC",
+            host_id=_SQL_HOST_ID,
+            workspace="/repo",
+        )
+        clock = FakeClock(task.next_run_at or task.created_at)
+        waiting = asyncio.Event()
+
+        def monotonic():
+            waiting.set()
+            return clock.now()
+
+        monkeypatch.setattr(fire_mod, "time", SimpleNamespace(time=clock.now, monotonic=monotonic))
+        hosts = HostStore(db_uri)
+        hosts.upsert_on_connect(_SQL_HOST_ID, "workflow-host", "bob@example.com")
+        hosts.set_offline(_SQL_HOST_ID)
+        registry = HostRegistry()
+        deps = FireDeps(
+            scheduled_task_store=tasks,
+            agent_store=agents,
+            conversation_store=conversations,
+            permission_store=permissions,
+            host_store=hosts,
+            host_registry=registry,
+            agent_cache=cache,
+            artifact_store=artifacts,
+            app_state=_workflows_on(),
+            host_reconnect_grace_s=180,
+        )
+        launched = []
+        claimed_fire = None
+        peer = None
+        try:
+            if revocation == "claimed-grace":
+                run = tasks.claim_scheduled_run(
+                    task,
+                    now=int(clock.now()),
+                    next_run_at=int(clock.now()) + 3600,
+                    host_id=_SQL_HOST_ID,
+                    lease_seconds=120,
+                )
+                lease = StartupLease(tasks, run, now=clock.now, lease_seconds=120)
+                claimed_fire = asyncio.create_task(
+                    fire_mod.ClaimedRunExecutor(deps, now=clock.now).fire(task, lease)
+                )
+            else:
+                await build_on_fire(deps)(task.workspace_id, task.id)
+            await poll_until_async(
+                lambda: (
+                    waiting.is_set()
+                    or any(run.status == "failed" for run in tasks.list_runs(task.id)[0])
+                ),
+                timeout_s=10,
+                interval_s=0.01,
+            )
+            assert waiting.is_set(), "The shared workflow never reached reconnect grace"
+            assert permissions.revoke_for_workflow("bob@example.com", workflow.id)
+            clock.advance(1)
+            hosts.upsert_on_connect(_SQL_HOST_ID, "workflow-host", "bob@example.com")
+            conn = registry.register(
+                _SQL_HOST_ID, FakeWebSocket(), _make_hello(), owner="bob@example.com"
+            )
+
+            async def host_peer():
+                while True:
+                    outbound = await conn.outbound_queue.get()
+                    if outbound is None:
+                        return
+                    frame = json.loads(outbound.data)
+                    if frame["kind"] == "host.stat":
+                        conn.pending_stats[frame["request_id"]].set_result(
+                            {
+                                "status": "ok",
+                                "exists": True,
+                                "type": "directory",
+                                "canonical_path": "/repo",
+                            }
+                        )
+                    elif frame["kind"] == "host.launch_runner":
+                        launched.append(frame)
+                        return
+
+            peer = asyncio.create_task(host_peer())
+            await poll_until_async(
+                lambda: (
+                    bool(launched)
+                    or any(run.status == "failed" for run in tasks.list_runs(task.id)[0])
+                ),
+                timeout_s=10,
+                interval_s=0.01,
+            )
+            assert not launched, "Launch proceeded after its workflow grant was revoked"
+            # The failed run is visible before the separate pause write completes.
+            await asyncio.wait_for(
+                claimed_fire if claimed_fire is not None else _drain(), timeout=10
+            )
+            (run,) = tasks.list_runs(task.id)[0]
+            assert (run.status, run.error_code) == ("failed", "workflow_missing")
+            assert tasks.get(task.id).state == "paused"
+            assert conversations.list_conversations(limit=10).data == []
+        finally:
+            registry.deregister(_SQL_HOST_ID)
+            pending = list(fire_mod._PENDING_FIRES)
+            if claimed_fire is not None:
+                pending.append(claimed_fire)
+            if peer is not None:
+                pending.append(peer)
+            for active in pending:
+                active.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        return
     agents = _sql_agent()
     store = FakeScheduledTaskStore(
         rows={

@@ -1,5 +1,5 @@
 // A comment card's ⋯ menu, ⌘-click on its time and its ⌘K rows, with the real comment boxes
-// Quote Reply writes into.
+// Quote reply writes into.
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -170,7 +170,7 @@ afterEach(() => {
 });
 
 describe("a conversation comment's ⋯ menu", () => {
-  it("offers Quote Reply, Copy Link and Open in Browser, without the old link icon", () => {
+  it("offers Quote reply, Copy link and Open in browser, without the old link icon", () => {
     render(<Conversation />, { wrapper: Wrapper });
     expect(screen.queryByRole("link", { name: /Open comment on/ })).toBeNull();
     const menu = openMenu();
@@ -178,12 +178,12 @@ describe("a conversation comment's ⋯ menu", () => {
       within(menu)
         .getAllByRole("menuitem")
         .map((item) => item.textContent),
-    ).toEqual(["Quote Reply", "Copy Link", "Open in Browser"]);
+    ).toEqual(["Quote reply", "Copy link", "Open in browser"]);
   });
 
   it("copies the comment's link and says so", async () => {
     render(<Conversation />, { wrapper: Wrapper });
-    choose("Copy Link");
+    choose("Copy link");
     expect(clipboard.copyText).toHaveBeenCalledWith(COMMENT_URL);
     await waitFor(() => expect(toasts.success).toHaveBeenCalledWith("Link copied"));
   });
@@ -191,14 +191,14 @@ describe("a conversation comment's ⋯ menu", () => {
   it("says so when the link couldn't be copied", async () => {
     clipboard.copyText.mockImplementationOnce(() => Promise.reject(new Error("denied")));
     render(<Conversation />, { wrapper: Wrapper });
-    choose("Copy Link");
+    choose("Copy link");
     await waitFor(() => expect(toasts.error).toHaveBeenCalledWith("Couldn’t copy the link"));
   });
 
   it("opens the comment in the browser", () => {
     const open = vi.spyOn(window, "open").mockReturnValue(null);
     render(<Conversation />, { wrapper: Wrapper });
-    choose("Open in Browser");
+    choose("Open in browser");
     expect(open).toHaveBeenCalledWith(COMMENT_URL, "_blank", "noopener,noreferrer");
   });
 
@@ -221,7 +221,7 @@ describe("a conversation comment's ⋯ menu", () => {
       wrapper: Wrapper,
     });
     const menu = openMenu();
-    expect(within(menu).queryByRole("menuitem", { name: "Quote Reply" })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: "Quote reply" })).toBeNull();
   });
 });
 
@@ -247,7 +247,7 @@ describe("the comment's time", () => {
   });
 });
 
-describe("Quote Reply into the conversation's comment box", () => {
+describe("Quote reply into the conversation's comment box", () => {
   it("opens the folded box with the quote after the draft, caret at the end", async () => {
     render(<Conversation />, { wrapper: Wrapper });
     fireEvent.click(screen.getByRole("button", { name: "Add a comment…" }));
@@ -258,7 +258,7 @@ describe("Quote Reply into the conversation's comment box", () => {
       expect(screen.queryByRole("textbox", { name: "New PR comment" })).toBeNull(),
     );
 
-    choose("Quote Reply");
+    choose("Quote reply");
     const reopened = (await screen.findByRole("textbox", {
       name: "New PR comment",
     })) as HTMLTextAreaElement;
@@ -276,7 +276,7 @@ describe("Quote Reply into the conversation's comment box", () => {
     fireEvent.mouseDown(screen.getByRole("tab", { name: "Preview" }));
     expect(screen.getByRole("tab", { name: "Preview" })).toHaveAttribute("aria-selected", "true");
 
-    choose("Quote Reply");
+    choose("Quote reply");
     await waitFor(() =>
       expect(screen.getByRole("tab", { name: "Write" })).toHaveAttribute("aria-selected", "true"),
     );
@@ -287,7 +287,7 @@ describe("Quote Reply into the conversation's comment box", () => {
   });
 });
 
-describe("Quote Reply into the classic page's comment box", () => {
+describe("Quote reply into the classic page's comment box", () => {
   function ClassicWrapper({ children }: { children: ReactNode }) {
     const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     return (
@@ -305,7 +305,7 @@ describe("Quote Reply into the classic page's comment box", () => {
     fireEvent.mouseDown(screen.getByRole("tab", { name: "Preview" }));
     expect(screen.queryByRole("textbox", { name: "New PR comment" })).toBeNull();
 
-    choose("Quote Reply");
+    choose("Quote reply");
     const box = (await screen.findByRole("textbox", {
       name: "New PR comment",
     })) as HTMLTextAreaElement;
@@ -315,7 +315,7 @@ describe("Quote Reply into the classic page's comment box", () => {
   });
 });
 
-describe("Quote Reply in a review conversation", () => {
+describe("Quote reply in a review conversation", () => {
   function Thread({ context = CONTEXT, thread = THREAD }) {
     return (
       <>
@@ -342,7 +342,7 @@ describe("Quote Reply in a review conversation", () => {
   it("quotes into the thread's own reply box", async () => {
     render(<Thread />, { wrapper: Wrapper });
     const [first] = screen.getAllByRole("article");
-    choose("Quote Reply", first);
+    choose("Quote reply", first);
     // The folded one-line reply opens into the full composer, with the quote and the caret.
     await waitFor(() =>
       expect(
@@ -362,14 +362,14 @@ describe("Quote Reply in a review conversation", () => {
     render(<Thread />, { wrapper: Wrapper });
     const hidden = screen.getAllByRole("article")[1];
     const menu = openMenu(hidden);
-    expect(within(menu).queryByRole("menuitem", { name: "Quote Reply" })).toBeNull();
-    expect(within(menu).getByRole("menuitem", { name: "Copy Link" })).toBeInTheDocument();
+    expect(within(menu).queryByRole("menuitem", { name: "Quote reply" })).toBeNull();
+    expect(within(menu).getByRole("menuitem", { name: "Copy link" })).toBeInTheDocument();
   });
 
-  it("offers no Quote Reply where the thread takes no replies", () => {
+  it("offers no Quote reply where the thread takes no replies", () => {
     render(<Thread thread={{ ...THREAD, can_reply: false }} />, { wrapper: Wrapper });
     const menu = openMenu(screen.getAllByRole("article")[0]);
-    expect(within(menu).queryByRole("menuitem", { name: "Quote Reply" })).toBeNull();
+    expect(within(menu).queryByRole("menuitem", { name: "Quote reply" })).toBeNull();
   });
 });
 
@@ -380,14 +380,14 @@ describe("⌘K rows for the focused comment", () => {
     act(() => screen.getByRole("article").focus?.());
     fireEvent.focus(screen.getByRole("button", { name: "Comment actions" }));
     expect(paletteRows().map((row) => row.label)).toEqual([
-      "Quote Reply",
-      "Copy Comment Link",
-      "Open Comment in Browser",
+      "Quote reply",
+      "Copy comment link",
+      "Open comment in browser",
     ]);
     expect(paletteRows()[0].description).toBe("Comment by grace");
     act(() =>
       paletteRows()
-        .find((row) => row.label === "Copy Comment Link")!
+        .find((row) => row.label === "Copy comment link")!
         .run(),
     );
     expect(clipboard.copyText).toHaveBeenCalledWith(COMMENT_URL);
@@ -435,7 +435,7 @@ describe("⌘K rows for the focused comment", () => {
     expect(paletteRows()).toEqual([]);
   });
 
-  it("shows Quote Reply unavailable, with why, while the comment posts", async () => {
+  it("shows Quote reply unavailable, with why, while the comment posts", async () => {
     vi.stubGlobal(
       "fetch",
       vi.fn(() => new Promise<Response>(() => {})),
@@ -457,7 +457,7 @@ describe("⌘K rows for the focused comment", () => {
     });
     await screen.findByRole("button", { name: "Posting…" });
     fireEvent.focus(screen.getByRole("button", { name: "Comment actions" }));
-    const quote = paletteRows().find((row) => row.label === "Quote Reply")!;
+    const quote = paletteRows().find((row) => row.label === "Quote reply")!;
     expect(quote.availability).toEqual({
       available: false,
       reason: "Wait for the comment to post",
