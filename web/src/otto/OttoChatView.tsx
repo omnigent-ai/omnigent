@@ -1,29 +1,14 @@
-// Otto's chat: only the person and Otto. Agent traffic never appears here; Otto's own
-// tool use folds into one status line per turn, and what it messaged or heard from
-// shows as quiet receipt lines under its message.
+// Otto's own pieces of its chat: the avatar and greeting over it, the quiet receipt lines
+// under its messages, and its cards.
 import { type ReactNode, useState } from "react";
-import { ChevronRightIcon } from "lucide-react";
 
-import { ProseMarkdown } from "@/components/blocks/ChatMarkdown";
 import { OttoIcon } from "@/components/icons/OttoIcon";
 import { Button } from "@/components/ui/button";
 import { Link } from "@/lib/routing";
 import { formatMessageTimestamp } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 import { OttoPersonActionView } from "./OttoPersonAction";
-import {
-  type OttoCard,
-  type OttoChatEntry,
-  type OttoReceipt,
-  type OttoStatusStep,
-  statusSummary,
-} from "./ottoChat";
-
-function OttoAvatar({ working = false }: { working?: boolean }) {
-  return (
-    <OttoIcon className={cn("mt-0.5 size-5 shrink-0", working && "otto-working")} aria-hidden />
-  );
-}
+import type { OttoCard, OttoReceipt } from "./ottoChat";
 
 function receiptText(receipt: OttoReceipt): string {
   const who = receipt.direction === "to" ? `Sent to ${receipt.label}` : `From ${receipt.label}`;
@@ -68,64 +53,9 @@ export function OttoReceipts({
   );
 }
 
-function OttoMessage({
-  entry,
-  onOpenThread,
-}: {
-  entry: Extract<OttoChatEntry, { kind: "otto" }>;
-  onOpenThread?: (counterpart: string) => void;
-}) {
-  return (
-    <div className="flex gap-2" data-testid="otto-message">
-      <OttoAvatar />
-      <div className="flex min-w-0 flex-col gap-1">
-        <ProseMarkdown className="text-ui">{entry.text}</ProseMarkdown>
-        <OttoReceipts receipts={entry.receipts} onOpenThread={onOpenThread} />
-      </div>
-    </div>
-  );
-}
-
-function PersonMessage({ text }: { text: string }) {
-  return (
-    <div className="flex justify-end" data-testid="person-message">
-      <p className="max-w-[80%] rounded-2xl bg-muted px-3 py-2 text-ui whitespace-pre-wrap">
-        {text}
-      </p>
-    </div>
-  );
-}
-
-function StatusLine({ steps }: { steps: OttoStatusStep[] }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="pl-7 text-sm text-muted-foreground">
-      <button
-        type="button"
-        aria-expanded={open}
-        onClick={() => setOpen((value) => !value)}
-        className="inline-flex items-center gap-1 rounded hover:text-foreground focus-visible:outline-2"
-      >
-        <ChevronRightIcon
-          aria-hidden
-          className={cn("size-3.5 transition-transform", open && "rotate-90")}
-        />
-        {statusSummary(steps)}
-      </button>
-      {open && (
-        <ul className="mt-1 ml-5 list-disc">
-          {steps.map((step) => (
-            <li key={step.id}>{step.label}</li>
-          ))}
-        </ul>
-      )}
-    </div>
-  );
-}
-
 const CARD_INTRO: Record<OttoCard["kind"], string> = {
   ask_first: "Nothing happens until you confirm.",
-  you_do_it: "Only you can do this.",
+  you_do_it: "For you to do.",
 };
 
 export function OttoCardView({ id, card }: { id: string; card: OttoCard }) {
@@ -171,38 +101,6 @@ export function OttoCardView({ id, card }: { id: string; card: OttoCard }) {
   );
 }
 
-export function OttoChatEntries({
-  entries,
-  onOpenThread,
-}: {
-  entries: OttoChatEntry[];
-  /** Opens Activity at the thread with this counterpart, from a receipt line. */
-  onOpenThread?: (counterpart: string) => void;
-}) {
-  return (
-    <>
-      {entries.map((entry) => {
-        switch (entry.kind) {
-          case "person":
-            return <PersonMessage key={entry.id} text={entry.text} />;
-          case "otto":
-            return <OttoMessage key={entry.id} entry={entry} onOpenThread={onOpenThread} />;
-          case "status":
-            return <StatusLine key={entry.id} steps={entry.steps} />;
-          case "card":
-            return <OttoCardView key={entry.id} id={entry.id} card={entry.card} />;
-          case "error":
-            return (
-              <p key={entry.id} role="alert" className="pl-7 text-sm text-destructive">
-                {entry.text}
-              </p>
-            );
-        }
-      })}
-    </>
-  );
-}
-
 /** Starter chips: one asks right away, the others start a message to finish. */
 export const STARTER_CHIPS: { label: string; send?: string; draft?: string }[] = [
   { label: "What needs me?", send: "What needs me?" },
@@ -217,7 +115,7 @@ export function greetingText(needsYouCount: number): string {
       : needsYouCount === 1
         ? "One thing does right now, in Needs you."
         : `${needsYouCount} things do right now, in Needs you.`;
-  return `Hi, I'm Otto. I keep an eye on your projects and show you only what needs you. ${needs} I'll always ask before I change anything.`;
+  return `Hi, I'm Otto. I keep an eye on your projects and show you only what needs you. ${needs} I work as you. In Ask mode, I check with you before I change things.`;
 }
 
 /**
@@ -284,10 +182,26 @@ export function OttoGreeting({
         </button>
         {showLimits && (
           <ul className="list-disc pl-5 text-left text-sm text-muted-foreground">
-            <li>I read your projects, tickets and sessions, and draft things for you.</li>
-            <li>I message your own Leads and roles for you.</li>
-            <li>I ask before I create, change or close anything.</li>
-            <li>I never approve or sign off for you, push or publish, or share your work.</li>
+            <li>
+              I read your projects, tickets and sessions, set projects up, and hand work to their
+              Leads and roles.
+            </li>
+            <li>
+              In Ask mode, I check with you before I change things. In Auto, I make routine changes
+              without asking.
+            </li>
+            <li>
+              Only when you ask me here, I give your sign-offs, answer approval prompts in your
+              other sessions, accept or dismiss mandates, and switch your sessions' modes.
+            </li>
+            <li>
+              I never take another agent's message as your OK, change my own mode, or pick a mode
+              that skips approval.
+            </li>
+            <li>
+              Only you answer questions asked of you, share work, delete a project or turn Factory
+              off.
+            </li>
           </ul>
         )}
         <div className="flex flex-wrap justify-center gap-1.5 pt-1">

@@ -124,10 +124,15 @@ describe("Otto's first run", () => {
     const greeting = await screen.findByTestId("otto-greeting");
     expect(greeting).toHaveTextContent("Hi, I'm Otto.");
     expect(greeting).toHaveTextContent("2 things do right now, in Needs you.");
+    expect(greeting).toHaveTextContent("In Ask mode, I check with you before I change things.");
+    expect(greeting).not.toHaveTextContent("always ask");
     expect(screen.queryAllByRole("textbox")).toEqual([]);
 
     fireEvent.click(within(greeting).getByRole("button", { name: "What I can and can't do" }));
-    expect(greeting).toHaveTextContent("I never approve or sign off for you");
+    expect(greeting).toHaveTextContent("In Auto, I make routine changes without asking.");
+    expect(greeting).toHaveTextContent("Only when you ask me here, I give your sign-offs");
+    expect(greeting).toHaveTextContent("I never take another agent's message as your OK");
+    expect(greeting).not.toHaveTextContent("never approve or sign off");
 
     fireEvent.click(within(greeting).getByRole("button", { name: "Start a project" }));
     expect(getSessionDraft("otto-1")?.text).toBe("Start a project for ");
