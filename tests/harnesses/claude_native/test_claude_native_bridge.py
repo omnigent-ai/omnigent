@@ -5194,39 +5194,84 @@ def test_augment_claude_args_uses_last_repeated_launch_override(
 
 
 _FRAMEWORK_PROMPT = "Keep framework metadata separate."
+_GENERATED_PROMPT_PATH = "<generated-prompt-path>"
 
 
 @pytest.mark.parametrize(
-    ("user_args", "merged_args"),
+    ("user_args", "caller_prompt", "expected_user_args"),
     [
-        ((), None),
+        ((), "", None),
         (
             ("--append-system-prompt", "--- Reviewer profile ---"),
-            ("--append-system-prompt", f"{_FRAMEWORK_PROMPT}\n\n--- Reviewer profile ---"),
+            "--- Reviewer profile ---",
+            ("--append-system-prompt-file", _GENERATED_PROMPT_PATH),
         ),
         (
             ("--append-system-prompt=Review carefully.",),
-            (f"--append-system-prompt={_FRAMEWORK_PROMPT}\n\nReview carefully.",),
+            "Review carefully.",
+            ("--append-system-prompt-file", _GENERATED_PROMPT_PATH),
         ),
         (
             ("--append-system-prompt", "Earlier.", "--append-system-prompt=Later."),
-            (
-                "--append-system-prompt",
-                "Earlier.",
-                f"--append-system-prompt={_FRAMEWORK_PROMPT}\n\nLater.",
-            ),
+            "Later.",
+            ("--append-system-prompt-file", _GENERATED_PROMPT_PATH),
         ),
         (
             ("--append-system-prompt=Earlier.", "--append-system-prompt", ""),
-            ("--append-system-prompt=Earlier.", "--append-system-prompt", _FRAMEWORK_PROMPT),
+            "",
+            ("--append-system-prompt-file", _GENERATED_PROMPT_PATH),
         ),
         (
             ("--append-system-prompt=Earlier.", "--append-system-prompt="),
-            ("--append-system-prompt=Earlier.", f"--append-system-prompt={_FRAMEWORK_PROMPT}"),
+            "",
+            ("--append-system-prompt-file", _GENERATED_PROMPT_PATH),
         ),
-        (("--", "--append-system-prompt=Positional."), None),
-        (("--", "--append-system-prompt-file=missing.md"), None),
-        (("--", "--resume", "session-id"), None),
+        (
+            ("--", "--append-system-prompt=Positional."),
+            "",
+            (
+                "--append-system-prompt-file",
+                _GENERATED_PROMPT_PATH,
+                "--",
+                "--append-system-prompt=Positional.",
+            ),
+        ),
+        (
+            ("--", "--append-system-prompt-file=missing.md"),
+            "",
+            (
+                "--append-system-prompt-file",
+                _GENERATED_PROMPT_PATH,
+                "--",
+                "--append-system-prompt-file=missing.md",
+            ),
+        ),
+        (
+            ("--", "--resume", "session-id"),
+            "",
+            (
+                "--append-system-prompt-file",
+                _GENERATED_PROMPT_PATH,
+                "--",
+                "--resume",
+                "session-id",
+            ),
+        ),
+        (
+            ("--model", "claude-test", "--effort", "high", "--", "--permission-mode", "plan"),
+            "",
+            (
+                "--model",
+                "claude-test",
+                "--effort",
+                "high",
+                "--append-system-prompt-file",
+                _GENERATED_PROMPT_PATH,
+                "--",
+                "--permission-mode",
+                "plan",
+            ),
+        ),
     ],
     ids=[
         "no-user-prompt",
@@ -5238,20 +5283,17 @@ _FRAMEWORK_PROMPT = "Keep framework metadata separate."
         "after-end-of-options",
         "file-after-end-of-options",
         "resume-after-end-of-options",
+        "unrelated-options-and-positional-suffix",
     ],
 )
 def test_augment_claude_args_appends_caller_system_prompt(
     tmp_path: Path,
     user_args: tuple[str, ...],
-    merged_args: tuple[str, ...] | None,
+    caller_prompt: str,
+    expected_user_args: tuple[str, ...] | None,
 ) -> None:
-    """Omnigent's prompt joins the caller's last prompt value, or is added when there is none."""
-    omnigent_args = augment_claude_args(
-        (),
-        bridge_dir=tmp_path,
-        python_executable="/venv/bin/python",
-        append_system_prompt=_FRAMEWORK_PROMPT,
-    )
+    """Fresh launches transport the composed append prompt through a private file."""
+    base_args = augment_claude_args((), bridge_dir=tmp_path, python_executable="/venv/bin/python")
     startup_context = tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
     startup_context.write_text("Stale startup context", encoding="utf-8")
 
@@ -5263,15 +5305,103 @@ def test_augment_claude_args_appends_caller_system_prompt(
     )
     assert not startup_context.exists()
 
-    prompt_index = omnigent_args.index("--append-system-prompt")
-    assert omnigent_args.count("--append-system-prompt") == 1
-    assert omnigent_args[prompt_index + 1] == _FRAMEWORK_PROMPT
-    if merged_args is None:
-        assert args == [*user_args, *omnigent_args]
+    prompt_file_flag = "--append-system-prompt-file"
+    expected_prompt_file = tmp_path / claude_native_bridge.CLAUDE_STARTUP_PROMPT_FILE
+    prompt_file = Path(args[args.index(prompt_file_flag) + 1])
+    assert prompt_file == expected_prompt_file
+    if expected_user_args is None:
+        expected_args = [*user_args, *base_args, prompt_file_flag, str(expected_prompt_file)]
     else:
-        # The caller's prompt is sent once, so the launch command does not grow by its size.
-        del omnigent_args[prompt_index : prompt_index + 2]
-        assert args == [*merged_args, *omnigent_args]
+        expected_prefix = [
+            str(expected_prompt_file) if arg == _GENERATED_PROMPT_PATH else arg
+            for arg in expected_user_args
+        ]
+        expected_args = [*expected_prefix, *base_args]
+    assert args == expected_args
+    expected_prompt = (
+        f"{_FRAMEWORK_PROMPT}\n\n{caller_prompt}" if caller_prompt else _FRAMEWORK_PROMPT
+    )
+    assert prompt_file.read_text(encoding="utf-8") == expected_prompt
+
+
+def test_augment_claude_args_uses_only_last_repeated_inline_system_prompt(
+    tmp_path: Path,
+) -> None:
+    base_args = augment_claude_args((), bridge_dir=tmp_path, python_executable="/venv/bin/python")
+    args = augment_claude_args(
+        (
+            "--model",
+            "claude-test",
+            "--append-system-prompt",
+            "Earlier.",
+            "--append-system-prompt=Later.",
+            "--effort",
+            "high",
+        ),
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+        append_system_prompt=_FRAMEWORK_PROMPT,
+    )
+    prompt_path = tmp_path / claude_native_bridge.CLAUDE_STARTUP_PROMPT_FILE
+
+    assert args == [
+        "--model",
+        "claude-test",
+        "--append-system-prompt-file",
+        str(prompt_path),
+        "--effort",
+        "high",
+        *base_args,
+    ]
+    assert "--append-system-prompt" not in args
+    assert prompt_path.read_text(encoding="utf-8") == f"{_FRAMEWORK_PROMPT}\n\nLater."
+
+
+def test_augment_claude_args_writes_large_unicode_prompt_privately_and_replaces_it(
+    tmp_path: Path,
+) -> None:
+    prompt = "Memory: 雪と café 🧠\n" * 100_000
+    args = augment_claude_args(
+        (),
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+        append_system_prompt=prompt,
+    )
+    prompt_path = Path(args[args.index("--append-system-prompt-file") + 1])
+
+    assert prompt_path == tmp_path / claude_native_bridge.CLAUDE_STARTUP_PROMPT_FILE
+    assert prompt_path != tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    assert prompt_path.read_text(encoding="utf-8") == prompt
+    if os.name != "nt":
+        assert prompt_path.stat().st_mode & 0o777 == 0o600
+
+    replacement = "Updated instructions."
+    replacement_args = augment_claude_args(
+        (),
+        bridge_dir=tmp_path,
+        python_executable="/venv/bin/python",
+        append_system_prompt=replacement,
+    )
+    replacement_path = Path(
+        replacement_args[replacement_args.index("--append-system-prompt-file") + 1]
+    )
+    assert replacement_path == prompt_path
+    assert replacement_path.read_text(encoding="utf-8") == replacement
+
+
+def test_augment_claude_args_propagates_startup_prompt_write_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_write(path: Path, text: str) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(claude_native_bridge, "_write_private_file", fail_write)
+
+    with pytest.raises(OSError, match="disk full"):
+        claude_native_bridge._merge_append_system_prompt(
+            [], _FRAMEWORK_PROMPT, bridge_dir=tmp_path
+        )
+    assert not (tmp_path / claude_native_bridge.CLAUDE_STARTUP_PROMPT_FILE).exists()
 
 
 @pytest.mark.parametrize(
@@ -5309,6 +5439,8 @@ def test_augment_claude_args_sends_resumed_launch_prompt_through_session_start(
     omnigent_args = augment_claude_args(
         (), bridge_dir=tmp_path, python_executable="/venv/bin/python"
     )
+    startup_prompt = tmp_path / claude_native_bridge.CLAUDE_STARTUP_PROMPT_FILE
+    startup_prompt.write_text("Stale startup prompt", encoding="utf-8")
 
     args = augment_claude_args(
         user_args,
@@ -5320,6 +5452,7 @@ def test_augment_claude_args_sends_resumed_launch_prompt_through_session_start(
     assert args == [*user_args, *omnigent_args]
     startup_context = tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
     assert startup_context.read_text(encoding="utf-8") == _FRAMEWORK_PROMPT
+    assert not startup_prompt.exists()
 
 
 @pytest.mark.parametrize(
@@ -5344,8 +5477,12 @@ def test_augment_claude_args_sends_resumed_launch_prompt_through_session_start(
     ],
     ids=["file-separate", "file-joined", "file-and-inline", "last-values-win", "empty-inline"],
 )
+@pytest.mark.parametrize("resumed", [False, True], ids=["fresh", "resumed"])
 def test_augment_claude_args_leaves_caller_prompt_files_to_claude(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, user_args: tuple[str, ...]
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    user_args: tuple[str, ...],
+    resumed: bool,
 ) -> None:
     """Only generated instructions enter the bridge; caller files stay unopened."""
     workspace = tmp_path / "workspace"
@@ -5373,17 +5510,19 @@ def test_augment_claude_args_leaves_caller_prompt_files_to_claude(
     monkeypatch.setattr(io, "open", refuse_caller_prompt_file(io.open))
     monkeypatch.setattr(os, "open", refuse_caller_prompt_file(os.open))
 
+    launch_prefix = ("--resume", "session-id") if resumed else ()
     args = augment_claude_args(
-        ("--resume", "session-id", *user_args),
+        (*launch_prefix, *user_args),
         bridge_dir=bridge_dir,
         workspace=workspace,
         python_executable="/venv/bin/python",
         append_system_prompt=_FRAMEWORK_PROMPT,
     )
 
-    assert args == ["--resume", "session-id", *user_args, *omnigent_args]
+    assert args == [*launch_prefix, *user_args, *omnigent_args]
     startup_context = bridge_dir / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
     assert startup_context.read_text(encoding="utf-8") == _FRAMEWORK_PROMPT
+    assert not (bridge_dir / claude_native_bridge.CLAUDE_STARTUP_PROMPT_FILE).exists()
     if os.name != "nt":
         assert startup_context.stat().st_mode & 0o777 == 0o600
 
@@ -5430,7 +5569,9 @@ def test_augment_claude_args_omits_unsupplied_system_prompt(
 ) -> None:
     """The bridge does not invent framework policy on its own."""
     startup_context = tmp_path / claude_native_bridge.CLAUDE_STARTUP_CONTEXT_FILE
+    startup_prompt = tmp_path / claude_native_bridge.CLAUDE_STARTUP_PROMPT_FILE
     startup_context.write_text("Stale startup context", encoding="utf-8")
+    startup_prompt.write_text("Stale startup prompt", encoding="utf-8")
     args = augment_claude_args(
         user_args,
         bridge_dir=tmp_path,
@@ -5440,6 +5581,7 @@ def test_augment_claude_args_omits_unsupplied_system_prompt(
     assert "--append-system-prompt" not in args
     assert args[: len(user_args)] == list(user_args)
     assert not startup_context.exists()
+    assert not startup_prompt.exists()
 
 
 def test_augment_claude_args_merges_user_disallowed_tools(tmp_path: Path) -> None:
