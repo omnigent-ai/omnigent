@@ -392,6 +392,7 @@ import { pullRequestStatusDisplay } from "@/lib/pullRequestStatusDisplay";
 import { PullRequestLifecycleBadge } from "@/shell/PullRequestLifecycleBadge";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import { PullRequestReferenceScope } from "@/shell/pullRequestReferences/PullRequestReferenceScope";
+import { usePullRequestPageLinkBehavior } from "@/shell/pullRequestLinks/usePullRequestPageLinkBehavior";
 import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
 import { GITHUB_MARKDOWN_REHYPE_PLUGINS } from "@/lib/githubMarkdownPlugins";
 import { useSessionFreePullRequestScope } from "@/hooks/sessionFreePullRequestScope";
@@ -2879,17 +2880,22 @@ function PullRequestDetailsProviders({
   /** What the details already read, which references to those PRs show without a lookup. */
   references: Omit<
     React.ComponentProps<typeof PullRequestReferenceScope>,
-    "pullRequestUrl" | "children"
+    "pullRequestUrl" | "behavior" | "children"
   >;
   children: React.ReactNode;
 }) {
+  const linkBehavior = usePullRequestPageLinkBehavior(references.conversationId);
   return (
     <PullRequestChangesHereContext.Provider value={changesHere}>
       <TooltipProvider delayDuration={0}>
         {/* The accounts this PR's header names, so its pickers don't say them again. */}
         <VisibleMacAccountsProvider>
           <PullRequestAttachmentsProvider {...attachments}>
-            <PullRequestReferenceScope pullRequestUrl={pullRequestUrl} {...references}>
+            <PullRequestReferenceScope
+              pullRequestUrl={pullRequestUrl}
+              behavior={linkBehavior}
+              {...references}
+            >
               <MarkdownCompletionProvider source={completion}>
                 {children}
               </MarkdownCompletionProvider>

@@ -995,7 +995,13 @@ async def list_working_copy_changes(
         working_copy_head = base.kind != COMPARISON_KIND_REVISIONS or base.head_is_working_copy
         # Only a client that asks, since it must read the head side from the snapshot too.
         from_snapshot = (
-            await snapshot_changes(repository, base, workspace or root, deadline)
+            await snapshot_changes(
+                repository,
+                base,
+                workspace or root,
+                deadline,
+                nested_repositories=request.nested_repositories,
+            )
             if working_copy_head and request.from_snapshot
             else None
         )

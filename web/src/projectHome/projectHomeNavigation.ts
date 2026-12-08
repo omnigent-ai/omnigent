@@ -1,5 +1,9 @@
-export function projectHomePath(projectName: string): string {
-  return `/projects/${encodeURIComponent(projectName)}`;
+/** Shared links carry identity because names can collide across owners. */
+export const PROJECT_ID_PARAM = "projectId";
+
+export function projectHomePath(projectName: string, projectId?: string): string {
+  const path = `/projects/${encodeURIComponent(projectName)}`;
+  return projectId ? `${path}?${new URLSearchParams({ [PROJECT_ID_PARAM]: projectId })}` : path;
 }
 
 /** The project home's query parameter naming the session in its side panel. */
@@ -20,6 +24,7 @@ export function projectTicketPanelSearch(ticketId: string, search = new URLSearc
   const next = new URLSearchParams(search);
   next.set(PROJECT_PANEL_TICKET_PARAM, ticketId);
   next.delete(PROJECT_PANEL_CHAT_PARAM);
+  next.delete("event");
   return `?${next}`;
 }
 

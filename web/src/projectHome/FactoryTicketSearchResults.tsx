@@ -11,7 +11,7 @@ import {
   type FactoryStage,
   type TicketSearchResult,
 } from "@/lib/factoryApi";
-import { Link } from "@/lib/routing";
+import { Link, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import { SessionUpdatedLabel } from "@/shell/sessionRowMeta";
 import { StageBadge } from "./FactoryStageAppearance";
@@ -44,9 +44,10 @@ function SearchResult({
   stage: FactoryStage | undefined;
   selected: boolean;
 }) {
+  const [searchParams] = useSearchParams();
   return (
     <Link
-      to={projectTicketPanelSearch(ticket.id)}
+      to={projectTicketPanelSearch(ticket.id, searchParams)}
       aria-current={selected ? "true" : undefined}
       data-testid="factory-ticket-search-result"
       className={cn(

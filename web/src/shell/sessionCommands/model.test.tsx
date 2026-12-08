@@ -79,6 +79,7 @@ describe("sessionCommands", () => {
       "Add nested agent",
       "Pin",
       "Share",
+      "Copy link",
       "Fork",
       "Rename",
       "Mute",
@@ -96,6 +97,7 @@ describe("sessionCommands", () => {
     expect(listed(shared)).toEqual([
       "Pin",
       "Share",
+      "Copy link",
       "Fork",
       "Rename",
       "Mute",
@@ -115,6 +117,7 @@ describe("sessionCommands", () => {
     expect(listed(unknown)).toEqual([
       "Pin",
       "Share",
+      "Copy link",
       "Fork",
       "Rename",
       "Mute",

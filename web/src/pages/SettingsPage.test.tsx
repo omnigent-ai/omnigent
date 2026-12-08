@@ -76,6 +76,7 @@ const mocks = vi.hoisted(() => ({
   projectKanban: false,
   floatingComposer: false,
   workspaceSidebarV2: false,
+  chromeBrowser: false,
   nestedAgents: false,
   advisorAvailable: false,
   authenticatedFetch: vi.fn(),
@@ -130,6 +131,7 @@ vi.mock("@/lib/CapabilitiesContext", () => ({
             project_kanban: mocks.projectKanban,
             floating_composer: mocks.floatingComposer,
             workspace_sidebar_v2: mocks.workspaceSidebarV2,
+            chrome_browser: mocks.chromeBrowser,
           },
         },
 }));
@@ -386,6 +388,7 @@ beforeEach(() => {
   mocks.bootFallback = false;
   mocks.sessionTitleInstructions = false;
   mocks.projectKanban = false;
+  mocks.chromeBrowser = false;
   mocks.floatingComposer = false;
   mocks.workspaceSidebarV2 = false;
   mocks.nestedAgents = false;
@@ -829,6 +832,67 @@ describe("SettingsPage", () => {
     fireEvent.click(toggleOf());
     expect(toggleOf()).not.toBeChecked();
     expect(toastError).toHaveBeenCalledTimes(1);
+  });
+
+  describe("where links open", () => {
+    const withInAppBrowser = () => {
+      (window as unknown as Record<string, unknown>).omnigentDesktop = {
+        kind: "electron",
+        browserOpenOrNavigate: vi.fn(),
+      };
+    };
+
+    it("keeps the in-app switch, as before, without the Chrome browser", () => {
+      withInAppBrowser();
+      localStorage.setItem("omnigent:open-links-in-app", "true");
+      renderPage("/settings/general");
+
+      const toggle = screen.getByRole("switch", { name: "Open links in the in-app browser" });
+      expect(toggle).toBeChecked();
+      expect(screen.queryByTestId("default-browser-select")).toBeNull();
+      fireEvent.click(toggle);
+      expect(localStorage.getItem("omnigent:open-links-in-app")).toBe("false");
+    });
+
+    it("shows no links setting in a plain browser without the Chrome browser", () => {
+      renderPage("/settings/general");
+      expect(screen.queryByTestId("settings-group-links")).toBeNull();
+    });
+
+    it("turns the switch into a default browser choice, keeping what it said", () => {
+      mocks.chromeBrowser = true;
+      withInAppBrowser();
+      localStorage.setItem("omnigent:open-links-in-app", "true");
+      renderPage("/settings/general");
+
+      expect(screen.queryByRole("switch", { name: "Open links in the in-app browser" })).toBeNull();
+      const select = screen.getByTestId("default-browser-select");
+      expect(select).toHaveValue("in-app");
+      expect(
+        within(select)
+          .getAllByRole("option")
+          .map((option) => option.textContent),
+      ).toEqual(["System browser", "In-app browser", "Chrome browser"]);
+      fireEvent.change(select, { target: { value: "chrome" } });
+      expect(localStorage.getItem("omnigent:open-links-in-app")).toBe("chrome");
+      fireEvent.change(select, { target: { value: "system" } });
+      expect(localStorage.getItem("omnigent:open-links-in-app")).toBe("false");
+    });
+
+    it("offers only the system and Chrome browsers in a plain browser", () => {
+      mocks.chromeBrowser = true;
+      localStorage.setItem("omnigent:open-links-in-app", "true");
+      renderPage("/settings/general");
+
+      const select = screen.getByTestId("default-browser-select");
+      // No in-app browser here, so the switch's "on" shows as what it falls back to.
+      expect(select).toHaveValue("system");
+      expect(
+        within(select)
+          .getAllByRole("option")
+          .map((option) => option.textContent),
+      ).toEqual(["System browser", "Chrome browser"]);
+    });
   });
 
   it("asks before terminal copying by default and explains the scope", () => {

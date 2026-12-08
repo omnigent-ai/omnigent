@@ -762,16 +762,19 @@ describe("PermissionsModal", () => {
         function ShareForm() {
           const [typed, setTyped] = useState("");
           const [submitted, setSubmitted] = useState("");
+          const [submissions, setSubmissions] = useState(0);
           return (
             <form
               onSubmit={(event) => {
                 event.preventDefault();
                 setSubmitted(typed);
+                setSubmissions((count) => count + 1);
               }}
             >
               <AddUserField value={typed} onChange={setTyped} />
               <button type="submit">Grant</button>
               <output aria-label="Submitted user">{submitted}</output>
+              <output aria-label="Submission count">{submissions}</output>
             </form>
           );
         }
@@ -781,11 +784,14 @@ describe("PermissionsModal", () => {
         fireEvent.change(input, { target: { value } });
         await userEvent.keyboard("{Enter}");
         expect(screen.getByRole("status", { name: "Submitted user" })).toHaveTextContent(value);
+        expect(screen.getByRole("status", { name: "Submission count" })).toHaveTextContent("1");
         await screen.findByRole("listbox");
         expect(screen.getByRole("option", { name: /Alice/ })).toBeVisible();
         expect(screen.getByRole("option", { name: /Amir/ })).toBeVisible();
         await userEvent.keyboard("{Enter}");
         expect(screen.getByRole("status", { name: "Submitted user" })).toHaveTextContent(value);
+        expect(screen.getByRole("status", { name: "Submission count" })).toHaveTextContent("2");
+        expect(input).toHaveValue(value);
       },
     );
 

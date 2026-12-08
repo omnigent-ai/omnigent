@@ -1105,6 +1105,31 @@ def test_managed_heartbeat_rejects_invalid_renewal(
         )
 
 
+@pytest.mark.parametrize(
+    "count,deleted_online,expected",
+    [(20, False, False), (21, False, True), (20, True, False), (21, True, True)],
+)
+def test_owner_host_probe_counts_deleted_rows_in_its_bounded_window(
+    host_store: HostStore, db_uri: str, count: int, deleted_online: bool, expected: bool
+) -> None:
+    """Pending deletion must neither extend the indexed scan nor count as a live host."""
+    host_ids = [uuid.uuid4().hex for _ in range(count)]
+    for index, host_id in enumerate(host_ids):
+        host_store.upsert_on_connect(host_id, f"host-{index:02}", "alice@example.com")
+        if index != 0 or not deleted_online:
+            host_store.set_offline(host_id)
+    with get_or_create_engine(db_uri).begin() as connection:
+        connection.execute(
+            update(SqlHost)
+            .where(
+                SqlHost.workspace_id == current_workspace_id(),
+                SqlHost.host_id.in_(host_ids[:2]),
+            )
+            .values(deleted_at=now_epoch())
+        )
+    assert host_store.owner_may_have_online_host("alice@example.com") is expected
+
+
 def test_is_online_true_for_fresh_online_host(host_store: HostStore) -> None:
     """
     Verify is_online is True for an online host seen just now.

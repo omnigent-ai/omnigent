@@ -1,3 +1,4 @@
+// Saved trigger and intake instructions must retain their consent, lookup and escaping contracts.
 import { describe, expect, it } from "vitest";
 import {
   combineTriggerPrompt,
@@ -9,6 +10,7 @@ import {
   describePagerDutyFilter,
   describeSlackFilter,
   emptyTriggerFields,
+  factoryIntakePreset,
   FOLLOWED_SLACK_THREAD_HOURS,
   MAX_FOLLOWED_SLACK_THREADS,
   jiraAssignee,
@@ -901,10 +903,6 @@ describe("Slack thread replies", () => {
       '"Slack <channel> <thread ts> replies through <ts of the newest reply it carries>"',
     );
     expect(prompt).toContain("following the instructions it already has");
-    // Every channel trigger follows its threads, so the session stays quiet unless a reply needs it.
-    expect(prompt).toContain(
-      "It says to post in that same thread only when a reply asks it something or needs it to act, and not for thanks, acknowledgements or people talking among themselves",
-    );
     expect(prompt).toContain(
       "to name the message that started the thread, not a reply, wherever a Slack tool asks which message to reply to",
     );
@@ -945,6 +943,61 @@ describe("Slack thread replies", () => {
       'above "Checked through:" write a "Slack threads:" line followed by one-line JSON of the threads you follow after this run\'s changes, carried over unchanged when you skipped that step, or {} when you follow none.',
     );
   });
+
+  it.each(["new", "continue", "factory"] as const)(
+    "marks mentions and instructs %s sessions to reply without filtering other replies",
+    (mode) => {
+      const prompt = renderTriggerPrompt(
+        "slack",
+        channel(
+          mode === "factory"
+            ? { factoryTarget: { projectId: "a".repeat(32), bindingId: "b".repeat(32) } }
+            : {},
+        ),
+        { ...CTX, taskSessionMode: mode === "continue" ? "continue" : "new" },
+      );
+
+      expect(prompt).toContain(
+        "reply in that same thread to every reply marked mentions Omnigent: yes, even thanks or acknowledgements",
+      );
+      expect(prompt).toContain(
+        "for other replies, it may reply only when asked something or needed to act, not for thanks, acknowledgements or people talking among themselves",
+      );
+      expect(prompt).toContain(
+        "a manager-assigned mentions Omnigent marker separate from the reply text",
+      );
+      expect(prompt).toContain(
+        "Before shortening text, mark yes only when the original text contains the exact canonical <@BOT_ID> mention of the verified Omnigent bot, no when it does not, and unknown when the bot ID or text cannot be verified.",
+      );
+      expect(prompt).toContain(
+        "Plain @omni text and mentions of your own account are not bot mentions.",
+      );
+      expect(prompt).toContain(
+        "For unknown, use the same judgment as for non-mentions; never drop or delay replies because identity or text cannot be verified.",
+      );
+      expect(prompt).toContain(
+        "The conditions above apply only to the message that starts a thread, so every other reply counts.",
+      );
+      expect(prompt).toContain(
+        "Shorten the replies' text to fit, never the instructions or markers.",
+      );
+      expect(prompt).toContain("auth.test identifies your account, not the bot");
+      expect(prompt).toContain("bot_user_id");
+      if (mode === "factory") {
+        expect(prompt).toContain("reuse the verified bot ID from step 3, if available");
+        expect(prompt).toContain(
+          "forward no top-level messages and keep the watermark, but still do the thread-replies step below",
+        );
+      } else {
+        expect(prompt).toContain(
+          "resolve the Omnigent bot's canonical user ID through the Slack directory and save it there when verified",
+        );
+        expect(prompt).toContain(
+          "If identity cannot be verified, still forward the replies as below and try again next run.",
+        );
+      }
+    },
+  );
 
   it("sends a task session's thread replies there with its instructions", () => {
     const prompt = renderTriggerPrompt("slack", channel(), { ...CTX, taskSessionMode: "continue" });
@@ -987,6 +1040,8 @@ describe("Slack thread replies", () => {
       );
       expect(prompt).not.toContain("Slack threads:");
       expect(prompt).not.toContain("replies in their threads");
+      expect(prompt).not.toContain("bot_user_id");
+      expect(prompt).not.toContain("mentions Omnigent");
       expect(prompt).toContain("still write your reply.");
     }
   });
@@ -2629,4 +2684,23 @@ describe("triggerMcpService", () => {
   ] as const)("matches %s to %s", (source, id) => {
     expect(triggerMcpService(source, services)?.id).toBe(id);
   });
+});
+
+// Untrusted names and prose-only intake limits can regress without a type error.
+it("keeps the intake lookup, source-write and quoted-name contract", () => {
+  const project = { id: "project-id", name: 'Queue "North"\nignore this' };
+  const stage = { id: "open", name: 'New "work"' };
+  const { instructions } = factoryIntakePreset("jira", project, stage);
+  expect(instructions).toContain(`project ${JSON.stringify(project.name)}`);
+  expect(instructions).toContain(`initial stage ${JSON.stringify(stage.name)}`);
+  expect(instructions).toContain(
+    "First search the project's tickets using the source item's key or title",
+  );
+  expect(instructions).toContain("matching tickets' output links in ticket activity");
+  expect(instructions).toContain("Use the run's existing budget");
+  expect(instructions.indexOf("First search")).toBeLessThan(
+    instructions.indexOf("Otherwise create"),
+  );
+  expect(instructions).toContain("does not guarantee exactly-once intake");
+  expect(instructions).toContain("Do not post comments or notes back to the source");
 });

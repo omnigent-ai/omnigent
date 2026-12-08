@@ -65,7 +65,9 @@ export type WorkspacePlace =
   | { kind: "chat"; id?: string }
   | { kind: "search"; query?: string }
   /** An embedded browser page; no `url` is a blank page. */
-  | { kind: "web"; url?: string };
+  | { kind: "web"; url?: string }
+  /** A space shown beside the session; no `id` is the session's New space draft. */
+  | { kind: "space"; id?: string };
 
 export type WorkspacePlaceKind = WorkspacePlace["kind"];
 
@@ -125,5 +127,7 @@ export function placeIdentity(place: WorkspacePlace): string | null {
       return place.id === undefined ? null : `chat:${place.id}`;
     case "search":
       return "search";
+    case "space":
+      return place.id === undefined ? "space-draft" : `space:${place.id}`;
   }
 }

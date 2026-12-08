@@ -9,6 +9,7 @@ import {
   MaximizeIcon,
   MessagesSquareIcon,
   MinimizeIcon,
+  MonitorPlayIcon,
   PlusIcon,
   TerminalIcon,
   XIcon,
@@ -72,6 +73,16 @@ import { Tabs, TabsList, TabsTrigger } from "@/components/ui/tabs";
 import { Spinner } from "@/components/ui/spinner";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
 import { BrowserPane } from "@/components/BrowserPane/BrowserPane";
+import { ChromeBrowserPane } from "@/components/ChromeBrowserPane/ChromeBrowserPane";
+import {
+  CHROME_BROWSER_LABEL,
+  useChromeBrowserTab,
+} from "@/components/ChromeBrowserPane/useChromeBrowserTab";
+import {
+  effectiveDefaultBrowser,
+  queueChromeBrowserLink,
+  registerChromeBrowserLinkHandler,
+} from "@/lib/chromeBrowserLinks";
 import { browserViewId, useBrowserTabs } from "@/hooks/useBrowserTabs";
 import { useInertRef } from "@/hooks/useInertRef";
 import { WorkspaceMaskPlaceholder, useMaskFocusPark } from "./WorkspaceMaskPlaceholder";
@@ -88,7 +99,7 @@ import { SUBAGENT_TAB_FALLBACK_LABEL, SubagentTabPane, useSubagentTabLabels } fr
 import { type SubagentPanelOpener, SubagentPanelOpenerContext } from "./subagentPanelOpener";
 import { SideChatPane } from "@/components/chat/SideChatPane";
 import { useChatStore } from "@/store/chatStore";
-import { useCanStartSideChat } from "@/hooks/usePermissions";
+import { useCanStartSideChat, useIsSessionOwner } from "@/hooks/usePermissions";
 import { supportsSideChat } from "@/lib/sideChat";
 import { startSideChat, stopSideChat } from "./sideChatLifecycle";
 import { subagentSessionIdFromTab } from "@/lib/subagentTabs";
@@ -381,6 +392,7 @@ function NewTabMenu({
   onOpenPanel,
   onOpenTerminal,
   onOpenBrowser,
+  onOpenChromeBrowser,
   onOpen,
   onOpenSideChat,
   extraItems = NO_EXTRA_ITEMS,
@@ -395,6 +407,8 @@ function NewTabMenu({
   /** Open a freshly-created terminal as a rail tab by its tab key. */
   onOpenTerminal: (key: string) => void;
   onOpenBrowser?: () => void;
+  /** Open the live view of the browser on the session's host. */
+  onOpenChromeBrowser?: () => void;
   /** Called as the menu opens, before it takes focus, so its caller can note what had it. */
   onOpen?: () => void;
   /** Open a new side chat (a fork of this conversation) as a rail tab. Absent
@@ -431,9 +445,12 @@ function NewTabMenu({
   // declare a non-empty ``terminals:`` block.
   const declaredTerminals = agent?.terminals ?? [];
   const canOpenShell = declaredTerminals.length > 0;
+  const hasBrowserItem = Boolean(onOpenBrowser || onOpenChromeBrowser);
+  const chromeBrowserIsDefault =
+    onOpenChromeBrowser !== undefined && effectiveDefaultBrowser() === "chrome";
   if (
     !canOpenShell &&
-    !onOpenBrowser &&
+    !hasBrowserItem &&
     !onOpenSideChat &&
     extraItems.length === 0 &&
     panels.length === 0
@@ -542,7 +559,7 @@ function NewTabMenu({
           );
         })}
         {panels.length > 0 &&
-          (onOpenBrowser || onOpenSideChat || extraItems.length > 0 || canOpenShell) && (
+          (hasBrowserItem || onOpenSideChat || extraItems.length > 0 || canOpenShell) && (
             <DropdownMenuSeparator />
           )}
         {onOpenBrowser && (
@@ -550,7 +567,17 @@ function NewTabMenu({
             <GlobeIcon className="size-4" />
             Browser
             {/* ⌘T is the desktop menu's New Browser Tab; older shells have no chord. */}
-            {supportsDesktopCommands() && (
+            {supportsDesktopCommands() && !chromeBrowserIsDefault && (
+              <WorkspaceMenuShortcut keys={NEW_BROWSER_TAB_KEYS} className="ml-auto pl-4" />
+            )}
+          </DropdownMenuItem>
+        )}
+        {onOpenChromeBrowser && (
+          <DropdownMenuItem onSelect={onOpenChromeBrowser} className="cursor-pointer">
+            <MonitorPlayIcon className="size-4" />
+            {CHROME_BROWSER_LABEL}
+            {/* ⌘T opens the default browser's kind of tab. */}
+            {onOpenBrowser && supportsDesktopCommands() && chromeBrowserIsDefault && (
               <WorkspaceMenuShortcut keys={NEW_BROWSER_TAB_KEYS} className="ml-auto pl-4" />
             )}
           </DropdownMenuItem>
@@ -1027,6 +1054,10 @@ interface WorkspacePanelProps {
   showGithubTab: boolean;
   /** Whether the session has a Tasks tab. */
   showTasksTab?: boolean;
+  /** Whether the server offers a live view of a browser on the session's host. */
+  showChromeBrowser?: boolean;
+  /** Whether that offer is still loading; a restored Chrome browser tab waits for it. */
+  chromeBrowserPending?: boolean;
   /** Whether Browser soft tabs are available — hidden without a browser bridge. */
   showBrowserTab: boolean;
   /** Reveal the workspace when a global shortcut opens a tab. */
@@ -1090,8 +1121,10 @@ interface WorkspacePanelProps {
   maximized: boolean;
   /** Toggle the rail's maximized state. */
   onToggleMaximized: () => void;
-  /** Maximizes the rail and leaves the sidebar open, for a space opened from the sidebar. */
+  /** Maximizes the rail and leaves the sidebar as it is, for in-app space opens and space full screen. */
   onMaximizeKeepingSidebar?: () => void;
+  /** Maximizes the rail and collapses the sidebar without reopening it on exit (fresh-tab space link). */
+  onMaximizeCollapsingSidebar?: () => void;
   /** Whether the sidebar is open, for a full screen space's bar. */
   sidebarOpen?: boolean;
   /** Opens the sidebar from a full screen space's bar. */
@@ -1217,6 +1250,8 @@ function WorkspacePanelImpl({
   showContentSearch = false,
   showGithubTab,
   showTasksTab = false,
+  showChromeBrowser = false,
+  chromeBrowserPending = false,
   showBrowserTab,
   onReveal,
   onHide,
@@ -1245,6 +1280,7 @@ function WorkspacePanelImpl({
   maximized,
   onToggleMaximized,
   onMaximizeKeepingSidebar,
+  onMaximizeCollapsingSidebar,
   sidebarOpen,
   onOpenSidebar,
   permissionLevel,
@@ -1265,6 +1301,7 @@ function WorkspacePanelImpl({
   const railRef = useRef<HTMLElement | null>(null);
   const railContentRef = useRef<HTMLDivElement | null>(null);
   const browsers = useBrowserTabs(conversationId);
+  const chromeBrowser = useChromeBrowserTab(conversationId);
   const sideChats = useSideChats(conversationId);
   const mobileViewport = useIsMobileViewport();
   const isMobile = mobileViewport && !contained;
@@ -1278,6 +1315,8 @@ function WorkspacePanelImpl({
     onMaximizedChange: (next, options) => {
       if (next === maximized) return;
       if (next && options?.keepSidebar && onMaximizeKeepingSidebar) onMaximizeKeepingSidebar();
+      else if (next && !options?.keepSidebar && onMaximizeCollapsingSidebar)
+        onMaximizeCollapsingSidebar();
       else onToggleMaximized();
     },
     // Phones have no rail: a requested space covers the session in its own drawer.
@@ -1286,6 +1325,11 @@ function WorkspacePanelImpl({
     panelOpen: open,
   });
   const floatingPanes = useFloatingPanesShown();
+  // The server refuses everyone but the root's owner grant, admins included, so others get
+  // no entry or tab. Until the session says, a restored tab waits rather than closing.
+  const sessionOwner = useIsSessionOwner(conversationId);
+  const chromeBrowserAllowed = showChromeBrowser && sessionOwner === true;
+  const chromeBrowserWaiting = chromeBrowserPending || (showChromeBrowser && sessionOwner === null);
   const activeView = resolveWorkspaceActiveView(
     {
       rightRailTab,
@@ -1293,11 +1337,13 @@ function WorkspacePanelImpl({
       selectedTerminalKey,
       selectedBrowserId: browsers.selected,
       selectedSideChatId: sideChats.selected,
+      chromeBrowserOpen: chromeBrowser.open,
       selectedSpaceKey: spaceRail.selected,
     },
     {
       terminalPresent: (key) => openTerminals.includes(key),
       showBrowserTab,
+      showChromeBrowser: chromeBrowserAllowed,
       showGithubTab,
       showTasksTab: showTasksTab && Boolean(conversationId),
       showContentSearch,
@@ -1305,7 +1351,25 @@ function WorkspacePanelImpl({
       mobile: isMobile,
     },
   );
-  const { browserSelected, sideChatSelected, spaceSelected } = activeView;
+  const { browserSelected, chromeBrowserSelected, sideChatSelected, spaceSelected } = activeView;
+  const chromeBrowserTabShown = chromeBrowserAllowed && chromeBrowser.open;
+  const openChromeBrowser = () => {
+    chromeBrowser.setOpen(true);
+    onRightRailTabChange("chrome-browser");
+    onReveal?.();
+  };
+  // With Chrome browser as the default browser, links opened in this session land in its tab.
+  const openChromeBrowserRef = useRef(openChromeBrowser);
+  openChromeBrowserRef.current = openChromeBrowser;
+  const takesChromeBrowserLinks = chromeBrowserAllowed && !pending && !contained;
+  useEffect(() => {
+    if (!takesChromeBrowserLinks) return;
+    return registerChromeBrowserLinkHandler(conversationId, (url) => {
+      queueChromeBrowserLink(conversationId, url);
+      openChromeBrowserRef.current();
+      return true;
+    });
+  }, [conversationId, takesChromeBrowserLinks]);
   const terminalShown = activeView.terminalKey !== null;
   // In full screen a space shows alone: the strip holds its controls and Open session.
   const spaceFullScreen = maximized && spaceSelected;
@@ -1460,7 +1524,13 @@ function WorkspacePanelImpl({
   };
   useDesktopCommand(
     "new-browser-tab",
-    showBrowserTab && !pending && !contained ? (event) => addBrowser(event.browserViewId) : null,
+    showBrowserTab && !pending && !contained
+      ? (event) => {
+          // The new browser tab is the default browser's kind.
+          if (chromeBrowserAllowed && effectiveDefaultBrowser() === "chrome") openChromeBrowser();
+          else addBrowser(event.browserViewId);
+        }
+      : null,
   );
 
   // ── Side chats: rail tabs backed by forked child conversations. ──────────
@@ -1737,6 +1807,7 @@ function WorkspacePanelImpl({
     ...openFiles.map((path) => `file:${path}`),
     ...openTerminals,
     ...(showBrowserTab ? browsers.tabs : []).map((tabId) => `browser:${tabId}`),
+    ...(chromeBrowserTabShown ? ["chrome-browser"] : []),
     ...sideChats.tabs.map((childId) => `sidechat:${childId}`),
     ...spaceRail.tabs.map((tab) => `space:${tab.key}`),
   ];
@@ -1762,6 +1833,7 @@ function WorkspacePanelImpl({
       openFiles.length > 0 ||
       openTerminals.length > 0 ||
       sideChats.tabs.length > 0 ||
+      chromeBrowserTabShown ||
       spaceRail.tabs.length > 0 ||
       (showBrowserTab && browsers.tabs.length > 0));
   const newTabMenu = (menuAlign: "start" | "end") => (
@@ -1770,6 +1842,7 @@ function WorkspacePanelImpl({
       panels={unpinnedTabs}
       onOpenPanel={selectPermanentTab}
       onOpenBrowser={showBrowserTab ? addBrowserFromMenu : undefined}
+      onOpenChromeBrowser={chromeBrowserAllowed ? openChromeBrowser : undefined}
       onOpen={noteMenuOrigin}
       onOpenSideChat={onNewSideChat}
       extraItems={spaceRail.newItems}
@@ -1812,6 +1885,7 @@ function WorkspacePanelImpl({
   useEffect(() => {
     if (
       ((rightRailTab === "browser" && browsers.selected === null) ||
+        (rightRailTab === "chrome-browser" && !chromeBrowserTabShown && !chromeBrowserWaiting) ||
         (rightRailTab === "sidechat" && sideChats.selected === null) ||
         // A saved space tab waits for the session's spaces before it counts as gone.
         (rightRailTab === "space" && spaceRail.selected === null && !spaceRail.loading)) &&
@@ -1823,6 +1897,8 @@ function WorkspacePanelImpl({
   }, [
     rightRailTab,
     browsers.selected,
+    chromeBrowserTabShown,
+    chromeBrowserWaiting,
     sideChats.selected,
     spaceRail.selected,
     spaceRail.loading,
@@ -1877,6 +1953,17 @@ function WorkspacePanelImpl({
       },
       disabled: false,
     })),
+    ...(chromeBrowserTabShown
+      ? [
+          {
+            key: "chrome-browser",
+            label: CHROME_BROWSER_LABEL,
+            active: chromeBrowserSelected,
+            select: openChromeBrowser,
+            disabled: false,
+          },
+        ]
+      : []),
     ...sideChats.tabs.map((childId) => ({
       key: `sidechat:${childId}`,
       label: chatTabLabels[childId] ?? childId,
@@ -1963,6 +2050,8 @@ function WorkspacePanelImpl({
         closeSpace(spaceRail.selected);
       } else if (scopeView === "browser" && browsers.selected !== null) {
         void closeBrowserTab(browsers.selected);
+      } else if (scopeView === "chrome-browser") {
+        chromeBrowser.setOpen(false);
       } else if (openPanel !== undefined) {
         closePanel(openPanel);
       } else if (onHide) {
@@ -2054,6 +2143,9 @@ function WorkspacePanelImpl({
       key: `browser:${tabId}`,
       closeNow: () => void closeBrowserTab(tabId),
     })),
+    ...(chromeBrowserTabShown
+      ? [{ key: "chrome-browser", closeNow: () => chromeBrowser.setOpen(false) }]
+      : []),
     ...sideChats.tabs.map((childId) => ({
       key: `sidechat:${childId}`,
       closeNow: () => void closeSideChat(childId),
@@ -2357,6 +2449,17 @@ function WorkspacePanelImpl({
                       />
                     );
                   })}
+                {chromeBrowserTabShown && (
+                  <OpenTab
+                    label={CHROME_BROWSER_LABEL}
+                    icon={MonitorPlayIcon}
+                    active={chromeBrowserSelected}
+                    labelClassName="max-w-44"
+                    onSelect={openChromeBrowser}
+                    onClose={() => chromeBrowser.setOpen(false)}
+                    closeActions={closeActionsFor("chrome-browser")}
+                  />
+                )}
                 {sideChats.tabs.map((childId) => {
                   const active = sideChatSelected && sideChats.selected === childId;
                   return (
@@ -2487,7 +2590,11 @@ function WorkspacePanelImpl({
                   variant="ghost"
                   aria-label={fullScreenLabel}
                   aria-pressed={maximized}
-                  onClick={onToggleMaximized}
+                  onClick={
+                    spaceSelected && !maximized && onMaximizeKeepingSidebar
+                      ? onMaximizeKeepingSidebar
+                      : onToggleMaximized
+                  }
                   disabled={pending}
                   size="icon-xs"
                   className="flex size-6 text-muted-foreground hover:text-foreground"
@@ -2636,6 +2743,16 @@ function WorkspacePanelImpl({
                 onFocused={clearBrowserFocus}
                 className="min-h-0 flex-1"
               />
+            ) : scopeView === "chrome-browser" ? (
+              <RenderErrorBoundary name="Chrome browser" resetKey={conversationId}>
+                <ChromeBrowserPane
+                  key={conversationId}
+                  conversationId={conversationId}
+                  readOnly={!isOwnerLevel(permissionLevel)}
+                  active={open && !inert}
+                  className="min-h-0 flex-1"
+                />
+              </RenderErrorBoundary>
             ) : scopeView === "github" ? (
               <RenderErrorBoundary name="pull requests" resetKey={conversationId}>
                 <PullRequestPanel conversationId={conversationId} active={open && !inert} />

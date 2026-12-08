@@ -57,6 +57,7 @@ def _seed(
     project: str,
     monkeypatch: pytest.MonkeyPatch,
     count: int = 24,
+    group: str = "owner",
 ) -> list[tuple[Ticket, str | None]]:
     """Tickets in three stages, each block of three holding one owner in every stage, six
     to a timestamp so ties break on id; each with the owner it should project."""
@@ -74,6 +75,11 @@ def _seed(
                 stage_id=STAGES[index % 3],
                 actor=ACTOR,
                 requested_by=requester,
+                labels=(
+                    [{"key": "kind", "value": ("bug", "feature")[index // 3 % 3]}]
+                    if group == "kind" and index // 3 % 3 < 2
+                    else []
+                ),
             )
             seeded.append((ticket, requester))
     return seeded
@@ -160,8 +166,8 @@ def test_an_owner_filter_takes_a_value_some_ticket_can_hold(
         for arguments in refused:
             with pytest.raises(TicketStoreError):
                 store.list_tickets(project, **arguments)
-        # Only the owner column is a filter.
-        for field in ("stage", "assignee", "kind"):
+        # Only the supported indexed columns are filters.
+        for field in ("stage", "assignee"):
             with pytest.raises(TicketStoreError, match="unknown filter"):
                 store.filter_lanes(project, field)
             with pytest.raises(TicketStoreError, match="unknown filter"):
@@ -332,7 +338,7 @@ def test_owners_are_exact_canonical_ids(
     if not store.owner_comparisons_exact():
         # MySQL's default collation folds case and accents: Owner isn't offered there until
         # the owner column compares exactly, so on such a column this checks the gate only.
-        assert store._dialect == "mysql" and store.filter_groups() == ()
+        assert store._dialect == "mysql" and store.filter_groups() == ("kind",)
         return
     project = uuid.uuid4().hex
     owners = ["BuildBot", "buildbot", "pat@example.com", "pát@example.com", "none", "NONE"]
@@ -363,7 +369,7 @@ def test_owner_exactness_follows_the_column_collation(
     lookups = [statement for statement in statements if "information_schema" in statement]
     if store._dialect != "mysql":
         assert (verdicts, lookups) == ([True, True], [])
-        assert store.filter_groups() == ("owner",)
+        assert store.filter_groups() == ("owner", "kind")
         return
     with store._engine.connect() as connection:
         collation = connection.exec_driver_sql(
@@ -407,7 +413,7 @@ def test_mysql_owner_exactness_takes_the_exact_collation_and_caches_it(
     monkeypatch.setattr(ticket_store.time, "monotonic", lambda: clock[0])
     assert [store.owner_comparisons_exact() for _ in range(2)] == [exact, exact]
     assert len(lookups) == 1 and "owner_id" in lookups[0]
-    assert store.filter_groups() == (("owner",) if exact else ())
+    assert store.filter_groups() == (("owner", "kind") if exact else ("kind",))
     clock[0] += ticket_store.OWNER_COLLATION_TTL_SECONDS
     store.owner_comparisons_exact()
     assert len(lookups) == 2
@@ -424,7 +430,7 @@ def test_a_failed_owner_collation_lookup_counts_as_inexact(
     monkeypatch.setattr(type(store), "_dialect", property(lambda self: "mysql"))
     monkeypatch.setattr(store, "_session", failing)
     assert store.owner_comparisons_exact() is False
-    assert store.filter_groups() == ()
+    assert store.filter_groups() == ("kind",)
 
 
 def test_cell_counts_stop_one_past_the_cap(
@@ -463,18 +469,20 @@ def test_filtered_reads_stay_in_their_workspace_and_project(
     assert counts[PEOPLE[0], "open"] == 1 and sum(counts.values()) == 1
 
 
-def _filtered_reads(store: SqlAlchemyProjectTicketStore, project: str) -> None:
-    """One of each owner-filtered read: cells, a resumed cell, the merged list, the lane
-    scan and counts."""
-    for owner in (PEOPLE[0], ""):
-        first = store.list_tickets(project, stage_id="open", limit=1, owner=owner)
+def _filtered_reads(
+    store: SqlAlchemyProjectTicketStore, project: str, group: str = "owner"
+) -> None:
+    """Each indexed read: cells, a resumed cell, merged stages, lanes and counts."""
+    value = PEOPLE[0] if group == "owner" else "bug"
+    for lane in (value, ""):
+        first = store.list_tickets(project, stage_id="open", limit=1, **{group: lane})
         if first.next_cursor is not None:
             store.list_tickets(
-                project, stage_id="open", after=first.next_cursor, limit=1, owner=owner
+                project, stage_id="open", after=first.next_cursor, limit=1, **{group: lane}
             )
-    store.list_tickets(project, stage_ids=STAGES[:2], limit=1, owner=PEOPLE[0])
-    store.filter_lanes(project, "owner")
-    store.filter_counts(project, "owner", [PEOPLE[0], ""], ["open"], cap=5)
+    store.list_tickets(project, stage_ids=STAGES[:2], limit=1, **{group: value})
+    store.filter_lanes(project, group)
+    store.filter_counts(project, group, [value, ""], ["open"], cap=5)
 
 
 def test_filtered_reads_name_their_index_only_on_mysql(
@@ -552,16 +560,17 @@ def _plan_problems(dialect: str, plan: Any, index: str) -> list[str]:
     ] + ([] if details else ["no project_tickets search"])
 
 
+@pytest.mark.parametrize("group", ["owner", "kind"])
 def test_filtered_reads_use_their_index_without_sorting(
-    store: SqlAlchemyProjectTicketStore, monkeypatch: pytest.MonkeyPatch
+    store: SqlAlchemyProjectTicketStore, monkeypatch: pytest.MonkeyPatch, group: str
 ) -> None:
     dialect = store._dialect
     if dialect not in ("mysql", "postgresql", "sqlite"):
         pytest.skip("Plan shapes are checked on MySQL, PostgreSQL and SQLite.")
     project = uuid.uuid4().hex
     for other in [uuid.uuid4().hex for _ in range(3)]:
-        _seed(store, other, monkeypatch, count=12)
-    _seed(store, project, monkeypatch)
+        _seed(store, other, monkeypatch, count=12, group=group)
+    _seed(store, project, monkeypatch, group=group)
     captured: list[tuple[str, Any]] = []
 
     def capture(conn: Any, cursor: Any, statement: str, parameters: Any, *args: Any) -> None:
@@ -570,7 +579,7 @@ def test_filtered_reads_use_their_index_without_sorting(
 
     sa.event.listen(store._engine, "before_cursor_execute", capture)
     try:
-        _filtered_reads(store, project)
+        _filtered_reads(store, project, group)
     finally:
         sa.event.remove(store._engine, "before_cursor_execute", capture)
     # The reads above, the primary-key read included, as counted for the hint test.
@@ -597,7 +606,7 @@ def test_filtered_reads_use_their_index_without_sorting(
                 plan = connection.exec_driver_sql(
                     "EXPLAIN QUERY PLAN " + statement, parameters
                 ).all()
-            index = PRIMARY_KEYS[dialect] if _by_id(statement) else INDEX
+            index = PRIMARY_KEYS[dialect] if _by_id(statement) else f"ix_project_tickets_{group}"
             found = _plan_problems(dialect, plan, index)
             if found:
                 problems[statement] = found

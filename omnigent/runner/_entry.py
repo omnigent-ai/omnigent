@@ -741,6 +741,7 @@ def _make_auth_token_factory(
     _allow_initial_token: bool = True,
     _allow_delegated_mint: bool = True,
     _proxy_bearer: str | None = None,
+    credential_deadline: float | None = None,
 ) -> Callable[[], str | None] | None:
     """Build a callable that mints fresh auth tokens.
 
@@ -773,6 +774,8 @@ def _make_auth_token_factory(
     - ``omnigent/host/connect.py`` for the host tunnel's WS upgrade
       headers.
 
+    :param credential_deadline: Optional monotonic deadline for policy-hook credentials.
+        Other callers retain their existing refresh and lock behavior.
     :returns: A sync callable returning a bearer token string, or
         ``None`` when no refresh mechanism is available.
     """
@@ -787,6 +790,7 @@ def _make_auth_token_factory(
     _runner_url = os.environ.get(_RUNNER_SERVER_URL_ENV_VAR)
     if (
         _runner_auth_factory is not None
+        and credential_deadline is None
         and _allow_initial_token
         and _allow_delegated_mint
         and _proxy_bearer is None
@@ -882,9 +886,17 @@ def _make_auth_token_factory(
             # grant when one exists. This is what keeps an unattended host
             # alive past session-JWT expiry — the tunnel rebuilds headers
             # through this factory on every reconnect.
-            refreshed = refresh_stored_token(resolved_server_url)
+            if credential_deadline is None:
+                refreshed = refresh_stored_token(resolved_server_url)
+            else:
+                remaining = credential_deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                refreshed = refresh_stored_token(resolved_server_url, lock_timeout=remaining)
             if refreshed:
                 return refreshed
+            if credential_deadline is not None and time.monotonic() >= credential_deadline:
+                return None
             # Nothing to renew with: a near-expiry token that has NOT
             # actually lapsed still authenticates, so prefer it over
             # falling through to no credential at all.
@@ -905,6 +917,9 @@ def _make_auth_token_factory(
             return _factory
     except (ValueError, OSError, ImportError):
         pass
+
+    if credential_deadline is not None and time.monotonic() >= credential_deadline:
+        return None
 
     # Managed-sandbox fallback: no user credential resolved (no stored
     # OIDC token, no Databricks config), but a managed runner still holds
@@ -2001,6 +2016,14 @@ def create_app(
         _pane_reaper = getattr(app.state, "native_pane_reaper", None)
         if _pane_reaper is not None:
             await _pane_reaper.start()
+        # Files staged for terminals: dead terminals' at start, then anything stale hourly.
+        from omnigent.process_logging import data_dir
+        from omnigent.terminals.file_staging import run_terminal_file_sweeper
+
+        app.state.terminal_file_sweeper = asyncio.create_task(
+            run_terminal_file_sweeper(_terminal_registry, data_dir=data_dir()),
+            name="runner-terminal-file-sweeper",
+        )
         if not host_owns_global_cleanup:
             from omnigent.harnesses.codex_native.process_registry import (
                 reconcile_codex_native_process_registry,
@@ -2033,6 +2056,11 @@ def create_app(
             _launch_reaper.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await _launch_reaper
+        _file_sweeper = getattr(app.state, "terminal_file_sweeper", None)
+        if _file_sweeper is not None:
+            _file_sweeper.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await _file_sweeper
         _pane_reaper = getattr(app.state, "native_pane_reaper", None)
         if _pane_reaper is not None:
             await _pane_reaper.shutdown()

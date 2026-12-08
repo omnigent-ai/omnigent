@@ -455,6 +455,12 @@ describe("omnigent SDK runtime", () => {
         .catch(() => undefined);
       expect(accepted()).toMatchObject({ ok: true });
       expect(lastFrameMessage(hostPort)).not.toHaveProperty("params.display");
+      void client.navigation.openUrl("https://example.com/docs").catch(() => undefined);
+      expect(accepted()).toMatchObject({ ok: true });
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "navigation.v1.openUrl",
+        params: { url: "https://example.com/docs" },
+      });
     });
 
     it("sends navigation calls without any granted capability and resolves with the host result", async () => {
@@ -1742,6 +1748,29 @@ describe("omnigent SDK runtime", () => {
 describe("omnigent SDK pending input", () => {
   const SESSIONS_CONTEXT: SpaceInitContext = { ...CONTEXT, capabilities: ["sessions.read"] };
   const waiting = { sessionId: "s1", kind: "permission", count: 2, since: 1700000000 };
+  const NO_CHANGE = { answeredSessionIds: [] };
+
+  it("tells each listener which sessions the viewer answered", async () => {
+    const runtime = loadRuntime();
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    const listener = vi.fn();
+    client.sessions.onPendingInputChange(listener);
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.pendingInput" }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [waiting] } });
+    await vi.waitFor(() => expect(listener).toHaveBeenCalledWith([waiting], NO_CHANGE));
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "sessions.pendingInput",
+      items: [],
+      answered: ["s1"],
+    });
+    await vi.waitFor(() =>
+      expect(listener).toHaveBeenLastCalledWith([], { answeredSessionIds: ["s1"] }),
+    );
+  });
 
   it("subscribes once, hands every listener the host's reports, and stops calling after unsubscribe", async () => {
     const runtime = loadRuntime();
@@ -1761,13 +1790,88 @@ describe("omnigent SDK pending input", () => {
       requestsOn(hostPort, 0).filter((sent) => JSON.stringify(sent).includes("pendingInput")),
     ).toHaveLength(1);
     respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { items: [waiting] } });
-    await vi.waitFor(() => expect(second).toHaveBeenCalledWith([waiting]));
-    expect(first).toHaveBeenCalledWith([waiting]);
+    await vi.waitFor(() => expect(second).toHaveBeenCalledWith([waiting], NO_CHANGE));
+    expect(first).toHaveBeenCalledWith([waiting], NO_CHANGE);
 
     stopFirst();
     hostPort.postMessage({ v: 1, kind: "event", event: "sessions.pendingInput", items: [] });
-    await vi.waitFor(() => expect(second).toHaveBeenLastCalledWith([]));
+    await vi.waitFor(() => expect(second).toHaveBeenLastCalledWith([], NO_CHANGE));
     expect(first).toHaveBeenCalledTimes(1);
+  });
+
+  describe("while the viewer decides whether to let the space see their sessions", () => {
+    beforeEach(() => {
+      vi.useFakeTimers();
+    });
+    afterEach(() => {
+      vi.useRealTimers();
+    });
+
+    it("holds a session call's deadline until the decision, then runs it from a full deadline", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      let outcome = "pending";
+      client.sessions.list({ limit: 5 }, { timeoutMs: 1_000 }).then(
+        () => {
+          outcome = "listed";
+        },
+        (error: { code: string }) => {
+          outcome = error.code;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(0);
+
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(outcome).toBe("pending");
+
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: false });
+      await vi.advanceTimersByTimeAsync(999);
+      expect(outcome).toBe("pending");
+      await vi.advanceTimersByTimeAsync(1);
+      expect(outcome).toBe("DEADLINE_EXCEEDED");
+    });
+
+    it("keeps a session call that starts meanwhile without a deadline until the decision", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+      let outcome = "pending";
+      client.sessions.list({ limit: 5 }, { timeoutMs: 1_000 }).then(
+        () => {
+          outcome = "listed";
+        },
+        (error: { code: string }) => {
+          outcome = error.code;
+        },
+      );
+      await vi.advanceTimersByTimeAsync(5_000);
+      expect(outcome).toBe("pending");
+
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: false });
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(outcome).toBe("DEADLINE_EXCEEDED");
+    });
+
+    it("does not hold a data call's deadline", async () => {
+      const runtime = loadRuntime();
+      const { hostPort, client } = await connected(runtime);
+      hostPort.postMessage({ v: 1, kind: "event", event: "sessions.consent", pending: true });
+      let outcome = "pending";
+      client.data
+        .collection("cards")
+        .get("c1", { timeoutMs: 1_000 })
+        .then(
+          () => {
+            outcome = "read";
+          },
+          (error: { code: string }) => {
+            outcome = error.code;
+          },
+        );
+      await vi.advanceTimersByTimeAsync(1_000);
+      expect(outcome).toBe("DEADLINE_EXCEEDED");
+    });
   });
 
   it("never hands a listener an older report after a newer one", async () => {
@@ -1786,12 +1890,12 @@ describe("omnigent SDK pending input", () => {
     const late = vi.fn();
     client.sessions.onPendingInputChange(late);
     hostPort.postMessage({ v: 1, kind: "event", event: "sessions.pendingInput", items: [] });
-    await vi.waitFor(() => expect(late).toHaveBeenCalledWith([]));
+    await vi.waitFor(() => expect(late).toHaveBeenCalledWith([], NO_CHANGE));
     await new Promise((resolve) => {
       setTimeout(resolve, 5);
     });
 
-    expect(late.mock.calls).toEqual([[[]]]);
+    expect(late.mock.calls).toEqual([[[], NO_CHANGE]]);
   });
 
   it("tells onError when the viewer did not allow it", async () => {
@@ -1878,6 +1982,247 @@ describe("omnigent SDK pending input", () => {
     await expect(shown).resolves.toEqual({ answered: true });
   });
 
+  describe("focus after the answer UI closes", () => {
+    // Focus waits for the space to settle its re-render, so a negative check waits past that.
+    const FOCUS_SETTLE_MS = 150;
+    /** A stand-in element the viewer clicked, whose focus the runtime can return to. */
+    function focusableTrigger() {
+      return { isConnected: true, focus: vi.fn() };
+    }
+    const anchor = {
+      getBoundingClientRect: () => ({ left: 0, top: 0, width: 1, height: 1 }),
+    } as unknown as Element;
+
+    async function showFrom(trigger: ReturnType<typeof focusableTrigger> | null) {
+      const document = { visibilityState: "visible", activeElement: trigger as unknown };
+      const runtime = loadRuntime({ document: document as unknown as Document });
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      const shown = client.sessions.showPendingInput("s1", { anchor });
+      await vi.waitFor(() =>
+        expect(lastFrameMessage(hostPort)).toMatchObject({
+          method: "sessions.v1.showPendingInput",
+        }),
+      );
+      respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "t1" } });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      return { hostPort, client, shown, document };
+    }
+
+    it("focuses the element that opened it when the host asks for focus back", async () => {
+      const trigger = focusableTrigger();
+      const { hostPort, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: true,
+      });
+      await expect(shown).resolves.toEqual({ answered: true });
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await vi.waitFor(() => expect(trigger.focus).toHaveBeenCalledTimes(1));
+    });
+
+    it("focuses the supplied anchor when document.body remained active on open", async () => {
+      const body = { isConnected: true, focus: vi.fn() };
+      const anchorButton = {
+        isConnected: true,
+        focus: vi.fn(),
+        getBoundingClientRect: () => ({ left: 10, top: 20, width: 40, height: 20 }),
+      };
+      const document = {
+        visibilityState: "visible",
+        body,
+        activeElement: body as unknown,
+      };
+      const runtime = loadRuntime({ document: document as unknown as Document });
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      const shown = client.sessions.showPendingInput("s1", {
+        anchor: anchorButton as unknown as Element,
+      });
+      await vi.waitFor(() =>
+        expect(lastFrameMessage(hostPort)).toMatchObject({
+          method: "sessions.v1.showPendingInput",
+        }),
+      );
+      respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "t1" } });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+      await expect(shown).resolves.toEqual({ answered: false });
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await vi.waitFor(() => expect(anchorButton.focus).toHaveBeenCalledTimes(1));
+      expect(body.focus).not.toHaveBeenCalled();
+    });
+
+    it("leaves focus alone when the close did not come from the viewer's focus", async () => {
+      const trigger = focusableTrigger();
+      const { hostPort, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+
+      await expect(shown).resolves.toEqual({ answered: false });
+      await new Promise((resolve) => {
+        setTimeout(resolve, FOCUS_SETTLE_MS);
+      });
+      expect(trigger.focus).not.toHaveBeenCalled();
+    });
+
+    it("focuses the control now at the anchor's spot when the one that opened it was re-rendered on close", async () => {
+      const replacement = { isConnected: true, focus: vi.fn(), closest: () => replacement };
+      const opener = { isConnected: true, focus: vi.fn() };
+      const document = {
+        visibilityState: "visible",
+        activeElement: opener as unknown,
+        elementFromPoint: vi.fn(() => replacement),
+      };
+      const runtime = loadRuntime({ document: document as unknown as Document });
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      const shown = client.sessions.showPendingInput("s1", {
+        anchor: {
+          getBoundingClientRect: () => ({ left: 10, top: 20, width: 40, height: 20 }),
+        } as unknown as Element,
+      });
+      // Replace the opener in the close continuation, as templates do when redrawing after close.
+      const redrawn = shown.then(() => {
+        opener.isConnected = false;
+      });
+      await vi.waitFor(() =>
+        expect(lastFrameMessage(hostPort)).toMatchObject({
+          method: "sessions.v1.showPendingInput",
+        }),
+      );
+      respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "t1" } });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+      await expect(shown).resolves.toEqual({ answered: false });
+      await redrawn;
+
+      // Once the redraw has replaced the opener, the host asks the frame to restore focus.
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await vi.waitFor(() => expect(replacement.focus).toHaveBeenCalledTimes(1));
+      expect(opener.focus).not.toHaveBeenCalled();
+      expect(document.elementFromPoint).toHaveBeenCalledWith(30, 30);
+    });
+
+    it("does not focus an element that has left the document", async () => {
+      const trigger = { isConnected: false, focus: vi.fn() };
+      const { hostPort, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: true,
+      });
+      await expect(shown).resolves.toEqual({ answered: true });
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      expect(trigger.focus).not.toHaveBeenCalled();
+    });
+
+    it("leaves focus where the viewer moved it before the restore runs", async () => {
+      const trigger = focusableTrigger();
+      const other = focusableTrigger();
+      const { hostPort, document, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+      await expect(shown).resolves.toEqual({ answered: false });
+      document.activeElement = other;
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      expect(trigger.focus).not.toHaveBeenCalled();
+      expect(other.focus).not.toHaveBeenCalled();
+    });
+
+    it("ignores a stale focus restoration event delivered after the client is disposed", async () => {
+      const trigger = focusableTrigger();
+      const { hostPort, client, shown } = await showFrom(trigger);
+
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+      await expect(shown).resolves.toEqual({ answered: false });
+      client.dispose();
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
+      });
+      expect(trigger.focus).not.toHaveBeenCalled();
+    });
+  });
+
   it("settles an open answer UI as not answered when the client is disposed", async () => {
     const runtime = loadRuntime();
     const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
@@ -1918,8 +2263,172 @@ describe("omnigent SDK pending input", () => {
       "list",
       "onPendingInputChange",
       "pendingInput",
+      "pendingInputChip",
       "showPendingInput",
     ]);
+  });
+
+  it("pendingInputChip tracks live pending state, updates its label, and opens showPendingInput on click", async () => {
+    const doc = document.implementation.createHTMLDocument("space");
+    const runtime = loadRuntime({ document: doc });
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    const onClose = vi.fn();
+    const chip = client.sessions.pendingInputChip("s1", { onClose });
+    doc.body.appendChild(chip);
+
+    expect(chip.tagName).toBe("BUTTON");
+    expect(chip.hidden).toBe(true);
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.pendingInput" }),
+    );
+    respond(hostPort, {
+      id: lastRequestId(hostPort),
+      ok: true,
+      result: { items: [{ sessionId: "s1", kind: "permission", count: 1, since: 10 }] },
+    });
+    await vi.waitFor(() => expect(chip.hidden).toBe(false));
+    expect(chip.textContent).toBe("Needs approval");
+
+    // Clicking the chip requests showPendingInput anchored to the chip itself.
+    chip.click();
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "sessions.v1.showPendingInput",
+        params: expect.objectContaining({ sessionId: "s1" }),
+      }),
+    );
+    respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "chip-t1" } });
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "sessions.pendingInputClosed",
+      token: "chip-t1",
+      answered: true,
+    });
+    await vi.waitFor(() => expect(onClose).toHaveBeenCalledWith({ answered: true }));
+
+    // A later update flips to a question, then hides the chip once cleared.
+    hostPort.postMessage({
+      v: 1,
+      kind: "event",
+      event: "sessions.pendingInput",
+      items: [{ sessionId: "s1", kind: "question", count: 1, since: 20 }],
+    });
+    await vi.waitFor(() => expect(chip.textContent).toBe("Needs answer"));
+    expect(chip.hidden).toBe(false);
+
+    hostPort.postMessage({ v: 1, kind: "event", event: "sessions.pendingInput", items: [] });
+    await vi.waitFor(() => expect(chip.hidden).toBe(true));
+    chip.remove();
+  });
+
+  it("pendingInputChip with alwaysShow stays visible without subscribing and forwards errors on click", async () => {
+    const doc = document.implementation.createHTMLDocument("space");
+    const runtime = loadRuntime({ document: doc });
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+    const sentBefore = hostPort.peer?.posted.length ?? 0;
+    const onError = vi.fn();
+    const chip = client.sessions.pendingInputChip("s2", {
+      label: "Needs approval",
+      alwaysShow: true,
+      onError,
+    });
+    doc.body.appendChild(chip);
+
+    expect(chip.hidden).toBe(false);
+    expect(chip.textContent).toBe("Needs approval");
+    // alwaysShow does not subscribe (and therefore does not ask for consent) until clicked.
+    expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+
+    chip.click();
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "sessions.v1.showPendingInput",
+        params: expect.objectContaining({ sessionId: "s2" }),
+      }),
+    );
+    respond(hostPort, {
+      id: lastRequestId(hostPort),
+      ok: false,
+      error: { code: "PERMISSION_DENIED", message: "Viewer declined", retryable: false },
+    });
+    await vi.waitFor(() =>
+      expect(onError).toHaveBeenCalledWith(expect.objectContaining({ code: "PERMISSION_DENIED" })),
+    );
+    chip.remove();
+  });
+
+  it("pendingInputChip prunes chips removed after mounting while keeping chips mounted asynchronously", async () => {
+    const doc = document.implementation.createHTMLDocument("space");
+    const runtime = loadRuntime({ document: doc, MutationObserver });
+    const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+
+    // 1. Mount and remove an alwaysShow chip in the same tick, before any scan.
+    const detached = client.sessions.pendingInputChip("s1", {
+      label: "Needs response",
+      alwaysShow: true,
+    });
+    doc.body.appendChild(detached);
+    detached.remove();
+
+    // 2. Create a default chip, wait across microtasks/timers before mounting it.
+    const delayed = client.sessions.pendingInputChip("s1");
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 0);
+    });
+    doc.body.appendChild(delayed);
+    await vi.waitFor(() =>
+      expect(lastFrameMessage(hostPort)).toMatchObject({ method: "sessions.v1.pendingInput" }),
+    );
+    respond(hostPort, {
+      id: lastRequestId(hostPort),
+      ok: true,
+      result: { items: [{ sessionId: "s1", kind: "question", count: 1, since: 30 }] },
+    });
+
+    // The delayed-mount chip still receives live updates; the removed chip was pruned.
+    await vi.waitFor(() => expect(delayed.hidden).toBe(false));
+    expect(delayed.textContent).toBe("Needs answer");
+    expect(detached.textContent).toBe("Needs response");
+    delayed.remove();
+  });
+
+  it("pendingInputChip disables itself in preview or without sessions.read capability", async () => {
+    const doc = document.implementation.createHTMLDocument("space");
+    const runtime = loadRuntime({ document: doc });
+    const { hostPort, client } = await connected(runtime, {
+      ...SESSIONS_CONTEXT,
+      capabilities: ["data.read", "data.write"],
+    });
+    const sentBefore = hostPort.peer?.posted.length ?? 0;
+    const chip = client.sessions.pendingInputChip("s1", {
+      label: "Needs approval",
+      alwaysShow: true,
+    });
+    expect(chip.disabled).toBe(true);
+    expect(chip.hidden).toBe(false);
+    chip.click();
+    expect(requestsOn(hostPort, sentBefore)).toEqual([]);
+
+    // Preview mode also disables the chip even when sessions.read is granted.
+    const previewDoc = document.implementation.createHTMLDocument("preview");
+    const previewRuntime = loadRuntime({ document: previewDoc });
+    const { hostPort: previewPort, client: previewClient } = await connected(previewRuntime, {
+      ...SESSIONS_CONTEXT,
+      preview: true,
+    });
+    const previewSentBefore = previewPort.peer?.posted.length ?? 0;
+    const previewChip = previewClient.sessions.pendingInputChip("s1", {
+      label: "Needs approval",
+      alwaysShow: true,
+    });
+    expect(previewChip.disabled).toBe(true);
+    expect(previewChip.hidden).toBe(false);
+    previewChip.click();
+    expect(requestsOn(previewPort, previewSentBefore)).toEqual([]);
   });
 });
 

@@ -13,10 +13,12 @@ action calls the landing helper. Start instructions are delivered beside identit
 instructions as owner-written guidance: they may narrow the mandate but never
 widen it, authorize an action or remove a structured gate.
 
-The plain index remains unchanged for every project. Legacy `factory.kinds`
-controls its allowlist, which still matches exact spelling; `Bug` and ` bug `
-remain unindexed. Policy lookup alone strips whitespace and lowercases kind IDs.
-Raw labels remain unchanged. Index normalization needs a separate reindex plan.
+Subsequent ticket writes use effective validated `work_rules.kinds` for the plain
+index allowlist; invalid rules project no kind. Without work rules, legacy
+`factory.kinds` retains its existing behavior. Existing projections are not
+backfilled. Exact spelling still applies: `Bug` and ` bug ` remain unindexed.
+Policy lookup alone strips whitespace and lowercases kind IDs. Raw labels remain
+unchanged. Index normalization needs a separate reindex plan.
 
 ## Document
 

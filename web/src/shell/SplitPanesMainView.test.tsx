@@ -72,7 +72,7 @@ vi.mock("@/hooks/useIsMobileViewport", () => ({ useIsMobileViewport: () => false
 vi.mock("@/lib/CapabilitiesContext", () => ({ useServerInfo: () => ({}) }));
 vi.mock("@/lib/capabilities", async (importOriginal) => ({
   ...(await importOriginal<typeof CapabilitiesModule>()),
-  // Spaces keep the classic sidebar instead of these panes.
+  // Every feature but spaces, whose tabs this suite doesn't cover.
   isFeatureEnabled: (_info: unknown, key: string) => key !== "spaces" && listed.splitsAllowed,
 }));
 // The Terminal view stands in for every state with nothing to show as panes.

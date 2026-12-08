@@ -247,6 +247,7 @@ def pull_request_config(
     other_logins: list[str] | None = None,
     head_owner: str | None = None,
     head_ref: str | None = None,
+    body: str | None = None,
 ) -> dict[str, Any]:
     """One open PR on the checkout's ``feature`` branch, signed in as ``login``.
 
@@ -258,10 +259,13 @@ def pull_request_config(
     :param other_logins: More github.com accounts gh is signed in to, after the active ``login``.
     :param head_owner: The owner of the fork the PR's head branch is in; ``repo``'s own by default.
     :param head_ref: The head branch's name as GitHub reports it; ``feature`` by default.
+    :param body: The PR's description, in place of the stand-in's own.
     """
     pr = _overview(repo, number, title, draft=draft, branch=head_ref or "feature")
     if head_owner is not None:
         pr["headRepositoryOwner"] = {"login": head_owner}
+    if body is not None:
+        pr["body"] = body
     return {
         "repo": repo,
         "login": login,

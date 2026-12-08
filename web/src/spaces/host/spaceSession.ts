@@ -131,15 +131,15 @@ export async function openSpaceInSession(
 }
 
 /**
- * Opens the space filling the screen, with a session behind it: the viewer's space session, or
- * New session when they have none (or theirs is gone), which then gets the space once started.
- * A viewer who can edit starts it with the coordinator instructions in the composer. Opened from
- * the sidebar (`keepSidebar`), the sidebar stays open.
+ * Opens the space with a session behind it: the viewer's space session, or New session when they
+ * have none (or theirs is gone), which then gets the space once started. A viewer who can edit
+ * starts it with the coordinator instructions in the composer. `fullScreen` controls whether the
+ * space fills the screen or opens docked; `keepSidebar` leaves the left sidebar as it is.
  */
 export async function openSpaceFullScreen(
   app: SpaceInfo,
   navigate: SpaceNavigate,
-  { keepSidebar = false }: { keepSidebar?: boolean } = {},
+  { keepSidebar = false, fullScreen = true }: { keepSidebar?: boolean; fullScreen?: boolean } = {},
 ): Promise<void> {
   const sessionId = app.permissions.publish
     ? await getSpaceSession(app.id).catch(() => null)
@@ -148,7 +148,7 @@ export async function openSpaceFullScreen(
     try {
       await showSpaceInSession(app.id, sessionId);
       requestSpaceRailTab(sessionId, spaceRailKey(app.id), {
-        maximize: true,
+        maximize: fullScreen,
         keepSidebar,
       });
       navigate(spaceSessionUrl(sessionId));
@@ -162,10 +162,10 @@ export async function openSpaceFullScreen(
   if (app.permissions.publish) {
     markPending(app.id);
   }
-  setSpaceNewSessionTabMaximized(true);
+  setSpaceNewSessionTabMaximized(fullScreen);
   navigate(
     spaceBoardNewSessionUrl(app.id, app.permissions.publish ? composeSpaceSessionPrompt(app) : "", {
-      fullScreen: true,
+      fullScreen,
     }),
   );
 }

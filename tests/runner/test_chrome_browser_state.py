@@ -1,0 +1,112 @@
+"""Tests for the host-wide Chrome browser state file."""
+
+from __future__ import annotations
+
+import json
+import stat
+import threading
+from pathlib import Path
+
+import pytest
+
+from omnigent.runner.chrome_browser_state import (
+    CLOSING_TAB_OWNER,
+    SETUP_RUNNING,
+    ChromeBrowserSetup,
+    ChromeBrowserState,
+    read_state,
+    state_file_path,
+    update_state,
+    write_state,
+)
+
+
+def test_state_file_path_is_under_chrome_browser_dir(tmp_path: Path) -> None:
+    assert state_file_path(tmp_path) == tmp_path / "chrome-browser" / "state.json"
+
+
+def test_round_trip_keeps_every_field(tmp_path: Path) -> None:
+    path = state_file_path(tmp_path)
+    state = ChromeBrowserState(
+        port=45123,
+        profile_directory="Profile 1",
+        setup_completed_at="2026-12-01T10:00:00Z",
+        setup=ChromeBrowserSetup(
+            state=SETUP_RUNNING, started_by_session="session-a", message="Signing in"
+        ),
+        launch_error=None,
+        tabs={"session-a": ["TAB1", "TAB2"]},
+        closing_tabs=["TAB3"],
+        session_runners={"session-a": "runner-1"},
+    )
+
+    write_state(path, state)
+
+    assert read_state(path) == state
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert not [p for p in path.parent.iterdir() if p.name.startswith(".state.json.")]
+
+
+@pytest.mark.parametrize(
+    "contents",
+    [None, "", "{not json", "[]", '{"port": "not a number"}', '{"tabs": {"s": "TAB"}}'],
+    ids=["missing", "empty", "malformed", "array", "bad-port", "bad-tabs"],
+)
+def test_unusable_file_reads_as_empty_state(tmp_path: Path, contents: str | None) -> None:
+    path = tmp_path / "state.json"
+    if contents is not None:
+        path.write_text(contents)
+
+    assert read_state(path) == ChromeBrowserState()
+
+
+def test_unknown_fields_and_setup_states_are_kept_readable(tmp_path: Path) -> None:
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps({"port": 9, "future_field": 1, "setup": {"state": "new"}}))
+
+    state = read_state(path)
+
+    assert state.port == 9
+    assert state.setup.state == "new"
+
+
+def test_tab_owner_finds_the_owning_session() -> None:
+    state = ChromeBrowserState(tabs={"a": ["T1"], "b": ["T2", "T3"]}, closing_tabs=["T4"])
+
+    assert state.tab_owner("T3") == "b"
+    assert state.tab_owner("T4") == CLOSING_TAB_OWNER
+    assert state.tab_owner("T9") is None
+
+
+def test_update_state_creates_the_file_and_returns_what_it_wrote(tmp_path: Path) -> None:
+    path = state_file_path(tmp_path)
+
+    written = update_state(path, lambda state: setattr(state, "port", 45123))
+
+    assert written.port == 45123
+    assert read_state(path).port == 45123
+
+
+def test_concurrent_updates_do_not_lose_changes(tmp_path: Path) -> None:
+    path = state_file_path(tmp_path)
+    write_state(path, ChromeBrowserState(port=1))
+
+    def add_tab(session_id: str) -> None:
+        def append_tab(state: ChromeBrowserState) -> None:
+            tabs = state.tabs.setdefault(session_id, [])
+            tabs.append(f"TAB{len(tabs)}")
+
+        for _ in range(20):
+            update_state(path, append_tab)
+
+    threads = [threading.Thread(target=add_tab, args=(f"s{n}",)) for n in range(4)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+
+    state = read_state(path)
+    assert state.port == 1
+    assert {session: len(tabs) for session, tabs in state.tabs.items()} == {
+        f"s{n}": 20 for n in range(4)
+    }

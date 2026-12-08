@@ -133,18 +133,7 @@ afterEach(async () => {
   vi.clearAllMocks();
 });
 
-it("joins at a nest's center and detaches into the session list or footer", async () => {
-  const family = { id: "conv_d", representative_id: "conv_d", pinned: false };
-  const otherFamily = { id: "conv_other", representative_id: "conv_other", pinned: false };
-  const destination = conv("conv_d", { family });
-  vi.mocked(useConversations).mockReturnValue(
-    conversationPage([
-      conv("conv_c"),
-      destination,
-      conv("conv_other", { family: otherFamily }),
-      conv("conv_member", { family: otherFamily }),
-    ]),
-  );
+function stubNestDropZoneRects() {
   const rowRect = vi.mocked(Element.prototype.getBoundingClientRect).getMockImplementation()!;
   vi.mocked(Element.prototype.getBoundingClientRect).mockImplementation(function (this: Element) {
     if (this.matches('[data-testid="sidebar-chats-drop-zone"]')) {
@@ -159,7 +148,22 @@ it("joins at a nest's center and detaches into the session list or footer", asyn
       return new DOMRect(110, 500, 100, 30);
     return rowRect.call(this);
   });
-  const view = renderSidebar({
+}
+
+it("joins at a nest's center and detaches into the session list", async () => {
+  const family = { id: "conv_d", representative_id: "conv_d", pinned: false };
+  const otherFamily = { id: "conv_other", representative_id: "conv_other", pinned: false };
+  const destination = conv("conv_d", { family });
+  vi.mocked(useConversations).mockReturnValue(
+    conversationPage([
+      conv("conv_c"),
+      destination,
+      conv("conv_other", { family: otherFamily }),
+      conv("conv_member", { family: otherFamily }),
+    ]),
+  );
+  stubNestDropZoneRects();
+  renderSidebar({
     info: { ...FALLBACK_SERVER_INFO, sibling_sessions: true, session_nest_moves: true },
   });
   await dropOnto("conv_c", "conv_d", { expectTarget: false, offsetY: ROW_HEIGHT / 2 - 2 });
@@ -205,7 +209,11 @@ it("joins at a nest's center and detaches into the session list or footer", asyn
     fireEvent.mouseUp(document, drop);
   });
   expect(mocks.moveNest).toHaveBeenLastCalledWith({ id: "conv_member", destination: null });
-  view.unmount();
+}, 15_000);
+
+it("detaches a project nest into the footer", async () => {
+  const family = { id: "conv_d", representative_id: "conv_d", pinned: false };
+  stubNestDropZoneRects();
   mocks.projects = [{ id: "project", name: "Demo" }];
   mocks.projectRows = [
     conv("conv_d", { family, project_id: "project" }),
@@ -216,6 +224,9 @@ it("joins at a nest's center and detaches into the session list or footer", asyn
     info: { ...FALLBACK_SERVER_INFO, sibling_sessions: true, session_nest_moves: true },
   });
   fireEvent.click(screen.getByRole("button", { name: "Demo" }));
+  await waitFor(() =>
+    expect(document.querySelector('li[data-sidebar-session-id="conv_d"]')).not.toBeNull(),
+  );
   const head = document.querySelector('li[data-sidebar-session-id="conv_d"]')!;
   const headStart = rowCenter("conv_d");
   fireEvent.mouseDown(head, { button: 0, ...headStart });

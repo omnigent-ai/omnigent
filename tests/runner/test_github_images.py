@@ -804,7 +804,7 @@ def test_a_pr_on_a_host_the_user_never_set_up_reads_nothing_and_sends_no_token(
     monkeypatch.setattr(github, "_gh_active_token", lambda _root, host: lookups.append(host))
     transport = Transport()
 
-    with pytest.raises(ValueError, match="Sign in to this GitHub host with gh"):
+    with pytest.raises(ValueError, match="isn't set up for GitHub"):
         _read(GHES_ASSET, transport, pr_url=GHES_PR_URL)
 
     assert fake.calls == []

@@ -26,6 +26,7 @@ import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import type { Comment } from "@/hooks/useComments";
 import { isFilePositionPending } from "./filePositionState";
 import { pendingWorkItems } from "@/lib/pendingWork";
+import { registerFindSurface } from "@/lib/findRouting";
 import { unloadBlocked } from "@/test/unloadBlocked";
 
 const codeViewerRenders = vi.hoisted(() => vi.fn());
@@ -3276,6 +3277,89 @@ describe("FileViewer Cmd+F opens find on Monaco surfaces", () => {
     fireEvent.keyDown(window, { key: "f", metaKey: true });
     expect(searchOpenOf("code-viewer")).toBe("true");
     document.body.removeChild(chatArea);
+  });
+
+  describe("beside a focused terminal's find", () => {
+    // A link in a terminal's output opens a file, which makes the viewer the active surface again
+    // while focus stays in the terminal. ⌘F there is the terminal's, whichever listener runs first.
+    let terminal: HTMLDivElement;
+    let unregister: (() => void) | null = null;
+    const openTerminalFind = vi.fn();
+
+    beforeEach(() => {
+      openTerminalFind.mockClear();
+      terminal = document.createElement("div");
+      terminal.dataset.terminalId = "terminal_bash_s1";
+      terminal.append(document.createElement("textarea"));
+      document.body.append(terminal);
+    });
+    afterEach(() => {
+      unregister?.();
+      unregister = null;
+      terminal.remove();
+    });
+
+    const registerTerminalFind = () => {
+      unregister = registerFindSurface({
+        isActive: () => terminal.contains(document.activeElement),
+        openFind: openTerminalFind,
+      });
+    };
+    const focusTerminal = () => terminal.querySelector("textarea")!.focus();
+    const pressFind = (target: EventTarget) => {
+      const event = new KeyboardEvent("keydown", {
+        key: "f",
+        metaKey: true,
+        bubbles: true,
+        cancelable: true,
+      });
+      act(() => {
+        target.dispatchEvent(event);
+      });
+      return event;
+    };
+
+    it("leaves ⌘F to the terminal when its find listened first", () => {
+      registerTerminalFind();
+      focusTerminal();
+      // The terminal's link opens the file while it keeps focus.
+      renderViewer({ open: true, path: "file1.py" });
+      const event = pressFind(document.activeElement!);
+      expect(event.defaultPrevented).toBe(true);
+      expect(openTerminalFind).toHaveBeenCalledTimes(1);
+      expect(searchOpenOf("code-viewer")).toBe("false");
+    });
+
+    it("leaves ⌘F to the terminal when the viewer listened first", () => {
+      const { rerender } = renderViewer({ open: true, path: "file1.py" });
+      focusTerminal();
+      registerTerminalFind();
+      rerender(viewerTree({ open: true, path: "file2.py" }));
+      const event = pressFind(document.activeElement!);
+      expect(event.defaultPrevented).toBe(true);
+      expect(openTerminalFind).toHaveBeenCalledTimes(1);
+      expect(searchOpenOf("code-viewer")).toBe("false");
+    });
+
+    it("leaves the desktop menu's replayed ⌘F to the terminal too", () => {
+      const { rerender } = renderViewer({ open: true, path: "file1.py" });
+      focusTerminal();
+      registerTerminalFind();
+      rerender(viewerTree({ open: true, path: "file2.py" }));
+      expect(pressFind(window).defaultPrevented).toBe(true);
+      expect(openTerminalFind).toHaveBeenCalledTimes(1);
+      expect(searchOpenOf("code-viewer")).toBe("false");
+    });
+
+    it("still opens the file's find once the user works in the viewer", () => {
+      registerTerminalFind();
+      renderViewer({ open: true, path: "file1.py" });
+      fireEvent.mouseDown(insideButton());
+      insideButton().focus();
+      expect(pressFind(insideButton()).defaultPrevented).toBe(true);
+      expect(openTerminalFind).not.toHaveBeenCalled();
+      expect(searchOpenOf("code-viewer")).toBe("true");
+    });
   });
 });
 

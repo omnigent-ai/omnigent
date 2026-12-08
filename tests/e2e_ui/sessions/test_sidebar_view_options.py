@@ -216,7 +216,7 @@ def test_grouping_and_show_toggles_persist_across_reload(
 
     idle_row = page.locator("li").filter(has=page.locator(f'a[href="/c/{_IDLE}"]'))
     expect(idle_row.get_by_test_id("session-row-meta")).to_have_count(0)
-    _open_view_submenu(page, "session-show-menu")
+    _open_view_submenu(page, "session-property-visibility-menu")
     # Checkbox items keep the menu open, so later toggles need no reopen.
     page.get_by_test_id("session-show-branch").click()
     page.get_by_test_id("session-show-environment").click()
@@ -298,7 +298,7 @@ def test_tooltip_fetches_repo_and_pr_only_when_opened(
     assert github_requests == []
     assert worktree_requests == []
 
-    _open_view_submenu(page, "session-show-menu")
+    _open_view_submenu(page, "session-property-visibility-menu")
     page.get_by_test_id("session-show-branch").click()
     page.keyboard.press("Escape")
     row = page.locator("li").filter(has=page.locator(f'a[href="/c/{_IDLE}"]'))
@@ -360,7 +360,7 @@ def test_created_ordering_persists_and_flag_off_uses_updated(
     assert any("sort_by=updated_at" in url for url in requests)
     page.locator(f'a[href="/c/{_IDLE}"]').click(button="right")
     page.get_by_test_id("mark-read-conversation").click()
-    _open_view_submenu(page, "session-show-menu")
+    _open_view_submenu(page, "session-property-visibility-menu")
     page.get_by_test_id("session-show-updated").click()
     page.keyboard.press("Escape")
     idle_row = page.locator("li").filter(has=page.locator(f'a[href="/c/{_IDLE}"]'))

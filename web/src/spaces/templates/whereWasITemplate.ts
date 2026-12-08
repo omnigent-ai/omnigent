@@ -1392,11 +1392,31 @@ ${SPACE_KIT_HELPERS}
     ]);
   }
 
+  // Overflow next steps (past Next up's five) and the note to restore hidden ones, empty when none.
+  function taskSteps(task) {
+    var steps = laterSteps(task);
+    var hidden = hiddenSteps(task);
+    var box = document.createDocumentFragment();
+    if (steps.length) {
+      box.appendChild(el('div', { class: 'block-label', text: 'Next steps' }));
+      box.appendChild(el('div', { class: 'steps' }, steps.map(function (step) { return stepCard(task, step); })));
+    }
+    if (hidden.length) {
+      box.appendChild(el('div', { class: 'dismissed-note' }, [
+        hidden.length === 1 ? 'You hid a next step here. ' : 'You hid some next steps here. ',
+        canWrite ? el('button', { type: 'button', class: 'link-button', 'data-omnigent-requires': 'write', text: 'Show again', on: { click: function () {
+          hidden.forEach(dismiss);
+        } } }) : null,
+      ]));
+    }
+    return box;
+  }
+
   var kit = {
     el: el, svg: svg, keyed: keyed, ago: ago, hash: hash, wrap: wrap, plain: plain, cite: cite,
     stateColor: stateColor, stateSoft: stateSoft, stateLabel: stateLabel, stateOrder: STATE_ORDER,
     stages: STAGES.slice(), stageLabel: stageLabel, trackOf: trackOf, currentStep: currentStep, track: trackEl,
-    taskChips: taskChips, taskSessions: taskSessions, sessionsOf: sessionsOf, sessionLink: sessionLink, dependents: dependents,
+    taskChips: taskChips, taskSessions: taskSessions, taskSteps: taskSteps, sessionsOf: sessionsOf, sessionLink: sessionLink, dependents: dependents,
     openSteps: openSteps, laterSteps: laterSteps, sure: sure, patternOf: patternOf, hitRatio: hitRatio,
     ordered: ordered, stepState: stepState, requestStep: requestStep,
     stepButton: stepButton, stepCard: stepCard, sessionCard: sessionCard, sessionTitle: sessionTitle,
@@ -1410,8 +1430,6 @@ ${SPACE_KIT_HELPERS}
   // One task: what it is, where it stands on its track, what it waits on, its sessions, and its
   // next steps that Next up does not already show.
   function taskRow(task) {
-    var steps = laterSteps(task);
-    var hidden = hiddenSteps(task);
     var now = currentStep(task);
     var held = heldSteps(task);
     var where = task.state === 'done' || task.stage === 'done' ? 'Shipped' : now ? stageLabel(now.stage) + ': ' : stageLabel(task.stage);
@@ -1427,14 +1445,7 @@ ${SPACE_KIT_HELPERS}
       taskChips(task),
       taskSessions(task),
       held.length ? el('div', { class: 'held' }, held.map(heldNote)) : null,
-      steps.length ? el('div', { class: 'block-label', text: 'Next steps' }) : null,
-      steps.length ? el('div', { class: 'steps' }, steps.map(function (step) { return stepCard(task, step); })) : null,
-      hidden.length ? el('div', { class: 'dismissed-note' }, [
-        hidden.length === 1 ? 'You hid a next step here. ' : 'You hid some next steps here. ',
-        canWrite ? el('button', { type: 'button', class: 'link-button', 'data-omnigent-requires': 'write', text: 'Show again', on: { click: function () {
-          hidden.forEach(dismiss);
-        } } }) : null,
-      ]) : null,
+      taskSteps(task),
     ]);
   }
 
@@ -2057,6 +2068,8 @@ status done, current, blocked, todo or na), currentStep(task) the step it is at,
 stageLabel(stage) a stage's name; taskChips(task) is one element with its links and what it
 waits on or blocks; taskSessions(task) is one element with its sessions, sessionsOf(task) the
 same sessions as data, and sessionLink(session) a short link with live status;
+taskSteps(task) is one element with overflow next steps (past Next up) and the Show again control
+for hidden steps;
 dependents(task) are the tasks waiting on it; stepButton(task, step) is a next step that runs
 and shows its progress; stepCard(task, step) adds its reason, evidence and a way to hide it;
 sessionCard(session) is a session with its live status and journal outcome, with Answer while
@@ -2083,9 +2096,109 @@ Next up, shipped work, the other sessions, Done recently, the scan status, Resca
 and the guide are the kit's: do not draw them again.
 -->`;
 
-const PLAIN_VIEW = `${WHERE_WAS_I_VIEW_START}
-<style id="radar-view-style"></style>
-<script id="radar-view">Radar.view(Radar.plainView);</script>
+// The default look: every open change on one shared timeline, each at its current step. A change
+// whose step the timeline has no row for goes on the first step of its stage, so none drops off.
+// The kit falls back to its plain view if this throws.
+const DEFAULT_VIEW = `${WHERE_WAS_I_VIEW_START}
+<style id="radar-view-style">
+.tl{position:relative;padding:4px 0 4px 0;overflow-wrap:anywhere}
+.tl-stage{font-size:11px;font-weight:600;letter-spacing:.04em;text-transform:uppercase;color:var(--muted);margin:12px 0 4px;padding-left:22px}
+.tl-row{display:grid;grid-template-columns:22px minmax(0,1fr);min-height:26px}
+.tl-rail{position:relative}
+.tl-rail:before{content:"";position:absolute;left:9px;top:0;bottom:0;width:2px;background:var(--line)}
+.tl-rail i{position:absolute;left:5px;top:8px;width:10px;height:10px;border-radius:50%;background:var(--surface);border:2px solid var(--line)}
+.tl-row.has .tl-rail i{border-color:var(--accent);background:var(--accent)}
+.tl-body{min-width:0}
+.tl-label{font-size:12px;color:var(--muted);padding:5px 0 3px}
+.tl-row.has .tl-label{color:var(--text);font-weight:600}
+.tl-chips{display:flex;flex-direction:column;gap:6px;padding:2px 0 6px;min-width:0}
+.tl-item{min-width:0}
+.tl-item[data-focused='true'] .tl-chip{box-shadow:0 0 0 2px var(--accent)}
+.tl-item .chips{margin-top:4px;padding-left:10px}
+.tl-chip{display:block;width:100%;min-width:0;text-align:left;border:1px solid var(--line);border-left-width:4px;border-radius:6px;padding:5px 8px;background:var(--surface);color:var(--text);cursor:pointer}
+.tl-chip:hover:not([aria-disabled="true"]){border-color:var(--accent)}
+.tl-chip[aria-disabled="true"]{cursor:default}
+.tl-chip b{display:block;font-size:12.5px;color:var(--text)}
+.tl-chip span{display:block;font-size:11.5px;color:var(--muted);margin-top:1px}
+.tl-chip em{font-style:normal;font-size:10.5px;font-weight:600}
+.tl-sessions{display:flex;flex-wrap:wrap;gap:2px 12px;padding:3px 0 0 10px;font-size:12.5px;min-width:0}
+.tl-session{display:inline-flex;flex-wrap:wrap;align-items:baseline;gap:0 6px;max-width:100%;min-width:0}
+.tl-steps{padding:4px 0 0 10px;min-width:0}
+.tl-empty{color:var(--muted);font-size:12px;padding:8px 0}
+</style>
+<script id="radar-view">
+Radar.view({
+  name: 'One timeline',
+  render: function (root, model, kit) {
+    var el = kit.el;
+    var STEPS = [
+      ['pre_pr','commit','Commit and push'],['pre_pr','open_pr','Open PR'],
+      ['post_pr','request_review','Request review'],['post_pr','address_review','Address review'],
+      ['post_pr','approval','Approval'],['post_pr','ci','Pass CI'],['post_pr','conflicts','Resolve conflicts'],
+      ['post_pr','merge_deps','Merge dependencies'],['post_pr','merge','Merge'],
+      ['post_merge','binary_rollout','Roll out binary'],['post_merge','flag_rollout','Ramp flag'],['post_merge','rollout_deps','Roll out dependencies'],
+      ['post_rollout','metrics','Check metrics'],['post_rollout','impact','Impact report']
+    ];
+    // Null-prototype tables: a step ID from a session's own track can be any text, "constructor" included.
+    var known = Object.create(null);
+    var firstOfStage = Object.create(null);
+    STEPS.forEach(function (s) {
+      known[s[1]] = true;
+      if (!firstOfStage[s[0]]) firstOfStage[s[0]] = s[1];
+    });
+    // The row a change sits on: its current step when the timeline has one, else the first step of its stage.
+    function rowOf(task) {
+      var step = kit.currentStep(task);
+      if (step && known[step.id]) return step.id;
+      var stage = step && firstOfStage[step.stage] ? step.stage : task.stage;
+      return firstOfStage[stage] || 'commit';
+    }
+    if (!model.open.length) { root.replaceChildren(el('div', { class: 'tl-empty', text: 'No changes in flight.' })); return; }
+    var at = Object.create(null);
+    kit.ordered(model.open).forEach(function (task) {
+      var id = rowOf(task);
+      (at[id] = at[id] || []).push(task);
+    });
+    var rows = [];
+    var lastStage = null;
+    STEPS.forEach(function (s) {
+      if (s[0] !== lastStage) { rows.push({ key: 'stage-' + s[0], stage: s[0] }); lastStage = s[0]; }
+      rows.push({ key: 'step-' + s[1], step: s, tasks: at[s[1]] || [] });
+    });
+    var box = root.firstChild && root.firstChild.classList && root.firstChild.classList.contains('tl') ? root.firstChild : el('div', { class: 'tl' });
+    if (box.parentNode !== root) root.replaceChildren(box);
+    kit.keyed(box, rows, function (r) { return r.key; }, function (r) {
+      if (r.stage) return el('div', { class: 'tl-stage', text: kit.stageLabel(r.stage) });
+      var chips = r.tasks.map(function (task) {
+        var sessions = kit.sessionsOf(task);
+        var steps = kit.taskSteps(task);
+        var first = sessions[0];
+        var color = kit.stateColor(task.state);
+        var summary = task.waiting_on ? 'Waiting on ' + task.waiting_on : (task.summary || '');
+        return el('div', { class: 'tl-item', id: 'card-' + task.id }, [
+          el('button', { type: 'button', class: 'tl-chip', 'aria-disabled': first ? null : 'true', style: 'border-left-color:' + color, 'data-omnigent-ref': kit.ref('tasks/' + task.id), 'data-omnigent-label': task.title, on: { click: function () { if (first) kit.openSession(first.id); } } }, [
+            el('b', { text: task.title }),
+            el('em', { text: kit.stateLabel(task.state), style: 'color:' + color }),
+            summary ? el('span', { text: kit.plain(summary) }) : null
+          ]),
+          kit.taskChips(task),
+          sessions.length ? el('div', { class: 'tl-sessions' }, sessions.map(function (session) {
+            return el('span', { class: 'tl-session' }, [kit.sessionLink(session), kit.answerButton(session.id)]);
+          })) : null,
+          steps.childNodes.length ? el('div', { class: 'tl-steps' }, [steps]) : null
+        ]);
+      });
+      return el('div', { class: 'tl-row' + (chips.length ? ' has' : '') }, [
+        el('div', { class: 'tl-rail' }, [el('i')]),
+        el('div', { class: 'tl-body' }, [
+          el('div', { class: 'tl-label', text: r.step[2] }),
+          chips.length ? el('div', { class: 'tl-chips' }, chips) : null
+        ])
+      ]);
+    });
+  }
+});
+</script>
 ${WHERE_WAS_I_VIEW_END}`;
 
 export const WHERE_WAS_I_HTML = `<!DOCTYPE html>
@@ -2100,7 +2213,7 @@ export const WHERE_WAS_I_HTML = `<!DOCTYPE html>
 ${KIT_BODY}
 <script id="radar-kit">${KIT_SCRIPT}</script>
 ${VIEW_API}
-${PLAIN_VIEW}
+${DEFAULT_VIEW}
 <script id="radar-start">Radar.start();</script>
 </body>
 </html>

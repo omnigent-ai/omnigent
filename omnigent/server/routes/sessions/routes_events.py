@@ -1644,6 +1644,7 @@ def register_events_routes(
         start_fire_stage("input_validation", session_id=session_id)
         peer_message = body.type == "session_message"
         forwarding_source_id: str | None = None
+        forwarding_cap: int | None = None
         # A person writing to the session, not an agent, workflow or runner.
         human_input = (
             isinstance(request, Request)
@@ -1684,6 +1685,10 @@ def register_events_routes(
             )
             if context is not None:
                 forwarding_source_id = source.id
+                from omnigent.server.factory_turn_cap import enabled
+
+                if enabled(request.app, user_id):
+                    forwarding_cap = LEVEL_EDIT
             body = orchestration_message(source.id, body.data.get("message"), context=context)
         native_shell_authorized = False
         if (
@@ -1999,6 +2004,10 @@ def register_events_routes(
             """Save this input behind *current*'s startup for its launch to deliver, if it has one."""
             if not may_wait_for_startup or startup is None:
                 return None
+            # A hardened forward may join an already-ready queue. Runner liveness
+            # and native initialization are still checked before it is saved.
+            if forwarding_cap is not None and current.labels.get("omnigent.startup") == "ready":
+                return None
             if not await startup.accepts(current, request.app):
                 return None
             await refuse_forwarding_unavailable()
@@ -2023,6 +2032,7 @@ def register_events_routes(
                 user_id=user_id,
                 headers=request.headers,
                 first=False,
+                factory_level_cap=forwarding_cap,
             )
             await startup.deliver_pending(request.app, session_id, current)
             return {
@@ -2839,6 +2849,30 @@ def register_events_routes(
             )
             return {"queued": False, "item_id": item_id}
         if body.type == _EXTERNAL_CONVERSATION_ITEM_TYPE:
+            from omnigent.server.factory_turn_cap import enabled as forwarded_caps_enabled
+            from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+
+            receipt_enabled = forwarded_caps_enabled(request.app, user_id) and bool(
+                conv is not None and conv.labels.get(FORWARDED_INPUT_CAP_LABEL)
+            )
+
+            async def _input_receipt(input_id: str) -> None:
+                from omnigent.server.factory_turn_cap import enabled
+
+                if not enabled(request.app, user_id):
+                    return
+                source_id = body.data.get("source_id")
+                if not isinstance(source_id, str):
+                    return
+                await _forward_session_change_to_runner(
+                    session_id,
+                    runner_router,
+                    {
+                        "type": "factory_input_receipt",
+                        "input_stable_id": input_id,
+                        "source_id": source_id,
+                    },
+                )
 
             async def _direct_input() -> None:
                 # Typed in a native terminal; read the label as the item lands.
@@ -2855,6 +2889,7 @@ def register_events_routes(
                 background_title_coordinator=background_title_coordinator,
                 enabled=background_session_titles_enabled(request.headers),
                 on_direct_input=_direct_input,
+                on_input_receipt=_input_receipt if receipt_enabled else None,
             )
             return {"queued": False, "item_id": item_id}
         if body.type == _EXTERNAL_OUTPUT_TEXT_DELTA_TYPE:
@@ -4344,6 +4379,24 @@ def register_events_routes(
             if pending_background_title is not None:
                 pending_background_title.schedule(expected_seed_title=conv.title)
             return {"queued": True, "item_id": item_id}
+        if forwarding_cap is not None:
+            if startup is None:
+                raise OmnigentError(
+                    "The forwarded input's cap cannot be saved", code=ErrorCode.FORBIDDEN
+                )
+            saved = await startup.enqueue(
+                session_id,
+                body,
+                user_id=user_id,
+                headers=request.headers,
+                first=False,
+                factory_level_cap=forwarding_cap,
+            )
+            await startup.deliver_pending(request.app, session_id, conv)
+            return {
+                "queued": True,
+                "pending_id": pending_inputs.make_pending_id(session_id, saved.id),
+            }
         dispatch = await _dispatch_session_event_to_runner(
             session_id,
             conv,

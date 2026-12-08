@@ -285,3 +285,100 @@ def test_sync_client_resends_only_a_wrong_replica_miss_once(
         assert client.get(f"{mount}/v1/sessions/conv_unknown").status_code == status
 
     assert keys == expected_keys
+
+
+# Link routing preserves request bodies and bounds retries; Repair shares the same policy.
+_MANAGER_REFUSALS = [
+    (("host-owner",), True),
+    (("host-owner", "host-owner"), False),
+    (("host-owner", None), True),
+    ((None, None), False),
+    (("host-owner", None, None), False),
+]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "path,refusals,succeeds",
+    [
+        ("/v1/projects/project/slack/links", refusals, succeeds)
+        for refusals, succeeds in _MANAGER_REFUSALS
+    ]
+    + [("/v1/projects/project/slack/links/link/repair", ("host-owner",), True)],
+)
+async def test_manager_setup_retries_a_named_host_only_once(
+    path: str,
+    refusals: tuple[str | None, ...],
+    succeeds: bool,
+) -> None:
+    """A named refusal can demote to the default route; bodies and retry limits must survive."""
+    from omnigent.session_host import SessionRoutingTransport
+
+    requests = []
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        index = len(requests)
+        requests.append((request.headers.get(OMNIGENT_SLICE_KEY_HEADER), request.content))
+        if index < len(refusals):
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "wrong_replica",
+                        "slice_key": refusals[index],
+                        "message": "Wrong replica",
+                    }
+                },
+            )
+        return httpx.Response(200, json={"ok": True})
+
+    async with httpx.AsyncClient(
+        transport=SessionRoutingTransport(transport=httpx.MockTransport(respond)),
+        base_url="http://localhost",
+    ) as client:
+        response = await client.post(path, json={"channel_id": "C123"})
+    assert len(requests) == len(refusals) + int(succeeds)
+    expected_keys = refusals if succeeds else refusals[:-1]
+    assert [key for key, _ in requests[1:]] == list(expected_keys)
+    assert all(body == requests[0][1] for _, body in requests)
+    assert response.status_code == (200 if succeeds else 400)
+    if not succeeds:
+        assert response.json()["error"]["message"] == "Your host just moved; try again."
+
+
+@pytest.mark.asyncio
+async def test_ordinary_patch_stream_is_not_buffered_before_network_refusal() -> None:
+    # Early network refusal must not consume an ordinary stream just because its URL is PATCH.
+    from omnigent.session_host import SessionRoutingTransport
+
+    consumed = False
+    requests: list[str] = []
+
+    async def content():
+        nonlocal consumed
+        consumed = True
+        yield b'{"name":"streamed edit"}'
+
+    class RefusingNetwork(httpx.AsyncBaseTransport):
+        async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+            assert not consumed
+            requests.append(str(request.url))
+            return httpx.Response(
+                400,
+                json={
+                    "error": {
+                        "code": "wrong_replica",
+                        "slice_key": None,
+                        "message": "Original refusal",
+                    }
+                },
+            )
+
+    async with httpx.AsyncClient(
+        transport=SessionRoutingTransport(transport=RefusingNetwork()),
+        base_url="http://localhost",
+    ) as client:
+        result = await client.patch("/v1/scheduled-tasks/task", content=content())
+    assert result.status_code == 400 and result.json()["error"]["message"] == "Original refusal"
+    assert requests == ["http://localhost/v1/scheduled-tasks/task"]
+    assert not consumed

@@ -12,6 +12,7 @@
 //     text frames for JSON control messages (currently only resize).
 
 import { FitAddon } from "@xterm/addon-fit";
+import { type ISearchOptions, SearchAddon } from "@xterm/addon-search";
 import { WebglAddon } from "@xterm/addon-webgl";
 import { type FontWeight, type IBufferCell, type ITheme, Terminal } from "@xterm/xterm";
 import "@xterm/xterm/css/xterm.css";
@@ -24,6 +25,7 @@ import { splitWorkspaceFileCitation } from "@/components/ai-elements/streamdown-
 import { resolveChatFilePath } from "@/hooks/useWorkspaceChangedFiles";
 import { CodexTerminalPalette, codexTerminalTheme } from "./CodexTerminalPalette";
 import { TerminalLinkProvider } from "./TerminalLinkProvider";
+import { TERMINAL_FIND_LIMIT, type TerminalFindResults } from "./terminalFind";
 import { parseTmuxRepliesMessage, suppressRepliesTmuxSends } from "./TerminalQueryReplies";
 
 const TERMINAL_BOLD_WEIGHT_OFFSET = 300;
@@ -662,6 +664,8 @@ export class TerminalSession implements DraftTerminal {
   private readonly container: HTMLElement;
   private readonly term: Terminal;
   private readonly fit: FitAddon;
+  /** Finds text in the scrollback and highlights the matches. */
+  private readonly search: SearchAddon;
   /** WebGL renderer addon, or ``null`` when WebGL is unavailable. */
   private readonly webgl: WebglAddon | null;
   private readonly ws: WebSocket;
@@ -771,6 +775,8 @@ export class TerminalSession implements DraftTerminal {
     this.osc52Dispose = this.term.parser.registerOscHandler(52, () => true);
     this.fit = new FitAddon();
     this.term.loadAddon(this.fit);
+    this.search = new SearchAddon({ highlightLimit: TERMINAL_FIND_LIMIT });
+    this.term.loadAddon(this.search);
     // Turn bare URLs in terminal output into clickable links; xterm alone
     // renders them as plain text.
     this.term.registerLinkProvider(new TerminalLinkProvider(this.term, activateLink));
@@ -1026,6 +1032,31 @@ export class TerminalSession implements DraftTerminal {
    */
   focus(): void {
     this.term.focus();
+  }
+
+  /**
+   * Select the next or previous match of `query` in the scrollback, highlighting every match.
+   * A changed query keeps the selected match while it still matches; the first search starts
+   * from the newest output. Output that arrives later updates the matches.
+   */
+  find(query: string, options: ISearchOptions, direction: "next" | "previous"): void {
+    if (this.disposed) return;
+    if (direction === "next") this.search.findNext(query, options);
+    else this.search.findPrevious(query, options);
+  }
+
+  /** Remove find's highlights; the selected match stays selected. */
+  clearFind(): void {
+    if (this.disposed) return;
+    this.search.clearDecorations();
+  }
+
+  /** Call `listener` with the selected match and the match count after each search. */
+  onFindResults(listener: (results: TerminalFindResults) => void): () => void {
+    const subscription = this.search.onDidChangeResults(({ resultIndex, resultCount }) =>
+      listener({ index: resultIndex, count: resultCount }),
+    );
+    return () => subscription.dispose();
   }
 
   /** The visible rows, and the same rows with faint (dim) text such as TUI hints blanked out. */

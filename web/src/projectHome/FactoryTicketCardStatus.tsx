@@ -18,12 +18,12 @@ const EXPIRE_MS = 60_000;
 const STALL_MS = 30 * 60_000;
 const CardStatusContext = createContext({
   enabled: false,
-  now: 0,
   viewerId: null as string | null,
 });
+const CardStatusClock = createContext(0);
 export const useCardStatus = () => useContext(CardStatusContext);
 
-/** One board clock drives relative ages and refreshes the existing active board queries. */
+/** One clock ages status and refreshes active board queries, excluding status-free search. */
 export function CardStatusProvider({
   projectId,
   enabled,
@@ -49,7 +49,12 @@ export function CardStatusProvider({
       if (current - refreshedAt.current >= REFRESH_MS) {
         refreshedAt.current = current;
         void client.refetchQueries(
-          { queryKey: factoryKeys.board(projectId), type: "active" },
+          {
+            queryKey: factoryKeys.board(projectId),
+            type: "active",
+            predicate: (query) =>
+              query.queryKey[factoryKeys.boardView(projectId, null, {}).length] !== "search",
+          },
           { cancelRefetch: false },
         );
       }
@@ -62,8 +67,12 @@ export function CardStatusProvider({
       document.removeEventListener("visibilitychange", tick);
     };
   }, [client, projectId, enabled, visible]);
-  const value = useMemo(() => ({ enabled, now, viewerId }), [enabled, now, viewerId]);
-  return <CardStatusContext.Provider value={value}>{children}</CardStatusContext.Provider>;
+  const value = useMemo(() => ({ enabled, viewerId }), [enabled, viewerId]);
+  return (
+    <CardStatusContext.Provider value={value}>
+      <CardStatusClock.Provider value={now}>{children}</CardStatusClock.Provider>
+    </CardStatusContext.Provider>
+  );
 }
 
 function elapsedSinceReceipt(status: TicketCardStatus, now: number): number {
@@ -104,7 +113,8 @@ export function TicketCardStatusLine({
   status: TicketCardStatus | null | undefined;
   ask?: TicketAsk | null;
 }) {
-  const { enabled, now, viewerId } = useCardStatus();
+  const { enabled, viewerId } = useCardStatus();
+  const now = useContext(CardStatusClock);
   if (!enabled || !status) return null;
   const agents = status.agents;
   const known = agents?.filter((agent) => agent.state !== "unknown") ?? [];

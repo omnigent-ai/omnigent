@@ -27,6 +27,7 @@ import {
   SPACE_METHOD_CAPABILITY,
   SPACE_NAVIGATION_DISPLAYS,
   SPACE_PROTOCOL_VERSION,
+  SPACE_SESSION_METHODS,
   isJsonDocumentValue,
   isSpaceNavigationMethod,
   isWellFormedErrorCode,
@@ -66,6 +67,10 @@ export type SpacePageRequest =
       prompt: string;
       schedule?: string;
       display: "tab" | "page";
+    }
+  | {
+      kind: "openUrl";
+      url: string;
     };
 
 export interface StartSpaceBridgeOptions {
@@ -135,12 +140,23 @@ export interface SpaceBridge {
   dispose: () => void;
   /** Tells the frame whether the viewer's space session is being created now. */
   setAgentStarting: (starting: boolean) => void;
-  /** Tells a frame that subscribed which sessions wait for the viewer's answer, when that changed. */
-  setPendingInput: (items: SpacePendingInputItem[]) => void;
+  /**
+   * Tells a frame that subscribed which sessions wait for the viewer's answer, when that changed.
+   * `answeredSessionIds` names the sessions, among those that just left `items`, that the viewer
+   * answered; see `SpacePendingInputEventMessage`.
+   */
+  setPendingInput: (items: SpacePendingInputItem[], answeredSessionIds?: string[]) => void;
   /** Tells the frame that the answer UI `token` names closed. */
   pendingInputClosed: (token: string, answered: boolean) => void;
+  /** Asks the frame to return focus to the opener of `token` after its close redraw settles. */
+  returnPendingInputFocus: (token: string) => void;
   /** Tells the frame the app's look changed, when it did. */
   setTheme: (theme: SpaceTheme) => void;
+  /**
+   * Whether the viewer's decision on letting the space see their sessions is open. While it is,
+   * the deadlines of `sessions.v1.*` calls wait for it; the frame is told so it holds its own.
+   */
+  setConsentPending: (pending: boolean) => void;
 }
 
 const MAX_ERROR_MESSAGE_LENGTH = 500;
@@ -221,6 +237,11 @@ export function toSessionListRequest(params: Record<string, unknown>): SpaceSess
   return params.after === undefined
     ? { limit }
     : { limit, after: requireString(params, "after", 128) };
+}
+
+/** What a frame was last told about pending input, compared to decide whether to tell it again. */
+function pendingInputKey(items: SpacePendingInputItem[], answered: readonly string[]): string {
+  return JSON.stringify([items, answered]);
 }
 
 /** Validates a `sessions.v1.pendingInput` call: `subscribe` keeps the frame told of changes. */
@@ -427,6 +448,31 @@ export function toPageRequest(
     }
     return { kind: "newAutomation", name, prompt, schedule, display };
   }
+  if (method === "navigation.v1.openUrl") {
+    requireKeys(params, ["url"]);
+    const input = requireString(params, "url", SPACE_LIMITS.maxExternalUrlLength);
+    const hasControl = Array.from(input).some((ch) => {
+      const code = ch.charCodeAt(0);
+      return code < 0x20 || code === 0x7f;
+    });
+    const raw = input.trim();
+    if (raw === "" || hasControl) {
+      throw new BridgeError("INVALID_ARGUMENT", "url must be a valid https URL");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(raw);
+    } catch {
+      throw new BridgeError("INVALID_ARGUMENT", "url must be a valid absolute https URL");
+    }
+    if (parsed.protocol !== "https:") {
+      throw new BridgeError("INVALID_ARGUMENT", "Only https URLs can be opened");
+    }
+    if (parsed.username !== "" || parsed.password !== "") {
+      throw new BridgeError("INVALID_ARGUMENT", "URLs with embedded credentials are not allowed");
+    }
+    return { kind: "openUrl", url: parsed.href };
+  }
   requireKeys(params, ["sessionId"], ["display"]);
   const sessionId = requireString(params, "sessionId", 128);
   if (!SESSION_ID.test(sessionId)) {
@@ -537,6 +583,7 @@ export function toRpcParams(
     case "navigation.v1.newSession":
     case "navigation.v1.openSession":
     case "navigation.v1.newAutomation":
+    case "navigation.v1.openUrl":
     case "agent.v1.request":
     case "agent.v1.progress":
     case "ui.v1.selection":
@@ -611,6 +658,7 @@ export function toSdkResult(method: SpaceMethod, result: unknown): unknown {
     case "navigation.v1.newSession":
     case "navigation.v1.openSession":
     case "navigation.v1.newAutomation":
+    case "navigation.v1.openUrl":
     case "agent.v1.request":
     case "agent.v1.progress":
     case "ui.v1.selection":
@@ -729,6 +777,13 @@ function keptParams(rpcParams: Record<string, unknown>): SpaceCachedRead["params
   };
 }
 
+/** One call's deadline: held while the viewer decides, then running again from a fresh full deadline. */
+interface CallDeadline {
+  hold: () => void;
+  release: () => void;
+  stop: () => void;
+}
+
 export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge {
   const {
     port,
@@ -757,6 +812,10 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
   let pendingInputSent = "";
   // The look the frame was last sent: its init context, then each change.
   let themeSent = context.theme ? JSON.stringify(context.theme) : "";
+  // Whether the viewer's decision on letting the space see their sessions is open, and the
+  // deadlines of the calls it holds.
+  let consentPending = false;
+  const sessionDeadlines = new Set<CallDeadline>();
 
   function respond(message: SpaceResponseMessage): void {
     if (closed) {
@@ -822,8 +881,36 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
     return true;
   }
 
+  // A call's deadline. A session call's deadline does not run while the viewer decides whether the
+  // space may see their sessions: the call waits for that decision, as it would for an answer.
+  function startDeadline(message: SpaceRequestMessage, controller: AbortController): CallDeadline {
+    const sessionCall = (SPACE_SESSION_METHODS as readonly string[]).includes(message.method);
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let stopped = false;
+    const disarm = () => {
+      clearTimeout(timer);
+      timer = undefined;
+    };
+    const deadline: CallDeadline = {
+      hold: disarm,
+      release: () => {
+        if (timer === undefined && !stopped && !controller.signal.aborted) {
+          timer = setTimeout(() => controller.abort(), message.deadlineMs);
+        }
+      },
+      stop: () => {
+        stopped = true;
+        disarm();
+        sessionDeadlines.delete(deadline);
+      },
+    };
+    if (sessionCall) sessionDeadlines.add(deadline);
+    if (!(sessionCall && consentPending)) deadline.release();
+    return deadline;
+  }
+
   async function run(message: SpaceRequestMessage, controller: AbortController): Promise<void> {
-    const timer = setTimeout(() => controller.abort(), message.deadlineMs);
+    const deadline = startDeadline(message, controller);
     let mutated = false;
     // Whether the server returned a result for this call, before the bridge converted it.
     let answered = false;
@@ -915,7 +1002,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         if (stillCurrent()) {
           if (subscribe) {
             pendingInputSubscribed = true;
-            pendingInputSent = JSON.stringify(items);
+            pendingInputSent = pendingInputKey(items, []);
           }
           respond({
             v: SPACE_PROTOCOL_VERSION,
@@ -1037,7 +1124,7 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         onRevisionChanged?.();
       }
     } finally {
-      clearTimeout(timer);
+      deadline.stop();
       // A write may have been applied even when it failed or timed out.
       if (mutated) watchCache?.cache.invalidateSpace(watchCache.context);
       // A cancelled call's ID can be reused by a new one: leave that one's entry alone.
@@ -1117,9 +1204,9 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         starting,
       });
     },
-    setPendingInput: (items) => {
+    setPendingInput: (items, answeredSessionIds = []) => {
       if (closed || !pendingInputSubscribed) return;
-      const key = JSON.stringify(items);
+      const key = pendingInputKey(items, answeredSessionIds);
       if (key === pendingInputSent) return;
       pendingInputSent = key;
       port.postMessage({
@@ -1127,6 +1214,21 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         kind: "event",
         event: "sessions.pendingInput",
         items,
+        answered: answeredSessionIds,
+      });
+    },
+    setConsentPending: (pending) => {
+      if (closed || pending === consentPending) return;
+      consentPending = pending;
+      for (const deadline of sessionDeadlines) {
+        if (pending) deadline.hold();
+        else deadline.release();
+      }
+      port.postMessage({
+        v: SPACE_PROTOCOL_VERSION,
+        kind: "event",
+        event: "sessions.consent",
+        pending,
       });
     },
     setTheme: (theme) => {
@@ -1149,6 +1251,15 @@ export function startSpaceBridge(options: StartSpaceBridgeOptions): SpaceBridge 
         event: "sessions.pendingInputClosed",
         token,
         answered,
+      });
+    },
+    returnPendingInputFocus: (token) => {
+      if (closed) return;
+      port.postMessage({
+        v: SPACE_PROTOCOL_VERSION,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token,
       });
     },
   };

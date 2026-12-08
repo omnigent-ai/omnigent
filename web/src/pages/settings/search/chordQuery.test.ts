@@ -343,6 +343,7 @@ const SHOWN: SettingsAvailability = {
   floatingComposerShortcut: true,
   widenWindowForRightSidebar: true,
   inAppBrowser: true,
+  chromeBrowser: false,
   desktopAppHandoff: true,
   adminView: true,
   accountsEnabled: true,

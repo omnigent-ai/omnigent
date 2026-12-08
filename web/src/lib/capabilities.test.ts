@@ -639,15 +639,16 @@ describe("picker curation", () => {
   });
 });
 
-describe.each(["scheduled_task_worktrees", "scheduled_task_notifications"] as const)(
-  "resolveServerInfo %s",
-  (flag) => {
-    it.each([
-      [true, true],
-      [undefined, false],
-      ["true", false],
-    ])("requires explicit support (%s)", async (advertised, expected) => {
-      expect((await probe({ [flag]: advertised }))[flag]).toBe(expected);
-    });
-  },
-);
+describe.each([
+  "scheduled_task_worktrees",
+  "scheduled_task_notifications",
+  "factory_project_runtime_validation",
+] as const)("resolveServerInfo %s", (flag) => {
+  it.each([
+    [true, true],
+    [undefined, false],
+    ["true", false],
+  ])("requires explicit support (%s)", async (advertised, expected) => {
+    expect((await probe({ [flag]: advertised }))[flag]).toBe(expected);
+  });
+});

@@ -17,7 +17,14 @@
 // automation shared with the viewer the subline names its owner, and every
 // action shows disabled with a tooltip saying only the owner can take it.
 
-import { useId, useMemo, useState, type ComponentType, type ReactNode } from "react";
+import {
+  useId,
+  useMemo,
+  useState,
+  type ComponentProps,
+  type ComponentType,
+  type ReactNode,
+} from "react";
 import {
   CirclePlayIcon,
   CopyIcon,
@@ -51,9 +58,22 @@ import { describeSchedule, formatNextRunAt } from "@/lib/scheduleText";
 import { isTriggerPrompt } from "./triggerTemplates";
 import { automationOwnerName, isSharedWithViewer, OWNER_ONLY_REASONS } from "./ownerOnlyActions";
 import { useOmnigentAnalytics } from "@/lib/analytics";
+import {
+  FactoryWatcherProvider,
+  useFactoryWatcher,
+  FACTORY_WATCHER_SETTINGS_MESSAGE,
+} from "@/hooks/useFactoryWatcher";
 import type { ScheduledTask } from "@/lib/scheduledTasksApi";
 
-export function ScheduledTaskRow({
+export function ScheduledTaskRow(props: ComponentProps<typeof ScheduledTaskRowContent>) {
+  return (
+    <FactoryWatcherProvider task={props.task}>
+      <ScheduledTaskRowContent {...props} />
+    </FactoryWatcherProvider>
+  );
+}
+
+function ScheduledTaskRowContent({
   task,
   now,
   onEdit,
@@ -88,6 +108,7 @@ export function ScheduledTaskRow({
   const detailPageEnabled = isFeatureEnabled(info, "automations_v2");
   const triggerMode = task.sessionMode === "continue" && isTriggerPrompt(task.prompt);
   const [menuOpen, setMenuOpen] = useState(false);
+  const watcher = useFactoryWatcher();
   const failureLabelId = useId();
   const failed = task.lastRunStatus === "failed";
   const paused = task.state === "paused";
@@ -159,6 +180,9 @@ export function ScheduledTaskRow({
     paused,
     triggerMode,
     readOnly,
+    watcherRestricted: watcher.restricted,
+    watcherCanRun: watcher.canRun,
+    onOpenWatcher: () => navigate(`/tasks/${encodeURIComponent(task.id)}`),
     onEdit,
     onPauseToggle,
     onRunNow,
@@ -303,6 +327,9 @@ function TaskMenuItems({
   paused,
   triggerMode,
   readOnly,
+  watcherRestricted,
+  watcherCanRun,
+  onOpenWatcher,
   onEdit,
   onPauseToggle,
   onRunNow,
@@ -317,6 +344,9 @@ function TaskMenuItems({
   triggerMode: boolean;
   /** The automation is shared with the viewer, so every action is the owner's. */
   readOnly: boolean;
+  watcherRestricted: boolean;
+  watcherCanRun: boolean;
+  onOpenWatcher: () => void;
   onEdit: (task: ScheduledTask) => void;
   onPauseToggle: (task: ScheduledTask) => void;
   onRunNow: (task: ScheduledTask) => void;
@@ -334,9 +364,13 @@ function TaskMenuItems({
     children: ReactNode,
     variant?: TaskMenuItemProps["variant"],
   ) {
-    if (readOnly) {
+    if (readOnly || (testId === "task-run-now" ? !watcherCanRun : watcherRestricted)) {
       return (
-        <DisabledTaskMenuItem Item={Item} reason={ownerOnlyReason} testId={testId}>
+        <DisabledTaskMenuItem
+          Item={Item}
+          reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : ownerOnlyReason}
+          testId={testId}
+        >
           {children}
         </DisabledTaskMenuItem>
       );
@@ -355,6 +389,7 @@ function TaskMenuItems({
   );
   return (
     <>
+      {watcherRestricted && <Item onSelect={onOpenWatcher}>Open watcher</Item>}
       {!triggerMode &&
         action(
           "task-run-now",
@@ -380,8 +415,12 @@ function TaskMenuItems({
           Edit
         </>,
       )}
-      {readOnly ? (
-        <DisabledTaskMenuItem Item={Item} reason={OWNER_ONLY_REASONS.share} testId="task-share">
+      {readOnly || watcherRestricted ? (
+        <DisabledTaskMenuItem
+          Item={Item}
+          reason={watcherRestricted ? FACTORY_WATCHER_SETTINGS_MESSAGE : OWNER_ONLY_REASONS.share}
+          testId="task-share"
+        >
           {share}
         </DisabledTaskMenuItem>
       ) : (

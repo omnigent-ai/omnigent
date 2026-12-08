@@ -1,5 +1,9 @@
 import { renderSidebar } from "@/test/sidebarTestHelpers";
-import { conversation as conv, conversationPage } from "@/test/sidebarMockHelpers";
+import {
+  chooseSidebarOwners,
+  conversation as conv,
+  conversationPage,
+} from "@/test/sidebarMockHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/hooks/useScopeCache", () => import("@/test/mockScopeCache"));
@@ -52,7 +56,8 @@ function switchTo(testId: "sidebar-tab-mine" | "sidebar-tab-shared") {
     ctrlKey: false,
     pointerType: "mouse",
   });
-  fireEvent.click(screen.getByTestId(`session-filter-${value}`));
+  fireEvent.keyDown(screen.getByTestId("session-display-menu"), { key: "ArrowRight" });
+  chooseSidebarOwners(value);
 }
 
 beforeEach(() => {

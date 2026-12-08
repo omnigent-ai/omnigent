@@ -830,6 +830,17 @@ message WorkingFileMetadata {
   uint64 device = 5;
 }
 
+// How a snapshot listing answers for an untracked repository under the folder.
+enum NestedRepositoryHandling {
+  // As NESTED_REPOSITORY_HANDLING_AS_GITLINK.
+  NESTED_REPOSITORY_HANDLING_UNSPECIFIED = 0;
+  // List the snapshot, with the repository as one changed entry.
+  NESTED_REPOSITORY_HANDLING_AS_GITLINK = 1;
+  // Answer MULTIPLE_REPOSITORIES, as the working-tree listing does, for a
+  // client that lists such a workspace another way.
+  NESTED_REPOSITORY_HANDLING_AS_MULTIPLE_REPOSITORIES = 2;
+}
+
 message ListWorkingCopyChangesRequest {
   Comparison comparison = 1;
 
@@ -848,6 +859,10 @@ message ListWorkingCopyChangesRequest {
   // ReadBaseFile. Without it the working tree is listed, as before. Feature
   // "comparison.working_copy_snapshot"; a host without it ignores the field.
   bool from_snapshot = 3;
+
+  // With `from_snapshot`: how to answer when the snapshot holds an untracked
+  // repository under the folder.
+  NestedRepositoryHandling nested_repositories = 4;
 }
 
 // Files sorted by path, by byte value; at most 10,000.

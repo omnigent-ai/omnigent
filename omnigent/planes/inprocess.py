@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from omnigent.db.account_authority import account_authority_scope, current_account_user
 from omnigent.db.db_models import current_workspace_id, workspace_scope
+from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.project_settings import factory_settings
 from omnigent.planes.api import (
@@ -52,6 +53,47 @@ if TYPE_CHECKING:
     from omnigent.factory.runtime import FactoryRuntime
 
 
+def _dropped_note(count: int) -> str:
+    if count == 1:
+        return "A queued Slack request wasn't sent: its Slack link was removed."
+    return f"{count} queued Slack requests weren't sent: their Slack link was removed."
+
+
+async def withdraw_link_forwards(
+    inputs: ManagedStartupInputs, session_id: str, project_id: str, binding_id: str
+) -> int | None:
+    """Drop *session_id*'s unclaimed forwards through a removed link; ``None`` when the
+    session isn't in *project_id* in the current workspace.
+
+    Only a validated forward is saved with a cap, which clients can't set, so an input
+    is dropped only when it has one and its text begins as a forward through this link.
+    """
+    from omnigent.entities import ConversationItem, MessageData
+    from omnigent.factory.session_messaging import came_through_link
+
+    conv = await asyncio.to_thread(
+        inputs.conversations.get_conversation, session_id, label_keys=()
+    )
+    if conv is None or conv.project_id != project_id:
+        return None
+
+    def forwarded(item: ConversationItem) -> bool:
+        data = item.data
+        if (
+            not isinstance(data, MessageData)
+            or data.startup_options is None
+            or data.startup_options.factory_level_cap is None
+            or not data.content
+        ):
+            return False
+        text = data.content[0].get("text")
+        return isinstance(text, str) and came_through_link(text, project_id, binding_id)
+
+    return await inputs.drop_unclaimed(
+        session_id, forwarded, note_id=f"slack_unlinked_{binding_id}", note=_dropped_note
+    )
+
+
 class InProcessTurnDelivery:
     """Resolve and deliver a turn on the session side of the interface."""
 
@@ -62,7 +104,9 @@ class InProcessTurnDelivery:
     async def deliver(self, session_id: str, request: TurnDeliveryRequest) -> bool | None:
         if self._inputs is None or request.workspace_id != current_workspace_id():
             return False
-        conv = await asyncio.to_thread(self._inputs.conversations.get_conversation, session_id)
+        conv = await asyncio.to_thread(
+            self._inputs.conversations.get_conversation, session_id, label_keys=request.label_keys
+        )
         if conv is None or conv.project_id != request.project_id:
             return False
         return await deliver_turn(
@@ -73,7 +117,17 @@ class InProcessTurnDelivery:
             user_id=request.user_id,
             stable_id=request.stable_id,
             automatic=request.automatic,
+            label_keys=request.label_keys,
+            delivery_claim=request.delivery_claim,
         )
+
+    async def withdraw_forwards(
+        self, session_id: str, workspace_id: int, project_id: str, binding_id: str
+    ) -> int:
+        if self._inputs is None or workspace_id != current_workspace_id():
+            return 0
+        dropped = await withdraw_link_forwards(self._inputs, session_id, project_id, binding_id)
+        return dropped or 0
 
 
 class InProcessSessionEvents:
@@ -154,6 +208,67 @@ class _RoleStart:
     task: asyncio.Task[RoleSessionReply] = field(init=False)
     completed_at: float | None = None
     shared: bool = False
+
+
+async def ensure_role_session_runner(
+    request: Request,
+    session: Conversation,
+    conversation_store: ConversationStore,
+    role_name: str,
+) -> None:
+    """Restore a local role runner through ordinary on-demand session recovery."""
+    from omnigent.server.routes._sessions.orchestration import _managed_host_connected_elsewhere
+    from omnigent.server.routes.sessions import (
+        _get_runner_client,
+        ensure_runner_connected,
+    )
+
+    runner_router = request.app.state.runner_router
+    runner_client = await _get_runner_client(session.id, runner_router, conversation=session)
+    if runner_client is not None:
+        return
+    if request.app.state.host_registry.get(session.host_id) is None:
+        host_store = request.app.state.host_store
+        host = (
+            await asyncio.to_thread(host_store.get_host, session.host_id)
+            if host_store is not None
+            else None
+        )
+        if host is not None and host.sandbox_provider is not None:
+            if await _managed_host_connected_elsewhere(session, host, request.app.state):
+                return
+        else:
+            if runner_router is not None and await asyncio.to_thread(
+                runner_router.host_is_on_another_replica, session.host_id
+            ):
+                return
+            raise OmnigentError(
+                f"Connect a host to start the {role_name}",
+                code=ErrorCode.FACTORY_ROLE_AGENT_REQUIRED,
+            )
+    try:
+        runner_client, session = await ensure_runner_connected(
+            session_id=session.id,
+            conv=session,
+            app_state=request.app.state,
+            conversation_store=conversation_store,
+            runner_router=runner_router,
+            raise_host_refusal=True,
+            request=request,
+        )
+    except OmnigentError as exc:
+        if exc.code == ErrorCode.WRONG_REPLICA:
+            return
+        raise
+    if runner_client is None:
+        if runner_router is not None and await asyncio.to_thread(
+            runner_router.host_is_on_another_replica, session.host_id
+        ):
+            return
+        raise OmnigentError(
+            "The role session's runner is unavailable; retry the request",
+            code=ErrorCode.RUNNER_UNAVAILABLE,
+        )
 
 
 class InProcessRoleSessions:

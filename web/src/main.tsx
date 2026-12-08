@@ -1,3 +1,4 @@
+import { ServerRestartBanner } from "@/components/ServerRestartBanner";
 import { appConfig } from "./appConfig";
 import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -165,6 +166,7 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
       <QueryClientProvider client={queryClient}>
         <ExtensionProvider>
           <ThemeProvider>
+            <ServerRestartBanner />
             <TooltipProvider>
               <ImageLightboxProvider>
                 <BrowserRouter basename={getBasePath() || undefined}>

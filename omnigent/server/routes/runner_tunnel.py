@@ -846,8 +846,12 @@ async def _sender_loop(ws: WebSocket, session: RunnerSession) -> None:
         if frame is None:
             return
         session.diagnostics.dequeued(frame)
+        data = frame.data
+        if not data:
+            # Its request closed before it was written, as an abandoned upload's does.
+            continue
         try:
-            await session.diagnostics.send(ws.send_text, frame.data, app_ping_ts=frame.app_ping_ts)
+            await session.diagnostics.send(ws.send_text, data, app_ping_ts=frame.app_ping_ts)
         except RuntimeError:
             if WebSocketState.DISCONNECTED in (ws.application_state, ws.client_state):
                 # A local close (ping timeout, retire) or the peer's close won the

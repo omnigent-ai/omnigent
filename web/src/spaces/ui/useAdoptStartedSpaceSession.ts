@@ -177,9 +177,8 @@ function adopt(spaceId: string, sessionId: string, fullScreen: boolean) {
       if (waiting !== undefined) waiting.linked = true;
       acknowledgeIfReady(sessionId);
       const key = spaceRailKey(spaceId);
-      // Started beside a full screen space: it stays full screen, the sidebar as it was.
-      if (fullScreen) requestSpaceRailTab(sessionId, key, { maximize: true, keepSidebar: true });
-      else requestSpaceRailTab(sessionId, key);
+      // Started beside a space: keep its full-screen or docked mode and leave the sidebar as it was.
+      requestSpaceRailTab(sessionId, key, { maximize: fullScreen, keepSidebar: true });
     })
     // The session still runs; the space stays on its own page until a later visit to the
     // session links it again.

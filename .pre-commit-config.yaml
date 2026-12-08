@@ -100,7 +100,8 @@ repos:
       - id: web-tsc
         name: web TypeScript type check
         language: system
-        entry: bash -c 'test -x web/node_modules/.bin/tsc && cd web && node_modules/.bin/tsc -b'
+        # The full build sits near Node's default heap; keep any NODE_OPTIONS and raise the limit.
+        entry: bash -c 'test -x web/node_modules/.bin/tsc && cd web && NODE_OPTIONS="${NODE_OPTIONS:+$NODE_OPTIONS }--max-old-space-size=8192" node_modules/.bin/tsc -b'
         files: ^(web/.*\.[cm]?[jt]sx?|web/tsconfig(?:\.[^.]+)?\.json|web/package\.json|pnpm-(?:lock|workspace)\.yaml)$
         pass_filenames: false
 

@@ -24,6 +24,7 @@ from collections.abc import (
     Callable,
     Coroutine,
     Iterable,
+    Iterator,
     Mapping,
     Sequence,
 )
@@ -228,6 +229,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _HOST_LAUNCH_RESULT_TIMEOUT_S,
     _KIMI_NATIVE_HARNESS,
     _LABEL_VALUE_MAX_LEN,
+    _LAST_CONTEXT_WINDOW_LABEL_KEY,
     _LAST_TASK_ERROR_AGENT_NAME_LABEL_KEY,
     _LAST_TASK_ERROR_AT_LABEL_KEY,
     _LAST_TASK_ERROR_CAUSE_LABEL_KEY,
@@ -255,6 +257,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _STOP_RUNNER_RESULT_TIMEOUT_S,
     _STOP_SESSION_TYPE,
     _TURN_ACTOR_LABEL,
+    _TURN_LEVEL_CAP_LABEL,
     _UI_ADDED_AGENT_TITLE_PREFIX,
     _UPLOAD_READ_CHUNK_BYTES,
     COST_CONTROL_OVERRIDE_VALUES,
@@ -885,6 +888,8 @@ def _attachment_disposition(filename: str) -> str:
 # the bytes can be cached indefinitely. ``private`` keeps the response out of
 # shared caches, since the bytes are readable only by session members.
 FILE_CONTENT_CACHE_CONTROL = "private, max-age=31536000, immutable"
+# Replacement keeps a Factory file's URL, so the browser must revalidate.
+FACTORY_FILE_CONTENT_CACHE_CONTROL = "private, no-cache"
 
 
 def _file_content_etag(file_id: str) -> str:
@@ -1860,6 +1865,8 @@ def _targeted_elicitation_event(
 def _ancestor_session_ids(
     conv_store: ConversationStore,
     session_id: str,
+    *,
+    roots: dict[str, str] | None = None,
 ) -> list[str]:
     """
     Return ancestor session ids for a session, nearest parent first.
@@ -1867,12 +1874,16 @@ def _ancestor_session_ids(
     :param conv_store: Store used to read conversation parent links.
     :param session_id: Session to walk upward from, e.g.
         ``"conv_child123"``.
+    :param roots: When given, receives the ``root_conversation_id`` of
+        each session the walk reads, keyed by the id it was read under.
     :returns: Ancestor ids in parent-to-root order. Empty when the
         session is top-level or missing.
     """
     ancestors: list[str] = []
     seen = {session_id}
     current = conv_store.get_conversation(session_id)
+    if roots is not None and current is not None:
+        roots[session_id] = current.root_conversation_id
     while current is not None and current.parent_conversation_id is not None:
         parent_id = current.parent_conversation_id
         if parent_id in seen:
@@ -1880,6 +1891,8 @@ def _ancestor_session_ids(
         ancestors.append(parent_id)
         seen.add(parent_id)
         current = conv_store.get_conversation(parent_id)
+        if roots is not None and current is not None:
+            roots[parent_id] = current.root_conversation_id
     return ancestors
 
 
@@ -1902,7 +1915,11 @@ def _publish_elicitation_request_to_ancestors(
     :param event: Event whose ``elicitation_id`` selects the child's current
         entry; mirrored as-is only when it has no id.
     """
-    ancestor_ids = _ancestor_session_ids(conv_store, session_id)
+    roots: dict[str, str] = {}
+    ancestor_ids = _ancestor_session_ids(conv_store, session_id, roots=roots)
+    # A recorded root lets snapshots of other trees skip a pending session unread.
+    if session_id in roots:
+        pending_elicitations.record_root(session_id, roots[session_id])
     if not ancestor_ids:
         return
     elicitation_id = event.get("elicitation_id")
@@ -1917,6 +1934,8 @@ def _publish_elicitation_request_to_ancestors(
         mirrored = _targeted_elicitation_event(event, target_session_id=session_id)
         for ancestor_id in ancestor_ids:
             session_stream.publish(ancestor_id, mirrored)
+            if ancestor_id in roots:
+                pending_elicitations.record_root(ancestor_id, roots[ancestor_id])
 
 
 def _publish_elicitation_resolved_to_ancestors(
@@ -1965,7 +1984,8 @@ def _pending_elicitation_snapshot_for_session(
 
     Descendants are found by walking up from the sessions that have a
     prompt, so the database work follows their depth rather than the
-    size of the snapshotted session's tree.
+    size of the snapshotted session's tree. Pending sessions recorded
+    under another root are skipped without a read.
 
     :param conv_store: Store used to read the pending sessions' ancestors.
     :param conv: Session conversation being snapshotted.
@@ -1977,6 +1997,14 @@ def _pending_elicitation_snapshot_for_session(
         session_id
         for session_id in pending_elicitations.pending_session_ids()
         if session_id != conv.id
+    ]
+    # A session's root never changes, so one recorded under another root would
+    # fail the walk's root check below; skip it before the walk reads it.
+    roots = pending_elicitations.roots_for(other_pending)
+    other_pending = [
+        session_id
+        for session_id in other_pending
+        if session_id not in roots or roots[session_id] == conv.root_conversation_id
     ]
     if not other_pending:
         return events
@@ -6818,6 +6846,37 @@ _relaunch_last_attempt: WorkspaceScopedCache[str, _HostLaunchAttempt] = Workspac
 _RELAUNCH_MEMO_MAX = 512
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects
 _detached_supersede_stops: set[asyncio.Task[None]] = set()
+# Managed launches parked on a session's runner, woken when a relaunch rebinds it.
+_runner_rebind_waiters: WorkspaceScopedCache[str, set[asyncio.Event]] = WorkspaceScopedCache()
+
+
+def _notify_runner_rebound(session_id: str) -> None:
+    """Wake the managed launches waiting on the runner *session_id* was bound to.
+
+    :param session_id: Session whose runner binding a relaunch just replaced.
+    """
+    for rebound in _runner_rebind_waiters.get(session_id) or ():
+        rebound.set()
+
+
+@contextlib.contextmanager
+def _runner_rebind_signal(session_id: str) -> Iterator[asyncio.Event]:
+    """Yield an event set whenever a relaunch on this replica rebinds *session_id*.
+
+    :param session_id: Session whose runner binding to watch.
+    """
+    rebound = asyncio.Event()
+    waiters = _runner_rebind_waiters.get(session_id)
+    if waiters is None:
+        waiters = set()
+        _runner_rebind_waiters[session_id] = waiters
+    waiters.add(rebound)
+    try:
+        yield rebound
+    finally:
+        waiters.discard(rebound)
+        if not waiters and _runner_rebind_waiters.get(session_id) is waiters:
+            _runner_rebind_waiters.pop(session_id, None)
 
 
 # Ancestor rows read per ownership check; deeper chains leave the runner up.
@@ -7162,6 +7221,7 @@ async def _launch_runner_on_host_locked(
             error_code="session_binding_changed",
             error="the session's host or runner changed before the runner could start",
         )
+    _notify_runner_rebound(conv.id)
     if recovery:
         rebound_recovery = replace(recovery, runner_id=new_runner_id)
         if not await asyncio.to_thread(
@@ -7709,7 +7769,8 @@ async def _wait_for_managed_runner_tunnel(
     :param settle_failure: Publish and settle a timeout immediately. Callers
         with rollback work can defer settlement until cleanup finishes.
     :param conversation_store: Store to re-read the session's runner binding
-        from after a timeout, or ``None`` to wait only for *runner_id*.
+        from at startup, on a rebind, or after a timeout. Pass ``None`` to wait
+        only for *runner_id*.
     :param host_id: Host the runner was launched on. A binding to any other
         host is not followed.
     :param acknowledged: Whether the host confirmed it spawned *runner_id*. A
@@ -7725,42 +7786,74 @@ async def _wait_for_managed_runner_tunnel(
         connect_timeout_s *= _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR
     follow_deadline = time.monotonic() + _facade._MANAGED_RUNNER_REPLACEMENT_WAIT_S
     awaited_runner_ids: set[str] = set()
-    while True:
-        runner = await tunnel_registry.wait_for_runner(runner_id, timeout_s=connect_timeout_s)
-        if runner is not None:
-            return True
-        awaited_runner_ids.add(runner_id)
+
+    async def replacement_runner_id() -> str | None:
+        """The runner the session is now bound to on this host, if the wait may move to it."""
         if conversation_store is None or host_id is None or time.monotonic() >= follow_deadline:
-            break
+            return None
         try:
             bound = await asyncio.to_thread(
                 conversation_store.get_profile_host_binding, session_id
             )
         except ConversationNotFoundError:
-            break
-        remaining_s = follow_deadline - time.monotonic()
+            return None
         if (
-            remaining_s <= 0
+            time.monotonic() >= follow_deadline
             or bound.host_id != host_id
             or bound.runner_id is None
             or bound.runner_id in awaited_runner_ids
             or is_move_claim(bound.runner_id)
         ):
-            break
-        _logger.info(
-            "Managed runner %s was replaced by %s for session %s; waiting for the replacement",
-            runner_id,
-            bound.runner_id,
-            session_id,
-            extra={"session_id": session_id},
-        )
-        runner_id = bound.runner_id
-        # The message that relaunched it waits this long for a confirmed spawn.
-        connect_timeout_s = min(
-            _facade._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S
-            * _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
-            remaining_s,
-        )
+            return None
+        return bound.runner_id
+
+    with _runner_rebind_signal(session_id) as rebound:
+        awaited_runner_ids.add(runner_id)
+        replacement = await replacement_runner_id()
+        while True:
+            if replacement is not None:
+                _logger.info(
+                    "Managed runner %s was replaced by %s for session %s; "
+                    "waiting for the replacement",
+                    runner_id,
+                    replacement,
+                    session_id,
+                    extra={"session_id": session_id},
+                )
+                runner_id = replacement
+                connect_timeout_s = min(
+                    _facade._HOST_RELAUNCH_RUNNER_CONNECT_TIMEOUT_S
+                    * _ACKNOWLEDGED_RELAUNCH_CONNECT_FACTOR,
+                    follow_deadline - time.monotonic(),
+                )
+            awaited_runner_ids.add(runner_id)
+            replacement = None
+            connect = asyncio.ensure_future(
+                tunnel_registry.wait_for_runner(runner_id, timeout_s=connect_timeout_s)
+            )
+            try:
+                # A relaunch replaces the binding long before the replaced
+                # runner's wait would time out, so follow it as soon as it lands.
+                while replacement is None:
+                    rebind = asyncio.ensure_future(rebound.wait())
+                    try:
+                        await asyncio.wait({connect, rebind}, return_when=asyncio.FIRST_COMPLETED)
+                    finally:
+                        rebind.cancel()
+                    if connect.done():
+                        break
+                    rebound.clear()
+                    replacement = await replacement_runner_id()
+            finally:
+                if not connect.done():
+                    connect.cancel()
+                    await asyncio.gather(connect, return_exceptions=True)
+            if not connect.cancelled() and connect.result() is not None:
+                return True
+            if replacement is None:
+                replacement = await replacement_runner_id()
+            if replacement is None:
+                break
     _logger.error(
         "Managed runner connection timed out",
         extra=debug_event(
@@ -8769,6 +8862,13 @@ def _build_new_item(
         payload schema for ``body.type``.
     """
     item_data = {"type": body.type, **body.data}
+    if isinstance(item_data.get("startup_options"), dict):
+        item_data["startup_options"] = {
+            key: value
+            for key, value in item_data["startup_options"].items()
+            if key != "factory_level_cap"
+        }
+
     if body.type == "terminal_command":
         # Direct events do not drain a web submission, regardless of producer claims.
         item_data["submission"] = {} if item_data.get("kind") == "input" else None
@@ -11510,6 +11610,33 @@ def _spec_harness(spec: AgentSpec) -> str:
     return canonicalize_harness(harness) or harness
 
 
+def _session_model_and_context_window(
+    conv: Conversation, spec: AgentSpec | None
+) -> tuple[str | None, int | None]:
+    from omnigent.llms.context_window import resolve_effective_context_window
+    from omnigent.onboarding.provider_config import harness_owns_its_credential
+
+    owns_model = spec is not None and harness_owns_its_credential(
+        conv.harness_override or _spec_harness(spec)
+    )
+    model = spec.executor.model if spec is not None and not owns_model else None
+    raw_window = conv.labels.get(_LAST_CONTEXT_WINDOW_LABEL_KEY)
+    if isinstance(raw_window, str) and raw_window.isdigit() and (observed := int(raw_window)) > 0:
+        return model, observed
+    if spec is None:
+        return model, None
+    try:
+        window = resolve_effective_context_window(
+            None if owns_model else spec.executor.context_window,
+            model,
+            model_override=conv.model_override,
+        )
+    except Exception:  # noqa: BLE001
+        _logger.debug("Could not resolve a context window for %s", conv.id, exc_info=True)
+        window = None
+    return model, window
+
+
 def _spec_config_flag_explicitly_disabled(spec: AgentSpec, key: str) -> bool:
     """
     Return whether an ``executor.config`` flag is explicitly set false.
@@ -11926,6 +12053,12 @@ def _reject_server_reserved_label_seed(
     """
     if not labels:
         return
+    from omnigent.stores.conversation_store import STUCK_LABEL_KEY, STUCK_NOTIFIED_LABEL_KEY
+
+    if STUCK_LABEL_KEY in labels or STUCK_NOTIFIED_LABEL_KEY in labels:
+        raise OmnigentError(
+            "Tool monitoring labels are server-owned", code=ErrorCode.INVALID_INPUT
+        )
     from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL
 
     if MANAGER_TARGET_LABEL in labels:
@@ -12030,11 +12163,14 @@ def _reject_server_reserved_label_seed(
             f"label {WORKTREE_ROOT_LABEL_KEY!r} is server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
+    from omnigent.session_level_cap import reject_level_cap_labels
+
     if _TURN_ACTOR_LABEL in labels:
         raise OmnigentError(
             f"label {_TURN_ACTOR_LABEL!r} is server-internal and cannot be set by clients",
             code=ErrorCode.INVALID_INPUT,
         )
+    reject_level_cap_labels(labels)
     # The browser-tool mode is fixed at creation: from the app's header, or the
     # label a continuation copies from its source.
     from omnigent.tools.browser_agent_tools import BROWSER_AGENT_TOOLS_CREATION_LABEL_KEYS
@@ -13640,6 +13776,7 @@ async def _load_model_options_from_host(
 
 
 __all__ = [
+    "FACTORY_FILE_CONTENT_CACHE_CONTROL",
     "FILE_CONTENT_CACHE_CONTROL",
     "SessionLiveness",
     "_HostLaunchAttempt",

@@ -296,6 +296,9 @@ def test_crossing_into_the_narrow_layout_and_back_keeps_the_readers_place(
         "0 / 8 viewed", timeout=30_000
     )
     target = _wheel_down_to(page, review, "value_5_10 = 1")
+    # Keep the line visible when the drawer's header reduces the review's height.
+    target.evaluate("element => element.scrollIntoView({block: 'center', behavior: 'instant'})")
+    _wait_until_still(target)
     scroller = review.locator(".diff-review-scroll")
     scrolled = scroller.evaluate("(element) => element.scrollTop")
     assert scrolled > 1_000, scrolled

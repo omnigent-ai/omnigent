@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import uuid
 from typing import Any, cast
 
 import httpx
@@ -597,7 +598,13 @@ async def test_an_answer_after_the_call_returned_reaches_the_session_as_a_messag
     assert messages == [
         {
             "type": "message",
-            "data": {"role": "user", "content": [{"type": "input_text", "text": notice}]},
+            "data": {
+                "role": "user",
+                "content": [{"type": "input_text", "text": notice}],
+                "stable_id": uuid.uuid5(
+                    uuid.NAMESPACE_URL, f"workflow-answer:{SESSION}:{elicitation_id}"
+                ).hex,
+            },
         }
     ]
     # A late dismissal doesn't interrupt what the agent is doing by then.
@@ -714,7 +721,13 @@ async def test_a_late_answer_outlasts_a_failed_delivery(
             await journal_tools.cancel_session_questions(SESSION)
     expected = {
         "type": "message",
-        "data": {"role": "user", "content": [{"type": "input_text", "text": _ANSWERED_NOTICE}]},
+        "data": {
+            "role": "user",
+            "content": [{"type": "input_text", "text": _ANSWERED_NOTICE}],
+            "stable_id": uuid.uuid5(
+                uuid.NAMESPACE_URL, f"workflow-answer:{SESSION}:{elicitation_id}"
+            ).hex,
+        },
     }
     assert messages == ([expected] if then == "server_back" else [])
     assert not journal_tools.answer_arrives_as_message(elicitation_id)

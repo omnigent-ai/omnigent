@@ -42,6 +42,7 @@ class McpPolicyContext:
     policy_actor: dict[str, str] | None
     #: Return this refusal without running the tool or its policies.
     tool_error: str | None = None
+    forwarded_cap: bool = False
 
 
 class McpPolicyAdapter:
@@ -168,12 +169,27 @@ class McpPolicyAdapter:
             raise HTTPException(403, "Factory tools require the session's runner")
         actor = mcp_policy_actor(request, conv, caller)
         tool_error = await factory.preflight_tool_request(request, conv, actor)
+        forwarded_cap = False
         if tool_error is None:
             owner = await asyncio.to_thread(
                 session_owner_id, self.conversation_store, self.permission_store, conv
             )
             if not await asyncio.to_thread(factory.session_active, conv, owner):
                 raise HTTPException(403, "Factory isn't on for this session")
+            from omnigent.errors import OmnigentError
+            from omnigent.factory.notifications import LEVEL_CAP_ACTOR_KEY
+            from omnigent.server.factory_turn_cap import effective_level_cap, enabled
+            from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+
+            if enabled(request.app, owner):
+                try:
+                    cap = effective_level_cap(conv.labels, forwarded=True, actor=actor)
+                    if cap is not None:
+                        actor = {**(actor or {}), LEVEL_CAP_ACTOR_KEY: str(cap)}
+                    forwarded_cap = bool(conv.labels.get(FORWARDED_INPUT_CAP_LABEL))
+                except OmnigentError as exc:
+                    tool_error = exc.message
+
         return McpPolicyContext(
             conv,
             MCPServerConfig(name=FACTORY_MCP_SERVICE, transport="registry"),
@@ -181,6 +197,7 @@ class McpPolicyAdapter:
             registry_user(_build_actor(caller)),
             actor,
             tool_error,
+            forwarded_cap,
         )
 
     async def list_tools(
@@ -216,13 +233,20 @@ class McpPolicyAdapter:
 
         async def execute(arguments: dict[str, Any]) -> dict[str, Any]:
             if context.service is None:
-                return await request.app.state.factory.call_tool(
+                result = await request.app.state.factory.call_tool(
                     context.conversation,
                     params["name"],
                     arguments,
                     context.policy_actor,
                     request=request,
                 )
+                if context.forwarded_cap and result.get("isError"):
+                    from omnigent.server.factory_turn_cap import REMEDY
+
+                    output = result.get("result", {}).get("output")
+                    if isinstance(output, str):
+                        result["result"]["output"] = f"{output}. {REMEDY}"
+                return result
             return await execute_registry_tool(
                 request,
                 context.conversation,

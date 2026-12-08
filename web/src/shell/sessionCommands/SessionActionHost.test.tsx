@@ -1,9 +1,11 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
+import { toast } from "sonner";
 import { afterEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import type * as ConversationsModule from "@/hooks/useConversations";
+import type * as ClipboardModule from "@/lib/clipboard";
 import type { Conversation } from "@/hooks/useConversations";
 import type * as SessionModule from "@/hooks/useSession";
 import type * as UnseenModule from "@/hooks/useUnseenConversations";
@@ -71,6 +73,11 @@ vi.mock("@/lib/permissionsApi", async (importOriginal) => ({
   revokePermission: server.revokePermission,
 }));
 const ui = vi.hoisted(() => ({ toast: vi.fn(), viewing: null as string | null }));
+const clipboard = vi.hoisted(() => ({ copyText: vi.fn((_text: string) => Promise.resolve()) }));
+vi.mock("@/lib/clipboard", async (importOriginal) => ({
+  ...(await importOriginal<typeof ClipboardModule>()),
+  copyText: clipboard.copyText,
+}));
 vi.mock("@/components/ui/toast", () => ({ showToast: ui.toast }));
 vi.mock("@/hooks/useSession", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionModule>()),
@@ -195,6 +202,14 @@ describe("SessionActionHost", () => {
     renderHost();
     act(() => requestSessionAction(SESSION, "open-in-new-window"));
     expect(open).toHaveBeenCalledWith("c1");
+  });
+
+  it("copies the session's absolute link, as its row does", async () => {
+    const success = vi.spyOn(toast, "success");
+    renderHost();
+    act(() => requestSessionAction(SESSION, "copy-link"));
+    expect(clipboard.copyText).toHaveBeenCalledWith(`${window.location.origin}/c/c1`);
+    await waitFor(() => expect(success).toHaveBeenCalledWith("Link copied"));
   });
 
   it("asks nothing of the server for a session still being created", () => {

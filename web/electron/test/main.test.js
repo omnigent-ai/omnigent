@@ -4345,7 +4345,7 @@ describe("floating panel wiring", () => {
   it("Find does nothing while a panel has focus, instead of searching the window behind", async (t) => {
     const h = loadNavigationHarness({ platform: "darwin" });
     t.after(h.cleanup);
-    // No composer has claimed the key in either window.
+    // No find in either page has claimed the key.
     const notClaimed = { executeJavaScript: async () => false };
     h.webContents.executeJavaScript = notClaimed.executeJavaScript;
     const panel = {

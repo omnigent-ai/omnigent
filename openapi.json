@@ -2154,6 +2154,201 @@
         "title": "CompletedEvent",
         "type": "object"
       },
+      "ContextBreakdownAttachment": {
+        "description": "One attachment still in a session's live conversation history.",
+        "properties": {
+          "bytes": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Stored or inline-decoded size in bytes; `None` when unknown (the file is gone or the block is a remote URL).",
+            "title": "Bytes"
+          },
+          "content_type": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Stored MIME type, e.g. `\"image/png\"`.",
+            "title": "Content Type"
+          },
+          "delivery": {
+            "description": "`\"inline\"` (sent to the model), `\"workspace\"` (saved to disk, as a native harness does with each attachment it can decode; only its path reaches the model) or `\"missing\"` (not delivered: the file record is gone, or a native harness could not write the block to disk).",
+            "enum": [
+              "inline",
+              "workspace",
+              "missing"
+            ],
+            "title": "Delivery",
+            "type": "string"
+          },
+          "estimated_tokens": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Estimated prompt tokens for an inline attachment; `None` when its type has no reliable estimate (e.g. a PDF) or it is not inline.",
+            "title": "Estimated Tokens"
+          },
+          "file_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Uploaded file id, e.g. `\"file_abc123\"`; `None` for bytes sent inline in the message.",
+            "title": "File Id"
+          },
+          "filename": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Display name, e.g. `\"report.pdf\"`; `None` when unknown.",
+            "title": "Filename"
+          }
+        },
+        "required": [
+          "delivery"
+        ],
+        "title": "ContextBreakdownAttachment",
+        "type": "object"
+      },
+      "ContextBreakdownCategory": {
+        "description": "One row of a context breakdown.",
+        "properties": {
+          "count": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Items the row covers, e.g. `2` attachments; `None` when a count does not apply.",
+            "title": "Count"
+          },
+          "detail": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "A short explanation to show under the row, e.g. `\"12 messages and tool calls\"`.",
+            "title": "Detail"
+          },
+          "kind": {
+            "description": "What the row covers: `\"system_prompt\"` (instructions Omnigent composes), `\"skills\"` (the skill listing inside them), `\"tools\"` (tool schemas), `\"attachments\"` (inline attachments), `\"history\"` (earlier messages and tool calls/results), `\"message\"` (the current message, itemized only by a runner), `\"other\"` (the measured total minus the itemized rows) or `\"free\"` (the window minus the measured total).",
+            "enum": [
+              "system_prompt",
+              "skills",
+              "tools",
+              "attachments",
+              "history",
+              "message",
+              "other",
+              "free"
+            ],
+            "title": "Kind",
+            "type": "string"
+          },
+          "origin": {
+            "default": "server",
+            "description": "Who produced the row: the `\"server\"` from stored content, or the `\"runner\"` from the request it sent.",
+            "enum": [
+              "runner",
+              "server"
+            ],
+            "title": "Origin",
+            "type": "string"
+          },
+          "source": {
+            "description": "`\"measured\"` (from the provider's report), `\"estimated\"` (from content size, or derived from an estimate) or `\"unknown\"` (no figure).",
+            "enum": [
+              "measured",
+              "estimated",
+              "unknown"
+            ],
+            "title": "Source",
+            "type": "string"
+          },
+          "tokens": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The row's size in tokens; `None` when it has no figure.",
+            "title": "Tokens"
+          }
+        },
+        "required": [
+          "kind",
+          "source"
+        ],
+        "title": "ContextBreakdownCategory",
+        "type": "object"
+      },
+      "ContextBreakdownMeasured": {
+        "description": "The provider-reported usage a breakdown is relative to.",
+        "properties": {
+          "context_window": {
+            "anyOf": [
+              {
+                "format": "int64",
+                "type": "integer"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The model's window in tokens, e.g. `200000`; `None` when it is not known.",
+            "title": "Context Window"
+          },
+          "total_tokens": {
+            "description": "Tokens the last turn's request used, e.g. `48200`.",
+            "format": "int64",
+            "title": "Total Tokens",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "total_tokens"
+        ],
+        "title": "ContextBreakdownMeasured",
+        "type": "object"
+      },
       "ConversationDeleted": {
         "description": "Confirmation payload returned after deleting a conversation.",
         "properties": {
@@ -2458,6 +2653,12 @@
             "description": "Optional default session settings (opaque JSON object). Omitted / empty stores no defaults.",
             "title": "Config",
             "type": "object"
+          },
+          "factory_enabled": {
+            "default": false,
+            "description": "Whether the caller intends to turn on Factory after creation. This lets the server validate connected-host runtime defaults before the project row is written; Factory opt-in remains a separate route.",
+            "title": "Factory Enabled",
+            "type": "boolean"
           },
           "name": {
             "description": "Human-readable project name. Trimmed; must be non-empty and at most 100 characters; unique among the caller's projects.",
@@ -2856,6 +3057,73 @@
           "day"
         ],
         "title": "DailyCost",
+        "type": "object"
+      },
+      "DiskStatus": {
+        "properties": {
+          "checked_at": {
+            "format": "double",
+            "title": "Checked At",
+            "type": "number"
+          },
+          "level": {
+            "enum": [
+              "normal",
+              "low",
+              "critical"
+            ],
+            "title": "Level",
+            "type": "string"
+          },
+          "volumes": {
+            "items": {
+              "$ref": "#/components/schemas/DiskVolumeStatus"
+            },
+            "title": "Volumes",
+            "type": "array"
+          }
+        },
+        "required": [
+          "level",
+          "checked_at",
+          "volumes"
+        ],
+        "title": "DiskStatus",
+        "type": "object"
+      },
+      "DiskVolumeStatus": {
+        "properties": {
+          "free_bytes": {
+            "format": "int64",
+            "title": "Free Bytes",
+            "type": "integer"
+          },
+          "level": {
+            "enum": [
+              "normal",
+              "low",
+              "critical"
+            ],
+            "title": "Level",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "total_bytes": {
+            "format": "int64",
+            "title": "Total Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "free_bytes",
+          "total_bytes",
+          "level"
+        ],
+        "title": "DiskVolumeStatus",
         "type": "object"
       },
       "ElicitationRequestEvent": {
@@ -4135,6 +4403,19 @@
       "HeartbeatEvent": {
         "description": "Keepalive event emitted on a fixed cadence during streaming.\n\nLets consumers detect stalled producers via missed-interval\ntiming. Cadence is set by `_HEARTBEAT_INTERVAL_S` in\n`omnigent/runtime/workflow.py` (15 seconds at the time of\nwriting). Wire shape matches the existing emit at\n`omnigent/runtime/workflow.py:4636-4639`.\n\nPer `designs/SERVER_HARNESS_CONTRACT.md` \u00a7Heartbeats, the\nevent MAY carry timing metadata so consumers can do richer\ndead-detection than \"did anything arrive\":\n\n- `server_time` is the producer's wall-clock at emission,\n  letting consumers detect clock drift between producer and\n  consumer.\n- `last_event_seq` is the `sequence_number` of the most\n  recent NON-heartbeat event (or `None` when this is the\n  first heartbeat before any user-visible event), letting\n  consumers detect dropped events on reconnect.\n\nBoth fields are optional on the wire (`None` round-trips as\nomitted) so older AP\u2192harness pairs that pre-date the field\naddition still parse cleanly.",
         "properties": {
+          "input_held": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "`True` when the turn held its input before handing it to the agent since the previous heartbeat (e.g. while Codex is still starting), so the server keeps waiting for the input's transcript receipt. `None` otherwise.",
+            "title": "Input Held"
+          },
           "last_event_seq": {
             "anyOf": [
               {
@@ -4186,6 +4467,37 @@
           "type"
         ],
         "title": "HeartbeatEvent",
+        "type": "object"
+      },
+      "HostDiskStatusResponse": {
+        "additionalProperties": true,
+        "description": "Host details with an optional, advisory disk report.",
+        "properties": {
+          "disk_status": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/DiskStatus"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          }
+        },
+        "title": "HostDiskStatusResponse",
+        "type": "object"
+      },
+      "HostListDiskStatusResponse": {
+        "properties": {
+          "hosts": {
+            "items": {
+              "$ref": "#/components/schemas/HostDiskStatusResponse"
+            },
+            "title": "Hosts",
+            "type": "array"
+          }
+        },
+        "title": "HostListDiskStatusResponse",
         "type": "object"
       },
       "HostModelOptionsResponse": {
@@ -8318,6 +8630,11 @@
           "branding": {
             "$ref": "#/components/schemas/BrandingInfo"
           },
+          "chrome_browser_profile_setup": {
+            "default": false,
+            "title": "Chrome Browser Profile Setup",
+            "type": "boolean"
+          },
           "codex_nonblocking_decline": {
             "default": false,
             "title": "Codex Nonblocking Decline",
@@ -8351,6 +8668,11 @@
           "factory_available": {
             "default": false,
             "title": "Factory Available",
+            "type": "boolean"
+          },
+          "factory_project_runtime_validation": {
+            "default": true,
+            "title": "Factory Project Runtime Validation",
             "type": "boolean"
           },
           "factory_ticket_cleanup": {
@@ -9564,6 +9886,61 @@
           "type"
         ],
         "title": "SessionContentBlock",
+        "type": "object"
+      },
+      "SessionContextBreakdown": {
+        "description": "Response for `GET /v1/sessions/{session_id}/context-breakdown`.\n\nOne resolved view: the server picks each row's figure and computes the\nremainder, so clients only render `categories` in order. Content a\nharness adds itself (its own system prompt, tool schemas, project\ninstructions) is only visible as part of the `\"other\"` row.",
+        "properties": {
+          "attachments": {
+            "description": "Attachments in the live history, oldest first.",
+            "items": {
+              "$ref": "#/components/schemas/ContextBreakdownAttachment"
+            },
+            "title": "Attachments",
+            "type": "array"
+          },
+          "bytes_per_token": {
+            "description": "Ratio behind the text estimates, e.g. `4`.",
+            "format": "int64",
+            "title": "Bytes Per Token",
+            "type": "integer"
+          },
+          "categories": {
+            "description": "The rows, in display order.",
+            "items": {
+              "$ref": "#/components/schemas/ContextBreakdownCategory"
+            },
+            "title": "Categories",
+            "type": "array"
+          },
+          "estimates_exceed_measured": {
+            "default": false,
+            "description": "The itemized estimates add up to more than the measured total, so they run high and `\"other\"` is `0`.",
+            "title": "Estimates Exceed Measured",
+            "type": "boolean"
+          },
+          "measured": {
+            "anyOf": [
+              {
+                "$ref": "#/components/schemas/ContextBreakdownMeasured"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "The provider-reported usage read with this breakdown; `None` when the harness has reported none, in which case there is no `\"other\"` or `\"free\"` row."
+          },
+          "session_id": {
+            "description": "The session, e.g. `\"conv_abc123\"`.",
+            "title": "Session Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "session_id",
+          "bytes_per_token"
+        ],
+        "title": "SessionContextBreakdown",
         "type": "object"
       },
       "SessionCreateMetadata": {
@@ -18909,6 +19286,7 @@
             "content": {
               "application/json": {
                 "schema": {
+                  "$ref": "#/components/schemas/HostListDiskStatusResponse",
                   "additionalProperties": {
                     "items": {
                       "additionalProperties": true,
@@ -18967,6 +19345,7 @@
             "content": {
               "application/json": {
                 "schema": {
+                  "$ref": "#/components/schemas/HostDiskStatusResponse",
                   "additionalProperties": true,
                   "title": "Response Get Host V1 Hosts  Host Id  Get",
                   "type": "object"
@@ -25063,6 +25442,50 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/context-breakdown": {
+      "get": {
+        "description": "Resolve what fills the session's context window into display rows.\n\nReturns the provider-reported total with the rows it splits into: the\nagent's system prompt, declared tool sources, attachments and\nconversation history as size-based estimates, then the remainder and\nthe free space.\n\n**Returns:** The resolved `SessionContextBreakdown`.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if the session does not exist or the caller cannot read it.",
+        "operationId": "get_session_context_breakdown_v1_sessions__session_id__context_breakdown_get",
+        "parameters": [
+          {
+            "description": "Session identifier, e.g. `\"conv_abc123\"`.",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SessionContextBreakdown"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Session Context Breakdown",
+        "tags": [
+          "sessions"
+        ]
+      }
+    },
     "/v1/sessions/{session_id}/items": {
       "get": {
         "description": "List items in a session with cursor-based pagination.\n\nDelegates to the conversation items store \u2014 session_id is\nthe conversation_id. Same pagination contract as\n`GET /v1/conversations/{id}/items`.\n\n**Returns:** A page of flattened conversation items, documented as `SessionItemList`.\n\n**Raises**\n\n- `OmnigentError` \u2014 404 if no session exists.",
@@ -29103,6 +29526,58 @@
         ]
       }
     },
+    "/v1/sessions/{session_id}/resources/terminals/{terminal_id}/files": {
+      "post": {
+        "description": "Send one file to the host of a session's terminal; answer where it was staged.\n\nOwner only, and never typed: the page types the path into the terminal its\nown drop or paste is bound to. Every header check runs before the body is\nread, and the bytes are held in memory only while they go to the session's\nown runner, which looks the terminal up under this session again.\n\n**Returns:** `{\"path\"}`, the staged file's absolute path on the host.",
+        "operationId": "stage_session_terminal_file_v1_sessions__session_id__resources_terminals__terminal_id__files_post",
+        "parameters": [
+          {
+            "description": "Session/conversation identifier.",
+            "in": "path",
+            "name": "session_id",
+            "required": true,
+            "schema": {
+              "title": "Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "description": "Terminal resource id, e.g. `\"terminal_bash_s1\"`.",
+            "in": "path",
+            "name": "terminal_id",
+            "required": true,
+            "schema": {
+              "title": "Terminal Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Stage Session Terminal File",
+        "tags": [
+          "session_resources"
+        ]
+      }
+    },
     "/v1/sessions/{session_id}/resources/terminals/{terminal_id}/shell": {
       "get": {
         "description": "Whether a terminal runs anything besides its login shell, so closing it can skip asking.\n\nOnly a caller who may close the terminal may ask: edit access, as deleting it needs.\nEvery miss answers one fixed 404, and runner failures become fixed messages: the\nrunner's text never reaches the caller, and its answer is rebuilt field by field. A\nrunner tunnel on another replica keeps its routing error, so the client can resend.\n\n**Returns:** `{\"state\", \"foreground\", \"background_jobs\"}`.",
@@ -31724,7 +32199,7 @@
         ]
       },
       "put": {
-        "description": "Share a space with a user or group at Can view, Can edit or Can manage.\n\nReplaces an existing grant, or keeps a higher one with `ensure_minimum`.\nAuto-creates the grantee user if they don't exist yet.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent, the sharing policy, a server that cannot share spaces or a caller who cannot manage it; 400 for an empty or over-long ID, the owner, `__public__` or the local user.",
+        "description": "Share a space with a user or group at Can view, Can edit or Can manage.\n\nReplaces an existing grant, or keeps a higher one with `ensure_minimum`.\nAuto-creates the grantee user if they don't exist yet.\n\n**Raises**\n\n- `OmnigentError` \u2014 403 for an agent, the sharing policy, a server that cannot share spaces (including while the `space_sharing` feature is off) or a caller who cannot manage it; 400 for an empty or over-long ID, the owner, `__public__` or the local user.",
         "operationId": "grant_space_permission_v1_spaces__space_id__permissions_put",
         "parameters": [
           {

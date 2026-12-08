@@ -15,6 +15,7 @@ import os
 import shutil
 import subprocess
 import threading
+import time
 from collections.abc import Sequence
 from pathlib import Path
 
@@ -31,6 +32,7 @@ from omnigent.runner.github_resource import (
     github_pr_diff,
 )
 from omnigent.runner.session_prs import PullRequestRef
+from tests._helpers.polling import poll_until
 from tests.budgets import budget
 
 
@@ -1681,22 +1683,512 @@ def test_list_accounts_parses_hosts_json(monkeypatch: pytest.MonkeyPatch) -> Non
     assert accounts[0]["active"] is True
 
 
-def test_list_accounts_falls_back_on_old_gh(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_list_accounts_falls_back_on_old_gh(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
     """An old gh without ``--json hosts`` → plain ``gh auth status`` decides the bool."""
+    plain_status: list[tuple[int | None, str, str]] = [(0, "", "")]
 
     def fake_gh(
         argv: Sequence[str], *, cwd: str, token: str | None = None
-    ) -> tuple[int, str, str]:
+    ) -> tuple[int | None, str, str]:
         if "--json" in argv:
             return (1, "", "unknown flag: --json")
         if tuple(argv[:2]) == ("auth", "status"):
-            return (0, "", "")
+            return plain_status[0]
         return (1, "", "")
 
     monkeypatch.setattr(github_resource, "_gh", fake_gh)
     authed, accounts = github_resource._list_accounts("/root")
     assert authed is True
     assert accounts == []
+
+    # A plain check that times out is a check with no answer, like a listing's.
+    plain_status[0] = (None, "", "")
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    with github_resource.accounts_check_scope() as check:
+        assert github_resource._list_accounts("/root") == (True, [])
+    assert check.unanswered is True
+
+    # A plain check that answers signed out holds, and a later one with no answer keeps it.
+    plain_status[0] = (1, "", "You are not logged into any GitHub hosts.")
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    assert github_resource._list_accounts("/root") == (False, [])
+    plain_status[0] = (None, "", "")
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    assert github_resource._list_accounts("/root") == (False, [])
+
+    # A sign-in gh reports, whatever its host and login are called, is a sign-in.
+    plain_status[0] = (
+        0,
+        "",
+        "timeout.example.com\n  ✓ Logged in to timeout.example.com as rate-limit-bot (keyring)\n",
+    )
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    with github_resource.accounts_check_scope() as check:
+        assert github_resource._list_accounts("/root") == (True, [])
+    assert check.unanswered is False
+
+
+class _ScriptedAuthGh:
+    """A ``gh`` whose account checks answer in turn, then keep answering the last."""
+
+    def __init__(self, *listings: tuple[int | None, str, str]) -> None:
+        self.listings = list(listings)
+        self.calls: list[list[str]] = []
+
+    def __call__(
+        self, argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        del cwd, token
+        self.calls.append(list(argv))
+        if list(argv[:2]) != ["auth", "status"]:
+            return (1, "", "")
+        if "--json" not in argv:
+            return (1, "", "")
+        return self.listings.pop(0) if len(self.listings) > 1 else self.listings[0]
+
+    def account_checks(self) -> int:
+        return sum(1 for call in self.calls if call[:2] == ["auth", "status"])
+
+
+def _listing(*logins: str, host: str = "github.com") -> tuple[int, str, str]:
+    entries = [
+        {"login": login, "active": i == 0, "state": "success", "host": host}
+        for i, login in enumerate(logins)
+    ]
+    return 0, json.dumps({"hosts": {host: entries}} if entries else {"hosts": {}}), ""
+
+
+# A rate-limited or timed-out gh: a failed exit with no answer on stdout.
+_NO_ANSWER = (75, "", "[command_timer] Rate limit reached for gh auth; retry in 1sec.")
+
+
+@pytest.fixture
+def accounts_clock(monkeypatch: pytest.MonkeyPatch) -> list[float]:
+    now = [1000.0]
+    monkeypatch.setattr(github_resource, "_accounts_clock", lambda: now[0])
+    return now
+
+
+def test_every_read_within_a_listings_freshness_shares_it(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _listing("octo", "hubot"))
+    monkeypatch.setattr(github_resource, "_gh", gh)
+
+    for _ in range(14):
+        assert github_resource._list_accounts("/root")[1][0]["login"] == "octo"
+    assert gh.account_checks() == 1
+
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    assert [a["login"] for a in github_resource._list_accounts("/root")[1]] == ["octo", "hubot"]
+    assert gh.account_checks() == 2
+
+
+def test_a_check_with_no_answer_keeps_the_last_listing_until_it_is_too_old(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _NO_ANSWER)
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    assert github_resource._list_accounts("/root") == (
+        True,
+        [{"login": "octo", "active": True, "state": "success", "host": "github.com"}],
+    )
+
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    authenticated, accounts = github_resource._list_accounts("/root")
+    assert authenticated is True
+    assert [a["login"] for a in accounts] == ["octo"]
+
+    accounts_clock[0] += github_resource._ACCOUNTS_LAST_GOOD_SECONDS
+    assert github_resource._list_accounts("/root") == (False, [])
+
+
+def test_an_answered_listing_always_replaces_the_last_even_with_no_accounts(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _listing())
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    github_resource._list_accounts("/root")
+
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+
+    assert github_resource._list_accounts("/root") == (False, [])
+
+
+def test_a_listed_account_keeps_only_its_login_host_and_state(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    del accounts_clock
+    listing = {
+        "hosts": {
+            "github.com": [
+                {
+                    "login": "octo",
+                    "active": True,
+                    "state": "success",
+                    "host": "github.com",
+                    "token": "not-a-real-token",
+                    "tokenSource": "keyring",
+                    "scopes": "repo",
+                }
+            ]
+        }
+    }
+    monkeypatch.setattr(github_resource, "_gh", _ScriptedAuthGh((0, json.dumps(listing), "")))
+
+    github_resource._list_accounts("/root")
+
+    assert github_resource._accounts_listed is not None
+    assert github_resource._accounts_listed[2] == [
+        {"login": "octo", "active": True, "state": "success", "host": "github.com"}
+    ]
+
+
+@pytest.mark.parametrize(
+    "check",
+    [
+        _NO_ANSWER,
+        (None, "", "timed out"),
+        (1, "", "API rate limit exceeded for user ID 1."),
+        (1, "", "X Timeout trying to log in to github.com account octo (keyring)\n"),
+    ],
+    ids=["rate-limited-shim", "timed-out", "github-rate-limit", "gh-timeout"],
+)
+def test_a_listing_that_gives_no_answer_keeps_the_last_one_and_one_that_fails_does_not(
+    monkeypatch: pytest.MonkeyPatch,
+    accounts_clock: list[float],
+    check: tuple[int | None, str, str],
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), check)
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    github_resource._list_accounts("/root")
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+
+    assert [a["login"] for a in github_resource._list_accounts("/root")[1]] == ["octo"]
+
+    # A failure that is an answer, such as a broken gh, never takes the last listing.
+    gh.listings = [(1, "", "gh: unknown error\n")]
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    assert github_resource._list_accounts("/root") == (False, [])
+
+    # Nor can a later check with no answer bring the last listing back.
+    gh.listings = [check]
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    with github_resource.accounts_check_scope() as reported:
+        assert github_resource._list_accounts("/root") == (False, [])
+    assert reported.unanswered is True
+
+
+_SIGN_IN_NAMES = {
+    "host": ("timeout.example.com", "octo"),
+    "login": ("github.example.com", "timeout-rate-limit"),
+    "stderr": ("github.example.com", "octo"),
+}
+
+
+def _sign_in_stderr(rc: int | None, marker: str, host: str, login: str) -> str:
+    """What gh prints for a check on *host* as *login*; a timeout's wording only for "stderr"."""
+    if rc is None:
+        return ""
+    if rc == 0:
+        warning = "\nwarning: API rate limit almost reached" if marker == "stderr" else ""
+        return f"✓ Logged in to {host} account {login} (keyring){warning}\n"
+    if marker == "stderr":
+        return f"X Timeout trying to log in to {host} account {login} (keyring)\n"
+    return f"X Failed to log in to {host} account {login} (keyring)\n  - The token is invalid.\n"
+
+
+@pytest.mark.parametrize("marker", ["host", "login", "stderr"])
+@pytest.mark.parametrize("rc", [0, 1, None])
+@pytest.mark.parametrize("path", ["json", "plain"])
+def test_a_check_is_read_by_its_exit_status_then_by_gh_s_own_wording(
+    monkeypatch: pytest.MonkeyPatch,
+    accounts_clock: list[float],
+    path: str,
+    rc: int | None,
+    marker: str,
+) -> None:
+    """0 is an answer and ``None`` isn't; another exit is no answer only on gh's own
+    rate-limit or timeout wording, never on a host or login that happens to contain it."""
+    host, login = _SIGN_IN_NAMES[marker]
+    check = (rc, "", _sign_in_stderr(rc, marker, host, login))
+    listing = _listing(login, host=host)
+    if path == "json":
+        # The cache knows the names from an earlier listing, as on a host that listed once.
+        gh = _ScriptedAuthGh(listing, listing if rc == 0 else check)
+    else:
+        gh = _ScriptedAuthGh((1, "", "unknown flag: --json"))
+
+    def answer_plain_check(
+        argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int | None, str, str]:
+        if list(argv) == ["auth", "status"]:
+            return check
+        return gh(argv, cwd=cwd, token=token)
+
+    monkeypatch.setattr(github_resource, "_gh", answer_plain_check if path == "plain" else gh)
+    if path == "json":
+        github_resource._list_accounts("/root")
+        accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+
+    with github_resource.accounts_check_scope() as reported:
+        signed_in = github_resource._list_accounts("/root")[0]
+
+    no_answer = rc is None or (rc == 1 and marker == "stderr")
+    assert reported.unanswered is no_answer
+    # Only an answered success, or the last good listing kept through no answer, signs in.
+    assert signed_in is (rc == 0 or (no_answer and path == "json"))
+
+
+def test_a_refresh_with_no_answer_isnt_retried_until_the_freshness_window_passes(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _NO_ANSWER)
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    with github_resource.accounts_check_scope() as first:
+        github_resource._list_accounts("/root")
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    github_resource._list_accounts("/root")
+    checks = gh.account_checks()
+
+    # Reads one after another within the window take that refresh's outcome without gh.
+    for _ in range(5):
+        accounts_clock[0] += 5
+        with github_resource.accounts_check_scope() as kept:
+            assert [a["login"] for a in github_resource._list_accounts("/root")[1]] == ["octo"]
+        assert kept.unanswered is True
+        assert kept.listed_at == first.listed_at
+    assert gh.account_checks() == checks
+
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS
+    github_resource._list_accounts("/root")
+    assert gh.account_checks() == checks + 1
+
+    # The last good listing still expires 10 minutes after it was listed, not after a retry.
+    accounts_clock[0] = 1000.0 + github_resource._ACCOUNTS_LAST_GOOD_SECONDS + 1
+    assert github_resource._list_accounts("/root") == (False, [])
+    accounts_clock[0] += 1
+    assert github_resource._list_accounts("/root") == (False, [])
+
+
+def test_a_listing_gh_answers_signed_out_without_json_holds(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    signed_out = (
+        1,
+        "",
+        "You are not logged into any GitHub hosts. To log in, run: gh auth login\n",
+    )
+    gh = _ScriptedAuthGh(_listing("octo"), signed_out, (None, "", ""))
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    github_resource._list_accounts("/root")
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+
+    assert github_resource._list_accounts("/root") == (False, [])
+    # It's an answer: no old-gh fallback runs, and a later check with no answer keeps it.
+    assert ["auth", "status"] not in gh.calls
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    assert github_resource._list_accounts("/root") == (False, [])
+
+
+def test_the_sandbox_merge_guard_reads_the_active_login_now(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    del accounts_clock
+    gh = _ScriptedAuthGh(_listing("octo"), _listing("hubot"), _NO_ANSWER)
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    github_resource._list_accounts("/root")
+
+    # The cached listing still names octo, but gh's active account is now hubot.
+    assert github_resource._active_login("/root", "github.com") == "hubot"
+    # A listing with no answer names no one, so the guard refuses.
+    assert github_resource._active_login("/root", "github.com") is None
+
+
+def _read_pr_info(
+    monkeypatch: pytest.MonkeyPatch, gh: _ScriptedAuthGh, host: str = "github.com"
+) -> dict[str, object]:
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    monkeypatch.setattr(github_resource.shutil, "which", lambda _name: "/bin/gh")
+    monkeypatch.setattr(github_resource._config, "github_account_preference", lambda _key: None)
+    reference = PullRequestRef.from_url(f"https://{host}/example/repo/pull/7")
+    return github_resource._reference_info("/root", reference)
+
+
+def test_a_pr_read_reports_a_check_with_no_answer_and_when_its_accounts_were_listed(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _NO_ANSWER)
+    first = _read_pr_info(monkeypatch, gh)
+    assert "accounts_check" not in first
+    listed_at = first["accounts_checked_at"]
+    assert isinstance(listed_at, float)
+
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    kept = _read_pr_info(monkeypatch, gh)
+
+    assert kept["accounts_check"] == "failed"
+    assert kept["accounts_checked_at"] == listed_at
+    assert kept["selected_account"] == "octo"
+
+
+def test_a_pr_read_on_a_known_host_shares_the_listing_and_one_on_an_unknown_host_runs_no_gh(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float], tmp_path: Path
+) -> None:
+    monkeypatch.setenv("GH_CONFIG_DIR", str(tmp_path))
+    monkeypatch.delenv("GH_HOST", raising=False)
+    monkeypatch.setenv("OMNIGENT_GIT_PROVIDER_GITHUB_HOSTS", "github.example.com")
+    gh = _ScriptedAuthGh(_listing("octo", host="github.example.com"), _NO_ANSWER)
+    _read_pr_info(monkeypatch, gh, host="github.example.com")
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+
+    kept = _read_pr_info(monkeypatch, gh, host="github.example.com")
+    assert kept["accounts_check"] == "failed"
+    assert kept["selected_account"] == "octo"
+    checks = gh.account_checks()
+
+    unknown = _read_pr_info(monkeypatch, gh, host="unknown.example.com")
+    assert unknown["accounts"] == []
+    assert "accounts_check" not in unknown
+    assert gh.account_checks() == checks
+
+
+def test_a_pr_read_reports_a_sign_out_as_an_answer(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _listing())
+    _read_pr_info(monkeypatch, gh)
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+
+    signed_out = _read_pr_info(monkeypatch, gh)
+
+    assert "accounts_check" not in signed_out
+    assert signed_out["accounts"] == []
+    assert signed_out["selected_account"] is None
+
+
+class _CountingLock:
+    """A lock that counts the callers who started waiting for it."""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self.waiting = 0
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if blocking:
+            self.waiting += 1
+        return self._lock.acquire(blocking, timeout)
+
+    def release(self) -> None:
+        self._lock.release()
+
+
+class _HeldAuthGh:
+    """A gh whose account listing gives no answer, and the first one only once released."""
+
+    def __init__(self) -> None:
+        self.release = threading.Event()
+        self.calls: list[list[str]] = []
+        self._lock = threading.Lock()
+
+    def __call__(
+        self, argv: Sequence[str], *, cwd: str, token: str | None = None
+    ) -> tuple[int, str, str]:
+        del cwd, token
+        with self._lock:
+            self.calls.append(list(argv))
+            first = len(self.calls) == 1
+        if first:
+            assert self.release.wait(budget(10))
+        return _NO_ANSWER
+
+
+def test_reads_waiting_on_a_failed_refresh_share_its_outcome(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh = _HeldAuthGh()
+    lock = _CountingLock()
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    monkeypatch.setattr(github_resource, "_accounts_refresh_lock", lock)
+    results: list[tuple[bool, list[dict[str, object]]]] = []
+
+    def read() -> None:
+        results.append(github_resource._list_accounts("/root"))
+
+    readers = [threading.Thread(target=read) for _ in range(6)]
+    try:
+        for reader in readers:
+            reader.start()
+        # One reader holds the refresh; the other five wait on it.
+        poll_until(lambda: lock.waiting == 5, timeout_s=budget(5))
+    finally:
+        gh.release.set()
+        for reader in readers:
+            if reader.is_alive():
+                reader.join(budget(10))
+
+    # One listing and its old-gh fallback answered all six readers.
+    assert [call[:3] for call in gh.calls] == [
+        ["auth", "status", "--json"],
+        ["auth", "status"],
+    ]
+    assert results == [(False, [])] * 6
+
+
+def test_a_read_that_misses_the_cache_as_a_refresh_finishes_takes_that_refresh(
+    monkeypatch: pytest.MonkeyPatch, accounts_clock: list[float]
+) -> None:
+    gh = _ScriptedAuthGh(_listing("octo"), _listing("hubot"), _listing("never-listed"))
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    github_resource._list_accounts("/root")
+    accounts_clock[0] += github_resource._ACCOUNTS_FRESH_SECONDS + 1
+    cached_accounts = github_resource._cached_accounts
+    looks: list[float] = []
+
+    def another_read_refreshes_after_the_first_look(max_age: float) -> object:
+        looks.append(max_age)
+        answer = cached_accounts(max_age)
+        if len(looks) == 1:
+            # Another read runs a whole refresh after this one found the listing stale.
+            worker = threading.Thread(target=github_resource._list_accounts, args=("/root",))
+            worker.start()
+            worker.join(budget(10))
+        return answer
+
+    monkeypatch.setattr(
+        github_resource, "_cached_accounts", another_read_refreshes_after_the_first_look
+    )
+
+    assert [a["login"] for a in github_resource._list_accounts("/root")[1]] == ["hubot"]
+    assert gh.account_checks() == 2
+
+
+def test_a_read_waiting_on_a_refresh_stops_at_its_own_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    gh = _HeldAuthGh()
+    monkeypatch.setattr(github_resource, "_gh", gh)
+    holder = threading.Thread(target=github_resource._list_accounts, args=("/root",))
+    holder.start()
+    poll_until(lambda: len(gh.calls) == 1, timeout_s=budget(5))
+    timed_out: list[bool] = []
+
+    try:
+        with github_resource._gh_deadline_scope(time.monotonic() + 0.2):
+            started = time.monotonic()
+            assert github_resource._list_accounts("/root") == (False, [])
+            waited = time.monotonic() - started
+            timed_out.append(github_resource._gh_timed_out.get())
+    finally:
+        gh.release.set()
+        holder.join(budget(10))
+
+    assert waited < budget(2)
+    assert timed_out == [True]
+    # Only the holder's listing and its fallback ran; the waiting read ran no gh call.
+    assert [call[:3] for call in gh.calls] == [["auth", "status", "--json"], ["auth", "status"]]
 
 
 def test_account_token_for_none_in_sandbox(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -2292,7 +2784,7 @@ def test_commit_fallback_fetch_retries_without_forbidden_checks_field(
     ]
 
 
-@pytest.mark.parametrize("failure", [None, "api", "enterprise_auth", "invalid_json"])
+@pytest.mark.parametrize("failure", [None, "api", "enterprise_host", "invalid_json"])
 def test_busy_pr_reads_latest_comments_without_losing_feed_on_failure(monkeypatch, failure):
     old = [{"body": f"old-{i}", "createdAt": "2026-01-01"} for i in range(100)]
     latest = [
@@ -2300,7 +2792,7 @@ def test_busy_pr_reads_latest_comments_without_losing_feed_on_failure(monkeypatc
         for i in range(100)
     ]
     calls = []
-    host = "ghe.example.com" if failure == "enterprise_auth" else "github.com"
+    host = "ghe.example.com" if failure == "enterprise_host" else "github.com"
     monkeypatch.setattr(github_resource, "_list_accounts", lambda _root: (False, []))
 
     def gh(argv, **kwargs):
@@ -2353,10 +2845,11 @@ def test_busy_pr_reads_latest_comments_without_losing_feed_on_failure(monkeypatc
     payload = github_resource._comments_payload(data)
     assert payload["timeline_events"] == []
     assert payload["timeline_partial"] is True
-    assert len(calls) == 2
-    if failure == "enterprise_auth":
-        assert calls[1][0] == ["auth", "status", "-h", "ghe.example.com"]
+    if failure == "enterprise_host":
+        # gh named another host than the chosen github.com account's, so nothing more is read.
+        assert len(calls) == 1
         return
+    assert len(calls) == 2
     assert calls[1][0][:4] == ["api", "--hostname", "github.com", "graphql"]
     assert "--cache" not in calls[1][0]
     assert "number=17" in calls[1][0]

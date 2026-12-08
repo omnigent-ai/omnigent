@@ -489,3 +489,48 @@ def test_page_keys_and_escape_in_the_custom_answer_do_not_answer_the_question(
         "answers"
     ]
     assert answers == {"Which option do you prefer?": "Charlie"}, answers
+
+
+@pytest.mark.timeout(90)
+def test_offline_answer_says_not_sent_and_retry_delivers_it(
+    page: Page,
+    seeded_session: tuple[str, str],
+) -> None:
+    """An answer sent while offline reads "Not sent"; Retry after reconnecting delivers it."""
+    base_url, session_id = seeded_session
+    result_holder: dict = {}
+    hook_thread = _post_ask_user_question(base_url, session_id, result_holder)
+    # Let the server park the elicitation before the SPA renders it.
+    page.wait_for_timeout(500)
+
+    page.goto(f"{base_url}/c/{session_id}")
+    card = (
+        page.locator(f'{_APPROVAL_CARD}[data-state="pending"]')
+        .filter(has=page.locator(_FORM))
+        .first
+    )
+    expect(card).to_be_visible(timeout=_MOCK_ELICITATION_TIMEOUT_MS)
+    form = card.locator(_FORM)
+    form.get_by_role("radio", name=_OPTION_TWO).check()
+
+    page.context.set_offline(True)
+    form.locator(_SUBMIT).click()
+    notice = card.locator('[data-testid="approval-send-failure"]')
+    expect(notice).to_contain_text(
+        "Not sent. You're offline.", timeout=_MOCK_ELICITATION_TIMEOUT_MS
+    )
+    # The selection stays, and the server still holds the question.
+    expect(form.get_by_role("radio", name=_OPTION_TWO)).to_be_checked()
+    assert hook_thread.is_alive(), "the answer reached the hook while offline"
+
+    page.context.set_offline(False)
+    card.get_by_role("button", name="Retry").click()
+    hook_thread.join(timeout=30)
+    if "error" in result_holder:
+        raise AssertionError(f"hook thread failed: {result_holder['error']}") from result_holder[
+            "error"
+        ]
+    answers = result_holder["response"]["hookSpecificOutput"]["decision"]["updatedInput"][
+        "answers"
+    ]
+    assert answers == {"Which option do you prefer?": _OPTION_TWO}, answers

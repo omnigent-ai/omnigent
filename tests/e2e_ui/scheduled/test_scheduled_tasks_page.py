@@ -619,8 +619,26 @@ def _close_schedule_popover(page: Page) -> None:
     """
     expect(page.get_by_role("listbox")).to_have_count(0)
     expect(page.get_by_role("menu")).to_have_count(0)
+    fields = page.get_by_test_id("schedule-fields")
+    popover = page.locator('[data-slot="popover-content"]').filter(has=fields)
+    expect(popover).to_be_visible()
+    expect(popover).to_have_attribute("data-state", "open")
+    # Escape must wait for the popover to settle, or it can reach the dialog.
+    page.wait_for_function(
+        """() => {
+          const popover = document.querySelector('[data-testid="schedule-fields"]')
+            ?.closest('[data-slot="popover-content"]');
+          return popover?.dataset.state === 'open' && popover.getAnimations().every(
+            animation => animation.playState === 'finished' || animation.playState === 'idle'
+          );
+        }""",
+        timeout=5_000,
+    )
     page.keyboard.press("Escape")
-    expect(page.get_by_test_id("schedule-fields")).to_have_count(0)
+    expect(fields).to_have_count(0)
+    dialog = page.get_by_test_id("create-scheduled-task-dialog")
+    expect(dialog).to_be_visible()
+    expect(dialog).to_have_attribute("data-state", "open")
 
 
 def _open_create_dialog(page: Page) -> None:

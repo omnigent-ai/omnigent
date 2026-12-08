@@ -11,6 +11,7 @@ import {
   EntryType,
   FileSearchMode,
   FileSearchSource,
+  NestedRepositoryHandling,
   SearchOrder,
   WorkspaceService,
   type ComparisonSchema,
@@ -911,14 +912,19 @@ export function listWorkingCopyChangesViaWorkspaceApi(
   comparison: ComparisonInit,
   signal?: AbortSignal,
   repository = "",
+  nestedRepositories = NestedRepositoryHandling.AS_GITLINK,
 ): Promise<ListWorkingCopyChangesResponse | null> {
   return viaWorkspaceApi(
     sessionId,
     "listWorkingCopyChanges",
     // Every reader of this listing reads a snapshot's head side from the snapshot, so it
     // asks for one; a host without snapshots ignores the field and lists the working tree.
+    // Only a caller that can list a nested repository another way asks to be told of one.
     (client) =>
-      client.listWorkingCopyChanges({ comparison, repository, fromSnapshot: true }, { signal }),
+      client.listWorkingCopyChanges(
+        { comparison, repository, fromSnapshot: true, nestedRepositories },
+        { signal },
+      ),
     { ...GIT_OPTIONS, signal, features: comparisonFeatures(comparison, repository) },
   );
 }

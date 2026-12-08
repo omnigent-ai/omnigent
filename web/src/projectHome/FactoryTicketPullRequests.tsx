@@ -156,9 +156,14 @@ export function FactoryTicketPullRequests({
   }
   if (linkCount === 0 && !linked.hasNextPage && !canAttach) return null;
   return (
-    <section aria-label="Pull requests" className="flex flex-col gap-1.5">
+    <section
+      aria-label="Pull requests"
+      className="flex flex-col gap-1.5 group-data-[columns=2]/ticket:gap-3"
+    >
       <div className="flex min-w-0 items-center gap-2">
-        <h3 className="min-w-0 flex-1 text-sm font-medium text-muted-foreground">Pull requests</h3>
+        <h3 className="min-w-0 flex-1 text-sm font-medium text-muted-foreground group-data-[columns=2]/ticket:text-base group-data-[columns=2]/ticket:font-semibold group-data-[columns=2]/ticket:text-foreground">
+          Pull requests
+        </h3>
         {canAttach && (
           <Button
             ref={attachButton}

@@ -184,11 +184,15 @@ function startClimber({
   /** Omnigent's report of the sessions waiting for the viewer, and each Answer it was asked for. */
   const pendingInput = {
     starts: 0,
-    listener: null as ((items: { sessionId: string }[]) => void) | null,
+    listener: null as
+      ((items: { sessionId: string }[], change: { answeredSessionIds: string[] }) => void) | null,
     onError: null as ((error: Error) => void) | null,
     shown: [] as { sessionId: string; anchor: Element }[],
-    report: (sessionIds: string[]) =>
-      pendingInput.listener?.(sessionIds.map((sessionId) => ({ sessionId }))),
+    report: (sessionIds: string[], answeredSessionIds: string[] = []) =>
+      pendingInput.listener?.(
+        sessionIds.map((sessionId) => ({ sessionId })),
+        { answeredSessionIds },
+      ),
   };
   const client = {
     context: {
@@ -206,7 +210,10 @@ function startClimber({
     sessions: {
       canList: true,
       onPendingInputChange: (
-        listener: (items: { sessionId: string }[]) => void,
+        listener: (
+          items: { sessionId: string }[],
+          change: { answeredSessionIds: string[] },
+        ) => void,
         onError: (error: Error) => void,
       ) => {
         pendingInput.starts += 1;
@@ -219,6 +226,20 @@ function startClimber({
       showPendingInput: (sessionId: string, options: { anchor: Element }) => {
         pendingInput.shown.push({ sessionId, anchor: options.anchor });
         return Promise.resolve({ answered: true });
+      },
+      pendingInputChip: (
+        sessionId: string,
+        options?: { label?: string; onClose?: (r: { answered: boolean }) => void },
+      ) => {
+        const chip = document.createElement("button");
+        chip.type = "button";
+        chip.setAttribute("data-omnigent-pending-input-chip", "");
+        chip.textContent = options?.label ?? "Needs response";
+        chip.addEventListener("click", () => {
+          pendingInput.shown.push({ sessionId, anchor: chip });
+          options?.onClose?.({ answered: true });
+        });
+        return chip;
       },
     },
     agent: {
@@ -1977,6 +1998,15 @@ describe("hill climber template", () => {
     await load({ climbs: { c1: CLIMBING }, tasks: { t1: { ...WAITING_TASK, session_id: "w1" } } });
 
     await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    // Clicking the SDK-provided Needs approval chip opens the session's answer UI directly.
+    const chip = byId("needs-t1").querySelector<HTMLButtonElement>(
+      "button[data-omnigent-pending-input-chip]",
+    );
+    expect(chip?.textContent).toBe("Needs approval");
+    chip?.click();
+    expect(pendingInput.shown).toEqual([{ sessionId: "w1", anchor: chip }]);
+    pendingInput.shown.length = 0;
+
     // Seeing which sessions wait starts on a click, where Omnigent asks the viewer.
     expect(pendingInput.starts).toBe(0);
     expect(button("Answer")).toBeUndefined();
@@ -1998,7 +2028,7 @@ describe("hill climber template", () => {
     expect(writes).toEqual([]);
   });
 
-  it("points to the task's session when Omnigent reports nothing waiting there", async () => {
+  it("shows an answered request as answered, once its session no longer waits", async () => {
     const { load, pendingInput, ready } = startClimber();
     await waitFor(() => expect(ready()).toBe(true));
     await load({ climbs: { c1: CLIMBING }, tasks: { t1: { ...WAITING_TASK, session_id: "w1" } } });
@@ -2007,13 +2037,105 @@ describe("hill climber template", () => {
     pendingInput.report(["w1"]);
     await waitFor(() => expect(byId("answer-t1")).not.toBeNull());
 
-    // Answered elsewhere, or its runner ended: the report drops the session.
+    // Answered in the session: the report drops the session and names it as answered. The agent
+    // has not rewritten the task yet, so the space says so instead of asking again.
+    pendingInput.report([], ["w1"]);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Answered · the agent is continuing"),
+    );
+    expect(document.getElementById("needs-t1")).toBeNull();
+    expect(document.body.textContent).not.toContain("Waiting on you (1)");
+    expect(button("Answer")).toBeUndefined();
+  });
+
+  it("counts a running task whose session asks, and answers it in that session", async () => {
+    const { load, pendingInput, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    // t2 keeps the panel, and its Show what to answer button, on the page.
+    await load({
+      climbs: { c1: CLIMBING },
+      tasks: {
+        t1: { ...WAITING_TASK, status: "running", session_id: "w1" },
+        t2: { ...WAITING_TASK, title: "Ask about the target", status: "needs_input" },
+      },
+    });
+    await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    button("Show what to answer")?.click();
+    pendingInput.report(["w1"]);
+    await waitFor(() => expect(byId("answer-t1")).not.toBeNull());
+    expect(document.body.textContent).toContain("Waiting on you (2)");
+    // Answered in the session; the agent has not touched the running record.
+    pendingInput.report([], ["w1"]);
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Answered · the agent is continuing"),
+    );
+  });
+
+  it("keeps the task's own record in charge until Omnigent has reported its waiting sessions", async () => {
+    const { load, pendingInput, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: CLIMBING }, tasks: { t1: { ...WAITING_TASK, session_id: "w1" } } });
+    await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    button("Show what to answer")?.click();
+    // Omnigent has not reported yet, so an empty list says nothing about the session.
+    expect(pendingInput.starts).toBe(1);
+    await waitFor(() => expect(document.body.textContent).toContain("Waiting on you (1)"));
+    expect(button("Answer")).toBeUndefined();
+    expect(document.body.textContent).not.toContain("Answered · the agent is continuing");
+  });
+
+  it("shows the answered label only until the task's record changes", async () => {
+    const { load, pendingInput, collection, listeners, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({ climbs: { c1: CLIMBING }, tasks: { t1: { ...WAITING_TASK, session_id: "w1" } } });
+    await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    button("Show what to answer")?.click();
+    pendingInput.report(["w1"]);
+    await waitFor(() => expect(byId("answer-t1")).not.toBeNull());
+    pendingInput.report([], ["w1"]);
+    await waitFor(() =>
+      expect(document.body.textContent).toContain("Answered · the agent is continuing"),
+    );
+    // The agent rewrites the task: its record now says what it does next.
+    await collection("tasks").replace("t1", {
+      ...WAITING_TASK,
+      session_id: "w1",
+      status: "running",
+      ask: undefined,
+    });
+    const rewritten = await collection("tasks").get("t1");
+    listeners.tasks?.({ status: "live", items: [rewritten], nextCursor: null } as never);
+    await waitFor(() =>
+      expect(document.body.textContent).not.toContain("Answered · the agent is continuing"),
+    );
+    expect(document.body.textContent).not.toContain("Waiting on you (1)");
+  });
+
+  it("keeps a waiting task visible via its record when its session was never observed waiting in the sidebar report", async () => {
+    const { load, pendingInput, ready } = startClimber();
+    await waitFor(() => expect(ready()).toBe(true));
+    await load({
+      climbs: { c1: CLIMBING },
+      tasks: {
+        t1: { ...WAITING_TASK, status: "needs_input", session_id: "unloaded-session" },
+      },
+    });
+    await waitFor(() => expect(button("Show what to answer")).toBeDefined());
+    button("Show what to answer")?.click();
+    // An empty sidebar report does not drop an unobserved session or claim it was answered.
     pendingInput.report([]);
-    await waitFor(() => expect(document.getElementById("answer-t1")).toBeNull());
-    expect(byId("needs-t1").textContent).toContain("Blocked · open its session to answer");
-    expect([...byId("needs-t1").querySelectorAll("button")].map((b) => b.textContent)).toEqual([
-      "Open session",
-    ]);
+    await waitFor(() =>
+      expect(byId("needs-t1").textContent).toContain("Blocked · open its session to answer"),
+    );
+    expect(document.body.textContent).toContain("Waiting on you (1)");
+    expect(document.body.textContent).not.toContain("Answered · the agent is continuing");
+    expect(document.getElementById("answer-t1")).toBeNull();
+    expect(
+      [...byId("needs-t1").querySelectorAll("button")].some(
+        (b) => b.textContent === "Open session",
+      ),
+    ).toBe(true);
   });
 
   it("answers in each session once the viewer does not let the space see their sessions", async () => {
@@ -2074,6 +2196,31 @@ describe("hill climber failed actions", () => {
     params: { climb_id: "c1" },
     requestedAt: "2026-12-02T10:00:00Z",
   };
+
+  it("says why an interrupted action stopped in words, and shows no text for other reasons", async () => {
+    const page = startClimber();
+    await waitFor(() => expect(page.ready()).toBe(true));
+    await page.load({ climbs: { c1: EVALUATING } });
+    const interrupted = (reason: string) =>
+      page.actionWatches[0].listener({
+        status: "live",
+        items: [{ ...FAILED_EVALUATION, status: "interrupted", reason, summary: null }],
+      } as never);
+    interrupted("not_started");
+    await waitFor(() => expect(document.body.textContent).toContain("Didn't start"));
+    // The same action, only its reason changes: the page shows the new reason.
+    interrupted("runner_offline");
+    await waitFor(() => expect(document.body.textContent).toContain("Lost its session's host"));
+    expect(document.body.textContent).not.toContain("Didn't start");
+    // A reason outside the list, or an inherited property name, shows no text of its own.
+    interrupted("some_unlisted_reason");
+    await waitFor(() => expect(document.body.textContent).toContain("Ended: interrupted"));
+    expect(document.body.textContent).not.toContain("unlisted");
+    interrupted("constructor");
+    await waitFor(() => expect(document.body.textContent).not.toContain("Lost its session's host"));
+    expect(document.body.textContent).toContain("Ended: interrupted");
+    expect(document.body.textContent).not.toContain("function");
+  });
 
   it("shows a failed evaluation and offers Evaluate again, not discard, when the page did not send it", async () => {
     const page = startClimber();

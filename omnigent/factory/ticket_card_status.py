@@ -1,4 +1,8 @@
-"""Bounded, viewer-specific wait and session facts for a page of ticket cards."""
+"""Bounded, viewer-specific wait and session facts for a page of ticket cards.
+
+Agent hydration is best effort; unreadable recorded asks retain sanitized route errors.
+Unavailable link totals are null, distinct from a known count of zero.
+"""
 
 from __future__ import annotations
 
@@ -217,8 +221,8 @@ def enrich_ticket_page(
                     if session.id in readable and session.agent_id in agents
                 }
             names.update(role_names)
-    except Exception:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
-        _logger.warning("Could not read ticket card agent status")
+    except Exception as exc:  # noqa: BLE001 -- Wrappers can carry private cipher diagnostics.
+        _logger.warning("Could not read ticket card agent status (%s)", type(exc).__name__)
     for row in rows:
         ask = open_ask(
             row["labels"],

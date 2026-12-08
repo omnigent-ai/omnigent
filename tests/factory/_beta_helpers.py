@@ -9,7 +9,9 @@ from typing import Any
 import sqlalchemy as sa
 
 from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
+from omnigent.db.db_models import SqlScheduledTaskShare, current_workspace_id
 from omnigent.db.utils import get_or_create_engine
+from omnigent.factory.beta import kinds
 from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
@@ -155,3 +157,30 @@ def recorded_build_budget(engines: list[Any]) -> Iterator[dict[str, int]]:
     finally:
         for engine in unique:
             sa.event.remove(engine, "before_cursor_execute", record)
+
+
+def _damage(db_uri: str, scope: str, kind: str, payload: dict[str, Any] | None = None) -> None:
+    """Replace the payloads of *scope*'s *kind* documents with *payload*, or with bytes
+    no reader can open."""
+    docs = SqlBetaFactoryDoc
+    damaged = payload or sa.literal(b"\x01\x00not a compression frame", sa.LargeBinary)
+    with get_or_create_engine(db_uri).begin() as connection:
+        changed = connection.execute(
+            sa.update(docs)
+            .where(docs.project_id == scope, docs.kind == kinds.DOC_KINDS[kind].code)
+            .values(payload=damaged)
+        )
+        assert changed.rowcount
+
+
+def seed_legacy_manager_grant(permissions: Any, task_id: str, user_id: str, level: int) -> None:
+    """Seed persisted legacy grants: the current grant API refuses to share managers."""
+    with permissions._engine.begin() as connection:
+        connection.execute(
+            sa.insert(SqlScheduledTaskShare).values(
+                workspace_id=current_workspace_id(),
+                scheduled_task_id=task_id,
+                user_id=user_id,
+                level=level,
+            )
+        )

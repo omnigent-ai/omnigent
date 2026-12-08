@@ -36,6 +36,9 @@ from omnigent.factory.stages import (
 from omnigent.factory.work_rules import WorkRules, project_work_rules
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, canonical_grantee_id
 from omnigent.server.routes._auth_helpers import require_user
+from omnigent.server.routes._session_create_validation import (
+    validate_factory_project_runtime_config,
+)
 from omnigent.server.routes.projects import shared_project_response
 from omnigent.server.session_sharing import is_reserved_grantee
 from omnigent.stores.project_store.access import MAX_LEVELS_BATCH
@@ -178,11 +181,18 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
         Turning it on creates the project's Lead. Turning it off keeps the data.
         """
         factory = factory_for(request, caller.project.user_id)
+        if body.enabled:
+            await validate_factory_project_runtime_config(
+                caller.project.config,
+                user_id=caller.user_id,
+                host_store=getattr(request.app.state, "host_store", None),
+            )
         project = await asyncio.to_thread(
             factory.settings.update,
             caller.project.id,
             actor_user_id=caller.user_id,
             changes={"enabled": body.enabled},
+            expected_config=caller.project.config if body.enabled else None,
         )
         if project is None:
             raise not_found()

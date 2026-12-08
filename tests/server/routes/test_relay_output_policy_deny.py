@@ -33,6 +33,7 @@ import pytest
 from omnigent.entities import Conversation, ConversationItem
 from omnigent.server.routes._sessions.common import _llm_response_denied_turns
 from omnigent.server.routes._sessions.helpers import _flush_relay_text
+from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
@@ -65,7 +66,13 @@ class _FakeConversationStore:
             agent_id=self.agent_id,
         )
 
-    def append(self, conversation_id: str, items: list[Any]) -> list[ConversationItem]:
+    def append(
+        self,
+        conversation_id: str,
+        items: list[Any],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
+    ) -> list[ConversationItem]:
         result = []
         for i, item in enumerate(items):
             self.appended.append(item)
@@ -315,7 +322,13 @@ async def test_flush_persist_failure_leaves_buffer_for_retry() -> None:
 
     @dataclass
     class _FailingStore(_FakeConversationStore):
-        def append(self, conversation_id: str, items: list[Any]) -> list[ConversationItem]:
+        def append(
+            self,
+            conversation_id: str,
+            items: list[Any],
+            *,
+            delivery_claim: DeliveryClaim | None = None,
+        ) -> list[ConversationItem]:
             raise RuntimeError("db write failed")
 
     store = _FailingStore()
@@ -358,11 +371,17 @@ async def test_response_phase_deny_survives_persist_failure_retry() -> None:
     class _FailOnceStore(_FakeConversationStore):
         fail_next: bool = True
 
-        def append(self, conversation_id: str, items: list[Any]) -> list[ConversationItem]:
+        def append(
+            self,
+            conversation_id: str,
+            items: list[Any],
+            *,
+            delivery_claim: DeliveryClaim | None = None,
+        ) -> list[ConversationItem]:
             if self.fail_next:
                 self.fail_next = False
                 raise RuntimeError("db write failed")
-            return super().append(conversation_id, items)
+            return super().append(conversation_id, items, delivery_claim=delivery_claim)
 
     store = _FailOnceStore()
     text_acc = [_DENIED_TEXT]

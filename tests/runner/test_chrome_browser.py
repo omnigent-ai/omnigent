@@ -1,0 +1,1051 @@
+"""Tests for the runner's Chrome browser bridge."""
+
+from __future__ import annotations
+
+import asyncio
+import base64
+import json
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+
+from omnigent.runner import chrome_browser
+from omnigent.runner.chrome_browser import (
+    WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED,
+    WS_CLOSE_CHROME_BROWSER_PAGE_GONE,
+    WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
+    CdpConnection,
+    ChromeBrowserError,
+    ChromeBrowserSession,
+    TabOwnership,
+    bridge_chrome_browser_to_websocket,
+    browser_websocket_url,
+    clamp_viewport,
+    configured_cdp_url,
+    encode_frame,
+    key_event_params,
+    mouse_event_params,
+    navigable_url,
+    resolve_browser_websocket_url,
+    validate_cdp_url,
+)
+from omnigent.runner.chrome_browser_profile import ChromeBrowserProfileSetup, ProfileStateReader
+from omnigent.runner.chrome_browser_state import (
+    SETUP_RUNNING,
+    ChromeBrowserSetup,
+    ChromeBrowserState,
+    read_state,
+    update_state,
+    write_state,
+)
+from tests._helpers.chrome_browser import FakeChromeBrowserViewer as _FakeViewer
+from tests._helpers.polling import poll_until_async
+
+_PAGE = {"targetId": "page-1", "type": "page", "title": "Home", "url": "https://example.com/"}
+_HISTORY = {
+    "currentIndex": 1,
+    "entries": [
+        {"id": 7, "url": "https://example.com/start", "title": "Start"},
+        {"id": 8, "url": "https://example.com/", "title": "Home"},
+    ],
+}
+
+
+_DISCONNECT = "\0disconnect"
+
+
+class _FakeChrome:
+    """A DevTools transport that answers commands and lets a test emit events."""
+
+    def __init__(
+        self, targets: list[dict[str, Any]] | None = None, *, created_id: str = "created-1"
+    ) -> None:
+        self.targets = [_PAGE] if targets is None else targets
+        self.created_id = created_id
+        self.commands: list[dict[str, Any]] = []
+        self.refused: set[str] = set()
+        # Tabs that answer Target.attachToTarget the way a policy-blocked page does.
+        self.refused_targets: set[str] = set()
+        # Commands that never get a reply, like a navigation to a slow page.
+        self.unanswered: set[str] = set()
+        self._attached = 0
+        self.history: dict[str, Any] = _HISTORY
+        self._outbox: asyncio.Queue[str] = asyncio.Queue()
+
+    def _result(self, method: str) -> dict[str, Any]:
+        if method == "Target.getTargets":
+            return {"targetInfos": self.targets}
+        if method == "Target.createTarget":
+            return {"targetId": self.created_id}
+        if method == "Target.attachToTarget":
+            self._attached += 1
+            return {"sessionId": f"session-{self._attached}"}
+        if method == "Page.getFrameTree":
+            return {"frameTree": {"frame": {"id": "main-frame"}}}
+        if method == "Page.getNavigationHistory":
+            return self.history
+        return {}
+
+    async def send(self, message: str) -> None:
+        command = json.loads(message)
+        self.commands.append(command)
+        if command["method"] in self.unanswered:
+            return
+        reply: dict[str, Any] = {"id": command["id"]}
+        if command["method"] in self.refused:
+            reply["error"] = {"message": "Not attached to an active page"}
+        elif (
+            command["method"] == "Target.attachToTarget"
+            and command["params"]["targetId"] in self.refused_targets
+        ):
+            reply["error"] = {"message": "Not allowed"}
+        else:
+            reply["result"] = self._result(command["method"])
+        self._outbox.put_nowait(json.dumps(reply))
+
+    async def recv(self) -> str:
+        message = await self._outbox.get()
+        if message == _DISCONNECT:
+            raise ConnectionError("Chrome went away")
+        return message
+
+    async def close(self) -> None:
+        return None
+
+    def emit(
+        self,
+        method: str,
+        params: dict[str, Any],
+        *,
+        in_page: bool = True,
+        session_id: str = "session-1",
+    ) -> None:
+        event: dict[str, Any] = {"method": method, "params": params}
+        if in_page:
+            event["sessionId"] = session_id
+        self._outbox.put_nowait(json.dumps(event))
+
+    def disconnect(self) -> None:
+        self._outbox.put_nowait(_DISCONNECT)
+
+    def sent(self, method: str) -> list[dict[str, Any]]:
+        return [c.get("params", {}) for c in self.commands if c["method"] == method]
+
+
+async def _settle() -> None:
+    for _ in range(20):
+        await asyncio.sleep(0)
+
+
+async def _start(
+    chrome: _FakeChrome,
+    *,
+    read_only: bool = False,
+    ownership: TabOwnership | None = None,
+    profile_setup: ChromeBrowserProfileSetup | None = None,
+    state_file: Path | None = None,
+) -> tuple[_FakeViewer, asyncio.Task[None]]:
+    viewer = _FakeViewer()
+    cdp = CdpConnection(chrome)
+    session = ChromeBrowserSession(
+        viewer,
+        cdp,
+        read_only=read_only,
+        ownership=ownership,
+        profile_setup=profile_setup,
+        profile_state=ProfileStateReader(state_file),
+    )
+
+    async def run_then_close() -> None:
+        try:
+            await session.run()
+        finally:
+            await cdp.close()
+
+    task = asyncio.create_task(run_then_close())
+    await _settle()
+    return viewer, task
+
+
+async def _finish(viewer: _FakeViewer, task: asyncio.Task[None]) -> None:
+    viewer.disconnect()
+    await asyncio.wait_for(task, timeout=2)
+
+
+def _screencast_frame(jpeg: bytes = b"jpeg") -> dict[str, Any]:
+    return {
+        "data": base64.b64encode(jpeg).decode(),
+        "sessionId": 3,
+        "metadata": {"deviceWidth": 1280, "deviceHeight": 800},
+    }
+
+
+def _decode_frame(frame: bytes) -> tuple[dict[str, Any], bytes]:
+    header_length = int.from_bytes(frame[:4], "big")
+    return json.loads(frame[4 : 4 + header_length]), frame[4 + header_length :]
+
+
+def test_configured_cdp_url_ignores_blank_values() -> None:
+    assert configured_cdp_url({}) is None
+    assert configured_cdp_url({"OMNIGENT_CHROME_BROWSER_CDP_URL": "  "}) is None
+    assert (
+        configured_cdp_url({"OMNIGENT_CHROME_BROWSER_CDP_URL": " http://127.0.0.1:9222 "})
+        == "http://127.0.0.1:9222"
+    )
+
+
+@pytest.mark.parametrize(
+    "url",
+    ["http://127.0.0.1:9222", "http://localhost:9222/", "ws://[::1]:9222/devtools/browser/abc"],
+)
+def test_validate_cdp_url_accepts_loopback(url: str) -> None:
+    assert validate_cdp_url(url) == url
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        "http://192.0.2.10:9222",
+        "http://browser.example.com:9222",
+        "https://127.0.0.1:9222",
+        "http://user:secret@127.0.0.1:9222",
+        "file:///tmp/socket",
+    ],
+)
+def test_validate_cdp_url_rejects_everything_else(url: str) -> None:
+    with pytest.raises(ChromeBrowserError) as rejected:
+        validate_cdp_url(url)
+    assert rejected.value.close_code == WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED
+
+
+def test_browser_websocket_url_keeps_the_configured_address() -> None:
+    assert (
+        browser_websocket_url(
+            "http://127.0.0.1:40123", "ws://127.0.0.1:9222/devtools/browser/abc-123"
+        )
+        == "ws://127.0.0.1:40123/devtools/browser/abc-123"
+    )
+
+
+async def test_resolve_browser_websocket_url_asks_chrome() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.url == "http://127.0.0.1:40123/json/version"
+        return httpx.Response(
+            200, json={"webSocketDebuggerUrl": "ws://127.0.0.1:9222/devtools/browser/abc"}
+        )
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        resolved = await resolve_browser_websocket_url(
+            "http://127.0.0.1:40123", http_client=client
+        )
+
+    assert resolved == "ws://127.0.0.1:40123/devtools/browser/abc"
+
+
+async def test_resolve_browser_websocket_url_reports_an_unreachable_chrome() -> None:
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(lambda request: httpx.Response(500))
+    ) as client:
+        with pytest.raises(ChromeBrowserError) as unreachable:
+            await resolve_browser_websocket_url("http://127.0.0.1:40123", http_client=client)
+
+    assert unreachable.value.close_code == WS_CLOSE_CHROME_BROWSER_UNREACHABLE
+
+
+def test_encode_frame_round_trips() -> None:
+    header, jpeg = _decode_frame(encode_frame(5, 1280, 800, b"\xff\xd8image"))
+    assert header == {"seq": 5, "width": 1280, "height": 800}
+    assert jpeg == b"\xff\xd8image"
+
+
+def test_mouse_event_params_translates_each_event() -> None:
+    assert mouse_event_params(
+        {"event": "down", "x": 10, "y": 20.5, "button": "left", "buttons": 1, "click_count": 2}
+    ) == {
+        "type": "mousePressed",
+        "x": 10.0,
+        "y": 20.5,
+        "button": "left",
+        "buttons": 1,
+        "modifiers": 0,
+        "clickCount": 2,
+    }
+    wheel = mouse_event_params({"event": "wheel", "x": 1, "y": 2, "delta_y": 120, "modifiers": 8})
+    assert wheel is not None
+    assert (wheel["type"], wheel["deltaX"], wheel["deltaY"], wheel["modifiers"]) == (
+        "mouseWheel",
+        0.0,
+        120.0,
+        8,
+    )
+
+
+@pytest.mark.parametrize(
+    "message",
+    [
+        {"event": "drag", "x": 1, "y": 2},
+        {"event": "move", "x": "1", "y": 2},
+        {"event": "move", "x": float("nan"), "y": 2},
+        {"event": "move", "x": 1e9, "y": 2},
+        {"event": "down", "x": 1, "y": 2, "button": "fourth"},
+    ],
+)
+def test_mouse_event_params_rejects_malformed_messages(message: dict[str, Any]) -> None:
+    assert mouse_event_params(message) is None
+
+
+def test_key_event_params_only_inserts_text_on_a_press_that_carries_it() -> None:
+    typed = key_event_params(
+        {"event": "down", "key": "a", "code": "KeyA", "text": "a", "key_code": 65}
+    )
+    assert typed == {
+        "type": "keyDown",
+        "key": "a",
+        "code": "KeyA",
+        "windowsVirtualKeyCode": 65,
+        "modifiers": 0,
+        "text": "a",
+    }
+    arrow = key_event_params({"event": "down", "key": "ArrowDown", "code": "ArrowDown"})
+    assert arrow is not None and arrow["type"] == "rawKeyDown" and "text" not in arrow
+    released = key_event_params({"event": "up", "key": "a", "text": "a"})
+    assert released is not None and released["type"] == "keyUp" and "text" not in released
+    assert key_event_params({"event": "press", "key": "a"}) is None
+
+
+def test_clamp_viewport_bounds_the_size() -> None:
+    assert clamp_viewport(1280.4, 800) == (1280, 800)
+    assert clamp_viewport(10, 99999) == (200, 2160)
+    assert clamp_viewport("wide", 800) is None
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        ("https://example.com/a?b=1", "https://example.com/a?b=1"),
+        ("http://localhost:5173/", "http://localhost:5173/"),
+        ("file:///etc/hosts", None),
+        ("javascript:alert(1)", None),
+        ("chrome://settings", None),
+        ("example.com", None),
+        (42, None),
+    ],
+)
+def test_navigable_url_allows_only_web_addresses(value: object, expected: str | None) -> None:
+    assert navigable_url(value) == expected
+
+
+async def test_session_attaches_to_the_first_page_and_reports_its_state() -> None:
+    chrome = _FakeChrome(
+        targets=[{"targetId": "tools", "type": "page", "url": "devtools://devtools/x"}, _PAGE]
+    )
+    viewer, task = await _start(chrome)
+
+    assert viewer.of_type("ready") == [{"type": "ready", "read_only": False}]
+    assert chrome.sent("Target.attachToTarget") == [{"targetId": "page-1", "flatten": True}]
+    assert chrome.sent("Page.startScreencast")[0]["format"] == "jpeg"
+    state = viewer.of_type("state")[-1]
+    assert (state["url"], state["title"]) == ("https://example.com/", "Home")
+    assert (state["can_go_back"], state["can_go_forward"]) == (True, False)
+    assert state["tabs"] == [{"id": "page-1", "title": "Home", "url": "https://example.com/"}]
+    await _finish(viewer, task)
+
+
+async def test_session_opens_a_blank_page_when_chrome_has_none() -> None:
+    chrome = _FakeChrome(targets=[])
+    viewer, task = await _start(chrome)
+
+    assert chrome.sent("Target.createTarget") == [{"url": "about:blank"}]
+    assert chrome.sent("Target.attachToTarget") == [{"targetId": "created-1", "flatten": True}]
+    await _finish(viewer, task)
+
+
+_EXTENSION_NEW_TAB = {
+    "targetId": "new-tab",
+    "type": "page",
+    "title": "New Tab",
+    "url": "chrome://newtab/",
+}
+
+
+def _attached_targets(chrome: _FakeChrome) -> list[str]:
+    return [call["targetId"] for call in chrome.sent("Target.attachToTarget")]
+
+
+async def test_a_tab_chrome_refuses_is_skipped_and_left_out_of_the_picker() -> None:
+    chrome = _FakeChrome(targets=[_EXTENSION_NEW_TAB, _PAGE])
+    chrome.refused_targets = {"new-tab"}
+    viewer, task = await _start(chrome)
+
+    assert _attached_targets(chrome) == ["new-tab", "page-1"]
+    state = viewer.of_type("state")[-1]
+    assert state["tab_id"] == "page-1"
+    assert [tab["id"] for tab in state["tabs"]] == ["page-1"]
+    await _finish(viewer, task)
+
+
+async def test_only_refused_tabs_open_a_blank_page() -> None:
+    chrome = _FakeChrome(targets=[_EXTENSION_NEW_TAB])
+    chrome.refused_targets = {"new-tab"}
+    viewer, task = await _start(chrome)
+    await poll_until_async(lambda: viewer.of_type("state"), timeout_s=2)
+
+    assert chrome.sent("Target.createTarget") == [{"url": "about:blank"}]
+    assert _attached_targets(chrome) == ["new-tab", "created-1"]
+    assert viewer.of_type("state")[-1]["tab_id"] == "created-1"
+    await _finish(viewer, task)
+
+
+async def test_a_browser_that_refuses_every_tab_never_says_ready() -> None:
+    chrome = _FakeChrome(targets=[_EXTENSION_NEW_TAB])
+    chrome.refused_targets = {"new-tab", "created-1"}
+    viewer, task = await _start(chrome)
+
+    with pytest.raises(ChromeBrowserError) as refused:
+        await asyncio.wait_for(task, timeout=2)
+
+    assert refused.value.close_code == WS_CLOSE_CHROME_BROWSER_UNREACHABLE
+    # The pane resets its redial backoff on ready, so a failing attach must not send it.
+    assert viewer.of_type("ready") == []
+
+
+async def test_a_refused_tab_returns_once_it_shows_another_page() -> None:
+    chrome = _FakeChrome(targets=[_EXTENSION_NEW_TAB, _PAGE])
+    chrome.refused_targets = {"new-tab"}
+    viewer, task = await _start(chrome)
+
+    # Still on the refused page: it stays hidden.
+    chrome.emit("Target.targetInfoChanged", {"targetInfo": _EXTENSION_NEW_TAB}, in_page=False)
+    await _settle()
+    assert [tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]] == ["page-1"]
+
+    navigated = {**_EXTENSION_NEW_TAB, "title": "Docs", "url": "https://example.org/"}
+    chrome.emit("Target.targetInfoChanged", {"targetInfo": navigated}, in_page=False)
+    await _settle()
+    assert [tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]] == ["page-1", "new-tab"]
+
+    chrome.refused_targets = set()
+    viewer.say(type="select_tab", id="new-tab")
+    await _settle()
+    assert _attached_targets(chrome) == ["new-tab", "page-1", "new-tab"]
+    assert viewer.of_type("state")[-1]["tab_id"] == "new-tab"
+    await _finish(viewer, task)
+
+
+async def test_selecting_a_tab_chrome_refuses_keeps_the_current_one() -> None:
+    other = {"targetId": "page-2", "type": "page", "title": "Docs", "url": "https://example.org/"}
+    chrome = _FakeChrome(targets=[_PAGE, other])
+    viewer, task = await _start(chrome)
+
+    chrome.refused_targets = {"page-2"}
+    viewer.say(type="select_tab", id="page-2")
+    await _settle()
+
+    assert not task.done()
+    assert chrome.sent("Target.detachFromTarget") == []
+    assert viewer.of_type("notice") == [
+        {"type": "notice", "message": "Chrome doesn't allow showing that tab."}
+    ]
+    state = viewer.of_type("state")[-1]
+    assert state["tab_id"] == "page-1"
+    assert [tab["id"] for tab in state["tabs"]] == ["page-1"]
+    await _finish(viewer, task)
+
+
+async def test_a_tab_that_fails_to_set_up_leaves_the_current_one_streaming() -> None:
+    other = {"targetId": "page-2", "type": "page", "title": "Docs", "url": "https://example.org/"}
+    chrome = _FakeChrome(targets=[_PAGE, other])
+    viewer, task = await _start(chrome)
+
+    chrome.refused = {"Page.startScreencast"}
+    viewer.say(type="select_tab", id="page-2")
+    await poll_until_async(lambda: viewer.of_type("notice"), timeout_s=2)
+    chrome.emit("Page.screencastFrame", _screencast_frame(), session_id="session-1")
+    await poll_until_async(lambda: viewer.frames, timeout_s=2)
+
+    assert not task.done()
+    # Only the new tab's session is let go; the current one keeps streaming.
+    assert chrome.sent("Target.detachFromTarget") == [{"sessionId": "session-2"}]
+    assert chrome.sent("Target.activateTarget")[-1] == {"targetId": "page-1"}
+    assert viewer.of_type("state")[-1]["tab_id"] == "page-1"
+    await _finish(viewer, task)
+
+
+async def test_another_attach_failure_is_not_treated_as_a_refusal() -> None:
+    other = {"targetId": "page-2", "type": "page", "title": "Docs", "url": "https://example.org/"}
+    chrome = _FakeChrome(targets=[_PAGE, other])
+    viewer, task = await _start(chrome)
+
+    # E.g. the tab closed between listing and attaching.
+    chrome.refused = {"Target.attachToTarget"}
+    viewer.say(type="select_tab", id="page-2")
+    await poll_until_async(lambda: viewer.of_type("notice"), timeout_s=2)
+
+    assert not task.done()
+    assert viewer.of_type("notice") == [
+        {"type": "notice", "message": "The browser didn't accept that. Try again."}
+    ]
+    assert [tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]] == ["page-1", "page-2"]
+    await _finish(viewer, task)
+
+
+async def test_resizing_restarts_the_screencast_at_the_new_size() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+    assert len(chrome.sent("Page.startScreencast")) == 1
+
+    viewer.say(type="resize", width=900, height=600)
+    await _settle()
+    # The same size again changes nothing.
+    viewer.say(type="resize", width=900, height=600)
+    await _settle()
+
+    methods = [command["method"] for command in chrome.commands]
+    resize_at = methods.index("Emulation.setDeviceMetricsOverride")
+    assert methods[resize_at:] == [
+        "Emulation.setDeviceMetricsOverride",
+        "Page.stopScreencast",
+        "Page.startScreencast",
+    ]
+    await _finish(viewer, task)
+
+
+async def test_frames_wait_for_acknowledgement_and_the_newest_replaces_the_backlog() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    for jpeg in (b"one", b"two", b"three", b"four"):
+        chrome.emit("Page.screencastFrame", _screencast_frame(jpeg))
+    await _settle()
+
+    # Chrome is acknowledged for every frame; the viewer holds two unacknowledged.
+    assert len(chrome.sent("Page.screencastFrameAck")) == 4
+    assert [_decode_frame(frame)[1] for frame in viewer.frames] == [b"one", b"two"]
+
+    viewer.say(type="frame_ack", seq=1)
+    await _settle()
+    header, jpeg = _decode_frame(viewer.frames[-1])
+    assert (header["seq"], header["width"], header["height"], jpeg) == (4, 1280, 800, b"four")
+    assert len(viewer.frames) == 3
+    await _finish(viewer, task)
+
+
+async def test_a_frame_sent_after_an_ack_timeout_drops_the_older_queued_one(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_FRAME_ACK_TIMEOUT_S", 0.05)
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    for jpeg in (b"one", b"two", b"three"):
+        chrome.emit("Page.screencastFrame", _screencast_frame(jpeg))
+    await poll_until_async(lambda: len(viewer.frames) == 2, timeout_s=2)
+    # The acks never come, so the next frame goes out once they time out.
+    await asyncio.sleep(0.06)
+    chrome.emit("Page.screencastFrame", _screencast_frame(b"four"))
+    await poll_until_async(lambda: len(viewer.frames) == 3, timeout_s=2)
+    viewer.say(type="frame_ack", seq=4)
+    await _settle()
+
+    assert [_decode_frame(frame)[1] for frame in viewer.frames] == [b"one", b"two", b"four"]
+    await _finish(viewer, task)
+
+
+async def test_viewer_input_and_navigation_reach_chrome() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    viewer.say(type="resize", width=900, height=600)
+    viewer.say(type="mouse", event="move", x=5, y=6)
+    viewer.say(type="key", event="down", key="Enter", code="Enter", key_code=13)
+    viewer.say(type="text", text="pasted")
+    viewer.say(type="navigate", url="https://example.org/docs")
+    viewer.say(type="back")
+    viewer.say(type="reload")
+    await _settle()
+
+    assert chrome.sent("Emulation.setDeviceMetricsOverride") == [
+        {"width": 900, "height": 600, "deviceScaleFactor": 0, "mobile": False}
+    ]
+    assert chrome.sent("Input.dispatchMouseEvent")[0]["type"] == "mouseMoved"
+    assert chrome.sent("Input.dispatchKeyEvent")[0]["type"] == "rawKeyDown"
+    assert chrome.sent("Input.insertText") == [{"text": "pasted"}]
+    assert chrome.sent("Page.navigate") == [{"url": "https://example.org/docs"}]
+    assert chrome.sent("Page.navigateToHistoryEntry") == [{"entryId": 7}]
+    assert len(chrome.sent("Page.reload")) == 1
+    await _finish(viewer, task)
+
+
+async def test_navigation_to_a_non_web_address_is_refused_with_a_notice() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    viewer.say(type="navigate", url="file:///etc/hosts")
+    await _settle()
+
+    assert chrome.sent("Page.navigate") == []
+    assert viewer.of_type("notice") == [
+        {"type": "notice", "message": "Only http and https addresses can be opened."}
+    ]
+    await _finish(viewer, task)
+
+
+async def test_a_navigation_chrome_answers_late_keeps_the_session(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    monkeypatch.setattr(chrome_browser, "_COMMAND_TIMEOUT_S", 0.01)
+    chrome.unanswered = {"Page.navigate"}
+    viewer.say(type="navigate", url="https://example.org/")
+    await poll_until_async(lambda: viewer.of_type("notice"), timeout_s=2)
+
+    assert not task.done()
+    assert viewer.of_type("notice") == [
+        {"type": "notice", "message": "The browser is taking a while to respond."}
+    ]
+    await _finish(viewer, task)
+
+
+async def test_a_command_chrome_refuses_is_reported_without_ending_the_session() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    chrome.refused = {"Page.navigate", "Page.getNavigationHistory"}
+    viewer.say(type="navigate", url="https://example.org/")
+    chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
+
+    assert not task.done()
+    assert viewer.of_type("notice") == [
+        {"type": "notice", "message": "The browser didn't accept that. Try again."}
+    ]
+    chrome.refused = set()
+    viewer.say(type="reload")
+    await _settle()
+    assert len(chrome.sent("Page.reload")) == 1
+    await _finish(viewer, task)
+
+
+async def test_the_page_size_is_applied_again_after_a_navigation() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    viewer.say(type="resize", width=900, height=600)
+    await _settle()
+    chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
+
+    assert len(chrome.sent("Emulation.setDeviceMetricsOverride")) == 2
+    await _finish(viewer, task)
+
+
+async def test_read_only_viewer_gets_frames_but_cannot_drive() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome, read_only=True)
+
+    viewer.say(type="mouse", event="down", x=5, y=6, button="left")
+    viewer.say(type="navigate", url="https://example.org/")
+    viewer.say(type="resize", width=900, height=600)
+    chrome.emit("Page.screencastFrame", _screencast_frame())
+    await _settle()
+
+    assert viewer.of_type("ready") == [{"type": "ready", "read_only": True}]
+    assert len(viewer.frames) == 1
+    for method in (
+        "Input.dispatchMouseEvent",
+        "Page.navigate",
+        "Emulation.setDeviceMetricsOverride",
+    ):
+        assert chrome.sent(method) == []
+    await _finish(viewer, task)
+
+
+async def test_selecting_another_tab_moves_the_stream_to_it() -> None:
+    other = {"targetId": "page-2", "type": "page", "title": "Docs", "url": "https://example.org/"}
+    chrome = _FakeChrome(targets=[_PAGE, other])
+    viewer, task = await _start(chrome)
+
+    viewer.say(type="select_tab", id="page-2")
+    viewer.say(type="select_tab", id="unknown")
+    await _settle()
+
+    assert [call["targetId"] for call in chrome.sent("Target.attachToTarget")] == [
+        "page-1",
+        "page-2",
+    ]
+    assert chrome.sent("Target.activateTarget")[-1] == {"targetId": "page-2"}
+    assert viewer.of_type("state")[-1]["tab_id"] == "page-2"
+    await _finish(viewer, task)
+
+
+async def test_confirm_dialogs_are_dismissed_and_reported() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome)
+
+    chrome.emit("Page.javascriptDialogOpening", {"type": "confirm", "message": "Delete?"})
+    chrome.emit("Page.javascriptDialogOpening", {"type": "alert", "message": "Saved"})
+    await _settle()
+
+    assert chrome.sent("Page.handleJavaScriptDialog") == [{"accept": False}, {"accept": True}]
+    assert [notice["message"] for notice in viewer.of_type("notice")] == [
+        "The page opened a dialog (confirm), which was dismissed.",
+        "The page opened a dialog (alert), which was accepted.",
+    ]
+    await _finish(viewer, task)
+
+
+async def test_chrome_going_away_mid_stream_ends_the_session_as_unreachable() -> None:
+    chrome = _FakeChrome()
+    _viewer, task = await _start(chrome)
+
+    chrome.disconnect()
+
+    with pytest.raises(ChromeBrowserError) as ended:
+        await asyncio.wait_for(task, timeout=2)
+    assert ended.value.close_code == WS_CLOSE_CHROME_BROWSER_UNREACHABLE
+
+
+async def test_closing_the_watched_page_ends_the_session() -> None:
+    chrome = _FakeChrome()
+    _viewer, task = await _start(chrome)
+
+    chrome.emit("Target.targetDestroyed", {"targetId": "page-1"}, in_page=False)
+
+    with pytest.raises(ChromeBrowserError) as gone:
+        await asyncio.wait_for(task, timeout=2)
+    assert gone.value.close_code == WS_CLOSE_CHROME_BROWSER_PAGE_GONE
+
+
+async def test_bridge_closes_the_viewer_when_nothing_is_configured(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("OMNIGENT_CHROME_BROWSER_CDP_URL", raising=False)
+    viewer = _FakeViewer()
+
+    await bridge_chrome_browser_to_websocket(viewer, read_only=False)
+
+    assert viewer.closed == (
+        WS_CLOSE_CHROME_BROWSER_NOT_CONFIGURED,
+        "no Chrome browser is configured on this host",
+    )
+
+
+_OTHER_PAGE = {
+    "targetId": "page-2",
+    "type": "page",
+    "title": "Docs",
+    "url": "https://example.org/",
+}
+
+
+async def _start_owned(
+    chrome: _FakeChrome, state_file: Path, session_id: str
+) -> tuple[_FakeViewer, asyncio.Task[None]]:
+    viewer, task = await _start(chrome, ownership=TabOwnership(session_id, state_file))
+    await poll_until_async(lambda: viewer.of_type("state"), timeout_s=5)
+    return viewer, task
+
+
+def _picker(viewer: _FakeViewer) -> list[str]:
+    return [tab["id"] for tab in viewer.of_type("state")[-1]["tabs"]]
+
+
+async def test_sessions_on_one_chrome_each_get_their_own_tab_and_picker(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    first_chrome = _FakeChrome(targets=[_PAGE])
+    first, first_task = await _start_owned(first_chrome, state_file, "session-a")
+    # The tab no session owned goes to the first session that attaches.
+    assert _attached_targets(first_chrome) == ["page-1"]
+
+    second_chrome = _FakeChrome(targets=[_PAGE], created_id="page-b")
+    second, second_task = await _start_owned(second_chrome, state_file, "session-b")
+    second_chrome.emit(
+        "Target.targetCreated",
+        {"targetInfo": {"targetId": "page-b", "type": "page", "url": "about:blank"}},
+        in_page=False,
+    )
+    await poll_until_async(lambda: _picker(second) == ["page-b"], timeout_s=5)
+
+    # Its own window: Chrome paints only a window's front tab, so a shared one would freeze.
+    assert second_chrome.sent("Target.createTarget") == [{"url": "about:blank", "newWindow": True}]
+    assert _attached_targets(second_chrome) == ["page-b"]
+    assert _picker(first) == ["page-1"]
+    assert read_state(state_file).tabs == {"session-a": ["page-1"], "session-b": ["page-b"]}
+    # Another session's tab can't be picked.
+    second.say(type="select_tab", id="page-1")
+    await _settle()
+    assert _attached_targets(second_chrome) == ["page-b"]
+    await _finish(first, first_task)
+    await _finish(second, second_task)
+
+
+async def test_a_new_tab_another_session_claims_first_stays_theirs(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    # Another session's viewer claimed the first new tab before this session recorded it.
+    update_state(state_file, lambda state: state.tabs.update({"session-b": ["created-1"]}))
+    chrome = _FakeChrome(targets=[])
+    created_ids = iter(["created-1", "created-2"])
+    answer = chrome._result
+
+    def result(method: str) -> dict[str, Any]:
+        return (
+            {"targetId": next(created_ids)} if method == "Target.createTarget" else answer(method)
+        )
+
+    chrome._result = result  # type: ignore[method-assign]
+    viewer, task = await _start_owned(chrome, state_file, "session-a")
+
+    assert _attached_targets(chrome) == ["created-2"]
+    assert read_state(state_file).tabs == {"session-b": ["created-1"], "session-a": ["created-2"]}
+    await _finish(viewer, task)
+
+
+async def test_a_pop_up_belongs_to_the_session_whose_tab_opened_it(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-b": ["page-2"]}))
+    owner_chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
+    owner, owner_task = await _start_owned(owner_chrome, state_file, "session-a")
+    other_chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
+    other, other_task = await _start_owned(other_chrome, state_file, "session-b")
+    pop_up = {
+        "targetId": "pop-up",
+        "type": "page",
+        "title": "Sign in",
+        "url": "https://example.com/sign-in",
+        "openerId": "page-1",
+    }
+
+    # Both sessions' bridges see Chrome announce it; only the opener's takes it.
+    other_chrome.emit("Target.targetCreated", {"targetInfo": pop_up}, in_page=False)
+    owner_chrome.emit("Target.targetCreated", {"targetInfo": pop_up}, in_page=False)
+    await poll_until_async(lambda: _picker(owner) == ["page-1", "pop-up"], timeout_s=5)
+
+    await _settle()
+    assert _picker(other) == ["page-2"]
+    assert read_state(state_file).tabs == {
+        "session-a": ["page-1", "pop-up"],
+        "session-b": ["page-2"],
+    }
+
+    owner_chrome.emit("Target.targetDestroyed", {"targetId": "pop-up"}, in_page=False)
+    await poll_until_async(
+        lambda: read_state(state_file).tabs["session-a"] == ["page-1"], timeout_s=5
+    )
+    await _finish(owner, owner_task)
+    await _finish(other, other_task)
+
+
+async def test_a_pop_up_opened_while_no_viewer_watched_still_follows_its_opener(
+    tmp_path: Path,
+) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-a": ["page-1"]}))
+    pop_up = {**_OTHER_PAGE, "openerId": "page-1"}
+
+    viewer, task = await _start_owned(_FakeChrome(targets=[_PAGE, pop_up]), state_file, "b")
+
+    assert read_state(state_file).tabs == {"session-a": ["page-1", "page-2"], "b": ["created-1"]}
+    await _finish(viewer, task)
+
+
+_NESTED_POP_UPS = [
+    {"targetId": "root", "type": "page"},
+    {"targetId": "pop-up", "type": "page", "openerId": "root"},
+    {"targetId": "nested", "type": "page", "openerId": "pop-up"},
+]
+
+
+@pytest.mark.parametrize(
+    "targets", [_NESTED_POP_UPS, _NESTED_POP_UPS[::-1]], ids=["parent-first", "child-first"]
+)
+async def test_claim_follows_nested_pop_ups_in_any_listing_order(
+    tmp_path: Path, targets: list[dict[str, Any]]
+) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-a": ["root"]}))
+
+    owned = await TabOwnership("b", state_file).claim(targets)
+
+    assert owned == set()
+    assert sorted(read_state(state_file).tabs["session-a"]) == ["nested", "pop-up", "root"]
+
+
+async def test_claim_records_the_runner_and_leaves_closing_tabs_alone(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.closing_tabs.append("closing"))
+    targets = [
+        {"targetId": "closing", "type": "page"},
+        # Opened from the closing tab, so it is closed with it.
+        {"targetId": "pop-up", "type": "page", "openerId": "closing"},
+        {"targetId": "free", "type": "page"},
+    ]
+
+    owned = await TabOwnership("a", state_file, runner_id="runner-1").claim(targets)
+
+    state = read_state(state_file)
+    assert owned == {"free"}
+    assert state.closing_tabs == ["closing", "pop-up"]
+    assert state.session_runners == {"a": "runner-1"}
+
+
+async def test_claim_drops_tabs_an_earlier_chrome_had(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"a": ["gone", "page-1"]}))
+
+    owned = await TabOwnership("a", state_file).claim([_PAGE], recorded_before={"gone", "page-1"})
+
+    assert owned == {"page-1"}
+    assert read_state(state_file).tabs == {"a": ["page-1"]}
+
+
+async def test_two_viewers_of_one_session_see_the_same_tabs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_OWNERSHIP_SYNC_S", 0.05)
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-a": ["page-1"]}))
+    first_chrome = _FakeChrome(targets=[_PAGE])
+    first, first_task = await _start_owned(first_chrome, state_file, "session-a")
+    # A tab with no opener, as an agent opens one, appears while nobody claims it.
+    first_chrome.emit("Target.targetCreated", {"targetInfo": _OTHER_PAGE}, in_page=False)
+    await _settle()
+    assert _picker(first) == ["page-1"]
+
+    # A second viewer of the same session attaches and claims it.
+    second, second_task = await _start_owned(
+        _FakeChrome(targets=[_PAGE, _OTHER_PAGE]), state_file, "session-a"
+    )
+
+    await poll_until_async(lambda: _picker(first) == ["page-1", "page-2"], timeout_s=5)
+    assert _picker(second) == ["page-1", "page-2"]
+    first.say(type="select_tab", id="page-2")
+    await poll_until_async(lambda: _attached_targets(first_chrome)[-1] == "page-2", timeout_s=5)
+    await _finish(first, first_task)
+    await _finish(second, second_task)
+
+
+async def test_a_tab_recorded_after_the_target_list_keeps_its_owner(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    chrome = _FakeChrome(targets=[])
+    answer = chrome._result
+
+    def result(method: str) -> dict[str, Any]:
+        if method == "Target.getTargets":
+            # Another viewer of the session records a new tab after this list was made.
+            update_state(state_file, lambda state: state.tabs.update({"session-a": ["newer"]}))
+        return answer(method)
+
+    chrome._result = result  # type: ignore[method-assign]
+    viewer, task = await _start_owned(chrome, state_file, "session-a")
+
+    assert read_state(state_file).tabs == {"session-a": ["newer", "created-1"]}
+    other_chrome = _FakeChrome(
+        targets=[{"targetId": "newer", "type": "page", "url": "about:blank"}], created_id="b-1"
+    )
+    other, other_task = await _start_owned(other_chrome, state_file, "session-b")
+    assert read_state(state_file).tabs == {
+        "session-a": ["newer", "created-1"],
+        "session-b": ["b-1"],
+    }
+    await _finish(viewer, task)
+    await _finish(other, other_task)
+
+
+async def test_a_session_s_tabs_from_an_earlier_chrome_are_dropped(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-a": ["gone"]}))
+    chrome = _FakeChrome(targets=[])
+
+    viewer, task = await _start_owned(chrome, state_file, "session-a")
+
+    assert read_state(state_file).tabs == {"session-a": ["created-1"]}
+    assert _attached_targets(chrome) == ["created-1"]
+    await _finish(viewer, task)
+
+
+async def test_without_a_state_file_every_tab_is_shown() -> None:
+    chrome = _FakeChrome(targets=[_PAGE, _OTHER_PAGE])
+    viewer, task = await _start(chrome)
+
+    assert _picker(viewer) == ["page-1", "page-2"]
+    await _finish(viewer, task)
+
+
+_SIGN_IN_SETTING = ChromeBrowserProfileSetup(
+    setup_start_url="https://sso.example.com/start",
+    needs_setup_patterns=[r"https://sso\.example\.com/signin.*"],
+)
+
+
+def _history_at(url: str) -> dict[str, Any]:
+    return {"currentIndex": 0, "entries": [{"id": 1, "url": url, "title": "Sign in"}]}
+
+
+async def test_the_profile_status_follows_the_page() -> None:
+    chrome = _FakeChrome()
+    viewer, task = await _start(chrome, profile_setup=_SIGN_IN_SETTING)
+    assert viewer.of_type("profile") == [{"type": "profile", "status": "ready"}]
+
+    chrome.history = _history_at("https://sso.example.com/signin?next=1")
+    chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
+    # Unchanged state is not sent again.
+    chrome.emit("Page.navigatedWithinDocument", {})
+    await _settle()
+    # Back on a usable page, the overlay clears.
+    chrome.history = _history_at("https://docs.example.com/home")
+    chrome.emit("Page.frameNavigated", {"frame": {"id": "main-frame"}})
+    await _settle()
+
+    assert viewer.of_type("profile") == [
+        {"type": "profile", "status": "ready"},
+        {"type": "profile", "status": "needs_setup"},
+        {"type": "profile", "status": "ready"},
+    ]
+    await _finish(viewer, task)
+
+
+async def test_the_profile_status_picks_up_the_host_state_file_while_attached(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_PROFILE_STATE_POLL_S", 0.01)
+    state_file = tmp_path / "state.json"
+    viewer, task = await _start(
+        _FakeChrome(), profile_setup=_SIGN_IN_SETTING, state_file=state_file
+    )
+
+    write_state(
+        state_file,
+        ChromeBrowserState(
+            setup=ChromeBrowserSetup(
+                state=SETUP_RUNNING, started_by_session="conv_other", message="Finish signing in."
+            )
+        ),
+    )
+    for _ in range(100):
+        if len(viewer.of_type("profile")) > 1:
+            break
+        await asyncio.sleep(0.01)
+
+    assert viewer.of_type("profile")[-1] == {
+        "type": "profile",
+        "status": "setting_up",
+        "message": "Finish signing in.",
+        "started_by_session": "conv_other",
+    }
+    await _finish(viewer, task)
+
+
+async def test_profile_logs_never_carry_the_page_url(caplog: pytest.LogCaptureFixture) -> None:
+    chrome = _FakeChrome()
+    chrome.history = _history_at("https://sso.example.com/signin?doc=quarterly-plan")
+    with caplog.at_level("INFO", logger="omnigent.runner.chrome_browser"):
+        viewer, task = await _start(chrome, profile_setup=_SIGN_IN_SETTING)
+        await _finish(viewer, task)
+
+    assert viewer.of_type("profile")[-1]["status"] == "needs_setup"
+    assert "sso.example.com" not in caplog.text
