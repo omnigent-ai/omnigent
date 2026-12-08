@@ -88,7 +88,7 @@ from omnigent.server.role_session_modes import (
 from omnigent.server.role_side_chat import refuse_role_side_chat
 from omnigent.server.routes._auth_helpers import require_user
 from omnigent.server.routes._session_create_validation import agent_owner_id
-from omnigent.server.routes.project_board_access import project_board_gate
+from omnigent.server.routes.project_board_access import factory_project, project_board_gate
 from omnigent.server.routes.scheduled_task_permissions import (
     refuse_agent_without_source,
     request_from_agent,
@@ -139,6 +139,13 @@ _DEFAULT_PROJECT_PAGE = 50
 # Seconds before retrying a failed restore of an identity's session (e.g. no host online).
 _HEAL_RETRY_SECONDS = 60.0
 _MAX_PROJECT_PAGE = 200
+
+
+#: Why the board's own agent-team routes refuse a project Factory runs.
+FACTORY_TEAM_REFUSAL = (
+    "Factory runs this project's agent team; change it from the project's Team, "
+    "or with Factory's own tools"
+)
 
 
 def _to_response(project: Project) -> dict[str, Any]:
@@ -627,6 +634,18 @@ def create_projects_router(
             )
         ]
     )
+
+    async def refuse_factory_team_write(request: Request, project_id: str) -> None:
+        """Keep a Factory project's agent team to Factory's own rules: its Team and tools.
+
+        :raises OmnigentError: ``CONFLICT`` where Factory runs the project.
+        """
+        try:
+            project_hex = uuid_to_bytes(project_id).hex()
+        except InvalidUuidError:
+            return
+        if await factory_project(request, project_store, project_hex) is not None:
+            raise OmnigentError(FACTORY_TEAM_REFUSAL, code=ErrorCode.CONFLICT)
 
     async def response(project: Project, viewer: str | None) -> dict[str, Any]:
         identities = await asyncio.to_thread(
@@ -1178,6 +1197,7 @@ def create_projects_router(
             unchanged or oversized text or a blank reason, 409 when the pending
             list is full, 403 for an agent request that doesn't name its session.
         """
+        await refuse_factory_team_write(request, project_id)
         user_id = require_user(request, auth_provider)
         refuse_agent_without_source(request, "Agents proposing persona changes")
         await _require_private_source(request, user_id)
@@ -1330,6 +1350,7 @@ def create_projects_router(
             404 for an unknown project or proposal, 409 when its text changed
             since it was proposed or its role is gone.
         """
+        await refuse_factory_team_write(request, project_id)
         return await _resolve_identity_proposal(request, project_id, proposal_id, accept=True)
 
     @router.delete("/projects/{project_id}/identities/proposals/{proposal_id}")
@@ -1446,6 +1467,7 @@ def create_projects_router(
         Agents may create one directly (``sys_project_identity_create``); it is
         recorded as agent-created, so agents may later edit it too.
         """
+        await refuse_factory_team_write(request, project_id)
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
         await _refuse_role_side_chat(request, user_id, "Creating project identities")
@@ -1551,6 +1573,7 @@ def create_projects_router(
 
         Agents may edit only identities an agent created; owner-made ones stay owner-only.
         """
+        await refuse_factory_team_write(request, project_id)
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
         await _refuse_role_side_chat(request, user_id, "Editing project identities")
@@ -1625,6 +1648,7 @@ def create_projects_router(
         request: Request, project_id: str, identity_id: str
     ) -> dict[str, Any]:
         """Remove an identity; its past sessions stay in the project. Owner only."""
+        await refuse_factory_team_write(request, project_id)
         user_id = require_user(request, auth_provider)
         _refuse_agent_identity_delete(request)
         project = await _owned_project(project_id, user_id)
@@ -1663,6 +1687,7 @@ def create_projects_router(
         itself, the router, the Reviewer or the Merger, and nobody can retire a role that
         still has open tickets or a running session.
         """
+        await refuse_factory_team_write(request, project_id)
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
         await _refuse_role_side_chat(request, user_id, "Retiring project roles")
@@ -1751,6 +1776,7 @@ def create_projects_router(
         request: Request, project_id: str, identity_id: str
     ) -> dict[str, Any]:
         """Bring a retired role back with its persona, defaults and agent. Owner only."""
+        await refuse_factory_team_write(request, project_id)
         user_id = require_user(request, auth_provider)
         if is_agent_call(request):
             raise OmnigentError(
@@ -2132,6 +2158,7 @@ def create_projects_router(
         Agents may call it (``sys_project_identity_session``) to delegate to an
         existing identity.
         """
+        await refuse_factory_team_write(request, project_id)
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
         await _refuse_role_side_chat(request, user_id, "Opening identity sessions")

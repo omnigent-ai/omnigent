@@ -16,6 +16,7 @@ import httpx
 import pytest
 import pytest_asyncio
 
+from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.runner.identity import (
@@ -27,6 +28,7 @@ from omnigent.runtime import pending_elicitations
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.routes._sessions import helpers as session_helpers
 from omnigent.server.routes._sessions import orchestration
+from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.assistant_support import bind_runner, build_app, fake_session_create
@@ -685,7 +687,21 @@ async def test_otto_opens_a_role_of_a_factory_project_through_factory(
     writes_factory: Writes,
 ) -> None:
     project = await _factory_project(writes_factory.client, writes_factory.db_uri, "Factory board")
-    role = await _role(writes_factory.client, ALICE, project, "Product Designer")
+    # Factory's own Team adds a Factory project's roles; the board's routes refuse it.
+    added = await writes_factory.client.post(
+        f"/v1/projects/{project}/factory/identities",
+        json={"name": "Product Designer"},
+        headers=_as(ALICE),
+    )
+    assert added.status_code == 200, added.text
+    role = added.json()["id"]
+    # The role already has its one session, so opening it needs no host.
+    live = _owned_session(writes_factory, ALICE, "Product Designer")
+    writes_factory.app.state.test_conversations.set_conversation_project(live, project)
+    writes_factory.app.state.test_conversations.set_labels(
+        live, {PROJECT_IDENTITY_LABEL_KEY: role}
+    )
+    SqlAlchemyProjectIdentityStore(writes_factory.db_uri).set_active_session(project, role, live)
 
     response = await writes_factory.client.post(
         AGENT_ROLE_SESSIONS_PATH,

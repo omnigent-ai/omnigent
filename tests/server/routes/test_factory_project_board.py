@@ -7,13 +7,14 @@ Factory's own routes, so the two boards can't drift apart.
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
-from omnigent.server.auth import LEVEL_EDIT
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
-from tests.server.routes.test_factory_routes import ALICE, AS_ALICE, AS_BOB, _share
+from tests.server.routes.test_factory_routes import ALICE, AS_ALICE, AS_BOB, _from_agent, _share
 from tests.server.routes.test_project_share_levels import _board
 from tests.server.test_project_access_provider import _seed_session
 
@@ -113,3 +114,56 @@ async def test_agents_follow_factorys_mandate_and_cant_propose_into_the_board_co
         )
         assert snapshot.status_code == 200, snapshot.text
         assert snapshot.json()["project_mandate"] is None
+
+
+async def _team_writes(client: Any, project: str, headers: dict[str, str]) -> list[int]:
+    """The status of every agent-team write on the project board's own routes."""
+    identities = f"{project}/identities"
+    lead = f"{identities}/orchestrator"
+    calls = [
+        client.post(identities, json={"name": "Reviewer"}, headers=headers),
+        client.patch(lead, json={"instructions": "Review everything."}, headers=headers),
+        client.post(f"{lead}/retire", json={"reason": "Not needed"}, headers=headers),
+        client.post(f"{lead}/restore", headers=headers),
+        client.delete(lead, headers=headers),
+        client.post(f"{lead}/session", json={"expected_session_id": None}, headers=headers),
+        client.post(
+            f"{lead}/proposals",
+            json={"instructions": "Be brief.", "reason": "Tone"},
+            headers=headers,
+        ),
+        client.post(f"{identities}/proposals/{'0' * 32}/accept", headers=headers),
+    ]
+    return [(await call).status_code for call in calls]
+
+
+@pytest.mark.asyncio
+async def test_the_boards_agent_team_routes_leave_a_factory_project_to_factory(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    async with _board(db_uri, tmp_path, factory_on=True) as (_, client, project_id, _ticket):
+        project = f"/v1/projects/{project_id}"
+        before = (await client.get(f"{project}/identities", headers=AS_ALICE)).json()["data"]
+
+        assert await _team_writes(client, project, AS_ALICE) == [409] * 8
+        assert await _team_writes(client, project, _from_agent(db_uri, ALICE)) == [409] * 8
+        _share(db_uri, project_id, LEVEL_MANAGE)
+        assert await _team_writes(client, project, AS_BOB) == [409] * 8
+        # Below Manager the board's own gate refuses first, as on any Factory project.
+        _share(db_uri, project_id, LEVEL_EDIT)
+        assert await _team_writes(client, project, AS_BOB) == [403] * 8
+
+        listed = await client.get(f"{project}/identities", headers=AS_BOB)
+        assert listed.status_code == 200, listed.text
+        assert listed.json()["data"] == before
+
+
+@pytest.mark.asyncio
+async def test_the_boards_agent_team_routes_still_serve_a_project_without_factory(
+    runtime_init: None, db_uri: str, tmp_path: Path
+) -> None:
+    async with _board(db_uri, tmp_path, factory_on=False) as (_, client, project_id, _ticket):
+        created = await client.post(
+            f"/v1/projects/{project_id}/identities", json={"name": "Reviewer"}, headers=AS_ALICE
+        )
+        assert created.status_code in (200, 201), created.text
