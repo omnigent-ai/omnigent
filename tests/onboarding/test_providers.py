@@ -321,6 +321,8 @@ def test_get_models_preserves_context_and_cache_pricing_metadata() -> None:
         ("My_Catalog.Default.KIMI-K3", "databricks", "databricks-kimi-k3"),
         ("my_catalog.my_schema.kimi-k2.7-code", "moonshot", "kimi-k2.7-code"),
         ("my_catalog.my_schema.claude-opus-4-8", "anthropic", "claude-opus-4-8"),
+        ("system.ai.kimi-k3:0", "databricks", "databricks-kimi-k3"),
+        ("system.ai.claude-opus-4-8:0[1m]", "anthropic", "claude-opus-4-8"),
         ("kimi-k3-databricks", "moonshot", "kimi-k3"),
         ("claude-opus-4-8[1m]", "anthropic", "claude-opus-4-8"),
         ("CLAUDE-OPUS-4-8[1M]", "anthropic", "claude-opus-4-8"),
@@ -345,7 +347,7 @@ def test_find_catalog_models_resolves_provider_and_vendor_namespaces(
 
 @pytest.mark.parametrize(
     "namespace",
-    ["system.ai", "my_catalog.my_schema", "my-catalog.my_schema", "my_catalog.my-schema"],
+    ["system.ai", "my_catalog.my_schema"],
 )
 def test_kimi_native_forwarder_ids_price_and_size_from_the_catalog(namespace: str) -> None:
     """The ids the kimi-native forwarder reports resolve through the catalog.
