@@ -6833,7 +6833,7 @@ async def test_only_a_roles_own_session_changes_automations_for_it(
     unnamed = {k: v for k, v in side_chat.items() if k != ORCHESTRATION_SOURCE_HEADER}
     refused = await request(unnamed)
     assert refused.status_code == 403, refused.text
-    assert "role's own session" in refused.text
+    assert "Update the runner" in refused.text
     assert (await auth_client.get(url, headers=_headers())).json() == before
     listed = (await auth_client.get("/v1/scheduled-tasks", headers=_headers())).json()
     assert [task["id"] for task in listed["scheduled_tasks"]] == [task_id]
@@ -6929,7 +6929,7 @@ async def test_an_older_runner_naming_no_session_deletes_where_factory_is_off(
     deleted = await auth_client.delete(f"/v1/scheduled-tasks/{task.id}", headers=unnamed)
     if factory_on and continued == "role_side_chat":
         assert deleted.status_code == 403, deleted.text
-        assert "role's own session" in deleted.text
+        assert "Update the runner" in deleted.text
     else:
         assert deleted.status_code == 200, deleted.text
 

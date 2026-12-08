@@ -751,6 +751,16 @@ def _align_stored_workflow(existing: ScheduledTask, fields: dict[str, Any]) -> b
 _AGENT_AUTOMATION_ACTION = "Agent automation changes"
 
 
+def _unnamed_runner_refusal(action: str) -> OmnigentError:
+    """Why a runner that names no session can't change automations here."""
+    return OmnigentError(
+        f"{action} from this runner can't be checked: it doesn't say which session is "
+        "asking, and it hosts a project role's side chat or more sessions than one check "
+        "reads. Update the runner, which names the session",
+        code=ErrorCode.FORBIDDEN,
+    )
+
+
 def _inbox_cursor_task_id(task_id: str) -> str:
     """An Inbox cursor's task ID: bare hex if a UUID, else as the store allocated it.
 
@@ -1055,14 +1065,18 @@ def create_scheduled_tasks_router(
                     conversation_store=conversation_store,
                     permission_store=permission_store,
                 ):
-                    raise OmnigentError(
-                        f"{action} from an agent needs the session it comes from",
-                        code=ErrorCode.FORBIDDEN,
-                    )
-                factory.require_role_lineage_limits(target.id, action)
-                return
-            for session_id in sorted(origin.session_ids):
-                factory.require_role_lineage_limits(session_id, action)
+                    raise _unnamed_runner_refusal(action)
+                checked = [target.id]
+            else:
+                checked = sorted(origin.session_ids)
+            for session_id in checked:
+                try:
+                    factory.require_role_lineage_limits(session_id, action)
+                except OmnigentError as exc:
+                    # A request that names no session could be any of its runner's.
+                    if origin.source is None:
+                        raise _unnamed_runner_refusal(action) from exc
+                    raise
 
         await asyncio.to_thread(refuse)
 
