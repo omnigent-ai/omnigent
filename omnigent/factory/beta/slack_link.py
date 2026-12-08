@@ -314,7 +314,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             # Forwards the link left queued for the Lead don't run once it's gone.
             await drop_queued_forwards(request.app, caller.project, key)
         except Exception:
-            # The link is removed either way; a forward left queued still runs, as before.
+            # The link stays removed; forwards still queued will run.
             _logger.exception("Could not drop the queued forwards of Slack link %s", key)
         return {"object": "project.slack_link", "id": key, "deleted": True}
 

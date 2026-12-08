@@ -70,7 +70,9 @@ async def withdraw_link_forwards(
     from omnigent.entities import ConversationItem, MessageData
     from omnigent.factory.session_messaging import came_through_link
 
-    conv = await asyncio.to_thread(inputs.conversations.get_conversation, session_id)
+    conv = await asyncio.to_thread(
+        inputs.conversations.get_conversation, session_id, label_keys=()
+    )
     if conv is None or conv.project_id != project_id:
         return None
 

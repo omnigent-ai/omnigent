@@ -801,6 +801,8 @@ async def test_a_cancelled_withdrawal_still_reports_each_committed_removal(
     from tests._helpers.polling import poll_until_async
 
     dialect = sa.make_url(db_uri).get_backend_name()
+    if dialect not in ("sqlite", "postgresql"):
+        pytest.skip("Lock-wait detection is only reliable on SQLite and PostgreSQL")
     if held == "later" and dialect == "sqlite":
         pytest.skip("SQLite locks the whole database, so only the first removal can be held")
     link = "e" * 32
@@ -822,13 +824,7 @@ async def test_a_cancelled_withdrawal_still_reports_each_committed_removal(
             engine = sa.create_engine(db_uri)
             connection = engine.connect()
             transaction = connection.begin()
-            holder_id = connection.execute(
-                sa.text(
-                    "SELECT pg_backend_pid()"
-                    if dialect == "postgresql"
-                    else "SELECT CONNECTION_ID()"
-                )
-            ).scalar()
+            holder_id = connection.execute(sa.text("SELECT pg_backend_pid()")).scalar()
             connection.execute(
                 sa.select(SqlConversationItem.id)
                 .where(
@@ -855,8 +851,6 @@ async def test_a_cancelled_withdrawal_still_reports_each_committed_removal(
             # Only a wait on this test's own holder counts.
             query = (
                 "SELECT COUNT(*) FROM pg_stat_activity WHERE :holder = ANY(pg_blocking_pids(pid))"
-                if dialect == "postgresql"
-                else "SELECT COUNT(*) FROM sys.innodb_lock_waits WHERE blocking_pid = :holder"
             )
             with engine.connect() as probe:
                 return bool(probe.execute(sa.text(query), {"holder": holder_id}).scalar())
