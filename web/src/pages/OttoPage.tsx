@@ -9,14 +9,13 @@ import { OttoIcon } from "@/components/icons/OttoIcon";
 import { Button } from "@/components/ui/button";
 import { Dialog, DialogContent, DialogTitle } from "@/components/ui/dialog";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-import { cn } from "@/lib/utils";
 import { useAppWindowFocused } from "@/lib/windowFocus";
 import { ActivityDrawer } from "@/otto/ActivityDrawer";
 import { NeedsYouList, NeedsYouPanel } from "@/otto/NeedsYouPanel";
 import { OttoAlertsBlockedNote } from "@/otto/OttoNotificationSettings";
 import type { ConversationItem } from "@/lib/conversationItems";
 import { getSessionDraft, setSessionDraft } from "@/lib/sessionDrafts";
-import { OttoGreeting } from "@/otto/OttoChatView";
+import { OttoChatHeader, OttoGreeting } from "@/otto/OttoChatView";
 import { markOttoOpened } from "@/otto/ottoApi";
 import {
   useMarkOttoSeen,
@@ -129,6 +128,7 @@ export function OttoPage() {
     greeting,
     onOpenThread: openActivity,
     sessionId,
+    working: status.data?.state === "working" || starting,
   });
 
   if (status.isPending || (opened.isPending && status.data?.state === "not_started")) {
@@ -161,13 +161,12 @@ export function OttoPage() {
   return (
     <div className="flex h-full min-h-0" data-testid="otto-page">
       <section aria-label="Chat with Otto" className="flex min-w-0 flex-1 flex-col">
-        <header className="flex items-center gap-2 px-4 pt-4 pb-2 md:px-6">
-          <OttoIcon className={cn("size-6", working && "otto-working")} aria-hidden />
-          <h1 className="text-2xl font-normal">Otto</h1>
+        {/* Otto's avatar is centred over the chat, as a session's agent is; this row keeps Activity. */}
+        <header className="flex items-center justify-end px-4 pt-3 md:px-6">
+          <h1 className="sr-only">Otto</h1>
           <Button
             variant="ghost"
             size="sm"
-            className="ml-auto"
             onClick={() => openActivity(null)}
             data-testid="otto-activity-button"
           >
@@ -199,7 +198,7 @@ export function OttoPage() {
         </div>
         <div className="flex min-h-0 flex-1 flex-col" data-testid="otto-chat">
           {sessionId === null ? (
-            <div className="px-4 py-3 md:px-6">{greeting}</div>
+            <OttoChatHeader working={working}>{greeting}</OttoChatHeader>
           ) : (
             <FullSessionChat
               sessionId={sessionId}
@@ -208,6 +207,7 @@ export function OttoPage() {
               presentation={presentation}
               workspaceDetails={false}
               hostReadOnly
+              column
             />
           )}
         </div>

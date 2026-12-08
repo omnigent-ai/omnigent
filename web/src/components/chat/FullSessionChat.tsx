@@ -33,6 +33,7 @@ export function FullSessionChat({
   presentation,
   workspaceDetails = true,
   hostReadOnly = false,
+  column = false,
 }: {
   sessionId: string;
   /** Space below the composer matches its sides, for a pane that frames it on all edges. */
@@ -46,6 +47,8 @@ export function FullSessionChat({
   workspaceDetails?: boolean;
   /** Show the host without the menu that reconnects or moves the session. */
   hostReadOnly?: boolean;
+  /** Lay the chat out in a session's centred reading column. */
+  column?: boolean;
 }) {
   const { session } = useSession(sessionId);
   const canEdit = useCanEdit(sessionId);
@@ -56,6 +59,7 @@ export function FullSessionChat({
     evenComposerPadding,
     transcriptTopInset,
     presentation,
+    column,
     readOnly: !canEdit || session === null || readOnlyReason !== null,
   };
   return (

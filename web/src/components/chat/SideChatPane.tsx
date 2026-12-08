@@ -17,6 +17,7 @@ import { toast } from "sonner";
 import { useIsMutating, useQueryClient } from "@tanstack/react-query";
 import { type AnyBlock, orderedTranscriptItemIds } from "@/lib/blocks";
 import { getCurrentAuthorId } from "@/lib/identity";
+import { CHAT_COLUMN_WIDTH } from "@/pages/chatLayout";
 import type {
   ComposerKeyboardEvent,
   ComposerPasteEvent,
@@ -395,6 +396,7 @@ export function SideChatPane({
   transcriptTopInset,
   gridComposer,
   presentation,
+  column = false,
 }: {
   childId: string;
   selectionParentId?: string;
@@ -415,8 +417,11 @@ export function SideChatPane({
    */
   gridComposer?: GridComposerSlots;
   presentation?: ChatPresentation;
+  /** Lay the messages and composer out in a session's centred reading column. */
+  column?: boolean;
 }) {
   const pending = isPendingSideChat(childId);
+  const columnClassName = column ? cn("mx-auto w-full", CHAT_COLUMN_WIDTH) : undefined;
   // A grid cell edits its own composer entry, apart from a sub-agent tab of the same id.
   const composerKey = gridComposer ? gridCellComposerKey(childId) : childId;
   // Review comments are part of a grid cell's draft, so replacing the draft asks first.
@@ -793,7 +798,7 @@ export function SideChatPane({
                   )}
                 </div>
               ) : (
-                <div ref={listRef} className="flex flex-col gap-4">
+                <div ref={listRef} className={cn("flex flex-col gap-4", columnClassName)}>
                   <EditSentMessageContext.Provider
                     value={readOnly || starting ? null : editSentMessage}
                   >
@@ -867,7 +872,13 @@ export function SideChatPane({
             />
           )}
           {(!fullSession || !readOnly) && (
-            <div className={cn("shrink-0 px-3 pt-3", evenComposerPadding ? "pb-3" : "pb-5")}>
+            <div
+              className={cn(
+                "shrink-0 px-3 pt-3",
+                evenComposerPadding ? "pb-3" : "pb-5",
+                columnClassName,
+              )}
+            >
               {readOnly ? (
                 <p className="rounded-md border border-border bg-muted/40 px-3 py-2 text-center text-sm text-muted-foreground">
                   This side chat has ended and can’t be continued.

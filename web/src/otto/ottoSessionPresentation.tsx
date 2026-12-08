@@ -9,7 +9,7 @@ import { automaticContentKind } from "@/lib/backgroundTurns";
 import type { AnyBlock } from "@/lib/blocks";
 import type { ConversationItem } from "@/lib/conversationItems";
 import type { Bubble } from "@/lib/renderItems";
-import { OttoCardView, OttoReceipts } from "./OttoChatView";
+import { OttoCardView, OttoChatHeader, OttoReceipts } from "./OttoChatView";
 import {
   type OttoTranscriptView,
   type OttoTurn,
@@ -136,13 +136,16 @@ export function useOttoPresentation({
   greeting,
   onOpenThread,
   sessionId = null,
+  working = false,
 }: {
   items: ConversationItem[];
-  /** Shown above an empty conversation. */
+  /** Shown under Otto's avatar on an empty conversation. */
   greeting: ReactNode;
   onOpenThread: (counterpart: string) => void;
   /** Otto's session, where a suggestion's "Do it" sends the person's message. */
   sessionId?: string | null;
+  /** Whether Otto is busy, which its avatar shows. */
+  working?: boolean;
 }): ChatPresentation {
   const view = useMemo(() => ottoTranscriptView(items), [items]);
   const streamedAutomatic = useConversationEntryValue(
@@ -155,7 +158,9 @@ export function useOttoPresentation({
   );
   return useMemo<ChatPresentation>(
     () => ({
-      header: (empty) => (empty ? greeting : null),
+      header: (empty) => (
+        <OttoChatHeader working={working}>{empty ? greeting : null}</OttoChatHeader>
+      ),
       assistant: { name: "Otto", icon: <OttoIcon className="size-4" aria-hidden /> },
       hiddenItemIds: view.hiddenItemIds,
       hiddenCallIds: view.hiddenCallIds,
@@ -163,6 +168,6 @@ export function useOttoPresentation({
       responseExtras: (bubbles) => ottoRowExtras(bubbles, view, onOpenThread, sessionId),
       permissionPicker: <OttoPermissionPicker />,
     }),
-    [greeting, view, hidesBlock, onOpenThread, sessionId],
+    [greeting, view, hidesBlock, onOpenThread, sessionId, working],
   );
 }

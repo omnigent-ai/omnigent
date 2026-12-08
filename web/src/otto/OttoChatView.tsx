@@ -1,7 +1,7 @@
 // Otto's chat: only the person and Otto. Agent traffic never appears here; Otto's own
 // tool use folds into one status line per turn, and what it messaged or heard from
 // shows as quiet receipt lines under its message.
-import { useState } from "react";
+import { type ReactNode, useState } from "react";
 import { ChevronRightIcon } from "lucide-react";
 
 import { ProseMarkdown } from "@/components/blocks/ChatMarkdown";
@@ -132,7 +132,7 @@ export function OttoCardView({ id, card }: { id: string; card: OttoCard }) {
   return (
     <section
       aria-label={card.title}
-      className="ml-7 flex max-w-xl flex-col gap-2 rounded-xl border border-border p-3"
+      className="flex max-w-xl flex-col gap-2 rounded-xl border border-border p-3"
       data-testid="otto-card"
     >
       <h3 className="text-ui font-medium">{card.title}</h3>
@@ -220,6 +220,34 @@ export function greetingText(needsYouCount: number): string {
   return `Hi, I'm Otto. I keep an eye on your projects and show you only what needs you. ${needs} I'll always ask before I change anything.`;
 }
 
+/**
+ * Otto's avatar, large and centred over its chat as a session shows its agent, with anything
+ * below it, such as the greeting on an empty chat.
+ */
+export function OttoChatHeader({
+  working = false,
+  children,
+}: {
+  working?: boolean;
+  children?: ReactNode;
+}) {
+  return (
+    <div
+      className="flex shrink-0 flex-col items-center gap-3 px-4 pt-2"
+      data-testid="otto-chat-header"
+    >
+      <span
+        role="img"
+        aria-label="Otto"
+        className="m-1 flex size-12 items-center justify-center rounded-full border border-border/70 bg-background bg-radial from-background via-muted/30 to-muted shadow-sm ring-4 ring-muted/20"
+      >
+        <OttoIcon aria-hidden className={cn("size-7", working && "otto-working")} />
+      </span>
+      {children}
+    </div>
+  );
+}
+
 export function OttoGreeting({
   needsYouCount,
   starting,
@@ -234,34 +262,35 @@ export function OttoGreeting({
   const [showLimits, setShowLimits] = useState(false);
   if (starting) {
     return (
-      <div className="flex items-center gap-2 text-ui text-muted-foreground" role="status">
-        <OttoAvatar working />
+      <p className="text-ui text-muted-foreground" role="status">
         Getting ready…
-      </div>
+      </p>
     );
   }
   return (
-    <div className="flex gap-2" data-testid="otto-greeting">
-      <OttoAvatar />
-      <div className="flex flex-col gap-2">
+    <div
+      className="flex max-w-xl flex-col items-center gap-2 text-center"
+      data-testid="otto-greeting"
+    >
+      <div className="flex flex-col items-center gap-2">
         <p className="text-ui">{greetingText(needsYouCount)}</p>
         <button
           type="button"
           aria-expanded={showLimits}
           onClick={() => setShowLimits((value) => !value)}
-          className="self-start text-sm text-muted-foreground underline underline-offset-3 hover:text-foreground"
+          className="text-sm text-muted-foreground underline underline-offset-3 hover:text-foreground"
         >
           What I can and can't do
         </button>
         {showLimits && (
-          <ul className="list-disc pl-5 text-sm text-muted-foreground">
+          <ul className="list-disc pl-5 text-left text-sm text-muted-foreground">
             <li>I read your projects, tickets and sessions, and draft things for you.</li>
             <li>I message your own Leads and roles for you.</li>
             <li>I ask before I create, change or close anything.</li>
             <li>I never approve or sign off for you, push or publish, or share your work.</li>
           </ul>
         )}
-        <div className="flex flex-wrap gap-1.5 pt-1">
+        <div className="flex flex-wrap justify-center gap-1.5 pt-1">
           {STARTER_CHIPS.map((chip) => (
             <Button
               key={chip.label}

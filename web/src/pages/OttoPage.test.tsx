@@ -1,4 +1,4 @@
-import { fireEvent, screen, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -173,6 +173,36 @@ describe("Otto's first run", () => {
 });
 
 describe("Otto's chat", () => {
+  it("lays out like a session's chat: Otto's avatar centred on top, the greeting under it", async () => {
+    vi.mocked(getOttoStatus).mockResolvedValue(status({ firstRun: true }));
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+
+    const header = await screen.findByTestId("otto-chat-header");
+    expect(within(header).getByRole("img", { name: "Otto" })).toBeInTheDocument();
+    expect(within(header).getByTestId("otto-greeting")).toBeInTheDocument();
+    expect(chat.props).toMatchObject({ column: true });
+    // No title row: the page heading is for screen readers, and Activity stays.
+    expect(screen.getByRole("heading", { name: "Otto" })).toHaveClass("sr-only");
+    expect(screen.getByTestId("otto-activity-button")).toBeInTheDocument();
+
+    // Once there are messages, only the avatar stays on top.
+    const presentation = chat.props?.presentation as ChatPresentation;
+    cleanup();
+    render(<div>{presentation.header?.(false)}</div>);
+    expect(screen.getByRole("img", { name: "Otto" })).toBeInTheDocument();
+    expect(screen.queryByTestId("otto-greeting")).toBeNull();
+  });
+
+  it("shows Otto working on its avatar", async () => {
+    vi.mocked(getOttoStatus).mockResolvedValue(status({ state: "working" }));
+    renderWithOtto(<OttoPage />, { path: "/otto" });
+
+    const avatar = within(await screen.findByTestId("otto-chat-header")).getByRole("img", {
+      name: "Otto",
+    });
+    expect(avatar.querySelector("svg")).toHaveClass("otto-working");
+  });
+
   it("shows Otto's session in the normal session chat, without workspace details", async () => {
     vi.mocked(listOttoItems).mockResolvedValue([
       text("user", "Hi"),
