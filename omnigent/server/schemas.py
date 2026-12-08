@@ -4525,6 +4525,25 @@ class PermissionObject(BaseModel):
 # discipline (loose by default).
 
 
+class StreamEventModelDump(dict[str, Any]):
+    """
+    ``model_dump()`` output of a :data:`ServerStreamEvent` variant.
+
+    Marker subclass returned by :meth:`_SSEEventBase.model_dump`. A
+    payload of this type is, by construction, already the canonical
+    wire form of its event: validating it against the union and
+    dumping again reproduces the identical dict. The session
+    live-tail SSE stream relays thousands of these per turn, so its
+    serializer recognizes the marker (plus an unmodified field set —
+    see :func:`is_canonical_stream_event_dump`) and skips that
+    validate-and-redump round trip on the hot path. Dumps produced
+    with non-default options (``exclude_none``, ``mode="json"``, ...)
+    are not fixed points of that round trip and stay plain dicts.
+    """
+
+    __slots__ = ()
+
+
 class _SSEEventBase(BaseModel):
     """
     Common base for every SSE event payload model.
@@ -4556,6 +4575,27 @@ class _SSEEventBase(BaseModel):
     sequence_number: int | None = None
 
     model_config = ConfigDict(extra="ignore")
+
+    def model_dump(self, **kwargs: Any) -> dict[str, Any]:
+        """
+        Dump this event, marking default-option dumps as canonical.
+
+        A bare ``model_dump()`` output round-trips through
+        ``TypeAdapter.validate_python`` back to the same dict, so the
+        SSE serializer can treat it as already-validated wire data
+        (see :class:`StreamEventModelDump`). Any option that changes
+        the emitted shape — ``exclude_none``, ``mode="json"``,
+        ``include``/``exclude``, ... — breaks that fixed point, so
+        those dumps are returned unmarked and re-validated as before.
+
+        :param kwargs: Forwarded to ``BaseModel.model_dump``.
+        :returns: The dumped payload; a :class:`StreamEventModelDump`
+            when dumped with default options, else a plain dict.
+        """
+        dumped = super().model_dump(**kwargs)
+        if kwargs:
+            return dumped
+        return StreamEventModelDump(dumped)
 
 
 # ── Session-scoped events (session.*) ──────────────────────────────
@@ -6375,21 +6415,50 @@ ServerStreamEvent = Annotated[
 ]
 
 
-# Frozen set of every wire ``type`` literal across the union.
-# Derived from :data:`ServerStreamEvent` so adding a new event variant
-# to the union automatically updates the drift-detection set — there
-# is no second list to keep in sync.
+# Wire ``type`` literal → variant class, derived from
+# :data:`ServerStreamEvent` so adding a new event variant to the union
+# automatically updates it — there is no second list to keep in sync.
 #
 # ``ServerStreamEvent`` is ``Annotated[A | B | ..., Field(...)]``;
 # ``get_args`` returns ``(A | B | ..., FieldInfo)``. The first element
 # is the union, whose own ``get_args`` yields the variant classes.
-_KNOWN_EVENT_TYPES: frozenset[str] = frozenset(
-    # ``model_fields["type"].annotation`` is the ``Literal[...]``
-    # carried by each variant; ``.__args__[0]`` extracts the
-    # single string literal.
-    cls.model_fields["type"].annotation.__args__[0]
+# ``model_fields["type"].annotation`` is the ``Literal[...]`` carried
+# by each variant; ``.__args__[0]`` extracts the single string literal.
+STREAM_EVENT_VARIANT_BY_TYPE: dict[str, type[_SSEEventBase]] = {
+    cls.model_fields["type"].annotation.__args__[0]: cls
     for cls in get_args(get_args(ServerStreamEvent)[0])
-)
+}
+
+# Frozen set of every wire ``type`` literal across the union.
+_KNOWN_EVENT_TYPES: frozenset[str] = frozenset(STREAM_EVENT_VARIANT_BY_TYPE)
+
+
+def is_canonical_stream_event_dump(event: Any, event_type: str) -> bool:
+    """
+    Return whether *event* is a variant dump the SSE serializer can emit as-is.
+
+    True when *event* is a :class:`StreamEventModelDump` whose key set
+    still equals its variant's fields — i.e. produced by
+    :meth:`_SSEEventBase.model_dump` and not reshaped since. Such a
+    dict equals what validating it against :data:`ServerStreamEvent`
+    and dumping again would produce, so the session live-tail stream
+    skips the re-validation round trip for it. ``False`` for anything
+    else (raw dicts, ``exclude_none`` dumps, payloads mutated after
+    dumping — e.g. an extra key appended to a dump), which keeps the
+    union's coercion, defaults, extra-key dropping and field ordering
+    on the wire exactly as before.
+
+    :param event: Candidate event payload from the stream.
+    :param event_type: The event's ``type`` literal, e.g.
+        ``"response.output_text.delta"``.
+    :returns: ``True`` when *event* may be serialized verbatim.
+    """
+    if type(event) is not StreamEventModelDump:
+        return False
+    variant = STREAM_EVENT_VARIANT_BY_TYPE.get(event_type)
+    if variant is None:
+        return False
+    return event.keys() == variant.model_fields.keys()
 
 
 def is_known_event(name: str) -> bool:

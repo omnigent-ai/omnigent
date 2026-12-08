@@ -55,6 +55,7 @@ from omnigent.server.schemas import (
     McpServerStartup,
     SandboxStatus,
     ServerStreamEvent,
+    is_canonical_stream_event_dump,
 )
 from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL as _TURN_LEVEL_CAP_LABEL
 from omnigent.spec.types import (
@@ -641,6 +642,30 @@ _ALLOWED_EVENT_TYPES: frozenset[str] = CLIENT_SESSION_EVENT_TYPES | _RUNNER_SESS
 
 
 _SERVER_STREAM_EVENT_ADAPTER: TypeAdapter[ServerStreamEvent] = TypeAdapter(ServerStreamEvent)
+
+
+def canonical_stream_event_payload(event: dict[str, Any], event_type: str) -> dict[str, Any]:
+    """
+    Return the wire payload for one session-stream event.
+
+    Fast path for the SSE live tail: events published as a variant's
+    ``model_dump()`` output are already the exact dict the union
+    round trip would produce, so they are returned verbatim (see
+    :func:`omnigent.server.schemas.is_canonical_stream_event_dump`).
+    Every other event — raw dicts, ``exclude_none`` dumps, payloads
+    modified after dumping — is validated against
+    :data:`_SERVER_STREAM_EVENT_ADAPTER` and re-dumped exactly as
+    before, preserving coercion, defaults, extra-key dropping and
+    field order on the wire.
+
+    :param event: The event dict from ``session_stream.subscribe``.
+    :param event_type: The event's ``type`` literal, e.g.
+        ``"response.output_text.delta"``.
+    :returns: The payload dict to JSON-encode into the SSE frame.
+    """
+    if is_canonical_stream_event_dump(event, event_type):
+        return event
+    return _SERVER_STREAM_EVENT_ADAPTER.validate_python(event).model_dump()
 
 
 # custom-lint: disable-next=workspace-scoped-cache -- set of Task objects

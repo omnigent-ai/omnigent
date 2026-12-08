@@ -249,7 +249,6 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _PI_NATIVE_WRAPPER_LABEL_VALUE,
     _RUNNER_CONVICTION_POLL_S,
     _RUNNER_FORWARD_TIMEOUT,
-    _SERVER_STREAM_EVENT_ADAPTER,
     _SESSION_STREAM_HEARTBEAT_INTERVAL_S,
     _SESSION_TURN_END_HISTORY_LIMIT,
     _SHARED_DISCOVERY_KEY,
@@ -287,6 +286,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _session_turn_end_notifications,
     _unbound_managed_launch_tasks,
     build_policy_engine,
+    canonical_stream_event_payload,
     get_agent_cache,
     get_caps,
     get_server_host_registry,
@@ -11066,7 +11066,7 @@ async def _stream_live_events(
                     raise ValueError(
                         f"session stream event missing string ``type`` field: {event!r}",
                     )
-                validated = _SERVER_STREAM_EVENT_ADAPTER.validate_python(event)
+                payload = canonical_stream_event_payload(event, event_type)
                 if event_type == "session.child_session.updated":
                     try:
                         await require_session_scope(request, event["child_session_id"], "read")
@@ -11074,7 +11074,7 @@ async def _stream_live_events(
                         if error.code == ErrorCode.NOT_FOUND:
                             continue
                         raise
-                yield _format_sse(event_type, validated.model_dump())
+                yield _format_sse(event_type, payload)
     except session_stream.SubscriberOverflowError:
         _logger.warning(
             "session stream subscriber overflowed for %s; closing for snapshot reconnect",
