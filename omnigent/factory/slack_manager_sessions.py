@@ -17,14 +17,25 @@ if TYPE_CHECKING:
 
 def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
     """Wire lazy session-side capabilities; registration opens no store and runs no query."""
+
+    def require_enabled(owner: str | None) -> None:
+        if not runtime.slack_managers_enabled(owner):
+            raise OmnigentError("Factory is disabled", code=ErrorCode.CONFLICT)
+
     # Scheduling for per-project Factory automations moves to the project service
     # in a later change; today it runs on the session plane.
-    runtime.slack_manager_tasks = lambda: getattr(state, "scheduled_task_store", None)
+    def manager_tasks() -> Any:
+        if not runtime.slack_managers_enabled():
+            return None
+        return getattr(state, "scheduled_task_store", None)
+
+    runtime.slack_manager_tasks = manager_tasks
     runtime.slack_manager_permissions = state.permission_store
 
     def manager_session_problem(
         task: ScheduledTask, source: Conversation
     ) -> tuple[str, str] | None:
+        require_enabled(task.user_id)
         from omnigent.server.scheduled.fire import check_continued_session
 
         return check_continued_session(
@@ -33,7 +44,8 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
 
     runtime.slack_manager_session_problem = manager_session_problem
 
-    def manager_session_deps() -> FireDeps:
+    def manager_session_deps(owner: str | None) -> FireDeps:
+        require_enabled(owner)
         from omnigent.server.scheduled.fire import FireDeps
 
         return FireDeps(
@@ -56,7 +68,7 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
         owner: str | None, host_id: str | None, project_id: str, execution_target: str
     ) -> ManagerPlacement | None:
         return await check_private_manager_host(
-            manager_session_deps(),
+            manager_session_deps(owner),
             owner,
             host_id,
             project_id=project_id,
@@ -68,9 +80,10 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
     def create_manager_session(
         task: ScheduledTask, labels: dict[str, str]
     ) -> PreparedManagerSession:
+        require_enabled(task.user_id)
         from omnigent.server.scheduled.fire import _discard_session
 
-        deps = manager_session_deps()
+        deps = manager_session_deps(task.user_id)
         loop = runtime.slack_manager_loop
         try:
             caller_loop = asyncio.get_running_loop()
@@ -105,7 +118,7 @@ async def check_private_manager_host(
     from omnigent.stores.host_store import host_is_live
 
     factory = getattr(deps.app_state, "factory", None)
-    if factory is None or project_id is None:
+    if factory is None or not factory.slack_managers_enabled(owner) or project_id is None:
         raise OmnigentError("This server can't place the manager", code=ErrorCode.CONFLICT)
     project = await asyncio.to_thread(factory.project, project_id, refresh_gate=False)
     if project is None or scheduled_task_owner_id(project.user_id) != scheduled_task_owner_id(
@@ -172,6 +185,9 @@ async def prepare_private_manager_session(
     from omnigent.factory.slack_trigger import ManagerHostUnavailableError, factory_target
     from omnigent.server.scheduled import fire as _fire
 
+    factory = getattr(deps.app_state, "factory", None)
+    if factory is None or not factory.slack_managers_enabled(task.user_id):
+        raise OmnigentError("Factory is disabled", code=ErrorCode.CONFLICT)
     if factory_target(task.prompt) is None or task.session_mode != "continue":
         raise OmnigentError("A Slack manager continuation is required", code=ErrorCode.CONFLICT)
     if task.execution_target == "connected_host" and task.host_id is None:

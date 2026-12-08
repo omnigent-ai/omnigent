@@ -310,6 +310,7 @@ class FactoryRuntime:
         factory_tables_ready: Callable[[], bool] | None = None,
         sql_grants_ready: Callable[[], bool] | None = None,
         owner_handoffs_enabled: Callable[[], bool] | None = None,
+        slack_managers_enabled: Callable[[str | None], bool] | None = None,
         register_session_delete_hook: bool = True,
         role_deletion_enabled: Callable[[], bool] | None = None,
     ) -> None:
@@ -317,6 +318,7 @@ class FactoryRuntime:
         self._tables_ready = factory_tables_ready or (lambda: True)
         self._sql_grants_ready = sql_grants_ready or self.tables_ready
         self._owner_handoffs_enabled = owner_handoffs_enabled or (lambda: False)
+        self._slack_managers_enabled = slack_managers_enabled or (lambda _owner: False)
         self._session_ids = session_ids or (lambda: UUID_SESSION_IDS)
         self.slack_manager_tasks: Callable[[], Any] = lambda: None
         self.slack_manager_permissions: Any = None
@@ -596,6 +598,10 @@ class FactoryRuntime:
         from omnigent.factory.slack_manager_sessions import configure_slack_managers
 
         configure_slack_managers(self, app_state)
+
+    def slack_managers_enabled(self, owner_id: str | None = None) -> bool:
+        """Read the deployment's live Factory gate before any Slack manager work."""
+        return self._slack_managers_enabled(owner_id)
 
     def may_be_enabled(self) -> bool:
         """Whether an unknown project owner could have Factory enabled. Runs no query."""
@@ -2032,14 +2038,19 @@ class FactoryRuntime:
     def _retention_run(self, holder: str) -> None:
         from omnigent.factory.beta.workers import run_purge, run_sweep
 
-        try:
-            run_purge(self.beta, holder=holder)
+        def stop_managers(project_id: str) -> None:
+            if not self.slack_managers_enabled():
+                return
             from omnigent.factory.beta.slack_manager import stop_deleted_project_managers
 
+            stop_deleted_project_managers(self, project_id)
+
+        try:
+            run_purge(self.beta, holder=holder)
             run_sweep(
                 self.beta,
                 holder=holder,
-                before_delete=lambda project: stop_deleted_project_managers(self, project),
+                before_delete=stop_managers,
             )
         except Exception:
             _logger.exception("Factory beta retention run failed")

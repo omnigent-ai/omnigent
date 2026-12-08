@@ -3233,6 +3233,7 @@ def create_app(
         FactoryRuntime(
             project_store.storage_location,
             enabled_for=factory_enabled_for,
+            slack_managers_enabled=factory_enabled_for,
             may_be_enabled=lambda: app.state.feature_flags.may_be_enabled(Feature.FACTORY),
             background_enabled=lambda: deployment_gate_enabled(
                 app.state.factory_background_gate, "factory_background_gate"

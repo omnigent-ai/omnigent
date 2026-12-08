@@ -57,7 +57,7 @@ def manager_mutation_problem(
     """Apply the binding's ownership policy to a stored automation."""
     if (
         factory_target(task.prompt) != target
-        or not factory.may_be_enabled()
+        or not factory.slack_managers_enabled(task.user_id)
         or not factory.enabled_for(task.user_id)
     ):
         return None
@@ -187,6 +187,8 @@ def matches(task: ScheduledTask, project_id: str, binding: dict[str, Any]) -> bo
 
 
 def manager_lead_started(factory: FactoryRuntime, project: Project) -> bool:
+    if not factory.slack_managers_enabled(project.user_id):
+        return False
     source = factory.live_router_session(project)
     return source is not None and source.host_id is not None
 
@@ -199,6 +201,8 @@ def manager_state(
     lead_started: bool | None = None,
 ) -> str:
     """Report the watcher's state; one that differs from its canonical form needs Repair."""
+    if not factory.slack_managers_enabled(project.user_id):
+        return "needs_repair"
     if binding.get("manager_state") == "needs_repair":
         return "needs_repair"
     tasks = factory.slack_manager_tasks()
@@ -269,7 +273,7 @@ def pause_unbound_manager(
     target: tuple[str, str],
 ) -> str | None:
     """Classify a binding without writing it; guard any task pause against owner edits."""
-    if not factory.enabled_for(task.user_id):
+    if not factory.slack_managers_enabled(task.user_id) or not factory.enabled_for(task.user_id):
         return "Factory is disabled for this owner; this run was skipped."
     project_id, binding_id = target
     project = factory.project(project_id, refresh_gate=False)
@@ -612,6 +616,8 @@ def cleanup_pending_manager(
     expected_snapshot: ScheduledTask | None = None,
 ) -> RetirementAction | None:
     """Retire a displaced link-created watcher that still targets this link."""
+    # Bounded retention belongs to the workspace, even after its owner is disabled.
+    _require_enabled(factory, None if bounded else actor)
     pending = payload.get(PENDING_MANAGER_RETIREMENT)
     if pending is None:
         return None
@@ -742,6 +748,7 @@ def synchronize_manager_state(
     prepared: bool = False,
 ) -> dict[str, Any]:
     """Converge the current task to the latest binding state without holding a beta lock."""
+    _require_enabled(factory, owner)
     tasks = factory.slack_manager_tasks()
     target = (project_id, binding_id)
     for _ in range(8):
@@ -794,6 +801,7 @@ def ensure_manager(
     placement: ManagerPlacement,
 ) -> dict[str, Any]:
     """Rebuild a canonical watcher; the binding is the only source of desired state."""
+    _require_enabled(factory, project.user_id)
     tasks = factory.slack_manager_tasks()
     if tasks is None:
         raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
@@ -972,8 +980,14 @@ def _require_owner(task: ScheduledTask, owner: str | None) -> None:
         raise OmnigentError("The Slack manager belongs to another owner", code=ErrorCode.CONFLICT)
 
 
+def _require_enabled(factory: FactoryRuntime, owner: str | None = None) -> None:
+    if not factory.slack_managers_enabled(owner):
+        raise OmnigentError("Factory is disabled", code=ErrorCode.CONFLICT)
+
+
 def stop_deleted_project_managers(factory: FactoryRuntime, project_id: str) -> None:
     """Stop a deleted project's managers before retention discards their binding records."""
+    _require_enabled(factory)
     store = factory.beta
     lease = f"slack-manager-cleanup:{current_workspace_id()}:{project_id}"
     holder = uuid.uuid4().hex

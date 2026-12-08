@@ -527,6 +527,14 @@ async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
         app.state.factory_background_gate = lambda: True
     elif features == "background-closed":
         app.state.factory_background_gate = lambda: False
+    managers_enabled = app.state.factory.slack_managers_enabled()
+    assert app.state.factory.slack_manager_check_host is not None
+    if not managers_enabled:
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            app.state.factory.configure_slack_managers(app.state)
+        assert statements == []
+        assert app.state.factory.slack_manager_tasks() is None
+        assert app.state.factory.slack_manager_executor._executor is None
     async with app.router.lifespan_context(app):
         factory = app.state.factory
         if features in {"", "background-closed"}:
@@ -556,6 +564,8 @@ async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
         task = app.state.factory_retention_task
         assert task is not None and not task.done()
         assert app.state.factory in session_hooks._hooks
+        assert factory.slack_manager_preflight is not None
+        assert factory.slack_manager_mutation_problem is not None
         if features == "closes-later":
             workers = [
                 worker
@@ -635,7 +645,10 @@ async def test_retention_asks_the_gate_before_each_run(
     store.close()
 
     runtime = FactoryRuntime(
-        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
+        db_uri,
+        enabled_for=lambda _owner: True,
+        slack_managers_enabled=lambda _owner: True,
+        access_provider=DefaultProjectAccessProvider(),
     )
     runtime.slack_manager_tasks = lambda: tasks
     runtime.slack_manager_permissions = SqlAlchemyPermissionStore(db_uri)

@@ -347,7 +347,13 @@ async def test_manager_setup_retries_a_named_host_only_once(
 
 
 @pytest.mark.asyncio
-async def test_ordinary_patch_stream_is_not_buffered_before_network_refusal() -> None:
+@pytest.mark.parametrize(
+    "method, path",
+    [("PATCH", "/v1/scheduled-tasks/task"), ("POST", "/v1/agents"), ("GET", "/v1/hosts")],
+)
+async def test_ordinary_stream_is_not_buffered_before_network_refusal(
+    method: str, path: str
+) -> None:
     # Early network refusal must not consume an ordinary stream just because its URL is PATCH.
     from omnigent.session_host import SessionRoutingTransport
 
@@ -378,7 +384,7 @@ async def test_ordinary_patch_stream_is_not_buffered_before_network_refusal() ->
         transport=SessionRoutingTransport(transport=RefusingNetwork()),
         base_url="http://localhost",
     ) as client:
-        result = await client.patch("/v1/scheduled-tasks/task", content=content())
+        result = await client.request(method, path, content=content())
     assert result.status_code == 400 and result.json()["error"]["message"] == "Original refusal"
-    assert requests == ["http://localhost/v1/scheduled-tasks/task"]
+    assert requests == [f"http://localhost{path}"]
     assert not consumed

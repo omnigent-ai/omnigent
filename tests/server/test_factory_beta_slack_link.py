@@ -42,15 +42,22 @@ async def make(
             *args: Any,
             _base: Any = base,
             lead_started: bool = True,
+            start_off: bool = False,
             clock: list[float] | None = None,
             **kwargs: Any,
         ) -> Any:
-            app, client, project, session = await _base(*args, **kwargs)
+            app, client, project, session = await _base(
+                *(("", *args[1:]) if start_off else args), **kwargs
+            )
             if clock is not None:
                 app.state.factory._stores["beta"] = SqlAlchemyBetaFactoryStore(
                     db_uri, gate=app.state.factory.beta_open, clock=lambda: clock[0]
                 )
             app.state.factory.start_beta_hooks()
+            if start_off:
+                assert not app.state.factory.slack_managers_enabled()
+                assert app.state.factory.slack_manager_tasks() is None
+                _features(app, "factory")
             app.state.scheduled_task_store = SqlAlchemyScheduledTaskStore(db_uri)
             host_id = _connect_manager_host(
                 app,
@@ -706,11 +713,12 @@ async def test_unknown_binding_never_authorizes_task_retirement(
 
 
 @pytest.mark.asyncio
-async def test_settings_owns_the_watcher_lifecycle(make: Any) -> None:
+@pytest.mark.parametrize("start_off", [False, True], ids=["on", "enabled-after-start"])
+async def test_settings_owns_the_watcher_lifecycle(make: Any, start_off: bool) -> None:
     """Settings owns state and canonical rebuilding, while Automations exposes only reads."""
     from omnigent.factory.beta.slack_manager import manager_configuration
 
-    app, client, project, binding, original = await _manager(make)
+    app, client, project, binding, original = await _manager(make, start_off=start_off)
     path = f"{_links(project)}/{binding['id']}"
     assert binding["desired_state"] == "active"
     paused = await client.post(path + "/pause")

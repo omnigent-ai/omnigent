@@ -8,6 +8,7 @@ import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -1075,3 +1076,117 @@ async def test_a_slack_answer_becomes_a_capped_lead_comment(
         assert refused.status_code == 403, refused.text
     finally:
         await runner.aclose()
+
+
+@pytest.mark.parametrize("flag_fails", [False, True], ids=["off", "unavailable"])
+async def test_live_factory_gate_stops_slack_manager_work(manager: Any, flag_fails: bool) -> None:
+    # A live kill switch must stop wired adapters before stores, task creation or timers.
+    from fastapi import Request
+
+    from omnigent.factory.beta.slack_manager import (
+        cleanup_pending_manager,
+        manager_mutation_problem,
+        manager_state,
+        stop_deleted_project_managers,
+        synchronize_manager_state,
+    )
+    from omnigent.factory.slack_manager_edits import manager_mutation_guard
+    from omnigent.factory.slack_manager_fire import manager_fire_problem
+    from omnigent.server.feature_flags import Feature, FeatureFlags
+
+    env = manager
+    runtime = env.factory
+    task = env.tasks.get(env.task_id)
+    source = env.conversations.get_conversation(env.source)
+    ordinary = replace(source, labels={})
+    executor = runtime.slack_manager_executor._executor
+    project = runtime.project(env.project)
+    payload = _binding(env).payload
+    target = (env.project, env.binding)
+    request = Request({"type": "http", "app": env.app})
+    recorder = fire._NewRunRecorder(env.deps, task, int(time.time()))
+
+    class ClosedFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return feature is Feature.FACTORY or super().enabled(feature)
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            if feature is Feature.FACTORY:
+                if flag_fails:
+                    raise RuntimeError("Flag provider unavailable")
+                return False
+            return super().enabled_for(feature, user_id)
+
+    class OwnerClosedFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return feature is Feature.FACTORY or super().enabled(feature)
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return user_id is None if feature is Feature.FACTORY else False
+
+    env.app.state.feature_flags = OwnerClosedFlags()
+    for labels in (source.labels, {ORIGIN_LABEL: env.task_id}):
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            with pytest.raises(OmnigentError):
+                forwarding.forwarding_destination(
+                    runtime, env.tasks, replace(source, labels=labels)
+                )
+        queries = [sql for sql in statements if not sql.lstrip().upper().startswith("PRAGMA")]
+        assert len(queries) == 1 and "scheduled_tasks" in queries[0]
+
+    env.app.state.feature_flags = ClosedFlags()
+    assert env.app.state.feature_flags.may_be_enabled(Feature.FACTORY)
+    created: list[asyncio.Task[Any]] = []
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+
+    def record_task(loop: Any, coro: Any, **kwargs: Any) -> asyncio.Task[Any]:
+        result = (
+            previous(loop, coro, **kwargs) if previous else asyncio.Task(coro, loop=loop, **kwargs)
+        )
+        created.append(result)
+        return result
+
+    timers = set(loop._scheduled)  # type: ignore[attr-defined]
+    loop.set_task_factory(record_task)
+    try:
+        with recorded_statements(engines=[sa.Engine]) as statements:
+            runtime.configure_slack_managers(env.app.state)
+            assert runtime.slack_manager_tasks() is None
+            assert manager_mutation_guard(request, task, "edit") is None
+            assert manager_mutation_problem(runtime, task, target, "edit") is None
+            assert await manager_fire_problem(env.app.state, env.tasks, task, recorder.check) == (
+                "Factory is disabled; this run was skipped.",
+                "factory_disabled",
+            )
+            assert runtime.slack_manager_preflight(env.tasks, task, target) is not None
+            assert (
+                manager_state(runtime, project, {**payload, "id": env.binding}) == "needs_repair"
+            )
+            assert await forwarding.drop_queued_forwards(env.app, project, env.binding) == 0
+            with pytest.raises(OmnigentError):
+                session_messaging.forwarding_destination(runtime, env.tasks, source)
+            assert session_messaging.forwarding_destination(runtime, env.tasks, ordinary) is None
+            assert forwarding.forwarding_destination(runtime, env.tasks, ordinary) is None
+            for operation in (
+                lambda: runtime.slack_manager_session_problem(task, source),
+                lambda: runtime.slack_manager_create_session(task, {}),
+                lambda: cleanup_pending_manager(
+                    runtime, env.project, env.binding, payload, actor=ALICE
+                ),
+                lambda: synchronize_manager_state(runtime, env.project, env.binding, owner=ALICE),
+                lambda: ensure_manager(
+                    runtime, project, env.binding, env.agent_id, placement=env.placement
+                ),
+                lambda: stop_deleted_project_managers(runtime, env.project),
+            ):
+                with pytest.raises(OmnigentError, match="Factory is disabled"):
+                    operation()
+            with pytest.raises(OmnigentError):
+                await runtime.slack_manager_check_host(ALICE, None, env.project, "connected_host")
+            assert statements == []
+        assert created == []
+        assert set(loop._scheduled) == timers  # type: ignore[attr-defined]
+        assert runtime.slack_manager_executor._executor is executor
+    finally:
+        loop.set_task_factory(previous)

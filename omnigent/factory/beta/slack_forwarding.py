@@ -19,7 +19,6 @@ from omnigent.factory.session_messaging import (
     link_context,
 )
 from omnigent.factory.slack_trigger import factory_target
-from omnigent.server.feature_flags import factory_enabled
 from omnigent.server.routes.scheduled_task_permissions import (
     owns_scheduled_task,
     scheduled_task_owner_id,
@@ -48,7 +47,7 @@ async def drop_queued_forwards(app: Any, project: Project, binding_id: str) -> i
 
     from omnigent.db.db_models import current_workspace_id
 
-    if not factory_enabled(app.state.feature_flags):
+    if not app.state.factory.slack_managers_enabled(project.user_id):
         return 0
     withdraw = getattr(getattr(app.state, "turn_delivery", None), "withdraw_forwards", None)
     if withdraw is None:
@@ -96,10 +95,12 @@ def forwarding_destination(
             raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
         return None
     marked = source.labels.get(MANAGER_TARGET_LABEL)
-    if marked and (factory is None or not factory.may_be_enabled() or not factory.beta_ready()):
+    if marked and (
+        factory is None or not factory.slack_managers_enabled() or not factory.beta_ready()
+    ):
         raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
-    # Read only the core task while the deployment gate is closed. Generic
-    # scheduled sessions still use ordinary messaging in that case.
+    # Preserve the existing core-task lookup for unlabelled legacy managers.
+    # No Factory store is opened while the deployment gate is closed.
     task = tasks.get(task_id) if tasks is not None else None
     target = factory_target(task.prompt) if task is not None else None
     if target is None and not marked:
@@ -108,7 +109,11 @@ def forwarding_destination(
     def refuse() -> None:
         raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
 
-    if factory is None or not factory.may_be_enabled() or not factory.beta_ready():
+    if (
+        factory is None
+        or not factory.slack_managers_enabled(task.user_id if task is not None else None)
+        or not factory.beta_ready()
+    ):
         refuse()
     assert factory is not None
     if (

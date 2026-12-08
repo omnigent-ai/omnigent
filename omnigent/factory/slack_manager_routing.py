@@ -12,6 +12,15 @@ import httpx
 MANAGER_SETUP_REPLAY_HEADER = "X-Omnigent-Manager-Setup-Replay"
 
 
+def manager_setup_request(request: httpx.Request) -> bool:
+    """Select Factory setup URLs without reading a body or starting any work."""
+    return (
+        request.method == "POST"
+        and re.search(r"/v1/projects/[^/]+/slack/links(?:/[^/]+/repair)?$", request.url.path)
+        is not None
+    )
+
+
 async def route_manager_setup(
     request: httpx.Request, send: Callable[[httpx.Request], Awaitable[httpx.Response]]
 ) -> httpx.Response:
@@ -22,10 +31,7 @@ async def route_manager_setup(
         address_request,
     )
 
-    setup = request.method == "POST" and re.search(
-        r"/v1/projects/[^/]+/slack/links(?:/[^/]+/repair)?$", request.url.path
-    )
-    if not setup:
+    if not manager_setup_request(request):
         return await send(request)
     # Preserve ordinary streaming requests: only caller-buffered bodies can be replayed.
     try:

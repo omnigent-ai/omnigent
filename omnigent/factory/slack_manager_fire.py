@@ -28,7 +28,7 @@ async def skip_disabled_manager_fire(
     if factory_target(task.prompt) is None:
         return False
     factory = getattr(app_state, "factory", None)
-    if factory is not None and factory.may_be_enabled():
+    if factory is not None and factory.slack_managers_enabled(task.user_id):
         return False
     await finish(
         "skipped",
@@ -49,7 +49,11 @@ async def manager_fire_problem(
     if target is None:
         return None
     factory = getattr(app_state, "factory", None)
-    if factory is None or not factory.may_be_enabled() or not factory.enabled_for(task.user_id):
+    if (
+        factory is None
+        or not factory.slack_managers_enabled(task.user_id)
+        or not factory.enabled_for(task.user_id)
+    ):
         return "Factory is disabled; this run was skipped.", "factory_disabled"
     project = await asyncio.to_thread(factory.project, target[0], refresh_gate=False)
     if (

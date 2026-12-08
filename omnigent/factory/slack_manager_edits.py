@@ -36,7 +36,11 @@ def manager_mutation_guard(
     if target is None:
         return None
     factory = getattr(request.app.state, "factory", None)
-    if factory is None or not factory.may_be_enabled() or not factory.enabled_for(task.user_id):
+    if (
+        factory is None
+        or not factory.slack_managers_enabled(task.user_id)
+        or not factory.enabled_for(task.user_id)
+    ):
         return None
     project = factory.project(target[0], refresh_gate=False)
     if project is None or not owns_scheduled_task(task, scheduled_task_owner_id(project.user_id)):
@@ -46,7 +50,9 @@ def manager_mutation_guard(
     def guard(current: ScheduledTask) -> None:
         if factory_target(current.prompt) != target or current.user_id != task.user_id:
             raise OmnigentError("The automation changed; retry", code=ErrorCode.CONFLICT)
-        if not factory.may_be_enabled() or not factory.enabled_for(current.user_id):
+        if not factory.slack_managers_enabled(current.user_id) or not factory.enabled_for(
+            current.user_id
+        ):
             return
         if action == "run" and not opted_in:
             raise OmnigentError(WATCHER_SETTINGS_MESSAGE, code=ErrorCode.CONFLICT)

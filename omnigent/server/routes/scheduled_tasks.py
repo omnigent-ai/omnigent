@@ -43,7 +43,7 @@ from omnigent.entities.scheduled_task import (
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.slack_manager_edits import manager_mutation_guard
-from omnigent.factory.slack_trigger import manager_marker_policy
+from omnigent.factory.slack_trigger import factory_target, manager_marker_policy
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.runtime import pending_elicitations
 from omnigent.server.agent_session_scope import (
@@ -53,7 +53,11 @@ from omnigent.server.agent_session_scope import (
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.bundles import agent_for_user
-from omnigent.server.feature_flags import DeploymentGate, Feature, deployment_gate_enabled
+from omnigent.server.feature_flags import (
+    DeploymentGate,
+    Feature,
+    deployment_gate_enabled,
+)
 from omnigent.server.managed_hosts import parse_repo_workspace
 from omnigent.server.proactive_agent import (
     PROACTIVE_AGENT_IDS,
@@ -2408,7 +2412,11 @@ def create_scheduled_tasks_router(
         task = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(task)
         restricted = await require_automation_scope(request, task.session_id, task.project_id)
-        await asyncio.to_thread(manager_mutation_guard, request, task, "run")
+        if factory_target(task.prompt) is not None and deployment_gate_enabled(
+            lambda: request.app.state.feature_flags.enabled_for(Feature.FACTORY, task.user_id),
+            "factory",
+        ):
+            await asyncio.to_thread(manager_mutation_guard, request, task, "run")
         authorized_session = task.session_id if restricted else None
         if getattr(request.app.state, "scheduled_task_dispatch_enabled", False):
             scheduler = _scheduler(request)
@@ -2466,7 +2474,17 @@ def create_scheduled_tasks_router(
         await require_automation_scope(
             request, stored.session_id, stored.project_id, rrule=stored.rrule
         )
-        manager_guard = await asyncio.to_thread(manager_mutation_guard, request, stored, "edit")
+        manager_guard = (
+            await asyncio.to_thread(manager_mutation_guard, request, stored, "edit")
+            if factory_target(stored.prompt) is not None
+            and deployment_gate_enabled(
+                lambda: request.app.state.feature_flags.enabled_for(
+                    Feature.FACTORY, stored.user_id
+                ),
+                "factory",
+            )
+            else None
+        )
         _refuse_timer(stored)
         _reject_proactive_agent(body.agent_id)
         existing = without_legacy_sandbox_workspace(stored)
@@ -2615,12 +2633,7 @@ def create_scheduled_tasks_router(
                 next_sandbox if continues_in_sandbox else None,
             )
         switching_to_managed = target_execution == "managed_sandbox"
-        if (
-            not switching_to_managed
-            and "workspace" in fields
-            and "workspace" in body.model_fields_set
-            and fields.get("workspace") is None
-        ):
+        if not switching_to_managed and "workspace" in fields and fields["workspace"] is None:
             # Target-dependent validation retains the schema's original 422 response.
             raise RequestValidationError(
                 [
@@ -2827,7 +2840,15 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
         await require_automation_scope(request, task.session_id, task.project_id)
-        manager_guard = await asyncio.to_thread(manager_mutation_guard, request, task, "delete")
+        manager_guard = (
+            await asyncio.to_thread(manager_mutation_guard, request, task, "delete")
+            if factory_target(task.prompt) is not None
+            and deployment_gate_enabled(
+                lambda: request.app.state.feature_flags.enabled_for(Feature.FACTORY, task.user_id),
+                "factory",
+            )
+            else None
+        )
         from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY
 
         copy_id = task.source_session_id

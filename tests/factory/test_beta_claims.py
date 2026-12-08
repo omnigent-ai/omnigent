@@ -140,9 +140,12 @@ def test_cleanup_refusal_skips_one_project_and_still_walks_claims(
     caplog: pytest.LogCaptureFixture,
     failure: str,
 ) -> None:
-    # Real boundary failures must spare healthy projects and leave refused cleanup retryable.
+    # Retention must spare healthy cleanup after boundary failures or owner-flag rollback.
     runtime = FactoryRuntime(
-        db_uri, enabled_for=lambda _owner: True, access_provider=DefaultProjectAccessProvider()
+        db_uri,
+        enabled_for=lambda _owner: True,
+        slack_managers_enabled=lambda owner: owner is None,
+        access_provider=DefaultProjectAccessProvider(),
     )
     request.addfinalizer(runtime.close)
     tasks = SqlAlchemyScheduledTaskStore(db_uri)
@@ -306,7 +309,10 @@ def test_displaced_watcher_cleanup_deletes_only_its_generated_watcher(
     }
     store.put_with_claim(project, BINDING, binding, payload, claim_kind=CLAIM)
     runtime = FactoryRuntime(
-        db_uri, enabled_for=lambda _: True, access_provider=DefaultProjectAccessProvider()
+        db_uri,
+        enabled_for=lambda _: True,
+        slack_managers_enabled=lambda _owner: True,
+        access_provider=DefaultProjectAccessProvider(),
     )
     runtime._stores["beta"] = store
     runtime.slack_manager_tasks = lambda: tasks

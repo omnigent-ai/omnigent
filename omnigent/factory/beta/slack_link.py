@@ -382,15 +382,27 @@ def _audit_json(event: Event) -> dict[str, Any]:
 
 def add_routes(router: APIRouter, gate: BetaGate) -> None:
     """The owner's link routes, under ``/v1/projects/{project_id}/slack``."""
-    owner = Depends(gate.project(owner_only=True))
+    project_owner = gate.project(owner_only=True)
+
+    async def manager_owner(request: Request, project_id: str) -> BetaCaller:
+        factory = request.app.state.factory
+        if factory is None or not factory.slack_managers_enabled():
+            raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
+        return await project_owner(request, project_id)
+
+    owner = Depends(manager_owner)
     base = "/v1/projects/{project_id}/slack"
 
     def beta(request: Request) -> SqlAlchemyBetaFactoryStore:
         return request.app.state.factory.beta
 
-    async def sync_manager(request: Request, task_id: str, *, removed: bool = False) -> None:
+    async def sync_manager(
+        request: Request, task_id: str, *, owner_id: str | None, removed: bool = False
+    ) -> None:
         """Keep legacy timers in sync; durable dispatch reads the saved row itself."""
         state = request.app.state
+        if not state.factory.slack_managers_enabled(owner_id):
+            return
         scheduler = getattr(state, "scheduled_task_scheduler", None)
         if scheduler is None or getattr(state, "scheduled_task_dispatch_enabled", False):
             return
@@ -398,13 +410,15 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             scheduler.remove(task_id)
         else:
             task = await asyncio.to_thread(state.scheduled_task_store.get, task_id)
-            if task is not None:
+            if task is not None and state.factory.slack_managers_enabled(owner_id):
                 scheduler.update(task)
 
     async def check_manager_host(
         request: Request, caller: BetaCaller, binding: dict[str, Any] | None
     ) -> ManagerPlacement | None:
         factory = request.app.state.factory
+        if not factory.slack_managers_enabled(caller.project.user_id):
+            raise OmnigentError("Factory is disabled", code=ErrorCode.CONFLICT)
         check = factory.slack_manager_check_host
         if check is None:
             raise OmnigentError(
@@ -446,6 +460,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
         from omnigent.server.routes._session_create_validation import validate_session_agent
 
         state = request.app.state
+        if not state.factory.slack_managers_enabled(caller.project.user_id):
+            raise OmnigentError("Factory is disabled", code=ErrorCode.CONFLICT)
         if state.factory.slack_manager_tasks() is None:
             raise OmnigentError("Automations are unavailable", code=ErrorCode.CONFLICT)
         agents = state.agent_store
@@ -594,6 +610,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     )
                     return found
                 agent_id = await manager_agent(request, caller)
+                if not request.app.state.factory.slack_managers_enabled(caller.project.user_id):
+                    raise OmnigentError("Factory is disabled", code=ErrorCode.CONFLICT)
                 found = await request.app.state.factory.slack_manager_executor.run(
                     ensure_manager,
                     request.app.state.factory,
@@ -603,7 +621,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     placement=placement,
                 )
             if found.get("manager_task_id"):
-                await sync_manager(request, found["manager_task_id"])
+                await sync_manager(
+                    request, found["manager_task_id"], owner_id=caller.project.user_id
+                )
             current = await asyncio.to_thread(
                 beta(request).get_doc, caller.project.id, BINDING_KIND, found["id"]
             )
@@ -721,7 +741,9 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         removed_task = await asyncio.to_thread(remove)
         if removed_task:
-            await sync_manager(request, removed_task, removed=True)
+            await sync_manager(
+                request, removed_task, owner_id=caller.project.user_id, removed=True
+            )
         try:
             # Forwards the link left queued for the Lead don't run once it's gone.
             await drop_queued_forwards(request.app, caller.project, key)
@@ -768,6 +790,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             ).result()
             return chosen, ()
 
+        if not request.app.state.factory.slack_managers_enabled(caller.project.user_id):
+            raise OmnigentError("Factory is disabled", code=ErrorCode.CONFLICT)
         found = await request.app.state.factory.slack_manager_executor.run(
             ensure_manager,
             request.app.state.factory,
@@ -776,7 +800,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             resolve_agent,
             placement=placement,
         )
-        await sync_manager(request, found["manager_task_id"])
+        await sync_manager(request, found["manager_task_id"], owner_id=caller.project.user_id)
         current = await asyncio.to_thread(
             beta(request).get_doc, caller.project.id, BINDING_KIND, key
         )
@@ -832,7 +856,7 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
 
         found = await asyncio.to_thread(change)
         if found.get("manager_task_id"):
-            await sync_manager(request, found["manager_task_id"])
+            await sync_manager(request, found["manager_task_id"], owner_id=caller.project.user_id)
         found["manager_state"] = await asyncio.to_thread(
             manager_state, request.app.state.factory, caller.project, found
         )
