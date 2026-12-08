@@ -38,6 +38,7 @@ export function FactoryReviewerStatus({
   reviewWorkflow = false,
   label,
   compact = false,
+  fetchIdentities = true,
 }: {
   projectId: string;
   owner: boolean;
@@ -45,12 +46,14 @@ export function FactoryReviewerStatus({
   reviewWorkflow?: boolean;
   label: string;
   compact?: boolean;
+  fetchIdentities?: boolean;
 }) {
   const queryClient = useQueryClient();
   const { cacheAssignment, cacheReviewers, refresh } = useTeamCache(projectId);
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
     queryFn: () => listIdentities(projectId),
+    enabled: fetchIdentities,
   });
   const multipleReviewers = identities.data?.reviewer_identity_ids !== undefined;
   const mutationKey = [
@@ -80,6 +83,21 @@ export function FactoryReviewerStatus({
     (id) => page?.data.find((identity) => identity.id === id)?.name ?? id,
   );
   const available = page?.data.filter((identity) => !identity.retired) ?? [];
+
+  if (!fetchIdentities && page === undefined) {
+    return (
+      <section
+        aria-label={label}
+        className={cn(
+          "flex text-sm",
+          compact ? "items-center gap-2" : "flex-col gap-1 rounded-md border p-3",
+        )}
+      >
+        <span className="font-medium">{label}</span>
+        <span className="text-muted-foreground">Reviewer details in Team</span>
+      </section>
+    );
+  }
 
   if (identities.isPending) {
     return (

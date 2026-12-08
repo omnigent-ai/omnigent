@@ -531,6 +531,7 @@ function FactoryProjectHome({
                     reviewWorkflow
                     label="Agent review"
                     compact
+                    fetchIdentities={false}
                   />
                 ) : null
               }
