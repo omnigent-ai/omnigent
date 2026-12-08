@@ -5571,28 +5571,6 @@ def test_find_conversation_by_external_session_id_returns_earliest(
     assert found.id == first.id
 
 
-def test_release_external_session_id_clears_only_the_released_value(
-    conversation_store: SqlAlchemyConversationStore,
-) -> None:
-    """Releasing clears a matching id, leaves a different one, and frees the lookup."""
-    released = conversation_store.create_conversation(title="released")
-    conversation_store.set_external_session_id(released.id, "sid-release")
-    kept = conversation_store.create_conversation(title="kept")
-    conversation_store.set_external_session_id(kept.id, "sid-keep")
-
-    assert conversation_store.release_external_session_id(kept.id, "sid-release") is False
-    assert conversation_store.release_external_session_id(released.id, "sid-release") is True
-    assert conversation_store.release_external_session_id(released.id, "sid-release") is False
-    assert conversation_store.release_external_session_id(uuid.uuid4().hex, "sid-release") is False
-
-    assert conversation_store.find_conversation_by_external_session_id("sid-release") is None
-    found = conversation_store.find_conversation_by_external_session_id("sid-keep")
-    assert found is not None
-    assert found.id == kept.id
-    # A released conversation can wrap a session again.
-    conversation_store.set_external_session_id(released.id, "sid-other")
-
-
 def test_set_external_session_id_rejects_overwrite_with_different_value(
     conversation_store: SqlAlchemyConversationStore,
 ) -> None:

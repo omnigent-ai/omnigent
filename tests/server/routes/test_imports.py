@@ -463,7 +463,7 @@ async def test_failed_delete_of_replaced_session_leaves_the_import_matched(
     db_uri: str,
     monkeypatch,
 ) -> None:
-    """A replaced session whose delete fails no longer matches the source session."""
+    """Later imports match the import, not an older session whose replacing delete failed."""
     import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
 
     # created_at is whole seconds; pin it so the native run is strictly the older match.
@@ -507,11 +507,19 @@ async def test_failed_delete_of_replaced_session_leaves_the_import_matched(
 
     with pytest.raises(RuntimeError, match="database unavailable"):
         await client.post("/v1/imports", json=payload)
-
     assert store.get_conversation(native.id) is not None
-    matched = store.find_conversation_by_external_session_id(payload["external_session_id"])
-    assert matched is not None
-    assert matched.id == import_id
+
+    payload["force"] = False
+    repeated = await client.post("/v1/imports", json=payload)
+    assert repeated.status_code == 409
+    assert import_id in repeated.text
+    assert native.id not in repeated.text
+
+    # Replaces the import in place instead of colliding with it while replacing the native run.
+    payload["force"] = True
+    reimported = await client.post("/v1/imports", json=payload)
+    assert reimported.status_code == 201, reimported.text
+    assert reimported.json()["session_id"] == import_id
 
 
 @pytest.mark.parametrize("host_owner,expected_status", [(None, 404), ("bob@example.com", 403)])
