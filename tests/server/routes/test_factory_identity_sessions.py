@@ -3886,6 +3886,7 @@ async def test_role_handoff_is_only_executable_after_binding(
         "native-retry-inflight",
         "native-retry-admission",
         "native-confirmed-retry",
+        "native-duplicate-ack",
         "native-routing-cancelled",
         "native-runner-recovery",
         "native-runner-cancelled",
@@ -4179,6 +4180,11 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     data={
                         "item_type": "message",
                         "response_id": "native-echo",
+                        **(
+                            {"source_id": "native-source:accepted:1"}
+                            if phase == "native-duplicate-ack"
+                            else {}
+                        ),
                         "item_data": {"role": "user", "content": body["data"]["content"]},
                     },
                 ),
@@ -4201,6 +4207,14 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     seen.append(event)
                     arrived.set()
                     await release.wait()
+                    if phase == "native-duplicate-ack" and len(seen) > 1:
+                        return httpx.Response(
+                            200,
+                            json={
+                                "status": "duplicate",
+                                "accepted_delivery_attempt_id": seen[0]["delivery_attempt_id"],
+                            },
+                        )
                     if (
                         phase in {"native-forward-failed", "native-retry-inflight"}
                         and len(seen) == 1
@@ -4438,6 +4452,27 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     assert "Native work during retirement" in str(seen[0])
                     return
                 assert inflight.id == stable_id and inflight.status == "incomplete"
+                if phase == "native-duplicate-ack":
+                    # A duplicate runner ACK must retire the retry's unexecuted admission.
+                    release.set()
+                    assert (await sending).status_code == 202
+                    await persist_echo()
+                    assert store.get_item(old.id, stable_id) is None
+                    assert pending_inputs.snapshot_for(old.id) == []
+                    retry = await send()
+                    assert retry.status_code == 202, retry.text
+                    assert len(seen) == 2
+                    assert seen[0]["delivery_attempt_id"] != seen[1]["delivery_attempt_id"]
+                    assert pending_inputs.snapshot_for(old.id) == []
+                    assert store.get_item(old.id, stable_id) is None
+                    assert store.list_pending_inputs(old.id) == []
+                    echoes = [
+                        item
+                        for item in store.list_items(old.id).data
+                        if item.response_id == "native-echo"
+                    ]
+                    assert len(echoes) == 1
+                    return
                 if phase == "native-confirmed-retry":
                     # A lost acknowledgement after confirmation must not run the prompt twice.
                     release.set()

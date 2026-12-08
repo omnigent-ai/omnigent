@@ -10101,6 +10101,22 @@ async def _dispatch_session_event_to_runner_impl(
                 )
                 if removed is not None:
                     pending_id = None
+                if (
+                    admitted is not None
+                    and not admitted.deduplicated
+                    and native_admission is not None
+                ):
+                    from omnigent.inner._subprocess_lifecycle import await_joined
+
+                    assert admitted.position is not None
+                    await await_joined(
+                        native_admission[0].fail_native_admission(
+                            session_id,
+                            admitted.id,
+                            expected_position=admitted.position,
+                            definitely_not_sent=True,
+                        )
+                    )
             if pending_id is not None:
                 pending_inputs.mark_delivery_stage(session_id, pending_id, "forward_accepted")
             log_input_event(
