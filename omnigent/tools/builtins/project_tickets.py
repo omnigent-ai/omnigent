@@ -721,19 +721,33 @@ class ProposeSetup(BaseModel):
     )
     description: str | None = Field(
         default=None,
-        max_length=PROJECT_DESCRIPTION_MAX_BYTES,
-        description="The complete new project description; omit to leave it.",
+        description=f"The complete new project description (at most "
+        f'{PROJECT_DESCRIPTION_MAX_BYTES:,} bytes); omit to leave it, "" clears it.',
     )
     mandate: str | None = Field(
         default=None,
-        max_length=PROJECT_MANDATE_MAX_BYTES,
-        description="The complete new mandate; omit to leave it.",
+        description=f"The complete new mandate (at most {PROJECT_MANDATE_MAX_BYTES:,} bytes); "
+        'omit to leave it, "" clears it.',
     )
     stages: EditTicketStages | None = Field(
         default=None,
         description="The complete new board stages, as for sys_ticket_stages_update; omit "
-        "to leave them.",
+        "to leave them. Removing a stage that holds tickets needs moves.",
     )
+
+    @model_validator(mode="after")
+    def _within_byte_limits(self) -> "ProposeSetup":
+        for part, text, limit in (
+            ("description", self.description, PROJECT_DESCRIPTION_MAX_BYTES),
+            ("mandate", self.mandate, PROJECT_MANDATE_MAX_BYTES),
+        ):
+            size = len((text or "").encode("utf-8"))
+            if size > limit:
+                raise ValueError(
+                    f"The {part} is {size:,} bytes; keep it under {limit:,} (UTF-8 bytes, "
+                    "not characters)"
+                )
+        return self
 
 
 class SysProjectSetupProposeTool(_TicketTool):

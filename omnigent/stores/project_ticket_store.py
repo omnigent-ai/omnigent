@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import builtins
 import hashlib
+import json
 import re
 import threading
 import time
@@ -342,6 +343,21 @@ def _stages_document(configuration: TicketStages, config: dict[str, Any]) -> dic
         pinned if pinned is not None and pinned == document["review_stage_id"] else None
     )
     return document
+
+
+def stage_document_hash(document: dict[str, Any]) -> str:
+    """SHA-256 of a board's stages and its pinned review stage, to detect a changed board."""
+    from omnigent.entities.mandate_sections import text_hash
+
+    return text_hash(
+        json.dumps(
+            {
+                "stages": document["stages"],
+                "pinned_review_stage_id": document.get("pinned_review_stage_id"),
+            },
+            sort_keys=True,
+        )
+    )
 
 
 def _stage_snapshot(stage: TicketStage) -> dict[str, Any]:
@@ -3716,14 +3732,28 @@ class ProjectTicketStore:
             return result
 
     def update_stages(
-        self, project_id: str, body: UpdateTicketStages, actor: TicketActor
+        self,
+        project_id: str,
+        body: UpdateTicketStages,
+        actor: TicketActor,
+        *,
+        expected_hash: str | None = None,
     ) -> dict[str, Any]:
+        """Replace the board's stages; with *expected_hash*, only if they haven't changed."""
+
         def write(session: Session) -> dict[str, Any]:
             project = self._project(session, project_id, actor.user_id, write=True)
             role = project_role(session, project, actor.user_id)
             if not may_edit_project_rules(project, role, actor.user_id):
                 raise OmnigentError(STAGES_EDIT_REFUSAL, code=ErrorCode.FORBIDDEN)
             current = _stages(project)
+            if expected_hash is not None and expected_hash != stage_document_hash(
+                _stages_document(current, _decode_config(project.config))
+            ):
+                raise OmnigentError(
+                    "The board's stages changed since this was proposed",
+                    code=ErrorCode.CONFLICT,
+                )
             try:
                 configuration = _inherit_end_stages(body, current)
             except ValidationError as error:

@@ -69,6 +69,7 @@ from omnigent.entities.project import (
     ROLE_SCOPE_ITEM_MAX_CHARS,
     ROLE_SCOPE_KEYS,
     ROLE_SCOPE_MAX_ITEMS,
+    SETUP_REPLACED_MESSAGE,
     SETUP_ROLE_SUMMARY_MAX_CHARS,
     IdentityProposal,
     MandateProposal,
@@ -411,10 +412,13 @@ def _normalize_setup_role(role: SetupRole) -> SetupRole:
             f"a role's summary must be 1-{SETUP_ROLE_SUMMARY_MAX_CHARS} characters",
             code=ErrorCode.INVALID_INPUT,
         )
+    instructions = _normalize_identity_instructions(role.instructions)
+    if not instructions.strip():
+        raise OmnigentError("a role's persona can't be blank", code=ErrorCode.INVALID_INPUT)
     return SetupRole(
         name=_normalize_identity_name(role.name),
         summary=summary,
-        instructions=_normalize_identity_instructions(role.instructions),
+        instructions=instructions,
         scope=_normalize_identity_scope(role.scope),
     )
 
@@ -788,6 +792,7 @@ class SqlAlchemyProjectStore(ProjectStore):
         main_session_id: str | None = None,
         expected_main_session_id: str | None = None,
         mandate: str | None = None,
+        expected_mandate_hash: str | None = None,
     ) -> Project | None:
         """Update mutable fields of an owned project.
 
@@ -822,6 +827,12 @@ class SqlAlchemyProjectStore(ProjectStore):
             ):
                 # Members may resend the stored mandate unchanged with a whole-form save.
                 raise OmnigentError(MANDATE_EDIT_REFUSAL, code=ErrorCode.FORBIDDEN)
+            if expected_mandate_hash is not None and expected_mandate_hash != text_hash(
+                row.mandate or ""
+            ):
+                raise OmnigentError(
+                    "The mandate changed since this was proposed", code=ErrorCode.CONFLICT
+                )
             changed = False
             current_main = row.main_session_id or row.legacy_orchestrator_session_id
             if main_session_id is not None and current_main != main_session_id:
@@ -1343,8 +1354,10 @@ class SqlAlchemyProjectStore(ProjectStore):
                     code=ErrorCode.FORBIDDEN,
                 )
             row = session.get(SqlProjectSetupProposal, (current_workspace_id(), project_id))
-            if row is None or row.id != proposal_id:
+            if row is None:
                 raise OmnigentError("Setup proposal not found", code=ErrorCode.NOT_FOUND)
+            if row.id != proposal_id:
+                raise OmnigentError(SETUP_REPLACED_MESSAGE, code=ErrorCode.CONFLICT)
             proposal = _setup_proposal_entity(
                 row, self._setup_role_rows(session, project_id, row.id)
             )
@@ -1453,7 +1466,12 @@ class SqlAlchemyProjectStore(ProjectStore):
         return run_write_transaction(self._session_immediate, "set_project_lead_charter", write)
 
     def set_description(
-        self, project_id: str, *, user_id: str | None, description: str
+        self,
+        project_id: str,
+        *,
+        user_id: str | None,
+        description: str,
+        expected_hash: str | None = None,
     ) -> Project:
         """Set the project's description (its charter for people); blank clears it.
 
@@ -1471,6 +1489,13 @@ class SqlAlchemyProjectStore(ProjectStore):
                 session, project_id, user_id, action="edit the project description"
             )
             config = _decode_config(row.config)
+            if expected_hash is not None and expected_hash != text_hash(
+                config.get(DESCRIPTION_CONFIG_KEY) or ""
+            ):
+                raise OmnigentError(
+                    "The project description changed since this was proposed",
+                    code=ErrorCode.CONFLICT,
+                )
             config.pop(DESCRIPTION_CONFIG_KEY, None)
             if stored:
                 config[DESCRIPTION_CONFIG_KEY] = stored

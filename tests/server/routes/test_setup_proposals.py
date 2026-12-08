@@ -6,9 +6,17 @@ from typing import Any
 
 import httpx
 import pytest
+import sqlalchemy as sa
 
+from omnigent.db.db_models import SqlProjectSetupProposal, SqlProjectSetupRole
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.server.auth import LEVEL_OWNER
+from omnigent.stores.conversation_store import (
+    SIDE_CHAT_SOURCE_LABEL_KEY,
+    SLACK_RESPONDER_LABEL_KEY,
+)
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from tests.server.integration.test_sessions_attribution import _bind_runner
 from tests.server.routes.test_project_file_comments import _agent_session
@@ -39,6 +47,12 @@ def _role(name: str, **extra: Any) -> dict[str, Any]:
     }
 
 
+def _runner_of(conversations: SqlAlchemyConversationStore, session_id: str) -> str:
+    conversation = conversations.get_conversation(session_id)
+    assert conversation is not None and conversation.runner_id is not None
+    return conversation.runner_id
+
+
 async def _project(client: httpx.AsyncClient, db_uri: str) -> dict[str, Any]:
     """Alice's project with Bob as a member, its bound Lead, and another bound agent."""
     project = (await client.post("/v1/projects", json={"name": "Setup"}, headers=OWNER)).json()
@@ -51,7 +65,7 @@ async def _project(client: httpx.AsyncClient, db_uri: str) -> dict[str, Any]:
     runner = _bind_runner(db_uri, lead_id)
     worker = _agent_session(db_uri, project["id"])
     conversations = SqlAlchemyConversationStore(db_uri)
-    conversations.set_runner_id(worker, conversations.get_conversation(lead_id).runner_id)
+    conversations.set_runner_id(worker, _runner_of(conversations, lead_id))
     return {
         "id": project["id"],
         "path": path,
@@ -250,10 +264,11 @@ async def test_proposals_are_checked_against_the_team_and_replace_each_other(
     first = (await _propose(client, project, project["lead"], roles=[_role("QA")])).json()
     second = (await _propose(client, project, project["lead"], roles=[_role("Docs")])).json()
     assert [item["id"] for item in await _pending(client, project)] == [second["id"]]
-    gone = await client.post(
+    replaced = await client.post(
         f"{project['path']}/setup/proposals/{first['id']}/apply", json={}, headers=OWNER
     )
-    assert gone.status_code == 404, gone.text
+    assert replaced.status_code == 409, replaced.text
+    assert "replaced by a newer proposal" in replaced.text
     dismissed = await client.delete(
         f"{project['path']}/setup/proposals/{second['id']}", headers=OWNER
     )
@@ -285,8 +300,9 @@ async def test_the_persona_routing_the_board_may_propose_too(
         expected_session_id=coordinator.get("active_session_id"),
     )
     conversations = SqlAlchemyConversationStore(db_uri)
-    lead_runner = conversations.get_conversation(project["lead"][ORCHESTRATION_SOURCE_HEADER])
-    conversations.set_runner_id(session, lead_runner.runner_id)
+    conversations.set_runner_id(
+        session, _runner_of(conversations, project["lead"][ORCHESTRATION_SOURCE_HEADER])
+    )
     as_coordinator = {**OWNER, **project["runner"], ORCHESTRATION_SOURCE_HEADER: session}
     refused = await _propose(client, project, as_coordinator, roles=[_role("QA")])
     assert refused.status_code == 403, refused.text
@@ -298,3 +314,219 @@ async def test_the_persona_routing_the_board_may_propose_too(
     proposed = await _propose(client, project, as_coordinator, roles=[_role("QA")])
     assert proposed.status_code == 200, proposed.text
     assert proposed.json()["proposed_by"]["session_id"] == session
+
+
+def _as(project: dict[str, Any], session: str) -> dict[str, str]:
+    return {**OWNER, **project["runner"], ORCHESTRATION_SOURCE_HEADER: session}
+
+
+@pytest.mark.asyncio
+async def test_a_side_chat_or_slack_responder_of_the_lead_cannot_propose(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    lead_id = project["lead"][ORCHESTRATION_SOURCE_HEADER]
+    conversations = SqlAlchemyConversationStore(db_uri)
+    runner_id = _runner_of(conversations, lead_id)
+    side_chat = conversations.create_conversation(
+        project_id=project["id"],
+        side_chat_parent_id=lead_id,
+        labels={SIDE_CHAT_SOURCE_LABEL_KEY: lead_id},
+    ).id
+    responder = conversations.create_conversation(
+        project_id=project["id"],
+        labels={SLACK_RESPONDER_LABEL_KEY: f"{'b' * 32}:1790000001.000100"},
+    ).id
+    for session in (side_chat, responder):
+        SqlAlchemyPermissionStore(db_uri).grant(ALICE, session, LEVEL_OWNER)
+        # Both run on the Lead's runner, so only the side-chat and Slack checks refuse them.
+        conversations.set_runner_id(session, runner_id)
+    for caller, session, words in (
+        ("a side chat", side_chat, "side chat"),
+        ("a Slack responder", responder, "responder"),
+    ):
+        refused = await _propose(client, project, _as(project, session), roles=[_role("QA")])
+        assert refused.status_code == 403, (caller, refused.text)
+        assert words in refused.text, (caller, refused.text)
+    assert await _pending(client, project) == []
+
+
+@pytest.mark.asyncio
+async def test_a_part_changed_while_applying_is_reported_stale(
+    multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    proposal = (
+        await _propose(
+            client, project, project["lead"], roles=[_role("PM")], description="Ship it."
+        )
+    ).json()
+    take = SqlAlchemyProjectStore.take_setup_proposal
+
+    def take_then_edit(self, project_id, proposal_id, *, user_id):  # type: ignore[no-untyped-def]
+        taken = take(self, project_id, proposal_id, user_id=user_id)
+        # The owner edits the description between the stale check and the write.
+        self.set_description(project_id, user_id=user_id, description="Edited meanwhile.")
+        return taken
+
+    monkeypatch.setattr(SqlAlchemyProjectStore, "take_setup_proposal", take_then_edit)
+    applied = await client.post(
+        f"{project['path']}/setup/proposals/{proposal['id']}/apply", json={}, headers=OWNER
+    )
+    assert applied.status_code == 200, applied.text
+    assert [item["status"] for item in applied.json()["results"]] == ["stale", "applied"]
+    stored = (await client.get(project["path"], headers=OWNER)).json()
+    assert stored["description"] == "Edited meanwhile."
+
+
+@pytest.mark.asyncio
+async def test_removing_an_occupied_stage_without_moves_fails_alone(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    tickets = f"{project['path']}/tickets"
+    ticket = (await client.post(tickets, json={"title": "In review"}, headers=OWNER)).json()
+    moved = await client.patch(
+        f"{tickets}/{ticket['id']}", json={"stage_id": "review"}, headers=OWNER
+    )
+    assert moved.status_code == 200, moved.text
+    without_review = {
+        "stages": [stage for stage in STAGES["stages"] if stage["id"] not in ("review", "design")]
+    }
+    proposal = (
+        await _propose(
+            client,
+            project,
+            project["lead"],
+            roles=[_role("PM")],
+            description="Ship it.",
+            stages=without_review,
+        )
+    ).json()
+    applied = await client.post(
+        f"{project['path']}/setup/proposals/{proposal['id']}/apply", json={}, headers=OWNER
+    )
+    assert applied.status_code == 200, applied.text
+    statuses = {item.get("name", item["item"]): item for item in applied.json()["results"]}
+    assert statuses["stages"]["status"] == "failed" and statuses["stages"]["detail"]
+    assert statuses["description"]["status"] == "applied"
+    assert statuses["PM"]["status"] == "applied"
+    stages = (await client.get(f"{tickets}/stages", headers=OWNER)).json()
+    assert "review" in [stage["id"] for stage in stages["stages"]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("part", ["mandate", "stages"])
+async def test_a_stale_mandate_or_stages_refuses_the_apply(
+    multi_user_client: httpx.AsyncClient, db_uri: str, part: str
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    proposed_part = {"mandate": "## Goal\nShip it."} if part == "mandate" else {"stages": STAGES}
+    proposal = (
+        await _propose(client, project, project["lead"], roles=[_role("PM")], **proposed_part)
+    ).json()
+    if part == "mandate":
+        edited = await client.patch(
+            project["path"], json={"mandate": "## Goal\nThe owner's own."}, headers=OWNER
+        )
+    else:
+        current = (await client.get(f"{project['path']}/tickets/stages", headers=OWNER)).json()
+        renamed = [
+            {**{key: stage[key] for key in ("id", "name", "instructions")}, "name": stage["name"]}
+            for stage in current["stages"]
+            if not stage.get("is_complete")
+        ]
+        renamed[0]["name"] = "Inbox"
+        edited = await client.put(
+            f"{project['path']}/tickets/stages", json={"stages": renamed}, headers=OWNER
+        )
+    assert edited.status_code == 200, edited.text
+    apply = f"{project['path']}/setup/proposals/{proposal['id']}/apply"
+    refused = await client.post(apply, json={}, headers=OWNER)
+    assert refused.status_code == 409 and part in refused.text, refused.text
+    applied = await client.post(apply, json={part: False}, headers=OWNER)
+    assert [item["status"] for item in applied.json()["results"]] == ["skipped", "applied"]
+
+
+@pytest.mark.asyncio
+async def test_with_the_lead_removed_only_the_router_persona_may_propose(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    coordinator = (
+        await client.post(
+            f"{project['path']}/identities",
+            json={"name": "Coordinator", "instructions": "You route the board."},
+            headers=OWNER,
+        )
+    ).json()
+    session = _agent_session(db_uri, project["id"], coordinator["id"])
+    SqlAlchemyProjectStore(db_uri).set_identity_session(
+        project["id"],
+        coordinator["id"],
+        session,
+        user_id=ALICE,
+        expected_session_id=coordinator.get("active_session_id"),
+    )
+    conversations = SqlAlchemyConversationStore(db_uri)
+    lead_id = project["lead"][ORCHESTRATION_SOURCE_HEADER]
+    conversations.set_runner_id(session, _runner_of(conversations, lead_id))
+    routed = await client.put(
+        f"{project['path']}/routing",
+        json={"router_identity_id": coordinator["id"], "lead_removed": True},
+        headers=OWNER,
+    )
+    assert routed.status_code == 200, routed.text
+    refused = await _propose(client, project, project["lead"], roles=[_role("QA")])
+    assert refused.status_code == 403, refused.text
+    proposed = await _propose(client, project, _as(project, session), roles=[_role("QA")])
+    assert proposed.status_code == 200, proposed.text
+
+
+@pytest.mark.asyncio
+async def test_a_setup_can_clear_the_description_and_mandate(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    seeded = await client.patch(
+        project["path"],
+        json={"description": "Old charter.", "mandate": "Old rule."},
+        headers=OWNER,
+    )
+    assert seeded.status_code == 200, seeded.text
+    proposal = (
+        await _propose(client, project, project["lead"], description="", mandate="")
+    ).json()
+    applied = await client.post(
+        f"{project['path']}/setup/proposals/{proposal['id']}/apply", json={}, headers=OWNER
+    )
+    assert [item["status"] for item in applied.json()["results"]] == ["applied", "applied"]
+    stored = (await client.get(project["path"], headers=OWNER)).json()
+    assert not stored["description"] and not stored["mandate"]
+
+
+@pytest.mark.asyncio
+async def test_deleting_the_project_drops_its_pending_setup(
+    multi_user_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    await _propose(client, project, project["lead"], roles=[_role("PM"), _role("QA")])
+    deleted = await client.delete(project["path"], headers=OWNER)
+    assert deleted.status_code in (200, 204), deleted.text
+    engine = sa.create_engine(db_uri)
+    try:
+        with engine.connect() as connection:
+            for model in (SqlProjectSetupProposal, SqlProjectSetupRole):
+                count = connection.execute(
+                    sa.select(sa.func.count()).select_from(model)
+                ).scalar_one()
+                assert count == 0, model.__tablename__
+    finally:
+        engine.dispose()

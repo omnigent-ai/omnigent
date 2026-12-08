@@ -149,6 +149,7 @@ class ProjectStore(ABC):
         main_session_id: str | None = None,
         expected_main_session_id: str | None = None,
         mandate: str | None = None,
+        expected_mandate_hash: str | None = None,
     ) -> Project | None:
         """
         Update mutable fields of an owned project.
@@ -224,7 +225,12 @@ class ProjectStore(ABC):
         raise NotImplementedError
 
     def set_description(
-        self, project_id: str, *, user_id: str | None, description: str
+        self,
+        project_id: str,
+        *,
+        user_id: str | None,
+        description: str,
+        expected_hash: str | None = None,
     ) -> Project:
         """Set the project's description for people; blank clears it (owner-only)."""
         raise NotImplementedError

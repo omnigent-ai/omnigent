@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
-import json
 import logging
 import re
 import time
@@ -31,7 +30,9 @@ from omnigent.db.utils import shared_read_scope
 from omnigent.entities import Project
 from omnigent.entities.mandate_sections import proposal_is_stale, proposal_target, text_hash
 from omnigent.entities.project import (
+    PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES,
     PROJECT_IDENTITY_LABEL_KEY,
+    SETUP_REPLACED_MESSAGE,
     IdentityProposal,
     MandateProposal,
     ProjectIdentity,
@@ -125,6 +126,7 @@ from omnigent.stores.inbox_item_store import InboxItemStore
 from omnigent.stores.permission_store import PermissionStore
 from omnigent.stores.project_store import ProjectOrderPreference, ProjectStore, apply_project_order
 from omnigent.stores.project_store.access import same_user_id
+from omnigent.stores.project_ticket_store import stage_document_hash
 from omnigent.util.uuid import InvalidUuidError, normalize_uuid, uuid_to_bytes
 
 if TYPE_CHECKING:
@@ -1465,7 +1467,7 @@ def create_projects_router(
         }
         if ticket_store is not None:
             current = await asyncio.to_thread(ticket_store.stages, project.id, user_id=user_id)
-            hashes["stages"] = text_hash(json.dumps(current["stages"], sort_keys=True))
+            hashes["stages"] = stage_document_hash(current)
         return hashes
 
     def _setup_parts(proposal: SetupProposal) -> list[str]:
@@ -1517,6 +1519,7 @@ def create_projects_router(
         identities = await asyncio.to_thread(
             project_store.list_identities, project.id, user_id=project.user_id
         )
+        # The Lead's native sub-agents run under its root session, so they may propose too.
         allowed = {choose_router(project, identities).session_id}
         if lead_present(project, identities):
             allowed.add(project.main_session_id)
@@ -1561,6 +1564,7 @@ def create_projects_router(
         """
         user_id = require_user(request, auth_provider)
         await _require_private_source(request, user_id)
+        await _refuse_role_side_chat(request, user_id, "Proposing a project setup")
         project = await _owned_project(project_id, user_id)
         session_id = await _require_setup_proposer(request, project)
         if body.stages is not None and ticket_store is None:
@@ -1625,8 +1629,10 @@ def create_projects_router(
         pending = await asyncio.to_thread(
             project_store.get_setup_proposal, project.id, user_id=user_id
         )
-        if pending is None or pending.id != normalized:
+        if pending is None:
             raise OmnigentError("Setup proposal not found", code=ErrorCode.NOT_FOUND)
+        if pending.id != normalized:
+            raise OmnigentError(SETUP_REPLACED_MESSAGE, code=ErrorCode.CONFLICT)
         proposed_names = {role.name.casefold() for role in pending.roles}
         named = [*(body.roles or []), *body.instructions]
         unknown = [name for name in named if name.casefold() not in proposed_names]
@@ -1638,6 +1644,17 @@ def create_projects_router(
             proposed_names if body.roles is None else {name.casefold() for name in body.roles}
         )
         edits = {name.casefold(): text for name, text in body.instructions.items()}
+        for name, text in body.instructions.items():
+            if not text.strip():
+                raise OmnigentError(
+                    f"{name}'s edited persona can't be blank", code=ErrorCode.INVALID_INPUT
+                )
+            if len(text.strip().encode("utf-8")) > PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES:
+                raise OmnigentError(
+                    f"{name}'s edited persona is over "
+                    f"{PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES:,} bytes",
+                    code=ErrorCode.INVALID_INPUT,
+                )
         chosen_parts = [part for part in _setup_parts(pending) if getattr(body, part)]
         current = await _setup_part_hashes(project, user_id)
         stale = [
@@ -1658,15 +1675,16 @@ def create_projects_router(
             if part not in chosen_parts:
                 results.append({"item": part, "status": "skipped"})
                 return
-            latest = await asyncio.to_thread(project_store.get, project.id, user_id=user_id)
-            fresh = await _setup_part_hashes(latest or project, user_id)
-            if proposal.base_hashes.get(part) != fresh.get(part):
-                results.append({"item": part, "status": "stale"})
-                return
             try:
                 await apply()
             except OmnigentError as exc:
-                results.append({"item": part, "status": "failed", "detail": exc.message})
+                # Each write re-checks its part's hash under the project row lock.
+                stale = exc.code == ErrorCode.CONFLICT and "since this was proposed" in exc.message
+                results.append(
+                    {"item": part, "status": "stale"}
+                    if stale
+                    else {"item": part, "status": "failed", "detail": exc.message}
+                )
                 return
             except Exception:
                 logger.exception("Applying a project setup's %s failed", part)
@@ -1680,11 +1698,16 @@ def create_projects_router(
                 project.id,
                 user_id=user_id,
                 description=proposal.description or "",
+                expected_hash=proposal.base_hashes.get("description"),
             )
 
         async def apply_mandate() -> None:
             updated = await asyncio.to_thread(
-                project_store.update, project.id, user_id=user_id, mandate=proposal.mandate
+                project_store.update,
+                project.id,
+                user_id=user_id,
+                mandate=proposal.mandate,
+                expected_mandate_hash=proposal.base_hashes.get("mandate"),
             )
             if updated is not None:
                 refresh_stale_sessions(request, updated, TextChange())
@@ -1696,6 +1719,7 @@ def create_projects_router(
                 project.id,
                 UpdateTicketStages.model_validate(proposal.stages),
                 TicketActor(user_id),
+                expected_hash=proposal.base_hashes.get("stages"),
             )
 
         if proposal.description is not None:
@@ -1727,6 +1751,10 @@ def create_projects_router(
                 )
             except OmnigentError as exc:
                 results.append({**outcome, "status": "failed", "detail": exc.message})
+                continue
+            except Exception:
+                logger.exception("Hiring a role from a project setup failed")
+                results.append({**outcome, "status": "failed", "detail": "Unexpected error"})
                 continue
             created.append(identity)
             results.append({**outcome, "status": "applied", "identity_id": identity.id})
