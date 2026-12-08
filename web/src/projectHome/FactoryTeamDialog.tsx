@@ -137,6 +137,7 @@ export function FactoryTeamDialog({
   projectName,
   access,
   betaAvailable = false,
+  initialSelection = LEAD_IDENTITY_ID,
   onClose,
 }: {
   projectId: string;
@@ -144,6 +145,8 @@ export function FactoryTeamDialog({
   access: TeamAccess;
   /** Role KPIs are a beta feature: without it the dialog never asks for them. */
   betaAvailable?: boolean;
+  /** The member the dialog opens on; the Lead unless a member was chosen. */
+  initialSelection?: string;
   onClose: () => void;
 }) {
   const identities = useQuery({
@@ -151,7 +154,7 @@ export function FactoryTeamDialog({
     queryFn: () => listIdentities(projectId),
   });
   // The new-member form or an identity's id; Routing opens over it without closing it.
-  const [selected, setSelected] = useState<string>(LEAD_IDENTITY_ID);
+  const [selected, setSelected] = useState<string>(initialSelection);
   const [routingOpen, setRoutingOpen] = useState(false);
   const select = (id: string) => {
     setSelected(id);

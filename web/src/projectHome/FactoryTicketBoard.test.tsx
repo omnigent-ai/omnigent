@@ -4762,7 +4762,14 @@ describe("Factory project tools", () => {
     expect(within(members).getByText("Reviewer").closest("li")).toHaveTextContent("No session");
     expect(within(members).queryByText("Archivist")).toBeNull();
     fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
-    expect(await screen.findByRole("dialog", { name: "Team" })).toBeInTheDocument();
+    const lead = await screen.findByRole("dialog", { name: "Team" });
+    expect(await within(lead).findByRole("textbox", { name: "Charter" })).toBeInTheDocument();
+    fireEvent.keyDown(lead, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("dialog", { name: "Team" })).toBeNull());
+    // A member with no session opens in the Team dialog, where it can be started.
+    fireEvent.click(within(members).getByRole("button", { name: /Reviewer/ }));
+    const reviewer = await screen.findByRole("dialog", { name: "Team" });
+    expect(await within(reviewer).findByRole("textbox", { name: "Name" })).toHaveValue("Reviewer");
   });
 
   it("opens the Team dialog from Rules' Edit team and routing, with no Team button in the header", async () => {

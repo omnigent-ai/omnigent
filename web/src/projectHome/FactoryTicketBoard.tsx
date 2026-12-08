@@ -39,6 +39,7 @@ import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import {
+  LEAD_IDENTITY_ID,
   canEditBoard,
   canManageShares,
   factoryKeys,
@@ -261,7 +262,8 @@ function FactoryProjectHome({
   const rulesOpen =
     settings.data?.beta_available === true && searchParams.get("tab") === "rules" && !composerOpen;
   const selectedView = summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
-  const [teamOpen, setTeamOpen] = useState(false);
+  // The member the Team dialog is open on, or null while it's closed.
+  const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
   const [rulesDialog, setRulesDialog] = useState<
     "stages" | "settings" | "mandate" | "share" | null
   >(null);
@@ -474,7 +476,7 @@ function FactoryProjectHome({
             projectId={projectId}
             focusOnOpen={loadedTool !== "team"}
             onClose={closeTool}
-            onEditTeam={() => setTeamOpen(true)}
+            onEditTeam={(memberId) => setTeamDialogMember(memberId ?? LEAD_IDENTITY_ID)}
           />
         )
       }
@@ -551,7 +553,7 @@ function FactoryProjectHome({
                     active={rulesOpen && mainAreaVisible}
                     settings={settings.data}
                     owner={owner}
-                    onTeam={() => setTeamOpen(true)}
+                    onTeam={() => setTeamDialogMember(LEAD_IDENTITY_ID)}
                     onMandate={() => setRulesDialog("mandate")}
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
@@ -653,13 +655,14 @@ function FactoryProjectHome({
           </div>
         </aside>
       )}
-      {teamOpen && (
+      {teamDialogMember !== null && (
         <FactoryTeamDialog
           projectId={projectId}
           projectName={projectName}
           access={teamAccess(owner, level)}
           betaAvailable={settings.data.beta_available === true}
-          onClose={() => setTeamOpen(false)}
+          initialSelection={teamDialogMember}
+          onClose={() => setTeamDialogMember(null)}
         />
       )}
       {rulesDialog === "mandate" &&

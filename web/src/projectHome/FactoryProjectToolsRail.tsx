@@ -120,7 +120,7 @@ export function FactoryProjectToolsRail({
                 aria-controls={selected ? panelId : undefined}
                 tabIndex={index === tabStop ? 0 : -1}
                 className={cn(
-                  "flex size-9 items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
+                  "flex size-9 cursor-pointer items-center justify-center rounded-md text-muted-foreground hover:bg-muted hover:text-foreground focus-visible:outline-2 focus-visible:outline-ring",
                   selected && "bg-muted text-foreground",
                 )}
                 onClick={() => onSelectTool(selected ? null : tool.id)}

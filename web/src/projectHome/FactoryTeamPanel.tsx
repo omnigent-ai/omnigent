@@ -11,6 +11,8 @@ import { Link } from "@/lib/routing";
 import { FactoryAvatar } from "./FactoryAvatar";
 
 const ROW_CLASS = "flex items-center gap-2 rounded-md px-2 py-2 text-sm";
+const ROW_ACTION_CLASS =
+  "cursor-pointer hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none";
 
 export function FactoryTeamPanel({
   projectId,
@@ -22,7 +24,8 @@ export function FactoryTeamPanel({
   /** Whether the person just opened the panel, so its heading takes focus. */
   focusOnOpen: boolean;
   onClose: () => void;
-  onEditTeam: () => void;
+  /** Opens the Team dialog, on *memberId* when given. */
+  onEditTeam: (memberId?: string) => void;
 }) {
   const identities = useQuery({
     queryKey: factoryKeys.identities(projectId),
@@ -65,12 +68,12 @@ export function FactoryTeamPanel({
           <ul aria-label="Team members" className="flex flex-col gap-1">
             {members.map((identity) => (
               <li key={identity.id}>
-                <TeamMemberRow identity={identity} />
+                <TeamMemberRow identity={identity} onOpenInTeam={() => onEditTeam(identity.id)} />
               </li>
             ))}
           </ul>
         )}
-        <Button variant="outline" size="sm" className="self-start" onClick={onEditTeam}>
+        <Button variant="outline" size="sm" className="self-start" onClick={() => onEditTeam()}>
           Edit team
         </Button>
       </div>
@@ -78,7 +81,13 @@ export function FactoryTeamPanel({
   );
 }
 
-function TeamMemberRow({ identity }: { identity: ProjectIdentity }) {
+function TeamMemberRow({
+  identity,
+  onOpenInTeam,
+}: {
+  identity: ProjectIdentity;
+  onOpenInTeam: () => void;
+}) {
   const sessionId = identity.active_session_id;
   const name = (
     <>
@@ -86,19 +95,21 @@ function TeamMemberRow({ identity }: { identity: ProjectIdentity }) {
       <span className="min-w-0 flex-1 truncate">{identity.name}</span>
     </>
   );
+  // With no session to open, the row opens the member in the Team dialog, where it starts.
   if (!sessionId) {
     return (
-      <div className={ROW_CLASS}>
+      <button
+        type="button"
+        className={`${ROW_CLASS} ${ROW_ACTION_CLASS} w-full text-left`}
+        onClick={onOpenInTeam}
+      >
         {name}
         <span className="shrink-0 text-xs text-muted-foreground">No session</span>
-      </div>
+      </button>
     );
   }
   return (
-    <Link
-      to={`/c/${encodeURIComponent(sessionId)}`}
-      className={`${ROW_CLASS} hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-ring focus-visible:outline-none`}
-    >
+    <Link to={`/c/${encodeURIComponent(sessionId)}`} className={`${ROW_CLASS} ${ROW_ACTION_CLASS}`}>
       {name}
       <ChevronRightIcon aria-hidden className="size-4 shrink-0 text-muted-foreground" />
     </Link>
