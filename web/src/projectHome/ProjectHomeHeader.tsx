@@ -179,13 +179,15 @@ export function ProjectHomeTitle({ projectName }: { projectName: string }) {
       />
       {/* The name keeps a readable minimum; the actions to its right collapse first. */}
       <h1 className="min-w-24 truncate text-lg font-medium text-foreground">{projectName}</h1>
-      {factoryProjectId !== null ? (
-        <div className="ml-auto flex shrink-0 items-center gap-2 pl-3">
-          <ProjectHomeActions projectName={projectName} />
-        </div>
-      ) : (
+      {/* One wrapper either way, so the menu stays mounted when Factory settings load. */}
+      <div
+        className={cn(
+          "flex shrink-0 items-center gap-2",
+          factoryProjectId !== null && "ml-auto pl-3",
+        )}
+      >
         <ProjectHomeActions projectName={projectName} />
-      )}
+      </div>
     </div>
   );
 }
