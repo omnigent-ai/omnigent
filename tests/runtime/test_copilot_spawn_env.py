@@ -22,6 +22,7 @@ import yaml
 
 import omnigent.runtime.workflow as workflow_module
 from omnigent.errors import HarnessConfigurationError
+from omnigent.onboarding import copilot_auth, harness_readiness
 from omnigent.runtime.workflow import _build_copilot_spawn_env
 from omnigent.spec.types import (
     AgentSpec,
@@ -41,6 +42,9 @@ def _isolate_global_config(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> P
     monkeypatch.setenv("OMNIGENT_DISABLE_KEYRING", "1")
     for var in ("COPILOT_GITHUB_TOKEN", "GH_TOKEN", "GITHUB_TOKEN"):
         monkeypatch.delenv(var, raising=False)
+    # No machine-global Databricks profile or gh login, unless a test opts in.
+    monkeypatch.setattr(harness_readiness, "_databricks_credential_source", lambda: None)
+    monkeypatch.setattr(copilot_auth, "gh_cli_github_token", lambda host=None: None)
     return tmp_path
 
 
@@ -195,6 +199,42 @@ def test_default_databricks_provider_keeps_github_model_on_github(
     env = _build_copilot_spawn_env(_make_spec(model="gpt-5-mini", auth=None))
     assert env["HARNESS_COPILOT_GATEWAY"] == ""
     assert env["HARNESS_COPILOT_MODEL"] == "gpt-5-mini"
+    assert env["HARNESS_COPILOT_GITHUB_TOKEN"] == "gho_ambient"
+
+
+@pytest.mark.parametrize(
+    ("gh_login", "expect_gateway"),
+    [(None, True), ("gho_cli", False)],
+    ids=["without-github-login", "with-github-login"],
+)
+def test_unset_model_without_github_credential_uses_ambient_databricks(
+    monkeypatch: pytest.MonkeyPatch, gh_login: str | None, expect_gateway: bool
+) -> None:
+    # Host readiness counts this profile as Copilot setup, so the launch must use it.
+    monkeypatch.setattr(
+        harness_readiness, "_databricks_credential_source", lambda: "Databricks profile ws"
+    )
+    monkeypatch.setattr(copilot_auth, "gh_cli_github_token", lambda host=None: gh_login)
+    _use_catalog_default(monkeypatch, "databricks-catalog-default")
+    env = _build_copilot_spawn_env(_make_spec(model=None, auth=None))
+    if expect_gateway:
+        assert env["HARNESS_COPILOT_GATEWAY"] == "true"
+        assert env["HARNESS_COPILOT_DATABRICKS_PROFILE"] == ""
+        assert env["HARNESS_COPILOT_MODEL"] == "databricks-catalog-default"
+    else:
+        assert env["HARNESS_COPILOT_GATEWAY"] == ""
+        assert "HARNESS_COPILOT_MODEL" not in env
+
+
+def test_unset_model_with_ambient_token_ignores_ambient_databricks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        harness_readiness, "_databricks_credential_source", lambda: "Databricks profile ws"
+    )
+    monkeypatch.setenv("GH_TOKEN", "gho_ambient")
+    env = _build_copilot_spawn_env(_make_spec(model=None, auth=None))
+    assert env["HARNESS_COPILOT_GATEWAY"] == ""
     assert env["HARNESS_COPILOT_GITHUB_TOKEN"] == "gho_ambient"
 
 

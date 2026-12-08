@@ -2779,6 +2779,8 @@ def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
        the model is unset or a Databricks model id; a GitHub Copilot model id
        stays on GitHub's backend.
     6. A Databricks model id → the gateway with the default ``~/.databrickscfg``.
+    7. An unset model with no GitHub credential at all but an ambient Databricks
+       credential → that gateway too, matching host readiness.
 
     With none of these, Copilot keeps GitHub's backend and an ambient token.
 
@@ -2829,9 +2831,29 @@ def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
         default = copilot_databricks_default_provider()
         if default is not None:
             return default
-    if databricks_model:
+    if databricks_model or (model is None and _copilot_relies_on_ambient_databricks()):
         return _synthesize_databricks_provider(None)
     return None
+
+
+def _copilot_relies_on_ambient_databricks() -> bool:
+    """Whether Databricks credentials are this host's only Copilot configuration.
+
+    Host readiness counts a credentialed Databricks profile as Copilot setup, so
+    an unset-model launch with no GitHub credential must use it rather than fail.
+    """
+    from omnigent.onboarding.copilot_auth import (
+        COPILOT_TOKEN_ENV_VARS,
+        copilot_github_host,
+        gh_cli_github_token,
+    )
+    from omnigent.onboarding.harness_readiness import _databricks_credential_source
+
+    if any(os.environ.get(var) for var in COPILOT_TOKEN_ENV_VARS):
+        return False
+    if _databricks_credential_source() is None:
+        return False
+    return gh_cli_github_token(copilot_github_host()) is None
 
 
 def _configure_copilot_databricks_gateway(env: dict[str, str], provider: ProviderEntry) -> None:
