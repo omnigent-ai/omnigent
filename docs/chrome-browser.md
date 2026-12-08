@@ -70,9 +70,11 @@ Each session works in its own tabs of that one Chrome:
 - A tab no session owns, such as one an agent opened directly, goes to the next
   session whose Chrome browser tab connects, and that session's user can drive
   it.
-- When a session ends and its last runner stops, that session's tabs are
-  closed. Relaunching a session keeps its tabs. When Chrome restarts, every
-  session gets a fresh tab.
+- When the server stops a runner, the tabs of each session it served that no
+  other runner serves are closed, including a session `/clear` continued on
+  it. Relaunching a session keeps its tabs. A runner that exits by itself, or a
+  session deleted without stopping its runner, leaves its tabs open until
+  Chrome restarts. When Chrome restarts, every session gets a fresh tab.
 
 Agents reach Chrome over its DevTools port directly, so keeping to their
 session's tabs is a convention for them, not something the host enforces.

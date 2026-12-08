@@ -29,6 +29,7 @@ from omnigent.host.chrome_browser_host import (
 from omnigent.runner.chrome_browser import (
     CHROME_BROWSER_CDP_URL_ENV,
     WS_CLOSE_CHROME_BROWSER_UNREACHABLE,
+    TabOwnership,
     bridge_chrome_browser_to_websocket,
 )
 from omnigent.runner.chrome_browser_state import (
@@ -368,9 +369,10 @@ async def test_closing_a_session_closes_only_its_tabs(host: ChromeBrowserHost) -
     tabs = read_state(host.state_file).tabs
     assert set(tabs) == {"session-a", "session-b"}
 
-    await host.close_session_tabs("session-a")
+    await host.close_runner_tabs("runner-a", "session-a", live_sessions={"session-b"})
 
     assert set(read_state(host.state_file).tabs) == {"session-b"}
+    assert read_state(host.state_file).closing_tabs == []
     async with httpx.AsyncClient(trust_env=False) as client:
         listed = (
             await client.get(f"{host.cdp_url}/json/close/{tabs['session-a'][0]}")
@@ -383,6 +385,45 @@ async def test_closing_a_session_closes_only_its_tabs(host: ChromeBrowserHost) -
     async with httpx.AsyncClient(trust_env=False) as client:
         kept = (await client.get(f"{host.cdp_url}/json/close/{tabs['session-b'][0]}")).status_code
     assert kept == 200, "session-b's tab should still be open"
+
+
+async def test_a_closing_tab_stays_unclaimable_until_chrome_closes_it(
+    host: ChromeBrowserHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    await host.start()
+    assert await host.wait_until_launched(timeout=15)
+    viewer = _FakeViewer()
+    bridge = await _bridge(viewer, host, "session-a")
+    await poll_until_async(lambda: viewer.of_type("state"))
+    (tab,) = read_state(host.state_file).tabs["session-a"]
+    close_targets = host._close_targets
+    claimed_meanwhile: list[set[str]] = []
+    attempts: list[int] = []
+
+    async def close_after_another_session_claims(target_ids: Sequence[str]) -> set[str]:
+        # Another session attaches while the close is under way.
+        claimed_meanwhile.append(
+            await TabOwnership("session-b", host.state_file).claim(
+                [{"targetId": tab, "type": "page"}]
+            )
+        )
+        attempts.append(len(target_ids))
+        # The first close fails; the next stop retries it.
+        return set() if len(attempts) == 1 else await close_targets(target_ids)
+
+    monkeypatch.setattr(host, "_close_targets", close_after_another_session_claims)
+
+    await host.close_runner_tabs("runner-a", "session-a", live_sessions=())
+    assert claimed_meanwhile == [set()]
+    assert read_state(host.state_file).closing_tabs == [tab]
+
+    await host.close_runner_tabs("runner-b", None, live_sessions=())
+
+    assert claimed_meanwhile == [set(), set()]
+    assert read_state(host.state_file).closing_tabs == []
+    assert "session-b" not in read_state(host.state_file).tabs
+    viewer.disconnect()
+    await asyncio.wait_for(bridge, timeout=5)
 
 
 def test_host_owned_chrome_is_off_unless_turned_on(tmp_path: Path) -> None:

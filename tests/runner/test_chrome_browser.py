@@ -847,23 +847,93 @@ async def test_a_pop_up_belongs_to_the_session_whose_tab_opened_it(tmp_path: Pat
     await _finish(other, other_task)
 
 
-@pytest.mark.parametrize("descendants_first", [False, True], ids=["parent-first", "child-first"])
 async def test_a_pop_up_opened_while_no_viewer_watched_still_follows_its_opener(
-    tmp_path: Path, descendants_first: bool
+    tmp_path: Path,
 ) -> None:
     state_file = tmp_path / "state.json"
     update_state(state_file, lambda state: state.tabs.update({"session-a": ["page-1"]}))
     pop_up = {**_OTHER_PAGE, "openerId": "page-1"}
-    # A pop-up the pop-up opened.
-    nested = {"targetId": "page-3", "type": "page", "url": "about:blank", "openerId": "page-2"}
-    targets = [nested, pop_up, _PAGE] if descendants_first else [_PAGE, pop_up, nested]
 
-    viewer, task = await _start_owned(_FakeChrome(targets=targets), state_file, "b")
+    viewer, task = await _start_owned(_FakeChrome(targets=[_PAGE, pop_up]), state_file, "b")
 
-    tabs = read_state(state_file).tabs
-    assert sorted(tabs["session-a"]) == ["page-1", "page-2", "page-3"]
-    assert tabs["b"] == ["created-1"]
+    assert read_state(state_file).tabs == {"session-a": ["page-1", "page-2"], "b": ["created-1"]}
     await _finish(viewer, task)
+
+
+_NESTED_POP_UPS = [
+    {"targetId": "root", "type": "page"},
+    {"targetId": "pop-up", "type": "page", "openerId": "root"},
+    {"targetId": "nested", "type": "page", "openerId": "pop-up"},
+]
+
+
+@pytest.mark.parametrize(
+    "targets", [_NESTED_POP_UPS, _NESTED_POP_UPS[::-1]], ids=["parent-first", "child-first"]
+)
+async def test_claim_follows_nested_pop_ups_in_any_listing_order(
+    tmp_path: Path, targets: list[dict[str, Any]]
+) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-a": ["root"]}))
+
+    owned = await TabOwnership("b", state_file).claim(targets)
+
+    assert owned == set()
+    assert sorted(read_state(state_file).tabs["session-a"]) == ["nested", "pop-up", "root"]
+
+
+async def test_claim_records_the_runner_and_leaves_closing_tabs_alone(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.closing_tabs.append("closing"))
+    targets = [
+        {"targetId": "closing", "type": "page"},
+        # Opened from the closing tab, so it is closed with it.
+        {"targetId": "pop-up", "type": "page", "openerId": "closing"},
+        {"targetId": "free", "type": "page"},
+    ]
+
+    owned = await TabOwnership("a", state_file, runner_id="runner-1").claim(targets)
+
+    state = read_state(state_file)
+    assert owned == {"free"}
+    assert state.closing_tabs == ["closing", "pop-up"]
+    assert state.session_runners == {"a": "runner-1"}
+
+
+async def test_claim_drops_tabs_an_earlier_chrome_had(tmp_path: Path) -> None:
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"a": ["gone", "page-1"]}))
+
+    owned = await TabOwnership("a", state_file).claim([_PAGE], recorded_before={"gone", "page-1"})
+
+    assert owned == {"page-1"}
+    assert read_state(state_file).tabs == {"a": ["page-1"]}
+
+
+async def test_two_viewers_of_one_session_see_the_same_tabs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(chrome_browser, "_OWNERSHIP_SYNC_S", 0.05)
+    state_file = tmp_path / "state.json"
+    update_state(state_file, lambda state: state.tabs.update({"session-a": ["page-1"]}))
+    first_chrome = _FakeChrome(targets=[_PAGE])
+    first, first_task = await _start_owned(first_chrome, state_file, "session-a")
+    # A tab with no opener, as an agent opens one, appears while nobody claims it.
+    first_chrome.emit("Target.targetCreated", {"targetInfo": _OTHER_PAGE}, in_page=False)
+    await _settle()
+    assert _picker(first) == ["page-1"]
+
+    # A second viewer of the same session attaches and claims it.
+    second, second_task = await _start_owned(
+        _FakeChrome(targets=[_PAGE, _OTHER_PAGE]), state_file, "session-a"
+    )
+
+    await poll_until_async(lambda: _picker(first) == ["page-1", "page-2"], timeout_s=5)
+    assert _picker(second) == ["page-1", "page-2"]
+    first.say(type="select_tab", id="page-2")
+    await poll_until_async(lambda: _attached_targets(first_chrome)[-1] == "page-2", timeout_s=5)
+    await _finish(first, first_task)
+    await _finish(second, second_task)
 
 
 async def test_a_tab_recorded_after_the_target_list_keeps_its_owner(tmp_path: Path) -> None:

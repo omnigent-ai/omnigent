@@ -24,7 +24,7 @@ import shutil
 import socket
 import sys
 import time
-from collections.abc import Callable, Mapping, MutableMapping, Sequence
+from collections.abc import Callable, Collection, Mapping, MutableMapping, Sequence
 from pathlib import Path
 from typing import Final
 
@@ -432,20 +432,55 @@ class ChromeBrowserHost:
         if self._mode is ChromeBrowserMode.HELD_FOR_SETUP:
             self._set_mode(ChromeBrowserMode.RUNNING)
 
-    async def close_session_tabs(self, session_id: str) -> None:
-        """Close the tabs *session_id* owns and drop its record."""
-        removed: list[str] = []
+    async def close_runner_tabs(
+        self, runner_id: str, session_id: str | None, live_sessions: Collection[str]
+    ) -> None:
+        """Close the tabs of the sessions a stopped runner served that no runner serves now.
 
-        def drop(state: ChromeBrowserState) -> None:
-            removed.extend(state.tabs.pop(session_id, []))
+        Those are *session_id*, the session the runner was launched for, and any
+        session that runner last showed tabs for, such as one continued on it.
+        Each tab stays unclaimable until Chrome confirms its close; one that
+        fails stays queued and is retried on the next stop.
 
-        await asyncio.to_thread(update_state, self._state_file, drop)
-        if not removed or self._port is None:
+        :param runner_id: The stopped runner.
+        :param session_id: The session it was launched for, if known.
+        :param live_sessions: Sessions a running runner still serves.
+        """
+        closing: list[str] = []
+
+        def mark(state: ChromeBrowserState) -> None:
+            ended = {
+                session for session, runner in state.session_runners.items() if runner == runner_id
+            }
+            if session_id:
+                ended.add(session_id)
+            for session in ended - set(live_sessions):
+                state.session_runners.pop(session, None)
+                for target_id in state.tabs.pop(session, []):
+                    if target_id not in state.closing_tabs:
+                        state.closing_tabs.append(target_id)
+            closing.extend(state.closing_tabs)
+
+        await asyncio.to_thread(update_state, self._state_file, mark)
+        if not closing or self._port is None:
             return
+        closed = await self._close_targets(closing)
+
+        def forget(state: ChromeBrowserState) -> None:
+            state.closing_tabs = [tab for tab in state.closing_tabs if tab not in closed]
+
+        await asyncio.to_thread(update_state, self._state_file, forget)
+
+    async def _close_targets(self, target_ids: Sequence[str]) -> set[str]:
+        """Ask Chrome to close each tab; return those it closed or no longer has."""
+        closed: set[str] = set()
         async with httpx.AsyncClient(timeout=_PROBE_TIMEOUT_S, trust_env=False) as client:
-            for target_id in removed:
+            for target_id in target_ids:
                 with contextlib.suppress(httpx.HTTPError):
-                    await client.get(f"{self.cdp_url}/json/close/{target_id}")
+                    response = await client.get(f"{self.cdp_url}/json/close/{target_id}")
+                    if response.is_success or response.status_code == httpx.codes.NOT_FOUND:
+                        closed.add(target_id)
+        return closed
 
     def _set_mode(self, mode: ChromeBrowserMode) -> None:
         self._mode = mode
@@ -587,7 +622,11 @@ class ChromeBrowserHost:
 
     def _forget_tabs(self) -> ChromeBrowserState:
         # Tab ids belong to one Chrome process; the next one starts with none.
-        return update_state(self._state_file, lambda state: setattr(state, "tabs", {}))
+        def forget(state: ChromeBrowserState) -> None:
+            state.tabs = {}
+            state.closing_tabs = []
+
+        return update_state(self._state_file, forget)
 
     def _record_launched(self) -> None:
         def launched(state: ChromeBrowserState) -> None:

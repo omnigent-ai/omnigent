@@ -10,6 +10,7 @@ from pathlib import Path
 import pytest
 
 from omnigent.runner.chrome_browser_state import (
+    CLOSING_TAB_OWNER,
     SETUP_RUNNING,
     ChromeBrowserSetup,
     ChromeBrowserState,
@@ -35,6 +36,8 @@ def test_round_trip_keeps_every_field(tmp_path: Path) -> None:
         ),
         launch_error=None,
         tabs={"session-a": ["TAB1", "TAB2"]},
+        closing_tabs=["TAB3"],
+        session_runners={"session-a": "runner-1"},
     )
 
     write_state(path, state)
@@ -68,9 +71,10 @@ def test_unknown_fields_and_setup_states_are_kept_readable(tmp_path: Path) -> No
 
 
 def test_tab_owner_finds_the_owning_session() -> None:
-    state = ChromeBrowserState(tabs={"a": ["T1"], "b": ["T2", "T3"]})
+    state = ChromeBrowserState(tabs={"a": ["T1"], "b": ["T2", "T3"]}, closing_tabs=["T4"])
 
     assert state.tab_owner("T3") == "b"
+    assert state.tab_owner("T4") == CLOSING_TAB_OWNER
     assert state.tab_owner("T9") is None
 
 

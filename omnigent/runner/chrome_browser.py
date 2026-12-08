@@ -42,10 +42,12 @@ from fastapi import FastAPI, Query, WebSocket
 
 from omnigent.runner.chrome_browser_state import (
     CHROME_BROWSER_STATE_FILE_ENV,
+    CLOSING_TAB_OWNER,
     ChromeBrowserState,
     read_state,
     update_state,
 )
+from omnigent.runner.identity import RUNNER_ID_ENV_VAR
 
 _logger = logging.getLogger(__name__)
 
@@ -76,6 +78,8 @@ _MAX_INSERT_TEXT_CHARS: Final[int] = 64 * 1024
 _MAX_URL_CHARS: Final[int] = 8192
 # New tabs to try when other sessions keep claiming them first.
 _CREATE_TAB_ATTEMPTS: Final[int] = 3
+# How often a quiet viewer rereads its session's tabs, which other viewers may change.
+_OWNERSHIP_SYNC_S: Final[float] = 2.0
 
 _MOUSE_EVENT_TYPES: Final[Mapping[str, str]] = {
     "move": "mouseMoved",
@@ -143,6 +147,8 @@ class TabOwnership:
 
     session_id: str
     state_file: Path
+    # The runner showing the tabs, so the host can close them when it stops.
+    runner_id: str | None = None
 
     async def recorded(self) -> set[str]:
         """The tabs recorded for this session right now."""
@@ -201,8 +207,13 @@ class TabOwnership:
             for target_id, session_id in assigned.items():
                 if session_id == self.session_id:
                     mine.append(target_id)
+                elif session_id == CLOSING_TAB_OWNER:
+                    # A pop-up of a tab being closed goes with it.
+                    state.closing_tabs.append(target_id)
                 else:
                     state.tabs[session_id].append(target_id)
+            if self.runner_id is not None:
+                state.session_runners[self.session_id] = self.runner_id
             if mine:
                 state.tabs[self.session_id] = mine
             else:
@@ -619,6 +630,14 @@ class ChromeBrowserSession:
         else:
             self._tabs.pop(target_id, None)
 
+    async def _sync_owned(self) -> bool:
+        """Take in tabs other viewers of this session recorded; True if one is shown."""
+        if self._ownership is None:
+            return False
+        added = await self._ownership.recorded() - self._owned
+        self._owned |= added
+        return bool(added & self._tabs.keys())
+
     def _shown_tab_ids(self) -> list[str]:
         """The tabs this viewer may pick: its session's, or all without ownership."""
         if self._ownership is None:
@@ -791,7 +810,12 @@ class ChromeBrowserSession:
 
     async def _pump_events(self) -> None:
         while True:
-            event = await self._cdp.events.get()
+            try:
+                event = await asyncio.wait_for(self._cdp.events.get(), timeout=_OWNERSHIP_SYNC_S)
+            except TimeoutError:
+                if await self._sync_owned():
+                    await self._send_state()
+                continue
             if event is None:
                 raise ChromeBrowserError(
                     "Chrome browser disconnected",
@@ -808,6 +832,7 @@ class ChromeBrowserSession:
         if method in {"Target.targetCreated", "Target.targetInfoChanged"}:
             target = params.get("targetInfo", {})
             self._note_tab(target)
+            await self._sync_owned()
             await self._adopt_opened_tab(target)
             await self._send_state()
             return
@@ -962,6 +987,7 @@ class ChromeBrowserSession:
             await self._page("Page.reload")
         elif kind == "select_tab":
             tab_id = payload.get("id")
+            await self._sync_owned()
             if (
                 isinstance(tab_id, str)
                 and tab_id in self._shown_tab_ids()
@@ -1021,7 +1047,7 @@ async def bridge_chrome_browser_to_websocket(
     endpoint = cdp_url if cdp_url is not None else configured_cdp_url()
     state_path = state_file if state_file is not None else configured_state_file()
     ownership = (
-        TabOwnership(session_id, state_path)
+        TabOwnership(session_id, state_path, runner_id=os.environ.get(RUNNER_ID_ENV_VAR) or None)
         if session_id is not None and state_path is not None
         else None
     )

@@ -4993,25 +4993,39 @@ async def test_handle_stop_terminates_process(tmp_path: Path) -> None:
 
 
 @pytest.mark.parametrize(
-    ("other_runner_session", "closed"),
-    [("conv_a", []), ("conv_b", ["conv_a"])],
-    ids=["relaunch-retires-old-runner", "last-runner-stops"],
+    ("other_runner_session", "still_open", "closing"),
+    [
+        ("conv_a", {"conv_a"}, {"tab-fork"}),
+        ("conv_fork", {"conv_fork"}, {"tab-a"}),
+        ("conv_b", set(), {"tab-a", "tab-fork"}),
+    ],
+    ids=["relaunch-retires-old-runner", "clear-successor-moved-on", "last-runner-stops"],
 )
 async def test_handle_stop_closes_chrome_tabs_only_when_the_session_ends(
-    tmp_path: Path, other_runner_session: str, closed: list[str]
+    tmp_path: Path, other_runner_session: str, still_open: set[str], closing: set[str]
 ) -> None:
-    """A relaunch retires the old runner while the new one still uses the session's tabs."""
+    """Stopping a runner ends the sessions it served, launched or continued there by /clear.
 
-    class _RecordingChrome:
-        def __init__(self) -> None:
-            self.closed: list[str] = []
+    A session another runner still serves keeps its tabs, as after a relaunch.
+    """
+    from omnigent.host.chrome_browser_host import ChromeBrowserHost
+    from omnigent.runner.chrome_browser_state import (
+        ChromeBrowserState,
+        read_state,
+        update_state,
+    )
 
-        async def close_session_tabs(self, session_id: str) -> None:
-            self.closed.append(session_id)
+    chrome = ChromeBrowserHost(tmp_path, binary="chrome")
+    chrome.prepare()
 
+    def record(state: ChromeBrowserState) -> None:
+        state.tabs.update({"conv_a": ["tab-a"], "conv_fork": ["tab-fork"]})
+        # /clear continued conv_a as conv_fork on the same runner.
+        state.session_runners.update({"conv_a": "runner_old", "conv_fork": "runner_old"})
+
+    update_state(chrome.state_file, record)
     host = _make_host_process()
-    chrome = _RecordingChrome()
-    host._chrome_browser = chrome  # type: ignore[assignment]
+    host._chrome_browser = chrome
     procs = [
         subprocess.Popen(["sleep", "60"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         for _ in range(2)
@@ -5029,11 +5043,15 @@ async def test_handle_stop_closes_chrome_tabs_only_when_the_session_ends(
         )
 
         assert result.status == "stopped"
-        assert chrome.closed == closed
+        state = read_state(chrome.state_file)
+        assert set(state.tabs) == still_open
+        # Chrome isn't running, so the ended sessions' tabs wait, unclaimable, for a retry.
+        assert set(state.closing_tabs) == closing
     finally:
         for proc in procs:
             proc.kill()
             proc.wait()
+        await chrome.stop()
 
 
 async def test_handle_stop_unknown_runner() -> None:

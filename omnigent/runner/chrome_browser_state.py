@@ -41,6 +41,9 @@ SETUP_FAILED: Final[str] = "setup_failed"
 
 _LOCK_TIMEOUT_S: Final[float] = 10.0
 
+# What ChromeBrowserState.tab_owner returns for a tab being closed: no session can claim it.
+CLOSING_TAB_OWNER: Final[str] = "<closing>"
+
 
 class ChromeBrowserSetup(BaseModel):
     """The host's profile-setup progress, as runners show it in the tab."""
@@ -71,9 +74,15 @@ class ChromeBrowserState(BaseModel):
     launch_error: str | None = None
     # Session id -> ids of the Chrome tabs (DevTools target ids) it owns.
     tabs: dict[str, list[str]] = Field(default_factory=dict)
+    # Tabs of ended sessions whose close Chrome hasn't confirmed yet.
+    closing_tabs: list[str] = Field(default_factory=list)
+    # Session id -> the runner that last showed its tabs, which may serve several sessions.
+    session_runners: dict[str, str] = Field(default_factory=dict)
 
     def tab_owner(self, target_id: str) -> str | None:
-        """Return the session that owns *target_id*, or None."""
+        """Return the session that owns *target_id*, :data:`CLOSING_TAB_OWNER`, or None."""
+        if target_id in self.closing_tabs:
+            return CLOSING_TAB_OWNER
         for session_id, target_ids in self.tabs.items():
             if target_id in target_ids:
                 return session_id

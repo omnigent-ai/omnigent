@@ -2697,14 +2697,16 @@ class HostProcess:
         # freeze the daemon's control handler.
         await self._stop_runner_and_trigger(handle.proc, "runner_stopped")
         _logger.info("Stopped runner %s", frame.runner_id)
-        if (
-            self._chrome_browser is not None
-            and handle.session_id
-            and self._session_ended(handle.session_id)
-        ):
-            # The session has ended; its tabs in the shared Chrome go with it.
+        if self._chrome_browser is not None:
+            # Sessions this runner served with no runner left end; their tabs go with
+            # them. A relaunch's retired runner leaves its session to the new one.
+            live_sessions = {
+                other.session_id for other in self._runners.values() if other.session_id
+            }
             try:
-                await self._chrome_browser.close_session_tabs(handle.session_id)
+                await self._chrome_browser.close_runner_tabs(
+                    frame.runner_id, handle.session_id, live_sessions
+                )
             except Exception:
                 _logger.warning("Could not close the session's Chrome tabs", exc_info=True)
         _print_host_status(
@@ -2716,10 +2718,6 @@ class HostProcess:
             request_id=frame.request_id,
             status="stopped",
         )
-
-    def _session_ended(self, session_id: str) -> bool:
-        """Whether no runner is left for *session_id*, unlike a relaunch's retired runner."""
-        return all(handle.session_id != session_id for handle in self._runners.values())
 
     def _spawn_superseded_stop(
         self, runner_id: str, handle: _RunnerHandle, session_id: str
