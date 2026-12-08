@@ -4493,6 +4493,7 @@ async def test_factory_role_keepalive_gates(
                     and "conversation_labels" in statement
                 ):
                     raw = parameters.values() if isinstance(parameters, dict) else parameters
+                    raw = (getattr(value, "obj", value) for value in raw)
                     values = {
                         bytes(value).hex()
                         if isinstance(value, (bytes, bytearray, memoryview))
