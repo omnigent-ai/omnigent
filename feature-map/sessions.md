@@ -754,10 +754,11 @@ the header menu), and each place is a separate entry point.
   On an owned project, its chevron menu offers **New session**. Shared projects
   allow ticket creation for Editors but do not offer personal session creation.
   Edit the title in place, change the stage from its picker, and follow linked
-  sessions from ticket detail. A role card's **Open chat** or **Respond** opens
-  that session's chat over the ticket (`?chat=<session-id>`; full session on
-  phones); Escape or **Close** returns to the ticket. The link button copies the
-  ticket's URL. Editors use **Edit labels** to add, replace or remove labels and
+  sessions from ticket detail. Role and linked-session cards open the full session
+  page at every screen size through **Open chat** or **Respond**; browser Back
+  returns to the selected ticket. A `?ticket=<ticket-id>&chat=<session-id>` URL opens
+  the project side pane; Escape or **Close** returns to the ticket. The link button
+  copies the ticket's URL. Editors use **Edit labels** to add, replace or remove labels and
   pick the role from **Assignee**. The person an open question waits on answers it
   with one of its choice buttons. Related tickets open in the panel, and file paths
   in the description open in the Lead's session when the viewer can read it.
