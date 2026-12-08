@@ -190,3 +190,154 @@ async def test_automatic_input_retry_after_save_is_one_message(
                     task.cancel()
             await receiver_server.aclose()
             await app.state.runner_router.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "retry_before_mirror", [False, True], ids=["after-mirror", "before-and-after"]
+)
+async def test_native_retry_after_mirroring_does_not_bypass_terminal_request_policy(
+    runtime_init: None, db_uri: str, tmp_path: Path, retry_before_mirror: bool
+) -> None:
+    """A recreated pending entry must not bypass the next terminal prompt's policy."""
+    import contextlib
+
+    from omnigent import runtime
+    from omnigent.runtime import pending_inputs
+    from omnigent.server.app import create_app
+    from omnigent.server.routes import sessions
+    from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
+    from omnigent.terminals.registry import TerminalRegistry
+    from tests.runner.conftest import _FakeProcessManager, _ScriptedHarnessClient
+    from tests.runner.helpers import make_test_terminal_instance
+
+    stores = {
+        "agent_store": runtime.get_agent_store(),
+        "file_store": runtime.get_file_store(),
+        "conversation_store": runtime.get_conversation_store(),
+        "artifact_store": runtime.get_artifact_store(),
+        "agent_cache": runtime.get_agent_cache(),
+    }
+    policies = SqlAlchemyPolicyStore(db_uri)
+    runtime.init(**stores, policy_store=policies, caps=runtime.get_caps())
+    server = create_app(**stores, policy_store=policies)
+    async with contextlib.AsyncExitStack() as clients:
+        client = await clients.enter_async_context(
+            httpx.AsyncClient(transport=httpx.ASGITransport(app=server), base_url="http://server")
+        )
+        agent = await create_test_agent(client)
+        created = await client.post(
+            "/v1/sessions",
+            json={"agent_id": agent["id"], "labels": {"omnigent.wrapper": "kiro-native-ui"}},
+        )
+        assert created.status_code == 201, created.text
+        session_id = created.json()["id"]
+        terminals = TerminalRegistry()
+        # Only the OS terminal boundary is fake; its real registry and ensure route stay in use.
+        terminals._by_conversation[session_id] = {
+            ("kiro", "main"): make_test_terminal_instance("kiro", "main", tmp_path)
+        }
+        receiver = create_runner_app(
+            server_client=client,
+            process_manager=_FakeProcessManager(_ScriptedHarnessClient([])),  # type: ignore[arg-type]
+            terminal_registry=terminals,
+        )
+        receiver.state.begin_turn_slot(session_id)
+        transport = httpx.ASGITransport(app=receiver)
+
+        class RelayStream(httpx.AsyncByteStream):
+            async def __aiter__(self):
+                yield b'data: {"type":"session.heartbeat"}\n\n'
+                await asyncio.Future()
+
+        async def wire(request: httpx.Request) -> httpx.Response:
+            if request.method == "GET" and request.url.path.endswith("/stream"):
+                return httpx.Response(
+                    200, stream=RelayStream(), headers={"content-type": "text/event-stream"}
+                )
+            return await transport.handle_async_request(request)
+
+        runner = await clients.enter_async_context(
+            httpx.AsyncClient(transport=httpx.MockTransport(wire), base_url="http://runner")
+        )
+        server.state.runner_router._clients["native-retry-runner"] = runner
+        server.state.tunnel_registry.register(
+            "native-retry-runner",
+            _FakeWebSocket(),
+            HelloFrame(
+                runner_version="test",
+                frame_protocol_version=1,
+                harnesses=["kiro-native"],
+                envs=["os_sandbox"],
+                capabilities=[],
+            ),
+        )
+        assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, "native-retry-runner")
+        event = {
+            "type": "message",
+            "data": {
+                "role": "user",
+                "stable_id": "d" * 32,
+                "content": [{"type": "input_text", "text": "Review the release"}],
+            },
+        }
+        try:
+            first = await client.post(f"/v1/sessions/{session_id}/events", json=event)
+            assert first.status_code == 202, first.text
+            [original] = pending_inputs.snapshot_for(session_id)
+            # Consume the queued input through the real lifecycle without launching a process.
+            [queued] = receiver.state.session_message_buffers.pop(session_id)
+            receiver.state.begin_turn_slot(session_id, queued)
+            receiver.state.on_proxy_stream_end(session_id)
+            if retry_before_mirror:
+                early = await client.post(f"/v1/sessions/{session_id}/events", json=event)
+                assert early.status_code == 202, early.text
+                assert pending_inputs.snapshot_for(session_id) == [original]
+            mirrored = await client.post(
+                f"/v1/sessions/{session_id}/events",
+                json={
+                    "type": "external_conversation_item",
+                    "data": {
+                        "item_type": "message",
+                        "item_data": {
+                            "role": "user",
+                            "content": event["data"]["content"],
+                        },
+                        "response_id": "native-transcript",
+                        "source_id": "native-transcript:1",
+                    },
+                },
+            )
+            assert mirrored.status_code == 202, mirrored.text
+            assert not pending_inputs.snapshot_for(session_id)
+            retry = await client.post(f"/v1/sessions/{session_id}/events", json=event)
+            assert retry.status_code == 202, retry.text
+            policy = await client.post(
+                f"/v1/sessions/{session_id}/policies",
+                json={
+                    "name": "deny_terminal_request",
+                    "type": "python",
+                    "handler": "omnigent.policies.builtins.cel.cel_policy",
+                    "factory_params": {
+                        "expression": '{"result": "DENY", "reason": "Terminal request checked"}',
+                    },
+                },
+            )
+            assert policy.status_code == 200, policy.text
+            hook = await client.post(
+                f"/v1/sessions/{session_id}/policies/evaluate",
+                json={"event": {"type": "PHASE_REQUEST", "data": {"text": "Typed in terminal"}}},
+            )
+            assert hook.status_code == 200, hook.text
+            assert (pending_inputs.snapshot_for(session_id), hook.json()["result"]) == (
+                [],
+                "POLICY_ACTION_DENY",
+            )
+            assert not receiver.state.active_turns
+            assert not receiver.state.session_message_buffers.get(session_id)
+        finally:
+            handles = list(sessions._runner_relay_tasks.values())
+            for handle in handles:
+                handle.task.cancel()
+            await asyncio.gather(*(handle.task for handle in handles), return_exceptions=True)
+            await server.state.runner_router.aclose()

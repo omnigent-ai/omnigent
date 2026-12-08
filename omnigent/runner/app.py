@@ -947,7 +947,18 @@ _TAKEN_STORED_TTL_S = 24 * 60 * 60
 _TAKEN_STORED_MAX = 256
 
 
-class _TakenInputIds(set[str]):
+@dataclasses.dataclass(frozen=True)
+class _TakenInput:
+    accepted_at: float
+    delivery_attempt_id: str | None
+
+
+def _taken_input(body: Mapping[str, Any]) -> _TakenInput:
+    attempt = body.get("delivery_attempt_id")
+    return _TakenInput(time.monotonic(), attempt if isinstance(attempt, str) else None)
+
+
+class _TakenInputIds(dict[str, _TakenInput]):
     """Current turn identities and bounded recent stored identities in one taken index.
 
     A runner restart loses this in-memory record of accepted inputs.
@@ -955,23 +966,23 @@ class _TakenInputIds(set[str]):
 
     def __init__(self) -> None:
         super().__init__()
-        self.stored: OrderedDict[str, float] = OrderedDict()
+        self.stored: OrderedDict[str, _TakenInput] = OrderedDict()
 
     def expire(self) -> None:
         before = time.monotonic() - _TAKEN_STORED_TTL_S
-        while self.stored and next(iter(self.stored.values())) < before:
+        while self.stored and next(iter(self.stored.values())).accepted_at < before:
             self.stored.popitem(last=False)
 
-    def remember(self, stored_id: str) -> None:
+    def remember(self, stored_id: str, accepted: _TakenInput) -> None:
         self.expire()
-        self.stored[stored_id] = time.monotonic()
+        self.stored[stored_id] = accepted
         self.stored.move_to_end(stored_id)
         while len(self.stored) > _TAKEN_STORED_MAX:
             self.stored.popitem(last=False)
 
-    def accepted(self, stored_id: str) -> bool:
+    def accepted(self, stored_id: str) -> _TakenInput | None:
         self.expire()
-        return stored_id in self.stored
+        return self.stored.get(stored_id)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -4850,11 +4861,12 @@ def create_runner_app(
     def _remember_taken_input(
         conv_id: str, body: Mapping[str, Any], *, active: bool = False
     ) -> None:
+        accepted = _taken_input(body)
         for identity in _taken_input_identities(body):
             taken = _turn_pending_ids.setdefault(conv_id, _TakenInputIds())
-            taken.remember(identity)
+            taken.remember(identity, accepted)
             if active:
-                taken.add(identity)
+                taken[identity] = accepted
 
     def _forget_refused_input(conv_id: str, body: Mapping[str, Any]) -> None:
         taken = _turn_pending_ids.get(conv_id)
@@ -4894,27 +4906,29 @@ def create_runner_app(
         for turn_input in turn_inputs:
             pending_id = turn_input.get("pending_id")
             if isinstance(pending_id, str):
-                taken.add(pending_id)
+                taken[pending_id] = _taken_input(turn_input)
             _remember_taken_input(conv_id, turn_input, active=True)
 
-    def _message_already_taken(conv_id: str, body: Mapping[str, Any]) -> bool:
+    def _message_already_taken(conv_id: str, body: Mapping[str, Any]) -> _TakenInput | None:
         """Reject a repeated accepted input, without confusing persistence with acceptance."""
         pending_id = body.get("pending_id")
         identities = _taken_input_identities(body)
         taken = _turn_pending_ids.get(conv_id)
         if taken is not None:
-            if any(
-                taken.accepted(identity) or (conv_id in _active_turns and identity in taken)
-                for identity in identities
-            ):
-                return True
+            for identity in identities:
+                accepted = taken.accepted(identity)
+                if accepted is None and conv_id in _active_turns:
+                    accepted = taken.get(identity)
+                if accepted is not None:
+                    return accepted
             if conv_id in _active_turns and isinstance(pending_id, str) and pending_id in taken:
-                return True
-        return any(
-            (isinstance(pending_id, str) and queued.get("pending_id") == pending_id)
-            or bool(identities & _taken_input_identities(queued))
-            for queued in _session_message_buffers.get(conv_id, ())
-        )
+                return taken[pending_id]
+        for queued in _session_message_buffers.get(conv_id, ()):
+            if (isinstance(pending_id, str) and queued.get("pending_id") == pending_id) or (
+                identities & _taken_input_identities(queued)
+            ):
+                return _taken_input(queued)
+        return None
 
     def _release_live_turn_markers(conv_id: str) -> None:
         """Clear ``_live_response_id`` and the process-manager in-flight marker atomically.
@@ -7764,7 +7778,7 @@ def create_runner_app(
                                             if isinstance(_pending_id, str):
                                                 _turn_pending_ids.setdefault(
                                                     conv_id, _TakenInputIds()
-                                                ).add(_pending_id)
+                                                )[_pending_id] = _taken_input(_m)
                                             _session_histories.setdefault(conv_id, []).append(
                                                 {
                                                     "type": "message",
@@ -8522,7 +8536,8 @@ def create_runner_app(
                     await _cond.wait()
             turn_started = False
             try:
-                if _message_already_taken(conversation_id, message_body):
+                accepted = _message_already_taken(conversation_id, message_body)
+                if accepted is not None:
                     _logger.info(
                         "post_session_events: dropping repeated forward conv=%s pending_id=%s",
                         conversation_id,
@@ -8534,6 +8549,11 @@ def create_runner_app(
                         content={
                             "status": "duplicate",
                             "detail": "Message already accepted.",
+                            **(
+                                {"accepted_delivery_attempt_id": accepted.delivery_attempt_id}
+                                if accepted.delivery_attempt_id is not None
+                                else {}
+                            ),
                         },
                     )
                 _raw_content = message_body.get("content")
