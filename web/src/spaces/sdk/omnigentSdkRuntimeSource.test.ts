@@ -1997,11 +1997,60 @@ describe("omnigent SDK pending input", () => {
         event: "sessions.pendingInputClosed",
         token: "t1",
         answered: true,
-        returnFocus: true,
+      });
+      await expect(shown).resolves.toEqual({ answered: true });
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await vi.waitFor(() => expect(trigger.focus).toHaveBeenCalledTimes(1));
+    });
+
+    it("focuses the supplied anchor when document.body remained active on open", async () => {
+      const body = { isConnected: true, focus: vi.fn() };
+      const anchorButton = {
+        isConnected: true,
+        focus: vi.fn(),
+        getBoundingClientRect: () => ({ left: 10, top: 20, width: 40, height: 20 }),
+      };
+      const document = {
+        visibilityState: "visible",
+        body,
+        activeElement: body as unknown,
+      };
+      const runtime = loadRuntime({ document: document as unknown as Document });
+      const { hostPort, client } = await connected(runtime, SESSIONS_CONTEXT);
+      const shown = client.sessions.showPendingInput("s1", {
+        anchor: anchorButton as unknown as Element,
+      });
+      await vi.waitFor(() =>
+        expect(lastFrameMessage(hostPort)).toMatchObject({
+          method: "sessions.v1.showPendingInput",
+        }),
+      );
+      respond(hostPort, { id: lastRequestId(hostPort), ok: true, result: { token: "t1" } });
+      await new Promise((resolve) => {
+        setTimeout(resolve, 0);
       });
 
-      await expect(shown).resolves.toEqual({ answered: true });
-      await vi.waitFor(() => expect(trigger.focus).toHaveBeenCalledTimes(1));
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputClosed",
+        token: "t1",
+        answered: false,
+      });
+      await expect(shown).resolves.toEqual({ answered: false });
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
+      await vi.waitFor(() => expect(anchorButton.focus).toHaveBeenCalledTimes(1));
+      expect(body.focus).not.toHaveBeenCalled();
     });
 
     it("leaves focus alone when the close did not come from the viewer's focus", async () => {
@@ -2084,12 +2133,16 @@ describe("omnigent SDK pending input", () => {
         event: "sessions.pendingInputClosed",
         token: "t1",
         answered: true,
-        returnFocus: true,
       });
-
       await expect(shown).resolves.toEqual({ answered: true });
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
       await new Promise((resolve) => {
-        setTimeout(resolve, FOCUS_SETTLE_MS);
+        setTimeout(resolve, 0);
       });
       expect(trigger.focus).not.toHaveBeenCalled();
     });
@@ -2105,13 +2158,17 @@ describe("omnigent SDK pending input", () => {
         event: "sessions.pendingInputClosed",
         token: "t1",
         answered: false,
-        returnFocus: true,
       });
-      document.activeElement = other;
-
       await expect(shown).resolves.toEqual({ answered: false });
+      document.activeElement = other;
+      hostPort.postMessage({
+        v: 1,
+        kind: "event",
+        event: "sessions.pendingInputFocus",
+        token: "t1",
+      });
       await new Promise((resolve) => {
-        setTimeout(resolve, FOCUS_SETTLE_MS);
+        setTimeout(resolve, 0);
       });
       expect(trigger.focus).not.toHaveBeenCalled();
       expect(other.focus).not.toHaveBeenCalled();

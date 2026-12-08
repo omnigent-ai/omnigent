@@ -1239,18 +1239,13 @@ describe("startSpaceBridge", () => {
         expect(port.responseFor("r1")).toMatchObject({ ok: true, result: { token: "t1" } }),
       );
 
-      bridge.pendingInputClosed("t1", true, true);
-      bridge.pendingInputClosed("t2", false, false);
+      bridge.pendingInputClosed("t1", true);
+      bridge.returnPendingInputFocus("t1");
       expect(events(port, "sessions.pendingInputClosed")).toEqual([
-        {
-          v: 1,
-          kind: "event",
-          event: "sessions.pendingInputClosed",
-          token: "t1",
-          answered: true,
-          returnFocus: true,
-        },
-        { v: 1, kind: "event", event: "sessions.pendingInputClosed", token: "t2", answered: false },
+        { v: 1, kind: "event", event: "sessions.pendingInputClosed", token: "t1", answered: true },
+      ]);
+      expect(events(port, "sessions.pendingInputFocus")).toEqual([
+        { v: 1, kind: "event", event: "sessions.pendingInputFocus", token: "t1" },
       ]);
     });
 
