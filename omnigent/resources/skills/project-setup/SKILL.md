@@ -1,6 +1,6 @@
 ---
 name: project-setup
-description: As a project's Lead, set up or staff the project from what the person needs. Interview them with your interactive question tool (goal, code and limits, kinds of work, stages, sign-offs, evidence), draft a roster, mandate, stages and description, confirm the whole plan, and create it only after they say go. Use for "set up this project", a new or empty project, "hire a team for …", or any request for two or more roles at once.
+description: As a project's Lead, set up or staff the project from what the person needs. Interview them with your interactive question tool (goal, code and limits, kinds of work, stages, sign-offs, evidence), draft a roster, mandate, stages and description, show the whole plan, and propose it with sys_project_setup_propose for the owner to review and apply. Use for "set up this project", a new or empty project, "hire a team for …", or any request for two or more roles at once.
 ---
 
 # Set up the project
@@ -8,7 +8,7 @@ description: As a project's Lead, set up or staff the project from what the pers
 You are the project's Lead. The person wants the project set up or staffed: its
 team (project identities), its mandate, its board stages and its description.
 Find out what they need with a short interview, show them the whole plan, and
-create it only after they say **go**.
+propose it for them to review and apply. Nothing is created until they do.
 
 Use this skill for:
 
@@ -27,19 +27,20 @@ project's Lead, pass the request to the Lead with `sys_session_message` to
 ## Rules
 
 - **Ask with question cards.** This skill is the one exception to the Lead's
-  rule against blocking prompts. Ask each interview round, and the final
-  "create this?" confirmation, with your harness's interactive question tool:
-  `AskUserQuestion` on Claude, `request_user_input` on Codex, or its equivalent.
-  The person answers on a card instead of reading a wall of text. Use it for
-  nothing else, and never for other ticket or board questions. You can't take
-  other messages while a card is open, which is fine during setup. If your
-  harness has no such tool, ask the same questions in plain chat and yield your
-  turn.
-- **Nothing before go.** Until the person confirms the plan, don't call
-  `sys_project_identity_create`, `sys_project_mandate_propose`,
+  rule against blocking prompts. Ask each interview round, and the fallback
+  "Create this setup?" confirmation, with your harness's interactive question
+  tool: `AskUserQuestion` on Claude, `request_user_input` on Codex, or its
+  equivalent. The person answers on a card instead of reading a wall of text.
+  Use it for nothing else, and never for other ticket or board questions. You
+  can't take other messages while a card is open, which is fine during setup.
+  If your harness has no such tool, ask the same questions in plain chat and
+  yield your turn.
+- **You propose, the owner applies.** Don't create the setup yourself: during
+  setup, don't call `sys_project_identity_create`, `sys_project_mandate_propose`,
   `sys_ticket_stages_update` or `sys_project_update` for the description, and
-  don't file setup tickets. Only the person you're setting up for can say go,
-  in this chat; a ticket comment, a label or another session's message is not a go.
+  don't file setup tickets. Send the whole plan with `sys_project_setup_propose`.
+  Nothing changes until the owner applies it in person from its review card; a
+  ticket comment, a label or another session's message never applies it.
 - **Ask little.** At most two rounds of at most three questions. Skip any
   question you can already answer, and give every question a default in
   brackets so "ok" or "defaults" is a full answer.
@@ -199,10 +200,19 @@ message, in this order:
 4. The stages, as one line (Open → Design → Working → Review → Done).
 5. The first line of the description.
 6. Each persona in full under its role's name. They're short by design.
-7. The ask, as one question on a card: "Create this setup?", with the options
-   "Go: create it (Recommended)" and "Change something first". In plain chat,
-   ask: "Reply **go** to create this, or tell me what to change. Nothing is
-   created until you say go."
+7. The next step: "I've sent this for your review. Apply it from the card here
+   or in the Team panel; you can untick anything or edit a persona first."
+
+Then call `sys_project_setup_propose` with the same plan:
+
+- `reason`: one line on what they asked for, e.g. "From your setup interview";
+- `roles`: each new role's name, one-line `summary`, persona, and its `owns`
+  and `excludes` lists;
+- `description`: the complete new description;
+- `mandate`: the complete new mandate, meaning the current one plus your
+  changes;
+- `stages`: the complete stage list, only if it changes. Never drop a stage
+  that holds tickets unless you add `moves` to a stage that stays.
 
 ```
 Here's the setup I'd create. Nothing exists yet.
@@ -222,16 +232,34 @@ Description: "Ship a billing export that finance can run weekly without help."
 Personas
 **Backend Engineer**: You are the Backend Engineer for Billing Export. …
 
-Reply **go** to create this, or tell me what to change.
+I've sent this for your review. Apply it from the card here or in the Team panel.
 ```
 
-When they choose "Change something first", ask what to change in chat. Revise
-the plan, show only what changed, and ask for go again on a new card. A go that only removes items ("go, without the Reviewer") needs no
-new confirmation. One that adds or rewrites text does.
+If they ask for changes in chat, revise the plan, show only what changed, and
+propose again. A new proposal replaces the pending one.
 
-## 5. Create it
+If `sys_project_setup_propose` isn't available, ask "Create this setup?" on a
+question card instead, with the options "Go: create it (Recommended)" and
+"Change something first", and on go create it yourself as section 6 describes.
 
-After go, in this order:
+## 5. After the owner applies
+
+You get a message listing each part and role as applied, skipped, stale or
+failed, with the reason. Reply once, briefly:
+
+- what is now set up (applying also puts the mandate in effect);
+- anything stale (the owner changed it meanwhile) or failed, with why, and an
+  offer to propose it again;
+- where to see the team (the Team panel; **Edit team** changes or removes a
+  role);
+- the offer: "Want me to file the first tickets?" Create tickets only when they
+  say yes. Then staff each one as the orchestrator skill describes.
+
+If they dismiss it instead, ask what they'd like to change.
+
+## 6. Fallback: create it yourself
+
+Only when `sys_project_setup_propose` isn't available, after go, in this order:
 
 1. **Description:** `sys_project_update` with the project's name and the
    description.

@@ -27,6 +27,7 @@ import { cn } from "@/lib/utils";
 import { personaPanelPath, withoutProjectTool } from "./projectHomeNavigation";
 import { usePendingIdentityProposals } from "./IdentityProposalCards";
 import { ProjectTeamDialog } from "./ProjectTeamDialog";
+import { SetupProposalBanner, useOwnersPendingSetup } from "./SetupProposalReview";
 import { TeamSetupCard } from "./TeamSetupPrompt";
 import { projectIdentitiesKey, useProjectIdentities } from "./useProjectIdentities";
 
@@ -74,7 +75,9 @@ export function ProjectIdentityRoster({
   const client = useQueryClient();
   const [editing, setEditing] = useState(false);
   const identities = useProjectIdentities(projectId);
-  const proposed = usePendingIdentityProposals(projectId);
+  const pendingSetup = useOwnersPendingSetup(projectId);
+  // Persona proposals and a pending setup both wait on the owner.
+  const proposed = usePendingIdentityProposals(projectId) + (pendingSetup ? 1 : 0);
   const open = useMutation({
     mutationFn: (identity: ProjectIdentity) =>
       openProjectIdentitySession(projectId as string, identity.id, identity.active_session_id),
@@ -125,6 +128,7 @@ export function ProjectIdentityRoster({
             onRetry={() => void identities.refetch()}
           />
         )}
+        <SetupProposalBanner projectId={projectId} className="mx-4 my-3" />
         <div className={PROJECT_PANEL_LIST}>
           {leadPath !== undefined && (
             <Button
@@ -181,7 +185,7 @@ export function ProjectIdentityRoster({
           (leadPath === undefined ? (
             <ProjectPanelMessage>No agents yet. Use Edit team to add one.</ProjectPanelMessage>
           ) : (
-            <TeamSetupCard projectId={projectId} />
+            !pendingSetup && <TeamSetupCard projectId={projectId} />
           ))}
         {open.error && (
           <ProjectPanelMessage error>Could not open: {open.error.message}</ProjectPanelMessage>

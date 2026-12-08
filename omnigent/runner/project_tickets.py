@@ -701,7 +701,7 @@ async def _propose_setup(body: dict[str, Any], project_id: str, request: Any) ->
                 ],
             },
             "note": "Nothing changes, and no role is hired, until the owner applies it from "
-            "the review in the Team panel. Tell them it's waiting for them.",
+            "the review card in the Lead chat or the Team panel. Tell them it's waiting for them.",
         },
         ensure_ascii=False,
     )

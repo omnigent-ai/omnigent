@@ -208,14 +208,20 @@ def test_project_setup_skill_interviews_in_chat_and_creates_only_after_go():
         "At most two rounds of at most three questions",
         '"(Recommended)"',
         '"Create this setup?"',
-        # Nothing is created until the person confirms the whole plan.
-        "**Nothing before go.**",
+        # The Lead proposes the whole plan; only the owner applies it, in person.
+        "**You propose, the owner applies.**",
         "`sys_project_identity_create`",
         "`sys_project_mandate_propose`",
         "`sys_ticket_stages_update`",
         "`sys_project_update`",
-        "Reply **go** to create this",
-        "is not a go",
+        "Then call `sys_project_setup_propose` with the same plan",
+        "never applies it",
+        "Never drop a stage that holds tickets unless you add `moves`",
+        "## 5. After the owner applies",
+        "applied, skipped, stale or failed",
+        "If they dismiss it instead, ask what they'd like to change.",
+        # Older servers without the proposal tool fall back to confirming on a card.
+        "If `sys_project_setup_propose` isn't available",
         # Personas stay short and leave project-wide rules to the mandate.
         "Never copy mandate rules into personas",
         "Follow the project mandate",

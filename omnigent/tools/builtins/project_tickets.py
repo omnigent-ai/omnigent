@@ -755,13 +755,14 @@ class SysProjectSetupProposeTool(_TicketTool):
     help_text = (
         "As the project's Lead, propose a whole project setup for the owner to apply: new "
         "roles (each with a one-line summary, persona and scope), and optionally the complete "
-        "new description, mandate and board stages. Use it after the owner agreed the plan in "
-        "chat. Nothing changes, and no role is hired, until the owner applies it in person "
-        "from the review in the Team panel; they may untick or edit parts first. Tell them it "
-        "is waiting for them and never claim it is in effect. A new proposal replaces the "
-        "pending one. A part whose current text changes before it is applied goes stale and "
-        "can't be applied; propose again. Only the Lead, or the persona routing the board, "
-        "may call it."
+        "new description, mandate and board stages. Use it after showing the owner the plan "
+        "in chat. Nothing changes, and no role is hired, until the owner applies it in person "
+        "from the review card in the Lead chat or the Team panel; they may untick parts or "
+        "edit a persona first. Tell them it is waiting for them and never claim it is in "
+        "effect. You hear what was applied, skipped, stale or failed once they act. A new "
+        "proposal replaces the pending one. A part whose current text changes before it is "
+        "applied goes stale; propose it again. Only the Lead, or the persona routing the "
+        "board, may call it."
     )
     arguments = ProposeSetup
 
