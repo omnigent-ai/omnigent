@@ -920,6 +920,8 @@ def test_creation_retries_the_whole_transaction(
     assert [(row.kind, row.position) for row in store.list_events(project, ticket.id).items] == [
         ("created", 0)
     ]
+    following = _create(store, project)
+    assert (ticket.number, following.number) == (1, 2)
 
 
 def test_ticket_numbers_are_atomic_project_local_and_never_reused(
