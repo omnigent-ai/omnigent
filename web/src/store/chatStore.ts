@@ -1350,8 +1350,12 @@ export interface AppChatState {
    * matching parent's rail consumes it — a fork that resolves after the user
    * navigated to another conversation is NOT dropped into the wrong parent's
    * tabs.
+   *
+   * `startedInTab` marks a child created from its own draft tab while the user
+   * stayed on the parent. The tab already shows it, so consumers select it
+   * without reopening a rail or drawer the user closed while it started.
    */
-  sideChatToOpen: { childId: string; parentId: string } | null;
+  sideChatToOpen: { childId: string; parentId: string; startedInTab?: boolean } | null;
   /** Visible, writable side chat that receives selections from its parent. */
   sideChatSelectionTarget: { childId: string; parentId: string } | null;
   /**
@@ -1412,7 +1416,12 @@ export interface ChatActions {
   clearSideChatToOpen: () => void;
   /** Open a side chat as a rail tab under `parentId`, optionally seeding its
    *  composer with `draft` so it isn't lost while the fork launches. */
-  openSideChatWithDraft: (childSessionId: string, draft: string, parentId: string) => void;
+  openSideChatWithDraft: (
+    childSessionId: string,
+    draft: string,
+    parentId: string,
+    options?: { startedInTab?: boolean },
+  ) => void;
   /** Clear a side chat's seeded composer draft (called after it's consumed). */
   clearSideChatDraft: (childSessionId: string) => void;
   /** Update one side chat's unsent composer state (text + attachments). */
@@ -3011,9 +3020,9 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
   clearSideChatToOpen: () => {
     useChatStore.setState({ sideChatToOpen: null });
   },
-  openSideChatWithDraft: (childSessionId, draft, parentId) => {
+  openSideChatWithDraft: (childSessionId, draft, parentId, options) => {
     useChatStore.setState((s) => ({
-      sideChatToOpen: { childId: childSessionId, parentId },
+      sideChatToOpen: { childId: childSessionId, parentId, ...options },
       sideChatDrafts: draft ? { ...s.sideChatDrafts, [childSessionId]: draft } : s.sideChatDrafts,
     }));
   },

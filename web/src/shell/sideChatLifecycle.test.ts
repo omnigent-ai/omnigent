@@ -23,6 +23,7 @@ function options(overrides: Partial<StartSideChatOptions> = {}): StartSideChatOp
     text: "What changed?",
     awaitingDrafts: { current: [] },
     onCreated: vi.fn(),
+    visit: { current: 0 },
     ...overrides,
   };
 }
@@ -55,7 +56,27 @@ describe("startSideChat on a server-side fork", () => {
     const state = useChatStore.getState();
     expect(state.sideChatComposers["pending:one"]).toBeUndefined();
     expect(state.sideChatDrafts.conv_child).toBe("What changed?");
-    expect(state.sideChatToOpen).toEqual({ childId: "conv_child", parentId: "conv_parent" });
+    expect(state.sideChatToOpen).toEqual({
+      childId: "conv_child",
+      parentId: "conv_parent",
+      startedInTab: true,
+    });
+  });
+
+  it("leaves the reveal to the shell when the panel left the parent during the start", async () => {
+    const visit = { current: 0 };
+    vi.spyOn(sessionsApi, "createSideChat").mockImplementationOnce(async () => {
+      visit.current += 1;
+      return { childSessionId: "conv_child" } as CreatedSideChat;
+    });
+
+    await startSideChat(options({ visit }));
+
+    expect(useChatStore.getState().sideChatToOpen).toEqual({
+      childId: "conv_child",
+      parentId: "conv_parent",
+      startedInTab: false,
+    });
   });
 
   it("keeps the draft and rejects with a toast when the create fails", async () => {

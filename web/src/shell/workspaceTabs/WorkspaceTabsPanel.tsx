@@ -91,7 +91,7 @@ import { commandRegionProps } from "../commandContext";
 import { ContentSearchPanel } from "../ContentSearchPanel";
 import type { WorkspaceChangedFile } from "@/hooks/useWorkspaceChangedFiles";
 import { groupChangedFiles, type ChangedSort } from "../FlatFileList";
-import { startSideChat } from "../sideChatLifecycle";
+import { startSideChat, useConversationVisit } from "../sideChatLifecycle";
 import { SUBAGENT_TAB_FALLBACK_LABEL, SubagentTabPane, useSubagentTabLabels } from "../SubagentTab";
 import { type SubagentPanelOpener, SubagentPanelOpenerContext } from "../subagentPanelOpener";
 import { SubagentsPanel } from "../SubagentsPanel";
@@ -849,6 +849,7 @@ function WorkspaceTabsPanelImpl({
   const sideChatToOpen = useChatStore((state) => state.sideChatToOpen);
   const clearSideChatToOpen = useChatStore((state) => state.clearSideChatToOpen);
   const awaitingDrafts = useRef<string[]>([]);
+  const sideChatVisit = useConversationVisit(conversationId);
   useEffect(() => {
     if (sideChatToOpen === null || sideChatToOpen.parentId !== conversationId) return;
     const { childId } = sideChatToOpen;
@@ -877,7 +878,7 @@ function WorkspaceTabsPanelImpl({
         void store.open({ place: { kind: "chat", id: childId } }, { opener: "user" });
       }
     }
-    onReveal?.();
+    if (!sideChatToOpen.startedInTab) onReveal?.();
     clearSideChatToOpen();
   }, [sideChatToOpen, conversationId, store, onReveal, clearSideChatToOpen]);
 
@@ -1623,6 +1624,7 @@ function WorkspaceTabsPanelImpl({
                 onCreated: (createdId) => {
                   store.completeDraftChat(tab.id, createdId);
                 },
+                visit: sideChatVisit,
               })
             }
           />

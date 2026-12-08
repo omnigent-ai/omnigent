@@ -1,6 +1,7 @@
 // Starting and closing side chats from the workspace rail. A side chat opens as an
 // empty draft tab; its first message creates the child conversation.
 
+import { useEffect, useRef } from "react";
 import { toast } from "sonner";
 
 import { createSideChat, stopSession } from "@/lib/sessionsApi";
@@ -22,6 +23,20 @@ export interface StartSideChatOptions {
   awaitingDrafts: { current: string[] };
   /** The child exists: point the draft's tab at it. */
   onCreated: (childId: string) => void;
+  /** The panel's count of departures from `conversationId`, from `useConversationVisit`. */
+  visit: { readonly current: number };
+}
+
+/** Counts a panel's departures from `conversationId`, so a start can tell whether the user left. */
+export function useConversationVisit(conversationId: string): { readonly current: number } {
+  const departures = useRef(0);
+  useEffect(
+    () => () => {
+      departures.current += 1;
+    },
+    [conversationId],
+  );
+  return departures;
 }
 
 /**
@@ -37,6 +52,7 @@ export function startSideChat({
   text,
   awaitingDrafts,
   onCreated,
+  visit,
 }: StartSideChatOptions): Promise<void> {
   if (usesNativeSideChatFork(harness)) {
     if (parentAgentId === null) return Promise.reject(new Error("no agent"));
@@ -59,18 +75,21 @@ export function startSideChat({
         if (sendFailed) throw new Error("side chat send failed");
       });
   }
+  const sentInVisit = visit.current;
   return createSideChat(
     conversationId,
     useChatStore.getState().sideChatComposers[draftKey]?.settings,
   ).then(
     ({ childSessionId }) => {
       // We have the child id, so point THIS draft at it directly: overlapping
-      // launches can't cross-assign. Seeding the draft fires sideChatToOpen,
-      // which then just re-selects and reveals.
+      // launches can't cross-assign. Seeding the draft fires sideChatToOpen, which
+      // re-selects it; the rail or drawer is revealed only if the user left meanwhile.
       onCreated(childSessionId);
       // The text moved to the real child; a failed create keeps the draft for a retry.
       useChatStore.getState().clearSideChatComposer(draftKey);
-      useChatStore.getState().openSideChatWithDraft(childSessionId, text, conversationId);
+      useChatStore.getState().openSideChatWithDraft(childSessionId, text, conversationId, {
+        startedInTab: visit.current === sentInVisit,
+      });
     },
     (err) => {
       toast.error("Couldn't start a side chat for this session.");
