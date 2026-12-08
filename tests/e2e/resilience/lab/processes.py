@@ -200,7 +200,11 @@ def frozen(processes: Sequence[psutil.Process], events: EventLog) -> Iterator[No
         deadline = time.monotonic() + 5.0
         for proc in stopped:
             with contextlib.suppress(psutil.NoSuchProcess):
-                while (state := proc.status()) != psutil.STATUS_STOPPED:
+                while (state := proc.status()) not in {
+                    psutil.STATUS_STOPPED,
+                    psutil.STATUS_ZOMBIE,
+                    psutil.STATUS_DEAD,
+                }:
                     remaining = deadline - time.monotonic()
                     if remaining <= 0:
                         raise TimeoutError(
