@@ -1323,7 +1323,7 @@ describe("TerminalSession", () => {
   });
 
   it("re-searches in place: the selected match stays as the view's find searches again", async () => {
-    // The view re-searches on a changed option, theme or reconnect, clearing first.
+    // The view re-searches on a changed query, option or theme, clearing first.
     const { session } = makeSession();
     const term = (session as unknown as { term: Terminal }).term;
     await new Promise<void>((resolve) => {
@@ -1339,9 +1339,19 @@ describe("TerminalSession", () => {
     session.find("build", options, "previous");
     expect(results.at(-1)).toEqual({ index: 1, count: 3 });
 
-    for (let repeat = 0; repeat < 3; repeat += 1) {
+    // The same search again, a toggled option, and a theme's new match colors.
+    const caseSensitive = terminalSearchOptions(
+      { ...DEFAULT_FIND_OPTIONS, caseSensitive: true },
+      terminalFindColors("#ffffff", "#d4972a"),
+    );
+    const darkColors = terminalSearchOptions(
+      DEFAULT_FIND_OPTIONS,
+      terminalFindColors("#0a0a0a", "#d4972a"),
+    );
+    for (const searchAgain of [options, caseSensitive, darkColors]) {
       session.clearFind();
-      session.find("build", { ...options, incremental: true }, "previous");
+      session.find("build", { ...searchAgain, incremental: true }, "previous");
+      expect(results.at(-1)).toEqual({ index: 1, count: 3 });
     }
     expect(results.at(-1)).toEqual({ index: 1, count: 3 });
     expect(term.getSelectionPosition()?.start.y).toBe(1);

@@ -1,7 +1,7 @@
 // Find state for one terminal: whether its find bar is open, the query and options, and the
 // match count. ⌘F opens it through findRouting while focus is in the terminal.
 
-import { type RefObject, useCallback, useEffect, useMemo, useState } from "react";
+import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DEFAULT_FIND_OPTIONS, type FindOptions } from "@/components/FindBar";
 import { useFindSurface } from "@/lib/findRouting";
 import {
@@ -63,12 +63,16 @@ export function useTerminalFind({
   background,
 }: UseTerminalFindOptions): TerminalFind {
   const [open, setOpen] = useState(false);
+  // Read by dismiss, which every connection teardown calls, so a closed find leaves the session alone.
+  const openRef = useRef(open);
+  openRef.current = open;
   const [focusRequest, setFocusRequest] = useState(0);
   const [query, setQuery] = useState("");
   const [options, setOptions] = useState<FindOptions>(DEFAULT_FIND_OPTIONS);
   const [results, setResults] = useState<TerminalFindResults | null>(null);
 
   const openFind = useCallback(() => {
+    openRef.current = true;
     setOpen(true);
     setFocusRequest((request) => request + 1);
   }, []);
@@ -119,6 +123,8 @@ export function useTerminalFind({
   }, [getTarget]);
 
   const dismiss = useCallback(() => {
+    if (!openRef.current) return;
+    openRef.current = false;
     getTarget()?.clearFind();
     setOpen(false);
     setQuery("");

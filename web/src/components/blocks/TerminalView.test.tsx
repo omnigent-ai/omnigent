@@ -1605,6 +1605,14 @@ describe("find in terminal", () => {
     expect(terminalSessionMock.instances[1]!.find).not.toHaveBeenCalled();
   });
 
+  it("leaves the session's find alone when the connection drops with find shut", async () => {
+    stubPlatform("MacIntel");
+    const { session } = await focusedTerminal();
+    act(() => session.onState({ kind: "closed", reason: "code 1006", code: 1006 }));
+    expect(session.clearFind).not.toHaveBeenCalled();
+    expect(findBar()).toBeNull();
+  });
+
   it("leaves focus where the user moved it when the connection drops", async () => {
     const { session } = await searchingTerminal();
     const composer = document.createElement("textarea");
