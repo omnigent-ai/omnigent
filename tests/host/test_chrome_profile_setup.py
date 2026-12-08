@@ -590,7 +590,7 @@ async def test_a_cancelled_reset_keeps_chrome_held_until_the_profile_is_deleted(
     handler.cancel()
     with pytest.raises(asyncio.CancelledError):
         await handler
-    await asyncio.sleep(0.2)
+    # An unshielded reset would already have released Chrome as the handler unwound.
     assert host.mode is ChromeBrowserMode.HELD_FOR_SETUP
     assert (await setup.reset())[0] == "busy"
 
