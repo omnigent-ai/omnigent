@@ -150,52 +150,93 @@ def test_catalog_default_fills_missing_gateway_model(monkeypatch: pytest.MonkeyP
     assert families == [("databricks", "claude")]
 
 
-def test_default_databricks_provider_routes_no_auth_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    (tmp_path / "config.yaml").write_text(
+def _write_default_databricks_provider(config_home: Path) -> None:
+    (config_home / "config.yaml").write_text(
         yaml.safe_dump(
             {"providers": {"dbx": {"kind": "databricks", "profile": "oss", "default": True}}}
         )
     )
+
+
+def _use_catalog_default(monkeypatch: pytest.MonkeyPatch, model_id: str) -> None:
+    monkeypatch.setattr(
+        workflow_module,
+        "resolve_catalog_model",
+        lambda provider_name, *, family: SimpleNamespace(model_id=model_id),
+    )
+
+
+@pytest.mark.parametrize(
+    ("spec_model", "expected_model"),
+    [("databricks-gpt-5-5", "databricks-gpt-5-5"), (None, "databricks-catalog-default")],
+)
+def test_default_databricks_provider_routes_no_auth_session(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    spec_model: str | None,
+    expected_model: str,
+) -> None:
+    _write_default_databricks_provider(tmp_path)
+    _use_catalog_default(monkeypatch, "databricks-catalog-default")
     # An ambient token is often present for git; it must not beat the default provider.
     monkeypatch.setenv("GH_TOKEN", "gho_ambient")
-    env = _build_copilot_spawn_env(_make_spec(model="databricks-gpt-5-5", auth=None))
+    env = _build_copilot_spawn_env(_make_spec(model=spec_model, auth=None))
     assert env["HARNESS_COPILOT_GATEWAY"] == "true"
     assert env["HARNESS_COPILOT_DATABRICKS_PROFILE"] == "oss"
-    assert env["HARNESS_COPILOT_MODEL"] == "databricks-gpt-5-5"
+    assert env["HARNESS_COPILOT_MODEL"] == expected_model
     assert "HARNESS_COPILOT_GITHUB_TOKEN" not in env
 
 
-def test_stored_copilot_token_wins_over_default_databricks_provider(
+def test_default_databricks_provider_keeps_github_model_on_github(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    (tmp_path / "config.yaml").write_text(
-        yaml.safe_dump(
-            {
-                "copilot": {"github_token_ref": "env:STORED_COPILOT"},
-                "providers": {"dbx": {"kind": "databricks", "profile": "oss", "default": True}},
-            }
-        )
-    )
+    _write_default_databricks_provider(tmp_path)
+    monkeypatch.setenv("GH_TOKEN", "gho_ambient")
+    env = _build_copilot_spawn_env(_make_spec(model="gpt-5-mini", auth=None))
+    assert env["HARNESS_COPILOT_GATEWAY"] == ""
+    assert env["HARNESS_COPILOT_MODEL"] == "gpt-5-mini"
+    assert env["HARNESS_COPILOT_GITHUB_TOKEN"] == "gho_ambient"
+
+
+@pytest.mark.parametrize(
+    ("model", "with_default_provider"),
+    [
+        ("claude-haiku-4.5", True),
+        ("databricks-claude-sonnet-4-6", True),
+        ("databricks-claude-sonnet-4-6", False),
+    ],
+)
+def test_stored_copilot_token_keeps_github_backend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, model: str, with_default_provider: bool
+) -> None:
+    config: dict[str, object] = {"copilot": {"github_token_ref": "env:STORED_COPILOT"}}
+    if with_default_provider:
+        config["providers"] = {"dbx": {"kind": "databricks", "profile": "oss", "default": True}}
+    (tmp_path / "config.yaml").write_text(yaml.safe_dump(config))
     monkeypatch.setenv("STORED_COPILOT", "gho_stored")
-    env = _build_copilot_spawn_env(_make_spec(auth=None))
-    assert "HARNESS_COPILOT_GATEWAY" not in env
+    env = _build_copilot_spawn_env(_make_spec(model=model, auth=None))
+    assert env["HARNESS_COPILOT_GATEWAY"] == ""
     assert env["HARNESS_COPILOT_GITHUB_TOKEN"] == "gho_stored"
 
 
 def test_databricks_model_routes_through_default_profile() -> None:
     env = _build_copilot_spawn_env(_make_spec(model="databricks-claude-sonnet-4-6", auth=None))
     assert env["HARNESS_COPILOT_GATEWAY"] == "true"
-    assert "HARNESS_COPILOT_DATABRICKS_PROFILE" not in env
+    # Empty rather than absent, so the runner's own profile can't leak in.
+    assert env["HARNESS_COPILOT_DATABRICKS_PROFILE"] == ""
     assert env["HARNESS_COPILOT_MODEL"] == "databricks-claude-sonnet-4-6"
 
 
-def test_api_key_auth_keeps_github_backend_for_databricks_model() -> None:
+def test_api_key_auth_keeps_github_backend_for_databricks_model(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A runner launched from a gateway session inherits these; the launch must override them.
+    monkeypatch.setenv("HARNESS_COPILOT_GATEWAY", "true")
+    monkeypatch.setenv("HARNESS_COPILOT_DATABRICKS_PROFILE", "inherited")
     env = _build_copilot_spawn_env(
         _make_spec(model="databricks-claude-sonnet-4-6", auth=ApiKeyAuth(api_key="gho_fromspec"))
     )
-    assert "HARNESS_COPILOT_GATEWAY" not in env
+    assert env["HARNESS_COPILOT_GATEWAY"] == ""
     assert env["HARNESS_COPILOT_GITHUB_TOKEN"] == "gho_fromspec"
 
 

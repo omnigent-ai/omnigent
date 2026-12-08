@@ -2763,10 +2763,6 @@ def _build_antigravity_spawn_env(spec: AgentSpec) -> dict[str, str]:
 # Copilot's Unity Gateway transport, read by ``omnigent/inner/copilot_harness.py``.
 _COPILOT_GATEWAY_ENV = "HARNESS_COPILOT_GATEWAY"
 _COPILOT_DATABRICKS_PROFILE_ENV = "HARNESS_COPILOT_DATABRICKS_PROFILE"
-_COPILOT_GATEWAY_HOST_ENV = "HARNESS_COPILOT_GATEWAY_HOST"
-_COPILOT_GATEWAY_BASE_URLS_ENV = "HARNESS_COPILOT_GATEWAY_BASE_URLS"
-_COPILOT_GATEWAY_AUTH_COMMAND_ENV = "HARNESS_COPILOT_GATEWAY_AUTH_COMMAND"
-_COPILOT_GATEWAY_REFRESH_ENV = "HARNESS_COPILOT_GATEWAY_AUTH_REFRESH_INTERVAL_MS"
 
 
 def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
@@ -2778,9 +2774,10 @@ def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
     2. ``executor.auth`` naming a provider → that provider; only a
        ``databricks``-kind provider can serve Copilot.
     3. ``executor.auth: {type: databricks}`` or a legacy ``executor.profile``.
-    4. A Copilot token stored by ``omnigent setup`` → ``None``, unless the model
-       is a Databricks model id, which GitHub's backend cannot serve.
-    5. The default Databricks provider (or global ``auth: databricks``).
+    4. A Copilot token stored by ``omnigent setup`` → ``None``.
+    5. The default Databricks provider (or global ``auth: databricks``), when
+       the model is unset or a Databricks model id; a GitHub Copilot model id
+       stays on GitHub's backend.
     6. A Databricks model id → the gateway with the default ``~/.databrickscfg``.
 
     With none of these, Copilot keeps GitHub's backend and an ambient token.
@@ -2824,13 +2821,14 @@ def _copilot_databricks_provider(spec: AgentSpec) -> ProviderEntry | None:
     legacy_profile = spec.executor.profile or spec.executor.config.get("profile")
     if legacy_profile:
         return _synthesize_databricks_provider(str(legacy_profile))
+    if resolve_copilot_github_token() is not None:
+        return None
     model = _resolve_spec_model(spec)
     databricks_model = model is not None and is_databricks_model_id(model)
-    if not databricks_model and resolve_copilot_github_token() is not None:
-        return None
-    default = copilot_databricks_default_provider()
-    if default is not None:
-        return default
+    if model is None or databricks_model:
+        default = copilot_databricks_default_provider()
+        if default is not None:
+            return default
     if databricks_model:
         return _synthesize_databricks_provider(None)
     return None
@@ -2848,8 +2846,8 @@ def _configure_copilot_databricks_gateway(env: dict[str, str], provider: Provide
     :raises OmnigentError: If no model is set and the catalog has no default.
     """
     env[_COPILOT_GATEWAY_ENV] = "true"
-    if provider.profile:
-        env[_COPILOT_DATABRICKS_PROFILE_ENV] = provider.profile
+    # Always set: the launch env overlays the runner's, which may carry a profile.
+    env[_COPILOT_DATABRICKS_PROFILE_ENV] = provider.profile or ""
     if "HARNESS_COPILOT_MODEL" not in env:
         env["HARNESS_COPILOT_MODEL"] = _resolve_catalog_default_model(
             "databricks", "claude", context="the Copilot Databricks gateway"
@@ -2896,6 +2894,9 @@ def _build_copilot_spawn_env(
     if cwd is not None:
         env["HARNESS_COPILOT_CWD"] = str(cwd)
     databricks_provider = _copilot_databricks_provider(spec)
+    # Explicitly off unless a provider turns it on, so an inherited gateway flag
+    # can't override GitHub auth.
+    env[_COPILOT_GATEWAY_ENV] = ""
     if databricks_provider is not None:
         _configure_copilot_databricks_gateway(env, databricks_provider)
     elif isinstance(spec.executor.auth, ApiKeyAuth):

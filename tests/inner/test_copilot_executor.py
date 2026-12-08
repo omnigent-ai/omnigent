@@ -13,6 +13,7 @@ gated e2e test.
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import sys
@@ -1537,6 +1538,34 @@ async def test_gateway_token_refresh_resumes_same_session(
     assert resume_kwargs["provider"]["wire_api"] == "responses"
     assert resume_kwargs["model"] == "databricks-gpt-5-5"
     await ex.close()
+
+
+def test_gateway_session_options_match_the_installed_sdk() -> None:
+    """The fake client accepts anything, so check the real SDK's signatures."""
+    client_module = pytest.importorskip("copilot.client")
+    session_module = pytest.importorskip("copilot.session")
+    provider_keys = (
+        session_module.ProviderConfig.__required_keys__
+        | session_module.ProviderConfig.__optional_keys__
+    )
+    gateway = CopilotGatewayConfig(host=_GATEWAY_HOST, auth_command="true")
+    for model in ("databricks-claude-sonnet-4-6", "databricks-gpt-5-5", "databricks-llama-4"):
+        assert set(gateway_provider_config(gateway, model, "bearer")) <= provider_keys
+    session_keys = {
+        "model",
+        "streaming",
+        "system_message",
+        "tools",
+        "on_permission_request",
+        "working_directory",
+        "reasoning_effort",
+        "provider",
+    }
+    for method in (
+        client_module.CopilotClient.create_session,
+        client_module.CopilotClient.resume_session,
+    ):
+        assert session_keys <= set(inspect.signature(method).parameters)
 
 
 @pytest.mark.asyncio

@@ -127,8 +127,8 @@ _SEND_TIMEOUT_S = 3600.0
 # Bound on one run of the gateway's bearer-token command.
 _GATEWAY_AUTH_TIMEOUT_S = 60.0
 
-# Re-mint the gateway bearer this often when the producer gives no cadence;
-# matches the other gateway harnesses.
+# Re-mint the gateway bearer at a turn boundary once it is this old, matching
+# the other gateway harnesses. The SDK cannot swap it mid-``send_and_wait``.
 _GATEWAY_AUTH_REFRESH_S = 900.0
 
 
@@ -748,7 +748,8 @@ class CopilotExecutor(Executor):
         """Re-mint an aged gateway bearer and resume the session with it.
 
         Resuming keeps the conversation the SDK session already holds; only the
-        provider credential changes.
+        provider credential changes. Runs before each turn, so a single turn
+        that outlives the bearer it started with fails and the next re-mints.
         """
         gateway = self._gateway
         if gateway is None or state.session is None or state.token_minted_at is None:

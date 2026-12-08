@@ -152,13 +152,15 @@ final answer lands server-side — read it over the AP API
    gh/Copilot-CLI OAuth token). Resolution precedence: spec `executor.auth`
    (api_key) > stored `copilot:` config block (`omni setup`) > ambient
    `COPILOT_GITHUB_TOKEN` / `GH_TOKEN` / `GITHUB_TOKEN`. Classic `ghp_` rejected.
-4. **Databricks gateway is opt-in.** `executor.auth: {type: databricks}`, a
-   provider auth naming a Databricks provider, a default Databricks provider
-   (with no stored Copilot token), or a `databricks-*` model routes the session
-   through the Unity Gateway via the SDK's BYOK provider, with gateway URLs
-   derived from the profile's workspace host and a `databricks auth token`
-   bearer. Otherwise Copilot talks to GitHub's backend and a `databricks-*` model
-   can't be served there.
+4. **Databricks gateway is opt-in.** `executor.auth: {type: databricks}` or a
+   provider auth naming a Databricks provider always routes the session through
+   the Unity Gateway via the SDK's BYOK provider. With no spec auth and no stored
+   Copilot token, a default Databricks provider does too when the model is unset
+   (catalog default) or a `databricks-*` id; a `databricks-*` model alone uses
+   the default `~/.databrickscfg` profile. Gateway URLs come from the workspace
+   host, the bearer from `databricks auth token`. On the gateway, use
+   `databricks-*` serving endpoint ids; GitHub catalog ids such as `gpt-5-mini`
+   stay on GitHub's backend, which can't serve a `databricks-*` id.
 5. **Use a model id from the account's catalog.** free_limited offers `auto`,
    `claude-haiku-4.5`, `gpt-5-mini`. Run `.venv/bin/python` + `client.list_models()`
    to discover the live set; an unknown id fails loud (server-side failed session).

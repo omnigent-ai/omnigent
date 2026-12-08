@@ -366,8 +366,9 @@ def test_install_copilot_sdk_false_on_spawn_failure(monkeypatch: pytest.MonkeyPa
     assert install_copilot_sdk() is False
 
 
-def test_databricks_default_provider_found_for_either_family() -> None:
-    config = {"providers": {"dbx": {"kind": "databricks", "profile": "ws", "default": "openai"}}}
+@pytest.mark.parametrize("family", ["anthropic", "openai"])
+def test_databricks_default_provider_found_for_either_family(family: str) -> None:
+    config = {"providers": {"dbx": {"kind": "databricks", "profile": "ws", "default": family}}}
     entry = copilot_databricks_default_provider(config)
     assert entry is not None and entry.name == "dbx" and entry.profile == "ws"
 

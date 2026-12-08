@@ -292,9 +292,7 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         # resolvable — one stored by ``omnigent setup`` (the ``copilot:`` config
         # block — see :mod:`omnigent.onboarding.copilot_auth`) or inherited from
         # the environment. A bad / Copilot-less token surfaces at run time.
-        # A Databricks route also suffices: a default Databricks provider, or a
-        # local workspace a spec's Databricks auth can use, sends the session
-        # through the Unity Gateway instead of GitHub.
+        # A Databricks provider or workspace also suffices (Unity Gateway route).
         from omnigent.onboarding.copilot_auth import (
             COPILOT_TOKEN_ENV_VARS,
             copilot_databricks_default_provider,
@@ -310,8 +308,10 @@ def _harness_availability_core(harness: str) -> HarnessAvailability:
         try:
             if copilot_databricks_default_provider() is not None:
                 return True
-        except OmnigentError:
-            pass
+        except OmnigentError as exc:
+            _logger.debug(
+                "readiness: copilot databricks provider check failed (%s)", type(exc).__name__
+            )
         if _databricks_workspace_configured():
             return True
         # A ``gh auth login`` session is a usable Copilot credential, so a
