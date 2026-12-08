@@ -2196,6 +2196,12 @@ class TestCodexExecutor(unittest.TestCase):
             class TimedEvents(asyncio.Queue):
                 async def get(queue_self):
                     await asyncio.sleep(0)
+                    if not events:
+                        # The final answer releases the turn; Codex then ends it.
+                        return {
+                            "method": "turn/completed",
+                            "params": {"turn": {"id": "turn-1", "status": "completed"}},
+                        }
                     self.assertEqual(session.active_turn_id, "turn-1")
                     clock.now, message = events.pop(0)
                     return message
