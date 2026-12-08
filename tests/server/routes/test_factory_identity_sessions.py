@@ -541,7 +541,12 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
         if (state, form) != ("deadline-cancel", "http")
     ]
     + [("placed-lead-no-runner", form) for form in ("inprocess", "http")]
-    + [("placed-lead-other-replica", "inprocess"), ("placed-lead-managed-offline", "inprocess")],
+    + [
+        ("placed-lead-other-replica", "inprocess"),
+        ("placed-lead-starting", "inprocess"),
+        ("placed-lead-managed-offline", "inprocess"),
+        ("placed-lead-managed-offline", "automatic"),
+    ],
 )
 async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     client_for: Any,
@@ -617,9 +622,19 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 token_expires_at=2**31 - 1,
             )
             loop = asyncio.get_running_loop()
+
+            def connect_managed_host(invocation):
+                from omnigent.host.frames import CAP_MCP_REGISTRY, CAP_TCP_EGRESS
+
+                _register_online_host(app, invocation.host_id, ALICE)
+                app.state.host_registry.get(invocation.host_id).hello.capabilities = [
+                    CAP_MCP_REGISTRY,
+                    CAP_TCP_EGRESS,
+                ]
+
             launcher = FakeSandboxLauncher(
                 on_host_start=lambda invocation: loop.call_soon_threadsafe(
-                    _register_online_host, app, invocation.host_id, ALICE
+                    connect_managed_host, invocation
                 )
             )
             app.state.sandbox_config = ManagedSandboxDeployment.single(
@@ -636,9 +651,24 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         store = SqlAlchemyConversationStore(db_uri)
         store.set_host_id(session_id, host_id, workspace="/work/p")
         if state == "placed-lead-managed-offline":
-            from omnigent.server.managed_hosts import REQUESTED_HOST_ID_LABEL_KEY
+            from omnigent.mcp_selection import MCP_SELECTION_PREFIX
+            from omnigent.server.managed_hosts import (
+                REQUESTED_HOST_ID_LABEL_KEY,
+                managed_repo_labels,
+            )
 
-            store.set_labels(session_id, {REQUESTED_HOST_ID_LABEL_KEY: host_id})
+            store.set_labels(
+                session_id,
+                {
+                    REQUESTED_HOST_ID_LABEL_KEY: host_id,
+                    **managed_repo_labels(["https://git.example.test/team/repo.git#main"]),
+                    MCP_SELECTION_PREFIX + "launch-service": "1",
+                },
+            )
+        starting = state == "placed-lead-starting"
+        if starting:
+            store.set_runner_id(session_id, "booting-lead-runner")
+            assert app.state.tunnel_registry.get("booting-lead-runner") is None
         remote_role = remote is not app
         if remote_role:
             store.set_runner_id(session_id, "remote-lead-runner")
@@ -654,25 +684,47 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         def answer(connection, payload):
             frame = decode_host_frame(payload)
             if isinstance(frame, HostRunnerStatusFrame):
+                if starting:
+                    register_test_runner(remote, frame.runner_id, owner=ALICE)
                 connection.pending_runner_status[frame.request_id].set_result({"status": "alive"})
                 return
             if isinstance(frame, HostLaunchRunnerFrame):
+                from omnigent.host.frames import CAP_MCP_REGISTRY, CAP_TCP_EGRESS
+
                 launches.append(frame)
                 register_test_runner(
-                    remote, token_bound_runner_id(frame.binding_token), owner=ALICE
+                    remote,
+                    token_bound_runner_id(frame.binding_token),
+                    owner=ALICE,
+                    capabilities=[CAP_MCP_REGISTRY, CAP_TCP_EGRESS],
                 )
             _answer_workspace_and_launch(connection, payload)
 
         monkeypatch.setattr(remote.state.host_registry, "send_text", answer)
-        resumed = await _start(first, project_id, identity_id)
-        assert resumed.status_code == 200, resumed.text
-        assert (resumed.json()["session_id"], resumed.json()["created"]) == (session_id, False)
-        assert len(launches) == (0 if remote_role else 1), resumed.json()
+        if form == "automatic":
+            from omnigent.factory.access import FactoryCaller
+            from omnigent.factory.identity_sessions import start_identity_session
+
+            result = await start_identity_session(
+                Request({"type": "http", "app": app, "headers": []}),
+                app.state.factory,
+                FactoryCaller(ALICE, app.state.factory.project(project_id), LEVEL_OWNER),
+                identity_id,
+                automatic=True,
+            )
+        else:
+            resumed = await _start(first, project_id, identity_id)
+            assert resumed.status_code == 200, resumed.text
+            result = resumed.json()
+        assert (result["session_id"], result["created"]) == (session_id, False)
+        assert len(launches) == (0 if remote_role or starting else 1), result
         session = store.get_conversation(session_id)
         assert session is not None and not session.archived
         assert session.runner_id == (
             "remote-lead-runner"
             if remote_role
+            else "booting-lead-runner"
+            if starting
             else token_bound_runner_id(launches[0].binding_token)
         )
         assert remote.state.tunnel_registry.get(session.runner_id) is not None
@@ -685,6 +737,22 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
             assert (
                 render_host_config_write_command({"host": {"slice_key_enabled": True}})
                 in launcher.commands
+            )
+            assert any(
+                "git clone" in command and "repo.git" in command for command in launcher.commands
+            )
+            from omnigent.mcp_selection import MCP_SELECTION_HEADER
+
+            bundle = await first.get(
+                f"/v1/sessions/{session_id}/agent/contents",
+                headers={**HEADERS, MCP_SELECTION_HEADER: "1"},
+            )
+            assert bundle.status_code == 200, bundle.text
+            assert (
+                json.loads(bundle.headers[MCP_SELECTION_HEADER])[
+                    MCP_SELECTION_PREFIX + "launch-service"
+                ]
+                == "1"
             )
         assert identities.get_identity(project_id, identity_id).active_session_id == session_id
         return

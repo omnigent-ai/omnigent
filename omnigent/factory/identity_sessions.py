@@ -457,11 +457,22 @@ async def _start_identity_session(
                 label_keys=(*ROLE_LIFECYCLE_LABEL_KEYS, REQUESTED_HOST_ID_LABEL_KEY),
             )
             if session is not None and session.host_id is not None:
-                from omnigent.planes.inprocess import ensure_role_session_runner
-
-                await ensure_role_session_runner(
-                    request, session, factory._sessions, snapshot.name
+                connected = (
+                    request.app.state.tunnel_registry.get(session.runner_id)
+                    if session.runner_id is not None
+                    else None
                 )
+                if connected is None:
+                    # Recovery needs the saved repository and MCP-selection labels.
+                    session = await asyncio.to_thread(
+                        factory._sessions.get_conversation, ready.session_id
+                    )
+                    if session is not None and session.host_id is not None:
+                        from omnigent.planes.inprocess import ensure_role_session_runner
+
+                        await ensure_role_session_runner(
+                            request, session, factory._sessions, snapshot.name
+                        )
         return ready
 
     joined = (
