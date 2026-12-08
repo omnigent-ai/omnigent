@@ -29,6 +29,7 @@ from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.files import content_path as factory_content_path
 from omnigent.factory.files import files_scope
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+from omnigent.server.assistant_source import assistant_reaches_project
 from omnigent.server.auth import LEVEL_EDIT, AuthProvider
 from omnigent.server.persona_mentions import person_display_name
 from omnigent.server.routes._auth_helpers import attribution_user, require_user
@@ -281,7 +282,14 @@ def create_project_files_router(
         except InvalidUuidError as exc:
             raise OmnigentError("Invalid calling session", code=ErrorCode.FORBIDDEN) from exc
         source = await asyncio.to_thread(conversation_store.get_conversation, source_id)
-        if source is None or source.archived or source.project_id != project:
+        if (
+            source is None
+            or source.archived
+            or (
+                source.project_id != project
+                and not await asyncio.to_thread(assistant_reaches_project, request, project)
+            )
+        ):
             raise OmnigentError(
                 "Project file tools are scoped to their calling session's project",
                 code=ErrorCode.FORBIDDEN,
@@ -926,7 +934,10 @@ class _CommentAgents:
         source = await asyncio.to_thread(
             require_private_bound_source, request, user_id, self.conversations, self.permissions
         )
-        if source.archived or source.project_id != project:
+        if source.archived or (
+            source.project_id != project
+            and not await asyncio.to_thread(assistant_reaches_project, request, project)
+        ):
             raise OmnigentError(
                 "Agents can only use comments on their own project's files",
                 code=ErrorCode.FORBIDDEN,

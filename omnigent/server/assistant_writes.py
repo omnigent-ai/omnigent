@@ -474,10 +474,11 @@ async def open_owned_role_session(
 ) -> dict[str, Any]:
     """Resume or start one role's session in the owner's project, as the person's own start does.
 
-    The project's Lead is never started here; a person starts it from the project header.
+    On a Factory project that includes the Lead. On the feature board the Lead starts with the
+    project itself, so it is not opened here.
 
-    :raises OmnigentError: ``FORBIDDEN`` for the Lead or a shared project, ``NOT_FOUND``, or the
-        board's own refusal.
+    :raises OmnigentError: ``FORBIDDEN`` for a shared project, ``INVALID_INPUT`` for the
+        feature board's Lead, ``NOT_FOUND``, or the board's own refusal.
     """
     project = await asyncio.to_thread(
         owned_project,
@@ -487,12 +488,14 @@ async def open_owned_role_session(
         owner=owner,
         auth_provider=auth_provider,
     )
-    if body.identity_id == LEAD_IDENTITY_ID:
-        raise OmnigentError(
-            "Otto can't start the Lead; a person starts it from the project header",
-            code=ErrorCode.FORBIDDEN,
-        )
     factory = getattr(request.app.state, "factory", None)
+    if body.identity_id == LEAD_IDENTITY_ID and not (
+        factory is not None and runs_factory(project, factory)
+    ):
+        raise OmnigentError(
+            "This project's Lead starts with the project; message its Lead session instead",
+            code=ErrorCode.INVALID_INPUT,
+        )
     if factory is not None and runs_factory(project, factory):
         caller = FactoryCaller(
             user_id=user_id,

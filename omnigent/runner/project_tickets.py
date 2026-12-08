@@ -16,7 +16,7 @@ from omnigent.entities.project_ticket import parse_ticket_number
 from omnigent.runner.child_env import runner_subprocess_env
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runtime.mcp_tool_result import encode_mcp_image_result, native_image_payload
-from omnigent.tools.builtins.project_tickets import TICKET_TOOLS
+from omnigent.tools.builtins.project_tickets import TARGET_PROJECT_ARGUMENT, TICKET_TOOLS
 from omnigent.tools.builtins.upload_file import safe_resolve
 from omnigent.util.uuid import InvalidUuidError, uuid_to_bytes
 
@@ -50,6 +50,33 @@ async def _other_project_id(
     if matches[0]["id"] == own_project_id:
         return {"error": f"That's this session's own project; {own_hint}"}
     return matches[0]["id"]
+
+
+async def _named_project_id(
+    wanted: str, request: Callable[..., Awaitable[dict[str, Any]]]
+) -> str | dict[str, Any]:
+    """The ID of a project the person owns or has shared with them, by ID or name."""
+    wanted = wanted.strip()
+    listed = await request("GET", "/v1/projects")
+    projects = [*listed.get("data", []), *listed.get("shared_projects", [])]
+    try:
+        wanted_id = uuid_to_bytes(wanted).hex()
+    except InvalidUuidError:
+        wanted_id = None
+    matches = {
+        project["id"]: project
+        for project in projects
+        if (wanted_id is not None and project.get("id") == wanted_id)
+        or str(project.get("name", "")).casefold() == wanted.casefold()
+    }
+    if not matches:
+        return {"error": f"No project you can reach is named {wanted!r}"}
+    if len(matches) > 1:
+        return {
+            "error": f"Several projects are named {wanted!r}; pass one ID instead",
+            "project_ids": sorted(matches),
+        }
+    return next(iter(matches))
 
 
 async def _file_in_other_project(
@@ -141,6 +168,10 @@ async def execute_ticket_tool(
             {"error": "Ticket tools require a project session connected to the server"}
         )
     try:
+        args = dict(args)
+        target_project = args.pop(TARGET_PROJECT_ARGUMENT, None)
+        if target_project is not None and not TICKET_TOOLS[name].takes_target_project:
+            return json.dumps({"error": f"{name} doesn't take {TARGET_PROJECT_ARGUMENT}"})
         body = TICKET_TOOLS[name].arguments.model_validate(args).model_dump(exclude_none=True)
         source_id = uuid_to_bytes(source_id).hex()
         # This board's tickets may be named by number, such as T-412; another board's by ID.
@@ -175,9 +206,24 @@ async def execute_ticket_tool(
                 "include_live_status": "false",
             },
         )
-        if not source.get("project_id"):
+        if source.get("project_id"):
+            if target_project is not None:
+                return json.dumps(
+                    {
+                        "error": f"This session works in its own project; leave out "
+                        f"{TARGET_PROJECT_ARGUMENT}"
+                    }
+                )
+            project_id = uuid_to_bytes(source["project_id"]).hex()
+        elif isinstance(target_project, str) and target_project.strip():
+            # Only the person's assistant has no project; the server checks it is, and the
+            # person's level on the project.
+            named = await _named_project_id(target_project, request)
+            if isinstance(named, dict):
+                return json.dumps(named)
+            project_id = named
+        else:
             return json.dumps({"error": "File this session into a project before using its board"})
-        project_id = uuid_to_bytes(source["project_id"]).hex()
         for key, number in numbers.items():
             found = await request("GET", f"/v1/projects/{project_id}/tickets/numbers/{number}")
             if key == "ticket_id":

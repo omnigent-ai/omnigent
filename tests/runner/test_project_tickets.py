@@ -456,6 +456,62 @@ async def test_source_errors_are_reported_without_writes(status, project_id, nam
         assert "error" in json.loads(await execute_ticket_tool(name, args, client, SOURCE))
 
 
+@pytest.mark.parametrize("listed_as", ["data", "shared_projects"])
+async def test_an_unfiled_source_names_its_project_in_target_project(listed_as):
+    paths = []
+
+    def handler(request):
+        paths.append((request.method, request.url.path))
+        if request.url.path == f"/v1/sessions/{SOURCE}":
+            return httpx.Response(200, json={"project_id": None})
+        if request.url.path == "/v1/projects":
+            return httpx.Response(200, json={listed_as: [{"id": PROJECT, "name": "Docs"}]})
+        return httpx.Response(200, json={"data": []})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as client:
+        result = await execute_ticket_tool(
+            "sys_project_identity_list", {"target_project": "docs"}, client, SOURCE
+        )
+
+    assert "error" not in json.loads(result), result
+    assert paths[-1] == ("GET", f"/v1/projects/{PROJECT}/identities")
+
+
+@pytest.mark.parametrize(
+    ("name", "source_project", "target", "error"),
+    [
+        ("sys_project_identity_list", PROJECT, "Docs", "leave out target_project"),
+        ("sys_project_lead_message", None, "Docs", "doesn't take target_project"),
+        ("sys_project_identity_list", None, "Nowhere", "No project you can reach"),
+        ("sys_project_identity_list", None, None, "File this session into a project"),
+    ],
+)
+async def test_target_project_is_refused_where_it_does_not_apply(
+    name, source_project, target, error
+):
+    writes = []
+
+    def handler(request):
+        if request.method != "GET":
+            writes.append(request.url.path)
+        if request.url.path == f"/v1/sessions/{SOURCE}":
+            return httpx.Response(200, json={"project_id": source_project})
+        return httpx.Response(200, json={"data": [{"id": PROJECT, "name": "Docs"}]})
+
+    args = {"target_project": target} if target is not None else {}
+    if name == "sys_project_lead_message":
+        args["message"] = "Hello"
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="http://test"
+    ) as client:
+        result = json.loads(await execute_ticket_tool(name, args, client, SOURCE))
+
+    assert error in result["error"], result
+    assert writes == []
+
+
 @pytest.mark.parametrize(
     "name,args",
     [
@@ -528,7 +584,12 @@ def test_tool_schemas_have_no_project_override_delete_or_notification_switch():
             schema = tool().get_schema()["function"]["parameters"]
             assert "TicketLabel" in schema["$defs"] and "TicketTag" not in schema["$defs"]
     schema = TICKET_TOOLS["sys_ticket_stages_update"]().get_schema()["function"]["parameters"]
-    assert set(schema["properties"]) == {"stages", "moves", "pinned_review_stage_id"}
+    assert set(schema["properties"]) == {
+        "stages",
+        "moves",
+        "pinned_review_stage_id",
+        "target_project",
+    }
     assert schema["required"] == ["stages"]
     assert set(schema["$defs"]["EditTicketStage"]["properties"]) == {
         "id",

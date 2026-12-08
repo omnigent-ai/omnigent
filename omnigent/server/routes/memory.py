@@ -27,6 +27,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+from omnigent.server.assistant_source import assistant_reaches_project
 from omnigent.server.auth import LEVEL_EDIT, RESERVED_USER_LOCAL, AuthProvider
 from omnigent.server.feature_flags import Feature
 from omnigent.server.project_memory import (
@@ -391,6 +392,12 @@ def create_memory_router(
         # A session, or a sub-agent of one, reads and writes only its own project's memory.
         root = project_root(source)
         if root is None or root.project_id != project.id:
+            # The person's own Otto uses it as the person does, at their level.
+            if assistant_reaches_project(request, project.id):
+                role = project_store.role_of(project.id, user_id=user_id)
+                return ProjectMemoryCaller(
+                    project.id, is_agent=False, identity_id=None, may_edit=can_write(role)
+                )
             raise missing
         return caller_for(project, source, root)
 

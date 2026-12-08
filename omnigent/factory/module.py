@@ -152,10 +152,16 @@ def create_factory_router(access: FactoryAccess) -> APIRouter:
 
     @router.put("/projects/{project_id}/factory")
     async def set_factory(request: Request, body: FactoryOptIn, caller: owner) -> dict[str, Any]:
-        """Turn Factory on or off for the project; the owner only, in person.
+        """Turn Factory on or off for the project; the owner only, in person or through Otto.
 
-        Turning it on creates the project's Lead. Turning it off keeps the data.
+        Turning it on creates the project's Lead. Turning it off keeps the data, and only
+        the owner in person does it.
         """
+        if caller.source_session_id is not None and not body.enabled:
+            raise OmnigentError(
+                "Only the project owner, in person, can turn Factory off",
+                code=ErrorCode.FORBIDDEN,
+            )
         factory = factory_for(request, caller.project.user_id)
         project = await asyncio.to_thread(
             factory.settings.update,

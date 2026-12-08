@@ -597,7 +597,7 @@ async def test_otto_opens_a_role_session_and_resumes_the_same_one(writes: Writes
     assert first.json()["session_id"]
 
 
-async def test_otto_cannot_open_the_lead_on_either_board(writes: Writes) -> None:
+async def test_the_feature_boards_lead_is_not_opened_as_a_role(writes: Writes) -> None:
     project = await _feature_project(writes.client, ALICE, "Feature board")
 
     response = await writes.client.post(
@@ -606,12 +606,15 @@ async def test_otto_cannot_open_the_lead_on_either_board(writes: Writes) -> None
         headers=_as(ALICE, writes.otto),
     )
 
-    assert response.status_code == 403
-    assert "Otto can't start the Lead" in response.text
+    # Its Lead starts with the project, so Otto messages that session instead.
+    assert response.status_code == 400, response.text
+    assert "starts with the project" in response.text
     assert [payload for payload in writes.created if payload.get("identity_id")] == []
 
 
-async def test_otto_cannot_open_the_lead_of_a_factory_project(writes_factory: Writes) -> None:
+async def test_otto_gets_past_the_in_person_rule_for_its_factory_projects_lead(
+    writes_factory: Writes,
+) -> None:
     project = await _factory_project(writes_factory.client, writes_factory.db_uri, "Factory board")
 
     response = await writes_factory.client.post(
@@ -620,8 +623,9 @@ async def test_otto_cannot_open_the_lead_of_a_factory_project(writes_factory: Wr
         headers=_as(ALICE, writes_factory.otto),
     )
 
-    assert response.status_code == 403
-    assert "Otto can't start the Lead" in response.text
+    # Starting it then needs the Lead's agent, which this fixture's project doesn't set.
+    assert response.status_code != 403, response.text
+    assert "in person" not in response.text
 
 
 async def test_a_role_in_a_shared_project_is_not_opened(writes: Writes) -> None:

@@ -57,6 +57,7 @@ from omnigent.server import (
     project_release,
     running_commit,
 )
+from omnigent.server.assistant_source import assistant_reaches_project
 from omnigent.server.auth import (
     LEVEL_EDIT,
     LEVEL_OWNER,
@@ -647,7 +648,15 @@ def create_project_tickets_router(
                 "Invalid calling session or project", code=ErrorCode.FORBIDDEN
             ) from exc
         source = await asyncio.to_thread(conversations.get_conversation, source_id)
-        if source is None or source.project_id != project or source.archived:
+        if (
+            source is None
+            or source.archived
+            or (
+                source.project_id != project
+                # The person's own Otto works in any project they reach, at their level.
+                and not await asyncio.to_thread(assistant_reaches_project, request, project)
+            )
+        ):
             raise OmnigentError(
                 "Ticket tools are scoped to their calling session's project",
                 code=ErrorCode.FORBIDDEN,

@@ -1,11 +1,10 @@
 """Where Otto's request verifiably comes from, and the projects Otto may use.
 
 Otto is its owner's assistant session: unfiled, labelled ``omnigent.assistant`` by the
-server, and bound through ``assistant_profiles``. The Factory project checks and the
-session scope let such a request through only for projects its owner owns. A shared
-project is refused at every level, MANAGE included. The in-person gates (``human_only``
-and ``request_from_agent``) never consult this rule, so they refuse Otto as they refuse
-any agent.
+server, and bound through ``assistant_profiles``. Such a request reaches any project its
+owner can reach, at the owner's own level there, which each route's gate applies. Only the
+owner's own projects let Otto start the Lead or turn Factory on; every other in-person gate
+refuses Otto as it refuses any agent.
 """
 
 from __future__ import annotations
@@ -76,6 +75,21 @@ def assistant_may_use_project(connection: HTTPConnection, project_id: str) -> bo
     projects = getattr(state, "project_store", None)
     auth_provider = getattr(state, "auth_provider", None)
     return owner is not None and project_owner(projects, project_id, auth_provider) == owner
+
+
+def assistant_reaches_project(connection: HTTPConnection, project_id: str) -> bool:
+    """Whether the verified Otto request may work in *project_id*: one its owner can see.
+
+    The route's own gate then applies the owner's level, so a read-only share stays read-only.
+    """
+    if assistant_source(connection) is None:
+        return False
+    state = connection.app.state
+    projects = getattr(state, "project_store", None)
+    caller = _caller(connection, getattr(state, "auth_provider", None))
+    if projects is None or not project_id:
+        return False
+    return projects.get(normalize_uuid(project_id), user_id=caller) is not None
 
 
 def project_owner(

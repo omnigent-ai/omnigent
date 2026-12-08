@@ -7,6 +7,7 @@ label-only sessions get no assistant privileges.
 
 from __future__ import annotations
 
+import dataclasses
 import uuid
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -23,7 +24,7 @@ from starlette.requests import HTTPConnection
 from omnigent.db.db_models import SqlAssistantProfile
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.identity_store import SqlAlchemyProjectIdentityStore
+from omnigent.factory.identity_store import LEAD_IDENTITY_UUID, SqlAlchemyProjectIdentityStore
 from omnigent.factory.project_settings import SqlAlchemyFactorySettingsStore
 from omnigent.factory.share_provider import SqlProjectShareProvider
 from omnigent.runner.identity import (
@@ -39,6 +40,7 @@ from omnigent.server.assistant_source import assistant_may_use_project, assistan
 from omnigent.server.auth import (
     LEVEL_MANAGE,
     LEVEL_OWNER,
+    LEVEL_READ,
     RESERVED_USER_LOCAL,
     UnifiedAuthProvider,
 )
@@ -544,17 +546,59 @@ async def test_the_identity_start_check_passes_an_otto_in_its_owners_project(wor
     )
 
 
-async def test_the_identity_start_check_refuses_an_otto_in_a_shared_project(world: Any) -> None:
-    reviewer = _reviewer(world.db_uri, world.theirs, BOB)
-    project = SqlAlchemyProjectStore(world.db_uri).get(world.theirs, user_id=BOB)
-    identity = SqlAlchemyProjectIdentityStore(world.db_uri).get_identity(world.theirs, reviewer)
+@pytest.mark.parametrize("level", [LEVEL_MANAGE, LEVEL_READ, None])
+async def test_the_identity_start_check_gives_an_otto_its_owners_level_on_a_shared_project(
+    world: Any, level: int | None
+) -> None:
+    # Bob's project at MANAGE (the world's share), at READ, or not shared with Alice at all.
+    project_id = world.theirs
+    if level != LEVEL_MANAGE:
+        project_id = await _project(world.client, world.db_uri, BOB, f"Bob at {level}")
+        if level is not None:
+            shared = SqlAlchemyProjectStore(world.db_uri).get(project_id, user_id=BOB)
+            assert shared is not None
+            SqlProjectShareProvider(world.db_uri).grant(shared, ALICE, level, actor=BOB)
+    reviewer = _reviewer(world.db_uri, project_id, BOB)
+    project = SqlAlchemyProjectStore(world.db_uri).get(project_id, user_id=BOB)
+    identity = SqlAlchemyProjectIdentityStore(world.db_uri).get_identity(project_id, reviewer)
     assert project is not None and identity is not None
 
-    with pytest.raises(OmnigentError) as refused:
+    def check() -> None:
         world.app.state.factory.check_identity_start(
             project, identity, source_session_id=world.alice_otto, from_agent=True
         )
-    assert refused.value.code == ErrorCode.FORBIDDEN
+
+    if level == LEVEL_MANAGE:
+        check()
+    else:
+        with pytest.raises(OmnigentError) as refused:
+            check()
+        assert refused.value.code == ErrorCode.FORBIDDEN
+
+
+async def test_the_lead_start_check_passes_only_the_owners_otto(world: Any) -> None:
+    store = SqlAlchemyProjectStore(world.db_uri)
+    identities = SqlAlchemyProjectIdentityStore(world.db_uri)
+    factory = world.app.state.factory
+    reviewers: dict[str, str] = {}
+    for project_id, owner, otto, passes in (
+        (world.own, ALICE, world.alice_otto, True),
+        # Bob's project is shared with Alice at MANAGE; only Bob or his Otto starts its Lead.
+        (world.theirs, BOB, world.alice_otto, False),
+        (world.own, ALICE, world.bob_otto, False),
+    ):
+        project = store.get(project_id, user_id=owner)
+        if project_id not in reviewers:
+            reviewers[project_id] = _reviewer(world.db_uri, project_id, owner)
+        reviewer = identities.get_identity(project_id, reviewers[project_id])
+        assert project is not None and reviewer is not None
+        lead = dataclasses.replace(reviewer, id=LEAD_IDENTITY_UUID)
+        if passes:
+            factory.check_identity_start(project, lead, source_session_id=otto, from_agent=True)
+            continue
+        with pytest.raises(OmnigentError) as refused:
+            factory.check_identity_start(project, lead, source_session_id=otto, from_agent=True)
+        assert "in person" in refused.value.message
 
 
 async def test_an_otto_is_no_identity_in_any_project(world: Any) -> None:
@@ -578,7 +622,10 @@ async def test_an_otto_reaches_its_owners_sessions_over_http(world: Any) -> None
         f"/v1/sessions/{own_session}", json={"title": "Renamed"}, headers=otto
     )
     assert renamed.status_code == 200, renamed.text
-    # A shared project is never reached through the rule, MANAGE included.
+    archived = await client.patch(f"/v1/sessions/{unfiled}", json={"archived": True}, headers=otto)
+    assert archived.status_code == 200, archived.text
+    assert archived.json()["archived"] is True
+    # Bob's session in his shared project is his, not Alice's, so Otto doesn't manage it.
     assert (await client.get(f"/v1/sessions/{theirs_session}", headers=otto)).status_code == 404
     refused = await client.patch(
         f"/v1/sessions/{theirs_session}", json={"title": "Renamed"}, headers=otto
@@ -610,8 +657,8 @@ async def test_only_the_current_otto_of_the_owner_starts_a_role(world: Any) -> N
         "label-only": (_runner_headers(world.db_uri, unbound, ALICE), 403),
         "former": (_runner_headers(world.db_uri, world.alice_otto, ALICE), 403),
         "ordinary agent": (_runner_headers(world.db_uri, plain, ALICE), 403),
-        # Refused before the route looks the project up, whether it exists.
-        "another person's Otto": (_runner_headers(world.db_uri, world.bob_otto, BOB), 403),
+        # Bob can't see Alice's project, so neither can his Otto.
+        "another person's Otto": (_runner_headers(world.db_uri, world.bob_otto, BOB), 404),
     }
     for name, (headers, status) in cases.items():
         response = await world.client.post(url, headers=headers)
@@ -628,33 +675,31 @@ async def test_an_otto_cannot_start_a_role_in_a_shared_project(world: Any) -> No
 
 
 @pytest.mark.parametrize("factory_on", [True, False])
-async def test_an_otto_changes_only_its_owners_projects_and_reads_shared_ones(
+async def test_an_otto_changes_shared_projects_at_its_owners_level(
     world: Any, factory_on: bool
 ) -> None:
     otto = _runner_headers(world.db_uri, world.alice_otto, ALICE)
     body = {"title": "Ship it"}
-    own = await world.client.post(
-        f"/v1/projects/{world.own}/factory/tickets", json=body, headers=otto
-    )
-    assert own.status_code == 200, own.text
+    read_only = await _project(world.client, world.db_uri, BOB, "Read only")
+    shared_read = SqlAlchemyProjectStore(world.db_uri).get(read_only, user_id=BOB)
+    assert shared_read is not None
+    SqlProjectShareProvider(world.db_uri).grant(shared_read, ALICE, LEVEL_READ, actor=BOB)
     if not factory_on:
         world.app.state.feature_flags = resolve_feature_flags({})
-    # MANAGE on Bob's project lets Alice change it in person, but never through her Otto.
-    shared = f"/v1/projects/{world.theirs}"
-    for method, path, payload in (
-        ("POST", f"{shared}/factory/tickets", body),
-        ("PATCH", shared, {"name": "Renamed"}),
-    ):
-        refused = await world.client.request(method, path, json=payload, headers=otto)
-        assert refused.status_code == 403, (method, path, refused.text)
-        assert "its owner owns" in refused.json()["error"]["message"]
+    board = "factory/tickets" if factory_on else "tickets"
+    # Bob shares one project with Alice at MANAGE and one at READ: Otto gets what she gets.
+    for project_id, writes in ((world.own, True), (world.theirs, True), (read_only, False)):
+        path = f"/v1/projects/{project_id}/{board}"
+        through_otto = await world.client.post(path, json=body, headers=otto)
+        if writes:
+            assert through_otto.status_code in (200, 201), (project_id, through_otto.text)
+        else:
+            assert through_otto.status_code == 403, (project_id, through_otto.text)
+        in_person = await world.client.post(path, json=body, headers=AS_ALICE)
+        assert (in_person.status_code in (200, 201)) == writes, (project_id, in_person.text)
+        # Reads keep the route's own rule: both shared projects are readable.
+        assert (await world.client.get(path, headers=otto)).status_code == 200
     world.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
-    listed = await world.client.get(f"{shared}/factory/tickets", headers=AS_ALICE)
-    assert listed.status_code == 200 and not listed.json()["data"], listed.text
-    # Reads keep the route's own rule: the shared project is readable.
-    assert (await world.client.get(shared, headers=otto)).status_code == 200
-    in_person = await world.client.post(f"{shared}/factory/tickets", json=body, headers=AS_ALICE)
-    assert in_person.status_code == 200, in_person.text
 
 
 @pytest.mark.parametrize("factory_on", [True, False])
@@ -679,19 +724,18 @@ async def test_an_otto_messages_only_its_owners_sessions(world: Any, factory_on:
         headers=otto,
     )
     assert lead.status_code == 403, lead.text
-    assert "its owner owns" in lead.json()["error"]["message"]
+    assert "Only a project's Lead can message" in lead.json()["error"]["message"]
     world.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
 
 
 # --- In-person refusals -------------------------------------------------------------
 
 IN_PERSON_ROUTES = (
-    "turn Factory on",
+    "turn Factory off",
     "settings",
     "share",
     "sign-off",
     "mandate accept",
-    "Lead start",
 )
 
 
@@ -712,7 +756,7 @@ async def test_an_otto_source_is_refused_on_an_in_person_route(world: Any, route
     assert proposal.status_code == 200, proposal.text
     own = f"/v1/projects/{world.own}/factory"
     routes = {
-        "turn Factory on": ("PUT", own, {"enabled": True}, "not an agent"),
+        "turn Factory off": ("PUT", own, {"enabled": False}, "turn Factory off"),
         "settings": (
             "PATCH",
             f"{own}/settings",
@@ -732,7 +776,6 @@ async def test_an_otto_source_is_refused_on_an_in_person_route(world: Any, route
             None,
             "not an agent",
         ),
-        "Lead start": ("POST", f"{own}/identities/orchestrator/session", None, "in person"),
     }
     method, path, body, message = routes[route]
     response = await client.request(method, path, json=body, headers=otto)

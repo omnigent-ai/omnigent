@@ -284,12 +284,18 @@ class OpenIdentitySession(BaseModel):
     )
 
 
+#: The argument a session with no project of its own, the person's assistant, names its project in.
+TARGET_PROJECT_ARGUMENT = "target_project"
+
+
 class _TicketTool(Tool):
     tool_name: ClassVar[str]
     help_text: ClassVar[str]
     arguments: ClassVar[type[BaseModel]]
     #: Only reads project state, so harnesses may run it without an approval prompt.
     read_only: ClassVar[bool] = False
+    #: The person's assistant may run it on a project it names, at the person's level there.
+    takes_target_project: ClassVar[bool] = False
 
     @classmethod
     def name(cls) -> str:
@@ -297,23 +303,36 @@ class _TicketTool(Tool):
 
     @classmethod
     def description(cls) -> str:
-        return (
-            cls.help_text
-            + " Scoped to this session's project; updates automatically notify its orchestrator."
+        scope = (
+            " Scoped to this session's project, or for the person's assistant to the project "
+            "it names in target_project;"
+            if cls.takes_target_project
+            else " Scoped to this session's project;"
         )
+        return cls.help_text + scope + " updates automatically notify its orchestrator."
 
     def get_schema(self) -> dict[str, Any]:
+        parameters = self.arguments.model_json_schema()
+        if self.takes_target_project:
+            parameters.setdefault("properties", {})[TARGET_PROJECT_ARGUMENT] = {
+                "type": "string",
+                "minLength": 1,
+                "maxLength": 200,
+                "description": "Only for the person's assistant, which has no project of its "
+                "own: the project's ID or exact name. Other sessions leave it out.",
+            }
         return {
             "type": "function",
             "function": {
                 "name": self.name(),
                 "description": self.description(),
-                "parameters": self.arguments.model_json_schema(),
+                "parameters": parameters,
             },
         }
 
 
 class SysTicketListTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_ticket_list"
     read_only = True
     help_text = (
@@ -334,6 +353,7 @@ class SysTicketListTool(_TicketTool):
 
 
 class SysTicketGetTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_ticket_get"
     read_only = True
     help_text = (
@@ -351,6 +371,7 @@ class SysTicketGetTool(_TicketTool):
 
 
 class SysTicketCreateTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_ticket_create"
     help_text = (
         "Create a ticket in the project's first stage; only title is required. "
@@ -364,6 +385,7 @@ class SysTicketCreateTool(_TicketTool):
 
 
 class SysTicketUpdateTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_ticket_update"
     help_text = (
         "Edit a ticket; omit unchanged fields. Select stage_id from the current definitions in "
@@ -388,6 +410,7 @@ class SysTicketUpdateTool(_TicketTool):
 
 
 class SysTicketStagesUpdateTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_ticket_stages_update"
     help_text = (
         "Replace this project's board columns with the complete ordered stages list. "
@@ -412,6 +435,7 @@ class SysTicketStagesUpdateTool(_TicketTool):
 
 
 class SysTicketCommentTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_ticket_comment"
     help_text = (
         "Append a comment or execution summary, optionally with outputs such as "
@@ -551,6 +575,7 @@ class ListProjectArtifacts(BaseModel):
 
 
 class SysProjectArtifactListTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_artifact_list"
     read_only = True
     help_text = (
@@ -607,6 +632,7 @@ class SysSessionLinkTicketTool(_TicketTool):
 
 
 class SysTicketLinkTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_ticket_link"
     help_text = (
         "Attach or remove a symmetric related-ticket link within this project. "
@@ -616,6 +642,7 @@ class SysTicketLinkTool(_TicketTool):
 
 
 class SysProjectMandateProposeTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_mandate_propose"
     help_text = (
         "Propose a change to this project's mandate, the owner's standing guidance loaded "
@@ -636,6 +663,7 @@ class SysProjectMandateProposeTool(_TicketTool):
 
 
 class SysProjectIdentityCreateTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_identity_create"
     help_text = (
         "Create a project identity: a named persistent role such as a PM or Designer whose "
@@ -655,6 +683,7 @@ class SysProjectIdentityCreateTool(_TicketTool):
 
 
 class SysProjectIdentityUpdateTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_identity_update"
     help_text = (
         "Rename an agent-created project identity or replace its persona. Identities the "
@@ -666,6 +695,7 @@ class SysProjectIdentityUpdateTool(_TicketTool):
 
 
 class SysProjectIdentityProposeTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_identity_propose"
     help_text = (
         "Propose new persona text for a role the owner created, or a new charter for the "
@@ -698,6 +728,7 @@ class RetireIdentity(BaseModel):
 
 
 class SysProjectIdentityRetireTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_identity_retire"
     help_text = (
         "As the project's Lead, retire (park) a role once the owner has approved merging or "
@@ -711,6 +742,7 @@ class SysProjectIdentityRetireTool(_TicketTool):
 
 
 class SysProjectIdentityListTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_identity_list"
     read_only = True
     help_text = (
@@ -723,6 +755,7 @@ class SysProjectIdentityListTool(_TicketTool):
 
 
 class SysProjectIdentitySessionTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_identity_session"
     help_text = (
         "Open the session of one of this project's existing identities (roles such as 'PM') "
@@ -788,6 +821,7 @@ class ProposeWorkingState(BaseModel):
 
 
 class SysProjectWorkingStateProposeTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_working_state_propose"
     help_text = (
         "From a branch of a role: propose changes to the role's main working state when "
@@ -815,6 +849,7 @@ class ResolveWorkingState(BaseModel):
 
 
 class SysProjectWorkingStateResolveTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_working_state_resolve"
     help_text = (
         "From a role's main session: record what you did with a branch's working-state "
@@ -865,6 +900,7 @@ class SaveProjectArtifact(BaseModel):
 
 
 class SysProjectArtifactSaveTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_artifact_save"
     help_text = (
         "Save a workspace file (plan, report, document, screenshot, log or other evidence, "
@@ -920,6 +956,7 @@ class SaveProjectLink(BaseModel):
 
 
 class SysProjectLinkSaveTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_link_save"
     help_text = (
         "Save a link to something you made outside this project, such as a Google Doc, a "
@@ -950,6 +987,7 @@ class ViewProjectFile(BaseModel):
 
 
 class SysProjectFileViewTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_file_view"
     read_only = True
     help_text = (
@@ -990,6 +1028,7 @@ class ProjectFileComments(BaseModel):
 
 
 class SysProjectFileCommentsTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_file_comments"
     help_text = (
         "Read and answer the review comments people leave on one of this project's files "
@@ -1028,6 +1067,7 @@ class SetKpis(SetProjectKpis):
 
 
 class SysProjectKpisGetTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_kpis_get"
     read_only = True
     help_text = (
@@ -1054,6 +1094,7 @@ class GetProjectTelemetry(GetProjectKpis):
 
 
 class SysProjectTelemetryGetTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_telemetry_get"
     read_only = True
     help_text = (
@@ -1071,6 +1112,7 @@ class SysProjectTelemetryGetTool(_TicketTool):
 
 
 class SysProjectKpisSetTool(_TicketTool):
+    takes_target_project = True
     tool_name = "sys_project_kpis_set"
     help_text = (
         "Replace this project's KPIs, or one role's with role, with a complete new set "

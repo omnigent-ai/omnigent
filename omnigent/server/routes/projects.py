@@ -43,6 +43,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.server import session_live_state
+from omnigent.server.assistant_source import assistant_may_use_project
 from omnigent.server.auth import (
     LEVEL_MANAGE,
     RESERVED_USER_LOCAL,
@@ -411,7 +412,7 @@ def refuse_unless_owner_or_lead(
     user_id: str | None,
     conversation_store: ConversationStore | None,
 ) -> str | None:
-    """Allow a write only from the project owner or the project's current Lead session.
+    """Allow a write only from the project owner, the owner's Otto, or the project's Lead.
 
     A call made by an agent's runner (it carries a source or runner token header)
     passes only when the server can bind it to the current Lead session; an
@@ -427,7 +428,12 @@ def refuse_unless_owner_or_lead(
         or RUNNER_TUNNEL_TOKEN_HEADER in request.headers
     )
     if agent_call and (
-        project is None or not _bound_lead_session(request, project, conversation_store)
+        project is None
+        or not (
+            _bound_lead_session(request, project, conversation_store)
+            # The owner's own Otto writes as the owner does.
+            or assistant_may_use_project(request, project.id)
+        )
     ):
         raise refused
     if project is not None and project.user_id != user_id:
@@ -1647,11 +1653,19 @@ def create_projects_router(
         await _refuse_role_side_chat(request, user_id, "Retiring project roles")
         project = await _owned_project(project_id, user_id)
         source = normalize_uuid(request.headers.get(ORCHESTRATION_SOURCE_HEADER))
+        # The owner's own Otto retires a role as the owner does.
+        as_owner = source is not None and await asyncio.to_thread(
+            assistant_may_use_project, request, project.id
+        )
+        if as_owner:
+            source = None
         if source is not None and source != project.main_session_id:
             raise OmnigentError(
                 "Only the project's Lead can retire a role", code=ErrorCode.FORBIDDEN
             )
-        if source is None and (is_agent_call(request) or project.user_id != user_id):
+        if source is None and (
+            (is_agent_call(request) and not as_owner) or project.user_id != user_id
+        ):
             raise OmnigentError(
                 "Only the project owner or its Lead can retire a role", code=ErrorCode.FORBIDDEN
             )

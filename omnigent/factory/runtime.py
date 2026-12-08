@@ -56,7 +56,7 @@ from omnigent.factory.seen import SqlAlchemyFactorySeenStore
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec
 from omnigent.factory.session_overlay import identity_create_fields, with_project_defaults
 from omnigent.factory.ticket_store import SqlAlchemyProjectTicketStore, Ticket, TicketEvent
-from omnigent.server.assistant_source import owner_of_project, project_owner
+from omnigent.server.assistant_source import owner_of_project
 from omnigent.server.auth import RESERVED_USER_LOCAL, RESERVED_USER_PUBLIC
 from omnigent.server.session_hooks import register_session_hooks
 from omnigent.stores.conversation_store import (
@@ -78,6 +78,7 @@ from omnigent.stores.project_store.access import (
 )
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.session_lifecycle import is_session_closed
+from omnigent.util.uuid import normalize_uuid
 
 if TYPE_CHECKING:
     from fastapi import FastAPI, Request
@@ -813,15 +814,30 @@ class FactoryRuntime:
         if source is not None:
             visit(source)
 
-    def _assistant_of_project(self, source_session_id: str | None, owner: str | None) -> bool:
-        """Whether the verified source session is the current Otto of *owner*.
+    def _assistant_owner(self, source_session_id: str | None) -> str | None:
+        """Whose current Otto the verified source session is, or ``None``."""
+        if source_session_id is None or self._assistant_sessions is None:
+            return None
+        return self._assistant_sessions().owner_of(source_session_id)
 
-        Callers pass the owner of the project they check, so the answer holds only for a
-        project that owner owns. The source came from the Factory gate, already verified.
+    def _assistant_of_project(self, source_session_id: str | None, project: Project) -> bool:
+        """Whether the verified source session is Otto for someone who changes *project*.
+
+        That is its owner, or a person it is shared with at EDIT or above, at their level.
+        The source came from the Factory gate, already verified.
         """
-        if source_session_id is None or owner is None or self._assistant_sessions is None:
+        owner = self._assistant_owner(source_session_id)
+        if owner is None:
             return False
-        return self._assistant_sessions().owner_of(source_session_id) == owner
+        if owner == owner_of_project(project, self._auth_provider):
+            return True
+        level = self.project_level(project, owner)
+        return level is not None and level >= LEVEL_EDIT
+
+    def _assistant_owns_project(self, source_session_id: str | None, project: Project) -> bool:
+        """Whether the verified source session is the current Otto of *project*'s owner."""
+        owner = self._assistant_owner(source_session_id)
+        return owner is not None and owner == owner_of_project(project, self._auth_provider)
 
     def check_identity_start(
         self,
@@ -860,6 +876,9 @@ class FactoryRuntime:
                 )
             return
         if identity.is_lead:
+            # The owner's own Otto starts the Lead as the owner would; no other agent does.
+            if self._assistant_owns_project(source_session_id, project):
+                return
             raise OmnigentError(
                 "Only the project owner, in person, can start the Lead's session",
                 code=ErrorCode.FORBIDDEN,
@@ -867,9 +886,7 @@ class FactoryRuntime:
         source = self._sessions.get_conversation(source_session_id) if self._sessions else None
         if source is None or (
             source.project_id != project.id
-            and not self._assistant_of_project(
-                source_session_id, owner_of_project(project, self._auth_provider)
-            )
+            and not self._assistant_of_project(source_session_id, project)
         ):
             raise OmnigentError(
                 "Only an agent working in this project can start its identities' sessions",
@@ -1123,13 +1140,17 @@ class FactoryRuntime:
         if self._sessions is None:
             return None
         conversation = self._sessions.get_conversation(session_id)
-        if conversation is None or (
-            parse_id(conversation.project_id) != parse_id(project_id)
-            and not self._assistant_of_project(
-                session_id, project_owner(self._project_store, project_id, self._auth_provider)
-            )
-        ):
+        if conversation is None:
             return None
+        if parse_id(conversation.project_id) != parse_id(project_id):
+            key = normalize_uuid(project_id)
+            project = (
+                self._project_store.get_for_access([key]).get(key)
+                if self._project_store is not None
+                else None
+            )
+            if project is None or not self._assistant_of_project(session_id, project):
+                return None
         identity_id = identity_key(conversation.labels.get(PROJECT_IDENTITY_LABEL_KEY))
         if (
             identity_id is None

@@ -15,6 +15,7 @@ from omnigent.entities import Project
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.factory.ticket_store import EventActor
+from omnigent.server.assistant_source import assistant_source
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_READ, AuthProvider
 from omnigent.server.routes._agent_origin import require_agent_origin
 from omnigent.server.routes._auth_helpers import require_user
@@ -134,7 +135,8 @@ async def require_project(
             cleanup=cleanup,
         )
         from_agent = request_from_agent(request)
-        if human_only and from_agent:
+        # On an owner-only route, the owner's own Otto acts as the owner; no other agent does.
+        if human_only and from_agent and not (owner_only and assistant_source(request)):
             raise OmnigentError(
                 "Only a person can do this, not an agent", code=ErrorCode.FORBIDDEN
             )

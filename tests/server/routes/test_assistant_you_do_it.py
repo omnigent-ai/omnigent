@@ -255,20 +255,25 @@ async def test_the_persons_own_request_gives_the_sign_off(board: Writes) -> None
     assert "risk-ok" in await _labels(board, path)
 
 
-async def test_otto_cannot_turn_factory_on_and_the_person_can(board: Writes) -> None:
+async def test_otto_turns_factory_on_for_its_owners_project_but_never_off(board: Writes) -> None:
     project = await _feature_project(board.client, ALICE, "Docs")
     path = f"/v1/projects/{project}/factory"
+    offered = await _propose(board, {"action": "factory_on", "project": project})
+    assert offered.status_code == 200, offered.text
 
-    refused = await board.client.put(path, json={"enabled": True}, headers=_as(ALICE, board.otto))
-    assert refused.status_code == 403, refused.text
-    still_off = await _propose(board, {"action": "factory_on", "project": project})
-    assert still_off.status_code == 200, still_off.text
-
-    turned_on = await board.client.put(path, json={"enabled": True}, headers=_as(ALICE))
+    turned_on = await board.client.put(
+        path, json={"enabled": True}, headers=_as(ALICE, board.otto)
+    )
     assert turned_on.status_code == 200, turned_on.text
     assert turned_on.json()["enabled"] is True
     now_on = await _propose(board, {"action": "factory_on", "project": project})
     assert now_on.status_code == 409, now_on.text
+
+    not_off = await board.client.put(path, json={"enabled": False}, headers=_as(ALICE, board.otto))
+    assert not_off.status_code == 403, not_off.text
+    assert "turn Factory off" in not_off.text
+    turned_off = await board.client.put(path, json={"enabled": False}, headers=_as(ALICE))
+    assert turned_off.status_code == 200, turned_off.text
 
 
 async def test_otto_cannot_post_as_the_person_on_either_board(board: Writes) -> None:
@@ -280,7 +285,7 @@ async def test_otto_cannot_post_as_the_person_on_either_board(board: Writes) -> 
     factory_ticket = await _factory_ticket(board, factory, "Ship the export")
     factory_path = f"/v1/projects/{factory}/factory/tickets/{factory_ticket}"
 
-    refused = await board.client.post(
+    feature_comment = await board.client.post(
         f"/v1/projects/{feature}/tickets/{feature_ticket}/comments",
         json={"text": "Use main."},
         headers=_as(ALICE, board.otto),
@@ -292,8 +297,8 @@ async def test_otto_cannot_post_as_the_person_on_either_board(board: Writes) -> 
         f"{factory_path}/comments", json={"text": "Use main."}, headers=_as(ALICE)
     )
 
-    # The feature board takes no comment from Otto, so the ask still waits on the person.
-    assert refused.status_code == 403, refused.text
+    # Otto's comment is Otto's on the feature board too, so the ask still waits on the person.
+    assert feature_comment.status_code == 201, feature_comment.text
     assert "needs-human" in await _labels(
         board, f"/v1/projects/{feature}/tickets/{feature_ticket}"
     )

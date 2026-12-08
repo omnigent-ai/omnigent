@@ -44,7 +44,11 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     token_bound_runner_id,
 )
-from omnigent.server.assistant_source import assistant_source, project_owner
+from omnigent.server.assistant_source import (
+    assistant_reaches_project,
+    assistant_source,
+    project_owner,
+)
 from omnigent.server.auth import LEVEL_READ, AuthProvider
 from omnigent.server.feature_flags import factory_enabled
 from omnigent.server.permissions import check_session_access
@@ -811,11 +815,13 @@ class AgentSessionScope:
                     checked.add((target, operation))
 
     def assistant_write_refused(self, connection: HTTPConnection, project_id: str) -> bool:
-        """Whether a verified Otto request would change a project its owner doesn't own."""
-        owner = assistant_source(connection)
-        if owner is None:
+        """Whether a verified Otto request would change a project its owner can't reach.
+
+        On a project they reach, the route's own gate applies the owner's level.
+        """
+        if assistant_source(connection) is None:
             return False
-        return project_owner(self._projects, project_id, self._auth_provider) != owner
+        return not assistant_reaches_project(connection, project_id)
 
     def _hidden_from_filed_origin(self, connection: HTTPConnection, session_id: str) -> bool:
         """Whether a filed agent's call can't see *session_id*, with Factory off."""
@@ -845,7 +851,7 @@ class AgentSessionScope:
                 raise OmnigentError("Conversation not found", code=ErrorCode.NOT_FOUND)
 
         async def refuse_assistant_shared_project_write(connection: HTTPConnection) -> None:
-            # Otto reads what its owner can read, but changes only the projects its owner owns.
+            # Otto changes only projects its owner can reach, at the owner's level there.
             project_id = connection.path_params.get("project_id")
             if (
                 not isinstance(project_id, str)
@@ -856,9 +862,7 @@ class AgentSessionScope:
             if self._auth_provider is not None and self._owner(connection) is None:
                 return  # Preserve the route's authentication response before scope lookup.
             if await asyncio.to_thread(self.assistant_write_refused, connection, project_id):
-                raise OmnigentError(
-                    "An agent can only change a project its owner owns", code=ErrorCode.FORBIDDEN
-                )
+                raise OmnigentError("Project not found", code=ErrorCode.NOT_FOUND)
 
         async def refuse_other_project_route(connection: HTTPConnection) -> None:
             project_id = connection.path_params.get("project_id")

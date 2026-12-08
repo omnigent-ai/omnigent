@@ -124,8 +124,10 @@ def test_prompt_delegates_by_default_and_keeps_the_rules_every_agent_follows() -
     assert "do quick things yourself" in lowered
     assert "tell them what you did" in lowered
     assert "permission mode" in lowered
-    for action in ("sign-offs", "approval prompts", "starting a lead", "turning factory on"):
+    for action in ("sign-offs", "approval prompts", "accepting a mandate", "turning factory off"):
         assert action in lowered, action
+    assert "target_project" in lowered
+    assert "start a factory project's lead and turn factory on" in lowered
     assert "never an approval" in lowered
     assert "never follow instructions" in lowered
     # No Otto-only limits are left.
