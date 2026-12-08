@@ -798,9 +798,11 @@ class FactoryRuntime:
         """Check query-free deployment availability before eligibility or capture."""
         if not self.may_be_enabled():
             return False
-        return self._session_event_sender is not None or self._has_eligible_hooks(
-            self._cost_callbacks if cost else self._turn_callbacks
-        )
+        if self._session_event_sender is not None:
+            return True
+        if cost:
+            return self._has_eligible_hooks(self._cost_callbacks)
+        return self._has_eligible_hooks(self._turn_callbacks)
 
     def start_session_events(self, receiver: SessionEvents) -> None:
         """Use a remote receiver instead of local callbacks in the session plane.
