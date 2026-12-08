@@ -10,13 +10,15 @@ SQLite file and tears it down automatically.
 
 from __future__ import annotations
 
+import threading
 import uuid
 from collections.abc import Callable
 
 import pytest
 from sqlalchemy import event
+from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import workspace_scope
+from omnigent.db.db_models import SqlComment, workspace_scope
 from omnigent.entities.comment import CommentsFingerprint
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 
@@ -1048,6 +1050,57 @@ def test_reply_pagination_cap_and_fingerprint(
             assert store.delete_reply(parent.id, conversation, reply.id)
             seen.append(fingerprint())
         assert len(set(seen)) == len(seen) == 9, seen
+
+
+def test_comment_edit_waits_for_a_reply_that_picked_its_timestamp(
+    store: SqlAlchemyCommentStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An edit on another thread cannot commit under a reply that already chose a timestamp.
+
+    Otherwise the edit lands a higher timestamp first and the reply's later commit
+    leaves the conversation fingerprint unchanged.
+    """
+    if store._engine.dialect.name in ("sqlite", "cloudflare_d1"):
+        pytest.skip("SQLite serializes every writer, so this needs row locking")
+    from omnigent.stores.comment_store import sqlalchemy_store as module
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    conversation = SqlAlchemyConversationStore(db_uri).create_conversation().id
+    replied = store.add(conversation, "a.py", "Question", 0, 1)
+    edited = store.add(conversation, "b.py", "Other", 0, 1)
+    chosen, release = threading.Event(), threading.Event()
+    real_timestamp = module._advanced_comment_timestamp
+
+    def pausing_timestamp(session: Session, parent: SqlComment, **kwargs: int | None) -> int:
+        value = real_timestamp(session, parent, **kwargs)
+        if threading.current_thread().name == "reply":
+            chosen.set()
+            assert release.wait(30)
+        return value
+
+    monkeypatch.setattr(module, "_advanced_comment_timestamp", pausing_timestamp)
+    reply = threading.Thread(
+        target=lambda: store.add_reply(replied.id, conversation, "Answer"), name="reply"
+    )
+    edit = threading.Thread(
+        target=lambda: store.update_comment(edited.id, conversation, body="Edited")
+    )
+    reply.start()
+    assert chosen.wait(30)
+    edit.start()
+    edit.join(1)
+    blocked = edit.is_alive()
+    release.set()
+    reply.join(30)
+    edit.join(30)
+    assert blocked, "the edit committed while the reply held its chosen timestamp"
+    after_reply = store.get(replied.id, conversation)
+    after_edit = store.get(edited.id, conversation)
+    assert after_reply is not None and after_edit is not None
+    # Commit order matches timestamp order, so each commit raised MAX(updated_at).
+    assert after_edit.updated_at > after_reply.updated_at
+    fingerprint = store.get_comments_fingerprints([conversation])[conversation]
+    assert fingerprint.last_updated_at == after_edit.updated_at
 
 
 @pytest.mark.parametrize("body", ["", " \n", "é" * 6001], ids=["empty", "blank", "oversized"])

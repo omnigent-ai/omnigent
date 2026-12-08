@@ -129,9 +129,11 @@ def update_comment_in_session(
 ) -> Comment | None:
     """Update a comment using the caller's managed transaction.
 
-    The row lock serializes edits with reply writers, and ``updated_at`` only
-    advances, so reply mutations keep invalidating client fingerprints.
+    A timestamp change locks the conversation before the row, like reply writers,
+    and moves ``updated_at`` above every comment so the fingerprint changes.
     """
+    if updated_at is not None:
+        _lock_conversation_for_comment_timestamp(session, conversation_id)
     row = session.get(
         SqlComment, (current_workspace_id(), conversation_id, comment_id), with_for_update=True
     )
@@ -142,16 +144,16 @@ def update_comment_in_session(
     if body is not None:
         row.body = body
     if updated_at is not None:
-        row.updated_at = max(updated_at, row.updated_at + 1)
+        row.updated_at = _advanced_comment_timestamp(session, row, now=updated_at)
     return _to_entity(row)
 
 
-def _lock_conversation_for_reply(session: Session, conversation_id: str) -> None:
-    """Serialize reply writers across a conversation's threads; take before the parent lock.
+def _lock_conversation_for_comment_timestamp(session: Session, conversation_id: str) -> None:
+    """Serialize a conversation's comment timestamp writers; take before any comment lock.
 
     SQLite already serializes through BEGIN IMMEDIATE, so FOR UPDATE matters elsewhere.
     """
-    with query_name_scope("omnigent.comment_store.lock_conversation_for_reply"):
+    with query_name_scope("omnigent.comment_store.lock_conversation_for_comment_timestamp"):
         session.execute(
             select(SqlConversationMetadata.id)
             .where(
@@ -162,8 +164,13 @@ def _lock_conversation_for_reply(session: Session, conversation_id: str) -> None
         )
 
 
-def _advanced_comment_timestamp(session: Session, parent: SqlComment) -> int:
-    """A parent timestamp above every comment in its conversation, so the fingerprint moves.
+def _advanced_comment_timestamp(
+    session: Session, parent: SqlComment, *, now: int | None = None
+) -> int:
+    """A timestamp above every comment in the conversation, so the fingerprint moves.
+
+    Call it under :func:`_lock_conversation_for_comment_timestamp`. ``now`` is the
+    caller's clock reading, read here when omitted.
 
     The fingerprint is the conversation's MAX(updated_at); one seek on
     ix_comments_conversation_updated reads it.
@@ -178,7 +185,7 @@ def _advanced_comment_timestamp(session: Session, parent: SqlComment) -> int:
             .order_by(SqlComment.updated_at.desc(), SqlComment.id.desc())
             .limit(1)
         ).scalar_one()
-    return max(now_epoch_us(), parent.updated_at + 1, newest + 1)
+    return max(now_epoch_us() if now is None else now, parent.updated_at + 1, newest + 1)
 
 
 class SqlAlchemyCommentStore(CommentStore):
@@ -429,7 +436,7 @@ class SqlAlchemyCommentStore(CommentStore):
             raise ValueError("Reply author exceeds 128 characters or 512 UTF-8 bytes")
 
         def write(session: Session) -> CommentReply | None:
-            _lock_conversation_for_reply(session, conversation_id)
+            _lock_conversation_for_comment_timestamp(session, conversation_id)
             parent = session.get(
                 SqlComment,
                 (current_workspace_id(), conversation_id, comment_id),
@@ -534,7 +541,7 @@ class SqlAlchemyCommentStore(CommentStore):
         """Lock the conversation, then the parent, matching append's lock order."""
 
         def write(session: Session) -> bool:
-            _lock_conversation_for_reply(session, conversation_id)
+            _lock_conversation_for_comment_timestamp(session, conversation_id)
             parent = session.get(
                 SqlComment,
                 (current_workspace_id(), conversation_id, comment_id),
