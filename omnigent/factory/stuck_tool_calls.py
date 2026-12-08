@@ -103,8 +103,12 @@ class StuckToolCallCheck:
         self._cursor: tuple[int, str] | None = None
         self._task: asyncio.Task[None] | None = None
 
+    @property
+    def running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
     def start(self) -> None:
-        if self._task is not None and not self._task.done():
+        if self.running:
             return
         if not self._factory.background_enabled():
             return

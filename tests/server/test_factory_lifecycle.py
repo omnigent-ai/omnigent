@@ -504,7 +504,9 @@ class _PilotOnlyFlags(FeatureFlags):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("features", ["", "factory", "pilot", "background-closed", "closes-later"])
+@pytest.mark.parametrize(
+    "features", ["", "factory", "pilot", "background-closed", "closes-later", "hot-reads"]
+)
 @pytest.mark.parametrize(
     "loop_name", ["factory-retention", "factory-notifications", "stuck-tool-call-check"]
 )
@@ -519,7 +521,7 @@ async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
         ""
         if features == "pilot"
         else "factory"
-        if features in {"background-closed", "closes-later"}
+        if features in {"background-closed", "closes-later", "hot-reads"}
         else features,
     )
     if features == "pilot":
@@ -558,15 +560,7 @@ async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
         await asyncio.sleep(0)
         matching = [task for task in asyncio.all_tasks() if task.get_name() == loop_name]
         assert len(matching) == 1
-        factory.ensure_background_started()
-        await asyncio.sleep(0)
-        assert [task for task in asyncio.all_tasks() if task.get_name() == loop_name] == matching
-        task = app.state.factory_retention_task
-        assert task is not None and not task.done()
-        assert app.state.factory in session_hooks._hooks
-        assert factory.slack_manager_preflight is not None
-        assert factory.slack_manager_mutation_problem is not None
-        if features == "closes-later":
+        if features in {"hot-reads", "closes-later"}:
             workers = [
                 worker
                 for worker in asyncio.all_tasks()
@@ -580,6 +574,28 @@ async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
                     for worker in workers
                 ):
                     await asyncio.sleep(0)
+        if features == "hot-reads":
+            loop = cast(Any, asyncio.get_running_loop())
+            tasks_before = asyncio.all_tasks()
+            timers_before = list(loop._scheduled)
+            ready_before = list(loop._ready)
+            with recorded_statements(engines=[sa.Engine]) as statements:
+                for _ in range(10):
+                    assert factory.enabled_for(None)
+                    assert factory.background_enabled()
+                assert asyncio.all_tasks() == tasks_before
+                assert list(loop._scheduled) == timers_before
+                assert list(loop._ready) == ready_before
+                assert statements == []
+        factory.ensure_background_started()
+        await asyncio.sleep(0)
+        assert [task for task in asyncio.all_tasks() if task.get_name() == loop_name] == matching
+        task = app.state.factory_retention_task
+        assert task is not None and not task.done()
+        assert app.state.factory in session_hooks._hooks
+        assert factory.slack_manager_preflight is not None
+        assert factory.slack_manager_mutation_problem is not None
+        if features == "closes-later":
             loop = cast(Any, asyncio.get_running_loop())
             timers_before = set(loop._scheduled)
             app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})

@@ -2905,8 +2905,19 @@ def create_app(
             if stuck_tool_calls is not None:
                 stuck_tool_calls.start()
 
+        def factory_background_running() -> bool:
+            task = app.state.factory_retention_task
+            return (
+                task is not None
+                and not task.done()
+                and (factory_notifications is None or factory_notifications.running)
+                and (stuck_tool_calls is None or stuck_tool_calls.running)
+            )
+
         if app.state.factory is not None:
-            app.state.factory.install_background_start(start_factory_background)
+            app.state.factory.install_background_start(
+                start_factory_background, running=factory_background_running
+            )
             start_factory_background()
         try:
             with monitor_event_loop():

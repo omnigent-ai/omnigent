@@ -350,6 +350,7 @@ class FactoryRuntime:
         self._may_be_enabled = may_be_enabled
         self._background_enabled = background_enabled
         self._background_start: Callable[[], None] | None = None
+        self._background_running: Callable[[], bool] | None = None
         self._background_loop: asyncio.AbstractEventLoop | None = None
         self._background_start_pending = False
         self._background_start_again = False
@@ -618,10 +619,13 @@ class FactoryRuntime:
             self.ensure_background_started(enabled=True)
         return enabled
 
-    def install_background_start(self, start: Callable[[], None] | None) -> None:
+    def install_background_start(
+        self, start: Callable[[], None] | None, *, running: Callable[[], bool] | None = None
+    ) -> None:
         """Install the lifespan's idempotent starter without creating tasks or timers."""
         with self._background_start_lock:
             self._background_start = start
+            self._background_running = running
             self._background_loop = asyncio.get_running_loop() if start is not None else None
             self._background_start_pending = False
             self._background_start_again = False
@@ -629,6 +633,9 @@ class FactoryRuntime:
     def ensure_background_started(self, *, enabled: bool | None = None) -> None:
         """Start enabled background capabilities on the next existing Factory gate read."""
         if self._background_start is None:
+            return
+        running = self._background_running
+        if running is not None and running():
             return
         if enabled is None:
             enabled = (

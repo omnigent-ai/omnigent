@@ -289,10 +289,14 @@ class FactoryNotifications:
         self._stops: list[Callable[[], None]] = []
         self._enabled: Callable[[], bool] = lambda: True
 
+    @property
+    def running(self) -> bool:
+        return self._task is not None and not self._task.done()
+
     def start(self, *, turn_end_enabled: Callable[[], bool]) -> None:
         """Recover pending work; *turn_end_enabled* is Factory's deployment-wide flag."""
         self._enabled = turn_end_enabled
-        if not self._enabled() or (self._task is not None and not self._task.done()):
+        if not self._enabled() or self.running:
             return
         self._loop = asyncio.get_running_loop()
         if not self._stops:
