@@ -10,6 +10,7 @@ import logging
 import os
 import shlex
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -3546,7 +3547,7 @@ async def test_completed_capability_discovery_is_included_in_hello(
 async def test_hello_advertises_the_workspace_socket_only_while_it_runs(
     monkeypatch: pytest.MonkeyPatch, serving: bool
 ) -> None:
-    """The server can mint direct-access tokens only for a host that serves the socket."""
+    """The server can mint direct-access tokens only for a host that bound the socket."""
     host = _make_host_process()
 
     async def _discover() -> None:
@@ -3554,7 +3555,7 @@ async def test_hello_advertises_the_workspace_socket_only_while_it_runs(
 
     monkeypatch.setattr(host, "_initialize_capabilities", _discover)
     if serving:
-        host._workspace_socket = SimpleNamespace(  # type: ignore[assignment]
+        host._workspace_binding = SimpleNamespace(  # type: ignore[assignment]
             path=Path("/tmp/omnigent-workspace-x/workspace.sock"), token_key="key-abc"
         )
     tunnel = _BlockingTunnel()
@@ -3577,24 +3578,47 @@ async def test_hello_advertises_the_workspace_socket_only_while_it_runs(
 async def test_workspace_socket_without_its_extra_leaves_the_host_running(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Without `omnigent[workspace-api]` the host runs with no workspace socket."""
-    # None in sys.modules makes the import fail as if connectrpc weren't installed.
-    monkeypatch.setitem(sys.modules, "omnigent.host.workspace_service", None)
+    """Without `omnigent[workspace-api]` the host binds no workspace socket."""
+    monkeypatch.setattr("omnigent.host.workspace_binding.workspace_api_installed", lambda: False)
 
-    assert await _make_host_process()._start_workspace_socket() is None
+    assert _make_host_process()._bind_workspace_socket() is None
 
 
-async def test_installed_workspace_extra_starts_the_socket_without_a_host_flag(
+@pytest.mark.skipif(not hasattr(socket, "AF_UNIX"), reason="needs Unix sockets")
+async def test_installed_workspace_extra_binds_the_socket_without_a_host_flag(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """An installed `omnigent[workspace-api]` opens the socket; no host flag gates it."""
+    """An installed `omnigent[workspace-api]` binds the socket; no host flag gates it."""
     monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
-    socket = object()
-    started_for: list[str] = []
 
-    async def _start(_reader: object, *, host_id: str) -> object:
-        started_for.append(host_id)
-        return socket
+    binding = _make_host_process()._bind_workspace_socket()
+
+    assert binding is not None
+    try:
+        # Listening before anything serves it, so an early caller waits instead of failing.
+        client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            client.connect(str(binding.path))
+        finally:
+            client.close()
+    finally:
+        binding.discard()
+    assert not binding.path.parent.exists()
+
+
+async def test_bound_workspace_socket_is_served_for_this_host(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The service takes over the socket the hello already named."""
+    host = _make_host_process()
+    binding = SimpleNamespace(discard=lambda: pytest.fail("a served socket was discarded"))
+    host._workspace_binding = binding  # type: ignore[assignment]
+    listener = object()
+    started_with: list[tuple[str, object]] = []
+
+    async def _start(_reader: object, *, host_id: str, binding: object) -> object:
+        started_with.append((host_id, binding))
+        return listener
 
     monkeypatch.setitem(
         sys.modules,
@@ -3602,8 +3626,35 @@ async def test_installed_workspace_extra_starts_the_socket_without_a_host_flag(
         SimpleNamespace(start_workspace_socket=_start),
     )
 
-    assert await _make_host_process()._start_workspace_socket() is socket
-    assert started_for == ["host_test_connect"]
+    await host._serve_workspace_socket(binding)  # type: ignore[arg-type]
+
+    assert started_with == [("host_test_connect", binding)]
+    assert host._workspace_socket is listener
+    assert host._workspace_binding is binding
+
+
+@pytest.mark.parametrize("failure", ["import", "start"])
+async def test_workspace_socket_that_cannot_be_served_is_withdrawn(
+    monkeypatch: pytest.MonkeyPatch, failure: str
+) -> None:
+    """A socket nothing serves is removed, and later hellos stop naming it."""
+    host = _make_host_process()
+    discarded: list[bool] = []
+    binding = SimpleNamespace(discard=lambda: discarded.append(True))
+    host._workspace_binding = binding  # type: ignore[assignment]
+
+    async def _start(_reader: object, *, host_id: str, binding: object) -> None:
+        return None
+
+    # None in sys.modules makes the import fail as if the service could not load.
+    service = None if failure == "import" else SimpleNamespace(start_workspace_socket=_start)
+    monkeypatch.setitem(sys.modules, "omnigent.host.workspace_service", service)
+
+    await host._serve_workspace_socket(binding)  # type: ignore[arg-type]
+
+    assert discarded == [True]
+    assert host._workspace_socket is None
+    assert host._workspace_binding is None
 
 
 async def test_slow_capability_discovery_does_not_delay_registration(
@@ -3626,7 +3677,8 @@ async def test_slow_capability_discovery_does_not_delay_registration(
     serve_task = asyncio.create_task(host._serve_frames(tunnel))  # type: ignore[arg-type]
     try:
         await asyncio.wait_for(tunnel.first_send.wait(), timeout=1.0)
-        assert discovery_started.is_set()
+        # Discovery starts only once the hello is out, so it cannot delay it.
+        await asyncio.wait_for(discovery_started.wait(), timeout=1.0)
         assert host._ws is tunnel
         hello = decode_host_frame(tunnel.sent[0])
         assert isinstance(hello, HostHelloFrame)
@@ -4369,9 +4421,10 @@ async def test_reconnect_does_not_cancel_or_repeat_startup_capability_discovery(
 async def test_run_prewarms_zygote_during_capability_discovery(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Runner prewarming and connection setup overlap the pending startup probe."""
+    """Runner prewarming overlaps the dial, and a dial that hangs does not hold discovery back."""
     from tests.budgets import budget
 
+    monkeypatch.setattr("omnigent.host.connect._FIRST_DIAL_WARMUP_MAX_WAIT_S", 0.01)
     host = _make_host_process()
     host._zygote = _FakeZygote(fail_at="none", running=True)  # type: ignore[assignment]
     host._zygote_disabled = False
@@ -4409,6 +4462,81 @@ async def test_run_prewarms_zygote_during_capability_discovery(
         assert not host._capabilities_initialized
     finally:
         await _cancel(run_task)
+
+
+async def test_run_dials_before_discovery_and_warm_up(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Discovery and catalog warm-up wait for the first dial, so they cannot slow registration."""
+    monkeypatch.setattr("omnigent.host.connect._FIRST_DIAL_WARMUP_MAX_WAIT_S", 30.0)
+    monkeypatch.setattr("omnigent.host.connect._import_model_probe_modules", lambda: None)
+    host = _make_host_process()
+    host._zygote_disabled = True
+    monkeypatch.setattr(host, "_reap_orphans_once", lambda _child_pids=None: 0)
+    monkeypatch.setattr(host, "_bind_workspace_socket", lambda: None)
+    started: list[str] = []
+    dialing = asyncio.Event()
+    finish_dial = asyncio.Event()
+    warmed_up = asyncio.Event()
+
+    async def _prewarm() -> bool:
+        started.append("prewarm")
+        warmed_up.set()
+        return True
+
+    async def _connect_and_serve() -> None:
+        dialing.set()
+        await finish_dial.wait()
+        # What _serve_frames does once the hello is on the wire.
+        host._first_dial_settled.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(host, "_start_capability_discovery", lambda: started.append("discovery"))
+    monkeypatch.setattr(host, "_prewarm_model_options", _prewarm)
+    monkeypatch.setattr(host, "_connect_and_serve", _connect_and_serve)
+    run_task = asyncio.create_task(host.run())
+    try:
+        await asyncio.wait_for(dialing.wait(), timeout=1.0)
+        # Let any warm-up that ignored the dial run before checking it did not.
+        for _ in range(5):
+            await asyncio.sleep(0)
+        assert started == []
+
+        finish_dial.set()
+        await asyncio.wait_for(warmed_up.wait(), timeout=1.0)
+        assert started == ["discovery", "prewarm"]
+    finally:
+        await _cancel(run_task)
+
+
+async def test_run_starts_discovery_when_the_first_dial_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An unreachable server does not hold discovery back: the next hello carries its result."""
+    monkeypatch.setattr("omnigent.host.connect._FIRST_DIAL_WARMUP_MAX_WAIT_S", 30.0)
+    monkeypatch.setattr("omnigent.host.connect._import_model_probe_modules", lambda: None)
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.0)
+    host = _make_host_process()
+    host._zygote_disabled = True
+    monkeypatch.setattr(host, "_reap_orphans_once", lambda _child_pids=None: 0)
+    monkeypatch.setattr(host, "_bind_workspace_socket", lambda: None)
+    discovery_started = asyncio.Event()
+
+    async def _prewarm() -> bool:
+        return True
+
+    async def _connect_and_serve() -> None:
+        if not discovery_started.is_set():
+            raise ConnectionError("test server is down")
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(host, "_start_capability_discovery", discovery_started.set)
+    monkeypatch.setattr(host, "_prewarm_model_options", _prewarm)
+    monkeypatch.setattr(host, "_connect_and_serve", _connect_and_serve)
+
+    await asyncio.wait_for(host.run(), timeout=5.0)
+
+    assert discovery_started.is_set()
 
 
 async def test_run_keeps_one_model_catalog_prewarm_across_reconnects(
@@ -4638,18 +4766,36 @@ async def test_run_cleans_up_model_catalog_prewarm_after_startup_failure(
     prewarm_task = asyncio.create_task(_prewarm())
     await asyncio.wait_for(prewarm_started.wait(), timeout=1.0)
     host._model_options_prewarm_task = prewarm_task
+    stopped: list[str] = []
 
-    def _fail_startup() -> None:
-        raise RuntimeError("test startup failure")
+    async def _pending(name: str) -> None:
+        try:
+            await asyncio.Event().wait()
+        finally:
+            # The warm-up must be gone before teardown snapshots the prewarm.
+            stopped.append(f"{name} (prewarm cancelled: {prewarm_cancelled.is_set()})")
 
-    monkeypatch.setattr(host, "_start_capability_discovery", _fail_startup)
+    monkeypatch.setattr(host, "_warm_up_after_first_dial", lambda: _pending("warm-up"))
 
-    with pytest.raises(RuntimeError, match="test startup failure"):
+    async def _fail_startup() -> None:
+        host._workspace_socket_task = asyncio.create_task(_pending("workspace socket"))
+        await asyncio.sleep(0)
+        raise HostConnectError("test startup failure")
+
+    monkeypatch.setattr(host, "_connect_and_serve", _fail_startup)
+
+    with pytest.raises(HostConnectError, match="test startup failure"):
         await host.run()
 
     assert prewarm_cancelled.is_set()
     assert prewarm_task.cancelled()
     assert host._model_options_prewarm_task is None
+    assert stopped == [
+        "warm-up (prewarm cancelled: False)",
+        "workspace socket (prewarm cancelled: True)",
+    ]
+    assert host._deferred_warmup_task is None
+    assert host._workspace_socket_task is None
 
 
 async def test_run_cancels_inflight_capability_discovery_on_shutdown(
@@ -8674,6 +8820,131 @@ async def test_remote_host_retries_connection_refused_past_threshold(
 
     # 5 = 4 retried refusals (past the threshold of 3) + the ending cancel.
     assert spy.call_count == 5
+
+
+def _reconnect_waits(caplog: pytest.LogCaptureFixture) -> list[tuple[int, float]]:
+    """Each logged reconnect as ``(log level, seconds waited)``, in order."""
+    return [
+        (record.levelno, float(record.args[1]))  # type: ignore[index, arg-type]
+        for record in caplog.records
+        if record.msg.startswith("Host tunnel disconnected: %s. Reconnecting in")
+    ]
+
+
+@pytest.mark.parametrize(
+    ("server_url", "window"),
+    [
+        ("http://127.0.0.1:5566", "_REFUSED_PROMPT_WINDOW_LOOPBACK_S"),
+        ("https://omnigent.example.com", "_REFUSED_PROMPT_WINDOW_REMOTE_S"),
+    ],
+)
+async def test_refused_connections_are_retried_promptly_while_a_server_restarts(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    server_url: str,
+    window: str,
+) -> None:
+    """A restarting server refuses connections; the host must find it soon after it listens.
+
+    The backoff ladder would leave the host up to its cap behind a server
+    that is already back. Only the first refusal of the outage is a warning.
+    """
+    monkeypatch.setattr("omnigent.host.connect._REFUSED_RETRY_S", 0.001)
+    monkeypatch.setattr(f"omnigent.host.connect.{window}", 60.0)
+    refused = _refused_exc()
+    spy = _ConnectSpy([refused, refused, refused, refused, asyncio.CancelledError()])
+    _patch_connect(monkeypatch, spy)
+
+    with caplog.at_level(logging.DEBUG, logger="omnigent.host.connect"):
+        await _host(server_url).run()
+
+    waits = _reconnect_waits(caplog)
+    assert len(waits) == 4
+    # The ladder starts at 0.5s and doubles; every wait here is the prompt cadence.
+    assert all(wait_s <= 0.002 for _level, wait_s in waits)
+    assert [level for level, _wait_s in waits] == [logging.WARNING] + [logging.DEBUG] * 3
+
+
+async def test_refused_retries_cross_the_window_and_restart_after_a_connect(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Prompt retries last for the window, then back off, and an accepted connect rearms them."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.01)
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_CAP_S", 0.02)
+    monkeypatch.setattr("omnigent.host.connect._REFUSED_RETRY_S", 0.001)
+    monkeypatch.setattr("omnigent.host.connect._REFUSED_PROMPT_WINDOW_LOOPBACK_S", 25.0)
+    monkeypatch.setattr("omnigent.host.connect.configured_harness_map", dict)
+    clock_offset_s = 0.0
+
+    class _SteppedClock:
+        """The real ``time`` module with a monotonic clock the test advances."""
+
+        def __getattr__(self, name: str) -> object:
+            return getattr(time, name)
+
+        def monotonic(self) -> float:
+            return time.monotonic() + clock_offset_s
+
+    monkeypatch.setattr("omnigent.host.connect.time", _SteppedClock())
+    refused = _refused_exc()
+    spy = _ConnectSpy(
+        [refused, refused, refused, refused, None, refused, asyncio.CancelledError()]
+    )
+
+    def _connect_ten_seconds_later(url: str, **kwargs: object) -> object:
+        nonlocal clock_offset_s
+        clock_offset_s += 10.0
+        return spy(url, **kwargs)
+
+    _patch_connect(monkeypatch, spy)
+    monkeypatch.setattr("websockets.asyncio.client.connect", _connect_ten_seconds_later)
+    host = _host("http://127.0.0.1:5566")
+    serve_frames = host._serve_frames
+    refused_since_when_serving: list[float | None] = []
+
+    async def _serve_frames_recording_outage(*args: object, **kwargs: object) -> object:
+        # Read before the tunnel drops: the drop clears the outage on its own.
+        refused_since_when_serving.append(host._refused_since)
+        return await serve_frames(*args, **kwargs)
+
+    monkeypatch.setattr(host, "_serve_frames", _serve_frames_recording_outage)
+
+    with caplog.at_level(logging.DEBUG, logger="omnigent.host.connect"):
+        await host.run()
+
+    assert refused_since_when_serving == [None]
+    levels = [level for level, _wait_s in _reconnect_waits(caplog)]
+    # One warning per outage while retrying promptly; the backoff ladder warns again.
+    assert levels[:4] == [logging.WARNING, logging.DEBUG, logging.DEBUG, logging.WARNING]
+    assert levels[-1] == logging.WARNING
+    waits = [wait_s for _level, wait_s in _reconnect_waits(caplog)]
+    # Refusals at 0s, 10s and 20s into the outage are inside the 25s window.
+    assert all(wait_s <= 0.002 for wait_s in waits[:3])
+    # The refusal at 30s is past it and backs off.
+    assert waits[3] >= 0.01
+    # The refusal after the accepted connect starts a new window.
+    assert waits[-1] <= 0.002
+
+
+async def test_other_connection_failures_keep_the_backoff_ladder(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """Only a refusal proves nothing is listening; other failures still back off."""
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_BASE_S", 0.01)
+    monkeypatch.setattr("omnigent.host.connect._RECONNECT_CAP_S", 0.02)
+    monkeypatch.setattr("omnigent.host.connect._REFUSED_RETRY_S", 0.0)
+    reset = ConnectionResetError(errno.ECONNRESET, "Connection reset by peer")
+    spy = _ConnectSpy([reset, reset, asyncio.CancelledError()])
+    _patch_connect(monkeypatch, spy)
+
+    with caplog.at_level(logging.DEBUG, logger="omnigent.host.connect"):
+        await _host("http://127.0.0.1:5566").run()
+
+    waits = _reconnect_waits(caplog)
+    assert len(waits) == 2
+    assert all(wait_s >= 0.01 for _level, wait_s in waits)
 
 
 async def test_accepted_connect_resets_loopback_refused_streak(

@@ -747,8 +747,14 @@ the header menu), and each place is a separate entry point.
   **Write**, beside a rendered **Preview**, and **Save** stores it; a long
   mandate shows its size against the 32,000-byte limit. Everyone else who can
   read the project gets **View mandate**, a read-only rendered view, so a shared
-  Viewer's ⋯ menu holds only that item
-  (`web/src/projectHome/FactoryMandateDialog.test.tsx`). Lane
+  Viewer's ⋯ menu holds only that item. With beta available, agents' proposed
+  replacements show above it under **Proposed changes**, each as a line diff
+  against the current mandate with hidden characters spelled out as ⟨U+…⟩ and
+  counted in a warning; the owner and Managers **Accept** one to make it the
+  mandate (not while edits are unsaved) or **Dismiss** it, and others only read
+  them. If the proposals fail to load, the alert's **Try again** reads them again
+  and lists them. Proposals still listed after an Accept are marked as predating
+  it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`). Lane
   headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;

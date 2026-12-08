@@ -1,4 +1,4 @@
-"""Critical ticket privacy grids and database properties that review cannot establish."""
+"""Ticket privacy, wait/session interpretation and bounded database work."""
 
 import contextlib
 import threading
@@ -1237,3 +1237,98 @@ async def test_unsent_watch_frames_are_retried(service: Any, removed: bool) -> N
         assert [frame async for frame in watcher.frames()] == []
     finally:
         watcher.close()
+
+
+@pytest.mark.parametrize(
+    ("reason", "waiting", "kind", "until"),
+    [
+        (None, None, None, None),
+        ("question", "2030-01-01T10:00Z Later", "person", None),
+        *[(reason, None, "sign_off", None) for reason in ("product-ok", "risk-ok", "owner-ok")],
+        ("new-reason", None, "unknown", None),
+        (None, "2030-01-01T10:00Z Later", "until", 1893492000),
+        (None, "2020-01-01T10:00Z Past", "until", 1577872800),
+        *[
+            (None, value, "unknown", None)
+            for value in ("invalid time", "2030-01-01T10:00", "1960-01-01T10:00Z")
+        ],
+    ],
+)
+def test_card_wait_interpretation(reason, waiting, kind, until):
+    """Guard timestamp validity and ask precedence without repeating route setup."""
+    from omnigent.factory.ticket_card_status import _wait
+
+    row = {"labels": [] if waiting is None else [{"key": "waiting", "value": waiting}]}
+    ask = (
+        None
+        if reason is None
+        else {"reason": reason, "responders": ["reader@example.test"], "raised_at": 123}
+    )
+    result = _wait(row, ask)
+    assert result == (
+        None
+        if kind is None
+        else {
+            "kind": kind,
+            "reason": reason,
+            "responders": [] if ask is None else ask["responders"],
+            "raised_at": None if ask is None else 123,
+            "until": until,
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    (
+        "status",
+        "age",
+        "pending",
+        "blocked",
+        "error",
+        "archived",
+        "background",
+        "expected",
+        "respond",
+    ),
+    [
+        ("running", 0, 0, None, "", False, False, "running", False),
+        ("idle", 0, 0, None, "", False, False, "idle", False),
+        ("waiting", 0, 0, None, "", False, False, "waiting", False),
+        ("failed", 0, 0, None, "", False, False, "error", False),
+        ("running", 91, 0, None, "", False, False, "unknown", False),
+        ("idle", 0, 2, None, "", False, False, "waiting for approval", True),
+        ("running", 0, 0, "approval", "", False, False, "waiting for approval", True),
+        ("idle", 91, 0, None, "disconnected", False, False, "disconnected", False),
+        ("idle", 0, 0, None, "error", False, False, "error", False),
+        ("running", 0, 1, None, "error", True, False, "archived", False),
+        ("idle", 0, 0, None, "", False, True, "running", False),
+        ("idle", 91, 0, None, "", False, True, "unknown", False),
+    ],
+)
+def test_card_agent_interpretation(
+    status, age, pending, blocked, error, archived, background, expected, respond
+):
+    """Guard approval, archive, heartbeat and error precedence below the live-access HTTP grid."""
+    from omnigent.entities import Conversation
+    from omnigent.factory.ticket_card_status import _agent
+    from omnigent.stores.conversation_store.activity_error import LATEST_ACTIVITY_ERROR_LABEL_KEY
+
+    now = 2000000000
+    session = Conversation(
+        id="session",
+        created_at=now - 3600,
+        updated_at=now - 60,
+        root_conversation_id="session",
+        title="Builder",
+        runner_id="runner",
+        runner_last_seen=now - age,
+        live_status=status,
+        pending_elicitation_count=pending,
+        blocked_on=blocked,
+        labels={LATEST_ACTIVITY_ERROR_LABEL_KEY: error},
+        archived=archived,
+        background_work_running=background,
+    )
+    agent = _agent(session.id, {session.id: session}, {session.id}, {}, None, now)
+    assert agent["state"] == expected and agent["can_respond"] is respond
+    assert agent["name"] == "Builder" and agent["last_update"] == now - 60

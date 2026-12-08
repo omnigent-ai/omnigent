@@ -127,6 +127,7 @@ import {
   listSuggestions,
   OPEN_SUGGESTION_STATUSES,
   PROACTIVE_AGENT_DISPLAY_NAME,
+  PROACTIVE_INBOX_QUERY_ROOT,
   suggestionKindLabel,
   suggestionLinkTarget,
   suggestionPreview,
@@ -225,6 +226,7 @@ export function InboxPage() {
   const { trackClick } = useOmnigentAnalytics();
   useEffect(() => {
     void queryClient.invalidateQueries({ queryKey: ["automation-inbox"] });
+    void queryClient.invalidateQueries({ queryKey: [PROACTIVE_INBOX_QUERY_ROOT] });
   }, [queryClient]);
   const {
     inbox: conversationsQuery,
