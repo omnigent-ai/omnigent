@@ -1952,16 +1952,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     )
                 )
                 if cursor is not None:
-                    created_at, tiebreak = cursor
-                    page_stmt = page_stmt.where(
-                        or_(
-                            SqlConversation.created_at < created_at,
-                            and_(
-                                SqlConversation.created_at == created_at,
-                                tiebreaker < tiebreak,
-                            ),
-                        )
-                    )
+                    page_stmt = page_stmt.where(self._older_child_than(tiebreaker, *cursor))
                 page_stmt = page_stmt.order_by(
                     desc(SqlConversation.created_at), desc(tiebreaker)
                 ).limit(page_size)
@@ -1999,6 +1990,37 @@ class SqlAlchemyConversationStore(ConversationStore):
                 if len(rows) < page_size:
                     return matches
                 cursor = (rows[-1].created_at, rows[-1].tiebreaker)
+
+    def _older_child_than(
+        self, tiebreaker: ColumnElement[Any], created_at: int, tiebreak: Any
+    ) -> ColumnElement[bool]:
+        """
+        Match children after ``(created_at, tiebreak)`` in newest-first order.
+
+        Written so each dialect seeks the parent index to the cursor: MySQL
+        range-scans the AND/OR form but only filters row values after an index
+        lookup, while PostgreSQL turns only row values into an index condition
+        (see :meth:`_apply_cursor`).
+
+        :param tiebreaker: The listing's tiebreaker column.
+        :param created_at: The cursor row's ``created_at``.
+        :param tiebreak: The cursor row's tiebreaker value.
+        :returns: The keyset predicate.
+        """
+        if self._conv_engine.dialect.name == "mysql":
+            return or_(
+                SqlConversation.created_at < created_at,
+                and_(SqlConversation.created_at == created_at, tiebreaker < tiebreak),
+            )
+        # Typed like _apply_cursor's bounds, so PostgreSQL compares bytea with bytea.
+        typed_tiebreak = (
+            literal(tiebreak, tiebreaker.type)
+            if isinstance(tiebreaker, QueryableAttribute)
+            else tiebreak
+        )
+        return tuple_(SqlConversation.created_at, tiebreaker) < tuple_(
+            literal(created_at, SqlConversation.created_at.type), typed_tiebreak
+        )
 
     def list_project_conversation_ids_page(
         self,

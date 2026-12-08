@@ -11035,3 +11035,52 @@ def test_child_label_lookup_seeks_the_parent_index_and_label_keys(
     for plan in probes:
         assert "workspace_id=? AND conversation_id=? AND key=?" in plan, plan
     assert not any("SCAN" in plan for plan in plans), plans
+
+
+def test_child_label_lookup_cursor_page_seeks_past_newer_children(
+    conversation_store: SqlAlchemyConversationStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A later page starts at its cursor on the parent index, not at the newest child."""
+    dialect = conversation_store._conv_engine.dialect.name
+    if dialect not in ("postgresql", "mysql"):
+        pytest.skip("PostgreSQL and MySQL cursor-plan assertion")
+    parent, _ = _seed_labelled_children(conversation_store, monkeypatch)
+    pages: list[tuple[str, Any]] = []
+
+    def capture(_conn, _cursor, statement, parameters, _context, _executemany):
+        if "FROM conversations" in statement and "parent_conversation_id" in statement:
+            pages.append((statement, parameters))
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", capture)
+    try:
+        conversation_store._child_conversation_ids_with_labels(
+            parent.id, {"native.task": ["task-0"], "native.call": ["call-0"]}
+        )
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", capture)
+    assert len(pages) == 3, pages
+    statement, parameters = pages[-1]
+    with conversation_store._conv_engine.connect() as conn:
+        if dialect == "mysql":
+            plan = "\n".join(
+                row[0] for row in conn.exec_driver_sql("EXPLAIN ANALYZE " + statement, parameters)
+            )
+            assert "Index range scan on conversations using idx_conversations_parent" in plan, plan
+            return
+        conn.exec_driver_sql("SET enable_seqscan = off")
+        conn.exec_driver_sql("SET enable_bitmapscan = off")
+        raw = conn.exec_driver_sql(
+            "EXPLAIN (ANALYZE, FORMAT JSON) " + statement, parameters
+        ).scalar_one()
+    nodes: list[dict[str, Any]] = []
+
+    def walk(node: dict[str, Any]) -> None:
+        nodes.append(node)
+        for child in node.get("Plans", []):
+            walk(child)
+
+    for entry in raw if isinstance(raw, list) else json.loads(raw):
+        walk(entry["Plan"])
+    [scan] = [node for node in nodes if node.get("Relation Name") == "conversations"]
+    assert "created_at" in scan.get("Index Cond", ""), scan
+    assert "created_at" not in scan.get("Filter", ""), scan
