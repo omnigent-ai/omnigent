@@ -311,7 +311,9 @@ serves oldest-first keyset pagination; the primary-key prefix serves bounded
 cleanup when a thread or conversation is deleted. Application cleanup owns
 these cascades.
 
-Deploy migration `4d8e2b7f1a63` before reply writers. Older binaries reject
+Deploy migration `4d8e2b7f1a63` before reply writers. The schema always
+migrates; the routes, `reply_to_comment` and thread cards stay off until the
+deployment sets `OMNIGENT_FEATURES=comment_replies`. Older binaries reject
 unknown revisions at startup, so to roll back, stop reply writers and downgrade to
 `2f989bb985f7` with the newer build. The downgrade drops only
 `ix_comments_conversation_updated`, which older downgrades would otherwise rebuild
@@ -333,6 +335,9 @@ contains no body or author identity. The identity-remap command moves
 batches over `ix_comment_replies_author (workspace_id, created_by,
 conversation_id, comment_id, id)`, one transaction per batch; a rerun resumes an
 interrupted move. `ix_comments_conversation_updated (workspace_id,
-conversation_id, updated_at, id)` lets reply writers read the conversation's
-newest comment timestamp with one index seek, so every reply mutation advances the
-conversation fingerprint, MAX(updated_at).
+conversation_id, updated_at, id)` lets comment writers read the conversation's
+newest comment timestamp with one index seek. Every write to `comments` or
+`comment_replies` first locks the conversation's metadata row, then its rows, and
+sets timestamps above that newest one, so each write advances the conversation
+fingerprint, MAX(updated_at). A parent delete removes its replies in pages of
+complete keys within the same transaction.

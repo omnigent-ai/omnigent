@@ -506,6 +506,11 @@ class ServerInfoResponse(BaseModel):
     admin_view: bool = False
     # Session comments accept and preserve immutable PR coordinates.
     comment_anchor_metadata: bool = True
+    # File-comment threads and user/agent replies are available; the
+    # comment_replies release feature sets both. Absent on older servers.
+    comment_replies: bool = False
+    # /comments/send accepts mark_addressed and format="cards".
+    comment_send_cards: bool = False
     # Absent on older servers, which clients treat as the default extensions.
     filesystem_attachments: FilesystemAttachmentsInfo | None = None
     # Scheduled tasks accept ``project_id``; older servers reject it.
@@ -4630,6 +4635,8 @@ def create_app(
                 "public_sharing_max_level": app.state.public_sharing_max_level().value,
                 "sibling_session_destinations": app.state.sibling_session_destinations().value,
                 "server_version": _server_version(),
+                "comment_replies": app.state.feature_flags.enabled(Feature.COMMENT_REPLIES),
+                "comment_send_cards": app.state.feature_flags.enabled(Feature.COMMENT_REPLIES),
                 "smart_routing_enabled": smart_routing_enabled,
                 "smart_routing_sources": smart_routing_sources,
                 "features": frontend_features,

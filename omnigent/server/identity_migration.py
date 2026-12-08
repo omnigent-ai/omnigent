@@ -45,13 +45,15 @@ import hashlib
 from dataclasses import dataclass, field
 from typing import cast
 
-from sqlalchemy import Engine, and_, select, text, update
+from sqlalchemy import Engine, and_, select, text, tuple_, update
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session, aliased
+from sqlalchemy.sql.elements import ColumnElement
 
 from omnigent.db.db_models import (
     SqlAccountToken,
     SqlComment,
+    SqlCommentReply,
     SqlHost,
     SqlPolicy,
     SqlSessionPermission,
@@ -59,6 +61,7 @@ from omnigent.db.db_models import (
     current_workspace_id,
 )
 from omnigent.db.query_context import query_name_scope
+from omnigent.db.utils import make_named_managed_session_maker, run_write_transaction
 from omnigent.server.auth import _RESERVED_USERS
 from omnigent.stores.space_store import NotFound, SpaceStore
 
@@ -111,6 +114,8 @@ class RemapReport:
         data the remap cannot move, e.g. ``["alice -> alice@example.com"]``.
     :param committed: ``True`` if the transaction was committed,
         ``False`` for a dry run (changes rolled back).
+    :param per_table_at_least: Lower bounds a dry run reports for rows a commit
+        moves in batches afterwards, e.g. ``{"comment_replies": 500}``.
     """
 
     mapping: dict[str, str]
@@ -119,6 +124,7 @@ class RemapReport:
     refused: list[str] = field(default_factory=list)
     refused_spaces: list[str] = field(default_factory=list)
     committed: bool = False
+    per_table_at_least: dict[str, int] = field(default_factory=dict)
 
     def _bump(self, table: str, n: int = 1) -> None:
         """Increment the per-table counter (internal helper).
@@ -256,6 +262,65 @@ _SHELF_SESSIONS_PER_PAGE = 50
 _SHELF_PRUNE_DOCUMENTS = 500
 
 
+# Reply authors move after the remap commits, one indexed batch per transaction.
+_REPLY_KEYS = (SqlCommentReply.conversation_id, SqlCommentReply.comment_id, SqlCommentReply.id)
+_REPLY_AUTHOR_BATCH = 500
+
+
+def _reply_author_scope(old_id: str) -> tuple[ColumnElement[bool], ...]:
+    """The ``ix_comment_replies_author`` range holding one author's replies."""
+    return (
+        SqlCommentReply.workspace_id == current_workspace_id(),
+        SqlCommentReply.created_by == old_id,
+    )
+
+
+def _count_reply_authors(session: Session, old_id: str, report: RemapReport) -> None:
+    """Record at most one batch of an author's replies for a dry run."""
+    found = len(
+        session.execute(
+            select(*_REPLY_KEYS).where(*_reply_author_scope(old_id)).limit(_REPLY_AUTHOR_BATCH)
+        ).all()
+    )
+    if found:
+        table = SqlCommentReply.__tablename__
+        report.per_table_at_least[table] = report.per_table_at_least.get(table, 0) + found
+
+
+def _drain_reply_authors(engine: Engine, old_id: str, new_id: str, report: RemapReport) -> None:
+    """Repoint an author's replies in bounded batches, one committed transaction each.
+
+    Updated rows leave the ``(workspace_id, created_by)`` index range, so each batch
+    seeks the range afresh. Rerunning a remap resumes an interrupted drain.
+    """
+    sessions = make_named_managed_session_maker(
+        engine, query_name_prefix="omnigent.identity_migration", immediate=True
+    )
+
+    def move_batch(session: Session) -> tuple[int, int]:
+        scope = _reply_author_scope(old_id)
+        batch = session.execute(
+            select(*_REPLY_KEYS).where(*scope).order_by(*_REPLY_KEYS).limit(_REPLY_AUTHOR_BATCH)
+        ).all()
+        if not batch:
+            return 0, 0
+        result = cast(
+            CursorResult[tuple[object]],
+            session.execute(
+                update(SqlCommentReply)
+                .where(*scope, tuple_(*_REPLY_KEYS).in_([tuple(row) for row in batch]))
+                .values(created_by=new_id)
+            ),
+        )
+        return len(batch), result.rowcount or 0
+
+    while True:
+        selected, moved = run_write_transaction(sessions, "drain_reply_authors", move_batch)
+        report._bump(SqlCommentReply.__tablename__, moved)
+        if selected < _REPLY_AUTHOR_BATCH or not moved:
+            return
+
+
 def remap_identities(
     engine: Engine,
     mapping: dict[str, str],
@@ -264,7 +329,7 @@ def remap_identities(
     force: bool = False,
     space_store: SpaceStore | None = None,
 ) -> RemapReport:
-    """Rewrite user-identity strings across the database in one transaction.
+    """Rewrite user-identity strings in one transaction, then move reply authors.
 
     For each ``old -> new`` pair (``old == new`` is skipped):
 
@@ -280,6 +345,9 @@ def remap_identities(
     3. Repoint every user-id-bearing child column from ``old`` to ``new``
        (grants merge by max level on a conversation collision).
     4. Delete the ``old`` ``users`` row.
+    5. After a commit, move reply authors in bounded batches. A pair whose
+       ``old`` row is already gone still moves, so a rerun finishes an
+       interrupted move. A dry run reports a lower bound instead.
 
     :param engine: SQLAlchemy engine bound to the target database.
     :param mapping: ``old -> new`` identity map, e.g.
@@ -292,6 +360,8 @@ def remap_identities(
     :returns: A :class:`RemapReport` describing the outcome.
     """
     report = RemapReport(mapping=dict(mapping))
+    # Pairs whose reply authors move after the commit, including resumed ones.
+    drained: list[tuple[str, str]] = []
 
     with (
         query_name_scope("omnigent.identity_migration.remap_identities"),
@@ -306,6 +376,7 @@ def remap_identities(
             old_user = session.get(SqlUser, (current_workspace_id(), old_id))
             if old_user is None:
                 report.skipped_missing.append(old_id)
+                drained.append((old_id, new_id))
                 continue
 
             if _holds_space_data(old_user, space_store, prune=not dry_run):
@@ -434,12 +505,18 @@ def remap_identities(
             session.delete(old_user)
             report._bump("users_deleted")
             session.flush()
+            drained.append((old_id, new_id))
 
         if dry_run:
+            for old_id, _new_id in drained:
+                _count_reply_authors(session, old_id, report)
             session.rollback()
             report.committed = False
         else:
             session.commit()
             report.committed = True
 
+    if report.committed:
+        for old_id, new_id in drained:
+            _drain_reply_authors(engine, old_id, new_id, report)
     return report

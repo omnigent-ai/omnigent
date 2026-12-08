@@ -40,7 +40,7 @@ def _registered(spec: AgentSpec) -> set[str]:
 def _gated() -> frozenset[str]:
     """Tools the seven groups control, derived from registration itself."""
     gated = frozenset(_registered(_spec(_ALL_ON)) - _registered(_spec(_ALL_OFF)))
-    assert len(gated) == 35, sorted(gated)
+    assert len(gated) == 36, sorted(gated)
     return gated
 
 
@@ -99,3 +99,10 @@ def test_spec_less_relay_and_dispatch_leave_the_file_tools_off() -> None:
         reason = _ungranted_tool_reason(name, None)
         assert reason is not None and "is not enabled" in reason, name
     assert _ungranted_tool_reason("sys_session_get_info", None) is None
+
+
+def test_native_comment_allowlists_cover_relay_tools() -> None:
+    from omnigent.harnesses.cursor_native.bridge import _CURSOR_AUTO_APPROVE_TOOLS
+    from omnigent.runner.tool_dispatch import _COMMENT_TOOLS
+
+    assert set(_CURSOR_AUTO_APPROVE_TOOLS) >= _COMMENT_TOOLS

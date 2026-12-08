@@ -108,6 +108,7 @@ from omnigent.session_recovery import (
     SessionRecovery,
     reject_recovery_labels,
 )
+from omnigent.stores.comment_store.sqlalchemy_store import delete_conversation_replies
 from omnigent.stores.conversation_store import (
     _FORK_ONLY_DROPPED_LABEL_KEYS,
     _INSTANCE_SCOPED_LABEL_KEYS,
@@ -7954,6 +7955,20 @@ class SqlAlchemyConversationStore(ConversationStore):
                 .order_by(SqlHost.host_id)
                 .with_for_update()
             ).all()
+            # Host, then metadata, then comments: comment writers lock the metadata row
+            # before their comment rows, so deleting comments first could deadlock.
+            with query_name_scope(
+                "omnigent.conversation_store.lock_deleted_conversation_metadata"
+            ):
+                session.execute(
+                    select(SqlConversationMetadata.id)
+                    .where(
+                        SqlConversationMetadata.workspace_id == current_workspace_id(),
+                        SqlConversationMetadata.id.in_(batch_ids),
+                    )
+                    .order_by(SqlConversationMetadata.id)
+                    .with_for_update()
+                )
             session.execute(
                 delete(SqlComment).where(
                     SqlComment.workspace_id == current_workspace_id(),
@@ -8016,6 +8031,8 @@ class SqlAlchemyConversationStore(ConversationStore):
                 "delete_conversation_metadata",
                 lambda session, batch=batch_ids: delete_metadata(session, batch),
             )
+        for deleted_id in subtree_ids:
+            delete_conversation_replies(self._session_immediate, deleted_id)
         self._delete_session_journals(subtree_ids)
 
         return True

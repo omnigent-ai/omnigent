@@ -467,6 +467,8 @@ async def test_info_includes_server_version(
     # editable or "source"-placeholder install.
     assert body["server_version"] == VERSION
     assert body["comment_anchor_metadata"] is True
+    # Comment threads ship behind the default-off comment_replies release feature.
+    assert body["comment_replies"] is False and body["comment_send_cards"] is False
 
 
 def _branding_png(color: tuple[int, int, int, int]) -> bytes:

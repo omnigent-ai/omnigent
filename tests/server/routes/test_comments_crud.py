@@ -8,9 +8,12 @@ import random
 import httpx
 import pytest
 import pytest_asyncio
+from fastapi import FastAPI
 
 from omnigent.db.db_models import SqlComment, current_workspace_id
 from omnigent.db.utils import generate_agent_id
+from omnigent.entities.conversation import humanize_mention_markers
+from omnigent.server.feature_flags import FEATURES_ENV_VAR, resolve_feature_flags
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
@@ -27,6 +30,10 @@ async def session_id(db_uri: str) -> str:
     agent_store.create(agent_id, name="comment-test-agent", bundle_location="test:///bundle")
     conv = conv_store.create_conversation(agent_id=agent_id)
     return conv.id
+
+
+def _enable_comment_replies(app: FastAPI) -> None:
+    app.state.feature_flags = resolve_feature_flags({FEATURES_ENV_VAR: "comment_replies"})
 
 
 def _comment_payload(**overrides: object) -> dict:
@@ -363,3 +370,103 @@ async def test_comment_page_rejects_invalid_bounds(
         params={"include_pr_comments": "true", **params},
     )
     assert response.status_code == 422
+
+
+async def test_send_comments_includes_thread(
+    client: httpx.AsyncClient, app: FastAPI, session_id: str, db_uri: str
+) -> None:
+    _enable_comment_replies(app)
+    from omnigent.server.routes.comments import _format_message
+
+    store = SqlAlchemyCommentStore(db_uri)
+    parent = store.add(session_id, "file.py", "Why this way?", 0, 1)
+    unchanged = _format_message([parent])
+    assert unchanged == (
+        "Please address the following review comments.\n\nFile: file.py\n"
+        "• (offset 0–1): Why this way?"
+    )
+    for index in range(19):
+        store.add_reply(parent.id, session_id, f"Old reply {index}")
+    store.add_reply(
+        parent.id,
+        session_id,
+        "Could you explain?\nSecond line",
+        author_kind="user",
+        created_by="a@example.test",
+    )
+    store.add_reply(parent.id, session_id, "It preserves order", author_kind="agent")
+    response = await client.post(
+        f"/v1/sessions/{session_id}/comments/send", json={"comment_ids": [parent.id]}
+    )
+    assert response.status_code == 200
+    message = response.json()["formatted_message"]
+    assert f"reply_to_comment(comment_id='{parent.id}'" in message
+    assert "(1 earlier replies omitted; only the latest 20 are available)" in message
+    assert "Old reply 0\n" not in message
+    assert "User (a@example.test): Could you explain?\n    Second line" in message
+    assert "Agent: It preserves order" in message
+    assert message.index("User (a@example.test):") < message.index("Agent:")
+
+
+async def test_send_comments_cards_and_status_choice(
+    client: httpx.AsyncClient, app: FastAPI, session_id: str, db_uri: str
+) -> None:
+    _enable_comment_replies(app)
+    from omnigent.server.routes.comments import COMMENT_THREAD_FENCE
+
+    store = SqlAlchemyCommentStore(db_uri)
+    # Relative and absolute attachment markers must survive the card's marker escaping.
+    question = (
+        "Why not\n```\nraise\n```? See [Attached: notes/a.md] and [Attached file: /tmp/b.png]"
+    )
+    parent = store.add(session_id, "file.py", question, 0, 1, anchor_content="x = 1")
+    for index in range(20):
+        store.add_reply(parent.id, session_id, f"Old {index}")
+    answer = "Line one\n```python\nprint('```')\n```"
+    store.add_reply(parent.id, session_id, answer, created_by="a@example.test")
+    url = f"/v1/sessions/{session_id}/comments/send"
+    response = await client.post(
+        url, json={"comment_ids": [parent.id], "format": "cards", "mark_addressed": False}
+    )
+    assert response.status_code == 200
+    message = response.json()["formatted_message"]
+    header, fenced = message.split("\n\n", 1)
+    assert header == "Please address the following review comments."
+    assert fenced.startswith(f"{COMMENT_THREAD_FENCE}\n") and fenced.endswith("\n```")
+    # Bodies stay inside JSON strings, so the only line-leading fence closes the block.
+    assert [line for line in fenced.splitlines() if line.startswith("```")] == [
+        COMMENT_THREAD_FENCE,
+        "```",
+    ]
+    assert "[Attached" not in fenced
+    assert humanize_mention_markers(message) == message
+    card = json.loads(fenced[len(COMMENT_THREAD_FENCE) : -len("```")])
+    assert card["v"] == 1
+    assert card["comment"] == {
+        "id": parent.id,
+        "path": "file.py",
+        "anchor_content": "x = 1",
+        "start_index": 0,
+        "end_index": 1,
+        "body": question,
+        "created_by": None,
+        "status": "draft",
+    }
+    assert len(card["replies"]) == 20 and card["omitted"] == 1
+    assert card["replies"][0]["body"] == "Old 1"
+    assert card["replies"][-1] == {
+        "author_kind": "user",
+        "created_by": "a@example.test",
+        "created_at": store.recent_replies(parent.id, session_id, limit=1)[0].created_at,
+        "body": answer,
+    }
+    assert card["instruction"] == (
+        "If reply_to_comment is available, answer in-thread with "
+        f"reply_to_comment(comment_id='{parent.id}', body=...)."
+    )
+    assert store.get(parent.id, session_id).status == "draft"
+    # The default request keeps the text format and marks the comment addressed.
+    default = (await client.post(url, json={"comment_ids": [parent.id]})).json()
+    assert COMMENT_THREAD_FENCE not in default["formatted_message"]
+    assert '• "x = 1" (offset 0–1)' in default["formatted_message"]
+    assert store.get(parent.id, session_id).status == "addressed"

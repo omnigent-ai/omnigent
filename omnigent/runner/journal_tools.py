@@ -65,41 +65,58 @@ _logger = logging.getLogger(__name__)
 
 
 @dataclass
-class _ServerWorkflowFlag:
-    enabled: bool
+class _ServerFlags:
+    workflows: bool
+    comment_replies: bool
     stale: bool = False
 
 
-_server_workflow_flags: WeakKeyDictionary[httpx.AsyncClient, _ServerWorkflowFlag] = (
-    WeakKeyDictionary()
-)
+_server_flags: WeakKeyDictionary[httpx.AsyncClient, _ServerFlags] = WeakKeyDictionary()
 
 
 def invalidate_server_workflow_flag(server_client: httpx.AsyncClient | None) -> None:
     """Refresh lazily after reconnect, retaining the last success if the probe fails."""
-    if server_client is not None and (cached := _server_workflow_flags.get(server_client)):
+    if server_client is not None and (cached := _server_flags.get(server_client)):
         cached.stale = True
 
 
-async def server_workflows_enabled(server_client: httpx.AsyncClient | None) -> bool:
-    """Cache the server's startup flag until reconnect without discarding known state."""
+async def _server_flags_for(server_client: httpx.AsyncClient | None) -> _ServerFlags | None:
+    """Cache the server's ``/v1/info`` flags until reconnect without discarding known state."""
     if server_client is None:
-        return False
-    cached = _server_workflow_flags.get(server_client)
+        return None
+    cached = _server_flags.get(server_client)
     if cached is not None and not cached.stale:
-        return cached.enabled
+        return cached
     try:
         # Capability discovery must not inherit a streaming client's unlimited read timeout.
         response = await server_client.get("/v1/info", timeout=5.0)
         if response.status_code != 200:
-            return cached.enabled if cached is not None else False
+            return cached
         info = response.json()
     except (httpx.HTTPError, ValueError):
-        return cached.enabled if cached is not None else False
-    features = info.get("features") if isinstance(info, dict) else None
-    enabled = isinstance(features, dict) and features.get("workflows") is True
-    _server_workflow_flags[server_client] = _ServerWorkflowFlag(enabled)
-    return enabled
+        return cached
+    if not isinstance(info, dict):
+        return cached
+    features = info.get("features")
+    flags = _ServerFlags(
+        workflows=isinstance(features, dict) and features.get("workflows") is True,
+        # Older servers omit the flag and have no reply routes.
+        comment_replies=info.get("comment_replies") is True,
+    )
+    _server_flags[server_client] = flags
+    return flags
+
+
+async def server_workflows_enabled(server_client: httpx.AsyncClient | None) -> bool:
+    """Whether the server enables workflows and the session journal."""
+    flags = await _server_flags_for(server_client)
+    return flags is not None and flags.workflows
+
+
+async def server_comment_replies_enabled(server_client: httpx.AsyncClient | None) -> bool:
+    """Whether the server advertises comment reply routes."""
+    flags = await _server_flags_for(server_client)
+    return flags is not None and flags.comment_replies
 
 
 # A read returns the newest entries whose lines fit this budget.
@@ -135,8 +152,8 @@ def _error(message: str, **fields: object) -> str:
     return json.dumps({"error": message, **fields}, ensure_ascii=False)
 
 
-def _is_unrouted(response: httpx.Response) -> bool:
-    """Whether *response* says the server has no such route, so it predates the journal."""
+def is_unrouted(response: httpx.Response) -> bool:
+    """Whether *response* says the server has no such route, so it predates that route."""
     if response.status_code == 405:
         return True
     if response.status_code != 404:
@@ -290,7 +307,7 @@ async def _write(
         response = await _post_with_retries(server_client, url, body, conversation_id)
     if isinstance(response, str):
         return _error(f"{tool_name} failed: {response}")
-    if _is_unrouted(response):
+    if is_unrouted(response):
         return _error(f"{tool_name}: {_UNSUPPORTED}")
     if response.status_code >= 400:
         return _journal_error(response, conversation_id)
@@ -392,7 +409,7 @@ async def _request_input(
         response = await _post_with_retries(server_client, url, body, conversation_id)
         if isinstance(response, str):
             raise _InputRequestFailed(_error(f"{tool_name} failed: {response}"))
-        if _is_unrouted(response):
+        if is_unrouted(response):
             raise _InputRequestFailed(
                 _error(f"{tool_name}: this Omnigent server can't ask questions for workflows")
             )
@@ -620,7 +637,7 @@ async def _get(
         return _error(f"invalid_entry: {exc}")
     except httpx.HTTPError as exc:
         return _error(f"sys_journal_read failed: {exc}")
-    if _is_unrouted(response):
+    if is_unrouted(response):
         return _error(f"sys_journal_read: {_UNSUPPORTED}")
     if response.status_code in (401, 403):
         return _error("session_out_of_tree", conversation_id=target)
@@ -771,7 +788,7 @@ async def _save_workflow(
         return _error(
             f"sys_workflow_save failed: {exc}. Check with sys_workflow_load before saving again."
         )
-    if _is_unrouted(response):
+    if is_unrouted(response):
         return _error(f"sys_workflow_save: {_NO_WORKFLOWS}")
     if response.status_code == 409:
         return _error("name_taken", name=name)
@@ -860,12 +877,12 @@ async def _load_workflow(
             response = await _get_workflows(server_client, f"/{wanted}", conversation_id)
             if response.status_code == 200:
                 return _workflow_result(response.json())
-            if _is_unrouted(response):
+            if is_unrouted(response):
                 return _error(f"sys_workflow_load: {_NO_WORKFLOWS}")
         response = await _get_workflows(
             server_client, "", conversation_id, name=wanted, limit=_SIMILAR_SCAN
         )
-        if _is_unrouted(response):
+        if is_unrouted(response):
             return _error(f"sys_workflow_load: {_NO_WORKFLOWS}")
         if response.status_code >= 400:
             return _error(_server_message(response))
@@ -924,7 +941,7 @@ async def _list_workflows(
         response = await _get_workflows(server_client, "", conversation_id, **params)
     except httpx.HTTPError as exc:
         return _error(f"sys_workflow_list failed: {exc}")
-    if _is_unrouted(response):
+    if is_unrouted(response):
         return _error(f"sys_workflow_list: {_NO_WORKFLOWS}")
     if response.status_code >= 400:
         return _error(_server_message(response))

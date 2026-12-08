@@ -57,6 +57,7 @@ if TYPE_CHECKING:
 import httpx
 
 from omnigent.debug_logging import runner_primary_session_id
+from omnigent.entities.comment import AGENT_COMMENT_REPLY_WINDOW
 from omnigent.harness_aliases import (
     canonicalize_harness,
     is_native_harness,
@@ -77,6 +78,8 @@ from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.runner.journal_tools import (
     JOURNAL_TOOL_NAMES,
     execute_journal_tool,
+    is_unrouted,
+    server_comment_replies_enabled,
     server_workflows_enabled,
 )
 from omnigent.runner.session_requests import remember_session_host
@@ -104,6 +107,7 @@ from omnigent.tools.builtins.os_env import (
     SysOsShellTool,
     SysOsWriteTool,
 )
+from omnigent.tools.builtins.reply_to_comment import ReplyToCommentTool
 from omnigent.tools.builtins.scheduled_tasks import (
     reminder_name,
     reminder_prompt,
@@ -470,6 +474,7 @@ _COMMENT_TOOLS = frozenset(
     {
         ListCommentsTool.name(),
         UpdateCommentTool.name(),
+        ReplyToCommentTool.name(),
     }
 )
 
@@ -628,6 +633,18 @@ def filter_workflow_tool_schemas(
     return schemas if enabled else _strip_tool_schemas(schemas, _JOURNAL_TOOLS)
 
 
+async def filter_server_tool_schemas(
+    schemas: list[_JsonObject], server_client: httpx.AsyncClient | None
+) -> list[_JsonObject]:
+    """Hide tools the connected server cannot serve: workflows and comment replies."""
+    schemas = filter_workflow_tool_schemas(
+        schemas, enabled=await server_workflows_enabled(server_client)
+    )
+    if await server_comment_replies_enabled(server_client):
+        return schemas
+    return _strip_tool_schemas(schemas, {ReplyToCommentTool.name()})
+
+
 def _strip_tool_schemas(
     schemas: list[_JsonObject], names: set[str] | frozenset[str]
 ) -> list[_JsonObject]:
@@ -714,6 +731,7 @@ def build_native_relay_tool_schemas(spec: AgentSpec | None) -> list[_JsonObject]
         for _cls in (
             ListCommentsTool,
             UpdateCommentTool,
+            ReplyToCommentTool,
             SysSessionListTool,
             SysSessionGetHistoryTool,
             SysSessionGetInfoTool,
@@ -5220,6 +5238,11 @@ async def _execute_timer_cancel(
     return json.dumps(resp.json())
 
 
+_COMMENT_REPLIES_UNSUPPORTED = (
+    "reply_to_comment is unavailable: this Omnigent server does not support comment replies"
+)
+
+
 async def _execute_comment_tool(
     tool_name: str,
     arguments: str,
@@ -5272,7 +5295,59 @@ async def _execute_comment_tool(
         status_filter = _optional_string(args.get("status"))
         if status_filter is not None:
             all_comments = [c for c in all_comments if c.get("status") == status_filter]
+        # Servers without the capability, or with threads switched off, refuse thread reads.
+        threads_available = await server_comment_replies_enabled(server_client)
+        for comment in all_comments:
+            # Older servers also omit reply_count.
+            if not threads_available or not comment.get("reply_count"):
+                comment["replies"] = []
+                continue
+            comment_id = _optional_string(comment.get("id"))
+            if comment_id is None:
+                continue
+            comment["replies"] = []
+            try:
+                response = await server_client.get(
+                    f"{base}/{_route_identifier(comment_id, 'Comment')}/replies",
+                    params={"order": "desc", "limit": AGENT_COMMENT_REPLY_WINDOW},
+                    timeout=30.0,
+                )
+                if response.status_code != 200:
+                    comment["replies_note"] = (
+                        f"Thread unavailable (HTTP {response.status_code}); retry list_comments."
+                    )
+                    continue
+                comment["replies"] = [
+                    {key: reply[key] for key in ("author_kind", "body", "created_at")}
+                    for reply in reversed(response.json()["replies"])
+                ]
+            except Exception as exc:  # noqa: BLE001
+                comment["replies_note"] = f"Thread unavailable: {exc}; retry list_comments."
         return json.dumps({"comments": all_comments})
+
+    if tool_name == ReplyToCommentTool.name():
+        comment_id = _optional_string(args.get("comment_id"))
+        body = _optional_string(args.get("body"))
+        if not comment_id or body is None:
+            return json.dumps({"error": "comment_id and body are required"})
+        if not await server_comment_replies_enabled(server_client):
+            return json.dumps({"error": _COMMENT_REPLIES_UNSUPPORTED})
+        try:
+            response = await server_client.post(
+                f"{base}/{_route_identifier(comment_id, 'Comment')}/replies/agent",
+                json={"body": body},
+                headers={ORCHESTRATION_SOURCE_HEADER: conversation_id},
+                timeout=30.0,
+            )
+            if is_unrouted(response):
+                return json.dumps({"error": _COMMENT_REPLIES_UNSUPPORTED})
+            if response.status_code != 200:
+                return json.dumps(
+                    {"error": f"reply_to_comment returned {response.status_code}: {response.text}"}
+                )
+            return json.dumps({"reply": response.json()})
+        except Exception as exc:  # noqa: BLE001
+            return json.dumps({"error": f"reply_to_comment failed: {exc}"})
 
     # update_comment
     comment_id = _optional_string(args.get("comment_id"))

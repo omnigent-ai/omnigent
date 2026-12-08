@@ -10,11 +10,17 @@ SQLite file and tears it down automatically.
 
 from __future__ import annotations
 
+import asyncio
+import threading
+import uuid
+from collections.abc import Callable
+from typing import Any
+
 import pytest
 from sqlalchemy import event
 
 from omnigent.db.db_models import workspace_scope
-from omnigent.entities.comment import CommentsFingerprint
+from omnigent.entities.comment import Comment, CommentsFingerprint
 from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 
 
@@ -189,7 +195,9 @@ def test_comment_pages_use_session_primary_key(store: SqlAlchemyCommentStore) ->
     assert cursor == comments[3].id
     assert store.list_page(conversation_id, limit=2, after_id=cursor) == (comments[4:], None)
     assert store.list_page(conversation_id, after_id=comments[-1].id) == ([], None)
+    # Summary columns are read on the bounded parent page, without thread scans.
     assert len(queries) == 1
+    assert "comment_replies" not in queries[0][0]
     statement, parameters = queries[0]
     with store._engine.connect() as connection:
         assert len(connection.exec_driver_sql(statement, parameters).all()) == 3
@@ -950,3 +958,454 @@ def test_delete_conversation_batch_bounds_each_transaction(
     assert store.list_for_conversation(other) == [kept]
     with pytest.raises(ValueError):
         store.delete_conversation_batch(conversation, limit=0)
+
+
+def _regressing_clock() -> Callable[[], int]:
+    """A clock that moves backwards on every read, like servers with trailing clocks."""
+    readings = iter(range(1_000_000, 0, -1_000))
+    return lambda: next(readings)
+
+
+def test_reply_pagination_cap_and_fingerprint(
+    store: SqlAlchemyCommentStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Replies preserve a stable cursor, obey the cap and invalidate comments."""
+    from omnigent.db.db_models import SqlCommentReply
+    from omnigent.stores.comment_store import MAX_REPLIES_PER_COMMENT, CommentReplyLimitError
+
+    conversation_id = "1" * 32
+    parent = store.add(conversation_id, "file.py", "Why?", 0, 1)
+    before = store.get_comments_fingerprints([conversation_id])[conversation_id]
+    replies = [
+        store.add_reply(parent.id, conversation_id, f"Reply {index}")
+        for index in range(MAX_REPLIES_PER_COMMENT)
+    ]
+    assert all(reply is not None for reply in replies)
+    summary = store.get(parent.id, conversation_id)
+    assert summary is not None and summary.reply_count == 200
+    assert summary.last_reply is not None
+    assert summary.last_reply.created_at == replies[-1].created_at
+    assert summary.last_reply.author_kind == "user"
+    # Force timestamp ties to exercise the ID tie-break in the actual storage query.
+    with store._session("seed_reply_timestamps") as session:
+        session.query(SqlCommentReply).filter_by(
+            workspace_id=0, conversation_id=conversation_id
+        ).update({"created_at": 7})
+    expected = sorted(
+        (reply for reply in replies if reply is not None), key=lambda reply: reply.id
+    )
+    page, cursor = store.list_replies(parent.id, conversation_id, limit=100)
+    assert [reply.id for reply in page] == [reply.id for reply in expected[:100]]
+    assert cursor == (7, page[-1].id)
+    # A late cursor seeks the thread index on (created_at, id) rather than filtering ties.
+    statements: list[tuple[str, Any]] = []
+
+    def capture(
+        _conn: object, _cursor: object, statement: str, parameters: Any, *_args: object
+    ) -> None:
+        if statement.lstrip().upper().startswith("SELECT") and "comment_replies" in statement:
+            statements.append((statement, parameters))
+
+    for order, comparison in (("asc", ">"), ("desc", "<")):
+        statements.clear()
+        event.listen(store._engine, "before_cursor_execute", capture)
+        try:
+            store.list_replies(
+                parent.id,
+                conversation_id,
+                order=order,
+                limit=5,
+                after_created_at=cursor[0],
+                after_id=cursor[1],
+            )
+        finally:
+            event.remove(store._engine, "before_cursor_execute", capture)
+        (statement, parameters), *_ = statements
+        if store._engine.dialect.name == "sqlite":
+            with store._engine.connect() as connection:
+                plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters)
+                detail = " ".join(str(row[-1]) for row in plan)
+            assert f"(created_at,id){comparison}(?,?)" in detail, detail
+    tail, cursor = store.list_replies(
+        parent.id, conversation_id, limit=100, after_created_at=cursor[0], after_id=cursor[1]
+    )
+    assert [reply.id for reply in tail] == [reply.id for reply in expected[100:]]
+    assert cursor is None
+    descending, cursor = store.list_replies(parent.id, conversation_id, order="desc", limit=100)
+    assert [reply.id for reply in descending] == [reply.id for reply in reversed(expected[100:])]
+    assert cursor is not None
+    tail, cursor = store.list_replies(
+        parent.id,
+        conversation_id,
+        order="desc",
+        limit=100,
+        after_created_at=cursor[0],
+        after_id=cursor[1],
+    )
+    assert [reply.id for reply in tail] == [reply.id for reply in reversed(expected[:100])]
+    assert cursor is None
+    assert [reply.id for reply in store.recent_replies(parent.id, conversation_id)] == [
+        reply.id for reply in expected[-20:]
+    ]
+    with pytest.raises(CommentReplyLimitError):
+        store.add_reply(parent.id, conversation_id, "One too many")
+    after_add = store.get_comments_fingerprints([conversation_id])[conversation_id]
+    assert after_add.count == before.count
+    assert after_add.last_updated_at > before.last_updated_at
+    assert store.delete_reply(parent.id, conversation_id, page[0].id)
+    assert not store.delete_reply(parent.id, conversation_id, page[0].id)
+    after_delete = store.get_comments_fingerprints([conversation_id])[conversation_id]
+    assert after_delete.last_updated_at > after_add.last_updated_at
+    assert store.list_for_conversation(conversation_id)[0].reply_count == 199
+
+    # Mutations on different parents must each move the conversation fingerprint, even
+    # when the clock stands still or runs behind the stored timestamps.
+    for clock in ((lambda: 10), _regressing_clock()):
+        monkeypatch.setattr("omnigent.stores.comment_store.sqlalchemy_store.now_epoch_us", clock)
+        conversation = uuid.uuid4().hex
+        first = store.add(conversation, "a.py", "First", 0, 1)
+        second = store.add(conversation, "b.py", "Second", 0, 1)
+
+        def fingerprint(conversation: str = conversation) -> tuple[int, int]:
+            value = store.get_comments_fingerprints([conversation])[conversation]
+            return value.count, value.last_updated_at
+
+        seen = [fingerprint()]
+        replies = []
+        for parent in (first, second, first, second):
+            replies.append(store.add_reply(parent.id, conversation, "Answer"))
+            seen.append(fingerprint())
+        for parent, reply in zip((first, second, first, second), replies, strict=True):
+            assert reply is not None
+            assert store.delete_reply(parent.id, conversation, reply.id)
+            seen.append(fingerprint())
+        assert len(set(seen)) == len(seen) == 9, seen
+
+
+@pytest.mark.parametrize(
+    ("reply_action", "writer"),
+    [("add", "edit"), ("add", "create"), ("delete", "create")],
+)
+def test_comment_writer_waits_for_a_reply_that_picked_its_timestamp(
+    store: SqlAlchemyCommentStore,
+    db_uri: str,
+    monkeypatch: pytest.MonkeyPatch,
+    reply_action: str,
+    writer: str,
+) -> None:
+    """A writer on another thread cannot commit under a reply that already chose a timestamp.
+
+    Otherwise it lands a higher timestamp first and the reply's later commit
+    leaves the conversation fingerprint unchanged.
+    """
+    if store._engine.dialect.name in ("sqlite", "cloudflare_d1"):
+        pytest.skip("SQLite serializes every writer, so this needs row locking")
+    from omnigent.stores.comment_store import sqlalchemy_store as module
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    conversation = SqlAlchemyConversationStore(db_uri).create_conversation().id
+    replied = store.add(conversation, "a.py", "Question", 0, 1)
+    edited = store.add(conversation, "b.py", "Other", 0, 1)
+    existing = store.add_reply(replied.id, conversation, "Earlier answer")
+    assert existing is not None
+    chosen, release = threading.Event(), threading.Event()
+    real_timestamp = module._advanced_comment_timestamp
+    written: list[Comment] = []
+
+    def pausing_timestamp(*args: Any, **kwargs: Any) -> int:
+        value = real_timestamp(*args, **kwargs)
+        if threading.current_thread().name == "reply":
+            chosen.set()
+            assert release.wait(30)
+        return value
+
+    errors: list[BaseException] = []
+    mutated: list[object] = []
+
+    def mutate_thread() -> None:
+        try:
+            if reply_action == "add":
+                mutated.append(store.add_reply(replied.id, conversation, "Answer"))
+            else:
+                mutated.append(store.delete_reply(replied.id, conversation, existing.id))
+        except BaseException as exc:
+            errors.append(exc)
+
+    def concurrent_write() -> None:
+        try:
+            if writer == "edit":
+                comment = store.update_comment(edited.id, conversation, body="Edited")
+            else:
+                comment = store.add(conversation, "c.py", "New question", 0, 1)
+            assert comment is not None
+            written.append(comment)
+        except BaseException as exc:
+            errors.append(exc)
+
+    monkeypatch.setattr(module, "_advanced_comment_timestamp", pausing_timestamp)
+    reply = threading.Thread(target=mutate_thread, name="reply")
+    other = threading.Thread(target=concurrent_write)
+    reply.start()
+    assert chosen.wait(30)
+    other.start()
+    other.join(1)
+    blocked = other.is_alive()
+    release.set()
+    reply.join(30)
+    other.join(30)
+    assert not reply.is_alive() and not other.is_alive()
+    assert errors == []
+    assert blocked, f"the {writer} committed while the reply held its chosen timestamp"
+    assert len(mutated) == 1 and mutated[0] not in (None, False)
+    after_reply = store.get(replied.id, conversation)
+    assert after_reply is not None and len(written) == 1
+    # Commit order matches timestamp order, so each commit raised MAX(updated_at).
+    assert written[0].updated_at > after_reply.updated_at
+    fingerprint = store.get_comments_fingerprints([conversation])[conversation]
+    assert fingerprint.last_updated_at == written[0].updated_at
+
+
+def test_conversation_delete_waits_for_a_comment_writer_holding_its_lock(
+    store: SqlAlchemyCommentStore, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Deletion locks the conversation before its comments, so it cannot deadlock a writer.
+
+    Locking comments first would hold the parent row the writer needs next while
+    waiting on the conversation row the writer already holds.
+    """
+    if store._engine.dialect.name in ("sqlite", "cloudflare_d1"):
+        pytest.skip("SQLite serializes every writer, so this needs row locking")
+    from omnigent.stores.comment_store import sqlalchemy_store as module
+    from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversation = conversations.create_conversation().id
+    parent = store.add(conversation, "a.py", "Question", 0, 1)
+    locked, release = threading.Event(), threading.Event()
+    real_lock = module._lock_conversation_for_comment_timestamp
+
+    def pausing_lock(session: Any, conversation_id: str) -> None:
+        real_lock(session, conversation_id)
+        if threading.current_thread().name == "writer":
+            locked.set()
+            assert release.wait(30)
+
+    monkeypatch.setattr(module, "_lock_conversation_for_comment_timestamp", pausing_lock)
+    results: dict[str, object] = {}
+    errors: list[BaseException] = []
+
+    def run(name: str, action: Callable[[], object]) -> None:
+        try:
+            results[name] = action()
+        except BaseException as exc:
+            errors.append(exc)
+
+    writer = threading.Thread(
+        target=run,
+        args=("reply", lambda: store.add_reply(parent.id, conversation, "Answer")),
+        name="writer",
+    )
+    deleter = threading.Thread(
+        target=run,
+        args=("delete", lambda: asyncio.run(conversations.delete_conversation(conversation))),
+    )
+    writer.start()
+    assert locked.wait(30)
+    deleter.start()
+    deleter.join(1)
+    waited = deleter.is_alive()
+    release.set()
+    writer.join(30)
+    deleter.join(30)
+    assert not writer.is_alive() and not deleter.is_alive()
+    assert errors == [], errors
+    assert waited and results["reply"] is not None and results["delete"] is True
+    assert store.get(parent.id, conversation) is None
+
+
+@pytest.mark.parametrize("body", ["", " \n", "é" * 6001], ids=["empty", "blank", "oversized"])
+def test_reply_body_bounds(body: str) -> None:
+    from omnigent.stores.comment_store import validate_reply_body
+
+    with pytest.raises(ValueError, match="12,000"):
+        validate_reply_body(body)
+
+
+@pytest.mark.parametrize(
+    ("author_kind", "created_by", "message"),
+    [
+        ("agent", "a@example.test", "Agent replies must not have a user identity"),
+        ("user", "a" * 129, "Reply author exceeds"),
+    ],
+    ids=["agent-with-identity", "overlong-author"],
+)
+def test_reply_author_attribution_is_validated(
+    store: SqlAlchemyCommentStore, author_kind: str, created_by: str, message: str
+) -> None:
+    parent = store.add("5" * 32, "a.py", "Question", 0, 1)
+    with pytest.raises(ValueError, match=message):
+        store.add_reply(
+            parent.id,
+            parent.conversation_id,
+            "Answer",
+            author_kind=author_kind,
+            created_by=created_by,
+        )
+    assert store.get(parent.id, parent.conversation_id).reply_count == 0
+
+
+def test_reply_scoping_and_cleanup(
+    store: SqlAlchemyCommentStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Comment and bounded conversation cleanup leave other tenants intact."""
+    conversation_id = "2" * 32
+    first = store.add(conversation_id, "a.py", "First", 0, 1)
+    second = store.add(conversation_id, "b.py", "Second", 0, 1)
+    # A parent delete removes its thread in bounded pages within one transaction.
+    paged = store.add(conversation_id, "p.py", "Paged", 0, 1)
+    for index in range(5):
+        store.add_reply(paged.id, conversation_id, f"Paged {index}")
+    monkeypatch.setattr(
+        "omnigent.stores.comment_store.sqlalchemy_store.REPLY_CLEANUP_PAGE_SIZE", 2
+    )
+    deleted_per_statement: list[int] = []
+
+    def record_reply_deletes(conn: object, cursor: Any, statement: str, *args: object) -> None:
+        if statement.lstrip().upper().startswith("DELETE FROM COMMENT_REPLIES"):
+            deleted_per_statement.append(cursor.rowcount)
+
+    event.listen(store._engine, "after_cursor_execute", record_reply_deletes)
+    try:
+        assert store.delete(paged.id, conversation_id) is not None
+    finally:
+        event.remove(store._engine, "after_cursor_execute", record_reply_deletes)
+    assert deleted_per_statement == [2, 2, 1]
+    assert store.list_replies(paged.id, conversation_id) == ([], None)
+    reply = store.add_reply(first.id, conversation_id, "Answer", author_kind="agent")
+    assert reply is not None and reply.author_kind == "agent" and reply.created_by is None
+    assert store.get_reply(first.id, "3" * 32, reply.id) is None
+    assert store.add_reply(first.id, "3" * 32, "Wrong session") is None
+    assert not store.delete_reply(second.id, conversation_id, reply.id)
+    with workspace_scope(7):
+        assert store.get_reply(first.id, conversation_id, reply.id) is None
+        tenant_parent = store.add(conversation_id, "c.py", "Tenant", 0, 1)
+        tenant_reply = store.add_reply(tenant_parent.id, conversation_id, "Keep")
+    store.delete(first.id, conversation_id)
+    assert store.list_replies(first.id, conversation_id) == ([], None)
+    # More than a cleanup page exercises continuation without a separate fixture.
+    for index in range(105):
+        store.add_reply(second.id, conversation_id, f"Answer {index}")
+    store.remove_conversation(conversation_id)
+    assert store.list_replies(second.id, conversation_id) == ([], None)
+    with workspace_scope(7):
+        assert tenant_reply is not None
+        assert store.get_reply(tenant_parent.id, conversation_id, tenant_reply.id) == tenant_reply
+
+
+def test_reply_body_limits_include_cipher_envelope(monkeypatch: pytest.MonkeyPatch) -> None:
+    from omnigent.stores.comment_store import validate_reply_body
+
+    class ExpandingCipher:
+        def encrypt(self, plaintext: bytes) -> tuple[dict[str, str], bytes]:
+            return {"algorithm": "example"}, plaintext + b"x" * 16_383
+
+    validate_reply_body("a" * 12_000)
+    from omnigent.db import envelope
+
+    monkeypatch.setitem(envelope._ciphers, envelope.DEFAULT_ENVELOPE_DOMAIN, ExpandingCipher())
+    with pytest.raises(ValueError, match=r"12,000.*encrypted storage limit"):
+        validate_reply_body("A short message")
+
+
+def test_reply_summary_tracks_latest_delete_and_edits(store: SqlAlchemyCommentStore) -> None:
+    """All comment return paths carry the current metadata without decoding replies."""
+    conversation_id = "4" * 32
+    parent = store.add(conversation_id, "a.py", "Question", 0, 1)
+    first = store.add_reply(parent.id, conversation_id, "First", created_by="a@example.test")
+    latest = store.add_reply(parent.id, conversation_id, "Latest", author_kind="agent")
+    assert first is not None and latest is not None
+    updated = store.update_comment(parent.id, conversation_id, status="addressed")
+    assert updated is not None and updated.reply_count == 2
+    assert updated.last_reply is not None and updated.last_reply.author_kind == "agent"
+    assert store.delete_reply(parent.id, conversation_id, latest.id)
+    remaining = store.get(parent.id, conversation_id)
+    assert remaining is not None and remaining.reply_count == 1
+    assert remaining.last_reply is not None
+    assert remaining.last_reply.author_kind == "user"
+    assert remaining.last_reply.created_at == first.created_at
+    assert store.delete_reply(parent.id, conversation_id, first.id)
+    empty = store.list_for_conversation(conversation_id)[0]
+    assert empty.reply_count == 0 and empty.last_reply is None
+
+
+def test_edit_clock_read_after_interleaved_reply(
+    store: SqlAlchemyCommentStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A delayed edit cannot restore the fingerprint from before a reply cycle."""
+    import omnigent.stores.comment_store.sqlalchemy_store as module
+
+    conversation_id = "5" * 32
+    parent = store.add(conversation_id, "a.py", "Question", 0, 1)
+    original = module.run_write_transaction
+    clock_reads = []
+    monkeypatch.setattr(module, "now_epoch_us", lambda: clock_reads.append(True) or 1)
+
+    def interleave(session_maker, operation, write):
+        if operation == "update_comment":
+            assert clock_reads == [], "Edit read the clock before acquiring the write transaction"
+            reply = store.add_reply(parent.id, conversation_id, "Temporary")
+            assert reply is not None
+            store.delete_reply(parent.id, conversation_id, reply.id)
+        return original(session_maker, operation, write)
+
+    monkeypatch.setattr(module, "run_write_transaction", interleave)
+    updated = store.update_comment(parent.id, conversation_id, body="Edited")
+    assert updated is not None
+    assert updated.updated_at == parent.updated_at + 3
+    assert (
+        store.get_comments_fingerprints([conversation_id])[conversation_id].last_updated_at
+        == updated.updated_at
+    )
+
+
+def test_conversation_cleanup_closes_reply_writers_first(
+    store: SqlAlchemyCommentStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A reply attempted as cleanup starts cannot survive the drain."""
+    import omnigent.stores.comment_store.sqlalchemy_store as module
+
+    conversation_id = "6" * 32
+    parent = store.add(conversation_id, "a.py", "Question", 0, 1)
+    store.add_reply(parent.id, conversation_id, "Existing")
+    drain = module.delete_conversation_replies
+
+    def interleave(session_maker, conversation):
+        assert store.add_reply(parent.id, conversation, "Too late") is None
+        drain(session_maker, conversation)
+
+    monkeypatch.setattr(module, "delete_conversation_replies", interleave)
+    store.remove_conversation(conversation_id)
+    assert store.list_replies(parent.id, conversation_id) == ([], None)
+
+
+def test_reply_cleanup_stops_when_delete_makes_no_progress(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A concurrent drain can remove selected rows before this batch deletes them."""
+    from unittest.mock import Mock
+
+    import omnigent.stores.comment_store.sqlalchemy_store as module
+
+    session = Mock()
+    selected = Mock()
+    selected.all.return_value = [("1" * 32, "2" * 32)] * module.MAX_COMMENT_PAGE_SIZE
+    session.execute.side_effect = [selected, Mock(rowcount=0)]
+    transactions = []
+
+    def run_batch(session_maker, operation, write):
+        transactions.append(operation)
+        return write(session)
+
+    monkeypatch.setattr(module, "run_write_transaction", run_batch)
+    module.delete_conversation_replies(Mock(), "3" * 32)
+    assert transactions == ["remove_reply_batch"]
