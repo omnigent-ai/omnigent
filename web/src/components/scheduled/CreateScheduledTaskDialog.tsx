@@ -311,7 +311,6 @@ export function CreateScheduledTaskDialog({
   const triggerPollMinutes = info !== "loading" ? (info.automation_trigger_poll_minutes ?? 10) : 10;
   const triggerHeadersSupported =
     info !== "loading" && info.scheduled_task_trigger_headers === true;
-  const factoryAvailable = info !== "loading" && info.factory_available === true;
   // Gates the "new sandbox each run" option: only servers that can actually
   // serve a managed launch advertise it (same flag New Chat's sandbox option
   // gates on). "loading" → treat as disabled until /v1/info resolves.
@@ -1776,11 +1775,7 @@ export function CreateScheduledTaskDialog({
           ? saved.savedFields!
           : (editSourceDrafts.current[next] ?? { ...emptyTriggerFields(next), instructions })),
       };
-      if (trigger === null && factoryAvailable) {
-        // A headerless Factory intake cannot prove consent to post to a different source.
-        nextFields.linkBack = Boolean(nextFields.linkBackTouched && nextFields.linkBack);
-        nextFields.linkBackTouched = true;
-      } else if (trigger !== null && triggerFields.linkBackTouched) {
+      if (trigger !== null && triggerFields.linkBackTouched) {
         const defaults = emptyTriggerFields(next);
         const canKeepChoice = !triggerFields.linkBack || defaults.linkBack;
         nextFields.linkBack = canKeepChoice ? triggerFields.linkBack : defaults.linkBack;

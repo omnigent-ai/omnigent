@@ -641,17 +641,19 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
   await waitFor(() =>
     expect(screen.queryByRole("heading", { name: "Connections", hidden: true })).toBeNull(),
   );
-  // Saved refusals must survive the real edit/save path, including servers without headers.
+  // Saved explicit refusals must survive the real edit/save path.
   const task = (await listScheduledTasks()).find((row) => row.id === "never")!;
   view.unmount();
   async function editAndSave({
     headers,
+    savedHeader = headers,
     editingTask = task,
     factory = true,
     next = "linear",
     linkBack = false,
   }: {
     headers: boolean;
+    savedHeader?: boolean;
     editingTask?: typeof task;
     factory?: boolean;
     next?: TriggerSource;
@@ -664,7 +666,7 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
           onOpenChange={() => undefined}
           editingTask={{
             ...editingTask,
-            prompt: headers ? editingTask.prompt : stripTriggerHeader(editingTask.prompt),
+            prompt: savedHeader ? editingTask.prompt : stripTriggerHeader(editingTask.prompt),
           }}
         />
       </SidebarDataProvider>,
@@ -702,8 +704,7 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
     editor.unmount();
   }
   await editAndSave({ headers: true });
-  await editAndSave({ headers: false });
-  // Untouched Calendar defaults must not become a refusal on ordinary edits with Factory off.
+  // Ordinary older tasks keep destination defaults regardless of Factory availability.
   const calendar = {
     ...task,
     prompt: encodeTriggerPrompt(
@@ -738,11 +739,12 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
     linkBack: true,
   });
   await editAndSave({
-    headers: false,
+    headers: true,
+    savedHeader: false,
     editingTask: calendar,
     factory: true,
     next: "jira",
-    linkBack: false,
+    linkBack: true,
   });
 });
 
