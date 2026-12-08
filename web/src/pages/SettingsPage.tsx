@@ -1167,7 +1167,7 @@ function FoldAssistantNarrationControl() {
   );
 }
 
-/** On by default: Otto's welcome, Done marks, friendly empty lanes and milestone notes. */
+/** On by default: Otto's welcome, friendly empty lanes and milestone notes. */
 function PlayfulTouchesControl() {
   const enabled = usePlayfulTouches();
   return (

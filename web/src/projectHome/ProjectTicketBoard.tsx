@@ -38,7 +38,7 @@ import { useNow } from "@/hooks/useNow";
 import { Link, useSearchParams } from "@/lib/routing";
 import { absoluteTime, relativeTime } from "@/lib/relativeTime";
 import { getCurrentUserId } from "@/lib/identity";
-import { isCancelledStage, type ProjectTicket, type TicketStage } from "@/lib/projectTicketsApi";
+import type { ProjectTicket, TicketStage } from "@/lib/projectTicketsApi";
 import { PersonAvatar, personLabel, personTitle, RequesterName } from "./TicketActor";
 import {
   boardLanes,
@@ -62,7 +62,7 @@ import { TicketShipBlocker } from "./TicketShipBlocker";
 import { TicketNumberLabel } from "./TicketNumber";
 import { TicketStageBadge } from "./TicketStageAppearance";
 import { TicketAgentIcons, TicketAgentIconsSpace } from "./TicketAgentIcons";
-import { OttoDoneMark, TidePoolScene } from "@/components/TidePool";
+import { TidePoolScene } from "@/components/TidePool";
 import { usePlayfulTouches } from "@/lib/playfulTouchesPreferences";
 import { TicketBoardRequesterFilter, useBoardRequesterFilter } from "./TicketBoardRequesterFilter";
 import { type BoardCardFilter, matchesCardFilter, NEEDS_INPUT_PARAM } from "./boardCardFilter";
@@ -915,7 +915,6 @@ function LaneCell({
           related={relatedIds.has(ticket.id)}
           onHover={onHover}
           onFocus={onFocus}
-          delivered={stage.is_complete && !isCancelledStage(stage)}
         />
       ))}
     </div>
@@ -1185,7 +1184,6 @@ function TicketColumn({
             related={relatedIds.has(ticket.id)}
             onHover={onHover}
             onFocus={onFocus}
-            delivered={stage.is_complete && !isCancelledStage(stage)}
           />
         ))}
         {!selectionPending &&
@@ -1229,7 +1227,6 @@ function TicketCard({
   related,
   onHover,
   onFocus,
-  delivered = false,
 }: {
   ticket: ProjectTicket;
   selected: boolean;
@@ -1238,8 +1235,6 @@ function TicketCard({
   related: boolean;
   onHover: (id: string | null) => void;
   onFocus: (id: string | null) => void;
-  /** In an end stage that counts as done, not a cancelled one. */
-  delivered?: boolean;
 }) {
   const [search] = useSearchParams();
   const now = useNow().getTime();
@@ -1273,7 +1268,7 @@ function TicketCard({
           selected && "border-primary ring-1 ring-primary/20",
         )}
       >
-        <TicketCardContent ticket={ticket} delivered={delivered} />
+        <TicketCardContent ticket={ticket} />
       </Link>
       {/* Over the card, outside the link, so each mark stays its own control. */}
       <TicketCardCorner ticket={ticket} nowMs={now} />
@@ -1308,16 +1303,8 @@ function TicketCardCorner({ ticket, nowMs }: { ticket: ProjectTicket; nowMs: num
   );
 }
 
-function TicketCardContent({
-  ticket,
-  delivered = false,
-}: {
-  ticket: ProjectTicket;
-  delivered?: boolean;
-}) {
+function TicketCardContent({ ticket }: { ticket: ProjectTicket }) {
   const now = useNow();
-  const playful = usePlayfulTouches();
-  const showDone = playful && delivered && isRecentlyFinishedForViewer(ticket, now.getTime());
   const isNew = useContext(NewTicketContext)(ticket);
   // The mark after the number says what the ticket needs; a planned wait keeps its label.
   const cardLabels = ticket.labels.filter((label) => label.key !== "needs-human");
@@ -1365,7 +1352,6 @@ function TicketCardContent({
           <TicketRequester ticket={ticket} />
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          {showDone && <OttoDoneMark />}
           {/* Room for the agent orbs drawn over this corner, left of the comment count. */}
           <TicketAgentIconsSpace ticket={ticket} />
           <TicketCommentCount ticket={ticket} />
@@ -1511,16 +1497,6 @@ function TicketRequester({ ticket }: { ticket: ProjectTicket }) {
       </span>
     </InstantTooltip>
   );
-}
-
-/** How long a finished ticket you asked for keeps Otto's Done mark. */
-export const DONE_MARK_MS = 24 * 60 * 60 * 1000;
-
-/** A ticket the viewer asked for that reached the completed stage within the last day. */
-export function isRecentlyFinishedForViewer(ticket: ProjectTicket, nowMs: number): boolean {
-  const viewer = getCurrentUserId();
-  if (!viewer || ticket.requested_by !== viewer) return false;
-  return nowMs - ticket.updated_at * 1000 < DONE_MARK_MS;
 }
 
 /** A neutral line for an empty lane; it says where the lane sits, never that work is late. */

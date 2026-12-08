@@ -1,13 +1,7 @@
-import { describe, expect, it, vi } from "vitest";
-import type * as identity from "@/lib/identity";
-import type { ProjectTicket, TicketStage } from "@/lib/projectTicketsApi";
+import { describe, expect, it } from "vitest";
+import type { TicketStage } from "@/lib/projectTicketsApi";
 import { finishedTotal, milestoneStages, milestoneToShow } from "./ProjectMilestoneNote";
-import { DONE_MARK_MS, emptyLaneLine, isRecentlyFinishedForViewer } from "./ProjectTicketBoard";
-
-vi.mock("@/lib/identity", async (importOriginal) => ({
-  ...(await importOriginal<typeof identity>()),
-  getCurrentUserId: () => "kasey@example.com",
-}));
+import { emptyLaneLine } from "./ProjectTicketBoard";
 
 const stage = (overrides: Partial<TicketStage>) =>
   ({ id: "review", name: "Review", is_complete: false, ...overrides }) as TicketStage;
@@ -69,20 +63,6 @@ describe("emptyLaneLine", () => {
     expect(emptyLaneLine(stage({ id: "open", name: "Open" }), true)).toBe("Nothing new right now.");
     expect(emptyLaneLine(stage({ id: "done", name: "Done", is_complete: true }), false)).toBe(
       "Nothing finished yet.",
-    );
-  });
-});
-
-describe("isRecentlyFinishedForViewer", () => {
-  const now = 1_800_000_000_000;
-  const ticket = (requested_by: string, ageMs: number) =>
-    ({ requested_by, updated_at: (now - ageMs) / 1000 }) as ProjectTicket;
-
-  it("marks only the viewer's own tickets, for a day", () => {
-    expect(isRecentlyFinishedForViewer(ticket("kasey@example.com", 60_000), now)).toBe(true);
-    expect(isRecentlyFinishedForViewer(ticket("alex@example.com", 60_000), now)).toBe(false);
-    expect(isRecentlyFinishedForViewer(ticket("kasey@example.com", DONE_MARK_MS + 1), now)).toBe(
-      false,
     );
   });
 });

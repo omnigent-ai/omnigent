@@ -53,17 +53,3 @@ export function TidePoolScene({
     </svg>
   );
 }
-
-/** A small "Done" mark for a finished ticket: Otto beside the word, with one gentle wiggle. */
-export function OttoDoneMark() {
-  return (
-    <span
-      className="inline-flex shrink-0 items-center gap-1 rounded-full bg-gradient-to-r from-pink-100 to-orange-50 py-0.5 pr-2 pl-0.5 text-xs font-semibold text-pink-700 dark:from-pink-500/20 dark:to-orange-400/10 dark:text-pink-300"
-      title="A ticket you asked for is done"
-      data-testid="otto-done-mark"
-    >
-      <OttoIcon className="otto-wiggle size-5" />
-      Done
-    </span>
-  );
-}
