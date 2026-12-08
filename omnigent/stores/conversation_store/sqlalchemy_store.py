@@ -198,6 +198,12 @@ _logger = logging.getLogger(__name__)
 _DELETE_METADATA_BATCH_SIZE = 100
 _DELETE_LABEL_BATCH_SIZE = 100
 _FAMILY_READ_BATCH_SIZE = 10
+# Runners show agents only the first 200 characters of an error body; this fits.
+FAMILY_FULL_MESSAGE = (
+    f"Session family full: {MAX_SESSION_FAMILY_MEMBERS} sessions. "
+    "Archive finished sessions to free room; the oldest archived workers leave the family "
+    "automatically."
+)
 _RECOVERY_LABEL_KEYS = tuple(
     RECOVERY_LABEL_PREFIX + field.name for field in fields(SessionRecovery)
 )
@@ -753,6 +759,56 @@ def _fetch_labels(
             statement = statement.where(SqlConversationLabel.key.in_(keys))
         rows = session.execute(statement).tuples().all()
     return {key: value for key, value in rows if not key.startswith(RECOVERY_LABEL_PREFIX)}
+
+
+def _oldest_archived(labels_session: Session, member_ids: list[str], count: int) -> list[str]:
+    """Return the members archived longest ago, breaking timestamp ties by ID."""
+    if not member_ids:
+        return []
+    rows = (
+        labels_session.execute(
+            select(SqlConversation.id, SqlConversation.updated_at)
+            .where(
+                SqlConversation.workspace_id == current_workspace_id(),
+                SqlConversation.id.in_(member_ids),
+                SqlConversation.archived.is_(True),
+            )
+            .with_for_update()
+        )
+        .tuples()
+        .all()
+    )
+    archived_at = dict(
+        labels_session.execute(
+            select(SqlConversationLabel.conversation_id, SqlConversationLabel.value).where(
+                SqlConversationLabel.workspace_id == current_workspace_id(),
+                SqlConversationLabel.conversation_id.in_([row[0] for row in rows]),
+                SqlConversationLabel.key == ARCHIVED_AT_LABEL_KEY,
+            )
+        )
+        .tuples()
+        .all()
+    )
+
+    def archived_since(row: tuple[str, int]) -> tuple[int, str]:
+        stamp = archived_at.get(row[0], "")
+        return (int(stamp) if stamp.isdigit() else row[1] or 0, row[0])
+
+    return [row[0] for row in sorted(rows, key=archived_since)[:count]]
+
+
+def _leave_family(session: Session, family_id: str, member_ids: list[str]) -> None:
+    """Detach archived members from a full family."""
+    session.execute(
+        update(SqlConversationMetadata)
+        .where(
+            SqlConversationMetadata.workspace_id == current_workspace_id(),
+            SqlConversationMetadata.id.in_(member_ids),
+            SqlConversationMetadata.family_id == family_id,
+        )
+        .values(family_id=None)
+        .execution_options(synchronize_session=False)
+    )
 
 
 def _fetch_labels_bulk(
@@ -2057,7 +2113,7 @@ class SqlAlchemyConversationStore(ConversationStore):
         return run_write_transaction(self._session_immediate, "set_session_todos", write)
 
     def _lock_session_family(self, session: Session, family_id: str) -> SqlPreference:
-        """Keep the family lock after its original session is deleted."""
+        """Keep the family lock after the member naming it is deleted."""
         # ponytail: one retained lock per family; reclaim only with
         # coordinated deletion and admission across split databases.
         from sqlalchemy.dialects.mysql import insert as mysql_insert
@@ -2170,10 +2226,21 @@ class SqlAlchemyConversationStore(ConversationStore):
         pin_key = pinned_label_key(user_id)
         family_pin_key = family_pinned_label_key(user_id)
 
+        def clear_departing_pins(labels_session: Session, leaving_ids: list[str]) -> None:
+            if leaving_ids:
+                labels_session.execute(
+                    delete(SqlConversationLabel).where(
+                        SqlConversationLabel.workspace_id == current_workspace_id(),
+                        SqlConversationLabel.conversation_id.in_(leaving_ids),
+                        SqlConversationLabel.key == family_pin_key,
+                    )
+                )
+
         def copy_labels(
             labels_session: Session,
             member_ids: list[str],
             *,
+            leaving_ids: list[str],
             label_source_id: str,
             promote_pin: bool,
             project_id: str | None,
@@ -2186,6 +2253,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                         SqlConversationLabel.key == family_pin_key,
                     )
                 )
+            clear_departing_pins(labels_session, leaving_ids)
             source_labels = _fetch_labels(
                 labels_session, label_source_id, keys=(PROJECT_LABEL_KEY, pin_key, family_pin_key)
             )
@@ -2216,6 +2284,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     _upsert_prepared_labels(labels_session, member_id, updates, now_epoch())
 
         def write(session: Session) -> None:
+            leaving: list[str] = []
             lock_ids = {family_id}
             if move_existing:
                 lock_ids.update(
@@ -2269,15 +2338,32 @@ class SqlAlchemyConversationStore(ConversationStore):
                         "This session ID is still used by another family",
                         code=ErrorCode.CONFLICT,
                     )
-                if len(set(members) | {source_id, session_id}) > MAX_SESSION_FAMILY_MEMBERS:
-                    raise OmnigentError(
-                        f"A family supports up to {MAX_SESSION_FAMILY_MEMBERS} sessions",
-                        code=ErrorCode.INVALID_INPUT,
+                overflow = len(set(members) | {source_id, session_id}) - MAX_SESSION_FAMILY_MEMBERS
+                if overflow > 0:
+                    # Keep the member naming the family: it is the representative's first choice.
+                    # The live source must also stay available for this admission.
+                    leaving = _oldest_archived(
+                        labels_session,
+                        [member for member in members if member not in (family_id, source_id)],
+                        overflow,
+                    )
+                    if len(leaving) < overflow:
+                        raise OmnigentError(FAMILY_FULL_MESSAGE, code=ErrorCode.INVALID_INPUT)
+                    if self._conv_engine is not self._engine:
+                        # The pin commit precedes detachment; a retry can safely clear it again.
+                        clear_departing_pins(labels_session, leaving)
+                    _leave_family(session, family_id, leaving)
+                    _logger.info(
+                        "Session family %s: %d archived member(s) left it to admit %s",
+                        family_id,
+                        len(leaving),
+                        session_id,
                     )
                 if self._conv_engine is self._engine:
                     copy_labels(
                         labels_session,
                         [source_id, session_id],
+                        leaving_ids=leaving,
                         label_source_id=source_id,
                         promote_pin=source_meta.family_id is None,
                         project_id=source_meta.project_id,
@@ -2290,7 +2376,7 @@ class SqlAlchemyConversationStore(ConversationStore):
 
         run_write_transaction(self._session_immediate, "create_sibling_membership", write)
         if self._conv_engine is not self._engine:
-            # Commit membership before moving pins in a separate database.
+            # Copy the admitted member's labels after membership commits in the other database.
             def finish_labels(session: Session) -> None:
                 family_lock = self._lock_session_family(session, family_id)
                 source_meta = session.get(
@@ -2306,6 +2392,7 @@ class SqlAlchemyConversationStore(ConversationStore):
                     copy_labels(
                         labels_session,
                         members if initialize_labels else [session_id],
+                        leaving_ids=[],
                         label_source_id=family_id
                         if initialize_labels and family_id in members
                         else source_id,
