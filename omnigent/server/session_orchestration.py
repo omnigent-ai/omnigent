@@ -13,7 +13,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, RESERVED_USER_LOCAL
-from omnigent.server.feature_flags import Feature, two_plane_enabled
+from omnigent.server.feature_flags import Feature, factory_enabled, two_plane_enabled
 from omnigent.server.permissions import project_shares_input
 from omnigent.server.schemas import SessionStartupInput
 from omnigent.server.sharing_settings import peer_session_messaging_enabled
@@ -305,7 +305,7 @@ def peer_message_context(
         source,
         target_id,
         input_available=input_available,
-        forwarding_enabled=two_plane_enabled(state.feature_flags),
+        forwarding_enabled=factory_enabled(state.feature_flags),
     )
 
 

@@ -6,11 +6,10 @@ import re
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
+from omnigent.db.account_authority import current_account_user
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.instructions import fenced_data
-from omnigent.factory.slack_trigger import factory_target
 from omnigent.server.feature_flags import deployment_gate_enabled
-from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
@@ -35,18 +34,15 @@ def forwarding_destination(
     input_available: bool = True,
     forwarding_enabled: bool = True,
 ) -> ForwardingDestination | None:
-    """Run the beta hook only when the server has a Factory runtime."""
+    """Run the beta hook only while Factory is on for the verified source owner."""
     if (
         not forwarding_enabled
         or factory is None
-        or not deployment_gate_enabled(factory.may_be_enabled, "factory")
+        or not deployment_gate_enabled(
+            lambda: factory.enabled_for(current_account_user()), "factory"
+        )
     ):
         if source.labels.get(MANAGER_TARGET_LABEL):
-            raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
-        # Legacy managers acquire their target label only after the first validated forward.
-        task_id = source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
-        task = tasks.get(task_id) if task_id and tasks is not None else None
-        if task is not None and factory_target(task.prompt) is not None:
             raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
         return None
     from omnigent.factory.beta.slack_forwarding import forwarding_destination as destination

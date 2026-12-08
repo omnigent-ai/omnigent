@@ -12,6 +12,7 @@ import traceback
 import uuid
 from collections.abc import Awaitable, Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock
@@ -198,24 +199,42 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
                 "runner_last_seen" in sql or "hosts" in sql for sql in single_server_statements
             )
             elsewhere.state.host_sharded = True
-            # Each closed gate retains only the old stable-id read, with no remote wake.
+            # A closed plane gate does no work; Factory alone cannot open the remote path.
             for enabled in (
                 frozenset(),
                 frozenset({Feature.FACTORY}),
                 frozenset({Feature.TWO_PLANE}),
             ):
                 elsewhere.state.feature_flags = FeatureFlags(enabled)
-                with recorded_statements(db_uri) as off_statements:
-                    assert (
-                        await deliver_turn(
-                            elsewhere, inputs, session, "Remote", user_id=None, stable_id="9" * 32
-                        )
-                        is None
+                candidates = (
+                    (session,)
+                    if Feature.TWO_PLANE in enabled
+                    else (
+                        session,
+                        replace(session, archived=True),
+                        replace(session, agent_id=None),
                     )
-                queries = [
-                    sql for sql in off_statements if sql.lstrip().upper().startswith("SELECT")
-                ]
-                assert len(queries) == 1 and "conversation_items" in queries[0]
+                )
+                for candidate in candidates:
+                    with recorded_statements(db_uri) as off_statements:
+                        assert (
+                            await deliver_turn(
+                                elsewhere,
+                                inputs,
+                                candidate,
+                                "Remote",
+                                user_id=None,
+                                stable_id="9" * 32,
+                            )
+                            is None
+                        )
+                    queries = [
+                        sql for sql in off_statements if sql.lstrip().upper().startswith("SELECT")
+                    ]
+                    assert len(queries) == int(Feature.TWO_PLANE in enabled)
+                    assert all("conversation_items" in sql for sql in queries)
+                    if Feature.TWO_PLANE not in enabled:
+                        assert off_statements == []
                 assert not inputs._drains
                 assert conversations.get_item(session.id, "9" * 32) is None
             elsewhere.state.feature_flags = FeatureFlags(

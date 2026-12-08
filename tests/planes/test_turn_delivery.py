@@ -969,9 +969,7 @@ async def test_two_plane_off_boundaries_keep_the_legacy_budget(
     try:
         with recorded_statements(db_uri) as statements:
             if path == "delivery":
-                assert (
-                    await InProcessTurnDelivery(app, inputs).deliver(source.id, request) is False
-                )
+                assert await InProcessTurnDelivery(app, inputs).deliver(source.id, request) is None
             elif path == "peer":
                 assert peer_message_context(app.state, source, "d" * 32) is None
             else:

@@ -1062,13 +1062,14 @@ async def test_a_slack_answer_becomes_a_capped_lead_comment(
         await runner.aclose()
 
 
-@pytest.mark.parametrize("gate", ["factory", "two_plane"])
+@pytest.mark.parametrize("two_plane", [False, True])
 @pytest.mark.parametrize("source_kind", ["marked", "legacy", "ordinary", "missing-task"])
-async def test_closed_forwarding_gates_keep_legacy_manager_restrictions(
-    manager: Any, gate: str, source_kind: str
+async def test_forwarding_uses_only_the_live_owner_factory_gate(
+    manager: Any, two_plane: bool, source_kind: str
 ) -> None:
-    # Unmarked managers and ordinary scheduled sessions need the same bounded task read.
-    from omnigent.errors import ErrorCode, OmnigentError
+    # Owner-off messaging must add no read, while plane rollback preserves owner-on forwarding.
+    from omnigent.db.account_authority import account_authority_scope, current_account_user
+    from omnigent.server.feature_flags import Feature, FeatureFlags
     from omnigent.server.session_orchestration import peer_message_context
 
     env = manager
@@ -1080,18 +1081,83 @@ async def test_closed_forwarding_gates_keep_legacy_manager_restrictions(
             env.tasks.update(env.task_id, prompt="Ordinary scheduled work")
         elif source_kind == "missing-task":
             env.conversations.set_labels(env.source, {ORIGIN_LABEL: uuid.uuid4().hex})
-    source = env.conversations.get_conversation(env.source)
+    enabled = [False]
+
+    class OwnerFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            if feature is Feature.FACTORY:
+                return enabled[0] and current_account_user() == ALICE
+            return super().enabled(feature)
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            if feature is Feature.FACTORY:
+                return enabled[0] and user_id == ALICE
+            return super().enabled_for(feature, user_id)
+
+        def may_be_enabled(self, feature: Feature) -> bool:
+            return feature is Feature.FACTORY or super().may_be_enabled(feature)
+
+    flags = resolve_feature_flags({"OMNIGENT_FEATURES": "two_plane" if two_plane else ""})
+    env.app.state.feature_flags = OwnerFlags(flags.enabled_features, flags.intents)
+    for owner, factory_on in ((ALICE, False), (ALICE, True), (ALICE, False), (BOB, True)):
+        enabled[0] = factory_on
+        source = env.conversations.get_conversation(env.source)
+        available = factory_on and owner == ALICE
+        with (
+            account_authority_scope(owner, None),
+            recorded_statements(
+                engines=[get_or_create_engine(env.db_uri), env.beta._engine]
+            ) as sql,
+        ):
+            if not available and source.labels.get(TARGET_LABEL):
+                with pytest.raises(OmnigentError) as error:
+                    peer_message_context(env.app.state, source, env.router)
+                assert error.value.code == ErrorCode.FORBIDDEN
+            else:
+                context = peer_message_context(env.app.state, source, env.router)
+                if available and source_kind in {"marked", "legacy"}:
+                    assert context and "channel member, not the project owner" in context
+                else:
+                    assert context is None
+            if not available:
+                if source.labels.get(TARGET_LABEL):
+                    with pytest.raises(OmnigentError):
+                        session_messaging.forwarding_context(
+                            env.factory, env.tasks, source, env.router
+                        )
+                else:
+                    assert (
+                        session_messaging.forwarding_context(
+                            env.factory, env.tasks, source, env.router
+                        )
+                        is None
+                    )
+        if not available:
+            assert sql == []
+        elif source_kind in {"ordinary", "missing-task"}:
+            assert not _beta_reads(sql)
+
+
+@pytest.mark.parametrize("target", ["peer", "lead", "orchestrator"])
+async def test_off_peer_requests_and_alias_refusals_do_not_read_tasks(
+    manager: Any, target: str
+) -> None:
+    # Count the whole HTTP request so repeated forwarding checks cannot hide task reads.
+    env = manager
+    env.conversations.delete_label(env.source, TARGET_LABEL)
     env.app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "two_plane,-factory" if gate == "factory" else "factory"}
+        {"OMNIGENT_FEATURES": "-factory" if target == "peer" else "factory"}
     )
+    destination = env.source if target == "peer" else target
     with recorded_statements(engines=[get_or_create_engine(env.db_uri), env.beta._engine]) as sql:
-        if source_kind in {"marked", "legacy"}:
-            with pytest.raises(OmnigentError) as error:
-                peer_message_context(env.app.state, source, env.router)
-            assert error.value.code == ErrorCode.FORBIDDEN
-        else:
-            assert peer_message_context(env.app.state, source, env.router) is None
-    queries = [statement for statement in sql if statement.lstrip().upper().startswith("SELECT")]
-    assert len(queries) == int(source_kind != "marked")
-    assert all("scheduled_tasks" in statement for statement in queries)
+        response = await env.client.post(
+            f"/v1/sessions/{destination}/events",
+            headers=env.headers,
+            json={"type": "session_message", "data": {"message": "Closed-gate request"}},
+        )
+    assert response.status_code == 400, response.text
+    assert (
+        "Choose another session" if target == "peer" else "Provide a valid session_id"
+    ) in response.text
+    assert not any("scheduled_tasks" in statement for statement in sql)
     assert not _beta_reads(sql)

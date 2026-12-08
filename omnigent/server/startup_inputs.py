@@ -303,18 +303,15 @@ async def deliver_turn_result(
     """
     local = inputs.drains_here(app, conv)
     if not local:
+        flags = getattr(app.state, "feature_flags", None)
+        if flags is None or not two_plane_enabled(flags):
+            return None
         if conv.archived or conv.agent_id is None:
             return False
         saved = await asyncio.to_thread(inputs.conversations.get_item, conv.id, stable_id)
         if saved is not None and saved.response_id != PENDING_INPUT_RESPONSE_ID:
             return "delivering"
-        flags = getattr(app.state, "feature_flags", None)
-        if not (
-            getattr(app.state, "host_sharded", False)
-            and flags is not None
-            and two_plane_enabled(flags)
-            and factory_may_be_enabled(flags)
-        ):
+        if not (getattr(app.state, "host_sharded", False) and factory_may_be_enabled(flags)):
             return None
         host_store = getattr(app.state, "host_store", None)
         remote = False
