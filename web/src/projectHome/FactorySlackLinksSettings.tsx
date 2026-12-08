@@ -176,7 +176,7 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
         <p className="text-muted-foreground text-sm">
           Link channels that should belong to this project. A channel can belong to only one
           project. Linking sets up a private Slack watcher; unlinking stops it. Changes save
-          immediately, independently of the project form.
+          immediately.
         </p>
       </div>
 
