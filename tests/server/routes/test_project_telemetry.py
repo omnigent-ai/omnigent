@@ -15,7 +15,6 @@ from omnigent.db.db_models import SqlConversationItem
 from omnigent.db.enum_codecs import ITEM_TYPE
 from omnigent.db.utils import now_epoch
 from omnigent.entities.project import PROJECT_IDENTITY_LABEL_KEY
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.project_status import status_period
 from omnigent.server.project_telemetry import (
     PersonMessage,
@@ -27,6 +26,7 @@ from omnigent.server.project_telemetry import (
     visible_people,
 )
 from tests.server.routes.test_projects_crud import (  # noqa: F401 - pytest fixtures
+    _as_agent,
     _as_user,
     multi_user_app,
     multi_user_client,
@@ -286,7 +286,7 @@ async def test_telemetry_endpoints_count_real_activity_and_respect_access(
     # A shared project isn't in the member's own overview.
     assert (await multi_user_client.get("/v1/telemetry", headers=member)).json()["projects"] == []
     # An agent reads its project's totals, without people, and never the overview.
-    agent = {**owner, ORCHESTRATION_SOURCE_HEADER: created["main_session_id"]}
+    agent = {**owner, **_as_agent(db_uri, created["main_session_id"])}
     as_agent = (await multi_user_client.get(f"{path}/telemetry", headers=agent)).json()
     assert (as_agent["people"], as_agent["work_start"]["tickets_filed_directly"]) == (None, 1)
     assert (await multi_user_client.get("/v1/telemetry", headers=agent)).status_code == 403

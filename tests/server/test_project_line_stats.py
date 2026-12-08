@@ -7,9 +7,9 @@ from pathlib import Path
 
 import httpx
 
-from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
 from omnigent.server.project_line_stats import is_generated, line_stats, parse_numstat
 from tests.server.routes.test_projects_crud import (  # noqa: F401 - pytest fixtures
+    _as_agent,
     project_agents,
     project_app,
     project_client,
@@ -90,6 +90,7 @@ def _stats(sha: str, added: int = 3) -> dict:
 
 async def test_only_this_projects_agents_record_counts_for_its_landed_commits(
     project_client: httpx.AsyncClient,  # noqa: F811 - imported fixture
+    db_uri: str,
 ) -> None:
     created = (await project_client.post("/v1/projects", json={"name": "zz-lines"})).json()
     other = (await project_client.post("/v1/projects", json={"name": "zz-other"})).json()
@@ -109,7 +110,7 @@ async def test_only_this_projects_agents_record_counts_for_its_landed_commits(
         )
     before = (await project_client.get(f"{path}/status/summary")).json()["totals"]
     assert (before["changes_landed"], before["changes_landed_lines_added"]) == (2, None)
-    agent = {ORCHESTRATION_SOURCE_HEADER: created["main_session_id"]}
+    agent = _as_agent(db_uri, created["main_session_id"])
     missing = await project_client.get(f"{path}/tickets/line-stats/missing", headers=agent)
     assert missing.status_code == 200, missing.text
     assert missing.json() == {"shas": [SHA_A, SHA_B], "remaining": 0}
@@ -155,7 +156,7 @@ async def test_only_this_projects_agents_record_counts_for_its_landed_commits(
         f"{path}/tickets/line-stats", json={"stats": [_stats(SHA_B)]}
     )
     assert person.status_code == 403
-    outsider = {ORCHESTRATION_SOURCE_HEADER: other["main_session_id"]}
+    outsider = _as_agent(db_uri, other["main_session_id"])
     foreign = await project_client.post(
         f"{path}/tickets/line-stats", json={"stats": [_stats(SHA_B)]}, headers=outsider
     )

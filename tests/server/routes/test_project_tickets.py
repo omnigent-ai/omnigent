@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID, uuid4
 
+import httpx
 import pytest
 
 from omnigent.entities import MessageData
@@ -59,7 +60,13 @@ from tests.server.integration.test_sessions_native_kickoff_duplicate import (
 )
 from tests.server.integration.test_sessions_permissions import _register_online_host
 from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
-from tests.server.routes.test_projects_crud import ALICE, BOB, PROJECT_AGENT_ID, _as_user
+from tests.server.routes.test_projects_crud import (
+    ALICE,
+    BOB,
+    PROJECT_AGENT_ID,
+    _as_agent,
+    _as_user,
+)
 from tests.server.routes.test_projects_crud import multi_user_app as multi_user_app
 from tests.server.routes.test_projects_crud import multi_user_client as multi_user_client
 from tests.server.routes.test_projects_crud import project_agents as project_agents
@@ -942,19 +949,26 @@ async def test_board_api_lifecycle_and_no_deletion(project_client):
     ).status_code == 422
 
 
-async def test_custom_stage_api_and_ticket_tools_share_real_project_definitions(project_client):
+async def test_custom_stage_api_and_ticket_tools_share_real_project_definitions(
+    project_client, project_app, db_uri
+):
     from omnigent.runner.project_tickets import execute_ticket_tool
 
     project = (await project_client.post("/v1/projects", json={"name": "Response"})).json()
     base = f"/v1/projects/{project['id']}/tickets"
     source = project["main_session_id"]
-    empty = json.loads(await execute_ticket_tool("sys_ticket_list", {}, project_client, source))
+    runner_headers = _as_agent(db_uri, source)
+    del runner_headers[ORCHESTRATION_SOURCE_HEADER]  # The tool names its source itself.
+    runner = httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=project_app),
+        base_url="http://test",
+        headers=runner_headers,
+    )
+    empty = json.loads(await execute_ticket_tool("sys_ticket_list", {}, runner, source))
     assert empty["data"] == []
     assert "agent_guidance" not in empty
     guided = json.loads(
-        await execute_ticket_tool(
-            "sys_ticket_list", {"include_guidance": True}, project_client, source
-        )
+        await execute_ticket_tool("sys_ticket_list", {"include_guidance": True}, runner, source)
     )
     assert guided["agent_guidance"] == PROJECT_TICKET_WORK_INSTRUCTION
     assert "agent_guidance" not in (await project_client.get(base)).json()
@@ -989,7 +1003,7 @@ async def test_custom_stage_api_and_ticket_tools_share_real_project_definitions(
         await execute_ticket_tool(
             "sys_ticket_stages_update",
             {"stages": configuration["stages"]},
-            project_client,
+            runner,
             source,
         )
     )
@@ -1015,9 +1029,7 @@ async def test_custom_stage_api_and_ticket_tools_share_real_project_definitions(
     }
     assert (await project_client.get(f"{base}/{ticket['id']}/events")).json() == events_before
     configured = json.loads(
-        await execute_ticket_tool(
-            "sys_ticket_stages_update", configuration, project_client, source
-        )
+        await execute_ticket_tool("sys_ticket_stages_update", configuration, runner, source)
     )
     assert configured["initial_stage_id"] == "triage"
     assert [stage["is_complete"] for stage in configured["stages"]] == [False, False, True]
@@ -1036,14 +1048,12 @@ async def test_custom_stage_api_and_ticket_tools_share_real_project_definitions(
     assert events[-1]["payload"]["reason"] == "stage_removed"
     assert (await project_client.post(base, json={"title": "Next"})).json()["stage_id"] == "triage"
     listed = json.loads(
-        await execute_ticket_tool("sys_ticket_list", {"compact": False}, project_client, source)
+        await execute_ticket_tool("sys_ticket_list", {"compact": False}, runner, source)
     )
     assert listed["stages"] == configured["stages"]
     assert "agent_guidance" not in listed
     detail = json.loads(
-        await execute_ticket_tool(
-            "sys_ticket_get", {"ticket_id": ticket["id"]}, project_client, source
-        )
+        await execute_ticket_tool("sys_ticket_get", {"ticket_id": ticket["id"]}, runner, source)
     )
     assert detail["stages"][1]["instructions"] == "Attach recovery evidence"
     assert detail["stages"][1]["color"] == "purple"
@@ -1057,7 +1067,7 @@ async def test_custom_stage_api_and_ticket_tools_share_real_project_definitions(
                 "stage_id": "verifying",
                 "description": "Recovery looks good",
             },
-            project_client,
+            runner,
             source,
         )
     )
@@ -1066,7 +1076,7 @@ async def test_custom_stage_api_and_ticket_tools_share_real_project_definitions(
         await execute_ticket_tool(
             "sys_ticket_update",
             {"ticket_id": ticket["id"], "stage_id": "resolved"},
-            project_client,
+            runner,
             source,
         )
     )
@@ -1080,7 +1090,7 @@ async def test_custom_stage_api_and_ticket_tools_share_real_project_definitions(
                 "stage_id": "resolved",
                 "comment": "Evidence attached",
             },
-            project_client,
+            runner,
             source,
         )
     )
@@ -1107,7 +1117,7 @@ async def test_custom_stage_api_and_ticket_tools_share_real_project_definitions(
                     configuration["stages"][2],
                 ]
             },
-            project_client,
+            runner,
             source,
         )
     )
@@ -1117,6 +1127,7 @@ async def test_custom_stage_api_and_ticket_tools_share_real_project_definitions(
     assert reordered["stages"][0]["color"] == "purple"
     assert reordered["stages"][0]["icon"] == "search"
     assert (await project_client.get(f"{base}/{ticket['id']}")).json()["stage_id"] == "resolved"
+    await runner.aclose()
 
 
 async def test_agent_source_is_project_scoped_owned_bound_and_private(multi_user_client, db_uri):
@@ -1987,7 +1998,7 @@ async def test_a_person_comment_wakes_one_agent_not_every_linked_session(
     await project_client.post(
         f"{path}/comments",
         json={"text": "Paused this until Friday."},
-        headers={ORCHESTRATION_SOURCE_HEADER: lead},
+        headers=_as_agent(db_uri, lead),
     )
     _router_takes_its_updates(store, lead)
     await service.flush_page(project_app, force_digest=True)
@@ -2378,8 +2389,8 @@ async def test_a_new_ticket_meets_the_same_label_rules_as_an_edit(project_client
     ).json()
     worker = SqlAlchemyConversationStore(db_uri).create_conversation(project_id=project["id"]).id
     callers = {
-        "worker": {ORCHESTRATION_SOURCE_HEADER: worker},
-        "Reviewer": {ORCHESTRATION_SOURCE_HEADER: reviewer["active_session_id"]},
+        "worker": _as_agent(db_uri, worker),
+        "Reviewer": _as_agent(db_uri, reviewer["active_session_id"]),
         "owner": {},
     }
     for caller, headers in callers.items():
@@ -2406,7 +2417,7 @@ async def test_adding_and_removing_one_label_keeps_the_permission_rules(project_
     base = f"/v1/projects/{project['id']}/tickets"
     ticket = (await project_client.post(base, json={"title": "Deltas"})).json()
     path = f"{base}/{ticket['id']}"
-    as_worker = {ORCHESTRATION_SOURCE_HEADER: worker}
+    as_worker = _as_agent(db_uri, worker)
 
     added = await project_client.patch(
         path, json={"add_labels": [{"key": "risk", "value": "auth"}]}, headers=as_worker
@@ -2776,7 +2787,7 @@ async def test_a_roles_scheduled_run_acts_as_the_role_on_the_board(
         side_chat_parent_id=comms["active_session_id"],
         labels={SIDE_CHAT_SOURCE_LABEL_KEY: comms["active_session_id"]},
     ).id
-    as_run, as_side_chat = ({ORCHESTRATION_SOURCE_HEADER: chat} for chat in (run_chat, side_chat))
+    as_run, as_side_chat = (_as_agent(db_uri, chat) for chat in (run_chat, side_chat))
 
     refused = await project_client.post(base, json={"title": "Ad hoc"}, headers=as_side_chat)
     assert refused.status_code == 403 and "side chat of the project's Comms" in refused.text
@@ -2799,7 +2810,7 @@ async def test_a_roles_scheduled_run_acts_as_the_role_on_the_board(
     approve = await project_client.patch(
         ticket,
         json={"labels": [{"key": "approved", "value": "a" * 40}]},
-        headers={ORCHESTRATION_SOURCE_HEADER: reviewer_run},
+        headers=_as_agent(db_uri, reviewer_run),
     )
     assert approve.status_code == 403 and "Reviewer persona's session" in approve.text
 

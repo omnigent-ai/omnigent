@@ -29,6 +29,7 @@ from omnigent.server.schemas import SessionCreateMetadata
 from omnigent.stores.conversation_store import CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests.server.routes.test_projects_crud import _as_agent
 from tests.server.routes.test_projects_crud import project_agents as project_agents
 from tests.server.routes.test_projects_crud import project_app as project_app
 from tests.server.routes.test_projects_crud import project_client as project_client
@@ -281,9 +282,7 @@ async def test_a_role_starts_without_a_skipping_mode_saved_before_the_rule(
     assert conversations.get_conversation(first).terminal_launch_args == CLAUDE_ARGS["auto"]
     # A restart, whoever asks for it, starts without the saved mode too.
     assert (await project_client.delete(f"/v1/sessions/{first}")).status_code == 200
-    headers = (
-        {ORCHESTRATION_SOURCE_HEADER: created["main_session_id"]} if caller == "agent" else {}
-    )
+    headers = _as_agent(db_uri, created["main_session_id"]) if caller == "agent" else {}
     reopened = await project_client.post(
         f"{identities}/{pm['id']}/session", json={}, headers=headers
     )
