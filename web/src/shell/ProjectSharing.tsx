@@ -262,7 +262,13 @@ export function ProjectSharingSection({ projectId }: { projectId: string }) {
                     </SelectTrigger>
                     <SelectContent>
                       <SelectItem value="member">{ROLE_LABELS.member}</SelectItem>
-                      <SelectItem value="manager">{ROLE_LABELS.manager}</SelectItem>
+                      <SelectItem value="manager">
+                        {ROLE_LABELS.manager}
+                        {/* A Manager's promotion is one-way for them. */}
+                        {!isOwner && (
+                          <span className="text-muted-foreground">· only the owner can undo</span>
+                        )}
+                      </SelectItem>
                     </SelectContent>
                   </Select>
                 ) : (

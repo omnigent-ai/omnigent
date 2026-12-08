@@ -118,7 +118,10 @@ describe("ProjectSharingSection roles", () => {
     const picker = screen.getByRole("combobox", { name: "Role for pat@example.com" });
     picker.focus();
     fireEvent.keyDown(picker, { key: "Enter" });
-    fireEvent.click(await screen.findByRole("option", { name: "Manager" }));
+    // The Manager is told the promotion is the owner's to undo.
+    fireEvent.click(
+      await screen.findByRole("option", { name: /^Manager.*only the owner can undo$/ }),
+    );
     await waitFor(() =>
       expect(vi.mocked(setProjectShareRole)).toHaveBeenCalledWith(
         "proj_1",

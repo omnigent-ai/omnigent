@@ -8,8 +8,8 @@ here.
 
 Every method is scoped by ``user_id``: a caller sees and edits projects they
 own or that the owner shared with them (``project_shares``). Deleting a project
-and changing share roles stay owner-only; a Manager may invite and remove
-ordinary members.
+and demoting or removing a Manager stay owner-only; a Manager may invite and
+remove ordinary members and make members Managers.
 """
 
 from __future__ import annotations
