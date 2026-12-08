@@ -4,7 +4,11 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import { SpaceApiError, getSpace, getSpaceContent, getSpaceShelf } from "@/spaces/api/spaceApi";
 import { openSpaceFullScreen } from "@/spaces/host/spaceSession";
-import { resetSpaceRailRequests, useSpaceRailRequest } from "@/lib/spaceRailTabs";
+import {
+  rememberSpaceFullScreen,
+  resetSpaceRailRequests,
+  useSpaceRailRequest,
+} from "@/lib/spaceRailTabs";
 import { SpaceOpenPage } from "./SpaceOpenPage";
 import { renderWithSpaces, spaceFixture } from "./testUtils";
 import type * as SpaceSessionModule from "@/spaces/host/spaceSession";
@@ -73,6 +77,44 @@ describe("a space's link", () => {
     );
     expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
       keepSidebar: false,
+      fullScreen: true,
+    });
+  });
+
+  it("opens full screen on a fresh tab even when the space was last viewed docked", async () => {
+    rememberSpaceFullScreen("board", false);
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, navigate) =>
+      navigate("/c/conv_7"),
+    );
+    renderWithSpaces(<SpaceOpenPage />, { path: "/space/board", route: "/space/:spaceId" });
+
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent("/c/conv_7?space=board"),
+    );
+    expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
+      keepSidebar: false,
+      fullScreen: true,
+    });
+  });
+
+  it("restores the space's remembered docked mode when opened from inside Omnigent", async () => {
+    rememberSpaceFullScreen("board", false);
+    vi.mocked(getSpace).mockResolvedValue(BOARD);
+    vi.mocked(openSpaceFullScreen).mockImplementation(async (_space, navigate) =>
+      navigate("/c/conv_7"),
+    );
+    renderWithSpaces(<SpaceOpenPage />, {
+      path: { pathname: "/space/board", state: { keepSidebar: true } },
+      route: "/space/:spaceId",
+    });
+
+    await waitFor(() =>
+      expect(screen.getByLabelText("location")).toHaveTextContent(/^\/c\/conv_7$/),
+    );
+    expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
+      keepSidebar: true,
+      fullScreen: false,
     });
   });
 
@@ -94,6 +136,7 @@ describe("a space's link", () => {
     await waitFor(() =>
       expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
         keepSidebar: true,
+        fullScreen: true,
       }),
     );
     // The session's page is a new entry, so it carries the decision on.
@@ -133,6 +176,7 @@ describe("a space's link", () => {
     await waitFor(() =>
       expect(openSpaceFullScreen).toHaveBeenCalledWith(BOARD, expect.any(Function), {
         keepSidebar: true,
+        fullScreen: true,
       }),
     );
   });

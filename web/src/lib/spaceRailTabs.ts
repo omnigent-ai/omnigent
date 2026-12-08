@@ -19,6 +19,8 @@ interface SpaceRailState {
   newSessionMaximized: boolean;
   /** The space filling the screen now, in a session's side panel or beside New session. */
   fullScreenSpaceId: string | null;
+  /** Last desktop full-screen state per space; absent defaults to full screen on in-app opens. */
+  fullScreenBySpace: Record<string, boolean>;
   /** Opens the Create session menu once it mounts, before a session exists. */
   createSessionMenuRequested: boolean;
   /** Opens a session's Open session menu once it mounts, for a control shown only there. */
@@ -86,6 +88,7 @@ export const useSpaceRailRequest = create<SpaceRailState>(() => ({
   exitFullScreen: null,
   newSessionMaximized: false,
   fullScreenSpaceId: null,
+  fullScreenBySpace: {},
   createSessionMenuRequested: false,
   sessionMenuRequested: null,
   createSessionReview: null,
@@ -121,6 +124,21 @@ export function withSpaceFullScreen(path: string, spaceId: string): string {
 export function setFullScreenSpace(spaceId: string | null): void {
   if (useSpaceRailRequest.getState().fullScreenSpaceId !== spaceId)
     useSpaceRailRequest.setState({ fullScreenSpaceId: spaceId });
+}
+
+/** Remembers whether `spaceId` was last viewed full screen or docked on desktop. */
+export function rememberSpaceFullScreen(spaceId: string, fullScreen: boolean): void {
+  const current = useSpaceRailRequest.getState().fullScreenBySpace;
+  if (Object.hasOwn(current, spaceId) && current[spaceId] === fullScreen) return;
+  useSpaceRailRequest.setState({
+    fullScreenBySpace: { ...current, [spaceId]: fullScreen },
+  });
+}
+
+/** Whether opening `spaceId` from inside Omnigent enters full screen (defaults to true). */
+export function spaceOpensFullScreen(spaceId: string): boolean {
+  const modes = useSpaceRailRequest.getState().fullScreenBySpace;
+  return Object.hasOwn(modes, spaceId) ? modes[spaceId] : true;
 }
 
 /**
@@ -320,6 +338,7 @@ export function resetSpaceRailRequests(): void {
     exitFullScreen: null,
     newSessionMaximized: false,
     fullScreenSpaceId: null,
+    fullScreenBySpace: {},
     createSessionMenuRequested: false,
     sessionMenuRequested: null,
     createSessionReview: null,
