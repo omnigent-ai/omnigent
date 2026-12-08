@@ -18,8 +18,8 @@ import json
 import shutil
 import time
 from collections.abc import Callable
+from functools import partial
 from pathlib import Path
-from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -2652,37 +2652,41 @@ class TestForwardLoopPostFailures:
         assert edge_attempts == 4
         assert posted == [("failed", "boom")]
 
+    @pytest.mark.parametrize(
+        "flag",
+        [None, "-core_hardening", "core_hardening"],
+        ids=["default-off", "explicit-off", "on"],
+    )
     async def test_pending_failed_edge_routes_failed_after_quiescence(
-        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, flag: str | None
     ) -> None:
-        """Quiescence preserves a failed edge before its retries reach poison drop."""
+        """Only enabled retention carries a failed edge through an early fallback."""
+        if flag is None:
+            monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+        else:
+            monkeypatch.setenv("OMNIGENT_FEATURES", flag)
         posted: list[tuple[str, str]] = []
         edge_attempts = 0
-        now = 0.0
-        monkeypatch.setattr(fwd, "time", SimpleNamespace(monotonic=lambda: now, time=time.time))
 
-        async def _fake_item(_client: object, **kwargs: object) -> None:
-            nonlocal now
-            # The prompt has opened the turn; a scheduler pause exhausts its quiet window.
-            now = 301.0
-
-        async def _fake_status(_client: object, **kwargs: object) -> None:
+        def respond(request: httpx.Request) -> httpx.Response:
             nonlocal edge_attempts
-            edge_attempts += 1
-            if edge_attempts <= 3:
-                request = httpx.Request("POST", "http://test")
-                raise httpx.HTTPStatusError(
-                    "404", request=request, response=httpx.Response(404, request=request)
-                )
-            posted.append((str(kwargs["status"]), str(kwargs["output"])))
+            event = json.loads(request.content)
+            if event["type"] == "external_session_status":
+                edge_attempts += 1
+                if edge_attempts <= 3:
+                    return httpx.Response(404)
+                posted.append((event["data"]["status"], event["data"]["output"]))
+            return httpx.Response(200, json={})
 
-        monkeypatch.setattr(fwd, "_post_conversation_item", _fake_item)
-        monkeypatch.setattr(fwd, "_post_external_session_status", _fake_status)
-
+        monkeypatch.setattr(
+            httpx,
+            "AsyncClient",
+            partial(httpx.AsyncClient, transport=httpx.MockTransport(respond)),
+        )
         rows = [_prompt_row(), _turn_ended_row("failed", error_message="boom")]
-        await _drive_loop_until(tmp_path, rows, lambda: bool(posted), quiescence_s=300.0)
+        await _drive_loop_until(tmp_path, rows, lambda: bool(posted), quiescence_s=0.0)
         assert edge_attempts == 4
-        assert posted == [("failed", "boom")]
+        assert posted == ([("failed", "boom")] if flag == "core_hardening" else [("idle", "")])
 
     async def test_redelivered_prompt_keeps_one_fallback_sequence(
         self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch

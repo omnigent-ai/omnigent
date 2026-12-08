@@ -73,6 +73,7 @@ from omnigent.native._native_forwarder_health import (
 from omnigent.native._native_forwarder_health import (
     record_post_failure as record_native_post_failure,
 )
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 
 _logger = logging.getLogger(__name__)
 
@@ -1890,7 +1891,10 @@ async def forward_kimi_wire_to_session(
                         usage_sync.note_turn_boundary()
                         _advance_past(item)
                         continue
-                    if item.kind in ("turn_end", "turn_failed"):
+                    if item.kind in (
+                        "turn_end",
+                        "turn_failed",
+                    ) and resolve_feature_flags().enabled(Feature.CORE_HARDENING):
                         # Fallbacks must retain the known outcome during retries,
                         # even before the edge reaches the poison-drop limit.
                         dropped_edge_status = "idle" if item.kind == "turn_end" else "failed"
@@ -1983,6 +1987,10 @@ async def forward_kimi_wire_to_session(
                                     exc,
                                 )
                                 if item.kind in ("turn_end", "turn_failed"):
+                                    dropped_edge_status = (
+                                        "idle" if item.kind == "turn_end" else "failed"
+                                    )
+                                    dropped_edge_output = item.text
                                     tools_in_flight = 0
                                     usage_sync.note_turn_boundary()
                                 poison_id, poison_attempts = None, 0
