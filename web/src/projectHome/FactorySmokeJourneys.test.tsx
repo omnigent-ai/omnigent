@@ -606,55 +606,33 @@ it.each(["owner", "shared", "factory-off", "automations-off", "projects-off", "u
   },
 );
 
-// A successful task/run is not proof of provider access or confirmed ticket intake.
-it("opens board Connections, keeps stale rows and distinguishes task and run states", async () => {
+const connectionsPrompt = encodeTriggerPrompt(
+  {
+    source: "jira",
+    ...emptyTriggerFields("jira"),
+    linkBack: false,
+    linkBackTouched: true,
+    instructions: "Triage incoming work.",
+    scope: "PAY",
+    worker: { placement: "same_host", agentId: null, model: "", effort: "", permissionMode: "" },
+  },
+  { sessionLink: "https://omni.example.test/c/example" },
+);
+const connectionsBase = {
+  prompt: connectionsPrompt,
+  project_id: PROJECT_ID,
+  agent_id: "intake-agent",
+  host_id: "intake-host",
+  session_mode: "continue",
+  owner_user_id: OWNER,
+  last_run_at: null,
+  last_run_status: null,
+  state: "active",
+};
+
+async function mountBoardConnections(taskRows: Record<string, unknown>[]) {
   const server = serve();
-  const prompt = encodeTriggerPrompt(
-    {
-      source: "jira",
-      ...emptyTriggerFields("jira"),
-      linkBack: false,
-      linkBackTouched: true,
-      instructions: "Triage incoming work.",
-      scope: "PAY",
-      worker: { placement: "same_host", agentId: null, model: "", effort: "", permissionMode: "" },
-    },
-    { sessionLink: "https://omni.example.test/c/example" },
-  );
-  const base = {
-    prompt,
-    project_id: PROJECT_ID,
-    agent_id: "intake-agent",
-    host_id: "intake-host",
-    session_mode: "continue",
-    owner_user_id: OWNER,
-    last_run_at: null,
-    last_run_status: null,
-    state: "active",
-  };
-  server.taskRows = [
-    { ...base, id: "never", name: "New source" },
-    { ...base, id: "paused", name: "Paused source", state: "paused" },
-    { ...base, id: "unknown", name: "Unknown source", state: "", last_run_status: "" },
-    {
-      ...base,
-      id: "completed",
-      name: "Finite source",
-      state: "completed",
-      last_run_status: "succeeded",
-      last_run_at: 1_700_000_000,
-    },
-    ...["failed", "running", "scheduled", "incomplete"].map((status) => ({
-      ...base,
-      id: status,
-      name: `${status} source`,
-      last_run_status: status,
-      last_run_at: status === "scheduled" ? null : 1_700_000_000,
-      error_detail: "PRIVATE provider detail",
-    })),
-    { ...base, id: "shared", name: "Someone else's source", viewer_role: "viewer" },
-    { ...base, id: "elsewhere", name: "Another project", project_id: "other" },
-  ];
+  server.taskRows = taskRows;
   await resolveIdentity();
   const view = mount(
     <SidebarDataProvider identityReady={false}>
@@ -664,6 +642,40 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
     CONNECTIONS_INFO,
   );
   fireEvent.click(await screen.findByRole("button", { name: "Connections" }));
+  return { server, view };
+}
+
+// A successful task/run is not proof of provider access or confirmed ticket intake.
+it("shows task states and last runs and hides other owners' and projects' tasks", async () => {
+  await mountBoardConnections([
+    { ...connectionsBase, id: "never", name: "New source" },
+    { ...connectionsBase, id: "paused", name: "Paused source", state: "paused" },
+    {
+      ...connectionsBase,
+      id: "unknown",
+      name: "Unknown source",
+      state: "",
+      last_run_status: "",
+    },
+    {
+      ...connectionsBase,
+      id: "completed",
+      name: "Finite source",
+      state: "completed",
+      last_run_status: "succeeded",
+      last_run_at: 1_700_000_000,
+    },
+    ...["failed", "running", "scheduled", "incomplete"].map((status) => ({
+      ...connectionsBase,
+      id: status,
+      name: `${status} source`,
+      last_run_status: status,
+      last_run_at: status === "scheduled" ? null : 1_700_000_000,
+      error_detail: "PRIVATE provider detail",
+    })),
+    { ...connectionsBase, id: "shared", name: "Someone else's source", viewer_role: "viewer" },
+    { ...connectionsBase, id: "elsewhere", name: "Another project", project_id: "other" },
+  ]);
   await screen.findByText("New source");
   for (const [name, state, lastRun] of [
     ["New source", "Active", "Never run"],
@@ -687,6 +699,21 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
     "href",
     "/tasks/never",
   );
+});
+
+it("keeps stale rows through a refresh outage and opens Jira setup without saving", async () => {
+  const { server, view } = await mountBoardConnections([
+    { ...connectionsBase, id: "never", name: "New source" },
+    {
+      ...connectionsBase,
+      id: "failed",
+      name: "failed source",
+      last_run_status: "failed",
+      last_run_at: 1_700_000_000,
+      error_detail: "PRIVATE provider detail",
+    },
+  ]);
+  await screen.findByText("New source");
   server.refuseTasks = true;
   await act(() => view.client.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY }));
   await screen.findByText(/Could not refresh/);
@@ -702,23 +729,31 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
       name: "Set up automation",
     }),
   );
-  await screen.findByRole("dialog");
-  fireEvent.click(screen.getByRole("button", { name: /Advanced settings/ }));
-  expect(await screen.findByTestId("task-project-trigger")).toHaveTextContent("Payments");
+  const dialog = await screen.findByRole("dialog");
+  fireEvent.click(within(dialog).getByRole("button", { name: /Advanced settings/ }));
+  expect(await within(dialog).findByTestId("task-project-trigger")).toHaveTextContent("Payments");
   expect(server.requests.some((request) => request.startsWith("POST"))).toBe(false);
-  fireEvent.keyDown(screen.getByRole("dialog"), { key: "Escape" });
+  fireEvent.keyDown(dialog, { key: "Escape" });
   await waitFor(() => expect(screen.getByRole("button", { name: "Connections" })).toHaveFocus());
+});
+
+it("hands the Connections menu off to Slack channel links in project settings", async () => {
+  await mountBoardConnections([{ ...connectionsBase, id: "never", name: "New source" }]);
   // Follow the real board handoff so a wired callback alone cannot satisfy this journey.
-  fireEvent.click(screen.getByRole("button", { name: "Connections" }));
   fireEvent.click(await screen.findByRole("button", { name: "Manage channel links" }));
   const settings = await screen.findByRole("dialog", { name: "Project settings" });
   expect(await within(settings).findByText("Slack channels")).toBeVisible();
   await waitFor(() =>
     expect(screen.queryByRole("heading", { name: "Connections", hidden: true })).toBeNull(),
   );
-  // Saved explicit refusals must survive the real edit/save path.
+});
+
+// Saved explicit refusals must survive the real edit/save path.
+it("keeps saved trigger header refusals through the edit and save path", async () => {
+  const server = serve();
+  server.taskRows = [{ ...connectionsBase, id: "never", name: "New source" }];
+  await resolveIdentity();
   const task = (await listScheduledTasks()).find((row) => row.id === "never")!;
-  view.unmount();
   async function editAndSave({
     headers,
     savedHeader = headers,
