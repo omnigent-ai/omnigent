@@ -2177,7 +2177,7 @@ async def test_an_agent_spec_that_skips_approval_never_starts_an_identity_sessio
     # The Lead inherits the project's agent, here one whose spec skips approval.
     patched = await client.patch(
         f"/v1/projects/{project_id}",
-        json={"config": {"agent_id": BYPASS_AGENT_ID}},
+        json={"config": {"agent_id": BYPASS_AGENT_ID, "workspace": "/work/p"}},
         headers=HEADERS,
     )
     assert patched.status_code == 200, patched.text
