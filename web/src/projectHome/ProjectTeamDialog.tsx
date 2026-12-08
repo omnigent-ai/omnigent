@@ -32,6 +32,7 @@ import { ProjectKpiTiles } from "./ProjectKpis";
 import { ProjectRoutingSection } from "./ProjectRoutingSection";
 import { TicketError } from "./TicketControls";
 import { AskLeadToHire } from "./TeamSetupPrompt";
+import { ImportTeamDialog } from "./ImportTeamDialog";
 import { useProjectRecord } from "./useProjectAgentSession";
 import { projectIdentitiesKey, useProjectIdentities } from "./useProjectIdentities";
 
@@ -138,6 +139,8 @@ export function ProjectTeamDialog({
   const [selected, setSelected] = useState<string | null>(null);
   // Routing replaces the member form while open; only the owner sees it.
   const [routingOpen, setRoutingOpen] = useState(false);
+  // Importing from another project replaces this dialog with the import picker.
+  const [importing, setImporting] = useState(false);
   const [draft, setDraft] = useState<IdentityDraft>(EMPTY_DRAFT);
   const client = useQueryClient();
   const refresh = () => client.invalidateQueries({ queryKey: projectIdentitiesKey(projectId) });
@@ -241,6 +244,7 @@ export function ProjectTeamDialog({
     event.preventDefault();
     if (draft.name.trim() && !tooLarge) save.mutate(inputOf(draft, isLead));
   };
+  if (importing) return <ImportTeamDialog projectId={projectId} onClose={onClose} />;
   return (
     <Dialog
       open
@@ -360,6 +364,16 @@ export function ProjectTeamDialog({
                   >
                     Routing settings
                     <ChevronRightIcon className="ml-auto" />
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    className="justify-start text-muted-foreground"
+                    data-testid="project-team-import"
+                    onClick={() => setImporting(true)}
+                  >
+                    Import from project…
                   </Button>
                 </div>
               )}

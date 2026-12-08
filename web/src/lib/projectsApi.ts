@@ -593,6 +593,42 @@ export async function applySetupProposal(
   };
 }
 
+/** What another project can copy of this one; the Lead's charter, chats and tickets never. */
+export interface TeamPack {
+  source: { project_id: string; name: string };
+  roles: SetupRole[];
+  stages: SetupProposal["stages"];
+  mandate: string | null;
+  description: string | null;
+}
+
+/** A project's copyable team, for its owner or members. */
+export async function getTeamPack(projectId: string): Promise<TeamPack> {
+  const res = await authenticatedFetch(`/v1/projects/${encodeURIComponent(projectId)}/team-pack`);
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as TeamPack;
+}
+
+/** Which parts of another project's team to copy into this one's setup proposal. */
+export interface ImportSetupInput {
+  source_project_id: string;
+  roles?: string[];
+  stages?: boolean;
+  mandate?: boolean;
+  description?: boolean;
+}
+
+/** Copy another project's team into a setup proposal for the owner to review (owner only). */
+export async function importSetupProposal(projectId: string, input: ImportSetupInput) {
+  const res = await authenticatedFetch(`${setupProposalsPath(projectId)}/import`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) throw new Error(await readError(res));
+  return (await res.json()) as SetupProposal & { skipped_roles: string[] };
+}
+
 /** Drop a pending setup without changing anything (the owner only). */
 export async function dismissSetupProposal(projectId: string, proposalId: string) {
   const res = await authenticatedFetch(

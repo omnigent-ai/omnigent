@@ -137,7 +137,8 @@ describe("the Lead's proposed setup", () => {
     const client = renderBanner();
     fireEvent.click(await screen.findByRole("button", { name: "Review" }));
     state.proposal = proposal({ id: "setup-2", reason: "A newer plan." });
-    await client.invalidateQueries({ queryKey: ["setup-proposal", "p1"] });
+    // What the projects_changed event does when the Lead proposes again.
+    await client.invalidateQueries({ queryKey: ["project"] });
     const dialog = screen.getByTestId("setup-proposal-dialog");
     expect(await within(dialog).findByRole("alert")).toHaveTextContent(
       "The Lead replaced this with a newer proposal",

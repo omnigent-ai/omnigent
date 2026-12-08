@@ -32,9 +32,13 @@ const PART_LABELS: Record<SetupPart, string> = {
   stages: "Stages",
 };
 
-/** The query key for a project's pending setup proposal. */
+/**
+ * The query key for a project's pending setup proposal. It sits under `["project"]`, which
+ * the server's projects_changed event refreshes, so a new proposal shows without waiting
+ * for the next poll.
+ */
 export function setupProposalKey(projectId: string | null) {
-  return ["setup-proposal", projectId] as const;
+  return ["project", projectId, "setup-proposal"] as const;
 }
 
 /** The project's pending setup proposal, or `null`; off on servers without the feature. */

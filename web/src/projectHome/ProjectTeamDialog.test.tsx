@@ -91,6 +91,19 @@ describe("ProjectTeamDialog", () => {
     expect(projectsApi.createProjectIdentity).not.toHaveBeenCalled();
   });
 
+  it("opens the import picker from the owner's team list", () => {
+    render(
+      <MemoryRouter>
+        <QueryClientProvider client={new QueryClient()}>
+          <ProjectTeamDialog projectId="project" projectName="Shipping" onClose={vi.fn()} />
+        </QueryClientProvider>
+      </MemoryRouter>,
+    );
+    fireEvent.click(screen.getByTestId("project-team-import"));
+    expect(screen.getByTestId("import-team-dialog")).toBeInTheDocument();
+    expect(screen.queryByTestId("project-team-dialog")).toBeNull();
+  });
+
   it("offers no Lead shortcut when the project has no Lead", () => {
     record.data = {
       shared: false,

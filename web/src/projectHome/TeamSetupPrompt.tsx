@@ -4,6 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { leadHiringRequest, useAskLead } from "./askLead";
+import { ImportTeamDialog } from "./ImportTeamDialog";
 
 /** Runs the Lead's setup skill; its chat opens beside the board. Align with *className*. */
 export function SetUpTeamButton({
@@ -32,6 +33,7 @@ export function SetUpTeamButton({
 /** The Team panel's prompt while only the Lead is on the team; shown to the owner. */
 export function TeamSetupCard({ projectId }: { projectId: string }) {
   const setup = useAskLead(projectId);
+  const [importing, setImporting] = useState(false);
   if (!setup.available || !setup.owner) return null;
   return (
     <div
@@ -43,7 +45,13 @@ export function TeamSetupCard({ projectId }: { projectId: string }) {
         Tell the Lead what you need. It asks a few questions, then shows you a team to confirm
         before it hires anyone.
       </p>
-      <SetUpTeamButton setup={setup} className="items-start" />
+      <div className="flex flex-wrap items-start gap-2">
+        <SetUpTeamButton setup={setup} className="items-start" />
+        <Button size="sm" variant="outline" onClick={() => setImporting(true)}>
+          Copy from a project
+        </Button>
+      </div>
+      {importing && <ImportTeamDialog projectId={projectId} onClose={() => setImporting(false)} />}
     </div>
   );
 }
