@@ -205,6 +205,19 @@ interface Size {
   height: number;
 }
 
+/** Shape difference tolerated between a frame's header and its picture, for rounding. */
+const FRAME_SHAPE_TOLERANCE = 0.02;
+
+/**
+ * Whether a frame's picture has the shape its header gives the page, at any pixel density.
+ * Chrome can send a backgrounded tab's old picture under the current page size.
+ */
+export function frameMatchesImage(page: Size, image: Size): boolean {
+  if (page.width <= 0 || page.height <= 0 || image.width <= 0 || image.height <= 0) return false;
+  const pageShape = page.width / page.height;
+  return Math.abs(image.width / image.height - pageShape) <= pageShape * FRAME_SHAPE_TOLERANCE;
+}
+
 /** The largest size with the page's aspect ratio that fits the stage. */
 export function fitPage(page: Size, stage: Size): Size {
   if (page.width <= 0 || page.height <= 0 || stage.width <= 0 || stage.height <= 0) {

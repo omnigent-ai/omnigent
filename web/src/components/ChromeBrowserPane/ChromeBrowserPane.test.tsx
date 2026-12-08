@@ -201,6 +201,44 @@ describe("ChromeBrowserPane", () => {
     expect(drawnImages()).toEqual([]);
   });
 
+  it("skips a frame whose picture doesn't match its header, still acknowledging it", async () => {
+    const bitmap = (width: number, height: number) =>
+      ({ width, height, close: vi.fn() }) as unknown as ImageBitmap;
+    // Chrome can send a backgrounded tab's old picture under the new page size.
+    const stale = bitmap(576, 321);
+    const current = bitmap(1152, 1720);
+    vi.mocked(createImageBitmap).mockResolvedValueOnce(stale).mockResolvedValueOnce(current);
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+
+    await act(async () => socket().receive(frame(4, 576, 860)));
+    await act(async () => socket().receive(frame(5, 576, 860)));
+
+    // The next frame, at twice the page's pixels, has the same shape and is drawn.
+    expect(drawnImages()).toEqual([current]);
+    expect(socket().sentOfType("frame_ack")).toEqual([
+      { type: "frame_ack", seq: 4 },
+      { type: "frame_ack", seq: 5 },
+    ]);
+  });
+
+  it("sends a move, press and release that arrive within one frame, in order", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await act(async () => socket().receive(frame(1, 1280, 800)));
+    const page = screen.getByRole("application");
+
+    fireEvent.mouseMove(page, { clientX: 330, clientY: 220, buttons: 0 });
+    fireEvent.mouseDown(page, { clientX: 330, clientY: 220, button: 0, buttons: 1 });
+    fireEvent.mouseUp(page, { clientX: 330, clientY: 220, button: 0, buttons: 0 });
+
+    expect(
+      socket()
+        .sentOfType("mouse")
+        .map((message) => message.event),
+    ).toEqual(["move", "down", "up"]);
+  });
+
   it("releases a drag let go outside the canvas, and keys held when focus leaves", async () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();

@@ -17,6 +17,7 @@ import { cn } from "@/lib/utils";
 import {
   decodeFrame,
   fitPage,
+  frameMatchesImage,
   keyMessage,
   modifierMask,
   mouseButtonName,
@@ -119,7 +120,13 @@ export function ChromeBrowserPane({
       const bitmap = await createImageBitmap(new Blob([frame.jpeg], { type: "image/jpeg" }));
       const canvas = canvasRef.current;
       // Decodes finish out of order; never draw an older frame, or one from a replaced socket.
-      if (canvas && socketRef.current === source && frame.seq > drawnSequenceRef.current) {
+      // A picture of another shape would be stretched and put clicks in the wrong place.
+      if (
+        canvas &&
+        socketRef.current === source &&
+        frame.seq > drawnSequenceRef.current &&
+        frameMatchesImage(frame, bitmap)
+      ) {
         drawnSequenceRef.current = frame.seq;
         if (canvas.width !== bitmap.width) canvas.width = bitmap.width;
         if (canvas.height !== bitmap.height) canvas.height = bitmap.height;

@@ -5,6 +5,7 @@ import {
   isRunnerOfflineClose,
   offlineRedialDelay,
   stopReasonForClose,
+  frameMatchesImage,
   keyMessage,
   modifierMask,
   mouseButtonName,
@@ -89,6 +90,27 @@ describe("parseServerMessage", () => {
     });
     expect(parseServerMessage('{"type":"future"}')).toBeNull();
     expect(parseServerMessage("not json")).toBeNull();
+  });
+});
+
+describe("frameMatchesImage", () => {
+  it("accepts a picture of the header's shape at any pixel density", () => {
+    expect(frameMatchesImage({ width: 576, height: 860 }, { width: 576, height: 860 })).toBe(true);
+    expect(frameMatchesImage({ width: 576, height: 860 }, { width: 1152, height: 1720 })).toBe(
+      true,
+    );
+    // Rounding of the page size to whole pixels.
+    expect(frameMatchesImage({ width: 577, height: 860 }, { width: 1153, height: 1720 })).toBe(
+      true,
+    );
+  });
+
+  it("rejects a picture of another shape, such as a backgrounded tab's old one", () => {
+    expect(frameMatchesImage({ width: 576, height: 860 }, { width: 576, height: 321 })).toBe(false);
+    expect(frameMatchesImage({ width: 576, height: 900 }, { width: 1280, height: 713 })).toBe(
+      false,
+    );
+    expect(frameMatchesImage({ width: 0, height: 0 }, { width: 576, height: 321 })).toBe(false);
   });
 });
 
