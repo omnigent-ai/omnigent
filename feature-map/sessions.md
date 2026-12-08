@@ -225,8 +225,10 @@ the header menu), and each place is a separate entry point.
   edit, label, assign and move tickets, and the server still refuses protected
   labels. On servers with ticket filters, **Group** splits the stage columns into
   the lanes the server lists: Owner lanes, where the database compares owner ids
-  exactly. Each cell pages on its own with **Load more**, and **Load more lanes**
-  fetches the next lanes. Lanes past the eighth start collapsed and load when
+  exactly, or configured Kind lanes, with **No kind** for tickets without an indexed
+  kind. **None** returns to the stage board. Each cell pages on its own with
+  **Load more**, and **Load more lanes** fetches the next lanes. Lanes past the
+  eighth start collapsed and load when
   expanded; folded end stages show as one Finished column there too, reading none
   of their cells. Older servers without ticket-service availability retain the
   sessions board (`web/src/projectHome/FactoryTicketBoard.test.tsx`,
@@ -237,6 +239,15 @@ the header menu), and each place is a separate entry point.
   unreadable totals and offers retry after service errors. Shared Viewers can
   read it. Disabled beta and older servers without beta availability show no
   spend control.
+  **Connections** opens a menu over the owner's Jira, Linear, GitHub and PagerDuty
+  automations for this project. It reads the existing automation list only while
+  open, keeps cached rows after a failed refresh, and shows task state separately
+  from the last run. Setup opens the existing template with this project selected;
+  existing rows open settings and runs. Shared project members see an explanation
+  rather than private automation rows. Account links open existing personal settings,
+  and verified access and confirmed ticket intake read **Not available yet**.
+  Slack opens the existing channel settings; no lifecycle controls are duplicated.
+  Factory or automation capabilities off hide the menu and make no menu requests.
   The board’s **Team** button opens the roles and role-session controls, starting
   on the Lead, whose instructions are its **Charter**. Its list runs **New team
   member** (Managers and the owner), the Lead, the roles, a **Retired** group
@@ -244,7 +255,9 @@ the header menu), and each place is a separate entry point.
   from a role template (**Blank**, **Reviewer**, **Designer**, **PM**,
   **Engineer**) that fills in its name and instructions, then **Add member**.
   A member's name is edited in its header, and its agent and session settings
-  fold under **Agent & model**, marked **Project defaults** or **Custom**.
+  fold under **Agent & model**, marked **Project defaults** or **Custom**. With
+  beta available, a selected role other than the Lead also shows its own KPI
+  values over the last seven completed days, or says it has none yet.
   Under **Routing**, **Receives routed events** picks the router, and under
   **Reviews changes**, the project owner can use **Add reviewer** and each
   role's **Remove** button to keep an ordered list of up to five reviewers.
@@ -273,8 +286,8 @@ the header menu), and each place is a separate entry point.
   keeps the section unmounted without Slack requests when project Factory or
   beta storage is off. The server's ownership, channel uniqueness and route
   gating contracts are covered by `tests/server/test_factory_beta_slack_link.py`.
-  Managers, the owner included, also get **Share** to list, grant and revoke
-  Viewer, Editor and Manager access. The smoke journey covers an owner granting
+  Managers, the owner included, also get **Share** in the project's ⋯ menu to
+  list, grant and revoke Viewer, Editor and Manager access. The smoke journey covers an owner granting
   and revoking Editor access. The server refuses levels its sharing mode
   disallows (`tests/server/routes/test_factory_routes.py`).
   **Files**, immediately after **Team** (`?view=files`), opens a closable panel
@@ -766,8 +779,10 @@ the header menu), and each place is a separate entry point.
   lanes that don't fit collapse from the right. Phones show one stage at a time
   from tabs that remember the last one. Dragging, collapsing and phone tabs apply
   to the ungrouped stage columns; the Owner-grouped view keeps its stage grid.
-  Managers, the owner included, choose **Share** beside **Team** in the board
-  header to see who has access and grant, change or remove it.
+  Managers, the owner included, choose **Share** in the project's ⋯ menu, or
+  **Edit access** in Rules, to see who has access and grant, change or remove
+  it. Losing Manager closes the dialog for good
+  (`web/src/projectHome/FactoryTicketBoard.test.tsx`).
   Choose **Files** to create folders, upload and open a document, download it,
   move it by folder path, or confirm permanent deletion. Select text or PDF
   text to comment; resolve, reopen or reply beside the preview. Removing a

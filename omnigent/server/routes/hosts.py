@@ -23,13 +23,13 @@ import secrets
 import time
 import weakref
 from dataclasses import replace
-from typing import Any, cast
+from typing import Any, Literal, cast
 from urllib.parse import urlparse
 
 from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import JSONResponse
 from packaging.version import InvalidVersion, Version
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 from omnigent.db.utils import now_epoch
 from omnigent.debug_logging import (
@@ -41,6 +41,7 @@ from omnigent.debug_logging import (
 from omnigent.entities import Conversation
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_aliases import canonicalize_harness, harness_account_key
+from omnigent.host.disk_status import DISK_STATUS_INTERVAL_S, disk_level
 from omnigent.host.frames import (
     CAP_CLONE_REPOSITORY,
     CAP_HARNESS_ACCOUNTS,
@@ -807,6 +808,60 @@ class StoreHarnessCredentialRequest(BaseModel):
     env_var: str | None = None
 
 
+DiskLevel = Literal["normal", "low", "critical"]
+_DISK_LEVEL_NAMES: tuple[DiskLevel, ...] = ("normal", "low", "critical")
+
+
+class DiskVolumeStatus(BaseModel):
+    path: str
+    free_bytes: int
+    total_bytes: int
+    level: DiskLevel
+
+
+class DiskStatus(BaseModel):
+    level: DiskLevel
+    checked_at: float
+    volumes: list[DiskVolumeStatus]
+
+
+class HostDiskStatusResponse(BaseModel):
+    """Host details with an optional, advisory disk report."""
+
+    model_config = ConfigDict(extra="allow")
+    disk_status: DiskStatus | None = None
+
+
+class HostListDiskStatusResponse(BaseModel):
+    hosts: list[HostDiskStatusResponse] = Field(default_factory=list)
+
+
+def _disk_status(host_registry: HostRegistry, host_id: str) -> dict[str, Any] | None:
+    conn = host_registry.get(host_id)
+    if (
+        conn is None
+        or conn.disk_status is None
+        or conn.disk_checked_at is None
+        or time.time() - conn.disk_checked_at > 2 * DISK_STATUS_INTERVAL_S
+    ):
+        return None
+    volumes = conn.disk_status.volumes
+    levels = [disk_level(v.free_bytes, v.total_bytes) for v in volumes]
+    return {
+        "level": _DISK_LEVEL_NAMES[max(levels, default=0)],
+        "checked_at": conn.disk_checked_at,
+        "volumes": [
+            {
+                "path": v.path,
+                "free_bytes": v.free_bytes,
+                "total_bytes": v.total_bytes,
+                "level": _DISK_LEVEL_NAMES[level],
+            }
+            for v, level in zip(volumes, levels, strict=True)
+        ],
+    }
+
+
 class HostModelOptionsResponse(BaseModel):
     """Pre-launch model choices resolved by a host harness.
 
@@ -982,7 +1037,7 @@ def create_hosts_router(
             update_harness_accounts(conn, result_accounts)
         return conn.hello.configured_harnesses, conn.hello.harness_accounts
 
-    @router.get("/hosts")
+    @router.get("/hosts", responses={200: {"model": HostListDiskStatusResponse}})
     async def list_hosts(request: Request) -> dict[str, list[dict[str, Any]]]:
         """List all hosts owned by the authenticated user.
 
@@ -1021,6 +1076,7 @@ def create_hosts_router(
             # otherwise show as online forever in the picker.
             conn = host_registry.get(host.host_id)
             item: dict[str, Any] = {
+                "disk_status": _disk_status(host_registry, host.host_id),
                 "host_id": host.host_id,
                 "name": host.name,
                 "owner": host.user_id,
@@ -1060,7 +1116,7 @@ def create_hosts_router(
             result.append(item)
         return {"hosts": result}
 
-    @router.get("/hosts/{host_id}")
+    @router.get("/hosts/{host_id}", responses={200: {"model": HostDiskStatusResponse}})
     async def get_host(
         request: Request, host_id: str, include: str | None = Query(default=None)
     ) -> dict[str, Any]:
@@ -1091,6 +1147,7 @@ def create_hosts_router(
         conn = host_registry.get(host.host_id)
         harness_setup_enabled = harness_install_enabled(harness_install_gate)
         result: dict[str, Any] = {
+            "disk_status": _disk_status(host_registry, host.host_id),
             "host_id": host.host_id,
             "name": host.name,
             "owner": host.user_id,

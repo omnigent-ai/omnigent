@@ -73,20 +73,20 @@ export interface FactorySettings {
   work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
   board_readers?: string[];
-  /** Whether this server filters tickets by owner; older servers omit it. */
+  /** Whether this server offers indexed ticket filters; older servers omit it. */
   ticket_filters?: boolean;
   ticket_action_filters?: { needs: string[]; unknown_counts: boolean };
   /**
-   * The groups this server's database compares exactly: Owner only once owner ids do.
+   * The indexed groups the server can safely page and compare exactly.
    * Older servers omit it.
    */
   ticket_filter_groups?: string[];
 }
 
 /** What the board can split its stage columns into lanes by. */
-export type TicketGroup = "owner";
+export type TicketGroup = "owner" | "kind";
 
-const TICKET_GROUPS: readonly TicketGroup[] = ["owner"];
+const TICKET_GROUPS: readonly TicketGroup[] = ["owner", "kind"];
 
 /**
  * The groupings the board may offer: only those the server lists as compared exactly, since
@@ -174,6 +174,8 @@ export interface FactoryKpiValues {
   partial: boolean;
   skipped: number;
   skipped_by_source: Record<string, number>;
+  /** On a role's read, how its values are attributed; null or absent for the project's. */
+  role_scope?: string | null;
 }
 
 export interface FactoryMergedPr {
@@ -420,6 +422,8 @@ export interface TicketGroupLane {
   /** Empty only for the `no_value` lane. */
   value: string;
   no_value?: boolean;
+  /** Display text only; lane identity and requests always use value. */
+  label?: string;
 }
 
 /** `GET …/tickets/lanes`: one page of a grouping's lanes; the `no_value` lane ends the last. */
@@ -473,8 +477,11 @@ export const factoryKeys = {
     ["factory", projectId, "ticket-spend", ticketId, days] as const,
   telemetry: (projectId: string, days: number) =>
     ["factory", projectId, "telemetry", days] as const,
-  kpiValues: (projectId: string, days: number) =>
-    ["factory", projectId, "kpi-values", days] as const,
+  /** A project's values, or one role's when *identityId* names it. */
+  kpiValues: (projectId: string, days: number, identityId?: string) =>
+    identityId === undefined
+      ? (["factory", projectId, "kpi-values", days] as const)
+      : (["factory", projectId, "kpi-values", days, identityId] as const),
   kpiValuesAll: (projectId: string) => ["factory", projectId, "kpi-values"] as const,
   kpiValuesRefusal: (projectId: string) => ["factory", projectId, "kpi-values-refusal"] as const,
   mergedPrs: (projectId: string) => ["factory", projectId, "merged-prs"] as const,
@@ -668,12 +675,17 @@ export function getFactoryTelemetry(projectId: string, days: number): Promise<Fa
   return request(projectPath(projectId, `/telemetry${query({ days })}`));
 }
 
+/** A project's KPI values, or one role's own when *identityId* names it. */
 export function getFactoryKpiValues(
   projectId: string,
   days: number,
   signal?: AbortSignal,
+  identityId?: string,
 ): Promise<FactoryKpiValues> {
-  return request(projectPath(projectId, `/kpis/values${query({ days })}`), { signal });
+  return request(
+    projectPath(projectId, `/kpis/values${query({ days, identity_id: identityId })}`),
+    { signal },
+  );
 }
 
 export function listFactoryMergedPrs(
@@ -833,14 +845,14 @@ export function listTickets(
   );
 }
 
-/** Tickets a page in one cell; a stage's column holds a cell per open lane. */
+/** One page of tickets in a stage's lane. */
 const CELL_PAGE = 10;
 
 /**
  * One page of a board cell, a stage's tickets in one lane, newest first. Its cursor
  * continues only this cell, and a page can be short while more remain.
  */
-export function listCellTickets(
+export async function listCellTickets(
   projectId: string,
   stageId: string,
   filter: TicketFilter,
@@ -849,8 +861,8 @@ export function listCellTickets(
   actions: TicketActions = {},
 ): Promise<Page<Ticket>> {
   // An Owner lane and Yours intersect only when their exact owner ids match.
-  if (actions.owner !== undefined && filter.value !== actions.owner) {
-    return Promise.resolve({ data: [], next_cursor: null });
+  if (filter.group === "owner" && actions.owner !== undefined && filter.value !== actions.owner) {
+    return { data: [], next_cursor: null };
   }
   const params = {
     stage_id: stageId,
@@ -859,7 +871,13 @@ export function listCellTickets(
     limit: CELL_PAGE,
     ...actionParams(actions),
   };
-  return ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal);
+  const page = await ticketPage(projectPath(projectId, `/tickets${query(params)}`), signal);
+  if (filter.group === "kind") {
+    const applied = page as Page<Ticket> & { group?: unknown; value?: unknown };
+    if (applied.group !== "kind" || applied.value !== filter.value)
+      throw new ApiError("This server does not support grouping by Kind.", 409, null);
+  }
+  return page;
 }
 
 /** One page of the lanes the board splits into when grouped by *group*. */

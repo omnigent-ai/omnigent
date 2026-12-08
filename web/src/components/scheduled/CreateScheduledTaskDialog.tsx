@@ -256,9 +256,11 @@ function SettingsGroupHeading({ children }: { children: ReactNode }) {
 export function CreateScheduledTaskDialog({
   open,
   onOpenChange,
+  onCloseAutoFocus,
   initialName,
   initialPrompt,
   initialTrigger = null,
+  initialProject,
   initialTemplateId,
   initialSchedule,
   sessionLink = "",
@@ -269,11 +271,15 @@ export function CreateScheduledTaskDialog({
 }: {
   open: boolean;
   onOpenChange: (open: boolean) => void;
+  /** The opener chooses where keyboard focus returns on close. */
+  onCloseAutoFocus?: (event: Event) => void;
   /** Seed values applied when opening from a template card. */
   initialName?: string;
   initialPrompt?: string;
   /** Open on a Jira/Slack/GitHub/Linear trigger template instead of a plain prompt. */
   initialTrigger?: TriggerSource | null;
+  /** The owning project selected by a project-scoped setup entry point. */
+  initialProject?: { id: string; name: string };
   initialTemplateId?: AutomationTemplateId;
   /** RRULE a new automation starts from, for example from a space's link. */
   initialSchedule?: string;
@@ -647,6 +653,11 @@ export function CreateScheduledTaskDialog({
     () => (editingTask?.rrule ? parseRRuleToScheduleModel(editingTask.rrule) : null),
     [editingTask],
   );
+  // A new automation's default schedule runs at a random minute, so the automations that keep
+  // it don't all start together. The minute is chosen once per draft, after /v1/info settles,
+  // and replaces only the untouched default.
+  const draftScheduleRef = useRef<ScheduleModel>(DEFAULT_SCHEDULE_MODEL);
+  const draftMinuteChosenRef = useRef(false);
 
   // Seed Name/Prompt on the closed→open transition ONLY. Keying off the
   // transition (not `open` being true) means we never clobber the user's edits
@@ -659,6 +670,8 @@ export function CreateScheduledTaskDialog({
     if (open && !wasOpen.current) {
       typedSinceOpenRef.current = false;
       typeDrafts.current = {};
+      draftScheduleRef.current = DEFAULT_SCHEDULE_MODEL;
+      draftMinuteChosenRef.current = false;
       setSourceSwitch(null);
       editSourceDrafts.current = {};
       setSwitchedWorkerSettings(null);
@@ -765,13 +778,16 @@ export function CreateScheduledTaskDialog({
         setScheduleUnsupported(
           !(initialTrigger && !sourceSession) && Boolean(initialSchedule) && prefilled === null,
         );
+        // A schedule the draft opens with keeps its minute, even one this form can't show.
+        draftMinuteChosenRef.current =
+          !(initialTrigger && !sourceSession) && Boolean(initialSchedule);
         setHostId("");
         setWorkspace("");
         setBaseBranch(null);
         setNotifications(true);
         setSandboxMode(false);
-        setProjectChoice(null);
-        setPickedProjectId(null);
+        setProjectChoice(initialProject?.name ?? null);
+        setPickedProjectId(initialProject?.id ?? null);
         setMcpServices([]);
       }
       setError(null);
@@ -782,6 +798,7 @@ export function CreateScheduledTaskDialog({
     initialName,
     initialPrompt,
     initialTrigger,
+    initialProject,
     initialSchedule,
     defaultTriggerSchedule,
     editingTask,
@@ -792,6 +809,14 @@ export function CreateScheduledTaskDialog({
     lockedWorkflow,
     workflowsEnabled,
   ]);
+
+  useEffect(() => {
+    if (!open || isEdit || curationPending || draftMinuteChosenRef.current) return;
+    draftMinuteChosenRef.current = true;
+    const randomized = randomMinuteScheduleModel();
+    draftScheduleRef.current = randomized;
+    setSchedule((current) => (current === DEFAULT_SCHEDULE_MODEL ? randomized : current));
+  }, [open, isEdit, curationPending]);
 
   // A new task starts on a server sandbox when one is offered, so it doesn't
   // depend on the creator's machine being online at fire time; otherwise it pins
@@ -1690,7 +1715,7 @@ export function CreateScheduledTaskDialog({
       },
     );
     setSchedule(
-      draft?.schedule ?? (next === "schedule" ? DEFAULT_SCHEDULE_MODEL : defaultTriggerSchedule),
+      draft?.schedule ?? (next === "schedule" ? draftScheduleRef.current : defaultTriggerSchedule),
     );
     setTimezone(draft?.timezone ?? timezone);
     setSessionMode(draft?.sessionMode ?? (next === "schedule" ? "new" : "continue"));
@@ -1969,6 +1994,7 @@ export function CreateScheduledTaskDialog({
   return (
     <Dialog open={open} onOpenChange={handleOpenChange}>
       <DialogContent
+        onCloseAutoFocus={onCloseAutoFocus}
         className="flex max-h-[90vh] flex-col gap-0 overflow-hidden p-0 sm:max-w-[720px]"
         data-testid="create-scheduled-task-dialog"
         onOpenAutoFocus={(event) => {
@@ -3190,6 +3216,10 @@ const TRIGGER_SCHEDULE_MODEL: ScheduleModel = {
 };
 
 const HOURLY_SCHEDULE_MODEL: ScheduleModel = { ...DEFAULT_SCHEDULE_MODEL, preset: "hourly" };
+
+function randomMinuteScheduleModel(): ScheduleModel {
+  return { ...DEFAULT_SCHEDULE_MODEL, minute: Math.floor(Math.random() * 60) };
+}
 
 /** How an older task with no pinned host reads; the task detail page uses the same words. */
 const UNPINNED_HOST_LABEL = "Most recently active host";

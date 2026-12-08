@@ -40,6 +40,8 @@ export const SPACE_LIMITS = {
   maxIdentifierLength: 64,
   /** Characters an app may put in a New session prompt; the prompt travels in the page URL. */
   maxSessionPromptLength: 6000,
+  /** Maximum character length of an external URL passed to `navigation.v1.openUrl`. */
+  maxExternalUrlLength: 4096,
   maxOperationIdLength: 128,
   maxJsonDepth: 16,
   maxJsonNodes: 16_384,
@@ -76,6 +78,7 @@ export const SPACE_NAVIGATION_METHODS = [
   "navigation.v1.newSession",
   "navigation.v1.openSession",
   "navigation.v1.newAutomation",
+  "navigation.v1.openUrl",
 ] as const;
 
 /**
@@ -124,6 +127,7 @@ export const SPACE_METHOD_CAPABILITY: Record<SpaceMethod, SpaceCapability | null
   "navigation.v1.newSession": null,
   "navigation.v1.openSession": null,
   "navigation.v1.newAutomation": null,
+  "navigation.v1.openUrl": null,
   "agent.v1.request": null,
   "agent.v1.progress": null,
   "ui.v1.selection": null,
@@ -137,6 +141,7 @@ export const SPACE_MUTATING_METHODS: ReadonlySet<SpaceMethod> = new Set<SpaceMet
   "navigation.v1.newSession",
   "navigation.v1.openSession",
   "navigation.v1.newAutomation",
+  "navigation.v1.openUrl",
   "agent.v1.request",
 ]);
 
@@ -370,12 +375,24 @@ export interface SpaceThemeMessage {
   theme: SpaceTheme;
 }
 
+/**
+ * The viewer's decision on letting the space see their sessions is open (`pending`) or made. While
+ * it is open, the deadlines of the frame's `sessions.v1.*` calls do not run: they wait for the viewer.
+ */
+export interface SpaceSessionsConsentMessage {
+  v: typeof SPACE_PROTOCOL_VERSION;
+  kind: "event";
+  event: "sessions.consent";
+  pending: boolean;
+}
+
 export type SpaceHostMessage =
   | SpaceInitMessage
   | SpaceResponseMessage
   | SpaceAgentStartingMessage
   | SpacePendingInputEventMessage
   | SpacePendingInputClosedMessage
+  | SpaceSessionsConsentMessage
   | SpaceThemeMessage;
 
 const REQUEST_ID_PATTERN = /^[A-Za-z0-9_-]{1,64}$/;

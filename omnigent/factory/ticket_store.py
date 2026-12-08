@@ -75,7 +75,7 @@ from omnigent.db.utils import (
 from omnigent.entities import Project
 from omnigent.factory.session_ids import UUID_SESSION_IDS, SessionIdCodec, public_session_id
 from omnigent.factory.stages import STAGES_MAX
-from omnigent.factory.ticket_kinds import project_kinds
+from omnigent.factory.ticket_kinds import is_kind_id, project_kinds
 from omnigent.stores.project_store.sqlalchemy_store import project_entity
 from omnigent.util.uuid import parse_uuid as parse_id
 
@@ -150,7 +150,7 @@ RELATED_IDS_MAX = 32
 #: Rows each delete transaction removes.
 DELETE_BATCH = 200
 #: The fields tickets filter on, each with its own index.
-FILTER_FIELDS = ("owner",)
+FILTER_FIELDS = ("owner", "kind")
 #: The filter value that selects tickets without one (SQL NULL). No owner id is empty, so
 #: it can't collide with a real value.
 FILTER_NULL = ""
@@ -237,14 +237,16 @@ class FilterLanes:
     has_more: bool
 
 
-def ticket_filter(*, owner: str | None = None) -> TicketFilter | None:
-    """The owner filter given, in its stored form, or ``None`` when there's none.
-
-    An empty value (:data:`FILTER_NULL`) selects tickets without an owner; any other value
-    matches the canonical id exactly, as :func:`owner_filter_id` stores it.
-
-    :raises TicketStoreError: For a value no ticket can hold.
-    """
+def ticket_filter(*, owner: str | None = None, kind: str | None = None) -> TicketFilter | None:
+    """One indexed filter in its stored form; an empty value selects SQL NULL."""
+    if owner is not None and kind is not None:
+        raise TicketStoreError("give one indexed ticket filter")
+    if kind is not None:
+        if kind == FILTER_NULL:
+            return TicketFilter("kind", None)
+        if not is_kind_id(kind):
+            raise TicketStoreError("kind is not a stored kind id")
+        return TicketFilter("kind", kind)
     if owner is None:
         return None
     if owner == FILTER_NULL:
@@ -656,8 +658,8 @@ class SqlAlchemyProjectTicketStore:
         return exact
 
     def filter_groups(self) -> tuple[str, ...]:
-        """The filter fields this database compares exactly, so each lane holds one value."""
-        return FILTER_FIELDS if self.owner_comparisons_exact() else ()
+        """Exact indexed groups; Kind ids are constrained to canonical lowercase ASCII."""
+        return FILTER_FIELDS if self.owner_comparisons_exact() else ("kind",)
 
     # ── Tickets ─────────────────────────────────────────────────────────────
 
@@ -862,16 +864,18 @@ class SqlAlchemyProjectTicketStore:
         *,
         stage_id: str | None = None,
         owner: str | None = None,
+        kind: str | None = None,
         stage_ids: Sequence[str] = (),
         after: str | None = None,
         limit: int = 50,
     ) -> Page[Ticket]:
-        """A bounded ticket page, optionally in one stage and with one owner (see
+        """A bounded ticket page, optionally in one stage and with an indexed value (see
         :meth:`_list_tickets`), without the role names a user-facing view needs."""
         return self._list_tickets(
             project_id,
             stage_id=stage_id,
             owner=owner,
+            kind=kind,
             stage_ids=stage_ids,
             after=after,
             limit=limit,
@@ -883,6 +887,7 @@ class SqlAlchemyProjectTicketStore:
         *,
         stage_id: str | None = None,
         owner: str | None = None,
+        kind: str | None = None,
         stage_ids: Sequence[str] = (),
         after: str | None = None,
         limit: int = 50,
@@ -892,6 +897,7 @@ class SqlAlchemyProjectTicketStore:
             project_id,
             stage_id=stage_id,
             owner=owner,
+            kind=kind,
             stage_ids=stage_ids,
             after=after,
             limit=limit,
@@ -904,16 +910,17 @@ class SqlAlchemyProjectTicketStore:
         *,
         stage_id: str | None = None,
         owner: str | None = None,
+        kind: str | None = None,
         stage_ids: Sequence[str] = (),
         after: str | None = None,
         limit: int = 50,
         include_roles: bool = False,
     ) -> tuple[Page[Ticket], dict[str, str | EnvelopeDecodeError]]:
-        """A project's tickets newest first, optionally in one stage and with one owner.
+        """A project's tickets newest first, optionally in one stage and one indexed lane.
 
         Unfiltered, served by ``ix_project_tickets_stage`` or ``ix_project_tickets_created``.
-        With *owner* (see :func:`ticket_filter`), each stage is one range of
-        ``ix_project_tickets_owner``: *stage_id*, or else each of the project's
+        With *owner* or *kind* (see :func:`ticket_filter`), each stage is one range of
+        the corresponding filter index: *stage_id*, or else each of the project's
         *stage_ids* (at most :data:`~omnigent.factory.stages.STAGES_MAX`), whose keys are
         merged before the page's rows are read. A row that leaves the listing between those
         reads is left out, so a page can be short, even empty: follow ``next_cursor``.
@@ -923,7 +930,7 @@ class SqlAlchemyProjectTicketStore:
         """
         project_id = _require_id(project_id, "project")
         limit = _page_limit(limit, TICKET_PAGE_MAX)
-        lane = ticket_filter(owner=owner)
+        lane = ticket_filter(owner=owner, kind=kind)
         cursor = None
         if after is not None:
             created_at, last_id = _split_cursor(after, 2)
@@ -2467,6 +2474,7 @@ def owner_filter_id(requested_by: str | None) -> str | None:
 
 _FILTER_INDEXES: dict[str, tuple[Any, str]] = {
     "owner": (SqlProjectTicket.owner_id, "ix_project_tickets_owner"),
+    "kind": (SqlProjectTicket.kind, "ix_project_tickets_kind"),
 }
 
 

@@ -411,17 +411,20 @@ def test_embedded_browser_guidance_names_registered_tools() -> None:
         assert name in EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
 
 
-def test_subagent_wake_notice_shape_matches_runner_notice() -> None:
+@pytest.mark.parametrize("pending", [None, 1, 2], ids=["count-free", "singular", "plural"])
+def test_subagent_wake_notice_shape_matches_runner_notice(pending: int | None) -> None:
     """
     The announced shape must track the notice the runner actually posts.
     """
-    expected = (
-        SUBAGENT_WAKE_NOTICE_SHAPE.replace("<agent>/<title>", "researcher/auth")
-        .replace("<status>", "completed")
-        .replace("<N>", "2")
+    expected = SUBAGENT_WAKE_NOTICE_SHAPE.replace("<agent>/<title>", "researcher/auth").replace(
+        "<status>", "completed"
     )
+    # Production uses no count; retain full-shape coverage for counted compatibility notices.
+    if pending is not None:
+        noun = "result" if pending == 1 else "results"
+        expected = expected.replace("— results waiting", f"— {pending} {noun} waiting")
     notice = _format_subagent_wake_notice(
-        agent="researcher", title="auth", status="completed", pending=2
+        agent="researcher", title="auth", status="completed", pending=pending
     )
     assert notice == expected
 

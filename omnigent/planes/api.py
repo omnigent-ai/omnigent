@@ -5,6 +5,8 @@ from typing import Any, Literal, Protocol
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from omnigent.stores.conversation_store import DeliveryClaim
+
 PLANE_API_VERSION = "1.1"
 PLANE_API_HEADER = "X-Omnigent-Plane-Api"
 PLANE_TOKEN_HEADER = "X-Omnigent-Plane-Token"
@@ -29,6 +31,8 @@ class TurnDeliveryRequest(BaseModel):
     text: str
     user_id: str | None
     automatic: str | None = None
+    label_keys: tuple[str, ...] | None = None
+    delivery_claim: DeliveryClaim | None = None
 
 
 class TurnDeliveryReply(BaseModel):

@@ -74,22 +74,6 @@ def _ticket(tickets: SqlAlchemyProjectTicketStore, project_id: str, stage: str) 
     ).id
 
 
-def test_settings_reject_unknown_keys_and_remove_cleared_values(
-    projects: SqlAlchemyProjectStore, settings: SqlAlchemyFactorySettingsStore
-) -> None:
-    """Unknown settings cannot be written, and clearing one preserves the other stored keys."""
-    project_id = uuid.uuid4().hex
-    projects.create(project_id, "Board", OWNER)
-    settings.update(
-        project_id, actor_user_id=OWNER, changes={"enabled": True, "mandate": "Ship it."}
-    )
-    with pytest.raises(OmnigentError) as refused:
-        settings.update(project_id, actor_user_id=OWNER, changes={"unknown_setting": True})
-    assert refused.value.code == ErrorCode.INVALID_INPUT
-    cleared = settings.update(project_id, actor_user_id=OWNER, changes={"mandate": None})
-    assert cleared is not None and factory_settings(cleared.config) == {"enabled": True}
-
-
 def _tickets_in(tickets: SqlAlchemyProjectTicketStore, project_id: str, stage: str) -> list[str]:
     return sorted(ticket.id for ticket in tickets.list_tickets(project_id, stage_id=stage).items)
 
@@ -697,6 +681,14 @@ def test_writes_change_only_the_keys_they_name(
 ) -> None:
     project_id = uuid.uuid4().hex
     projects.create(project_id, "Board", OWNER)
+    settings.update(
+        project_id, actor_user_id=OWNER, changes={"enabled": True, "mandate": "Ship it."}
+    )
+    with pytest.raises(OmnigentError) as refused:
+        settings.update(project_id, actor_user_id=OWNER, changes={"unknown_setting": True})
+    assert refused.value.code == ErrorCode.INVALID_INPUT
+    cleared = settings.update(project_id, actor_user_id=OWNER, changes={"mandate": None})
+    assert cleared is not None and factory_settings(cleared.config) == {"enabled": True}
     # A key only another server knows can't be written here, by anyone.
     for actor in (OWNER, MANAGER):
         with pytest.raises(OmnigentError) as unknown:
@@ -1150,7 +1142,7 @@ def test_absent_work_rules_preserve_the_legacy_kind_and_landing_contract() -> No
     digest = hashlib.sha256(
         json.dumps(rows, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
-    assert digest == "c6225fbd3667e17f9c32b8de8eb2ee68a89b11684a75b28ea1dc7a340d5facf5"
+    assert digest == "d67e36199d82c3a0cc809967e2e7cd52da0b2d1e96bbd3e30798c560b8b9dfe1"
 
     # Review/SHA diagnostics belong to landing, not the human question's routing.
     for approved in (None, "b" * 40):

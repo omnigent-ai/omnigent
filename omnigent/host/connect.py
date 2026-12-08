@@ -72,10 +72,12 @@ from omnigent.harness_availability import HARNESS_BINARY_MISSING, HarnessAvailab
 from omnigent.host import HOST_FATAL_EXIT_CODE
 from omnigent.host.daemon_lifecycle import DaemonLifecycleLock
 from omnigent.host.frames import (
+    DISK_STATUS_MAX_VOLUMES,
     HARNESS_NOT_CONFIGURED_ERROR_CODE,
     HOST_CAPABILITIES,
     LAUNCH_HANDLER_FAILED_ERROR_CODE,
     RUNNER_LOG_TAIL_HEADING,
+    SERVER_CAP_DISK_STATUS,
     SERVER_CAPABILITIES_HEADER,
     WORKSPACE_MISSING_ERROR_CODE,
     HostCloneRepositoryFrame,
@@ -86,6 +88,7 @@ from omnigent.host.frames import (
     HostCreateWorktreeResultFrame,
     HostDetectCredentialsFrame,
     HostDetectCredentialsResultFrame,
+    HostDiskStatusFrame,
     HostFrame,
     HostFsRequestFrame,
     HostFsResultFrame,
@@ -1401,6 +1404,7 @@ class HostProcess:
             self._interactive_shells = ["bash"]
         self._harness_tmp_parent = resolve_harness_tmp_parent()
         self._runners: dict[str, _RunnerHandle] = {}
+        self._disk_paths: set[Path] = set()
         from omnigent.onboarding.provider_config import load_config
 
         host_config = load_config().get("host", {})
@@ -2224,6 +2228,7 @@ class HostProcess:
             )
 
         workspace = Path(frame.workspace).expanduser()
+        self._remember_disk_path(workspace)
         workspace_recreated = False
         if frame.recovery and not workspace.is_dir():
             return self._launch_failed(
@@ -6111,6 +6116,7 @@ class HostProcess:
         if self._model_options_prewarm_task is not None:
             self._ensure_model_options_prewarm()
         self._ws = ws
+        disk_status_task = asyncio.create_task(self._disk_status_loop(ws))
         readiness_task = asyncio.create_task(
             self._harness_readiness_loop(
                 ws, published=(hello.configured_harnesses, hello.gateway_inference)
@@ -6160,6 +6166,9 @@ class HostProcess:
         finally:
             if (diagnostics := self._diagnostics_for(ws)) is not None:
                 diagnostics.freeze()
+            disk_status_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await disk_status_task
             recovery_task.cancel()
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await recovery_task
@@ -6170,6 +6179,40 @@ class HostProcess:
             with contextlib.suppress(asyncio.CancelledError, Exception):
                 await credential_probe_task
             await self._cancel_all_harness_logins()
+
+    def _remember_disk_path(self, path: Path) -> None:
+        if (
+            SERVER_CAP_DISK_STATUS in self._server_capabilities
+            and len(self._disk_paths) < DISK_STATUS_MAX_VOLUMES
+        ):
+            self._disk_paths.add(path)
+
+    async def _disk_status_loop(
+        self,
+        ws: websockets.asyncio.client.ClientConnection,
+    ) -> None:
+        """Report free disk space on connect and every few minutes, to a server that reads it."""
+        from omnigent.host.disk_status import (
+            DISK_STATUS_INTERVAL_S,
+            host_disk_paths,
+            read_disk_volumes,
+        )
+
+        if SERVER_CAP_DISK_STATUS not in self._server_capabilities:
+            return
+        while True:
+            paths = list(self._disk_paths)
+            try:
+                volumes = await asyncio.to_thread(read_disk_volumes, [*host_disk_paths(), *paths])
+                self._disk_paths.difference_update(paths)
+                for volume in volumes:
+                    self._remember_disk_path(Path(volume.path))
+            except Exception:
+                _logger.exception("Host disk status probe failed")
+                volumes = []
+            if volumes:
+                await self._send_text(ws, self._encode_frame(HostDiskStatusFrame(volumes=volumes)))
+            await asyncio.sleep(DISK_STATUS_INTERVAL_S)
 
     async def _session_recovery_loop(self, ws: websockets.asyncio.client.ClientConnection) -> None:
         """Only opted-in hosts request recovery after their local state is ready."""
@@ -6577,6 +6620,7 @@ class HostProcess:
             credentials_result = await asyncio.to_thread(self._handle_detect_credentials, frame)
             await self._send_text(ws, self._encode_frame(credentials_result))
         elif isinstance(frame, HostCreateWorktreeFrame):
+            self._remember_disk_path(Path(frame.repo_path).expanduser().parent)
             await self._send_text(
                 ws, self._encode_frame(await self._handle_create_worktree(frame))
             )
