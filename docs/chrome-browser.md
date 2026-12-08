@@ -114,6 +114,57 @@ whoever it is signed in as: read their mail and documents, and send or edit as
 them. Nothing stops an agent from doing so. Only sign it in on a host whose
 sessions you trust with that account.
 
+### Telling the tab which pages need a signed-in profile
+
+A deployment can tell the tab which pages mean the profile isn't signed in, so
+it says "This browser needs to be signed in to open this page." instead of
+showing a sign-in page that cannot succeed. The setting is JSON:
+
+```json
+{
+  "setup_start_url": "https://sso.example.com/start",
+  "setup_done_pattern": "https://app\\.example\\.com/home.*",
+  "needs_setup_patterns": ["https://sso\\.example\\.com/(signin|remediate).*"],
+  "first_setup_patterns": ["https://idp\\.example\\.com/.*"]
+}
+```
+
+- `setup_start_url`: where a guided sign-in starts. Required; a setting without
+  it is ignored.
+- `setup_done_pattern`: a page that loads only for a fully signed-in profile.
+- `needs_setup_patterns`: pages that always mean the profile needs signing in,
+  such as the account sign-in or remediation pages.
+- `first_setup_patterns`: pages that mean so only until the profile has been
+  signed in once, such as an identity provider's page that is also an ordinary
+  sign-in prompt.
+
+Patterns are Python regular expressions matched against the whole page
+address (`re.fullmatch`), so escape dots and end with `.*` to allow a query
+string. Patterns run against every page address the tab shows, so keep them
+simple and avoid ones that backtrack heavily, such as nested repeats like
+`(a+)+`. While a setting is present, Chrome's own managed-profile prompt
+(`chrome://managed-user-profile-notice`) is recognized too; without one, the tab
+never covers a page.
+
+Set it in `OMNIGENT_CHROME_BROWSER_PROFILE_SETUP` on the server, which sends
+it to every host that supports it while the `chrome_browser` feature is on
+(code that builds the server app can pass `chrome_browser_profile_setup` to
+`create_app` instead). A host without a server setting reads the same variable
+itself:
+
+```bash
+export OMNIGENT_CHROME_BROWSER_PROFILE_SETUP='{"setup_start_url": "https://sso.example.com/start"}'
+```
+
+When both are set, the server's value wins. The server reads its variable when
+it starts, so restart it after changing the value; the new value then reaches
+each host on its next connection, for sessions started after it. On the server, an
+empty or invalid value sends nothing, so each host falls back to its own
+variable; to turn the check off everywhere, unset it on the hosts too or turn
+off the `chrome_browser` feature. On a host, an empty value turns the check
+off, and invalid JSON or an invalid pattern also turns it off and logs one
+warning. Page addresses are never logged above debug level.
+
 ## Limits and safety
 
 - The DevTools protocol has no sign-in, so the runner only accepts an address
