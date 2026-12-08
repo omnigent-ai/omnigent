@@ -335,7 +335,7 @@ async def test_ticket_thread_reports_find_saved_labels_and_enforce_posting_limit
     previous_store.close()
     _with_tools(env.client, env.db_uri)
     timestamp = "1700000000000200" if reply_permalink else "1700000000000100"
-    permalink = f"https://example.slack.com/archives/C0FORWARD/p{timestamp}"
+    permalink = f"https://slack.com/archives/C0FORWARD/p{timestamp}"
     if reply_permalink:
         permalink += "?thread_ts=1700000000.000100&cid=C0FORWARD&tracking=ignored"
     label = {"key": "slack-thread", "value": permalink}

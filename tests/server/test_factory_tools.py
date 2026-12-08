@@ -244,6 +244,8 @@ async def test_tools_call_the_board_in_process_as_the_session(
     assert discovered.failures == {} and discovered.tool_names == expected_names
     assert len(discovered.schemas) == len(expected_names)
     assert [tool["name"] for tool in listed.json()["result"]["tools"]] == [
+        "slack_thread_reply_slot",
+        "slack_thread_reply_record",
         "line_stats_record",
         "kpis_get",
         "kpi_values_get",

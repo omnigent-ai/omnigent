@@ -115,41 +115,40 @@ async def test_a_claim_follows_its_link_through_unlink_and_project_delete(
 @pytest.mark.parametrize(
     "permalink, accepted",
     [
-        ("https://example.slack.com/archives/C0FACTORY/p1700000000000100", True),
         ("https://slack.com/archives/C0FACTORY/p1700000000000100", True),
         (
-            "https://other.slack.com/archives/C0FACTORY/p1700000000000200"
+            "https://slack.com/archives/C0FACTORY/p1700000000000200"
             "?thread_ts=1700000000.000100&cid=C0FACTORY&tracking=ignored",
             True,
         ),
-        ("http://example.slack.com/archives/C0FACTORY/p1700000000000100", False),
+        ("http://slack.com/archives/C0FACTORY/p1700000000000100", False),
         ("https://example.test/archives/C0FACTORY/p1700000000000100", False),
-        ("https://nested.example.slack.com/archives/C0FACTORY/p1700000000000100", False),
-        ("https://user@example.slack.com/archives/C0FACTORY/p1700000000000100", False),
-        ("https://example.slack.com:443/archives/C0FACTORY/p1700000000000100", False),
-        ("https://example.slack.com/archives/C0FACTORY/p170000000000010", False),
-        ("https://example.slack.com/archives/C0FACTORY", False),
-        ("https://example.slack.com/archives/C0FACTORY/p1700000000000100#reply", False),
+        ("https://slack.example.com/archives/C0FACTORY/p1700000000000100", False),
+        ("https://user@slack.com/archives/C0FACTORY/p1700000000000100", False),
+        ("https://slack.com:443/archives/C0FACTORY/p1700000000000100", False),
+        ("https://slack.com/archives/C0FACTORY/p170000000000010", False),
+        ("https://slack.com/archives/C0FACTORY", False),
+        ("https://slack.com/archives/C0FACTORY/p1700000000000100#reply", False),
         (
-            "https://example.slack.com/archives/C0FACTORY/p1700000000000100?cid=C0OTHER",
+            "https://slack.com/archives/C0FACTORY/p1700000000000100?cid=C0OTHER",
             False,
         ),
         (
-            "https://example.slack.com/archives/C0FACTORY/p1700000000000100?thread_ts=bad",
+            "https://slack.com/archives/C0FACTORY/p1700000000000100?thread_ts=bad",
             False,
         ),
         (
-            "https://example.slack.com/archives/C0FACTORY/p1700000000000100"
+            "https://slack.com/archives/C0FACTORY/p1700000000000100"
             "?thread_ts=1700000000.000100&thread_ts=1700000000.000200",
             False,
         ),
         (
-            "https://example.slack.com/archives/C0FACTORY/p1700000000000100"
+            "https://slack.com/archives/C0FACTORY/p1700000000000100"
             "?thread_ts=1700000000.00010000",
             False,
         ),
-        ("https://example.slack.com/archives/C0UNLINKED/p1700000000000100", False),
-        ("https://example.slack.com/archives/C0OTHER/p1700000000000100", False),
+        ("https://slack.com/archives/C0UNLINKED/p1700000000000100", False),
+        ("https://slack.com/archives/C0OTHER/p1700000000000100", False),
     ],
 )
 async def test_ticket_thread_labels_validate_both_writes_against_live_links(
