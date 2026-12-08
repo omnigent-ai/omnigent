@@ -10912,9 +10912,11 @@ def _seed_labelled_children(
 ) -> tuple[Conversation, Conversation]:
     """
     Seed two parents whose children tie on ``created_at``, repeat label values
-    and include archived rows, plus a grandchild carrying a matching label.
+    and include archived rows and recovery state, plus a grandchild carrying a
+    matching label.
     """
     import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.session_recovery import SessionRecovery
 
     parent = store.create_conversation()
     other = store.create_conversation()
@@ -10931,6 +10933,10 @@ def _seed_labelled_children(
         if index % 3 == 0:
             labels["native.call"] = f"call-{index % 25}"
         store.set_labels(child.id, labels)
+        if index >= 220:
+            # Newer than every task-2 child, so a match on it would displace them.
+            recovery = SessionRecovery(host_id="host-1", runner_id="runner-1", interrupted_at=1)
+            assert store.replace_session_recovery(child.id, None, recovery)
         if index % 7 == 0:
             store.update_conversation(child.id, archived=True)
     assert first_child is not None
@@ -10950,6 +10956,7 @@ def test_find_child_conversations_by_labels_matches_paging_the_listing(
     same rows, newest first with the listing's tiebreaker, without archived
     children, another parent's children or grandchildren.
     """
+    from omnigent.session_recovery import RECOVERY_LABEL_PREFIX
     from omnigent.stores.conversation_store import ConversationStore
 
     parent, other = _seed_labelled_children(conversation_store, monkeypatch)
@@ -10961,6 +10968,10 @@ def test_find_child_conversations_by_labels_matches_paging_the_listing(
         {"native.call": [f"call-{index}" for index in range(25)]},
         {"native.task": []},
         {"absent.key": ["task-1"]},
+        {f"{RECOVERY_LABEL_PREFIX}host_id": ['"host-1"']},
+        {"native.task": ["task-2"], f"{RECOVERY_LABEL_PREFIX}host_id": ['"host-1"']},
+        # More keys than one probe holds, so the keys are probed in batches.
+        {**{f"absent.{index}": ["task-1"] for index in range(200)}, "native.task": ["task-1"]},
     ]
     for owner in (parent, other):
         for labels in queries:

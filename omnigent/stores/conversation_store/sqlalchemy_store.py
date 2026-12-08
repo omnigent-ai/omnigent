@@ -1935,7 +1935,12 @@ class SqlAlchemyConversationStore(ConversationStore):
         """
         if limit is not None and limit < 1:
             raise ValueError("limit must be positive")
-        wanted = {key: frozenset(values) for key, values in labels.items() if values}
+        wanted = {
+            key: frozenset(values)
+            for key, values in labels.items()
+            # Hydration hides recovery labels, so no child carries one.
+            if values and not key.startswith(RECOVERY_LABEL_PREFIX)
+        }
         if not wanted:
             return []
         keys_per_probe = min(len(wanted), _CHILD_LABEL_PROBE_MAX_ROWS)
