@@ -237,6 +237,7 @@ def _labels(
         raise _invalid("Label keys must be unique")
     if len(checked) > LABELS_MAX:
         raise _invalid(f"A ticket can have at most {LABELS_MAX} labels")
+    factory.validate_ticket_labels(project, checked)
     if any(label["key"] == ASSIGNEE_LABEL for label in checked):
         roles = project_roles(factory.identities, project)
         checked = [
