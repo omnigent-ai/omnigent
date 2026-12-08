@@ -4347,7 +4347,7 @@ def register_core_routes(
         delete_worktree: bool = False,
         expected: Conversation | None = None,
     ) -> bool:
-        """Persist archive state and schedule the normal runner teardown."""
+        """Persist archive state, stopping runners only for explicit archives."""
         if expected is not None:
             if not archived or expected.id != session_id:
                 return False
@@ -4362,6 +4362,8 @@ def register_core_routes(
         # Only on archive→true; unarchiving leaves it pruned (reads as seen).
         if archived is True:
             _prune_session_read_state(session_id)
+            if expected is not None:
+                return True
             # Stop asynchronously after the archive commits and Undo grace elapses.
             # The deferred archived-flag check keeps an undone session's runner alive.
             # A session that archives itself is still mid-turn, so its teardown also

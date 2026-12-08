@@ -2688,11 +2688,7 @@ def create_app(
         run_retention_task: asyncio.Task[None] | None = None
         if automations_enabled and scheduled_task_store is not None:
             from omnigent.server import session_retention
-            from omnigent.server.scheduled import run_release
 
-            run_release.configure(
-                run_release.for_app(app_inst, conversation_store, scheduled_task_store)
-            )
             retention = session_retention.for_app(
                 app_inst,
                 conversation_store,
@@ -2905,9 +2901,6 @@ def create_app(
                 run_retention_task.cancel()
                 with suppress(asyncio.CancelledError):
                     await run_retention_task
-                from omnigent.server.scheduled import run_release
-
-                run_release.configure(None)
             if isinstance(scheduled_task_scheduler, PersistentTaskScheduler):
                 await scheduled_task_scheduler.stop()
             elif scheduled_task_scheduler is not None:

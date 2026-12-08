@@ -21,7 +21,6 @@ from omnigent.entities import NON_CONTENT_ITEM_TYPES, Agent, Conversation, Sched
 from omnigent.stores.conversation_store import (
     FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
     FORK_SOURCE_LABEL_KEY,
-    PERSON_CONTINUED_LABEL_KEY,
     SCHEDULED_TASK_ORIGIN_LABEL_KEY,
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
 )
@@ -33,7 +32,6 @@ SOURCE_RUN_OPENER = "Perform the task from this conversation again."
 _NEVER_COPIED_LABEL_KEYS = frozenset(
     {
         FORK_SOURCE_EXTERNAL_SESSION_LABEL_KEY,
-        PERSON_CONTINUED_LABEL_KEY,
         SCHEDULED_TASK_ORIGIN_LABEL_KEY,
         SCHEDULED_TASK_SOURCE_LABEL_KEY,
     }

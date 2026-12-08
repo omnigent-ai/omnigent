@@ -14,8 +14,11 @@ from omnigent.db.account_authority import account_authority_scope
 from omnigent.db.db_models import workspace_scope
 from omnigent.db.workspace_cache import WorkspaceScopedCache
 from omnigent.server.host_registry import host_owner_scope
-from omnigent.server.scheduled.run_release import created_by_scheduler
-from omnigent.stores.conversation_store import FAMILY_PIN_LABEL_PREFIX, PINNED_LABEL_KEY
+from omnigent.stores.conversation_store import (
+    FAMILY_PIN_LABEL_PREFIX,
+    PINNED_LABEL_KEY,
+    SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY,
+)
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation, ScheduledTask
@@ -59,7 +62,7 @@ def archivable(conv: Conversation | None, now: float) -> bool:
     """Whether a scheduler-created session is idle, unpinned and quiet enough to archive."""
     return (
         conv is not None
-        and created_by_scheduler(conv)
+        and SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY in (conv.labels or {})
         and not conv.archived
         and not pinned(conv)
         and conv.live_status not in ("running", "waiting")
@@ -134,18 +137,6 @@ class SessionRetention:
         protected.update(cursor.kept)
         if task.session_id:
             protected.add(task.session_id)
-        from omnigent.server.scheduled import run_release
-
-        for session_id in protected:
-            if run_release.pending(session_id):
-                continue
-            conv = await asyncio.to_thread(self._conversations.get_conversation, session_id)
-            if (
-                conv is not None
-                and conv.updated_at <= now - RECENT_SECONDS
-                and run_release.RunnerRelease.releasable(conv)
-            ):
-                run_release.schedule(session_id, delay=0)
         for page_number in range(RUN_PAGES_MAX):
             if cursor.after is None and page_number == 0:
                 runs, after = newest, newest_after
@@ -208,7 +199,7 @@ def for_app(
     *,
     identity: Callable[[ScheduledTask], Any] | None = None,
 ) -> SessionRetention:
-    """Use the same owner-authorized archive and runner teardown as the sessions API."""
+    """Use the owner-authorized archive without stopping the session's runner."""
     from starlette.requests import Request
 
     from omnigent.server.auth import RESERVED_USER_LOCAL

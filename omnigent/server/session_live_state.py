@@ -404,9 +404,6 @@ def persist_scheduled_run_completion(
             error=error,
             error_code=error_code,
         )
-        from omnigent.server.scheduled import run_release
-
-        run_release.schedule_from_thread(conversation_id)
 
     submit("scheduled_run_completion", _transition)
 

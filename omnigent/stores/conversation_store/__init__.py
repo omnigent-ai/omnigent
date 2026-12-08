@@ -257,7 +257,6 @@ PROJECT_IDENTITY_PENDING_LABEL_KEY = "omnigent.project_identity_pending"
 # Server-owned approval provenance, inherited independently of identity binding.
 ROLE_APPROVAL_REQUIRED_LABEL_KEY = "omnigent.role_approval_required"
 FAMILY_PIN_LABEL_PREFIX = "omnigent.family_pinned."
-PERSON_CONTINUED_LABEL_KEY = "omnigent.scheduled_task.person_continued"
 MAX_SESSION_FAMILY_MEMBERS = 100
 
 
@@ -293,7 +292,6 @@ _INSTANCE_SCOPED_LABEL_KEYS = frozenset(
         "omnigent.last_context_tokens",
         "omnigent.last_context_window",
         "omnigent.startup",
-        PERSON_CONTINUED_LABEL_KEY,
         CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY,
     }
 )

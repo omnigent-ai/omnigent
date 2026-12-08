@@ -1,4 +1,4 @@
-"""Guard automation runner release, reversible retention and bounded cross-workspace sweeps."""
+"""Guard reversible run retention, archive-only effects and bounded cross-workspace sweeps."""
 
 from __future__ import annotations
 
@@ -16,7 +16,6 @@ from sqlalchemy import event, insert
 
 from omnigent.db.db_models import SqlScheduledTaskRun, current_workspace_id, workspace_scope
 from omnigent.db.enum_codecs import encode_scheduled_task_run_status
-from omnigent.entities import MessageData, NewConversationItem
 from omnigent.host.frames import (
     HostHelloFrame,
     HostLaunchRunnerFrame,
@@ -35,13 +34,10 @@ from omnigent.runner.transports.ws_tunnel.frames import (
 )
 from omnigent.runtime import init as init_runtime
 from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server import session_live_state
 from omnigent.server.app import create_app
 from omnigent.server.feature_flags import resolve_feature_flags
 from omnigent.server.routes import sessions
 from omnigent.server.routes._sessions import orchestration
-from omnigent.server.scheduled.fire import FireDeps, build_on_fire
-from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store import (
@@ -56,10 +52,7 @@ from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from omnigent.stores.host_store import HostStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
 from omnigent.stores.scheduled_task_store.sqlalchemy_store import SqlAlchemyScheduledTaskStore
-from tests._helpers.polling import poll_until_async
-from tests.budgets import budget
 from tests.server.helpers import build_agent_bundle
-from tests.server.scheduled.test_scheduler import FakeScheduleSeam
 from tests.server.test_host_registry import FakeWebSocket
 
 pytestmark = pytest.mark.asyncio
@@ -68,22 +61,9 @@ pytestmark = pytest.mark.asyncio
 @dataclass
 class _Clock:
     value: float = field(default_factory=time.time)
-    sleeps: asyncio.Queue = field(default_factory=asyncio.Queue)
 
     def now(self) -> float:
         return self.value
-
-    async def sleep(self, delay: float) -> None:
-        waiting = asyncio.get_running_loop().create_future()
-        await self.sleeps.put((delay, waiting))
-        await waiting
-
-    async def tick(self, expected: float | None = None) -> None:
-        delay, waiting = await asyncio.wait_for(self.sleeps.get(), budget(15))
-        if expected is not None:
-            assert delay == expected
-        self.value += delay
-        waiting.set_result(None)
 
 
 @pytest.fixture
@@ -116,21 +96,7 @@ def setup(db_uri: str, tmp_path: Path):
         project_store=SqlAlchemyProjectStore(db_uri),
         feature_flags=resolve_feature_flags({"OMNIGENT_FEATURES": "-factory,-automations_v2"}),
     )
-    deps = FireDeps(
-        tasks,
-        agents,
-        conversations,
-        None,
-        hosts,
-        app.state.host_registry,
-        agent_cache=cache,
-        runner_router=app.state.runner_router,
-        tunnel_registry=app.state.tunnel_registry,
-        file_store=files,
-        artifact_store=artifacts,
-        app_state=app.state,
-    )
-    yield app, conversations, tasks, agent_id, deps
+    yield app, conversations, tasks, agent_id
     app.state.factory.close()
     for session_id in list(orchestration._pending_archive_stops):
         sessions._cancel_pending_archive_stop(session_id)
@@ -227,258 +193,72 @@ class _HostPeer:
         await asyncio.gather(*self.work, return_exceptions=True)
 
 
-# A real fire-to-release-to-message journey catches lifecycle wiring that isolated stop tests miss.
-@pytest.mark.parametrize(
-    "continued_by_person",
-    [False, True, "queued", "late_settlement", "trailing", "descendants", "source_copy"],
-)
-async def test_finished_run_releases_but_a_persons_new_work_does_not(setup, continued_by_person):
-    from omnigent.server.scheduled import run_release
+# Automatic archives must hide sessions without the manual archive's transport teardown.
+@pytest.mark.parametrize("archive_mode", ["automatic", "manual"])
+async def test_archiving_only_stops_a_runner_when_a_person_requests_it(
+    setup, monkeypatch, archive_mode
+):
+    from omnigent.server import session_retention
 
-    app, conversations, tasks, agent_id, deps = setup
-    clock = _Clock()
+    app, conversations, tasks, agent_id = setup
+    now = int(time.time())
+    clock = _Clock(now - 10000)
+    monkeypatch.setattr(time, "time", clock.now)
+    monkeypatch.setattr(sessions, "_ARCHIVE_STOP_UNDO_GRACE_S", 0.0)
     host_id = uuid.uuid4().hex
     peer = _HostPeer(app, conversations, host_id)
     peer.work.append(asyncio.create_task(peer.host()))
-    source_id = None
-    if continued_by_person == "source_copy":
-        from omnigent.server.scheduled.source_session import copy_session
-
-        source = conversations.create_conversation(
-            agent_id=agent_id, labels={run_release.PERSON_CONTINUED_LABEL_KEY: "true"}
-        )
-        conversations.append(
-            source.id,
-            [
-                NewConversationItem(
-                    type="message",
-                    response_id=uuid.uuid4().hex,
-                    data=MessageData(
-                        role="assistant",
-                        agent="default",
-                        content=[{"type": "output_text", "text": "Finished"}],
-                    ),
-                )
-            ],
-        )
-        copied = copy_session(
-            conversation_store=conversations,
-            file_store=deps.file_store,
-            artifact_store=deps.artifact_store,
-            source_id=source.id,
-            title="Automation source",
-            agent_id=agent_id,
-            created_by=None,
-            project_id=None,
-            carry_history_into_native=False,
-        )
-        assert run_release.PERSON_CONTINUED_LABEL_KEY not in copied.labels
-        assert (
-            run_release.PERSON_CONTINUED_LABEL_KEY
-            in conversations.get_conversation(source.id).labels
-        )
-        source_id = copied.id
-    task = tasks.create(
-        uuid.uuid4().hex,
-        "hourly",
-        "Summarize changes",
-        "FREQ=HOURLY",
-        None,
-        agent_id,
-        "UTC",
-        workspace="/repo",
+    task = tasks.create(uuid.uuid4().hex, "hourly", "Work", "FREQ=HOURLY", None, agent_id, "UTC")
+    candidate = conversations.create_conversation(
+        agent_id=agent_id,
         host_id=host_id,
-        source_session_id=source_id,
+        workspace="/repo",
+        labels={SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: uuid.uuid4().hex},
     )
-    timers = FakeScheduleSeam()
-    scheduler = ScheduledTaskScheduler(
-        tasks, build_on_fire(deps), now=clock.now, schedule_call=timers, cancel_call=timers.cancel
-    )
-    release = run_release.for_app(
-        app, conversations, tasks, sleep=clock.sleep, monotonic=clock.now
-    )
-    run_release.configure(release)
-    session_live_state.configure(conversations, tasks)
     try:
-        await scheduler.start()
-        await timers.fire_latest()
-        await poll_until_async(
-            lambda: bool(tasks.list_runs(task.id)[0]), timeout_s=budget(30), interval_s=0.01
+        launch = await sessions._launch_runner_on_host(
+            candidate, conversations, app.state.host_registry, peer.conn
         )
-        run = tasks.list_runs(task.id)[0][0]
-        assert run.status == "running", (
-            run.error,
-            [type(frame).__name__ for frame in peer.frames],
-            [str(work.exception()) for work in peer.work if work.done()],
-        )
-        session_id = run.conversation_id
-        assert session_id is not None
-        if continued_by_person == "queued":
+        assert not launch.error and not launch.error_code
+        conversations.set_session_live_status(candidate.id, "idle")
+        for offset in range(6):
+            conv = (
+                candidate if offset == 0 else conversations.create_conversation(agent_id=agent_id)
+            )
+            tasks.create_run(
+                uuid.uuid4().hex,
+                task.id,
+                "succeeded",
+                now - 10000 + offset,
+                conversation_id=conv.id,
+                finished_at=now - 10000 + offset,
+            )
+        peer.frames.clear()
+        peer.requests.clear()
+        clock.value = now
+        if archive_mode == "automatic":
+            result = await session_retention.for_app(app, conversations).sweep(now=now)
+            assert result.archived == [candidate.id]
+        else:
             async with httpx.AsyncClient(
                 transport=httpx.ASGITransport(app=app), base_url="http://test"
             ) as client:
-                response = await client.post(
-                    f"/v1/sessions/{session_id}/events",
-                    json={
-                        "type": "message",
-                        "data": {
-                            "role": "user",
-                            "content": [{"type": "text", "text": "Keep working here"}],
-                        },
-                    },
+                response = await client.patch(
+                    f"/v1/sessions/{candidate.id}", json={"archived": True}
                 )
-                assert response.status_code in (200, 202), response.text
-                assert not response.json().get("denied")
-            conversations.set_session_live_status(session_id, "running")
-        elif continued_by_person == "late_settlement":
-            conversations.set_session_live_status(session_id, "running")
+                assert response.status_code == 200, response.text
+        await asyncio.gather(*list(orchestration._pending_archive_stops.values()))
+        assert conversations.get_conversation(candidate.id).archived
+        if archive_mode == "automatic":
+            assert not peer.frames
+            assert not peer.requests
+            assert conversations.get_conversation(candidate.id).runner_id == launch.runner_id
         else:
-            conversations.set_session_live_status(session_id, "idle")
-        if continued_by_person == "descendants":
-            parent_id = session_id
-            for _ in range(2):
-                child = conversations.create_conversation(
-                    agent_id=agent_id,
-                    parent_conversation_id=parent_id,
-                    runner_id=conversations.get_conversation(session_id).runner_id,
-                )
-                conversations.set_session_live_status(child.id, "idle")
-                parent_id = child.id
-            unrelated = conversations.create_conversation(agent_id=agent_id)
-            conversations.set_runner_id(
-                unrelated.id, conversations.get_conversation(session_id).runner_id
-            )
-            assert not await release._runner_is_its_own(conversations.get_conversation(session_id))
-            conversations.clear_runner_id(unrelated.id)
-            assert await release._runner_is_its_own(conversations.get_conversation(session_id))
-        session_live_state.persist_scheduled_run_completion(
-            session_id, "succeeded", turn_completed=True
-        )
-        if continued_by_person == "queued":
-            observed = asyncio.get_running_loop().create_future()
-            asyncio.get_running_loop().call_soon(observed.set_result, None)
-            await observed
-            conversations.set_session_live_status(session_id, "idle")
-            await poll_until_async(
-                lambda: not run_release.pending(session_id), timeout_s=budget(15), interval_s=0.01
-            )
-            assert not any(isinstance(frame, HostStopRunnerFrame) for frame in peer.frames)
-            return
-        if continued_by_person is True:
-            delay, waiting = await asyncio.wait_for(clock.sleeps.get(), budget(15))
-            assert delay == 120
-            if continued_by_person is True:
-                async with httpx.AsyncClient(
-                    transport=httpx.ASGITransport(app=app), base_url="http://test"
-                ) as client:
-                    response = await client.post(
-                        f"/v1/sessions/{session_id}/events",
-                        json={
-                            "type": "message",
-                            "data": {
-                                "role": "user",
-                                "content": [{"type": "text", "text": "Keep working here"}],
-                            },
-                        },
-                    )
-                    assert response.status_code in (200, 202), response.text
-                    assert not response.json().get("denied")
-            clock.value += delay
-            waiting.set_result(None)
-            await poll_until_async(
-                lambda: not run_release.pending(session_id), timeout_s=budget(15), interval_s=0.01
-            )
-            assert not any(isinstance(frame, HostStopRunnerFrame) for frame in peer.frames)
-            return
-        settled_not_before = None
-        if continued_by_person == "late_settlement":
-            await poll_until_async(
-                lambda: not clock.sleeps.empty(), timeout_s=budget(15), interval_s=0.01
-            )
-            clock.value += 120
-            conversations.set_session_live_status(session_id, "idle")
-            await clock.tick()
-            settled_not_before = clock.value + 120
-        elif continued_by_person == "trailing":
-            await poll_until_async(
-                lambda: not clock.sleeps.empty(), timeout_s=budget(15), interval_s=0.01
-            )
-            conversations.append(
-                session_id,
-                [
-                    NewConversationItem(
-                        type="message",
-                        response_id=uuid.uuid4().hex,
-                        data=MessageData(
-                            role="assistant",
-                            agent="default",
-                            content=[{"type": "output_text", "text": "Finished"}],
-                        ),
-                    )
-                ],
-            )
-            await clock.tick(120)
-            settled_not_before = clock.value + 120
-            assert not any(isinstance(frame, HostStopRunnerFrame) for frame in peer.frames)
-        if settled_not_before is not None:
-            for _ in range(12):
-                await poll_until_async(
-                    lambda: (
-                        any(isinstance(frame, HostStopRunnerFrame) for frame in peer.frames)
-                        or not run_release.pending(session_id)
-                        or not clock.sleeps.empty()
-                    ),
-                    timeout_s=budget(15),
-                    interval_s=0.01,
-                )
-                if any(isinstance(frame, HostStopRunnerFrame) for frame in peer.frames):
-                    assert clock.value >= settled_not_before, (
-                        "Runner stopped before the full settled grace period"
-                    )
-                    break
-                assert run_release.pending(session_id), (
-                    "Trailing persistence abandoned the runner release"
-                )
-                await clock.tick()
-        else:
-            await clock.tick(120)
-        await poll_until_async(
-            lambda: any(isinstance(frame, HostStopRunnerFrame) for frame in peer.frames),
-            timeout_s=budget(15),
-            interval_s=0.01,
-        )
-        assert not conversations.get_conversation(session_id).archived
-        first_runner = next(
-            frame.runner_id for frame in peer.frames if isinstance(frame, HostStopRunnerFrame)
-        )
-        assert app.state.tunnel_registry.get(first_runner) is None
-        async with httpx.AsyncClient(
-            transport=httpx.ASGITransport(app=app), base_url="http://test"
-        ) as client:
-            response = await client.post(
-                f"/v1/sessions/{session_id}/events",
-                json={
-                    "type": "message",
-                    "data": {
-                        "role": "user",
-                        "content": [{"type": "text", "text": "Continue here"}],
-                    },
-                },
-            )
-            assert response.status_code in (200, 202), response.text
-            assert not response.json().get("denied")
-        launches = [frame for frame in peer.frames if isinstance(frame, HostLaunchRunnerFrame)]
-        assert len(launches) == 2
-        assert token_bound_runner_id(launches[-1].binding_token) != first_runner
+            assert any(isinstance(frame, HostStopRunnerFrame) for frame in peer.frames)
+            assert any(frame.method == "DELETE" for frame in peer.requests)
     finally:
-        scheduler.stop()
-        run_release.configure(None)
         await peer.close()
         await app.state.runner_router.aclose()
-        relay_tasks = [handle.task for handle in sessions._runner_relay_tasks.values()]
-        for relay in relay_tasks:
-            relay.cancel()
-        await asyncio.gather(*relay_tasks, return_exceptions=True)
 
 
 # This grid protects exceptions and pagination together, including reversible normal archiving.
@@ -502,7 +282,7 @@ async def test_finished_run_releases_but_a_persons_new_work_does_not(setup, cont
 async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
     from omnigent.server import session_retention
 
-    app, conversations, tasks, agent_id, _ = setup
+    app, conversations, tasks, agent_id = setup
     now = int(time.time())
     clock = _Clock(now - 10000)
     monkeypatch.setattr(time, "time", clock.now)
@@ -655,7 +435,7 @@ async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
 async def test_retention_task_pages_have_an_indexed_query_budget(setup):
     from omnigent.server import session_retention
 
-    app, conversations, tasks, agent_id, _ = setup
+    app, conversations, tasks, agent_id = setup
     for offset in range(session_retention.TASK_PAGE + 3):
         with workspace_scope(41 if offset % 2 else 42):
             tasks.create(

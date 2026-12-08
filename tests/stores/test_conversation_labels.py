@@ -21,7 +21,6 @@ from omnigent.entities import (
 )
 from omnigent.stores.conversation_store import (
     ARCHIVED_AT_LABEL_KEY,
-    PERSON_CONTINUED_LABEL_KEY,
     PINNED_LABEL_KEY,
     family_pinned_label_key,
     pinned_label_key,
@@ -481,23 +480,18 @@ def test_archive_stamps_archived_at_once_and_clears_on_unarchive(
     assert ARCHIVED_AT_LABEL_KEY not in restored.labels
 
 
-@pytest.mark.parametrize("label_key", [ARCHIVED_AT_LABEL_KEY, PERSON_CONTINUED_LABEL_KEY])
-def test_fork_does_not_inherit_source_lifecycle_labels(
+def test_fork_does_not_inherit_archived_at_label(
     conversation_store: SqlAlchemyConversationStore,
-    label_key: str,
 ) -> None:
-    """A fresh fork must not inherit its source's archived or human-takeover lifecycle."""
+    """A fork starts unarchived and must not inherit its source's archive time."""
     source = conversation_store.create_conversation()
-    if label_key == ARCHIVED_AT_LABEL_KEY:
-        conversation_store.update_conversation(source.id, archived=True)
-    else:
-        conversation_store.set_labels(source.id, {label_key: "true"})
+    conversation_store.update_conversation(source.id, archived=True)
 
     fork = conversation_store.fork_conversation(source.id)
     forked = conversation_store.get_conversation(fork.id)
     assert forked is not None
-    assert label_key not in forked.labels
-    assert label_key in conversation_store.get_conversation(source.id).labels
+    assert ARCHIVED_AT_LABEL_KEY not in forked.labels
+    assert ARCHIVED_AT_LABEL_KEY in conversation_store.get_conversation(source.id).labels
 
 
 def test_label_reads_use_exact_projection(
