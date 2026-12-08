@@ -138,6 +138,7 @@ class VoiceSettingsPayload(BaseModel):
         default=None, max_length=MAX_CONVERSATION_INSTRUCTIONS_CHARS
     )
     conversation_turn_mode: Literal["manual", "silence"] = "manual"
+    conversation_live_dispatch: Literal["confirm", "auto"] | None = None
     cloud_opt_in: bool = False
 
 
@@ -151,6 +152,15 @@ class CreateVoiceSessionPayload(BaseModel):
     voice: str | None = Field(default=None, max_length=64)
     profile: str | None = Field(default=None, max_length=128)
     instructions: str | None = Field(default=None, max_length=MAX_CONVERSATION_INSTRUCTIONS_CHARS)
+    auto_dispatch: bool = False
+
+
+class UpdateVoiceSessionBody(BaseModel):
+    """Request payload for ``PATCH /v1/voice/sessions/{id}``."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    auto_dispatch: bool
 
 
 class NegotiateVoiceSessionPayload(BaseModel):
@@ -686,9 +696,17 @@ def create_voice_router(
     ) -> dict[str, Any]:
         """Create an authorized, session-bound OpenAI Realtime conversation session."""
         _reject_agent_http(request)
-        user_id, _ = require_voice_user(request, auth_provider)
+        user_id, single_user = require_voice_user(request, auth_provider)
         target_session_id = body.target_session_id.strip()
-        await require_session_scope(request, target_session_id, "read")
+        await require_session_scope(
+            request, target_session_id, "change" if body.auto_dispatch else "read"
+        )
+        cfg = load_voice_config(server_config)
+        if body.auto_dispatch and not cfg.live_auto_dispatch_allowed(single_user=single_user):
+            raise HTTPException(
+                status_code=403,
+                detail="Live auto-dispatch is disabled by server policy.",
+            )
         clean_profile = body.profile.strip() if body.profile is not None else None
         try:
             model, voice = await live_selection(user_id, body.profile, body.model, body.voice)
@@ -704,8 +722,52 @@ def create_voice_router(
                 voice=voice,
                 profile=clean_profile,
                 custom_instructions=custom_instructions,
+                auto_dispatch=body.auto_dispatch,
+                auth_headers=extract_auth_headers(request.headers),
+                single_user=single_user,
             )
             return session.snapshot()
+        except VoiceProviderError as exc:
+            raise HTTPException(
+                status_code=_http_status_for_voice_error(exc.code), detail=exc.safe_message
+            ) from exc
+
+    @router.patch(
+        "/voice/sessions/{voice_session_id}",
+        dependencies=[Depends(require_trusted_origin), Depends(require_json_content_type)],
+    )
+    async def update_voice_session(
+        request: Request, voice_session_id: str, body: UpdateVoiceSessionBody
+    ) -> dict[str, Any]:
+        """Update per-session live voice dispatch mode (confirm vs auto-dispatch)."""
+        _reject_agent_http(request)
+        user_id, single_user = require_voice_user(request, auth_provider)
+        try:
+            session = await manager.get_session(
+                voice_session_id,
+                actor_user_id=user_id,
+                require_level="edit" if body.auto_dispatch else "read",
+            )
+            await require_session_scope(
+                request,
+                session.target_session_id,
+                "change" if body.auto_dispatch else "read",
+            )
+            if body.auto_dispatch:
+                cfg = load_voice_config(server_config)
+                if not cfg.live_auto_dispatch_allowed(single_user=single_user):
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Live auto-dispatch is disabled by server policy.",
+                    )
+                await live_selection(user_id, session.profile, session.model, session.voice)
+            return await manager.set_auto_dispatch(
+                voice_session_id,
+                body.auto_dispatch,
+                actor_user_id=user_id,
+                auth_headers=extract_auth_headers(request.headers),
+                single_user=single_user,
+            )
         except VoiceProviderError as exc:
             raise HTTPException(
                 status_code=_http_status_for_voice_error(exc.code), detail=exc.safe_message
@@ -744,7 +806,10 @@ def create_voice_router(
             await require_session_scope(request, session.target_session_id, "read")
             await live_selection(user_id, session.profile, session.model, session.voice)
             return await manager.negotiate_webrtc(
-                voice_session_id, actor_user_id=user_id, sdp_offer=body.sdp
+                voice_session_id,
+                actor_user_id=user_id,
+                sdp_offer=body.sdp,
+                auth_headers=extract_auth_headers(request.headers),
             )
         except VoiceProviderError as exc:
             raise HTTPException(

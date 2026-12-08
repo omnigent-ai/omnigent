@@ -226,6 +226,19 @@ servers allow custom cloud selections whenever `allow_cloud` is enabled. Each
 caller must opt in before starting a cloud request. The server does not switch
 to another paid provider on failure.
 
+Live voice delegation requires explicit per-turn confirmation by default
+(`conversation_live_dispatch: "confirm"` in `GET`/`PUT /v1/settings/voice`).
+Operators can opt in to automatic dispatch (`conversation_live_dispatch: "auto"`)
+in **Settings → Voice** or toggle it per live session in the Live dock via
+`PATCH /v1/voice/sessions/{voice_session_id}` (which updates active Realtime
+instructions over the sideband). Server policy controls availability through
+`voice.allow_live_auto_dispatch` (or `OMNIGENT_VOICE_ALLOW_LIVE_AUTO_DISPATCH`):
+it defaults to allowed on single-user servers and disabled on shared multi-user
+servers unless explicitly enabled, and is advertised as
+`live_auto_dispatch_allowed` in `GET /v1/voice/capabilities`. Direct `!shell`
+input remains blocked through voice in both modes, and coding-session approval
+prompts remain visual-only.
+
 Model and voice lists advertised for cloud providers act as open-by-default UI
 presets unless an operator pins explicit allowlists in YAML
 (`voice.providers.<provider>.stt_models`, `tts_models`, or `voices`). Unpinned
@@ -294,8 +307,13 @@ replacement previews; committed segments are appended once.
 2. Capture speech, normalize transcript and maintain a bounded context of
    prior turns and corrections. A partial/uncertain transcript may drive
    read-only speculation but never mutation. Resolve target and clarify
-   ambiguous intent. The initial live integration requires an explicit
-   dispatch confirmation for new work or steering.
+   ambiguous intent. Live delegation defaults to explicit dispatch confirmation
+   (`conversation_live_dispatch: "confirm"`). When server policy allows it
+   (`voice.allow_live_auto_dispatch`), an operator may opt in to auto-dispatch
+   (`"auto"`, or toggle mid-session via `PATCH /v1/voice/sessions/{id}`); if
+   policy is revoked or session dispatch credentials fail, `submit_user_turn`
+   falls back to a `pending_confirmation` card. `!shell` commands stay blocked
+   and protected coding-session approvals remain visual-only.
 3. Translate delegation into a narrow application-owned request, e.g.
    `get_session_status`, `submit_user_turn`, `get_turn_status`.
    Validate typed arguments server-side; allowlist targets; use the same

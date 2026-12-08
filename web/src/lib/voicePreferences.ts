@@ -23,6 +23,7 @@ import {
   normalizeVoicePreferences,
   parseServerPreferences,
   type VoicePreferences,
+  type VoicePreferencesPatch,
 } from "./voicePolicy";
 
 export { omitMarkdownBlocks, sanitizeTextForSpeech, type SanitizedSpeech } from "./speechSanitizer";
@@ -32,6 +33,7 @@ export {
   buildDictationStartOptions,
   effectiveSpeechSpeed,
   findProvider,
+  formatConversationFooterSummary,
   isCloudVoiceProvider,
   isValidVoiceProviderId,
   normalizeConversationInstructions,
@@ -40,6 +42,7 @@ export {
   resolveEffectiveConversation,
   resolveEffectiveStt,
   resolveEffectiveTts,
+  resolveLiveAutoDispatchAllowed,
   selectLiveConversationProvider,
   sttProfileSettings,
   ttsProfileSettings,
@@ -50,7 +53,9 @@ export {
   type LiveConversationProviderMatch,
   type VoiceConversationMode,
   type VoiceConversationTurnMode,
+  type VoiceLiveDispatchMode,
   type VoicePreferences,
+  type VoicePreferencesPatch,
 } from "./voicePolicy";
 
 export type VoiceConfigStatus = "loading" | "ready" | "unsupported" | "error";
@@ -263,7 +268,7 @@ export async function fetchVoiceSettings(): Promise<VoicePreferences | null> {
 }
 
 export function saveVoiceSettings(
-  patch: Partial<VoicePreferences>,
+  patch: VoicePreferencesPatch,
   scope = voiceScopeKey(),
 ): Promise<void> {
   const owner = currentState(scope);

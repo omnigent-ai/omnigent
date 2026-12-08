@@ -10,14 +10,21 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
-import type { VoiceProfileCapability, VoiceProviderCapability } from "@/lib/capabilities";
+import type {
+  VoiceCapabilities,
+  VoiceProfileCapability,
+  VoiceProviderCapability,
+} from "@/lib/capabilities";
 import {
   MAX_CONVERSATION_INSTRUCTIONS_CHARS,
   normalizeConversationInstructions,
+  resolveLiveAutoDispatchAllowed,
   type VoicePreferences,
+  type VoicePreferencesPatch,
 } from "@/lib/voicePreferences";
 import {
   VOICE_CONVERSATION_INSTRUCTIONS_ENTRY,
+  VOICE_CONVERSATION_LIVE_DISPATCH_ENTRY,
   VOICE_CONVERSATION_MODE_ENTRY,
   VOICE_CONVERSATION_MODEL_ENTRY,
   VOICE_CONVERSATION_PROFILE_ENTRY,
@@ -30,16 +37,18 @@ import { PresetOrCustomSelect } from "./PresetOrCustomSelect";
 
 export interface VoiceConversationSectionProps {
   prefs: VoicePreferences;
+  caps?: VoiceCapabilities | null;
   liveDescriptor: VoiceProviderCapability | undefined;
   liveProfiles: readonly VoiceProfileCapability[];
   customCloudAllowed: boolean;
   canCustomizeLive: boolean;
   disabled: boolean;
-  onPersistPrefs: (patch: Partial<VoicePreferences>) => Promise<void>;
+  onPersistPrefs: (patch: VoicePreferencesPatch) => Promise<void>;
 }
 
 export function VoiceConversationSection({
   prefs,
+  caps = null,
   liveDescriptor,
   liveProfiles,
   customCloudAllowed,
@@ -62,6 +71,8 @@ export function VoiceConversationSection({
   }, [canCustomizeLive, instructionsDraft, onPersistPrefs, prefs.conversation_instructions]);
 
   const liveAvailable = liveDescriptor?.available === true;
+  const liveAutoDispatchAllowed = resolveLiveAutoDispatchAllowed(caps);
+  const liveAutoDispatchBlockedByPolicy = caps !== null && !liveAutoDispatchAllowed;
 
   return (
     <SettingsGroup
@@ -128,6 +139,48 @@ export function VoiceConversationSection({
               </SelectContent>
             </Select>
           </div>
+        </SettingsItem>
+      </div>
+
+      <div className="mt-4 border-t border-border pt-4">
+        <SettingsItem entry={VOICE_CONVERSATION_LIVE_DISPATCH_ENTRY}>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <SettingsEntryLabel entry={VOICE_CONVERSATION_LIVE_DISPATCH_ENTRY} />
+            <Select
+              disabled={disabled}
+              value={liveAutoDispatchAllowed ? prefs.conversation_live_dispatch : "confirm"}
+              onValueChange={(value) => {
+                if (value === "auto" && !liveAutoDispatchAllowed) return;
+                void onPersistPrefs({
+                  conversation_live_dispatch: value === "auto" ? "auto" : "confirm",
+                });
+              }}
+            >
+              <SelectTrigger
+                {...settingsControlProps(VOICE_CONVERSATION_LIVE_DISPATCH_ENTRY)}
+                className="w-60"
+                data-testid="voice-conversation-live-dispatch-select"
+              >
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem value="confirm">Confirm before dispatch</SelectItem>
+                <SelectItem value="auto" disabled={!liveAutoDispatchAllowed}>
+                  Auto-dispatch turns
+                  {liveAutoDispatchBlockedByPolicy ? " (Disabled by server policy)" : ""}
+                </SelectItem>
+              </SelectContent>
+            </Select>
+          </div>
+          {liveAutoDispatchBlockedByPolicy && (
+            <p
+              className="mt-2 text-xs text-muted-foreground"
+              data-testid="voice-live-dispatch-policy-notice"
+            >
+              Disabled by server policy. Live voice turns require explicit confirmation before
+              dispatch.
+            </p>
+          )}
         </SettingsItem>
       </div>
 

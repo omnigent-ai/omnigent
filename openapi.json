@@ -2997,6 +2997,11 @@
         "additionalProperties": false,
         "description": "Request payload for `POST /v1/voice/sessions`.",
         "properties": {
+          "auto_dispatch": {
+            "default": false,
+            "title": "Auto Dispatch",
+            "type": "boolean"
+          },
           "instructions": {
             "anyOf": [
               {
@@ -17546,6 +17551,21 @@
         "title": "UpdateSessionRequest",
         "type": "object"
       },
+      "UpdateVoiceSessionBody": {
+        "additionalProperties": false,
+        "description": "Request payload for `PATCH /v1/voice/sessions/{id}`.",
+        "properties": {
+          "auto_dispatch": {
+            "title": "Auto Dispatch",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "auto_dispatch"
+        ],
+        "title": "UpdateVoiceSessionBody",
+        "type": "object"
+      },
       "UpdateWorkflowRequest": {
         "additionalProperties": false,
         "description": "Request body for `PATCH /v1/workflows/{workflow_id}`; `None` keeps a field.",
@@ -17930,6 +17950,21 @@
               }
             ],
             "title": "Conversation Instructions"
+          },
+          "conversation_live_dispatch": {
+            "anyOf": [
+              {
+                "enum": [
+                  "confirm",
+                  "auto"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Live Dispatch"
           },
           "conversation_mode": {
             "default": "cascaded",
@@ -33023,6 +33058,59 @@
           }
         },
         "summary": "Get Voice Session",
+        "tags": [
+          "voice"
+        ]
+      },
+      "patch": {
+        "description": "Update per-session live voice dispatch mode (confirm vs auto-dispatch).",
+        "operationId": "update_voice_session_v1_voice_sessions__voice_session_id__patch",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "voice_session_id",
+            "required": true,
+            "schema": {
+              "title": "Voice Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/UpdateVoiceSessionBody"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Update Voice Session V1 Voice Sessions  Voice Session Id  Patch",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Update Voice Session",
         "tags": [
           "voice"
         ]

@@ -28,6 +28,7 @@ const mocks = vi.hoisted(() => ({
   liveCallbacks: null as VoiceLiveCallbacks | null,
   liveConnect: vi.fn(async () => {}),
   liveMatchesOptions: vi.fn(() => true),
+  liveSetAutoDispatch: vi.fn(),
   liveConfirm: vi.fn(),
   liveCancel: vi.fn(),
   liveInterruptPlayback: vi.fn(),
@@ -170,13 +171,15 @@ vi.mock("@/lib/voiceLive", async (importOriginal) => {
   return {
     ...actual,
     VoiceLiveClient: {
-      start: vi.fn(async (opts: { callbacks?: VoiceLiveCallbacks }) => {
+      start: vi.fn(async (opts: { autoDispatch?: boolean; callbacks?: VoiceLiveCallbacks }) => {
         mocks.liveCallbacks = opts.callbacks ?? null;
         return {
           voiceSessionId: "vs_test_1",
           isEnded: false,
+          isAutoDispatch: Boolean(opts.autoDispatch),
           matchesOptions: mocks.liveMatchesOptions,
           connect: mocks.liveConnect,
+          setAutoDispatch: mocks.liveSetAutoDispatch,
           setMuted: mocks.liveSetMuted,
           interruptPlayback: mocks.liveInterruptPlayback,
           confirmReceipt: mocks.liveConfirm,
@@ -212,6 +215,7 @@ describe("VoiceConversationPanel", () => {
     mocks.liveCallbacks = null;
     mocks.liveConnect.mockReset().mockResolvedValue(undefined);
     mocks.liveMatchesOptions.mockReset().mockReturnValue(true);
+    mocks.liveSetAutoDispatch.mockReset();
     mocks.liveConfirm.mockReset();
     mocks.liveCancel.mockReset();
     mocks.liveInterruptPlayback.mockReset();
@@ -804,5 +808,128 @@ describe("VoiceConversationPanel", () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+
+  it("hides Live auto-dispatch toggle when disallowed by server policy and deduplicates the Live dock footer", async () => {
+    mocks.voiceSettings = {
+      ...DEFAULT_VOICE_PREFERENCES,
+      cloud_opt_in: true,
+      conversation_mode: "live",
+      conversation_live_dispatch: "auto",
+    };
+    const capsDisallowed = {
+      ...mocks.serverInfo.voice,
+      live_auto_dispatch_allowed: false,
+    };
+    mocks.hostFetch.mockImplementation(async (path: string) => {
+      if (path === "/v1/voice/capabilities") return { ok: true, json: async () => capsDisallowed };
+      if (path === "/v1/settings/voice") return { ok: true, json: async () => mocks.voiceSettings };
+      return { ok: false, status: 404 };
+    });
+    await fetchVoiceCapabilities();
+    await fetchVoiceSettings();
+
+    render(
+      <VoiceConversationPanel
+        sessionId="sess_1"
+        sessionLabel="Ops"
+        isAgentRunning={false}
+        onSendTurn={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    expect(screen.queryByTestId("voice-live-dispatch-toggle")).toBeNull();
+
+    const footer = screen.getByTestId("voice-privacy-notice");
+    const footerText = footer.textContent ?? "";
+    expect(footerText).toContain("OpenAI Realtime WebRTC + server sideband");
+    expect(footerText).toContain("Ending voice never stops agent tasks");
+    expect(footerText.match(/OpenAI Realtime/g)).toHaveLength(1);
+
+    // Even when saved preference is "auto", connect sends autoDispatch: false when server disallows it.
+    fireEvent.click(screen.getByTestId("voice-live-connect"));
+    await waitFor(() => expect(VoiceLiveClient.start).toHaveBeenCalledTimes(1));
+    expect(vi.mocked(VoiceLiveClient.start).mock.calls[0][0]).toMatchObject({
+      autoDispatch: false,
+    });
+  });
+
+  it("toggles per-session Live auto-dispatch pre-connect and mid-session via PATCH, reverting on server rejection", async () => {
+    mocks.voiceSettings = {
+      ...DEFAULT_VOICE_PREFERENCES,
+      cloud_opt_in: true,
+      conversation_mode: "live",
+      conversation_live_dispatch: "confirm",
+    };
+    const capsAllowed = {
+      ...mocks.serverInfo.voice,
+      live_auto_dispatch_allowed: true,
+    };
+    mocks.hostFetch.mockImplementation(async (path: string) => {
+      if (path === "/v1/voice/capabilities") return { ok: true, json: async () => capsAllowed };
+      if (path === "/v1/settings/voice") return { ok: true, json: async () => mocks.voiceSettings };
+      return { ok: false, status: 404 };
+    });
+    await fetchVoiceCapabilities();
+    await fetchVoiceSettings();
+
+    render(
+      <VoiceConversationPanel
+        sessionId="sess_1"
+        sessionLabel="Ops"
+        isAgentRunning={false}
+        onSendTurn={vi.fn()}
+        onClose={vi.fn()}
+      />,
+    );
+
+    // Starts in confirm mode from preference, toggles pre-connect without calling PATCH
+    const toggle = screen.getByTestId("voice-live-dispatch-toggle");
+    expect(toggle).toHaveAttribute("aria-pressed", "false");
+    expect(toggle).toHaveTextContent("Confirm turns");
+
+    fireEvent.click(toggle);
+    expect(toggle).toHaveAttribute("aria-pressed", "true");
+    expect(toggle).toHaveTextContent("Auto-dispatch");
+    expect(mocks.liveSetAutoDispatch).not.toHaveBeenCalled();
+
+    // Connecting passes autoDispatch: true to VoiceLiveClient.start
+    fireEvent.click(screen.getByTestId("voice-live-connect"));
+    await waitFor(() => expect(screen.getByTestId("voice-live-mute")).toBeInTheDocument());
+    expect(vi.mocked(VoiceLiveClient.start).mock.calls[0][0]).toMatchObject({
+      autoDispatch: true,
+    });
+
+    // Mid-session toggle calls setAutoDispatch(false) via PATCH
+    mocks.liveSetAutoDispatch.mockResolvedValueOnce({ auto_dispatch: false });
+    fireEvent.click(screen.getByTestId("voice-live-dispatch-toggle"));
+    await waitFor(() => expect(mocks.liveSetAutoDispatch).toHaveBeenCalledWith(false));
+    expect(screen.getByTestId("voice-live-dispatch-toggle")).toHaveAttribute(
+      "aria-pressed",
+      "false",
+    );
+
+    // Server WS dispatch_mode_updated syncs toggle state
+    act(() => mocks.liveCallbacks?.onDispatchModeChange?.(true));
+    expect(screen.getByTestId("voice-live-dispatch-toggle")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+
+    // Rejected PATCH reverts toggle state and surfaces error
+    mocks.liveSetAutoDispatch.mockRejectedValueOnce(
+      new VoiceLiveHttpError(403, "Auto-dispatch disabled by server policy."),
+    );
+    fireEvent.click(screen.getByTestId("voice-live-dispatch-toggle"));
+    await waitFor(() =>
+      expect(screen.getByTestId("voice-error-banner")).toHaveTextContent(
+        "Auto-dispatch disabled by server policy.",
+      ),
+    );
+    expect(screen.getByTestId("voice-live-dispatch-toggle")).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
   });
 });

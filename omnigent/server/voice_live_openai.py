@@ -361,3 +361,29 @@ async def send_sideband_system_notice(
         _logger.warning("Timed out sending Realtime sideband confirmation notice")
     except Exception:  # noqa: BLE001 - confirmation dispatch already succeeded
         _logger.debug("Skipped Realtime sideband confirmation notice send")
+
+
+async def send_sideband_session_instructions(
+    ws: Any,
+    *,
+    instructions: str,
+    send_timeout_s: float = SIDEBAND_SEND_TIMEOUT_S,
+) -> None:
+    """Push updated Realtime session instructions over the active sideband WebSocket."""
+    try:
+        async with asyncio.timeout(send_timeout_s):
+            await ws.send(
+                json.dumps(
+                    {
+                        "type": "session.update",
+                        "session": {
+                            "type": "realtime",
+                            "instructions": instructions,
+                        },
+                    }
+                )
+            )
+    except TimeoutError:
+        _logger.warning("Timed out sending Realtime sideband session.update instructions")
+    except Exception:  # noqa: BLE001 - best-effort update must not fail mode toggle
+        _logger.debug("Skipped Realtime sideband session.update instructions send")

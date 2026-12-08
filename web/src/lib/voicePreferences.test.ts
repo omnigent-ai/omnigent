@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { VoiceCapabilities } from "./capabilities";
+import { parseVoiceCapabilities, type VoiceCapabilities } from "./capabilities";
 import { buildDictationUrl } from "./dictation";
 import * as identity from "./identity";
 import * as host from "./host";
@@ -9,6 +9,7 @@ import {
   confirmedVoiceSettings,
   fetchVoiceCapabilities,
   fetchVoiceSettings,
+  formatConversationFooterSummary,
   getVoiceConfigStatus,
   isCloudVoiceProvider,
   normalizeVoicePreferences,
@@ -18,6 +19,7 @@ import {
   resolveEffectiveConversation,
   resolveEffectiveStt,
   resolveEffectiveTts,
+  resolveLiveAutoDispatchAllowed,
   sanitizeTextForSpeech,
   saveVoiceSettings,
 } from "./voicePreferences";
@@ -903,5 +905,90 @@ describe("voicePreferences F4 save resilience and F5 older-server / retry semant
     expect(resolved.model).toBe("gemini-live-2.5");
     expect(resolved.voice).toBe("aoede");
     expect(resolved.blockedReason).toBeNull();
+  });
+
+  it("defaults conversation_live_dispatch to confirm, normalizes auto, persists patches, and parses live_auto_dispatch_allowed", async () => {
+    expect(DEFAULT_VOICE_PREFERENCES.conversation_live_dispatch).toBe("confirm");
+    expect(normalizeVoicePreferences({}).conversation_live_dispatch).toBe("confirm");
+    expect(
+      normalizeVoicePreferences({ conversation_live_dispatch: "auto" }).conversation_live_dispatch,
+    ).toBe("auto");
+    expect(
+      normalizeVoicePreferences({ conversation_live_dispatch: "invalid" })
+        .conversation_live_dispatch,
+    ).toBe("confirm");
+
+    const parsedLegacy = parseServerPreferences({
+      stt_provider: "auto",
+      tts_provider: "browser",
+      cloud_opt_in: false,
+    });
+    expect(parsedLegacy.conversation_live_dispatch).toBe("confirm");
+
+    const parsedAuto = parseServerPreferences({
+      ...DEFAULT_VOICE_PREFERENCES,
+      conversation_live_dispatch: "auto",
+    });
+    expect(parsedAuto.conversation_live_dispatch).toBe("auto");
+
+    const putSpy = vi
+      .spyOn(identity, "authenticatedFetch")
+      .mockResolvedValueOnce(Response.json(parsedAuto));
+    await saveVoiceSettings({ conversation_live_dispatch: "auto" });
+    expect(putSpy).toHaveBeenCalledWith(
+      "/v1/settings/voice",
+      expect.objectContaining({
+        method: "PUT",
+        body: JSON.stringify({ conversation_live_dispatch: "auto" }),
+      }),
+    );
+    expect(readVoicePreferences().conversation_live_dispatch).toBe("auto");
+
+    const capsAllowed = parseVoiceCapabilities({
+      ...SAMPLE_CAPS,
+      live_auto_dispatch_allowed: true,
+    });
+    const capsDisallowed = parseVoiceCapabilities({
+      ...SAMPLE_CAPS,
+      live_auto_dispatch_allowed: false,
+    });
+    const capsOmitted = parseVoiceCapabilities({ ...SAMPLE_CAPS });
+    expect(resolveLiveAutoDispatchAllowed(capsAllowed)).toBe(true);
+    expect(resolveLiveAutoDispatchAllowed(capsDisallowed)).toBe(false);
+    expect(resolveLiveAutoDispatchAllowed(capsOmitted)).toBe(false);
+    expect(resolveLiveAutoDispatchAllowed(null)).toBe(false);
+  });
+
+  it("deduplicates overlapping provider labels and destinations in the dock footer summary", () => {
+    expect(
+      formatConversationFooterSummary({
+        mode: "live",
+        label: "OpenAI Realtime (WebRTC + Sideband)",
+        dataDestination: "OpenAI Realtime WebRTC + server sideband",
+      }),
+    ).toBe("OpenAI Realtime WebRTC + server sideband");
+    expect(
+      formatConversationFooterSummary({
+        mode: "live",
+        label: "Gemini Live",
+        dataDestination: "Gemini Live API",
+      }),
+    ).toBe("Gemini Live API");
+    expect(
+      formatConversationFooterSummary({
+        mode: "live",
+        label: "Custom Live Voice",
+        dataDestination: "Local server",
+      }),
+    ).toBe("Custom Live Voice · Local server");
+    expect(
+      formatConversationFooterSummary({
+        mode: "cascaded",
+        label: "Turn-based (Automatic dictation → Agent → Browser Speech Synthesis)",
+        dataDestination: "Capture: Browser speech service · Playback: Local browser",
+      }),
+    ).toBe(
+      "Turn-based (Automatic dictation → Agent → Browser Speech Synthesis) · Capture: Browser speech service · Playback: Local browser",
+    );
   });
 });

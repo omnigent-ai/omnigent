@@ -95,6 +95,7 @@ REASON_UNSUPPORTED_PROVIDER = "unsupported_provider"
 # Environment variables.
 ALLOW_CLOUD_ENV = "OMNIGENT_VOICE_ALLOW_CLOUD"
 ALLOW_CUSTOM_CLOUD_ENV = "OMNIGENT_VOICE_ALLOW_CUSTOM_CLOUD"
+ALLOW_LIVE_AUTO_DISPATCH_ENV = "OMNIGENT_VOICE_ALLOW_LIVE_AUTO_DISPATCH"
 OPENAI_API_KEY_ENV = "OPENAI_API_KEY"
 OPENAI_VOICE_API_KEY_ENV = "OMNIGENT_VOICE_OPENAI_API_KEY"
 OPENAI_STT_MODEL_ENV = "OMNIGENT_VOICE_OPENAI_STT_MODEL"
@@ -138,6 +139,7 @@ DEFAULT_TTS_SPEED = 1.0
 VALID_TURN_DETECTION_MODES = frozenset({"server_vad", "manual"})
 VALID_CONVERSATION_MODES = frozenset({"cascaded", "live"})
 VALID_CONVERSATION_TURN_MODES = frozenset({"manual", "silence"})
+VALID_CONVERSATION_LIVE_DISPATCH_MODES = frozenset({"confirm", "auto"})
 
 _SAFE_ID_RE = re.compile(r"^[A-Za-z0-9._:/-]{1,128}$")
 _SAFE_VOICE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
@@ -336,6 +338,7 @@ class VoiceServerConfig:
     enabled: bool = True
     allow_cloud: bool = True
     allow_custom_cloud: bool = False
+    allow_live_auto_dispatch: bool | None = None
     default_profile: str = DEFAULT_VOICE_PROFILE
     profiles: dict[str, VoiceProfileSpec] = field(default_factory=dict)
     openai: CloudProviderConfig | None = None
@@ -343,6 +346,11 @@ class VoiceServerConfig:
 
     def custom_cloud_allowed(self, single_user: bool) -> bool:
         return self.enabled and self.allow_cloud and (single_user or self.allow_custom_cloud)
+
+    def live_auto_dispatch_allowed(self, *, single_user: bool) -> bool:
+        if self.allow_live_auto_dispatch is not None:
+            return bool(self.allow_live_auto_dispatch)
+        return bool(single_user)
 
     def cloud_provider(self, name: str) -> CloudProviderConfig | None:
         return {PROVIDER_OPENAI: self.openai, PROVIDER_ELEVENLABS: self.elevenlabs}.get(name)
@@ -734,6 +742,16 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
         if custom_cloud_env is not None
         else _enabled(voice_cfg.get("allow_custom_cloud", False))
     )
+    live_auto_dispatch_env = os.environ.get(ALLOW_LIVE_AUTO_DISPATCH_ENV)
+    if live_auto_dispatch_env is not None and live_auto_dispatch_env.strip():
+        allow_live_auto_dispatch: bool | None = _enabled(live_auto_dispatch_env)
+    elif (
+        "allow_live_auto_dispatch" in voice_cfg
+        and voice_cfg["allow_live_auto_dispatch"] is not None
+    ):
+        allow_live_auto_dispatch = _enabled(voice_cfg["allow_live_auto_dispatch"])
+    else:
+        allow_live_auto_dispatch = None
 
     raw_providers = voice_cfg.get("providers")
     providers_cfg = raw_providers if isinstance(raw_providers, Mapping) else {}
@@ -841,6 +859,7 @@ def load_voice_config(server_config: Mapping[str, Any] | None = None) -> VoiceSe
         enabled=enabled,
         allow_cloud=allow_cloud,
         allow_custom_cloud=allow_custom_cloud,
+        allow_live_auto_dispatch=allow_live_auto_dispatch,
         default_profile=default_profile,
         profiles=profiles,
         openai=openai_cfg,
@@ -1154,6 +1173,7 @@ def voice_capabilities(
         "enabled": cfg.enabled,
         "allow_cloud": cfg.allow_cloud,
         "custom_cloud_allowed": custom_allowed,
+        "live_auto_dispatch_allowed": cfg.live_auto_dispatch_allowed(single_user=single_user),
         "default_profile": cfg.default_profile,
         "default_dictation_engine": selected_engine,
         "profiles": [profile.to_dict() for profile in cfg.profiles.values()],
@@ -1225,6 +1245,7 @@ def default_voice_settings(config: VoiceServerConfig | None = None) -> dict[str,
         "conversation_voice": None,
         "conversation_instructions": None,
         "conversation_turn_mode": "manual",
+        "conversation_live_dispatch": "confirm",
         "cloud_opt_in": False,
     }
 
@@ -1355,6 +1376,14 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
         else "manual"
     )
 
+    conv_live_dispatch_raw = raw.get("conversation_live_dispatch", "confirm")
+    conversation_live_dispatch = (
+        conv_live_dispatch_raw.strip().lower()
+        if isinstance(conv_live_dispatch_raw, str)
+        and conv_live_dispatch_raw.strip().lower() in VALID_CONVERSATION_LIVE_DISPATCH_MODES
+        else "confirm"
+    )
+
     return {
         "profile": stt_profile if stt_profile == tts_profile else "custom",
         "stt_profile": stt_profile,
@@ -1373,5 +1402,6 @@ def normalize_voice_settings(raw: Any) -> dict[str, Any]:
         "conversation_voice": conversation_voice,
         "conversation_instructions": conversation_instructions,
         "conversation_turn_mode": conversation_turn_mode,
+        "conversation_live_dispatch": conversation_live_dispatch,
         "cloud_opt_in": cloud_opt_in,
     }

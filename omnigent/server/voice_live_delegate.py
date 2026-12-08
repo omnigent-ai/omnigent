@@ -289,7 +289,12 @@ def build_app_voice_live_manager(
                         body["error"].get("message"), str
                     ):
                         detail = body["error"]["message"]
-            return {"denied": True, "reason": detail, "message": detail}
+            return {
+                "denied": True,
+                "status_code": resp.status_code,
+                "reason": detail,
+                "message": detail,
+            }
         data = resp.json() if resp.content else {}
         return data if isinstance(data, dict) else {"queued": True}
 

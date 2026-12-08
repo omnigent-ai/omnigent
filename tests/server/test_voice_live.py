@@ -17,7 +17,11 @@ from fastapi.testclient import TestClient
 from omnigent.db.db_models import workspace_scope
 from omnigent.runtime import session_stream
 from omnigent.server.routes.voice import create_voice_router
-from omnigent.server.voice import ALLOW_CLOUD_ENV, OPENAI_API_KEY_ENV
+from omnigent.server.voice import (
+    ALLOW_CLOUD_ENV,
+    ALLOW_LIVE_AUTO_DISPATCH_ENV,
+    OPENAI_API_KEY_ENV,
+)
 from omnigent.server.voice_live import (
     MAX_CONCURRENT_TOOLS,
     MAX_LIVE_EVENT_QUEUE,
@@ -71,6 +75,7 @@ def _isolate_voice_env(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
     monkeypatch.setenv("OMNIGENT_CONFIG_HOME", str(tmp_path / "omnigent-config"))
     monkeypatch.setenv(OPENAI_API_KEY_ENV, "sk-live-secret-never-leak")
     monkeypatch.delenv(ALLOW_CLOUD_ENV, raising=False)
+    monkeypatch.delenv(ALLOW_LIVE_AUTO_DISPATCH_ENV, raising=False)
     monkeypatch.delenv(MAX_LIVE_SESSIONS_ENV, raising=False)
 
 
@@ -1610,3 +1615,445 @@ async def test_live_sideband_unexpected_error_and_call_id_length_bound() -> None
     assert session.state == "disconnected"
     assert hangups == ["rtc_unexpected_1"]
     await manager.shutdown()
+
+
+def test_live_session_instructions_tight_prompt_and_auto_dispatch_variants() -> None:
+    """Prompt enforces no-preamble brevity and distinct confirm vs auto-dispatch wording."""
+    from omnigent.server.voice_live import build_live_session_instructions
+
+    confirm_prompt = build_live_session_instructions("sess_42", auto_dispatch=False)
+    auto_prompt = build_live_session_instructions("sess_42", auto_dispatch=True)
+
+    for prompt in (confirm_prompt, auto_prompt):
+        assert "no spoken preamble" in prompt
+        assert "5–15 words" in prompt
+        assert "Always call submit_user_turn" in prompt
+        assert "pending_approvals" in prompt
+        assert "Never invent UI tabs" in prompt
+        assert "status 'accepted'" in prompt
+
+    assert "Ready to confirm." in confirm_prompt
+    assert "Auto-dispatch is active" not in confirm_prompt
+
+    assert "Auto-dispatch is active" in auto_prompt
+    assert '"Sent."' in auto_prompt
+    assert "fallback status 'pending_confirmation'" in auto_prompt
+
+
+async def test_live_auto_dispatch_executes_immediately_observes_turns_and_blocks_shell(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Auto-dispatch submits immediately, tracks turns, blocks !shell, and falls back safely."""
+    dispatched: list[tuple[str, str, str, dict[str, str]]] = []
+    auth_mode = {"status": 200}
+
+    async def dispatch_turn(
+        user_id: str | None,
+        session_id: str,
+        instruction: str,
+        idem_key: str,
+        auth_headers: Mapping[str, str],
+    ) -> dict[str, Any]:
+        del user_id
+        if auth_mode["status"] in {401, 403}:
+            return {
+                "denied": True,
+                "status_code": auth_mode["status"],
+                "reason": "Session token expired",
+            }
+        dispatched.append((session_id, instruction, idem_key, dict(auth_headers)))
+        return {"queued": True, "item_id": f"item_auto_{len(dispatched)}"}
+
+    def calls_handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/hangup"):
+            return httpx.Response(200, json={"ok": True})
+        return httpx.Response(
+            201,
+            headers={"Location": "/v1/realtime/calls/rtc_auto_1"},
+            text="v=0\r\ns=answer\r\n",
+        )
+
+    ws = _FakeSidebandWs()
+
+    async def fake_ws(*args: Any) -> _FakeSidebandWs:
+        return ws
+
+    manager = VoiceLiveManager(
+        dispatch_turn=dispatch_turn,
+        http_client_factory=lambda timeout, verify: httpx.AsyncClient(
+            transport=httpx.MockTransport(calls_handler), timeout=timeout
+        ),
+        ws_connector=fake_ws,
+    )
+
+    session = await manager.create_session(
+        actor_user_id="alice",
+        target_session_id="sess_auto",
+        auto_dispatch=True,
+        auth_headers={"Authorization": "Bearer initial-tok"},
+        single_user=True,
+    )
+    assert session.snapshot()["auto_dispatch"] is True
+    assert "initial-tok" not in repr(session)
+    assert "initial-tok" not in json.dumps(session.snapshot())
+
+    # Negotiating refreshes stored auth headers without leaking them.
+    await manager.negotiate_webrtc(
+        session.voice_session_id,
+        actor_user_id="alice",
+        sdp_offer="v=0\r\ns=offer\r\n",
+        auth_headers={"Authorization": "Bearer refreshed-tok"},
+    )
+
+    updates = manager.subscribe_events(session.voice_session_id, actor_user_id="alice")
+    snap_evt = await anext(updates)
+    assert snap_evt["session"]["auto_dispatch"] is True
+
+    # 1. Auto-dispatch executes submit_user_turn immediately with refreshed auth headers.
+    submitted = await manager.execute_delegation(
+        session,
+        tool_name="submit_user_turn",
+        arguments={"instruction": "Run pytest now", "idempotency_key": "auto-1"},
+    )
+    assert submitted["ok"] is True
+    assert submitted["status"] == "accepted"
+    assert "instruction" not in submitted["receipt"]
+    assert len(dispatched) == 1
+    assert dispatched[0][1] == "Run pytest now"
+    assert dispatched[0][3] == {"Authorization": "Bearer refreshed-tok"}
+    assert session.turn_observer is not None and not session.turn_observer.done()
+
+    accepted_evt = await asyncio.wait_for(anext(updates), timeout=2)
+    assert accepted_evt["type"] == "delegation_receipt_updated"
+    assert accepted_evt["receipt"]["status"] == "accepted"
+
+    # Turn observer updates receipt when session_stream reports completion.
+    session_stream.publish(
+        "sess_auto",
+        {
+            "type": "response.completed",
+            "response": {"id": "resp_auto_1"},
+            "input_stable_id": submitted["receipt"]["receipt_id"],
+        },
+    )
+    completed_evt = await asyncio.wait_for(anext(updates), timeout=2)
+    assert completed_evt["receipt"]["status"] == "completed"
+
+    # 2. Direct !shell commands remain blocked even with auto-dispatch enabled.
+    shell_blocked = await manager.execute_delegation(
+        session, tool_name="submit_user_turn", arguments={"instruction": "!ls -la"}
+    )
+    assert shell_blocked["ok"] is False
+    assert shell_blocked["error"] == "policy_denied"
+    assert len(dispatched) == 1
+
+    # 3. 401/403 inner dispatch failure falls back cleanly to pending_confirmation.
+    auth_mode["status"] = 401
+    auth_fallback = await manager.execute_delegation(
+        session,
+        tool_name="submit_user_turn",
+        arguments={"instruction": "Check git status", "idempotency_key": "auto-auth-fail"},
+    )
+    assert auth_fallback["ok"] is True
+    assert auth_fallback["status"] == "pending_confirmation"
+    auth_evt = await asyncio.wait_for(anext(updates), timeout=2)
+    assert auth_evt["type"] == "delegation_confirmation_required"
+    assert auth_evt["receipt"]["status"] == "pending_confirmation"
+    auth_mode["status"] = 200
+
+    # 4. Missing dispatch_auth_headers fails closed to pending_confirmation.
+    session.dispatch_auth_headers = None
+    no_creds = await manager.execute_delegation(
+        session,
+        tool_name="submit_user_turn",
+        arguments={"instruction": "Run lint", "idempotency_key": "auto-no-creds"},
+    )
+    assert no_creds["ok"] is True
+    assert no_creds["status"] == "pending_confirmation"
+    no_creds_evt = await asyncio.wait_for(anext(updates), timeout=2)
+    assert no_creds_evt["type"] == "delegation_confirmation_required"
+
+    # 5. Mid-session policy revocation downgrades to pending_confirmation cleanly.
+    session.dispatch_auth_headers = {"Authorization": "Bearer refreshed-tok"}
+    monkeypatch.setenv(ALLOW_LIVE_AUTO_DISPATCH_ENV, "0")
+    revoked = await manager.execute_delegation(
+        session,
+        tool_name="submit_user_turn",
+        arguments={"instruction": "Deploy fix", "idempotency_key": "auto-policy-revoked"},
+    )
+    assert revoked["ok"] is True
+    assert revoked["status"] == "pending_confirmation"
+    revoked_evt = await asyncio.wait_for(anext(updates), timeout=2)
+    assert revoked_evt["type"] == "delegation_confirmation_required"
+    assert len(dispatched) == 1
+
+    await updates.aclose()
+    await manager.close_session(session.voice_session_id, actor_user_id="alice")
+    assert session.dispatch_auth_headers is None
+
+
+async def test_live_set_auto_dispatch_pushes_session_update_and_emits_event() -> None:
+    """set_auto_dispatch toggles mode, emits dispatch_mode_updated, and pushes session.update."""
+    ws = _FakeSidebandWs()
+    manager = VoiceLiveManager()
+    session = await manager.create_session(
+        actor_user_id="alice", target_session_id="sess_toggle", single_user=True
+    )
+    session.state = "active"
+    session.sideband_ws = ws
+
+    updates = manager.subscribe_events(session.voice_session_id, actor_user_id="alice")
+    await anext(updates)
+
+    snap_on = await manager.set_auto_dispatch(
+        session.voice_session_id,
+        True,
+        actor_user_id="alice",
+        auth_headers={"Authorization": "Bearer tok-1"},
+    )
+    assert snap_on["auto_dispatch"] is True
+    assert session.dispatch_auth_headers == {"Authorization": "Bearer tok-1"}
+    evt_on = await asyncio.wait_for(anext(updates), timeout=2)
+    assert evt_on["type"] == "dispatch_mode_updated"
+    assert evt_on["auto_dispatch"] is True
+    assert len(ws.sent) == 1
+    assert ws.sent[0]["type"] == "session.update"
+    assert ws.sent[0]["session"]["type"] == "realtime"
+    assert "Auto-dispatch is active" in ws.sent[0]["session"]["instructions"]
+
+    snap_off = await manager.set_auto_dispatch(
+        session.voice_session_id,
+        False,
+        actor_user_id="alice",
+        auth_headers={"Authorization": "Bearer tok-1"},
+    )
+    assert snap_off["auto_dispatch"] is False
+    assert session.dispatch_auth_headers is None
+    evt_off = await asyncio.wait_for(anext(updates), timeout=2)
+    assert evt_off["type"] == "dispatch_mode_updated"
+    assert evt_off["auto_dispatch"] is False
+    assert len(ws.sent) == 2
+    assert "Auto-dispatch is active" not in ws.sent[1]["session"]["instructions"]
+    assert "Ready to confirm." in ws.sent[1]["session"]["instructions"]
+
+    # Non-fatal when sideband is disconnected or ws.send times out.
+    class _HangingWs(_FakeSidebandWs):
+        async def send(self, data: str) -> None:
+            del data
+            await asyncio.Future()
+
+    manager._ws_send_timeout_s = 0.05
+    session.sideband_ws = _HangingWs()
+    timed_out = await asyncio.wait_for(
+        manager.set_auto_dispatch(
+            session.voice_session_id, True, actor_user_id="alice", auth_headers={}
+        ),
+        timeout=1.0,
+    )
+    assert timed_out["auto_dispatch"] is True
+
+    session.sideband_ws = None
+    no_ws = await manager.set_auto_dispatch(session.voice_session_id, False, actor_user_id="alice")
+    assert no_ws["auto_dispatch"] is False
+
+    await updates.aclose()
+    await manager.close_session(session.voice_session_id, actor_user_id="alice")
+
+
+def test_live_voice_routes_auto_dispatch_policy_patch_and_agent_rejection(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    """POST/PATCH /v1/voice/sessions enforce server policy, scope, CSRF, and agent guards."""
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
+    from omnigent.server.routes import voice as voice_routes
+
+    store = UserSettingsStore(f"sqlite:///{tmp_path / 'settings.db'}")
+    store.save_voice_settings({"cloud_opt_in": True}, user_id="alice")
+
+    scope_calls: list[tuple[str, str]] = []
+
+    async def spy_require_session_scope(
+        connection: Any, session_id: str, operation: str = "change"
+    ) -> None:
+        del connection
+        scope_calls.append((session_id, operation))
+
+    monkeypatch.setattr(voice_routes, "require_session_scope", spy_require_session_scope)
+
+    # 1. Multi-user server (default allow_live_auto_dispatch=None) rejects auto_dispatch=True.
+    multi_manager = VoiceLiveManager(
+        server_config={"voice": {"allow_cloud": True, "allow_custom_cloud": True}}
+    )
+    multi_app = FastAPI()
+    multi_app.include_router(
+        create_voice_router(
+            server_config={"voice": {"allow_cloud": True, "allow_custom_cloud": True}},
+            auth_provider=_FixedUserAuthProvider("alice"),
+            user_settings_store=store,
+            live_manager=multi_manager,
+        ),
+        prefix="/v1",
+    )
+    with TestClient(multi_app) as tc:
+        denied_create = tc.post(
+            "/v1/voice/sessions", json={"target_session_id": "sess_m", "auto_dispatch": True}
+        )
+        assert denied_create.status_code == 403
+        assert "disabled by server policy" in denied_create.json()["detail"]
+
+        ok_create = tc.post(
+            "/v1/voice/sessions", json={"target_session_id": "sess_m", "auto_dispatch": False}
+        )
+        assert ok_create.status_code == 201
+        assert ok_create.json()["auto_dispatch"] is False
+        vsid = ok_create.json()["voice_session_id"]
+
+        denied_patch = tc.patch(f"/v1/voice/sessions/{vsid}", json={"auto_dispatch": True})
+        assert denied_patch.status_code == 403
+        assert "disabled by server policy" in denied_patch.json()["detail"]
+
+    # 2. Multi-user server with explicit allow_live_auto_dispatch: True permits POST & PATCH.
+    allow_cfg = {
+        "voice": {
+            "allow_cloud": True,
+            "allow_custom_cloud": True,
+            "allow_live_auto_dispatch": True,
+        }
+    }
+    allowed_manager = VoiceLiveManager(server_config=allow_cfg)
+    allowed_app = FastAPI()
+    allowed_app.include_router(
+        create_voice_router(
+            server_config=allow_cfg,
+            auth_provider=_FixedUserAuthProvider("alice"),
+            user_settings_store=store,
+            live_manager=allowed_manager,
+        ),
+        prefix="/v1",
+    )
+    with TestClient(allowed_app) as tc:
+        created = tc.post(
+            "/v1/voice/sessions",
+            json={"target_session_id": "sess_ok", "auto_dispatch": True},
+            headers={"Authorization": "Bearer human-token"},
+        )
+        assert created.status_code == 201
+        assert created.json()["auto_dispatch"] is True
+        vsid = created.json()["voice_session_id"]
+        assert ("sess_ok", "change") in scope_calls
+
+        # Attach fake active sideband to verify PATCH pushes session.update over sideband.
+        session = allowed_manager._sessions[vsid]
+        ws = _FakeSidebandWs()
+        session.state = "active"
+        session.sideband_ws = ws
+
+        # Reject agent connections, bad Content-Type, bad Origin, and extra fields on PATCH.
+        for agent_headers in (
+            {ORCHESTRATION_SOURCE_HEADER: "sess_other"},
+            {RUNNER_TUNNEL_TOKEN_HEADER: "runner-tok"},
+        ):
+            assert (
+                tc.patch(
+                    f"/v1/voice/sessions/{vsid}",
+                    json={"auto_dispatch": False},
+                    headers=agent_headers,
+                ).status_code
+                == 403
+            )
+        assert (
+            tc.patch(
+                f"/v1/voice/sessions/{vsid}",
+                content='{"auto_dispatch":false}',
+                headers={"Content-Type": "text/plain"},
+            ).status_code
+            == 415
+        )
+        assert (
+            tc.patch(
+                f"/v1/voice/sessions/{vsid}",
+                json={"auto_dispatch": False, "unexpected": 1},
+            ).status_code
+            == 422
+        )
+
+        # Toggle off -> requires "read" scope and clears dispatch_auth_headers.
+        scope_calls.clear()
+        off = tc.patch(f"/v1/voice/sessions/{vsid}", json={"auto_dispatch": False})
+        assert off.status_code == 200
+        assert off.json()["auto_dispatch"] is False
+        assert ("sess_ok", "read") in scope_calls
+        assert session.dispatch_auth_headers is None
+        assert ws.sent[-1]["type"] == "session.update"
+        assert "Ready to confirm." in ws.sent[-1]["session"]["instructions"]
+
+        # Toggle back on -> requires "change" scope and stores fresh auth headers.
+        scope_calls.clear()
+        on = tc.patch(
+            f"/v1/voice/sessions/{vsid}",
+            json={"auto_dispatch": True},
+            headers={"Authorization": "Bearer refreshed-patch-tok"},
+        )
+        assert on.status_code == 200
+        assert on.json()["auto_dispatch"] is True
+        assert ("sess_ok", "change") in scope_calls
+        assert session.dispatch_auth_headers is not None
+        assert {k.lower(): v for k, v in session.dispatch_auth_headers.items()} == {
+            "authorization": "Bearer refreshed-patch-tok"
+        }
+        assert ws.sent[-1]["type"] == "session.update"
+        assert "Auto-dispatch is active" in ws.sent[-1]["session"]["instructions"]
+
+        # Untrusted cross-site Origin in local single-user mode is rejected on PATCH.
+        monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+        assert (
+            tc.patch(
+                f"/v1/voice/sessions/{vsid}",
+                json={"auto_dispatch": False},
+                headers={"Origin": "https://evil.example"},
+            ).status_code
+            == 403
+        )
+        assert tc.delete(f"/v1/voice/sessions/{vsid}").status_code == 200
+
+
+async def test_build_app_voice_live_manager_auto_dispatch_401_fallback() -> None:
+    """Real ASGI delegate returns status_code on 401/403 so auto-dispatch falls back cleanly."""
+    from fastapi import HTTPException
+
+    @dataclass
+    class _FakeConv:
+        title: str = "Auto Dispatch Test"
+
+    class _FakeStore:
+        def get_conversation(self, session_id: str) -> _FakeConv | None:
+            return _FakeConv() if session_id == "sess_asgi" else None
+
+    app = FastAPI()
+
+    @app.post("/v1/sessions/{session_id:path}/events")
+    async def _reject_unauth(session_id: str) -> dict[str, Any]:
+        del session_id
+        raise HTTPException(status_code=401, detail="Expired session cookie")
+
+    manager = build_app_voice_live_manager(
+        app=app,
+        server_config=None,
+        conversation_store=_FakeStore(),
+        permission_store=None,
+    )
+    session = await manager.create_session(
+        actor_user_id="alice",
+        target_session_id="sess_asgi",
+        auto_dispatch=True,
+        auth_headers={"Cookie": "session=stale"},
+        single_user=True,
+    )
+    res = await manager.execute_delegation(
+        session,
+        tool_name="submit_user_turn",
+        arguments={"instruction": "Run tests", "idempotency_key": "asgi-401"},
+    )
+    assert res["ok"] is True
+    assert res["status"] == "pending_confirmation"
+    await manager.close_session(session.voice_session_id, actor_user_id="alice")
