@@ -106,7 +106,7 @@ beforeEach(() => {
     unreadPreview: null,
     firstRun: false,
   });
-  vi.mocked(listNeedsYou).mockResolvedValue({ items: [], hasMore: false });
+  vi.mocked(listNeedsYou).mockResolvedValue({ items: [], hasMore: false, dismissed: [] });
   vi.mocked(listOttoItems).mockResolvedValue([]);
   vi.mocked(markOttoSeen).mockResolvedValue();
   vi.mocked(listOttoActivity).mockResolvedValue(LEAD_THREAD);

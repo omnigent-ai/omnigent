@@ -137,6 +137,7 @@ def test_the_response_is_items_has_more_and_is_complete() -> None:
         ],
         "has_more": True,
         "is_complete": False,
+        "dismissed": [],
     }
 
 

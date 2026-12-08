@@ -1,7 +1,8 @@
 // Needs you: the short list of what the person has to act on. Each item starts with
 // what to do, says where it is and how long it has waited, and links straight to it.
 import { useState } from "react";
-import { ChevronDownIcon } from "lucide-react";
+import { ChevronDownIcon, XIcon } from "lucide-react";
+import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -15,10 +16,13 @@ import { ApiError } from "@/lib/sessionsApi";
 import { relativeTime } from "@/lib/relativeTime";
 import { cn } from "@/lib/utils";
 import type { NeedsYouItem, NeedsYouKind, SnoozeChoice } from "./ottoApi";
-import { useNeedsYou, useSnoozeNeedsYou } from "./ottoQueries";
+import { useNeedsYou, useSetNeedsYouDismissed, useSnoozeNeedsYou } from "./ottoQueries";
 
 /** How many items show before "+N more". */
 export const NEEDS_YOU_VISIBLE = 7;
+
+/** How long "Dismissed · Undo" stays up. */
+const DISMISS_UNDO_MS = 6000;
 
 const OPEN_LABEL: Record<NeedsYouKind, string> = {
   decision: "Answer",
@@ -35,7 +39,15 @@ const SNOOZE_CHOICES: { choice: SnoozeChoice; label: string }[] = [
   { choice: "next_week", label: "Until next week" },
 ];
 
-function NeedsYouRow({ item, nowMs }: { item: NeedsYouItem; nowMs: number }) {
+function NeedsYouRow({
+  item,
+  nowMs,
+  onDismiss,
+}: {
+  item: NeedsYouItem;
+  nowMs: number;
+  onDismiss: (item: NeedsYouItem) => void;
+}) {
   const snooze = useSnoozeNeedsYou();
   const waited = relativeTime(item.waitingSinceMs, nowMs);
   const titleId = `needs-you-${item.id}`;
@@ -56,9 +68,19 @@ function NeedsYouRow({ item, nowMs }: { item: NeedsYouItem; nowMs: number }) {
             item.kind === "unreachable" ? "bg-status-red" : "bg-status-yellow",
           )}
         />
-        <span id={titleId} className="text-ui font-medium text-foreground">
+        <span id={titleId} className="min-w-0 flex-1 text-ui font-medium text-foreground">
           {item.title}
         </span>
+        <Button
+          size="icon-xs"
+          variant="ghost"
+          className="-mt-0.5 -mr-1.5 shrink-0 text-muted-foreground"
+          aria-label="Dismiss"
+          title="Dismiss"
+          onClick={() => onDismiss(item)}
+        >
+          <XIcon aria-hidden className="size-3.5" />
+        </Button>
       </div>
       <div className="pl-3.5 text-sm text-muted-foreground">
         {[item.where, waited === "now" ? "just now" : waited].filter(Boolean).join(" · ")}
@@ -104,9 +126,77 @@ function NeedsYouRow({ item, nowMs }: { item: NeedsYouItem; nowMs: number }) {
   );
 }
 
+/** What the person dismissed that's still open, behind "Show dismissed (n)". */
+function DismissedItems({
+  items,
+  onBringBack,
+}: {
+  items: NeedsYouItem[];
+  onBringBack: (item: NeedsYouItem) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  if (items.length === 0) return null;
+  return (
+    <div className="flex flex-col gap-1 px-3 pt-1">
+      <Button
+        size="xs"
+        variant="ghost"
+        className="self-start text-muted-foreground"
+        aria-expanded={open}
+        aria-controls="needs-you-dismissed"
+        onClick={() => setOpen((value) => !value)}
+      >
+        {open ? "Hide dismissed" : `Show dismissed (${items.length})`}
+      </Button>
+      {open && (
+        <ul
+          id="needs-you-dismissed"
+          aria-label="Dismissed"
+          className="m-0 flex list-none flex-col gap-1 p-0"
+        >
+          {items.map((item) => (
+            <li
+              key={item.id}
+              className="flex items-center gap-2 rounded-[var(--radius-otto-button)] px-2 py-1"
+              data-testid="needs-you-dismissed-item"
+            >
+              <span className="min-w-0 flex-1 text-sm">
+                <span className="block truncate text-foreground">{item.title}</span>
+                {item.where && (
+                  <span className="block truncate text-muted-foreground">{item.where}</span>
+                )}
+              </span>
+              <Button size="xs" variant="outline" onClick={() => onBringBack(item)}>
+                Bring back
+              </Button>
+            </li>
+          ))}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 export function NeedsYouList({ nowMs = Date.now() }: { nowMs?: number }) {
   const needsYou = useNeedsYou();
+  const setDismissed = useSetNeedsYouDismissed();
   const [showAll, setShowAll] = useState(false);
+  const bringBack = (item: NeedsYouItem) => setDismissed.mutate({ item, dismissed: false });
+  // Hidden here, in the count, from Otto, notifications, nudges and the brief; the ask stays open.
+  const dismiss = (item: NeedsYouItem) =>
+    setDismissed.mutate(
+      { item, dismissed: true },
+      {
+        onSuccess: () => {
+          toast("Dismissed", {
+            id: `needs-you-dismissed:${item.id}`,
+            description: item.title,
+            duration: DISMISS_UNDO_MS,
+            action: { label: "Undo", onClick: () => bringBack(item) },
+          });
+        },
+      },
+    );
 
   if (needsYou.isPending) {
     return (
@@ -125,9 +215,20 @@ export function NeedsYouList({ nowMs = Date.now() }: { nowMs?: number }) {
       </div>
     );
   }
-  const { items, hasMore } = needsYou.data;
+  const { items, hasMore, dismissed } = needsYou.data;
+  const failed = setDismissed.isError && (
+    <p role="alert" className="px-3 text-sm text-destructive">
+      Couldn't change that. Try again.
+    </p>
+  );
   if (items.length === 0) {
-    return <p className="px-3 py-2 text-sm text-muted-foreground">Nothing needs you right now.</p>;
+    return (
+      <>
+        <p className="px-3 py-2 text-sm text-muted-foreground">Nothing needs you right now.</p>
+        {failed}
+        <DismissedItems items={dismissed} onBringBack={bringBack} />
+      </>
+    );
   }
   const visible = showAll ? items : items.slice(0, NEEDS_YOU_VISIBLE);
   const hidden = items.length - visible.length;
@@ -135,7 +236,7 @@ export function NeedsYouList({ nowMs = Date.now() }: { nowMs?: number }) {
     <>
       <ul className="m-0 flex list-none flex-col gap-1 p-0">
         {visible.map((item) => (
-          <NeedsYouRow key={item.id} item={item} nowMs={nowMs} />
+          <NeedsYouRow key={item.id} item={item} nowMs={nowMs} onDismiss={dismiss} />
         ))}
       </ul>
       {hidden > 0 && (
@@ -153,6 +254,8 @@ export function NeedsYouList({ nowMs = Date.now() }: { nowMs?: number }) {
           More will show here as you clear these.
         </p>
       )}
+      {failed}
+      <DismissedItems items={dismissed} onBringBack={bringBack} />
     </>
   );
 }

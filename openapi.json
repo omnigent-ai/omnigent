@@ -25894,6 +25894,94 @@
         ]
       }
     },
+    "/v1/assistant/needs-you/{item_id}/dismiss": {
+      "delete": {
+        "description": "Bring a dismissed Needs-you item back.",
+        "operationId": "undismiss_v1_assistant_needs_you__item_id__dismiss_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "title": "Item Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Undismiss V1 Assistant Needs You  Item Id  Dismiss Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Undismiss",
+        "tags": [
+          "assistant"
+        ]
+      },
+      "post": {
+        "description": "Hide a Needs-you item for good, until its ticket or session asks something new.",
+        "operationId": "dismiss_v1_assistant_needs_you__item_id__dismiss_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "item_id",
+            "required": true,
+            "schema": {
+              "title": "Item Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Dismiss V1 Assistant Needs You  Item Id  Dismiss Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Dismiss",
+        "tags": [
+          "assistant"
+        ]
+      }
+    },
     "/v1/assistant/needs-you/{item_id}/snooze": {
       "post": {
         "operationId": "snooze_v1_assistant_needs_you__item_id__snooze_post",

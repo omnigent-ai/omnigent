@@ -99,7 +99,7 @@ beforeEach(() => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(WORKDAY);
   vi.mocked(getOttoStatus).mockResolvedValue(STATUS);
-  vi.mocked(listNeedsYou).mockResolvedValue({ items: [], hasMore: false });
+  vi.mocked(listNeedsYou).mockResolvedValue({ items: [], hasMore: false, dismissed: [] });
   vi.mocked(getOttoNotificationPrefs).mockResolvedValue(PREFS);
   vi.mocked(saveOttoNotificationPrefs).mockImplementation(async (patch) =>
     applyNotificationPrefsPatch(PREFS, patch),
@@ -122,7 +122,11 @@ describe("Otto's notifications in the app", () => {
   it("toasts and alerts once for a new Needs-you item, and opens it", async () => {
     const { queryClient } = setup();
     await loaded(queryClient);
-    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, { items: [decision], hasMore: false });
+    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, {
+      items: [decision],
+      hasMore: false,
+      dismissed: [],
+    });
     await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
     expect(toast).toHaveBeenCalledWith("Otto · Choose a branch base", {
       id: expect.stringMatching(/^otto:item:T-14:/),
@@ -152,7 +156,7 @@ describe("Otto's notifications in the app", () => {
     await loaded(first.queryClient);
     first.unmount();
 
-    vi.mocked(listNeedsYou).mockResolvedValue({ items: [decision], hasMore: false });
+    vi.mocked(listNeedsYou).mockResolvedValue({ items: [decision], hasMore: false, dismissed: [] });
     const second = setup();
     await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
     second.unmount();
@@ -168,8 +172,16 @@ describe("Otto's notifications in the app", () => {
     const two = setup();
     await loaded(one.queryClient);
     await loaded(two.queryClient);
-    one.queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, { items: [decision], hasMore: false });
-    two.queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, { items: [decision], hasMore: false });
+    one.queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, {
+      items: [decision],
+      hasMore: false,
+      dismissed: [],
+    });
+    two.queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, {
+      items: [decision],
+      hasMore: false,
+      dismissed: [],
+    });
     await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
     await Promise.resolve();
     expect(toast).toHaveBeenCalledTimes(1);
@@ -262,7 +274,11 @@ describe("Otto's notifications in the app", () => {
     window.localStorage.setItem(VIEWING_STORAGE_KEY, JSON.stringify({ other: WORKDAY.getTime() }));
     const { queryClient } = setup();
     await loaded(queryClient);
-    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, { items: [decision], hasMore: false });
+    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, {
+      items: [decision],
+      hasMore: false,
+      dismissed: [],
+    });
     await Promise.resolve();
     expect(toast).not.toHaveBeenCalled();
   });
@@ -273,7 +289,11 @@ describe("Otto's notifications in the app", () => {
     });
     const { queryClient } = setup();
     await loaded(queryClient);
-    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, { items: [decision], hasMore: false });
+    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, {
+      items: [decision],
+      hasMore: false,
+      dismissed: [],
+    });
     await waitFor(() => expect(toast).toHaveBeenCalledTimes(1));
     vi.restoreAllMocks();
   });
@@ -285,14 +305,22 @@ describe("Otto's notifications in the app", () => {
     vi.spyOn(console, "warn").mockImplementation(() => {});
     const { queryClient } = setup();
     await loaded(queryClient);
-    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, { items: [decision], hasMore: false });
+    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, {
+      items: [decision],
+      hasMore: false,
+      dismissed: [],
+    });
     await waitFor(() => expect(showNotification).toHaveBeenCalledTimes(1));
   });
 
   it("doesn't notify on Otto's page while the person is looking at it", async () => {
     const { queryClient } = setup("/otto");
     await loaded(queryClient);
-    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, { items: [decision], hasMore: false });
+    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, {
+      items: [decision],
+      hasMore: false,
+      dismissed: [],
+    });
     await Promise.resolve();
     expect(toast).not.toHaveBeenCalled();
     expect(showNotification).not.toHaveBeenCalled();
@@ -302,7 +330,11 @@ describe("Otto's notifications in the app", () => {
     vi.mocked(useAppWindowFocused).mockReturnValue(false);
     const { queryClient } = setup("/otto");
     await loaded(queryClient);
-    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, { items: [decision], hasMore: false });
+    queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, {
+      items: [decision],
+      hasMore: false,
+      dismissed: [],
+    });
     await waitFor(() => expect(showNotification).toHaveBeenCalledTimes(1));
   });
 });

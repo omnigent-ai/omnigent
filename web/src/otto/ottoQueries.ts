@@ -13,6 +13,8 @@ import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { isFeatureEnabled } from "@/lib/capabilities";
 import { type ActivityFilter, listOttoActivity } from "./activityApi";
 import {
+  type NeedsYouItem,
+  type NeedsYouList,
   type NewOttoRule,
   type OttoRules,
   type OttoStatus,
@@ -32,6 +34,7 @@ import {
   saveOttoNotificationPrefs,
   runOttoPersonAction,
   sendToOtto,
+  setNeedsYouDismissed,
   snoozeNeedsYou,
   snoozeSuggestion,
   snoozeUntil,
@@ -193,6 +196,41 @@ export function useSnoozeNeedsYou() {
       await recordSnooze(itemId, until.getTime());
     },
     onSuccess: async () => {
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: OTTO_QUERY_KEYS.needsYou }),
+        queryClient.invalidateQueries({ queryKey: OTTO_QUERY_KEYS.status }),
+      ]);
+    },
+  });
+}
+
+/**
+ * Dismiss a Needs-you item, or bring one back. The list moves the item at once and rolls back if
+ * the server refuses; the sidebar count follows from the server.
+ */
+export function useSetNeedsYouDismissed() {
+  const queryClient = useQueryClient();
+  return useMutation({
+    mutationFn: ({ item, dismissed }: { item: NeedsYouItem; dismissed: boolean }) =>
+      setNeedsYouDismissed(item.id, dismissed),
+    onMutate: async ({ item, dismissed }) => {
+      await queryClient.cancelQueries({ queryKey: OTTO_QUERY_KEYS.needsYou });
+      const before = queryClient.getQueryData<NeedsYouList>(OTTO_QUERY_KEYS.needsYou);
+      if (before) {
+        const items = before.items.filter((entry) => entry.id !== item.id);
+        const others = before.dismissed.filter((entry) => entry.id !== item.id);
+        queryClient.setQueryData<NeedsYouList>(OTTO_QUERY_KEYS.needsYou, {
+          ...before,
+          items: dismissed ? items : [...items, item],
+          dismissed: dismissed ? [...others, item] : others,
+        });
+      }
+      return { before };
+    },
+    onError: (_error, _variables, context) => {
+      if (context?.before) queryClient.setQueryData(OTTO_QUERY_KEYS.needsYou, context.before);
+    },
+    onSettled: async () => {
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: OTTO_QUERY_KEYS.needsYou }),
         queryClient.invalidateQueries({ queryKey: OTTO_QUERY_KEYS.status }),

@@ -182,17 +182,21 @@ class NeedsYouPage:
 
     :param has_more: Whether items past the cap were left out.
     :param is_complete: False when a source's bound may have hidden an item.
+    :param dismissed: Items the person dismissed that still ask the same thing, so they can
+        bring one back. Never counted, notified or shown to Otto.
     """
 
     items: list[NeedsYouItem]
     has_more: bool
     is_complete: bool
+    dismissed: list[NeedsYouItem] = field(default_factory=list)
 
     def view(self) -> dict[str, Any]:
         return {
             "items": [item.view() for item in self.items],
             "has_more": self.has_more,
             "is_complete": self.is_complete,
+            "dismissed": [item.view() for item in self.dismissed],
         }
 
 

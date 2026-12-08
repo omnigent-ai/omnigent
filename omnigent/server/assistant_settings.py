@@ -4,7 +4,8 @@ The document has three parts, all written through :meth:`AssistantProfileStore.u
 
 - ``notifications``: how Otto's toasts, sound, desktop alerts and quiet hours behave;
 - ``flags``: items Otto flagged for the person's Needs you list, at most :data:`MAX_FLAGS`;
-- ``snoozes``: Needs-you items hidden until a time, at most :data:`MAX_SNOOZES`.
+- ``snoozes``: Needs-you items hidden until a time, at most :data:`MAX_SNOOZES`;
+- ``dismissals``: Needs-you items hidden for good, at most :data:`MAX_DISMISSALS`.
 
 Every value is checked here before it is stored. Bad input raises ``INVALID_INPUT``.
 """
@@ -24,6 +25,7 @@ from omnigent.server.auth import RESERVED_USER_LOCAL
 NOTIFICATIONS_KEY = "notifications"
 FLAGS_KEY = "flags"
 SNOOZES_KEY = "snoozes"
+DISMISSALS_KEY = "dismissals"
 
 DESKTOP_MODES = ("needs_you", "all", "off")
 #: How many unasked messages Otto may send a day: Quiet, Normal or Keep me posted.
@@ -33,6 +35,8 @@ FLAG_KINDS = ("ticket", "session", "project")
 FLAG_OUTCOMES = ("resolved", "dismissed")
 MAX_FLAGS = 10
 MAX_SNOOZES = 20
+#: Dismissed Needs-you items kept; the oldest go first. An item's id changes with each new ask.
+MAX_DISMISSALS = 200
 FLAG_REASON_MAX_CHARS = 160
 REF_ID_MAX_CHARS = 64
 ITEM_ID_MAX_CHARS = 200
@@ -311,6 +315,18 @@ def snoozes_of(settings: Mapping[str, Any]) -> dict[str, dict[str, Any]]:
         item_id: entry
         for item_id, entry in stored.items()
         if isinstance(entry, dict) and isinstance(entry.get("until"), int)
+    }
+
+
+def dismissals_of(settings: Mapping[str, Any]) -> dict[str, int]:
+    """The dismissed Needs-you items, by item id, with when each was dismissed."""
+    stored = settings.get(DISMISSALS_KEY)
+    if not isinstance(stored, dict):
+        return {}
+    return {
+        item_id: at
+        for item_id, at in stored.items()
+        if isinstance(item_id, str) and isinstance(at, int) and not isinstance(at, bool)
     }
 
 

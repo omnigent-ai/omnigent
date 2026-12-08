@@ -1,8 +1,10 @@
-"""Needs you for one person, with Otto's flags and snoozes applied, and the writes that set them.
+"""Needs you for one person, with Otto's flags, snoozes and dismissals applied, and the writes
+that set them.
 
 The server builds the list from its sources (:func:`read_needs_you`). Flags join it as a source,
-and snoozes hide items as the last step, after everything else, so a later filter can slot in
-ahead of them.
+and snoozes and dismissals hide items as the last step, after everything else, so a later filter
+can slot in ahead of them. Both go by item id, which changes with each new ask, so a new question
+or a new commit to sign shows again.
 """
 
 from __future__ import annotations
@@ -15,8 +17,11 @@ from omnigent.factory.runtime import FactoryRuntime
 from omnigent.server.assistant_metrics import AssistantMetrics
 from omnigent.server.assistant_project_reads import resolve_project, ticket_exists
 from omnigent.server.assistant_settings import (
+    DISMISSALS_KEY,
+    MAX_DISMISSALS,
     MAX_FLAGS,
     MAX_SNOOZES,
+    dismissals_of,
     flag_id,
     flags_of,
     snoozes_of,
@@ -52,15 +57,26 @@ def flagged_refs(settings: Mapping[str, Any]) -> list[FlaggedRef]:
     ]
 
 
-def _hide_snoozed(
-    page: NeedsYouPage, snoozes: Mapping[str, Mapping[str, Any]], now: int, limit: int
+def _hide_set_aside(
+    page: NeedsYouPage,
+    snoozes: Mapping[str, Mapping[str, Any]],
+    dismissals: Mapping[str, int],
+    now: int,
+    limit: int,
 ) -> NeedsYouPage:
-    """The items not snoozed at *now*, cut to *limit*. An item comes back once its time passes."""
-    visible = [item for item in page.items if int(snoozes.get(item.id, {}).get("until", 0)) <= now]
+    """The items neither snoozed at *now* nor dismissed, cut to *limit*, and the dismissed ones
+    still asking. A snoozed item comes back once its time passes."""
+    dismissed = [item for item in page.items if item.id in dismissals]
+    visible = [
+        item
+        for item in page.items
+        if item.id not in dismissals and int(snoozes.get(item.id, {}).get("until", 0)) <= now
+    ]
     return NeedsYouPage(
         items=visible[:limit],
         has_more=page.has_more or len(visible) > limit,
         is_complete=page.is_complete,
+        dismissed=dismissed[:limit],
     )
 
 
@@ -79,9 +95,10 @@ def owner_needs_you(
     metrics: AssistantMetrics | None = None,
 ) -> NeedsYouPage:
     """The person's Needs you list: the sources, with their flags and mailbox items, minus
-    what they snoozed. *owner* is canonical and keys both the settings and the mailbox.
+    what they snoozed or dismissed. *owner* is canonical and keys the settings and the mailbox.
 
-    :param metrics: Sees the full list before snoozes, so a snoozed item isn't counted as cleared.
+    :param metrics: Sees the full list before snoozes and dismissals, so a hidden item isn't
+        counted as cleared.
     """
     settings = profiles.get_settings(owner) if profiles is not None else {}
     page = read_needs_you(
@@ -97,7 +114,7 @@ def owner_needs_you(
     )
     if metrics is not None:
         metrics.observe_needs_you(owner, page, now)
-    return _hide_snoozed(page, snoozes_of(settings), now, limit)
+    return _hide_set_aside(page, snoozes_of(settings), dismissals_of(settings), now, limit)
 
 
 def snooze_item(
@@ -124,6 +141,37 @@ def snooze_item(
 
     profiles.update_settings(owner, change)
     return {"id": item_id, "until": until, "choice": choice}
+
+
+def dismiss_item(
+    profiles: AssistantProfileStore, owner: str, item_id: str, *, now: int
+) -> dict[str, Any]:
+    """Hide *item_id* from the person's Needs you for good, keeping the newest dismissals.
+
+    Nothing changes on the ticket or session the item points at; its ask stays open there.
+    """
+
+    def change(settings: dict[str, Any]) -> dict[str, Any]:
+        dismissals = {key: at for key, at in dismissals_of(settings).items() if key != item_id}
+        dismissals[item_id] = now
+        newest = sorted(dismissals.items(), key=lambda entry: entry[1])[-MAX_DISMISSALS:]
+        return {**settings, DISMISSALS_KEY: dict(newest)}
+
+    profiles.update_settings(owner, change)
+    return {"id": item_id, "dismissed": True}
+
+
+def undismiss_item(profiles: AssistantProfileStore, owner: str, item_id: str) -> dict[str, Any]:
+    """Bring *item_id* back to the person's Needs you; a no-op when it isn't dismissed."""
+
+    def change(settings: dict[str, Any]) -> dict[str, Any]:
+        dismissals = dismissals_of(settings)
+        if item_id not in dismissals:
+            return settings
+        return {**settings, DISMISSALS_KEY: {k: v for k, v in dismissals.items() if k != item_id}}
+
+    profiles.update_settings(owner, change)
+    return {"id": item_id, "dismissed": False}
 
 
 def add_flag(

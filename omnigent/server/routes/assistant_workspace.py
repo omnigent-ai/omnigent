@@ -1,6 +1,6 @@
 """Otto's workspace routes: projects, Needs you, flags, snoozes and notifications.
 
-Person routes (``/v1/assistant/notifications``, ``/v1/assistant/needs-you/{id}/snooze``,
+Person routes (``/v1/assistant/notifications``, ``/v1/assistant/needs-you/{id}/snooze|dismiss``,
 ``/v1/assistant/rules`` and ``/v1/assistant/suggestions/{id}/snooze|dismiss``) refuse
 agent calls. Agent routes live under ``/v1/assistant/agent/`` and serve the tools Otto calls. Each
 checks that the caller is the owner's Otto session and reads only what the owner can read.
@@ -27,10 +27,12 @@ from omnigent.server.assistant_metrics import (
 )
 from omnigent.server.assistant_needs_you import (
     add_flag,
+    dismiss_item,
     owner_needs_you,
     remove_flag,
     resolve_flag_target,
     snooze_item,
+    undismiss_item,
 )
 from omnigent.server.assistant_project_reads import (
     PAGE_DEFAULT,
@@ -163,6 +165,20 @@ def create_assistant_workspace_router(
             props={"kind": item_kind(item), "choice": choice},
         )
         return snoozed
+
+    @router.post("/assistant/needs-you/{item_id:path}/dismiss")
+    async def dismiss(request: Request, item_id: str) -> dict[str, Any]:
+        """Hide a Needs-you item for good, until its ticket or session asks something new."""
+        _, owner = person_owner(request, auth_provider)
+        item = validate_item_id(item_id)
+        return await asyncio.to_thread(dismiss_item, profiles, owner, item, now=now_epoch())
+
+    @router.delete("/assistant/needs-you/{item_id:path}/dismiss")
+    async def undismiss(request: Request, item_id: str) -> dict[str, Any]:
+        """Bring a dismissed Needs-you item back."""
+        _, owner = person_owner(request, auth_provider)
+        item = validate_item_id(item_id)
+        return await asyncio.to_thread(undismiss_item, profiles, owner, item)
 
     @router.post("/assistant/suggestions/{suggestion:path}/snooze")
     async def snooze_suggestion(

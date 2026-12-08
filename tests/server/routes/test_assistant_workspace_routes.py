@@ -30,6 +30,7 @@ from omnigent.runner.identity import (
     RUNNER_TUNNEL_TOKEN_HEADER,
     SESSION_CREDENTIAL_HEADER,
 )
+from omnigent.server import assistant_needs_you
 from omnigent.server.assistant_metrics import (
     FLAG_DISMISSED,
     FLAG_RAISED,
@@ -826,6 +827,107 @@ async def test_the_snooze_cap_refuses_one_more_active_snooze(
     ]
 
     assert statuses == [200] * MAX_SNOOZES + [409]
+
+
+# Dismissals
+
+
+async def _dismissed_ids(ws: Workspace) -> list[str]:
+    listed = await ws.client.get(NEEDS_YOU_PATH, headers=_as(ALICE))
+    assert listed.status_code == 200, listed.text
+    return [item["id"] for item in listed.json()["dismissed"]]
+
+
+async def test_a_dismissal_hides_an_item_everywhere_for_good_and_undo_brings_it_back(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = workspace.client
+    project = await _project(client, ALICE, "Dismissed")
+    await _agent_flag_project(workspace, project, "Look at this")
+    item = f"flagged:project:{project}"
+    _clock(monkeypatch, NOW)
+
+    dismissed = await client.post(f"/v1/assistant/needs-you/{item}/dismiss", headers=_as(ALICE))
+    status = await client.get("/v1/assistant", headers=_as(ALICE))
+    ottos_view = await client.get(AGENT_NEEDS_YOU_PATH, headers=_as(ALICE, workspace.otto))
+
+    assert dismissed.status_code == 200, dismissed.text
+    assert dismissed.json() == {"id": item, "dismissed": True}
+    assert item not in await _needs_you_ids(workspace)
+    assert await _dismissed_ids(workspace) == [item]
+    assert status.json()["needs_you_count"] == 0
+    assert ottos_view.status_code == 200, ottos_view.text
+    assert item not in ottos_view.text
+    # Unlike a snooze, it doesn't come back with time.
+    _clock(monkeypatch, NOW + 365 * 24 * 3600)
+    assert item not in await _needs_you_ids(workspace)
+
+    undone = await client.delete(f"/v1/assistant/needs-you/{item}/dismiss", headers=_as(ALICE))
+
+    assert undone.status_code == 200, undone.text
+    assert undone.json() == {"id": item, "dismissed": False}
+    assert item in await _needs_you_ids(workspace)
+    assert await _dismissed_ids(workspace) == []
+
+
+async def test_a_new_ask_on_a_dismissed_ticket_shows_again(
+    workspace: Workspace, db_uri: str
+) -> None:
+    client = workspace.client
+    project = await _factory_project(client, db_uri, "Board")
+    await _share(client, ALICE, project, BOB)
+    # Bob's question routes to the project's owner.
+    filed = await client.post(
+        f"/v1/projects/{project}/factory/tickets",
+        json={"title": "Pick a branch", "labels": [{"key": "needs-human", "value": "Which one?"}]},
+        headers=_as(BOB),
+    )
+    assert filed.status_code == 200, filed.text
+    ticket = f"/v1/projects/{project}/factory/tickets/{filed.json()['id']}"
+    [first_ask] = await _needs_you_ids(workspace)
+    assert (
+        await client.post(f"/v1/assistant/needs-you/{first_ask}/dismiss", headers=_as(ALICE))
+    ).status_code == 200
+    assert await _needs_you_ids(workspace) == []
+
+    for change in (
+        {"remove_labels": ["needs-human"]},
+        {"add_labels": [{"key": "needs-human", "value": "Which base branch, now?"}]},
+    ):
+        patched = await client.patch(ticket, json=change, headers=_as(BOB))
+        assert patched.status_code == 200, patched.text
+
+    [second_ask] = await _needs_you_ids(workspace)
+    assert second_ask != first_ask
+    # The ticket itself was never touched by the dismissal: its ask is open there.
+    read = await client.get(ticket, headers=_as(ALICE))
+    assert read.json()["ask"]["question"] == "Which base branch, now?"
+
+
+async def test_the_oldest_dismissals_go_first_past_the_cap(
+    workspace: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(assistant_needs_you, "MAX_DISMISSALS", 2)
+    client = workspace.client
+    project = await _project(client, ALICE, "Capped")
+    await _agent_flag_project(workspace, project, "Look at this")
+    oldest = f"flagged:project:{project}"
+    for offset, item in enumerate((oldest, "flagged:project:p1", "flagged:project:p2")):
+        _clock(monkeypatch, NOW + offset)
+        dismissed = await client.post(
+            f"/v1/assistant/needs-you/{item}/dismiss", headers=_as(ALICE)
+        )
+        assert dismissed.status_code == 200, dismissed.text
+
+    assert oldest in await _needs_you_ids(workspace)
+
+
+async def test_otto_cannot_dismiss_or_bring_back_a_needs_you_item(workspace: Workspace) -> None:
+    path = "/v1/assistant/needs-you/flagged:project:anything/dismiss"
+    as_otto = _as(ALICE, workspace.otto)
+
+    assert (await workspace.client.post(path, headers=as_otto)).status_code == 403
+    assert (await workspace.client.delete(path, headers=as_otto)).status_code == 403
 
 
 # Assistant status and the Needs you list use one read

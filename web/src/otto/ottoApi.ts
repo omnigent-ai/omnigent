@@ -94,12 +94,16 @@ export interface NeedsYouItemWire {
 export interface NeedsYouListWire {
   items: NeedsYouItemWire[];
   has_more: boolean;
+  /** Dismissed items that still ask the same thing; missing from older servers. */
+  dismissed?: NeedsYouItemWire[];
 }
 
 export interface NeedsYouList {
   items: NeedsYouItem[];
   /** The server has more than it sent; they appear as these are cleared. */
   hasMore: boolean;
+  /** What the person dismissed that's still open, so they can bring it back. */
+  dismissed: NeedsYouItem[];
 }
 
 const OTTO_STATES: readonly OttoState[] = [
@@ -164,7 +168,11 @@ export function needsYouFromWire(rows: NeedsYouItemWire[]): NeedsYouItem[] {
 }
 
 export function needsYouListFromWire(wire: NeedsYouListWire): NeedsYouList {
-  return { items: needsYouFromWire(wire.items), hasMore: wire.has_more === true };
+  return {
+    items: needsYouFromWire(wire.items),
+    hasMore: wire.has_more === true,
+    dismissed: needsYouFromWire(Array.isArray(wire.dismissed) ? wire.dismissed : []),
+  };
 }
 
 /** The kinds of nudge a suggestion can be about. */
@@ -348,6 +356,18 @@ export async function snoozeNeedsYou(
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ until: Math.floor(until.getTime() / 1000), choice }),
     },
+  );
+  if (!res.ok) throw await apiErrorFromResponse(res);
+}
+
+/**
+ * `POST` (dismiss) or `DELETE` (bring back) `/v1/assistant/needs-you/{id}/dismiss`. A dismissed
+ * item stays hidden until its ticket or session asks something new; the ask itself stays open.
+ */
+export async function setNeedsYouDismissed(itemId: string, dismissed: boolean): Promise<void> {
+  const res = await authenticatedFetch(
+    `/v1/assistant/needs-you/${encodeURIComponent(itemId)}/dismiss`,
+    { method: dismissed ? "POST" : "DELETE" },
   );
   if (!res.ok) throw await apiErrorFromResponse(res);
 }
