@@ -167,7 +167,7 @@ OwnerFilter = Annotated[
         description="The exact user id responsible for the ticket" + _EMPTY_HINT,
     ),
 ]
-Group = Literal["owner"]
+Group = Literal["owner", "kind"]
 LaneValues = Annotated[
     list[Annotated[str, Field(max_length=OWNER_ID_MAX_CHARS)]],
     Query(alias="value", min_length=1, max_length=FILTER_COUNT_LANES_MAX),
@@ -253,6 +253,9 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         caller: reader,
         stage_id: StageFilter = None,
         owner: OwnerFilter = None,
+        kind: Annotated[
+            str | None, Query(max_length=64, description="The indexed kind ID" + _EMPTY_HINT)
+        ] = None,
         needs: NeedsFilter | None = None,
         after: Cursor = None,
         limit: int = Query(default=TICKET_PAGE, ge=1, le=TICKET_PAGE_MAX),
@@ -268,9 +271,10 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
 
         ``needs=input`` selects open asks; ``needs=you`` selects asks routed to the
         authenticated viewer, excluding their own questions. These combine with stage
-        and owner, but not completed_since. Reads examine at most
-        500 candidates; an empty page can still have a continuation cursor. Action
-        cursors bind the viewer, filters and endpoint.
+        and owner, but not completed_since. ``kind`` selects a kind lane; empty selects
+        No kind. Kind can combine with owner or needs through the same bounded scan.
+        Reads examine at most 500 candidates; an empty page can still have a continuation
+        cursor. Action cursors bind the viewer, filters and endpoint.
         """
         page = await run(
             request,
@@ -278,6 +282,7 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
             tickets.list_tickets,
             stage_id=stage_id,
             owner=owner,
+            kind=kind,
             after=after,
             limit=limit,
             completed_since=completed_since,
@@ -285,7 +290,10 @@ def create_ticket_router(access: FactoryAccess) -> APIRouter:
         )
         factory = factory_for(request, caller.project.user_id)
         page = await asyncio.to_thread(enrich_ticket_page, factory, caller, access, page)
-        return _listing(page)
+        listing = _listing(page)
+        if kind is not None:
+            listing.update(group="kind", value=kind)
+        return listing
 
     @router.post(tickets_path)
     async def create_ticket(

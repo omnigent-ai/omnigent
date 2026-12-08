@@ -660,7 +660,7 @@ async def test_filter_routes_bind_capabilities_lanes_and_counts(
     call = board.request
     settings_path = f"/v1/projects/{board.project}/factory"
     settings = (await board.client.get(settings_path, headers=AS_ALICE)).json()
-    assert settings["ticket_filters"] and settings["ticket_filter_groups"] == ["owner"]
+    assert settings["ticket_filters"] and settings["ticket_filter_groups"] == ["owner", "kind"]
     # Capability values must match the filters clients can safely offer.
     assert settings["ticket_action_filters"] == {
         "needs": ["you", "input"],
@@ -692,6 +692,227 @@ async def test_filter_routes_bind_capabilities_lanes_and_counts(
         {"id": "open", "count": 2, "more": False},
         {"id": "open", "count": 1, "more": False},
     ]
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    [
+        "plain",
+        "malformed",
+        "custom",
+        "yours",
+        "needs",
+        "legacy",
+        "reader",
+        "tenant",
+        "denied",
+        "factory_off",
+        "flag_off",
+    ],
+)
+async def test_kind_grouping_pages_counts_and_gates(
+    board: Any, db_uri: str, scenario: str
+) -> None:
+    """Guards paging, action intersections, legacy NULLs and critical grouping security gates."""
+    from urllib.parse import urlencode
+
+    from omnigent.db.db_models import SqlProject, SqlProjectTicket, workspace_scope
+    from omnigent.stores.project_store.sqlalchemy_store import decode_config, encode_config
+
+    call = board.request
+    endpoints = (
+        "/lanes?group=kind",
+        "/counts?group=kind&value=bug&value=",
+        "?stage_id=open&kind=bug",
+        "?stage_id=open&kind=",
+    )
+    if scenario in ("denied", "factory_off", "flag_off"):
+        if scenario == "factory_off":
+            board.factory.settings.update(
+                board.project, actor_user_id=ALICE, changes={"enabled": False}
+            )
+        elif scenario == "flag_off":
+            board.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
+        for endpoint in endpoints:
+            with recorded_statements(db_uri) as statements:
+                await call(
+                    "GET", endpoint, user=AS_BOB if scenario == "denied" else AS_ALICE, status=404
+                )
+            assert not any("project_tickets" in sql for sql in statements)
+        return
+
+    _share(db_uri, board.project, LEVEL_READ if scenario == "reader" else LEVEL_EDIT)
+    store = board.factory.tickets
+    settings_path = f"/v1/projects/{board.project}/factory"
+    rules = (await board.client.get(settings_path, headers=AS_ALICE)).json()["work_rules"]
+    for entry in rules["kinds"]:
+        if entry["id"] == "bug":
+            entry["name"] = "Defect"
+        elif entry["id"] == "feature":
+            entry["name"] = "Enhancement"
+    configured = await board.client.patch(
+        settings_path + "/settings", headers=AS_ALICE, json={"work_rules": rules}
+    )
+    assert configured.status_code == 200, configured.text
+    seeds = []
+    for i in range(9):
+        labels = [{"key": "kind", "value": "bug"}]
+        stage = "review" if i % 3 == 2 else "open"
+        owner = BOB if scenario != "needs" and i % 2 else ALICE
+        asked = scenario == "needs" and i % 2 == 0
+        if asked:
+            labels.append({"key": "needs-human", "value": f"@{BOB} please answer"})
+            data = await call("POST", title=f"Grouped {i}", labels=labels, stage_id=stage)
+            ticket = store.get_ticket(board.project, data["id"])
+        else:
+            ticket = store.create_ticket(
+                board.project,
+                title=f"Grouped {i}",
+                description="",
+                stage_id=stage,
+                labels=labels,
+                requested_by=owner,
+                actor=ticket_store.EventActor(user_id=owner),
+            )
+        seeds.append((ticket, "bug", asked))
+    for kind in ("feature", None, "private prose"):
+        ticket = store.create_ticket(
+            board.project,
+            title=kind or "No kind",
+            description="",
+            stage_id="open",
+            labels=[{"key": "kind", "value": kind}] if kind else [],
+            requested_by=ALICE,
+            actor=ticket_store.EventActor(user_id=ALICE),
+        )
+        seeds.append((ticket, "feature" if kind == "feature" else None, False))
+    if scenario == "custom":
+        rules["kinds"].append({"id": "incident", "name": "Incident"})
+        configured = await board.client.patch(
+            settings_path + "/settings", headers=AS_ALICE, json={"work_rules": rules}
+        )
+        assert configured.status_code == 200, configured.text
+        unclassified = seeds[-2][0]
+        await call(
+            "PATCH", "/" + unclassified.id, add_labels=[{"key": "kind", "value": "incident"}]
+        )
+        seeds[-2] = (store.get_ticket(board.project, unclassified.id), "incident", False)
+    if scenario == "malformed":
+        with store._session_immediate("seed_legacy_kind_metadata") as session:
+            row = session.get(SqlProject, (0, board.project))
+            config = decode_config(row.config)
+            config["factory"]["kinds"] = [{"id": [], "name": "Malformed legacy name"}]
+            row.config = encode_config(config)
+    if scenario == "legacy":
+        legacy = seeds[0][0]
+        with store._engine.begin() as connection:
+            connection.execute(
+                sa.update(SqlProjectTicket)
+                .where(
+                    SqlProjectTicket.workspace_id == 0,
+                    SqlProjectTicket.project_id == board.project,
+                    SqlProjectTicket.id == legacy.id,
+                )
+                .values(kind=None)
+            )
+        seeds[0] = (legacy, None, False)
+    if scenario == "tenant":
+        for workspace, project in ((17, board.project), (0, uuid.uuid4().hex)):
+            with workspace_scope(workspace):
+                store.create_ticket(
+                    project,
+                    title="Other tenant or project",
+                    description="",
+                    stage_id="open",
+                    labels=[{"key": "kind", "value": "bug"}],
+                    actor=ticket_store.EventActor(user_id=ALICE),
+                )
+
+    user = AS_BOB if scenario in ("yours", "needs", "reader") else AS_ALICE
+    if scenario == "plain":
+        for invalid in ("Bug", " bug ", "private prose"):
+            await call("GET", "?" + urlencode({"kind": invalid}), user=user, status=400)
+    settings = (
+        await board.client.get(f"/v1/projects/{board.project}/factory", headers=user)
+    ).json()
+    assert "kind" in settings["ticket_filter_groups"]
+    lanes = await call("GET", "/lanes?group=kind", user=user)
+    expected_lanes = [
+        {"value": "bug", "label": "Defect"},
+        {"value": "feature", "label": "Enhancement"},
+        {"value": "", "no_value": True},
+    ]
+    if scenario == "custom":
+        expected_lanes.insert(-1, {"value": "incident", "label": "Incident"})
+    assert lanes["lanes"] == expected_lanes
+    action = (
+        {"owner": BOB} if scenario == "yours" else {"needs": "you"} if scenario == "needs" else {}
+    )
+    eligible = [
+        (t, kind)
+        for t, kind, asked in seeds
+        if (scenario != "yours" or t.owner_id == BOB) and (scenario != "needs" or asked)
+    ]
+    if scenario == "plain":
+        for endpoint in ("?kind=bug&owner=a%00b", "/counts?group=kind&value=bug&owner=a%00b"):
+            await call("GET", endpoint, user=user, status=400)
+    counted = await call(
+        "GET",
+        "/counts?"
+        + urlencode(
+            [
+                ("group", "kind"),
+                *(("value", lane["value"]) for lane in expected_lanes),
+                *action.items(),
+            ]
+        ),
+        user=user,
+    )
+    for lane in counted["lanes"]:
+        for stage in lane["stages"]:
+            expected = sum(
+                kind == (lane["value"] or None) and t.stage_id == stage["id"]
+                for t, kind in eligible
+            )
+            assert (stage["count"], stage["more"]) == (expected, False)
+    params = {"stage_id": "open", "kind": "bug", "limit": 2, **action}
+    first = await call("GET", "?" + urlencode(params), user=user)
+    assert (first["group"], first["value"]) == ("kind", "bug")
+    assert first["next_cursor"] is not None
+    await call(
+        "GET",
+        "?" + urlencode({**params, "kind": "feature", "after": first["next_cursor"]}),
+        user=user,
+        status=400,
+    )
+    ids, page = [], first
+    while True:
+        ids.extend(row["id"] for row in page["data"])
+        if page["next_cursor"] is None:
+            break
+        page = await call(
+            "GET", "?" + urlencode({**params, "after": page["next_cursor"]}), user=user
+        )
+        assert (page["group"], page["value"]) == ("kind", "bug")
+    expected = sorted(
+        (t for t, kind in eligible if kind == "bug" and t.stage_id == "open"),
+        key=lambda t: (t.created_at, t.id),
+        reverse=True,
+    )
+    assert ids == [t.id for t in expected] and len(set(ids)) == len(ids)
+    no_kind = await call("GET", "?" + urlencode({**params, "kind": "", "limit": 100}), user=user)
+    assert (no_kind["group"], no_kind["value"]) == ("kind", "")
+    assert {r["id"] for r in no_kind["data"]} == {
+        t.id for t, kind in eligible if kind is None and t.stage_id == "open"
+    }
+    if scenario == "legacy":
+        # NULL is No kind until an ordinary edit refreshes the existing projection.
+        assert next(r for r in no_kind["data"] if r["id"] == legacy.id)["labels"] == legacy.labels
+        await call("PATCH", "/" + legacy.id, title="Touched legacy ticket")
+        refreshed = await call("GET", "?stage_id=open&kind=", user=user)
+        assert legacy.id not in {r["id"] for r in refreshed["data"]}
+    if scenario == "reader":
+        await call("PATCH", "/" + seeds[0][0].id, user=user, status=403, title="Forbidden")
 
 
 @pytest.mark.parametrize("header", [ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER, None])
