@@ -21,9 +21,11 @@ from omnigent.runner.git_providers import (
     PR_DIFF_OBJECT,
     ProviderCapabilities,
     PullRequestFacet,
+    PullRequestStatus,
     ReviewerRef,
     gitlab_observer,
     local_git,
+    read_pinned_revision,
 )
 from omnigent.runner.session_prs import PullRequestRef
 
@@ -408,6 +410,73 @@ def _content(client: GitLabClient, project: object, path: str, revision: str) ->
         ) from exc
 
 
+_MR_CHANGED = "The merge request changed. Refresh to retry."
+
+
+def _mr_revisions(client: GitLabClient, reference: PullRequestRef) -> tuple[str, str] | None:
+    """Return the merge request's diff ``(head, base)``, or ``None`` when it cannot be read."""
+    try:
+        refs = _object(_mr(client, reference).get("diff_refs"))
+    except ValueError:
+        return None
+    head, base = refs.get("head_sha"), refs.get("base_sha")
+    return (head, base) if isinstance(head, str) and isinstance(base, str) else None
+
+
+def _file_list(changes: list[dict[str, Any]], partial: bool) -> dict[str, Any]:
+    data = []
+    for change in changes:
+        patch = _text_patch(change)
+        unavailable = patch is None
+        lines = patch.splitlines() if patch is not None else []
+        data.append(
+            {
+                "object": CHANGED_FILE_OBJECT,
+                "path": change["new_path"],
+                "name": change["new_path"],
+                "previous_path": change["old_path"] if change.get("renamed_file") else None,
+                "status": _file_status(change),
+                "lines_added": None
+                if unavailable
+                else sum(line.startswith("+") for line in lines),
+                "lines_removed": None
+                if unavailable
+                else sum(line.startswith("-") for line in lines),
+            }
+        )
+    return {
+        "object": "list",
+        "data": data,
+        "has_more": partial,
+        "warning": "GitLab returned incomplete file changes." if partial else None,
+    }
+
+
+def _whole_patch(changes: list[dict[str, Any]], partial: bool) -> dict[str, Any]:
+    if partial:
+        return {
+            "object": PR_DIFF_OBJECT,
+            "patch": "",
+            "unavailable_reason": "incomplete_diff",
+            "message": "GitLab returned an incomplete diff. "
+            "View the merge request on GitLab for all changes.",
+        }
+    patches = []
+    for change in changes:
+        patch = _text_patch(change)
+        if patch is None:
+            continue
+        old, new = _patch_path("a/", change["old_path"]), _patch_path("b/", change["new_path"])
+        before, after = (
+            ("/dev/null" if change.get("new_file") else old),
+            ("/dev/null" if change.get("deleted_file") else new),
+        )
+        patches.append(
+            f"diff --git {old} {new}\n--- {before}\n+++ {after}\n" + patch.rstrip("\n") + "\n"
+        )
+    return {"object": PR_DIFF_OBJECT, "patch": "".join(patches)}
+
+
 class GitLabPullRequests:
     """Normalize GitLab metadata and exact MR revisions to the shared PR contract."""
 
@@ -439,6 +508,27 @@ class GitLabPullRequests:
         except ValueError:
             return None, False
 
+    def pr_status(
+        self, root: str, reference: PullRequestRef, deadline: float
+    ) -> tuple[PullRequestStatus | None, bool]:
+        from omnigent.runner.gitlab_client import GitLabTimeoutError
+
+        try:
+            mr = _mr(_client(root, reference.host, deadline), reference)
+        except GitLabTimeoutError:
+            return None, True
+        except ValueError:
+            return None, False
+        title = mr.get("title")
+        return (
+            PullRequestStatus(
+                title=title.strip() or None if isinstance(title, str) else None,
+                state=_STATES[mr["state"]],
+                is_draft=bool(mr.get("draft") or mr.get("work_in_progress")),
+            ),
+            False,
+        )
+
     def verify_accessible(self, root: str, reference: PullRequestRef) -> None:
         _mr(_client(root, reference.host), reference)
 
@@ -449,61 +539,37 @@ class GitLabPullRequests:
         resolved = _resolved(root, reference)
         if resolved is None:
             return {"object": "list", "data": [], "has_more": False}
-        changes, partial = _changes(*resolved)
-        data = []
-        for change in changes:
-            patch = _text_patch(change)
-            unavailable = patch is None
-            lines = patch.splitlines() if patch is not None else []
-            data.append(
-                {
-                    "object": CHANGED_FILE_OBJECT,
-                    "path": change["new_path"],
-                    "name": change["new_path"],
-                    "previous_path": change["old_path"] if change.get("renamed_file") else None,
-                    "status": _file_status(change),
-                    "lines_added": None
-                    if unavailable
-                    else sum(line.startswith("+") for line in lines),
-                    "lines_removed": None
-                    if unavailable
-                    else sum(line.startswith("-") for line in lines),
-                }
-            )
-        return {
-            "object": "list",
-            "data": data,
-            "has_more": partial,
-            "warning": "GitLab returned incomplete file changes." if partial else None,
-        }
+        return _file_list(*_changes(*resolved))
 
     def pr_diff(self, root: str, reference: PullRequestRef | None) -> dict[str, Any]:
         resolved = _resolved(root, reference)
         if resolved is None:
             return {"object": PR_DIFF_OBJECT, "patch": ""}
-        changes, partial = _changes(*resolved)
-        if partial:
-            return {
-                "object": PR_DIFF_OBJECT,
-                "patch": "",
-                "unavailable_reason": "incomplete_diff",
-                "message": "GitLab returned an incomplete diff. "
-                "View the merge request on GitLab for all changes.",
-            }
-        patches = []
-        for change in changes:
-            patch = _text_patch(change)
-            if patch is None:
-                continue
-            old, new = _patch_path("a/", change["old_path"]), _patch_path("b/", change["new_path"])
-            before, after = (
-                ("/dev/null" if change.get("new_file") else old),
-                ("/dev/null" if change.get("deleted_file") else new),
-            )
-            patches.append(
-                f"diff --git {old} {new}\n--- {before}\n+++ {after}\n" + patch.rstrip("\n") + "\n"
-            )
-        return {"object": PR_DIFF_OBJECT, "patch": "".join(patches)}
+        return _whole_patch(*_changes(*resolved))
+
+    def pinned_changed_files(
+        self, root: str, reference: PullRequestRef, *, head_sha: str, base_sha: str
+    ) -> dict[str, Any]:
+        client = _client(root, reference.host)
+        return read_pinned_revision(
+            lambda: _mr_revisions(client, reference),
+            lambda: _file_list(*_changes(client, reference, _mr(client, reference))),
+            head_sha=head_sha,
+            base_sha=base_sha,
+            moved=_MR_CHANGED,
+        )
+
+    def pinned_diff(
+        self, root: str, reference: PullRequestRef, *, head_sha: str, base_sha: str
+    ) -> dict[str, Any]:
+        client = _client(root, reference.host)
+        return read_pinned_revision(
+            lambda: _mr_revisions(client, reference),
+            lambda: _whole_patch(*_changes(client, reference, _mr(client, reference))),
+            head_sha=head_sha,
+            base_sha=base_sha,
+            moved=_MR_CHANGED,
+        )
 
     def file_diff(
         self,
@@ -585,8 +651,10 @@ class GitLabPullRequests:
         if account is not None or remote is not None:
             raise ValueError("Use glab on the host to select a GitLab account or remote.")
 
-    def repo_labels(self, root: str, reference: PullRequestRef) -> dict[str, Any]:
-        del root, reference
+    def repo_labels(
+        self, root: str, reference: PullRequestRef, *, text: str = ""
+    ) -> dict[str, Any]:
+        del root, reference, text
         raise ValueError("Editing GitLab merge request labels is not supported yet.")
 
     def edit_labels(

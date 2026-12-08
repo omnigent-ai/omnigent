@@ -10,6 +10,7 @@ designs/NATIVE_RUNNER_SERVER_LAUNCH.md.
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -48,14 +49,20 @@ async def test_native_wrappers_share_daemon_terminal_helpers() -> None:
     )
 
 
-async def test_launch_or_reuse_daemon_runner_reuses_online_runner() -> None:
+async def test_launch_or_reuse_daemon_runner_reuses_online_runner(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """
     An already-bound, still-online runner is reused — no new launch.
 
     Resuming into a live session must not spawn a second runner. If the
     helper POSTed to ``/runners`` here it would 400 ("already bound") or
-    spawn a duplicate; reuse keeps the existing one.
+    spawn a duplicate; reuse keeps the existing one, along with the
+    environment it was launched with.
     """
+    monkeypatch.setenv("OMNIGENT_DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("OMNIGENT_SESSION_ENV_PASSTHROUGH", "ARCATERM_CAPABILITY")
+    monkeypatch.setenv("ARCATERM_CAPABILITY", "capability-for-pane-2")
     posted: list[str] = []
 
     requests: list[httpx.Request] = []
@@ -83,6 +90,7 @@ async def test_launch_or_reuse_daemon_runner_reuses_online_runner() -> None:
     assert runner_id == "runner_live"
     # No launch POST fired — proves the online runner was reused, not respawned.
     assert posted == []
+    assert not (tmp_path / "session-env").exists()
 
     launch_ids = {r.headers["X-Omnigent-Launch-Id"] for r in requests}
     assert len(launch_ids) == 1
@@ -120,6 +128,28 @@ async def test_launch_or_reuse_daemon_runner_launches_when_unbound() -> None:
 
     assert runner_id == "runner_new"
     assert launched["body"] == {"session_id": "conv_a", "workspace": "/work"}
+
+
+async def test_launch_or_reuse_daemon_runner_rejects_reserved_forwarded_names_before_launching(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A forwarded-name list that could replace runner wiring fails before any request."""
+    monkeypatch.setenv("OMNIGENT_SESSION_ENV_PASSTHROUGH", "ARCATERM_CAPABILITY,RUNNER_SERVER_URL")
+    requests: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(f"{request.method} {request.url.path}")
+        return httpx.Response(200, json={"runner_id": "runner_new"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), base_url="https://e.com"
+    ) as client:
+        with pytest.raises(click.ClickException, match="RUNNER_SERVER_URL"):
+            await daemon_launch.launch_or_reuse_daemon_runner(
+                client, host_id="host_1", session_id="conv_a", workspace="/work"
+            )
+
+    assert requests == []
 
 
 @pytest.mark.parametrize("retry_launch", [False, True])
@@ -390,6 +420,20 @@ def test_run_with_remote_server_routes_through_daemon(
         ensured=ensured,
     )
 
+    caller_thread = threading.get_ident()
+    header_reads: list[int] = []
+
+    def remote_headers(*, server_url: str, host_id: str) -> dict[str, str]:
+        assert server_url == "https://example.com" and host_id == "host_1"
+        if header_reads:
+            assert threading.get_ident() != caller_thread, "reconnect auth blocked the event loop"
+        header_reads.append(1)
+        return {
+            "Authorization": f"Bearer token-{len(header_reads)}",
+            **({"old-selector": "remove-me"} if len(header_reads) == 1 else {}),
+        }
+
+    monkeypatch.setattr("omnigent.chat._remote_headers", remote_headers)
     messages: list[dict[str, Any]] = []
 
     def handle_message(request: httpx.Request) -> httpx.Response:
@@ -407,8 +451,12 @@ def test_run_with_remote_server_routes_through_daemon(
 
     async def attach_with_recovery(**kwargs: Any) -> claude_native._AttachOutcome:
         assert len(messages) == (0 if prompt is None else 1)
+        headers = kwargs["headers"]
         await kwargs["recover"]()
+        assert kwargs["headers"] is headers
+        assert headers == {"Authorization": "Bearer token-2"}
         await kwargs["recover"]()
+        assert headers == {"Authorization": "Bearer token-3"}
         assert len(messages) == (0 if prompt is None else 1)
         return claude_native._AttachOutcome.EXITED
 
@@ -432,6 +480,7 @@ def test_run_with_remote_server_routes_through_daemon(
     assert captured["claude_args"] == ("--dangerously-skip-permissions",)
     assert captured["session_id"] == session_id
     assert "prompt" not in captured
+    assert len(header_reads) == 3
     assert messages == (
         [
             {

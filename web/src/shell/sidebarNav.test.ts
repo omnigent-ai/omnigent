@@ -2,8 +2,10 @@ import { describe, expect, it, vi } from "vitest";
 import type { Conversation } from "@/hooks/useConversations";
 import { clearOptimisticTitles, recordOptimisticTitle } from "@/lib/optimisticTitles";
 import { orderSessionFamilies } from "@/lib/sessionFamilies";
+import type { SidebarCustomOrder } from "@/lib/sidebarViewPreferences";
 import {
   type ActiveChatOverride,
+  appendPinWrites,
   bareConversationId,
   computeNextActiveOverride,
   conversationDisplayLabel,
@@ -13,17 +15,21 @@ import {
   groupConversations,
   getConversationAgentType,
   customSortOrder,
+  isSharedAutomationRun,
   migratePinnedConversationIds,
   moveCustomOrder,
   orderByPinnedTimestamp,
   pinOrderWrites,
+  placeForksBelowSources,
   resolveSidebarDrop,
+  sessionInSidebarFolder,
   sessionsListAcceptsDrop,
   sortConversations,
   startCustomOrder,
   STATUS_BUCKETS,
   statusBucket,
   dateBucket,
+  withAutomationFolder,
 } from "./sidebarNav";
 
 function conversation(
@@ -289,6 +295,19 @@ describe("pinOrderWrites", () => {
     ]);
   });
 
+  it("inserts a not-yet-pinned session below the row with below", () => {
+    expect(pinOrderWrites(pins(1000, 2000), "new", "conv_1", true)).toEqual([
+      { id: "new", pinnedAt: 2001 },
+    ]);
+    expect(pinOrderWrites(pins(1000, 2000), "new", "conv_0", true)).toEqual([
+      { id: "new", pinnedAt: 1500 },
+    ]);
+    // An existing pin still moves into the row's slot.
+    expect(pinOrderWrites(pins(1000, 2000, 3000), "conv_0", "conv_1", true)).toEqual(
+      pinOrderWrites(pins(1000, 2000, 3000), "conv_0", "conv_1"),
+    );
+  });
+
   it("is a no-op for a drop on itself or an unknown row", () => {
     expect(pinOrderWrites(pins(1000, 2000), "conv_0", "conv_0")).toEqual([]);
     expect(pinOrderWrites(pins(1000, 2000), "conv_0", "missing")).toEqual([]);
@@ -320,6 +339,65 @@ describe("pinOrderWrites", () => {
       "conv_1",
       "conv_2",
     ]);
+  });
+
+  it("appends a new pin past every shown row's value with appendPinWrites", () => {
+    const rows = pins(1000, 2000, undefined);
+    rows[2].family = { id: "family", representative_id: "parent", pinned: true, pinned_at: "3000" };
+    expect(appendPinWrites(rows, "new")).toEqual([{ id: "new", pinnedAt: 3001 }]);
+    // A pin without a value sorts last, so it's numbered first.
+    expect(appendPinWrites(pins(1000, undefined), "new")).toEqual([
+      { id: "conv_1", pinnedAt: 1001 },
+      { id: "new", pinnedAt: 1002 },
+    ]);
+    expect(appendPinWrites([], "new")).toEqual([]);
+  });
+
+  it("keeps a valueless pin below a family shown without its representative when appending", () => {
+    // Shown order: conv_0 (1000), conv_1 (a family member, family at 3000), conv_2 (no value).
+    const rows = pins(1000, undefined, undefined);
+    rows[1].family = { id: "family", representative_id: "parent", pinned: true, pinned_at: "3000" };
+    const writes = appendPinWrites(rows, "new");
+    expect(writes).toEqual([
+      { id: "conv_2", pinnedAt: 3001 },
+      { id: "new", pinnedAt: 3002 },
+    ]);
+    const byId = new Map(writes.map((w) => [w.id, w.pinnedAt]));
+    const next = [...rows, conversation("new", null, new Date(2026, 4, 14, 8))].map((c) =>
+      byId.has(c.id) ? { ...c, labels: { "omnigent.pinned": String(byId.get(c.id)) } } : c,
+    );
+    expect(orderByPinnedTimestamp(next).map((c) => c.id)).toEqual([
+      "conv_0",
+      "conv_1",
+      "conv_2",
+      "new",
+    ]);
+  });
+
+  it("doesn't give a valueless nested family row a value when appending", () => {
+    const rows = pins(1000, undefined, undefined);
+    rows[1].family = { id: "family", representative_id: "parent", pinned: true };
+    expect(appendPinWrites(rows, "new")).toEqual([{ id: "new", pinnedAt: 1001 }]);
+    rows[0].family = rows[1].family;
+    rows[0].labels = {};
+    expect(appendPinWrites(rows.slice(0, 2), "new")).toEqual([]);
+  });
+
+  it("numbers valueless pins just below now when no shown row has a value", () => {
+    vi.useFakeTimers({ now: 5000 });
+    try {
+      expect(appendPinWrites(pins(undefined, undefined), "new")).toEqual([
+        { id: "conv_0", pinnedAt: 4998 },
+        { id: "conv_1", pinnedAt: 4999 },
+        { id: "new", pinnedAt: 5000 },
+      ]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("falls back to a plain pin when the values are too large to step past", () => {
+    expect(appendPinWrites(pins(Number.MAX_SAFE_INTEGER), "new")).toEqual([]);
   });
 });
 
@@ -833,6 +911,47 @@ it("orders equal-updated_at rows by id whether or not the order is frozen", () =
   expect(sortConversations([c, a, b], null).map((row) => row.id)).toEqual(["c", "b", "a"]);
 });
 
+it("keeps nested drafts at the representative's active or frozen sort position", () => {
+  const parent = { ...conversation("parent", "Parent", new Date(1000)), updated_at: 300 };
+  const other = { ...parent, id: "other", updated_at: 200 };
+  const draft = {
+    ...parent,
+    id: "temp:draft",
+    provisional: true,
+    family: { id: "family", representative_id: parent.id, pinned: false },
+  };
+  for (const frozen of [null, new Map([[parent.id, 100]])]) {
+    const rows = sortConversations(
+      [parent, other, draft],
+      { id: parent.id, updatedAt: 100 },
+      frozen,
+    );
+    expect(rows[0].id).toBe(other.id);
+  }
+  const tiedParent = { ...parent, id: "conv_a", created_at: 150, updated_at: 200 };
+  const tiedOther = { ...tiedParent, id: "conv_b", created_at: 160 };
+  const tiedDraft = {
+    ...draft,
+    created_at: 300,
+    family: { ...draft.family, representative_id: tiedParent.id },
+  };
+  const rows = [tiedParent, tiedOther, tiedDraft];
+  expect(sortConversations(rows, null).map((row) => row.id)).toEqual([
+    "conv_b",
+    "conv_a",
+    "temp:draft",
+  ]);
+  expect(
+    sortConversations(
+      rows,
+      null,
+      null,
+      "updated_at",
+      customSortOrder({ base: "updated", since: 100, ids: [] }),
+    ).map((row) => row.id),
+  ).toEqual(["conv_b", "conv_a", "temp:draft"]);
+});
+
 describe("Custom order", () => {
   // Whole-second server timestamps, as the API returns them.
   const row = (id: string, createdAt: number, updatedAt = createdAt): Conversation => ({
@@ -940,5 +1059,173 @@ describe("Custom order", () => {
     ]);
     expect(moveCustomOrder(order, rows, "s1", "s1", null, null)).toBeNull();
     expect(moveCustomOrder(order, rows, "s1", "deleted", null, null)).toBeNull();
+  });
+
+  it("saves a fork right below its source when both share a list and group", () => {
+    const order = { base: "updated" as const, since: 100, ids: ["s1", "s2"] };
+    const rows = [row("fork", 200), row("s1", 1), row("s2", 2), row("h1", 50)];
+    const listed = (saved: SidebarCustomOrder) =>
+      sortConversations(rows, null, null, "updated_at", customSortOrder(saved));
+    const list = listed(order);
+    const place = (
+      sources: Record<string, string>,
+      lists = [list],
+      groups: ReadonlyMap<string, string> | null = null,
+    ) =>
+      placeForksBelowSources(
+        order,
+        rows,
+        lists,
+        groups,
+        new Map(Object.entries(sources)),
+        null,
+        null,
+      );
+
+    const placed = place({ fork: "s1" })!;
+    expect(placed.ids).toEqual(["s1", "fork", "s2"]);
+    expect(ids(listed(placed))).toEqual(["s1", "fork", "s2", "h1"]);
+    // Below unsaved history, positions are saved through the fork.
+    expect(place({ fork: "h1" })?.ids).toEqual(["s1", "s2", "h1", "fork"]);
+    // A source in another list or group, or a fork already below it, keeps the slot.
+    expect(place({ fork: "s2" }, [list.slice(0, 2), list.slice(2)])).toBeNull();
+    expect(
+      place(
+        { fork: "s1" },
+        [list],
+        new Map([
+          ["fork", "Working"],
+          ["s1", "Done"],
+        ]),
+      ),
+    ).toBeNull();
+    expect(
+      placeForksBelowSources(
+        placed,
+        rows,
+        [listed(placed)],
+        null,
+        new Map([["fork", "s1"]]),
+        null,
+        null,
+      ),
+    ).toBeNull();
+    expect(place({ unlisted: "s1" })).toBeNull();
+    const placeOne = (fork: Conversation, ...listedRows: Conversation[]) =>
+      placeForksBelowSources(
+        order,
+        [fork, ...listedRows],
+        [[fork, ...listedRows]],
+        null,
+        new Map([[fork.id, listedRows[0].id]]),
+        null,
+        null,
+      );
+    // Best effort: a fork created in Custom's cutoff second keeps its slot, as
+    // does one already below its source, behind a row from the same second.
+    expect(placeOne(row("fork", 100), row("s1", 1))).toBeNull();
+    expect(placeOne(row("fork", 300), row("n1", 300))).toBeNull();
+    // One from that second sorting above its source still moves below it.
+    expect(placeOne(row("z_fork", 300), row("n1", 300))?.ids).toEqual(["n1", "z_fork", "s1", "s2"]);
+    // An unsaved nest sorts by its newest member, so one from the fork's second
+    // can already put the fork below the nest, where it stays.
+    const newFamily = { id: "new_origin", representative_id: "m1", pinned: false };
+    expect(
+      placeOne(
+        row("fork", 200),
+        { ...row("m2", 150), family: newFamily },
+        { ...row("m1", 120), family: newFamily },
+        { ...row("m3", 200), family: newFamily },
+      ),
+    ).toBeNull();
+
+    // A nested source puts the fork below its whole nest.
+    const family = { id: "origin", representative_id: "n1", pinned: false };
+    const nestOrder = { base: "updated" as const, since: 100, ids: ["s1", "origin"] };
+    const nestRows = [
+      row("fork", 200),
+      row("s1", 1),
+      { ...row("n1", 2), family },
+      { ...row("n2", 3), family },
+    ];
+    const nestList = orderSessionFamilies(
+      sortConversations(nestRows, null, null, "updated_at", customSortOrder(nestOrder)),
+    );
+    const nested = placeForksBelowSources(
+      nestOrder,
+      nestRows,
+      [nestList],
+      null,
+      new Map([["fork", "n2"]]),
+      null,
+      null,
+    )!;
+    expect(
+      ids(
+        orderSessionFamilies(
+          sortConversations(nestRows, null, null, "updated_at", customSortOrder(nested)),
+        ),
+      ),
+    ).toEqual(["s1", "n1", "n2", "fork"]);
+  });
+});
+
+describe("automation runs shared with the viewer", () => {
+  const ORIGIN = "omnigent.scheduled_task_origin";
+  const INITIAL_RUN = "omnigent.scheduled_task_initial_run";
+  const LAUNCH = "omnigent.scheduled_task_launch";
+  const session = (labels: Record<string, string>, owner: string | null = "alice@example.com") =>
+    ({ ...conversation("conv_1", "Run", new Date(0), { labels }), owner }) as Conversation;
+
+  it.each([
+    ["a run's own session", { [ORIGIN]: "st_1", [INITIAL_RUN]: "run_1" }, true],
+    ["a session a run's tree launched", { [LAUNCH]: "st_1" }, true],
+    ["a fork of a run's session", { [ORIGIN]: "st_1" }, false],
+    ["an initial-run label without an origin", { [INITIAL_RUN]: "run_1" }, false],
+    ["an ordinary shared session", {}, false],
+  ])("counts %s", (_label, labels, expected) => {
+    expect(isSharedAutomationRun(session(labels), "bob@example.com")).toBe(expected);
+  });
+
+  it("leaves the viewer's own runs to their own filing", () => {
+    const labels = { [ORIGIN]: "st_1", [INITIAL_RUN]: "run_1" };
+    expect(isSharedAutomationRun(session(labels, "bob@example.com"), "bob@example.com")).toBe(
+      false,
+    );
+    expect(isSharedAutomationRun(session(labels, null), "bob@example.com")).toBe(false);
+  });
+
+  it("files a shared run only in the default automation folder, when asked", () => {
+    const run = session({ [LAUNCH]: "st_1", omni_project: "Alpha" });
+    const automation = { id: "p_1", name: "Omnigent Automation" };
+    expect(sessionInSidebarFolder(run, automation, "bob@example.com", true)).toBe(true);
+    expect(sessionInSidebarFolder(run, automation, "bob@example.com", false)).toBe(false);
+    // Not where its owner filed it.
+    expect(sessionInSidebarFolder(run, { id: null, name: "Alpha" }, "bob@example.com", true)).toBe(
+      false,
+    );
+  });
+
+  it("places the default automation folder where a new project would go", () => {
+    const projects = [
+      { id: "p_a", name: "Alpha" },
+      { id: "p_z", name: "Zeta" },
+    ];
+    const placeholder = { id: null, name: "Omnigent Automation", placeholder: true };
+    expect(withAutomationFolder(projects, true, false)).toEqual([
+      projects[0],
+      placeholder,
+      projects[1],
+    ]);
+    // Uppercase sorts before lowercase, as the server compares names.
+    expect(withAutomationFolder([{ id: "p_l", name: "lower" }], true, false)).toEqual([
+      placeholder,
+      { id: "p_l", name: "lower" },
+    ]);
+    // A manual order puts unranked projects last.
+    expect(withAutomationFolder(projects, true, true)).toEqual([...projects, placeholder]);
+    expect(withAutomationFolder(projects, false, false)).toBe(projects);
+    const existing = [{ id: null, name: "Omnigent Automation" }];
+    expect(withAutomationFolder(existing, true, false)).toBe(existing);
   });
 });
