@@ -1241,11 +1241,19 @@ async def test_forwarder_backs_off_external_session_id_mirror_after_transient_fa
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "flag", [None, "-core_hardening", "core_hardening"], ids=["default-off", "explicit-off", "on"]
+)
 async def test_forwarder_stops_when_connect_races_with_external_cancellation(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    flag: str | None,
 ) -> None:
     """A successful TCP connection must not consume the forwarder's cancellation."""
+    if flag is None:
+        monkeypatch.delenv("OMNIGENT_FEATURES", raising=False)
+    else:
+        monkeypatch.setenv("OMNIGENT_FEATURES", flag)
     bridge_dir = tmp_path / "bridge"
     record_hook_event(
         bridge_dir,
@@ -1279,9 +1287,13 @@ async def test_forwarder_stops_when_connect_races_with_external_cancellation(
     try:
         done, _ = await asyncio.wait({task}, timeout=1)
         assert injected, "The connection did not reach its cancellation scope"
-        assert task in done, "The forwarder ignored its pending cancellation"
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        if flag == "core_hardening":
+            assert task in done, "The forwarder ignored its pending cancellation"
+            with pytest.raises(asyncio.CancelledError):
+                await task
+        else:
+            assert task not in done, "The disabled check consumed the pending cancellation"
+            assert task.cancelling()
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)

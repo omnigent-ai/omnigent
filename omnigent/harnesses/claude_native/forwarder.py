@@ -88,6 +88,7 @@ from omnigent.native.input_completion import armed, observe
 from omnigent.process_logging import harness_stderr_capture_enabled
 from omnigent.runner.transports.ws_tunnel.event_delivery import RunnerEventDispatcher
 from omnigent.runtime.tool_output import cap_tool_output
+from omnigent.server.feature_flags import Feature, resolve_feature_flags
 from omnigent.session_event_batch import (
     MAX_SESSION_EVENT_BATCH_EVENTS,
     encode_session_event_batch,
@@ -1495,13 +1496,14 @@ async def forward_claude_transcript_to_session(
     ):
         loop_failures = 0
         loop_failure_logged_at = 0.0
-        forward_task = asyncio.current_task()
         while True:
             try:
                 # A transport cancel scope can consume CancelledError while
                 # leaving the caller's cancellation request pending.
-                if forward_task is not None and forward_task.cancelling():
-                    raise asyncio.CancelledError
+                if resolve_feature_flags().enabled(Feature.CORE_HARDENING):
+                    forward_task = asyncio.current_task()
+                    if forward_task is not None and forward_task.cancelling():
+                        raise asyncio.CancelledError
                 if subagent_task is not None and subagent_task.done():
                     try:
                         subagent_state = subagent_task.result()
