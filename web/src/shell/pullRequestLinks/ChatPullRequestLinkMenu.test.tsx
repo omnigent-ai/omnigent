@@ -9,6 +9,7 @@ import type * as SessionPullRequestsModule from "@/newPullRequestPage/hooks/useS
 import type * as WorkspaceChangedFilesModule from "@/hooks/useWorkspaceChangedFiles";
 import type * as SandboxResumeModule from "@/hooks/useSandboxResume";
 import type * as LinkAvailabilityModule from "@/shell/linkPullRequestAvailability";
+import type * as PermissionsModule from "@/hooks/usePermissions";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -32,6 +33,9 @@ const state = vi.hoisted(() => ({
   sandboxAsleep: false,
   sandboxResuming: false,
   pullRequestsV2: true,
+  canChange: true,
+  unlinkPending: false,
+  unlink: vi.fn<(url: string) => Promise<unknown>>(),
 }));
 
 // Counts every read of a session's PR overview, the classic REST one and Pull Requests v2's.
@@ -80,6 +84,12 @@ vi.mock("@/shell/linkPullRequestAvailability", async (importOriginal) => ({
 vi.mock("@/newPullRequestPage/hooks/useSessionPullRequests", async (importOriginal) => ({
   ...(await importOriginal<typeof SessionPullRequestsModule>()),
   useSessionPullRequests: () => ({ data: { prs: state.stored, synced: true } }),
+  useSessionUnlinkPending: () => state.unlinkPending,
+  useUnlinkSessionPr: () => ({ mutateAsync: state.unlink }),
+}));
+vi.mock("@/hooks/usePermissions", async (importOriginal) => ({
+  ...(await importOriginal<typeof PermissionsModule>()),
+  useCanChangePullRequests: () => state.canChange,
 }));
 vi.mock("@/hooks/useWorkspaceChangedFiles", async (importOriginal) => ({
   ...(await importOriginal<typeof WorkspaceChangedFilesModule>()),
@@ -109,6 +119,7 @@ import { referenceQueryKey } from "@/lib/pullRequestReferences/useReferencedPull
 import { sessionPullRequestsKey } from "@/newPullRequestPage/hooks/useSessionPullRequests";
 import { focusedPullRequestLinkStore } from "./linkRequests";
 import { ALREADY_LINKED_REASON, LINK_PENDING_REASON } from "./model";
+import { REMOVAL_PENDING_REASON } from "../pullRequestCommands/model";
 import { PullRequestLinkHost } from "./PullRequestLinkHost";
 import { resetPullRequestIntentsForTests } from "@/store/sessionPullRequestIntents";
 import { EXAMPLE_DEVICE_HOST, withPullRequestIntegrations } from "@/test/pullRequestIntegrations";
@@ -214,6 +225,9 @@ beforeEach(() => {
   state.sandboxAsleep = false;
   state.sandboxResuming = false;
   state.pullRequestsV2 = true;
+  state.canChange = true;
+  state.unlinkPending = false;
+  state.unlink.mockReset().mockResolvedValue({ prs: [] });
   openGithubTab.mockReset();
   shellOpenGithubTab.mockReset();
   otherPaneOpenGithubTab.mockReset();
@@ -379,6 +393,87 @@ describe("a chat PR link's menu", () => {
     expect(item).toHaveAccessibleDescription(ALREADY_LINKED_REASON);
     fireEvent.click(item);
     expect(state.attach).not.toHaveBeenCalled();
+  });
+
+  describe("on a PR the session links", () => {
+    // Stored as the server lists it, in other case than the chat's link.
+    const linked: PullRequestAssociation = {
+      url: "https://github.com/ACME/app/pull/12",
+      host: "github.com",
+      repository: "ACME/app",
+      number: 12,
+      relationship: "attached",
+    };
+    beforeEach(() => {
+      state.stored = [linked];
+    });
+
+    it("ends with removing it from the session, after a separator", async () => {
+      renderChat();
+      const menu = await openMenu(githubLink());
+      const entries = [...menu.querySelectorAll('[role="menuitem"], [role="separator"]')];
+      expect(entries.at(-1)).toHaveAccessibleName("Remove from this session");
+      expect(entries.at(-2)).toHaveAttribute("role", "separator");
+      expect(menuItem("Remove from this session")).not.toHaveAttribute("aria-disabled");
+    });
+
+    it("removes the PR by the URL the session stores, and says so", async () => {
+      renderChat();
+      await openMenu(githubLink());
+      fireEvent.click(menuItem("Remove from this session"));
+      await waitFor(() =>
+        expect(showToast).toHaveBeenCalledWith("Removed acme/app#12 from this session"),
+      );
+      expect(state.unlink).toHaveBeenCalledWith(linked.url);
+      expect(state.attach).not.toHaveBeenCalled();
+    });
+
+    it("says why a removal failed", async () => {
+      state.unlink.mockRejectedValue(new Error("The session's host is offline."));
+      renderChat();
+      await openMenu(githubLink());
+      fireEvent.click(menuItem("Remove from this session"));
+      await waitFor(() =>
+        expect(toast.error).toHaveBeenCalledWith("Couldn’t remove acme/app#12", {
+          description: "The session's host is offline.",
+        }),
+      );
+    });
+
+    it("waits while another removal from the session is under way", async () => {
+      state.unlinkPending = true;
+      renderChat();
+      await openMenu(githubLink());
+      const item = menuItem("Remove from this session");
+      expect(item).toHaveAttribute("aria-disabled", "true");
+      expect(item).toHaveAccessibleDescription(REMOVAL_PENDING_REASON);
+      fireEvent.click(item);
+      expect(state.unlink).not.toHaveBeenCalled();
+    });
+
+    it("isn't offered to someone who can't change the session's pull requests", async () => {
+      state.canChange = false;
+      renderChat();
+      await openMenu(githubLink());
+      expect(screen.queryByRole("menuitem", { name: /Remove from this session/ })).toBeNull();
+    });
+
+    it("is offered in ⌘K while the link has focus", async () => {
+      renderChat();
+      act(() => githubLink().focus());
+      await waitFor(() =>
+        expect(registeredPaletteCommands().map((command) => command.label)).toContain(
+          "Remove #12 from this session",
+        ),
+      );
+    });
+  });
+
+  it("offers no removal for a PR the session doesn't link", async () => {
+    renderChat();
+    await openMenu(githubLink());
+    expect(menuItem("Link to this session")).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: /Remove from this session/ })).toBeNull();
   });
 
   it("still links a PR only the host's raw rows name, once the server's synced list lacks it", async () => {

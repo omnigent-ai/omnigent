@@ -588,6 +588,43 @@ def test_a_chat_pull_request_link_opens_its_menu(
     )
 
 
+def test_a_linked_chat_pull_request_link_is_removed_from_its_menu(
+    page: Page, pull_request_session: PullRequestSession
+) -> None:
+    """A PR the session links ends its chat link's menu with removing it, which unlinks it."""
+    session = pull_request_session
+    link = _open_chat_pull_request_link(page, session)
+    link.click(button="right")
+    menu = page.get_by_test_id("chat-pull-request-link-menu")
+    expect(menu).to_be_visible(timeout=30_000)
+    remove = menu.get_by_role("menuitem", name="Remove from this session", exact=True)
+    expect(menu.get_by_role("menuitem").last).to_have_accessible_name(
+        "Remove from this session", timeout=30_000
+    )
+    remove.click()
+    expect(page.get_by_text(f"Removed {_REPO}#{_NUMBER} from this session")).to_be_visible(
+        timeout=30_000
+    )
+
+    def linked_urls() -> list[str]:
+        listed = httpx.get(
+            f"{session.base_url}/v1/sessions/{session.session_id}/pull-requests",
+            timeout=10.0,
+            trust_env=False,
+        )
+        listed.raise_for_status()
+        return [entry["url"] for entry in listed.json()["data"]]
+
+    poll_until(lambda: linked_urls() == [], timeout_s=30, interval_s=0.2)
+    # No longer linked, the menu offers linking it again and no removal.
+    link.click(button="right")
+    expect(menu).to_be_visible(timeout=30_000)
+    link_item = menu.get_by_role("menuitem", name=re.compile(r"^Link to this session"))
+    expect(link_item).not_to_have_attribute("aria-disabled", "true", timeout=30_000)
+    expect(remove).to_have_count(0)
+    _assert_no_gh_call_failed(session.gh_binary)
+
+
 def test_a_chat_pull_request_link_shows_its_hover_card(
     page: Page, pull_request_session: PullRequestSession
 ) -> None:
