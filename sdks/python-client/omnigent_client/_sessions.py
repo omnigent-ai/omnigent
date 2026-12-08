@@ -24,6 +24,7 @@ from __future__ import annotations
 import builtins
 import json
 import logging
+import uuid
 from collections.abc import AsyncIterator, Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal
@@ -33,6 +34,7 @@ from pydantic import TypeAdapter
 
 from omnigent.harness_availability import harness_launch_availability
 from omnigent.server.schemas import ServerStreamEvent
+from omnigent.session_host import REQUEST_HOST_EXTENSION, set_session_host
 
 from ._agent_catalog import AgentCatalogEntry, RegisteredAgent, RegisteredAgentCatalog
 from ._child_status import child_summary_busy
@@ -43,6 +45,7 @@ from ._errors import (
     require_json_object,
     response_body,
 )
+from ._http import session_url
 from ._timeouts import _HOST_LAUNCH_READ_TIMEOUT_S, _SSE_TIMEOUT
 from ._types import PaginatedList
 
@@ -195,6 +198,32 @@ class Session:
         sessions.
     :param host_id: Host owning this session's runner, or ``None`` when unbound.
     :param sandbox_status: Managed launch progress or failure details, when available.
+    :param sub_agent_name: For sub-agent sessions, the sub-agent type
+        name within the parent's spec tree, e.g. ``"summarizer"``.
+        ``None`` for top-level sessions.
+    :param kind: ``"default"`` for a top-level session or ``"sub_agent"``
+        for a child spawned by another session. ``"default"`` when an
+        older server omits the field.
+    :param parent_session_id: For sub-agent sessions, the parent
+        conversation's id, e.g. ``"conv_parent987"``. ``None`` for
+        top-level sessions.
+    :param root_conversation_id: Id of this session's spawn-tree root.
+        Equals ``id`` for top-level sessions; for sub-agents it points
+        at the top-level ancestor. ``None`` when the server omits it.
+    :param total_cost_usd: Cumulative LLM spend in USD for this session's
+        subtree, i.e. the session plus its sub-agents, e.g. ``0.42``.
+        It is not this session's own spend alone. ``None`` while the
+        session is unpriced (no turn has been priced yet) or when
+        ``usage_included`` is ``False``.
+    :param usage_by_model: Per-model breakdown of the same usage, keyed
+        by the raw harness model id. Each value is the server's
+        ``ModelUsage`` object as a dict (``input_tokens``,
+        ``output_tokens``, ``total_tokens``, cache buckets,
+        ``total_cost_usd``). ``None`` when nothing has been recorded or
+        when ``usage_included`` is ``False``.
+    :param usage_included: ``False`` when the snapshot was fetched with
+        ``include_usage=false``, so ``total_cost_usd`` and
+        ``usage_by_model`` are unknown rather than zero.
     """
 
     id: str
@@ -218,6 +247,13 @@ class Session:
     archived: bool = False
     host_id: str | None = None
     sandbox_status: dict[str, Any] | None = None
+    sub_agent_name: str | None = None
+    kind: str = "default"
+    parent_session_id: str | None = None
+    root_conversation_id: str | None = None
+    total_cost_usd: float | None = None
+    usage_by_model: dict[str, dict[str, Any]] | None = None
+    usage_included: bool = True
 
     @classmethod
     def from_dict(cls, raw: dict[str, Any]) -> Session:
@@ -234,6 +270,8 @@ class Session:
         raw_cw = raw.get("context_window")
         raw_ltt = raw.get("last_total_tokens")
         raw_updated_at = raw.get("updated_at")
+        raw_cost = raw.get("total_cost_usd")
+        usage_raw = raw.get("usage_by_model")
         return cls(
             id=str(raw["id"]),
             agent_id=str(raw["agent_id"]),
@@ -254,6 +292,13 @@ class Session:
             last_task_error=raw.get("last_task_error"),
             external_session_id=raw.get("external_session_id"),
             archived=bool(raw.get("archived", False)),
+            sub_agent_name=raw.get("sub_agent_name"),
+            kind=str(raw.get("kind") or "default"),
+            parent_session_id=raw.get("parent_session_id"),
+            root_conversation_id=raw.get("root_conversation_id"),
+            total_cost_usd=float(raw_cost) if raw_cost is not None else None,
+            usage_by_model=usage_raw if isinstance(usage_raw, dict) else None,
+            usage_included=bool(raw.get("usage_included", True)),
             host_id=raw.get("host_id"),
             sandbox_status=raw.get("sandbox_status"),
         )
@@ -373,6 +418,10 @@ class SessionsNamespace:
     is no replay; see the module docstring for the snapshot +
     live-tail reconnect contract.
 
+    Session and elicitation ids are opaque single path segments: a
+    method raises ``ValueError`` before sending anything when a
+    caller-supplied id is empty, a dot segment, or contains ``/``.
+
     :param http: Pre-built ``httpx.AsyncClient`` shared with the
         parent :class:`OmnigentClient`. Owned by the parent;
         this namespace must NOT close it.
@@ -435,6 +484,8 @@ class SessionsNamespace:
         :param sandbox_provider: With ``host_type="managed"``, which
             configured sandbox provider to provision (e.g. ``"lakebox"``);
             ``None`` takes the server's first. Ignored for external hosts.
+            A managed create names its new host's id (see
+            :meth:`_new_managed_host_id`), so the session routes by it.
         :returns: The newly created :class:`Session` snapshot.
         :raises OmnigentError: If the server returns a non-2xx
             status.
@@ -452,15 +503,43 @@ class SessionsNamespace:
             metadata["host_type"] = host_type
         if sandbox_provider is not None:
             metadata["sandbox_provider"] = sandbox_provider
+        requested_host_id = await self._new_managed_host_id() if host_type == "managed" else None
+        extensions: dict[str, Any] = {}
+        if requested_host_id is not None:
+            metadata["host_id"] = requested_host_id
+            extensions[REQUEST_HOST_EXTENSION] = requested_host_id
         resp = await self._http.post(
             f"{self._base}/v1/sessions",
             data={"metadata": json.dumps(metadata)},
             files={"bundle": (filename, bundle, "application/gzip")},
+            extensions=extensions,
         )
         raise_for_status(resp.status_code, response_body(resp))
         created = require_json_object(resp, "POST /v1/sessions")
         session_id = str(created["session_id"])
+        if requested_host_id is not None:
+            set_session_host(session_id, requested_host_id)
         return await self.get(session_id)
+
+    async def _new_managed_host_id(self) -> str | None:
+        """
+        A fresh id for a managed create's new sandbox host, as the web client mints.
+
+        The create and every request after it then route by the host's id from the
+        start. Sent only when ``GET /v1/info`` reports
+        ``request_managed_sandbox_host_id``, since older servers reject it; an
+        unreadable report sends none, leaving the server to mint one.
+
+        :returns: A 32-hex host id, or ``None``.
+        """
+        try:
+            resp = await self._http.get(f"{self._base}/v1/info")
+            info = resp.json() if resp.status_code == 200 else None
+        except (httpx.HTTPError, ValueError):
+            return None
+        if not isinstance(info, dict) or info.get("request_managed_sandbox_host_id") is not True:
+            return None
+        return uuid.uuid4().hex
 
     async def create_from_agent_id(
         self,
@@ -497,6 +576,8 @@ class SessionsNamespace:
             3660 seconds. Longer or unlimited client timeouts are retained.
         :param host_type: Use ``managed`` to provision a fresh sandbox host.
             Its optional workspace is a repository URL instead of a host path.
+            With no *host_id*, the create names the new host's id (see
+            :meth:`_new_managed_host_id`), so the session routes by it.
         :param sandbox_provider: Explicit managed sandbox provider, e.g. ``modal``.
             Only valid with ``host_type="managed"``; validated by the server.
         :returns: The newly created :class:`Session` snapshot.
@@ -518,6 +599,14 @@ class SessionsNamespace:
             body["host_type"] = host_type
         if sandbox_provider is not None:
             body["sandbox_provider"] = sandbox_provider
+        requested_host_id = (
+            await self._new_managed_host_id()
+            if host_type == "managed" and host_id is None
+            else None
+        )
+        if requested_host_id is not None:
+            # The routing transport keys a JSON create by its body's host_id.
+            body["host_id"] = requested_host_id
         timeout = httpx.Timeout(self._http.timeout)
         if host_id is not None and timeout.read is not None:
             timeout.read = max(timeout.read, _HOST_LAUNCH_READ_TIMEOUT_S)
@@ -539,7 +628,10 @@ class SessionsNamespace:
             ) from exc
         raise_for_status(resp.status_code, response_body(resp))
         created = require_json_object(resp, "POST /v1/sessions")
-        return Session.from_dict(created)
+        session = Session.from_dict(created)
+        if requested_host_id is not None:
+            set_session_host(session.id, requested_host_id)
+        return session
 
     async def resolve_agent(self, agent_name: str) -> RegisteredAgent:
         """
@@ -797,7 +889,7 @@ class SessionsNamespace:
             registered).
         """
         resp = await self._http.patch(
-            f"{self._base}/v1/sessions/{session_id}",
+            session_url(self._base, session_id),
             json={"runner_id": runner_id},
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -820,7 +912,7 @@ class SessionsNamespace:
             session does not exist).
         """
         resp = await self._http.patch(
-            f"{self._base}/v1/sessions/{session_id}",
+            session_url(self._base, session_id),
             json={"runner_id": ""},
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -851,7 +943,7 @@ class SessionsNamespace:
         """
         wire_effort = reasoning_effort if reasoning_effort is not None else "default"
         resp = await self._http.patch(
-            f"{self._base}/v1/sessions/{session_id}",
+            session_url(self._base, session_id),
             json={"reasoning_effort": wire_effort},
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -896,7 +988,7 @@ class SessionsNamespace:
         if silent:
             body["silent"] = True
         resp = await self._http.patch(
-            f"{self._base}/v1/sessions/{session_id}",
+            session_url(self._base, session_id),
             json=body,
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -930,7 +1022,7 @@ class SessionsNamespace:
             access, 404 when the session does not exist).
         """
         resp = await self._http.patch(
-            f"{self._base}/v1/sessions/{session_id}",
+            session_url(self._base, session_id),
             json={"archived": archived},
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -965,8 +1057,45 @@ class SessionsNamespace:
             exist).
         """
         resp = await self._http.patch(
-            f"{self._base}/v1/sessions/{session_id}",
+            session_url(self._base, session_id),
             json={"external_session_id": external_session_id},
+        )
+        raise_for_status(resp.status_code, response_body(resp))
+        return Session.from_dict(
+            require_json_object(resp, "PATCH /v1/sessions/{session_id}"),
+        )
+
+    async def set_labels(
+        self,
+        session_id: str,
+        labels: dict[str, str],
+    ) -> Session:
+        """
+        Upsert guardrails labels on an existing session.
+
+        Calls ``PATCH /v1/sessions/{session_id}`` with
+        ``{"labels": {...}}``. The server merges rather than replaces:
+        every key in *labels* is written with its value and keys not
+        mentioned keep their current value, so a partial update never
+        drops other labels. Values are sent verbatim: an empty string is
+        stored as ``""`` rather than removing the key (the server clears
+        only its own project and pin keys on an empty value). An empty
+        mapping leaves the session unchanged.
+
+        :param session_id: Session/conversation identifier,
+            e.g. ``"conv_abc123"``.
+        :param labels: Label key/value pairs to write, e.g.
+            ``{"team": "platform"}``.
+        :returns: The updated :class:`Session` snapshot; its ``labels``
+            carry the merged result.
+        :raises OmnigentError: On non-2xx status (400 for a
+            server-reserved key, 403 for an advisor-owned
+            ``cost_control.*`` key without the bound runner's authority
+            on a multi-user server, 404 when the session does not exist).
+        """
+        resp = await self._http.patch(
+            session_url(self._base, session_id),
+            json={"labels": labels},
         )
         raise_for_status(resp.status_code, response_body(resp))
         return Session.from_dict(
@@ -1007,7 +1136,7 @@ class SessionsNamespace:
         if after is not None:
             params["after"] = after
         resp = await self._http.get(
-            f"{self._base}/v1/sessions/{session_id}/items",
+            session_url(self._base, session_id, "items"),
             params=params,
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -1057,7 +1186,7 @@ class SessionsNamespace:
             if max_depth is not None:
                 params["max_depth"] = max_depth
         resp = await self._http.get(
-            f"{self._base}/v1/sessions/{session_id}/child_sessions",
+            session_url(self._base, session_id, "child_sessions"),
             params=params,
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -1207,11 +1336,43 @@ class SessionsNamespace:
         }
         params = {name: "false" for name, enabled in flags.items() if not enabled}
         resp = await self._http.get(
-            f"{self._base}/v1/sessions/{session_id}",
+            session_url(self._base, session_id),
             params=params or None,
         )
         raise_for_status(resp.status_code, response_body(resp))
         return Session.from_dict(require_json_object(resp, "GET /v1/sessions/{session_id}"))
+
+    async def delete(
+        self,
+        session_id: str,
+        *,
+        delete_branch: bool = False,
+    ) -> None:
+        """
+        Delete a session and the resources the server holds for it.
+
+        Calls ``DELETE /v1/sessions/{session_id}``. The server stops any
+        running turn, tears down runner-side resources, removes the
+        session's files and drops the conversation row, so a later
+        :meth:`get` raises a 404 :class:`OmnigentError`. Owner-only.
+
+        :param session_id: Session/conversation identifier,
+            e.g. ``"conv_abc123"``.
+        :param delete_branch: When ``True`` and the session has a
+            server-created git worktree, also remove that worktree and
+            delete its branch on the host (sent as
+            ``?delete_branch=true``). Ignored for sessions without a
+            worktree.
+        :raises OmnigentError: On non-2xx status (403 when the caller is
+            not the owner, 404 when the session does not exist, 409 when
+            ``delete_branch=True`` and the host is offline so worktree
+            cleanup cannot run).
+        """
+        resp = await self._http.delete(
+            session_url(self._base, session_id),
+            params={"delete_branch": "true"} if delete_branch else None,
+        )
+        raise_for_status(resp.status_code, response_body(resp))
 
     async def post_event(
         self,
@@ -1238,7 +1399,7 @@ class SessionsNamespace:
             status (404 when the session does not exist).
         """
         resp = await self._http.post(
-            f"{self._base}/v1/sessions/{session_id}/events",
+            session_url(self._base, session_id, "events"),
             json=event,
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -1277,7 +1438,7 @@ class SessionsNamespace:
             status (404 when the session does not exist).
         """
         resp = await self._http.post(
-            f"{self._base}/v1/sessions/{session_id}/elicitations/{elicitation_id}/resolve",
+            session_url(self._base, session_id, "elicitations", elicitation_id, "resolve"),
             json=result,
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -1322,7 +1483,7 @@ class SessionsNamespace:
         if up_to_response_id is not None:
             body["up_to_response_id"] = up_to_response_id
         resp = await self._http.post(
-            f"{self._base}/v1/sessions/{source_session_id}/fork",
+            session_url(self._base, source_session_id, "fork"),
             json=body,
         )
         raise_for_status(resp.status_code, response_body(resp))
@@ -1435,7 +1596,7 @@ async def _stream_session_events(
     """
     async with http.stream(
         "GET",
-        f"{base_url}/v1/sessions/{session_id}/stream",
+        session_url(base_url, session_id, "stream"),
         timeout=_SSE_TIMEOUT,
     ) as resp:
         if resp.status_code >= 400:

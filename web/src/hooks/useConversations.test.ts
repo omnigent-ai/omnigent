@@ -8,7 +8,9 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 import type { ConversationsInfiniteData } from "@/lib/sessionListCache";
 import type { Session } from "@/lib/types";
 import { ApiError } from "@/lib/sessionsApi";
+import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import * as identity from "@/lib/identity";
+import * as projectsApi from "@/lib/projectsApi";
 import { useSessionUpdatesConnected } from "./useSessionUpdatesConnected";
 import {
   deleteConversation,
@@ -33,11 +35,15 @@ import {
   useProjectSessions,
   useRenameProject,
   useUpdateProjectConfig,
+  useSyncMutedProjects,
   useMoveToProject,
+  useMoveToNest,
+  withMoveTombstone,
   useRenameConversation,
   useStopAndDeleteConversation,
   useStopSession,
   useTogglePinnedConversation,
+  useSetConversationMuted,
   useReorderPinnedConversations,
   fetchPinnedConversations,
   usePinnedConversations,
@@ -45,10 +51,18 @@ import {
   markRecentlyCreated,
   clearRecentlyCreated,
   PINNED_CONVERSATIONS_KEY,
+  LIST_FETCH_TIMEOUT_MS,
+  PROJECTS_REFETCH_INTERVAL_MS,
   type Conversation,
   type PinnedConversationsResult,
 } from "./useConversations";
 import { PINNED_LABEL_KEY, PROJECT_LABEL_KEY } from "@/lib/sessionListCache";
+import { isConversationMuted, MUTE_REINDEX_GRACE_MS, MUTED_LABEL_KEY } from "@/lib/sessionMute";
+import {
+  isExplicitlyUnread,
+  markConversationUnread,
+  resetReadStateForTests,
+} from "./useUnseenConversations";
 import { SidebarConfigContext, sidebarConfig } from "@/lib/sidebarConfig";
 import { PINNED_CONVERSATION_IDS_STORAGE_KEY } from "@/shell/sidebarNav";
 import { useScopeCache } from "./useScopeCache";
@@ -320,6 +334,31 @@ describe("useSessionSearch", () => {
     },
   );
 
+  it("keeps archived and unarchived searches of the same text apart", async () => {
+    fetchMock.mockResolvedValue(
+      mockResponse({ data: [], first_id: null, last_id: null, has_more: false }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    renderHook(() => useSessionSearch("kestrel", "title", { limit: 8 }), { wrapper });
+    // The @ menu's search excludes archived sessions.
+    renderHook(() => useSessionSearch("kestrel", "title", { limit: 8, includeArchived: false }), {
+      wrapper,
+    });
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(2));
+
+    const archivedParams = fetchMock.mock.calls.map((call) =>
+      new URL(String(call[0]), "http://localhost").searchParams.get("include_archived"),
+    );
+    expect(archivedParams.sort()).toEqual([null, "true"]);
+    const keys = queryClient
+      .getQueryCache()
+      .findAll({ queryKey: ["session-search", "kestrel"] })
+      .map((query) => query.queryKey);
+    expect(keys).toHaveLength(2);
+  });
+
   it("does not fetch for an empty query", async () => {
     renderGroup("", "title");
     await new Promise((resolve) => {
@@ -354,18 +393,100 @@ describe("useConversations search timeout", () => {
     expect(init.signal).toBeInstanceOf(AbortSignal);
   });
 
-  it("does not bound an ordinary (non-search) list fetch", async () => {
+  it("bounds an ordinary (non-search) list fetch with a deadline, layered on the cancel signal", async () => {
     const timeout = vi.spyOn(AbortSignal, "timeout");
     try {
       renderSearch("");
       await waitFor(() => expect(fetchMock).toHaveBeenCalled());
 
-      // Plain pagination is indexed/fast; adding a deadline could abort a
-      // legitimately larger page. It carries only the query's cancel signal.
+      // Plain pagination is indexed/fast, but a stalled backend must not hold
+      // the sidebar's spinner open for minutes, so the page carries a deadline
+      // armed via AbortSignal.timeout — layered on the query's cancel signal,
+      // not replacing it.
       const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
       expect(url).not.toContain("search_query=");
-      expect(timeout).not.toHaveBeenCalled();
+      expect(timeout).toHaveBeenCalledWith(LIST_FETCH_TIMEOUT_MS);
+      expect(init.signal).toBeInstanceOf(AbortSignal);
       expect(init.signal?.aborted).toBe(false);
+    } finally {
+      timeout.mockRestore();
+    }
+  });
+
+  it("settles a hung ordinary list fetch as a retryable gateway-timeout error", async () => {
+    // The deadline arms AbortSignal.timeout(LIST_FETCH_TIMEOUT_MS); swap in a
+    // signal that fires almost immediately so the test stays fast.
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException("timed out", "TimeoutError")), 10);
+      return controller.signal;
+    });
+    fetchMock.mockImplementation(
+      (_url: string, init?: { signal?: AbortSignal }) =>
+        new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+        }),
+    );
+    // Zero retry delay: the hook only overrides `retry`, so the default
+    // exponential backoff would otherwise make this test wait through ~7s of
+    // sleeps to observe the same 4 attempts.
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retryDelay: 0 } },
+    });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    try {
+      renderHook(() => useConversations("", true), { wrapper });
+
+      // The timeout surfaces as a gateway-timeout ApiError, which the retry
+      // policy treats as transient: every deadline-bounded attempt re-arms and
+      // retries (up to the policy's 3 retries) before the query settles into
+      // its error state — a bounded total, not an endless spinner.
+      await waitFor(() => {
+        const state = queryClient.getQueryState(["conversations", "", true]);
+        expect(state?.status).toBe("error");
+      });
+      const error = queryClient.getQueryState(["conversations", "", true])?.error;
+      expect(error).toBeInstanceOf(ApiError);
+      expect(error).toMatchObject({ status: 504 });
+      expect(fetchMock).toHaveBeenCalledTimes(4);
+    } finally {
+      timeout.mockRestore();
+      queryClient.clear();
+    }
+  });
+
+  it("converts a deadline that fires while a body is still streaming into the retryable error", async () => {
+    // The headers arrive in time; the deadline fires before the body resolves.
+    // The body read happens under the same deadline, so this must surface as
+    // the retryable gateway-timeout ApiError — not a terminal TimeoutError.
+    const timeout = vi.spyOn(AbortSignal, "timeout").mockImplementation(() => {
+      const controller = new AbortController();
+      setTimeout(() => controller.abort(new DOMException("timed out", "TimeoutError")), 5);
+      return controller.signal;
+    });
+    fetchMock.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          const fake = {
+            ok: true,
+            status: 200,
+            json: () =>
+              new Promise((_res, reject) => {
+                setTimeout(() => reject(new DOMException("timed out", "TimeoutError")), 20);
+              }),
+          } as unknown as Response;
+          setTimeout(() => resolve(fake), 1);
+        }),
+    );
+    const queryClient = new QueryClient();
+    try {
+      const promise = fetchConversationsPage({
+        searchQuery: "",
+        includeArchived: false,
+        queryClient,
+      });
+      await expect(promise).rejects.toMatchObject({ status: 504 });
     } finally {
       timeout.mockRestore();
     }
@@ -390,6 +511,15 @@ describe("useConversations search timeout", () => {
     // A genuine server/network error still retries (up to the default cap).
     expect(retry(0, new Error("500 Internal Server Error"))).toBe(true);
     expect(retry(3, new Error("500 Internal Server Error"))).toBe(false);
+    // A list page that blows its deadline surfaces as a gateway-timeout
+    // ApiError (not a TimeoutError), so it retries like any other transient
+    // failure.
+    expect(retry(0, new ApiError("Session list request timed out after 10s", 504, null))).toBe(
+      true,
+    );
+    expect(retry(3, new ApiError("Session list request timed out after 10s", 504, null))).toBe(
+      false,
+    );
     // Throttling retries; a client error the same request repeats does not.
     expect(retry(0, new ApiError("slow down", 429, null))).toBe(true);
     expect(retry(0, new ApiError("unavailable", 503, null))).toBe(true);
@@ -685,7 +815,7 @@ describe("useRenameProject", () => {
     const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
     const wrapper = ({ children }: { children: ReactNode }) =>
       createElement(QueryClientProvider, { client: queryClient }, children);
-    return renderHook(() => useRenameProject(), { wrapper });
+    return { queryClient, ...renderHook(() => useRenameProject(), { wrapper }) };
   }
 
   // Regression: promoting a label-only folder must return the created id so a
@@ -717,6 +847,22 @@ describe("useRenameProject", () => {
     });
 
     expect(id).toBe("proj_1");
+  });
+
+  it("refetches projects when re-filing a member fails after the rename", async () => {
+    fetchMock.mockResolvedValueOnce(mockResponse({ id: "proj_1", name: "Renamed" })); // PATCH rename
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({ data: [{ id: "conv_1" }], first_id: null, last_id: null, has_more: false }),
+    );
+    fetchMock.mockResolvedValueOnce(mockResponse({}, { ok: false, status: 500 })); // re-file
+
+    const { queryClient, result } = renderRenameHook();
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    await expect(
+      result.current.mutateAsync({ id: "proj_1", oldName: "old", newName: "Renamed" }),
+    ).rejects.toThrow(ProjectMembersNotMovedError);
+
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["projects"] });
   });
 });
 
@@ -2145,19 +2291,28 @@ describe("useTogglePinnedConversation failure rollback", () => {
       const row = conversation({ id: "conv_x", updated_at: 150, labels: labels("A") });
       queryClient.setQueryData(["conversations", "", false], infinitePage([row]));
       queryClient.setQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY, {
-        conversations: pinValue === undefined ? [] : [row],
+        conversations: [
+          ...(pinValue === undefined ? [] : [row]),
+          conversation({ id: "pinned_only", labels: { [PINNED_LABEL_KEY]: "2000" } }),
+        ],
         filterHonored: true,
       });
       const wrapper = ({ children }: { children: ReactNode }) =>
         createElement(QueryClientProvider, { client: queryClient }, children);
-      const { result } = renderHook(() => useTogglePinnedConversation(), { wrapper });
+      const { result } = renderHook(
+        () => ({
+          pin: useTogglePinnedConversation(),
+          mute: useSetConversationMuted(),
+        }),
+        { wrapper },
+      );
       const listLabels = () =>
         queryClient
           .getQueryData<ConversationsInfiniteData>(["conversations", "", false])
           ?.pages.flatMap((p) => p.data)
           .find((c) => c.id === "conv_x")?.labels;
 
-      act(() => result.current.mutate({ id: "conv_x", pinned }));
+      act(() => result.current.pin.mutate({ id: "conv_x", pinned }));
       await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
       // A project move lands while the pin PATCH is pending.
       queryClient.setQueryData<ConversationsInfiniteData>(["conversations", "", false], (old) =>
@@ -2176,8 +2331,12 @@ describe("useTogglePinnedConversation failure rollback", () => {
           : old,
       );
 
+      fetchMock.mockResolvedValueOnce(mockResponse({ labels: { [MUTED_LABEL_KEY]: "1" } }));
+      await act(async () => {
+        await result.current.mute.mutateAsync({ id: "pinned_only", muted: true });
+      });
       rejectPatch(mockResponse({}, { ok: false, status: 500 }));
-      await waitFor(() => expect(result.current.isError).toBe(true));
+      await waitFor(() => expect(result.current.pin.isError).toBe(true));
 
       // The move's label survives; only the pin key is rolled back.
       expect(listLabels()).toEqual(labels("B"));
@@ -2185,7 +2344,14 @@ describe("useTogglePinnedConversation failure rollback", () => {
         queryClient
           .getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY)
           ?.conversations.map((c) => c.id) ?? [];
-      expect(pinnedIds).toEqual(pinValue === undefined ? [] : ["conv_x"]);
+      expect(pinnedIds).toEqual(
+        pinValue === undefined ? ["pinned_only"] : ["conv_x", "pinned_only"],
+      );
+      expect(
+        queryClient
+          .getQueryData<PinnedConversationsResult>(PINNED_CONVERSATIONS_KEY)
+          ?.conversations.find((pin) => pin.id === "pinned_only")?.labels[MUTED_LABEL_KEY],
+      ).toBe("1");
       // The row snapped back, so the user is told the write didn't save.
       expect(toasts).toEqual([message]);
       window.removeEventListener("omnigent:toast", onToast);
@@ -2449,6 +2615,123 @@ describe("fetchPinnedConversations filter-honored detection", () => {
 
     expect(result.filterHonored).toBe(false);
     expect(result.conversations.map((c) => c.id)).toEqual(["conv_a"]);
+  });
+});
+
+describe("fetchPinnedConversations partial results", () => {
+  // One slow or failed scope must not hide the other scope's pins: the
+  // Mine and Shared requests settle independently, a failed scope is never
+  // reported as an empty pin list, and the result says it is partial so the
+  // destructive localStorage migration stays inert.
+  function pinnedRow(id: string): unknown {
+    return {
+      id,
+      object: "conversation",
+      title: id,
+      created_at: 0,
+      updated_at: 1,
+      labels: { [PINNED_LABEL_KEY]: "1721760000000" },
+    };
+  }
+
+  function plainRow(id: string): unknown {
+    return { id, object: "conversation", title: id, created_at: 0, updated_at: 1, labels: {} };
+  }
+
+  it("keeps the shared pins when the mine scope fails", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 500 }))
+      .mockResolvedValueOnce(mockResponse({ data: [pinnedRow("conv_s")] }));
+
+    const result = await fetchPinnedConversations();
+
+    expect(result.conversations.map((c) => c.id)).toEqual(["conv_s"]);
+    expect(result.partial).toBe(true);
+    // `filterHonored` is a capability question answered by the scopes that
+    // responded; completeness travels in `partial` instead. A failed scope is
+    // never reported as an old server.
+    expect(result.filterHonored).toBe(true);
+    expect(result.filterHonoredByScope).toEqual({ mine: true, shared: true });
+  });
+
+  it("keeps the mine pins when the shared scope fails", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ data: [pinnedRow("conv_a")] }))
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 503 }));
+
+    const result = await fetchPinnedConversations();
+
+    expect(result.conversations.map((c) => c.id)).toEqual(["conv_a"]);
+    expect(result.partial).toBe(true);
+    expect(result.filterHonored).toBe(true);
+    expect(result.filterHonoredByScope).toEqual({ mine: true, shared: true });
+  });
+
+  it("reports NOT honored when a scope that answered is an old server", async () => {
+    // The mine scope answered with an unfiltered page — an old server — while
+    // the shared scope failed. The capability signal from the scope that DID
+    // answer must still gate the migration.
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ data: [plainRow("conv_a")] }))
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 500 }));
+
+    const result = await fetchPinnedConversations();
+
+    expect(result.partial).toBe(true);
+    expect(result.filterHonored).toBe(false);
+    expect(result.filterHonoredByScope).toEqual({ mine: false, shared: true });
+  });
+
+  it("does not mark a fully successful result partial", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ data: [pinnedRow("conv_a")] }))
+      .mockResolvedValueOnce(mockResponse({ data: [pinnedRow("conv_s")] }));
+
+    const result = await fetchPinnedConversations();
+
+    expect(result.conversations.map((c) => c.id).sort()).toEqual(["conv_a", "conv_s"]);
+    expect(result.partial).toBeUndefined();
+    expect(result.filterHonored).toBe(true);
+    expect(result.filterHonoredByScope).toEqual({ mine: true, shared: true });
+  });
+
+  it("rejects when every requested scope fails", async () => {
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 500 }))
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 500 }));
+
+    const failure = await fetchPinnedConversations().catch((error: unknown) => error);
+
+    expect(failure).toBeInstanceOf(ApiError);
+  });
+
+  it("keeps refetching while the result is partial, and stops when complete", async () => {
+    // The partial result is a success, so the retry policy never runs for the
+    // failed scope; the query's refetch interval is what brings the missing
+    // scope's pins in.
+    fetchMock
+      .mockResolvedValueOnce(mockResponse({ data: [pinnedRow("conv_a")] }))
+      .mockResolvedValueOnce(mockResponse({}, { ok: false, status: 503 }))
+      // The hook's own load below re-fetches both scopes successfully.
+      .mockResolvedValue(mockResponse({ data: [pinnedRow("conv_a")] }));
+
+    const result = await fetchPinnedConversations();
+
+    const queryClient = new QueryClient();
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result: hook } = renderHook(() => usePinnedConversations(), { wrapper });
+    try {
+      await waitFor(() => expect(hook.current.isSuccess).toBe(true));
+      const query = queryClient.getQueryCache().find({ queryKey: PINNED_CONVERSATIONS_KEY });
+      const refetchInterval = (query?.options as { refetchInterval?: unknown } | undefined)
+        ?.refetchInterval as ((q: { state: { data?: unknown } }) => number | false) | undefined;
+      expect(typeof refetchInterval).toBe("function");
+      expect(refetchInterval?.({ state: { data: result } })).toBe(5_000);
+      expect(refetchInterval?.({ state: { data: { ...result, partial: undefined } } })).toBe(false);
+    } finally {
+      queryClient.clear();
+    }
   });
 });
 
@@ -2795,6 +3078,33 @@ describe("useProjects", () => {
 
     await waitFor(() => expect(result.current.isError).toBe(true));
   });
+
+  it("refetches on its own, so a project created without a push to this tab still appears", async () => {
+    vi.useFakeTimers();
+    onTestFinished(() => {
+      vi.useRealTimers();
+    });
+    const before = [{ id: "p_x", name: "Customer X" }];
+    const after = [...before, { id: "p_y", name: "Created elsewhere" }];
+    fetchMock
+      .mockResolvedValueOnce(mockResponse(before))
+      .mockResolvedValueOnce(mockResponse(after));
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useProjects(), { wrapper });
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10);
+    });
+    expect(result.current.data).toEqual(before);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(PROJECTS_REFETCH_INTERVAL_MS);
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(result.current.data).toEqual(after);
+  });
 });
 
 describe("useUpdateProjectConfig cache seeding", () => {
@@ -2815,17 +3125,79 @@ describe("useUpdateProjectConfig cache seeding", () => {
     fetchMock
       .mockResolvedValueOnce(mockResponse({ id: "p_new", name: "Work" })) // apiCreateProject
       .mockResolvedValueOnce(
-        mockResponse({ id: "p_new", name: "Work", config: { agent_id: "ag_x" } }),
+        mockResponse({ id: "p_new", name: "Work", config: { agent_id: "ag_x", muted: true } }),
       );
 
     const { result } = renderHook(() => useUpdateProjectConfig(), { wrapper });
-    result.current.mutate({ id: null, name: "Work", config: { agent_id: "ag_x" } });
+    result.current.mutate({ id: null, name: "Work", config: { agent_id: "ag_x", muted: true } });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
 
     // The config cache holds the fresh value keyed by the NEW id.
-    expect(queryClient.getQueryData(["project-config", "p_new"])).toEqual({ agent_id: "ag_x" });
-    // The projects list now resolves "Work" → the promoted first-class id.
-    expect(queryClient.getQueryData(["projects"])).toEqual([{ id: "p_new", name: "Work" }]);
+    expect(queryClient.getQueryData(["project-config", "p_new"])).toEqual({
+      agent_id: "ag_x",
+      muted: true,
+    });
+    // The projects list now resolves "Work" → the promoted first-class id, muted.
+    expect(queryClient.getQueryData(["projects"])).toEqual([
+      { id: "p_new", name: "Work", muted: true },
+    ]);
+  });
+});
+
+describe("useSyncMutedProjects", () => {
+  it("mirrors the viewer's muted projects into the mute store as the projects query changes", async () => {
+    const viewer = vi.spyOn(identity, "getCurrentUserId").mockReturnValue("me");
+    onTestFinished(() => viewer.mockRestore());
+    let reply: unknown = [
+      { id: "p_factory", name: "Factory", muted: true },
+      { id: "p_other", name: "Other", muted: false },
+    ];
+    fetchMock.mockImplementation(async (url: string) =>
+      url === "/v1/sessions/projects"
+        ? mockResponse(reply)
+        : mockResponse({}, { ok: false, status: 404 }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    renderHook(() => useSyncMutedProjects(), { wrapper });
+
+    const mine = { id: "a", labels: {}, project_id: "p_factory", owner: "me" };
+    await waitFor(() => expect(isConversationMuted(mine)).toBe(true));
+    // Only the viewer's own sessions are filed in their projects.
+    expect(isConversationMuted({ ...mine, owner: "alice" })).toBe(false);
+    expect(isConversationMuted({ ...mine, project_id: "p_other" })).toBe(false);
+
+    // An unmute saved elsewhere reaches the store on the next projects read.
+    reply = [{ id: "p_factory", name: "Factory", muted: false }];
+    await act(() => queryClient.refetchQueries({ queryKey: ["projects"] }));
+    await waitFor(() => expect(isConversationMuted(mine)).toBe(false));
+  });
+
+  it("keeps the last list when the projects reply isn't one, instead of throwing at the app root", async () => {
+    let reply: unknown = [{ id: "p_factory", name: "Factory", muted: true }];
+    fetchMock.mockImplementation(async (url: string) =>
+      url === "/v1/sessions/projects"
+        ? mockResponse(reply)
+        : mockResponse({}, { ok: false, status: 404 }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(
+      () => {
+        useSyncMutedProjects();
+        return useProjects().data;
+      },
+      { wrapper },
+    );
+    const filed = { id: "a", labels: {}, project_id: "p_factory" };
+    await waitFor(() => expect(isConversationMuted(filed)).toBe(true));
+
+    reply = { error: "unexpected" };
+    await act(() => queryClient.refetchQueries({ queryKey: ["projects"] }));
+    await waitFor(() => expect(result.current).toEqual({ error: "unexpected" }));
+    expect(isConversationMuted(filed)).toBe(true);
   });
 });
 
@@ -2972,6 +3344,103 @@ describe("fetchProjectSessionIds", () => {
       include_archived: "true",
     });
   });
+});
+
+describe("useMoveToNest", () => {
+  it.each([false, true])(
+    "keeps membership stable until a move settles (detach=%s)",
+    async (detach) => {
+      const family = { id: "nest", representative_id: "head", pinned: false };
+      const row = conversation({ id: "moved", family: detach ? family : null });
+      const destination = detach
+        ? null
+        : conversation({ id: "head", family, project_id: "project" });
+      const updated = {
+        ...row,
+        family: destination?.family ?? null,
+        project_id: destination?.project_id ?? null,
+      };
+      let resolve!: (value: Response) => void;
+      fetchMock.mockReturnValue(
+        new Promise<Response>((done) => {
+          resolve = done;
+        }),
+      );
+      const queryClient = new QueryClient();
+      const key = ["conversations", "", false];
+      queryClient.setQueryData(key, infinitePage([row]));
+      queryClient.setQueryData(
+        ["projects"],
+        [
+          { id: "project", name: "Initial project" },
+          { id: "confirmed", name: "Confirmed project" },
+        ],
+      );
+      const folderKey = ["project-sessions", "Initial project", "created_at", false];
+      queryClient.setQueryData(folderKey, infinitePage([]));
+      let settle!: () => void;
+      vi.spyOn(queryClient, "invalidateQueries").mockReturnValue(
+        new Promise<void>((done) => {
+          settle = done;
+        }),
+      );
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const { result } = renderHook(() => useMoveToNest(), { wrapper });
+      result.current.mutate({ id: row.id, destination });
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+      expect(JSON.parse(fetchMock.mock.calls[0][1].body)).toEqual({
+        nest_source_id: destination?.id ?? null,
+      });
+      expect(
+        queryClient.getQueryData<ConversationsInfiniteData>(key)?.pages[0].data[0],
+      ).toMatchObject(updated);
+      expect(withMoveTombstone(row)).toMatchObject(updated);
+      if (!detach)
+        expect(
+          queryClient.getQueryData<ConversationsInfiniteData>(folderKey)?.pages[0].data[0],
+        ).toMatchObject({ id: row.id, family: updated.family, project_id: updated.project_id });
+      const confirmed = { ...updated, project_id: "confirmed" };
+      resolve(mockResponse(confirmed));
+      await waitFor(() => expect(withMoveTombstone(row)).toMatchObject(confirmed));
+      settle();
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+      expect(withMoveTombstone(row)).toEqual(row);
+    },
+  );
+
+  it.each([false, true])(
+    "restores a rejected move without reviving a removed open row (removed=%s)",
+    async (removed) => {
+      const row = conversation({
+        id: "moved",
+        family: { id: "nest", representative_id: "head", pinned: false },
+      });
+      let rejectMove!: (response: Response) => void;
+      fetchMock.mockReturnValue(
+        new Promise<Response>((resolve) => {
+          rejectMove = resolve;
+        }),
+      );
+      const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+      const key = ["conversations", "", false];
+      const original = infinitePage([row]);
+      queryClient.setQueryData(key, original);
+      const backfillKey = ["conversation-backfill", row.id];
+      queryClient.setQueryData(backfillKey, row);
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const { result } = renderHook(() => useMoveToNest(), { wrapper });
+      result.current.mutate({ id: row.id, destination: null });
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+      if (removed) queryClient.setQueryData(backfillKey, null);
+      rejectMove(mockResponse({ detail: "Move rejected" }, { ok: false, status: 409 }));
+      await waitFor(() => expect(result.current.isError).toBe(true));
+      expect(queryClient.getQueryData(key)).toEqual(original);
+      expect(withMoveTombstone(row)).toEqual(row);
+      expect(queryClient.getQueryData(backfillKey)).toEqual(removed ? null : row);
+    },
+  );
 });
 
 describe("useMoveToProject", () => {
@@ -3589,6 +4058,112 @@ describe("useMoveToProject", () => {
     expect(queryClient.getQueryData(createdSourceKey)).toEqual(createdSource);
     expect(queryClient.getQueryData(createdTargetKey)).toEqual(createdTarget);
   });
+
+  describe("while the PATCH is in flight", () => {
+    const projects = [
+      { id: "p_old", name: "Old" },
+      { id: "p_new", name: "New" },
+    ];
+    let serverProjectId: string;
+    let settlePatch: (ok: boolean) => void;
+
+    function setup() {
+      serverProjectId = "p_old";
+      fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/v1/projects")
+          return Promise.resolve(mockResponse({ object: "list", data: projects }));
+        if (init?.method === "PATCH") {
+          return new Promise<Response>((resolve) => {
+            settlePatch = (ok) =>
+              resolve(
+                ok
+                  ? mockResponse(conversation({ id: "conv_move", project_id: "p_new" }))
+                  : mockResponse({}, { ok: false, status: 500 }),
+              );
+          });
+        }
+        return Promise.resolve(
+          mockResponse(
+            infinitePage([conversation({ id: "conv_move", project_id: serverProjectId })]).pages[0],
+          ),
+        );
+      });
+      const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+      queryClient.setQueryData(["projects"], projects);
+      queryClient.setQueryData(
+        ["conversations", "", false],
+        infinitePage([conversation({ id: "conv_move", project_id: "p_old" })]),
+      );
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const { result } = renderHook(() => useMoveToProject(), { wrapper });
+      const fetchRow = async (project?: string) =>
+        (
+          await fetchConversationsPage({
+            searchQuery: "",
+            includeArchived: false,
+            project,
+            queryClient,
+          })
+        ).data.find((c) => c.id === "conv_move");
+      return { queryClient, result, fetchRow };
+    }
+
+    it("keeps the move on list fetches until its post-move refetch", async () => {
+      const { queryClient, result, fetchRow } = setup();
+      result.current.mutate({ id: "conv_move", project: "New" });
+      await waitFor(() =>
+        expect(
+          queryClient.getQueryData<ConversationsInfiniteData>(["conversations", "", false])!
+            .pages[0].data[0].project_id,
+        ).toBe("p_new"),
+      );
+
+      // Read before the PATCH committed: the old folder must not show it again.
+      expect((await fetchRow())?.project_id).toBe("p_new");
+      expect(await fetchRow("Old")).toBeUndefined();
+
+      settlePatch(true);
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+      // Once the lists have refetched after the commit, a remote move shows through.
+      serverProjectId = "p_third";
+      await waitFor(async () => expect((await fetchRow())?.project_id).toBe("p_third"));
+    });
+
+    it("drops a moving row from its old project folder's fetch", async () => {
+      const { queryClient, result } = setup();
+      result.current.mutate({ id: "conv_move", project: "New" });
+      await waitFor(() =>
+        expect(fetchMock).toHaveBeenCalledWith(
+          "/v1/sessions/conv_move",
+          expect.objectContaining({ method: "PATCH" }),
+        ),
+      );
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const folder = renderHook(() => useProjectSessions("Old", true), { wrapper });
+
+      await waitFor(() => expect(folder.result.current.isSuccess).toBe(true));
+      expect(folder.result.current.data!.pages[0].data).toEqual([]);
+      settlePatch(true);
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    });
+
+    it("stops overriding fetches when the PATCH fails", async () => {
+      const { result, fetchRow } = setup();
+      result.current.mutate({ id: "conv_move", project: "New" });
+      await waitFor(() =>
+        expect(fetchMock).toHaveBeenCalledWith(
+          "/v1/sessions/conv_move",
+          expect.objectContaining({ method: "PATCH" }),
+        ),
+      );
+      settlePatch(false);
+      await waitFor(() => expect(result.current.isError).toBe(true));
+      expect((await fetchRow())?.project_id).toBe("p_old");
+      expect((await fetchRow("Old"))?.project_id).toBe("p_old");
+    });
+  });
 });
 
 describe("useArchiveConversation", () => {
@@ -3652,6 +4227,11 @@ describe("useArchiveConversation", () => {
       expect(d.pages[0].data[0].archived).toBe(true);
     });
     await waitFor(() => expect(result.current.isSuccess).toBe(true));
+    // The confirmed timestamp lands without a push frame, so recency sorts see the archive.
+    const settled = queryClient.getQueryData(["conversations", "", true]) as {
+      pages: { data: { updated_at: number }[] }[];
+    };
+    expect(settled.pages[0].data[0].updated_at).toBe(10);
 
     const [url, init] = fetchMock.mock.calls[0] as [string, RequestInit];
     expect(url).toBe("/v1/sessions/conv_a");
@@ -3976,6 +4556,148 @@ describe("useArchiveConversation", () => {
 });
 
 describe("useDeleteProject", () => {
+  beforeEach(() => {
+    const preview = vi
+      .spyOn(projectsApi, "deleteProjectTickets")
+      .mockResolvedValue({ deleted: 0, removed_rows: 0, remaining: 0 });
+    onTestFinished(() => preview.mockRestore());
+  });
+
+  it("confirms tickets before any session change and preserves running confirmation", async () => {
+    vi.mocked(projectsApi.deleteProjectTickets).mockResolvedValue({
+      deleted: 0,
+      removed_rows: 0,
+      remaining: 2,
+    });
+    fetchMock.mockResolvedValue(
+      mockResponse({ data: [{ id: "busy", status: "running" }], has_more: false }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const invalidate = vi.spyOn(queryClient, "invalidateQueries");
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+    await act(async () => {
+      expect(await result.current.mutateAsync({ id: "p_1", name: "Board" })).toEqual({
+        status: "needs_running_confirmation",
+        runningCount: 1,
+      });
+    });
+    expect(projectsApi.deleteProjectTickets).not.toHaveBeenCalled();
+    await act(async () => {
+      expect(
+        await result.current.mutateAsync({ id: "p_1", name: "Board", stopRunning: true }),
+      ).toEqual({ status: "needs_ticket_confirmation", ticketCount: 2 });
+    });
+    expect(fetchMock.mock.calls.every(([, init]) => !init?.method || init.method === "GET")).toBe(
+      true,
+    );
+    expect(projectsApi.deleteProjectTickets).toHaveBeenCalledWith("p_1", true);
+    const clear = vi
+      .spyOn(projectsApi, "clearProjectTickets")
+      .mockRejectedValue(new Error("Cleanup offline"));
+    onTestFinished(() => clear.mockRestore());
+    fetchMock
+      .mockReset()
+      .mockResolvedValueOnce(
+        mockResponse({ data: [{ id: "busy", status: "running" }], has_more: false }),
+      )
+      .mockResolvedValueOnce(archivedConv("busy"));
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({
+          id: "p_1",
+          name: "Board",
+          stopRunning: true,
+          deleteTickets: true,
+        }),
+      ).rejects.toThrow("Cleanup offline");
+    });
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(fetchMock.mock.calls[1][1].method).toBe("PATCH");
+    expect(invalidate).toHaveBeenCalledWith({ queryKey: ["factory", "p_1"] });
+    const order: string[] = [];
+    let deletionFails = true;
+    fetchMock.mockImplementation(async (_url, init) => {
+      if (init?.method === "PATCH") {
+        order.push("archive");
+        return archivedConv("busy");
+      }
+      if (init?.method === "DELETE") {
+        order.push("delete");
+        return deletionFails
+          ? mockResponse(
+              { error: { message: "Share cleanup incomplete" } },
+              { ok: false, status: 409 },
+            )
+          : mockResponse({ deleted: true });
+      }
+      return mockResponse({ data: [{ id: "busy", status: "running" }], has_more: false });
+    });
+    clear.mockImplementation(async () => {
+      order.push("tickets");
+    });
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({
+          id: "p_1",
+          name: "Board",
+          stopRunning: true,
+          deleteTickets: true,
+        }),
+      ).rejects.toThrow("Share cleanup incomplete");
+    });
+    expect(order).toEqual(["archive", "tickets", "delete"]);
+    deletionFails = false;
+    order.length = 0;
+    await act(async () => {
+      await result.current.mutateAsync({
+        id: "p_1",
+        name: "Board",
+        stopRunning: true,
+        deleteTickets: true,
+      });
+    });
+    expect(order).toEqual(["archive", "tickets", "delete"]);
+  });
+  it("requires ticket confirmation before an older server can delete tickets", async () => {
+    vi.mocked(projectsApi.deleteProjectTickets).mockRestore();
+    const order: string[] = [];
+    fetchMock.mockImplementation(async (url, init) => {
+      if (url.includes("tickets:delete-all")) {
+        expect(url).toContain("dry_run=true");
+        return mockResponse({ detail: "Not Found" }, { ok: false, status: 404 });
+      }
+      if (url === "/v1/info") return mockResponse({ accounts_enabled: false });
+      if (init?.method === "PATCH") {
+        order.push("archive");
+        return archivedConv("idle");
+      }
+      if (init?.method === "DELETE") {
+        order.push("delete");
+        return mockResponse({ deleted: true });
+      }
+      return mockResponse({ data: [{ id: "idle", status: "idle" }], has_more: false });
+    });
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+    await act(async () => {
+      expect(await result.current.mutateAsync({ id: "p_1", name: "Board" })).toEqual({
+        status: "needs_ticket_confirmation",
+        ticketCount: "unknown",
+      });
+    });
+    expect(order).toEqual([]);
+    await act(async () => {
+      expect(
+        await result.current.mutateAsync({ id: "p_1", name: "Board", deleteTickets: true }),
+      ).toMatchObject({ status: "deleted" });
+    });
+    expect(order).toEqual(["archive", "delete"]);
+  });
+
   function archivedConv(id: string) {
     return mockResponse({
       id,
@@ -4080,6 +4802,65 @@ describe("useDeleteProject", () => {
     expect(JSON.parse((fetchMock.mock.calls[2][1] as RequestInit).body as string)).toEqual({
       archived: true,
     });
+  });
+
+  it("leaves a project with working members untouched until the caller confirms", async () => {
+    fetchMock.mockResolvedValueOnce(
+      mockResponse({
+        data: [
+          { id: "conv_busy", object: "conversation", status: "running" },
+          { id: "conv_waiting", object: "conversation", pending_elicitations_count: 1 },
+          { id: "conv_bg", object: "conversation", background_work_running: true },
+          { id: "conv_idle", object: "conversation", status: "idle" },
+        ],
+        has_more: false,
+      }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const invalidateSpy = vi.spyOn(queryClient, "invalidateQueries");
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+
+    result.current.mutate({ id: "p_1", name: "Sprint 42" });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(result.current.data).toEqual({
+      status: "needs_running_confirmation",
+      runningCount: 3,
+    });
+    // Only the member listing ran: no archive PATCH and no project DELETE.
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(invalidateSpy).not.toHaveBeenCalled();
+  });
+
+  it("archives working members and deletes the project once stopRunning is confirmed", async () => {
+    fetchMock
+      .mockResolvedValueOnce(
+        mockResponse({
+          data: [{ id: "conv_busy", object: "conversation", status: "running" }],
+          has_more: false,
+        }),
+      )
+      .mockResolvedValueOnce(archivedConv("conv_busy"))
+      .mockResolvedValueOnce(mockResponse({ id: "p_1", object: "project.deleted", deleted: true }));
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useDeleteProject(), { wrapper });
+
+    result.current.mutate({ id: "p_1", name: "Sprint 42", stopRunning: true });
+    await waitFor(() => expect(result.current.isSuccess).toBe(true));
+
+    expect(result.current.data).toEqual({
+      status: "deleted",
+      succeeded: ["conv_busy"],
+      failed: [],
+    });
+    expect(fetchMock.mock.calls[1][0]).toBe("/v1/sessions/conv_busy");
+    expect((fetchMock.mock.calls[1][1] as RequestInit).method).toBe("PATCH");
+    expect(fetchMock.mock.calls[2][0]).toBe("/v1/projects/p_1");
+    expect((fetchMock.mock.calls[2][1] as RequestInit).method).toBe("DELETE");
   });
 
   it("throws with succeeded/failed split when some archives fail", async () => {
@@ -4387,4 +5168,230 @@ it("uses the configured API page size for archived initial loads and pagination"
   expect(calls[1].get("after")).toBe(first.last_id);
   unmount();
   client.clear();
+});
+
+describe("mute writes", () => {
+  const listKey = ["conversations", "", false];
+  const cachedRow = (queryClient: QueryClient, id: string) =>
+    queryClient
+      .getQueryData<ConversationsInfiniteData>(listKey)!
+      .pages.flatMap((page) => page.data)
+      .find((row) => row.id === id)!;
+
+  it.each([
+    { muted: true, readStarts: "before" },
+    { muted: false, readStarts: "before" },
+    { muted: true, readStarts: "during" },
+    { muted: false, readStarts: "during" },
+  ])(
+    "keeps mute=$muted against a list read started $readStarts the save, without cancelling it",
+    async ({ muted, readStarts }) => {
+      const stale = infinitePage([
+        conversation({
+          id: "conv_m",
+          labels: muted ? { keep: "me" } : { keep: "me", [MUTED_LABEL_KEY]: "1" },
+        }),
+      ]);
+      // Saving mute must leave the viewer's read state alone.
+      fetchMock.mockResolvedValue(mockResponse({}));
+      markConversationUnread("conv_m", 100);
+      onTestFinished(resetReadStateForTests);
+      await waitFor(() => expect(fetchMock).toHaveBeenCalledOnce());
+      let resolvePatch!: (response: Response) => void;
+      let resolveList!: (response: Response) => void;
+      fetchMock.mockImplementation(
+        (_url: string, init?: RequestInit) =>
+          new Promise<Response>((resolve) => {
+            if (init?.method === "PATCH") resolvePatch = resolve;
+            else resolveList = resolve;
+          }),
+      );
+      const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+      queryClient.setQueryData(listKey, stale);
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const { result, unmount } = renderHook(() => useSetConversationMuted(), { wrapper });
+      const startList = () =>
+        queryClient.fetchQuery({
+          queryKey: listKey,
+          staleTime: 0,
+          queryFn: async () => ({
+            pages: [
+              await fetchConversationsPage({
+                searchQuery: "",
+                includeArchived: false,
+                queryClient,
+              }),
+            ],
+            pageParams: [undefined],
+          }),
+        });
+      let list = readStarts === "before" ? startList() : undefined;
+      act(() => result.current.mutate({ id: "conv_m", muted }));
+      await waitFor(() => expect(resolvePatch).toBeDefined());
+      expect(cachedRow(queryClient, "conv_m").updated_at).toBe(100);
+      list ??= startList();
+      await waitFor(() => expect(resolveList).toBeDefined());
+      await act(async () => {
+        resolvePatch(mockResponse({ labels: muted ? { [MUTED_LABEL_KEY]: "1" } : {} }));
+      });
+      await waitFor(() => expect(result.current.isSuccess).toBe(true));
+      expect(cachedRow(queryClient, "conv_m").updated_at).toBe(100);
+      expect(isExplicitlyUnread("conv_m")).toBe(true);
+      // The read predates the save, so its labels are stale when it lands.
+      await act(async () => {
+        resolveList(mockResponse(stale.pages[0]));
+        await list;
+      });
+      const listReads = fetchMock.mock.calls.filter(([url]) =>
+        String(url).startsWith("/v1/sessions?"),
+      );
+      expect(listReads).toHaveLength(1);
+      expect(cachedRow(queryClient, "conv_m").labels).toEqual({
+        keep: "me",
+        ...(muted ? { [MUTED_LABEL_KEY]: "1" } : {}),
+      });
+      expect(isConversationMuted(cachedRow(queryClient, "conv_m"))).toBe(muted);
+
+      // Right after the save, a lagging index still reports the old label.
+      fetchMock.mockResolvedValueOnce(mockResponse(stale.pages[0]));
+      await act(async () => {
+        await startList();
+      });
+      expect(isConversationMuted(cachedRow(queryClient, "conv_m"))).toBe(muted);
+
+      // Once the reindex window passes, a read reports another device's later change.
+      const later = performance.now() + MUTE_REINDEX_GRACE_MS;
+      const clock = vi.spyOn(performance, "now").mockReturnValue(later);
+      onTestFinished(() => clock.mockRestore());
+      fetchMock.mockResolvedValueOnce(
+        mockResponse(
+          infinitePage([
+            conversation({ id: "conv_m", labels: muted ? {} : { [MUTED_LABEL_KEY]: "1" } }),
+          ]).pages[0],
+        ),
+      );
+      await act(async () => {
+        await startList();
+      });
+      expect(isConversationMuted(cachedRow(queryClient, "conv_m"))).toBe(!muted);
+      unmount();
+      queryClient.clear();
+    },
+  );
+
+  it.each(
+    (["move", "archive", "delete"] as const).flatMap((write) =>
+      [true, false].map((muted) => ({ write, muted })),
+    ),
+  )(
+    "keeps a saved mute=$muted when a failed $write restores an older snapshot",
+    async ({ write, muted }) => {
+      let failWrite!: (response: Response) => void;
+      fetchMock.mockImplementation((url: string, init?: RequestInit) => {
+        if (url === "/v1/projects") {
+          return Promise.resolve(
+            mockResponse({ object: "list", data: [{ id: "p_target", name: "Target" }] }),
+          );
+        }
+        if (url === "/v1/sessions/conv_mute") {
+          return Promise.resolve(mockResponse({ labels: muted ? { [MUTED_LABEL_KEY]: "1" } : {} }));
+        }
+        if (url === "/v1/sessions/conv_write/events") {
+          return Promise.resolve(mockResponse({ queued: false }));
+        }
+        expect(init?.method).toBe(write === "delete" ? "DELETE" : "PATCH");
+        return new Promise<Response>((resolve) => {
+          failWrite = resolve;
+        });
+      });
+      const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+      queryClient.setQueryData(["projects"], [{ id: "p_target", name: "Target" }]);
+      queryClient.setQueryData(
+        listKey,
+        infinitePage([
+          conversation({ id: "conv_mute", labels: muted ? {} : { [MUTED_LABEL_KEY]: "1" } }),
+          conversation({ id: "conv_write" }),
+        ]),
+      );
+      const wrapper = ({ children }: { children: ReactNode }) =>
+        createElement(QueryClientProvider, { client: queryClient }, children);
+      const { result, unmount } = renderHook(
+        () => ({
+          move: useMoveToProject(),
+          archive: useArchiveConversation(),
+          delete: useStopAndDeleteConversation(),
+          mute: useSetConversationMuted(),
+        }),
+        { wrapper },
+      );
+
+      act(() => {
+        if (write === "move") result.current.move.mutate({ id: "conv_write", project: "Target" });
+        else if (write === "archive")
+          result.current.archive.mutate({ id: "conv_write", archived: true });
+        else result.current.delete.mutate({ id: "conv_write" });
+      });
+      await waitFor(() => expect(failWrite).toBeDefined());
+      await act(async () => {
+        await result.current.mute.mutateAsync({ id: "conv_mute", muted });
+      });
+      await act(async () => {
+        failWrite(mockResponse({ error: "boom" }, { ok: false, status: 500 }));
+      });
+      await waitFor(() => expect(result.current[write].isError).toBe(true));
+
+      // The rollback may restore the pre-save label; the saved preference still wins.
+      expect(isConversationMuted(cachedRow(queryClient, "conv_mute"))).toBe(muted);
+      unmount();
+      queryClient.clear();
+    },
+  );
+
+  it("refuses an unmute while a mute is saving, so a failed mute leaves the row unmuted", async () => {
+    const resolvers: ((r: Response) => void)[] = [];
+    fetchMock.mockImplementation(
+      () =>
+        new Promise<Response>((resolve) => {
+          resolvers.push(resolve);
+        }),
+    );
+    const queryClient = new QueryClient({ defaultOptions: { mutations: { retry: false } } });
+    queryClient.setQueryData(
+      ["conversations", "", false],
+      infinitePage([
+        conversation({ id: "conv_m", labels: {} }),
+        conversation({ id: "conv_other", labels: {} }),
+      ]),
+    );
+    onTestFinished(() => queryClient.clear());
+    const wrapper = ({ children }: { children: ReactNode }) =>
+      createElement(QueryClientProvider, { client: queryClient }, children);
+    const { result } = renderHook(() => useSetConversationMuted(), { wrapper });
+    const muted = () =>
+      queryClient
+        .getQueryData<ConversationsInfiniteData>(["conversations", "", false])
+        ?.pages.flatMap((p) => p.data)
+        .find((c) => c.id === "conv_m")?.labels?.[MUTED_LABEL_KEY];
+
+    act(() => result.current.mutate({ id: "conv_m", muted: true }));
+    act(() => result.current.mutate({ id: "conv_m", muted: false }));
+    expect(muted()).toBe("1");
+
+    act(() => result.current.mutate({ id: "conv_other", muted: true }));
+    await waitFor(() => expect(resolvers).toHaveLength(2));
+    resolvers[1](mockResponse({ labels: { [MUTED_LABEL_KEY]: "1" } }));
+    await waitFor(() => expect(queryClient.isMutating()).toBe(1));
+    expect(muted()).toBe("1");
+    resolvers[0](mockResponse({}, { ok: false, status: 500 }));
+    await waitFor(() => expect(queryClient.isMutating()).toBe(0));
+
+    expect(fetchMock).toHaveBeenCalledTimes(2);
+    expect(muted()).toBeUndefined();
+    expect(
+      queryClient
+        .getQueryData<ConversationsInfiniteData>(["conversations", "", false])
+        ?.pages[0].data.find((row) => row.id === "conv_other")?.labels[MUTED_LABEL_KEY],
+    ).toBe("1");
+  });
 });

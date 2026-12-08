@@ -19,7 +19,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import cast
 
-from sqlalchemy import Engine, case, or_, select, true, tuple_, update
+from sqlalchemy import Engine, case, or_, select, true, update
 from sqlalchemy import delete as sql_delete
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.exc import IntegrityError
@@ -35,11 +35,14 @@ from omnigent.db.db_models import (
     current_workspace_id,
 )
 from omnigent.db.enum_codecs import decode_host_status, encode_host_status
+from omnigent.db.keyset import keyset_after
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.harness_availability import HarnessAvailability, is_harness_availability
@@ -299,14 +302,16 @@ class HostStore:
         ``"sqlite:///hosts.db"``.
     """
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """
         Initialize the host store.
 
         :param storage_location: SQLAlchemy database URI, e.g.
             ``"sqlite:///hosts.db"``.
         """
-        self._engine: Engine = get_or_create_engine(storage_location)
+        self._engine: Engine = get_or_create_engine(
+            storage_location, **schema_options(schema_policy)
+        )
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.host_store",
@@ -836,6 +841,26 @@ class HostStore:
         row = self.get_host(host_id)
         return row is not None and host_is_live(row)
 
+    def owner_may_have_online_host(self, owner_id: str) -> bool:
+        """Refuse only when a bounded owner scan proves no host is live.
+
+        More than twenty rows leaves liveness unknown, preserving ordinary creation.
+        """
+        with self._session("owner_may_have_online_host") as session:
+            rows = session.scalars(
+                select(SqlHost)
+                .where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.user_id == owner_id,
+                )
+                .order_by(SqlHost.name)
+                .limit(21)
+            ).all()
+            now = now_epoch()
+            return len(rows) > 20 or any(
+                row.deleted_at is None and host_is_live(_row_to_host(row), now) for row in rows
+            )
+
     def online_host_ids(self, host_ids: list[str]) -> set[str]:
         """
         Return the subset of ``host_ids`` that are currently live.
@@ -927,7 +952,11 @@ class HostStore:
             )
             if after is not None:
                 stmt = stmt.where(
-                    tuple_(SqlHost.sandbox_id, SqlHost.workspace_id, SqlHost.host_id) > after
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlHost.sandbox_id, SqlHost.workspace_id, SqlHost.host_id),
+                        after,
+                    )
                 )
             rows = session.execute(stmt).scalars().all()
             return [(row.workspace_id, _row_to_host(row)) for row in rows]
@@ -964,12 +993,11 @@ class HostStore:
             )
             if after is not None:
                 stmt = stmt.where(
-                    tuple_(
-                        SqlHost.terminating_sandbox_id,
-                        SqlHost.workspace_id,
-                        SqlHost.host_id,
+                    keyset_after(
+                        self._engine.dialect.name,
+                        (SqlHost.terminating_sandbox_id, SqlHost.workspace_id, SqlHost.host_id),
+                        after,
                     )
-                    > after
                 )
             rows = session.execute(stmt).scalars().all()
             return [(row.workspace_id, _row_to_host(row)) for row in rows]
@@ -1007,19 +1035,25 @@ class HostStore:
         :param name: The would-be display name, e.g. ``"managed-a1b2c3d4"``.
         :returns: ``True`` when either key is taken in this workspace.
         """
+        in_workspace = SqlHost.workspace_id == current_workspace_id()
+        # Two point lookups, one per key: the primary key for host_id and the
+        # (user_id, name) unique key. One WHERE that ORs the keys can seek only
+        # the workspace prefix, so MySQL reads every host row in the workspace.
         with self._session("select_host_identity_taken") as session:
-            row = session.execute(
-                select(SqlHost.host_id)
-                .where(
-                    SqlHost.workspace_id == current_workspace_id(),
-                    or_(
-                        SqlHost.host_id == host_id,
-                        (SqlHost.user_id == user_id) & (SqlHost.name == name),
-                    ),
+            return bool(
+                session.scalar(
+                    select(
+                        or_(
+                            select(SqlHost.host_id)
+                            .where(in_workspace, SqlHost.host_id == host_id)
+                            .exists(),
+                            select(SqlHost.host_id)
+                            .where(in_workspace, SqlHost.user_id == user_id, SqlHost.name == name)
+                            .exists(),
+                        )
+                    )
                 )
-                .limit(1)
-            ).first()
-            return row is not None
+            )
 
     def reserve_sandbox_host(
         self, *, host_id: str, name: str, user_id: str, provider: str
@@ -1341,6 +1375,49 @@ class HostStore:
             existing.updated_at = now
             return _row_to_host(existing)
 
+    def update_sandbox_id(
+        self,
+        host_id: str,
+        *,
+        expected_sandbox_id: str,
+        expected_token: str,
+        sandbox_id: str,
+    ) -> Host | None:
+        """Repoint a managed host's active generation at a provider-assigned id.
+
+        Some providers assign the real sandbox id only at start (Lambda
+        MicroVMs' ``run-microvm`` returns a ``microvmId`` that cannot be known at
+        ``provision`` time). The launch registers the row against the reserved
+        id, then calls this once ``start_host`` has surfaced the real one, so
+        later terminate / resume key off the id the provider knows. The token
+        fences the launch generation even when reservations reuse the same name.
+        An identity-only write must preserve the last observed heartbeat.
+
+        :param host_id: Host identifier, e.g. ``"host_a1b2c3d4..."``.
+        :param expected_sandbox_id: The id the caller registered, e.g. the
+            reserved ``"managed-a1b2c3d4"``.
+        :param expected_token: Raw launch token armed by this caller.
+        :param sandbox_id: The provider-assigned id to persist.
+        :returns: The updated host, or ``None`` when the host was deleted or its
+            active generation no longer matches the expected id and token.
+        """
+        with self._lifecycle_session("update_host_sandbox_id") as session:
+            row = session.execute(
+                select(SqlHost)
+                .where(
+                    SqlHost.workspace_id == current_workspace_id(),
+                    SqlHost.host_id == host_id,
+                    SqlHost.sandbox_id == expected_sandbox_id,
+                    SqlHost.token_hash == hash_host_launch_token(expected_token),
+                    SqlHost.deleted_at.is_(None),
+                )
+                .with_for_update()
+            ).scalar_one_or_none()
+            if row is None:
+                return None
+            row.sandbox_id = sandbox_id
+            return _row_to_host(row)
+
     def rearm_managed_host(
         self,
         host_id: str,
@@ -1357,8 +1434,71 @@ class HostStore:
         active generation. A missing result means the caller's snapshot is no
         longer current and the provider must not be asked to resume that sandbox id.
         """
-        now = now_epoch()
-        with self._lifecycle_session("rearm_managed_host") as session:
+        return self._claim_managed_generation(
+            "rearm_managed_host",
+            host_id,
+            sandbox_id=sandbox_id,
+            expected_updated_at=expected_updated_at,
+            values={
+                "token_hash": hash_host_launch_token(token),
+                "token_expires_at": token_expires_at,
+                "status": encode_host_status("offline"),
+                "updated_at": now_epoch(),
+            },
+        )
+
+    def claim_managed_host_resume(
+        self,
+        host_id: str,
+        *,
+        sandbox_id: str,
+        expected_updated_at: int,
+    ) -> Host | None:
+        """Claim the exact active generation for a resume that keeps its token.
+
+        The same compare-and-update as :meth:`rearm_managed_host`, minus the
+        token rotation or liveness changes, for providers whose resume restores
+        the running host
+        (``SandboxCapabilities.resume_preserves_host``). The thawed host still
+        presents the launch token it was started with, so the stored hash and
+        expiry must stay as they are or it can never re-authenticate.
+
+        :param host_id: Host identifier, e.g. ``"host_a1b2c3d4..."``.
+        :param sandbox_id: The active sandbox id the caller read.
+        :param expected_updated_at: The row's ``updated_at`` the caller read.
+        :returns: The claimed host, or ``None`` when the caller's snapshot is no
+            longer current (the provider must not be asked to resume it).
+        """
+        return self._claim_managed_generation(
+            "claim_managed_host_resume",
+            host_id,
+            sandbox_id=sandbox_id,
+            expected_updated_at=expected_updated_at,
+            # A redundant resume need not reconnect an already-running host.
+            # Preserve its heartbeats without manufacturing a fresh observation.
+            values={"updated_at": SqlHost.updated_at},
+        )
+
+    def _claim_managed_generation(
+        self,
+        operation: str,
+        host_id: str,
+        *,
+        sandbox_id: str,
+        expected_updated_at: int,
+        values: dict[str, object],
+    ) -> Host | None:
+        """Compare-and-update the active managed generation for a wake.
+
+        :param operation: Session name for the transaction, e.g.
+            ``"rearm_managed_host"``.
+        :param host_id: Host identifier.
+        :param sandbox_id: The active sandbox id the caller read.
+        :param expected_updated_at: The row's ``updated_at`` the caller read.
+        :param values: Columns to update; only a re-arm resets liveness.
+        :returns: The updated host, or ``None`` when the snapshot is stale.
+        """
+        with self._lifecycle_session(operation) as session:
             snapshot = session.get(SqlHost, (current_workspace_id(), host_id))
             if snapshot is None:
                 return None
@@ -1381,12 +1521,7 @@ class HostStore:
                             SqlHost.terminating_sandbox_id != sandbox_id,
                         ),
                     )
-                    .values(
-                        token_hash=hash_host_launch_token(token),
-                        token_expires_at=token_expires_at,
-                        status=encode_host_status("offline"),
-                        updated_at=now,
-                    )
+                    .values(**values)
                 ),
             )
             if result.rowcount != 1:

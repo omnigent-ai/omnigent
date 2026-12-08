@@ -72,6 +72,47 @@ def clean_env(tmp_path, monkeypatch: pytest.MonkeyPatch):
     return tmp_path
 
 
+@pytest.mark.parametrize(
+    "configured",
+    [
+        pytest.param(
+            "alias",
+            marks=pytest.mark.skipif(
+                os.name == "nt", reason="directory symlinks require POSIX test support"
+            ),
+        ),
+        pytest.param(None, id="unset"),
+        pytest.param("", id="empty"),
+    ],
+)
+def test_claude_user_settings_sources_include_alias_and_target(
+    clean_env: Path, monkeypatch: pytest.MonkeyPatch, configured: str | None
+) -> None:
+    workspace = clean_env / "workspace"
+    workspace.mkdir()
+    config = clean_env / ("parent-config" if configured == "alias" else ".claude")
+    config.mkdir()
+    (config / "settings.json").write_text('{"env":{"ANTHROPIC_AUTH_TOKEN":"parent-only"}}')
+    selected = workspace / "alias" if configured == "alias" else config
+    if configured == "alias":
+        selected.symlink_to(config, target_is_directory=True)
+    (workspace / "settings.json").write_text('{"env":{"ANTHROPIC_AUTH_TOKEN":"cwd-only"}}')
+    if configured is None:
+        monkeypatch.delenv("CLAUDE_CONFIG_DIR", raising=False)
+    else:
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", configured)
+
+    settings, sources = ambient.read_claude_user_settings_with_sources(str(workspace))
+
+    assert settings == {"env": {"ANTHROPIC_AUTH_TOKEN": "parent-only"}}
+    assert set(sources) == {
+        selected,
+        selected / "settings.json",
+        config,
+        config / "settings.json",
+    }
+
+
 def test_no_credentials_detected(clean_env) -> None:
     """With nothing present, detection returns an empty list.
 
@@ -482,7 +523,7 @@ def test_detection_priority_order(clean_env, monkeypatch: pytest.MonkeyPatch) ->
 
 # ── Codex config.toml custom provider (cli-config) detection ───────────────
 
-# The exact shape `isaac configure codex` writes (Unity Gateway mode): a custom
+# The shape a Codex setup writes (Unity Gateway mode): a custom
 # [model_providers.Databricks] table authenticated by a token-printing
 # command, selected via a top-level model_provider — and NO auth.json.
 _ISAAC_STYLE_CODEX_CONFIG = """
@@ -531,9 +572,9 @@ def _write_codex_config(home, body: str) -> None:
 def test_codex_config_custom_provider_detected(clean_env) -> None:
     """An isaac-style config.toml (custom provider + auth command) is detected.
 
-    This is the exact state ``isaac configure codex`` leaves behind — no
+    This is the state a Codex setup leaves behind — no
     auth.json at all — which the subscription detection cannot see. Failure
-    means internal users' gateway-configured codex shows as "not configured"
+    means managed users' gateway-configured codex shows as "not configured"
     in setup (the original bug).
     """
     _write_codex_config(clean_env, _ISAAC_STYLE_CODEX_CONFIG)
@@ -562,6 +603,7 @@ def test_codex_config_provider_transport_reads_base_url_and_auth(
     from omnigent.onboarding.ambient import (
         _codex_config_path,
         codex_config_provider_transport,
+        codex_config_uses_databricks_gateway,
     )
 
     _write_codex_config(
@@ -578,6 +620,37 @@ def test_codex_config_provider_transport_reads_base_url_and_auth(
     )
     assert transport.auth_refresh_interval_ms == refresh_interval
     assert transport.auth_timeout_ms == timeout
+
+    config_path = _codex_config_path()
+    assert codex_config_uses_databricks_gateway(config_path, "Databricks")
+    config_path.write_text(
+        config_path.read_text().replace("model_providers.Databricks", "model_providers.openai")
+    )
+    assert not codex_config_uses_databricks_gateway(config_path, "openai")
+
+
+@pytest.mark.parametrize(
+    "endpoint",
+    [
+        pytest.param("https://gateway.example.com/codex/v1", id="unrelated-endpoint"),
+        pytest.param("https://workspace.ai-gateway.example.test/anthropic", id="wrong-surface"),
+        pytest.param("http://workspace.ai-gateway.example.test/codex/v1", id="http"),
+        pytest.param("https://[invalid/codex/v1", id="malformed-url"),
+    ],
+)
+def test_codex_config_rejects_incompatible_gateway(
+    clean_env: Path, endpoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(
+        "omnigent.databricks_ai_gateway.DATABRICKS_TRUSTED_HOST_SUFFIXES", (".example.test",)
+    )
+    _write_codex_config(
+        clean_env,
+        f'[model_providers.Databricks]\nbase_url = "{endpoint}"\n',
+    )
+    assert not ambient.codex_config_uses_databricks_gateway(
+        ambient._codex_config_path(), "Databricks"
+    )
 
 
 def test_codex_config_provider_transport_missing_table_returns_none(clean_env) -> None:
@@ -876,7 +949,7 @@ def test_prewarm_detect_providers_failure_falls_back_to_fresh_sweep(
     assert sweeps == ["sweep", "sweep"]
 
 
-# --- Claude Code managed-settings gateway (the `isaac configure claude` shape) ---
+# --- Claude Code managed-settings gateway (the shape a Claude setup writes) ---
 #
 # The credential lives in Claude Code's own enterprise settings, so omnigent
 # REFLECTS it (readiness + label) but surfaces it as the existing `subscription`

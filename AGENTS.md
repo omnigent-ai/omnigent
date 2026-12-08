@@ -57,6 +57,14 @@ label yourself; a human maintainer adds it after checking the mirror.
 
 ## Committing
 
+New text and filenames must follow the reference policy in
+`dev/lint/lint_reference_policy.py`. Use generic names and reserved example
+domains, including in tests and fixtures; do not add deployment-specific
+identifiers or access instructions. The local `reference-policy` hook checks
+staged changes and pushed commits; CI checks the branch diff. Push checks require
+a complete revision range and fail if it is unavailable. Do not add suppressions
+or expand exemptions to make a change pass.
+
 The `pre-commit` hooks are the local gate, and CI runs the same checks. They
 run on `git commit` and again on `git push` only after they are installed:
 `just ensure` does that (or `just hooks` on its own), once per clone. Worktrees
@@ -78,6 +86,8 @@ Use `just` for common tasks; run `just --list` for grouped recipes.
 - `just ensure` — install/check prerequisites, including the git hooks
 - `just run-ios` / `just run-android` — build/run mobile apps
 - `just dev` / `just dev-mobile` — start the omnigent dev pod
+- `just dev ui` — run only this checkout's UI against an existing server
+  (`--server <url>`, `--prod` for the production build, `--https` for HTTP/2)
 - `just electron-dev` / `just electron-build` — Electron desktop shell
 - `just lint` / `just lint-all` — run pre-commit; `just hooks` — install the git hooks
 - `just normalize-locks` — rewrite lockfile registries to PyPI/npmjs.org
@@ -162,6 +172,21 @@ verify the result themselves. Prefer verification that is best performed by a
 human, such as concrete manual behavior checks, rather than only listing unit
 test commands. Don't leave the user guessing how to confirm the work — tell
 them exactly what to do.
+
+For web UI changes, give the user these commands to run themselves, from the
+checkout or worktree that has the change:
+
+- `just dev ui` (or `just dev ui --server <url>`) when only `web/` changed: it
+  runs this checkout's UI against a server they already use. Use `just dev`
+  when the server or host changed too. Add `--prod` when the behavior depends on
+  the production build (bundling, load performance) and `--https` when it
+  depends on HTTP/2 (for example, many streams to one origin).
+- For a flag listed in `OVERRIDABLE_UI_FEATURES`
+  (`web/src/lib/uiFeatureOverrides.ts`), tell them to turn it on for their
+  browser: ⌘K (Ctrl+K) → **Override UI feature flag…** → the flag → On. If that
+  command is missing, search ⌘K for **Enable feature preview: new QuickPick
+  command palette** first. Other flags need `OMNIGENT_FEATURES` on the server
+  (see `designs/FEATURE_FLAGS.md`).
 
 Use `feature-map/README.md` and the relevant maps as references for user-facing
 behavior, following the local-code-only verification preference above.

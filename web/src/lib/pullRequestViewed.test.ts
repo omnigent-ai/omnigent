@@ -158,7 +158,7 @@ describe("patchFileHashes", () => {
   });
 
   it("does not let a quoted path's hunks change the file before it", () => {
-    // The parser keeps git's octal escapes in the name, so this file never matches a list path.
+    // The parser keeps git's quoting in this file's name; its hunks must still stay its own.
     const quoted = [
       'diff --git "a/caf\\303\\251.ts" "b/caf\\303\\251.ts"',
       "index 1111111..2222222 100644",
@@ -545,10 +545,16 @@ describe("storage retention", () => {
     const keys = Array.from({ length: 501 }, (_, index) =>
       viewedStorageKey(SERVER, "alice", { ...PR, number: index + 1 }),
     );
-    for (const entryKey of keys.slice(0, 500)) {
-      writeViewed(entryKey, { "a.ts": ["h"] });
-      vi.advanceTimersByTime(1);
-    }
+    // One write gives the stored entry; the other 499 are copies of it, each a millisecond newer.
+    writeViewed(keys[0], { "a.ts": ["h"] });
+    const seed = JSON.parse(localStorage.getItem(keys[0])!) as { updatedAt: number };
+    keys.slice(1, 500).forEach((entryKey, index) => {
+      localStorage.setItem(
+        entryKey,
+        JSON.stringify({ ...seed, updatedAt: seed.updatedAt + index + 1 }),
+      );
+    });
+    vi.advanceTimersByTime(500);
     // Rewriting the oldest entry makes the second-oldest the one to evict.
     writeViewed(keys[0], { "b.ts": ["h"] });
     vi.advanceTimersByTime(1);

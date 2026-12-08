@@ -38,6 +38,15 @@ mount and authenticates with your `databricks auth login` token automatically:
 OMNIGENT_URL=https://my-workspace.databricks.com pnpm run dev
 ```
 
+The workspace web-UI URL (`https://<workspace>/omnigent`) works too. A
+`?o=<org-id>` selector in `OMNIGENT_URL` is sent as the `X-Databricks-Org-Id`
+header and picks the `~/.databrickscfg` profile whose `workspace_id` matches,
+when several profiles share the host. Set `OMNIGENT_DATABRICKS_PROFILE=<name>`
+to choose the profile yourself. These tokens are never sent
+over plain `http://`, except to localhost. `just dev ui` (`omnidev ui`, see
+`dev/omnidev/README.md`) wraps this with a recent-server picker, plus `--prod`
+to serve the production build and `--https` to serve over HTTP/2.
+
 Additional `omnigent server` options:
 
 | Flag                  | Default                | Description                          |
@@ -81,6 +90,8 @@ job (`.github/workflows/lint.yml`) and gates merge. Run it locally
 before committing any change under `web/`.
 
 ## Test
+
+New test files for pure logic should start with `// @vitest-environment node`.
 
 ```bash
 pnpm run test          # vitest run
@@ -151,7 +162,7 @@ alone.
 - Tailwind v4 (`@import "tailwindcss"`, no config file)
 - shadcn/ui (`radix-nova` preset, neutral base, CSS variables)
 - TanStack Query, Zustand, React Router v7
-- streamdown (+ `@streamdown/code`, `@streamdown/math`, `@streamdown/mermaid`),
+- streamdown (+ `@streamdown/math`, `@streamdown/mermaid`),
   shiki, framer-motion, cmdk, react-hotkeys-hook, use-stick-to-bottom,
   next-themes, react-hook-form, zod
 - Lint: oxlint. Format: prettier.

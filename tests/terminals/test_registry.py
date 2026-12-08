@@ -15,8 +15,10 @@ empty list, active_conversation_ids) run regardless.
 from __future__ import annotations
 
 import asyncio
+import logging
 import shutil
 import threading
+import time
 from collections.abc import AsyncIterator
 from pathlib import Path
 from unittest.mock import AsyncMock
@@ -463,16 +465,26 @@ async def test_launch_get_close_round_trip(
     reg_with_tmux: TerminalRegistry,
     bash_spec: TerminalEnvSpec,
     cleanup: None,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """
     ``launch`` registers the instance, ``get`` finds it, ``close``
     removes it. The most basic happy path through the registry.
     """
     del cleanup  # consumed for teardown side-effect
+    caplog.set_level(logging.INFO, logger=registry_mod.__name__)
     instance = await reg_with_tmux.launch("conv_a", "bash", "s1", bash_spec)
     assert instance.running, (
         "Instance should be running after launch; if not, tmux spawn failed silently."
     )
+    # The launch reports where its time went, including the tmux subprocess itself.
+    (launched,) = [
+        r for r in caplog.records if getattr(r, "event_name", None) == "terminal_launched"
+    ]
+    timings = launched.attributes  # type: ignore[attr-defined]
+    assert launched.session_id == "conv_a"  # type: ignore[attr-defined]
+    assert 0 <= timings["tmux_exec_ms"] <= timings["spawn_ms"] <= timings["total_ms"]
+    assert {"model_access_ms", "environment_ms", "create_ms", "liveness_ms"} <= timings.keys()
     # Same instance is returned on get.
     assert reg_with_tmux.get("conv_a", "bash", "s1") is instance
 
@@ -1017,3 +1029,74 @@ def test_multiple_terminals_per_conversation(tmp_path: Path) -> None:
 
     for (name, key), inst in instances.items():
         assert reg.get("conv_a", name, key) is inst
+
+
+def test_publish_if_registered_runs_only_for_the_registered_instance(tmp_path: Path) -> None:
+    """Publication is skipped once the key belongs to another instance or to none."""
+    reg = TerminalRegistry()
+    mine = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "mine" / "tmux.sock",
+        private_dir=tmp_path / "mine",
+    )
+    successor = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "successor" / "tmux.sock",
+        private_dir=tmp_path / "successor",
+    )
+    reg._by_conversation["conv_publish"] = {("claude", "main"): mine}
+    published: list[str] = []
+
+    assert reg.publish_if_registered(
+        "conv_publish", "claude", "main", mine, lambda: published.append("mine")
+    )
+    reg._by_conversation["conv_publish"] = {("claude", "main"): successor}
+    assert not reg.publish_if_registered(
+        "conv_publish", "claude", "main", mine, lambda: published.append("retired")
+    )
+    assert not reg.publish_if_registered(
+        "conv_missing", "claude", "main", mine, lambda: published.append("missing")
+    )
+    assert published == ["mine"]
+
+
+def test_publish_if_registered_holds_the_lock_while_publishing(tmp_path: Path) -> None:
+    """A successor registered concurrently waits until the publication has finished."""
+    reg = TerminalRegistry()
+    mine = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "mine" / "tmux.sock",
+        private_dir=tmp_path / "mine",
+    )
+    successor = TerminalInstance(
+        name="claude",
+        session_key="main",
+        socket_path=tmp_path / "successor" / "tmux.sock",
+        private_dir=tmp_path / "successor",
+    )
+    reg._by_conversation["conv_publish"] = {("claude", "main"): mine}
+    replacing = threading.Event()
+    published = threading.Event()
+    replaced_after_publish: list[bool] = []
+
+    def _replace_like_launch() -> None:
+        replacing.set()
+        with reg._lock:  # launch() registers a successor under this same lock
+            reg._by_conversation["conv_publish"] = {("claude", "main"): successor}
+        replaced_after_publish.append(published.is_set())
+
+    replacer = threading.Thread(target=_replace_like_launch)
+
+    def _publish() -> None:
+        replacer.start()
+        assert replacing.wait(5)
+        time.sleep(0.1)  # let the replacer block on the lock before publication ends
+        published.set()
+
+    assert reg.publish_if_registered("conv_publish", "claude", "main", mine, _publish)
+    replacer.join(5)
+    assert replaced_after_publish == [True], "the replacement must wait for the publication"
+    assert reg.get("conv_publish", "claude", "main") is successor

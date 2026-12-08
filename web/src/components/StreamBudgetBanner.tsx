@@ -52,8 +52,8 @@ export function StreamBudgetBanner() {
     >
       <AlertTriangleIcon className="size-4 shrink-0" aria-hidden="true" />
       <span className="min-w-0 flex-1">
-        You have a lot of conversations open across your tabs. If you experience any slowness,
-        please close a few tabs.
+        You have Omnigent open across a lot of browser tabs. If you experience any slowness, please
+        close a few tabs.
       </span>
       <button
         type="button"
