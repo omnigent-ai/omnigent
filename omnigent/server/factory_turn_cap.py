@@ -3,22 +3,30 @@
 from __future__ import annotations
 
 import json
+import logging
 import re
+import uuid
 from collections.abc import Callable, Mapping
 from typing import Any
 
 from omnigent.db.db_models import LABEL_VALUE_MAX_LEN
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.server.auth import LEVEL_EDIT, LEVEL_READ
-from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL, TURN_LEVEL_CAP_LABEL
-from omnigent.stores.conversation_store import ConversationStore
+from omnigent.session_level_cap import (
+    FORWARDED_INPUT_CAP_LABEL,
+    FORWARDED_INPUTS_CLOSED_LABEL,
+    TURN_LEVEL_CAP_LABEL,
+)
+from omnigent.stores.conversation_store import PENDING_INPUT_RESPONSE_ID, ConversationStore
+
+_logger = logging.getLogger(__name__)
 
 MAX_OUTSTANDING_INPUTS = 6
 CAS_ATTEMPTS = 8
 _ENTRY_KEY = r"(?:[0-9a-f]{32}|@[0-9a-f]{32})"
 REMEDY = (
     "This session is capped by an earlier Slack request. "
-    "Starting the Lead again clears it; you can also use /clear."
+    "Starting the Lead again clears it. /clear also works once the Slack request has finished."
 )
 TERMINAL_INPUT_EVENTS = frozenset(
     {"response.completed", "response.failed", "response.cancelled", "response.incomplete"}
@@ -148,8 +156,10 @@ def _update_entries(
     reserve: bool = False,
 ) -> None:
     try:
-        if type(store).replace_label_if is ConversationStore.replace_label_if:
-            raise _refusal()  # Concurrent writers need the store's atomic implementation.
+        # Concurrent writers need an atomic implementation. Read through the instance, so a
+        # proxy that forwards attribute reads to such a store counts as one.
+        if not getattr(store, "atomic_label_cas", False):
+            raise _refusal()
         for _ in range(CAS_ATTEMPTS):
             previous = store.get_labels(session_id, (FORWARDED_INPUT_CAP_LABEL,)).get(
                 FORWARDED_INPUT_CAP_LABEL
@@ -168,6 +178,106 @@ def _update_entries(
     except Exception as exc:
         raise _refusal() from exc
     raise _refusal()
+
+
+def close_for_continuation(store: ConversationStore, session_id: str, token: str) -> None:
+    """Close *session_id*'s queue to capped inputs before a native continuation reads it.
+
+    A ``/clear`` at the prompt proves every earlier turn ended, so candidate markers and
+    inputs with their receipt, or no longer saved, are dropped. Any other outstanding input
+    may still run, so the continuation is refused and the session keeps running capped.
+
+    The closure is written before the entries and saved inputs are read, and a capped
+    claim reads it after its own transition, so one always sees the other. Every read
+    here goes to the database, never to a cached conversation.
+
+    :param token: The closure's value, which only :func:`release_closure` with the same
+        value removes.
+    :raises OmnigentError: ``CONFLICT`` while another continuation holds the closure or a
+        forwarded input may still run.
+    """
+    if not store.replace_label_if(
+        session_id, FORWARDED_INPUTS_CLOSED_LABEL, expected=None, value=token
+    ):
+        _logger.warning("Session %s is still closed by an earlier continuation", session_id)
+        raise OmnigentError(
+            "This session is already moving to a new conversation; try again shortly.",
+            code=ErrorCode.CONFLICT,
+        )
+    try:
+        written = store.get_labels(session_id, (FORWARDED_INPUT_CAP_LABEL,)).get(
+            FORWARDED_INPUT_CAP_LABEL
+        )
+        finished, outstanding = set(), set()
+        for key in entries(written):
+            item = None if key.startswith("@") else store.get_item(session_id, key)
+            if item is None or item.response_id != PENDING_INPUT_RESPONSE_ID:
+                finished.add(key)
+            else:
+                outstanding.add(key)
+
+        def drop(current: dict[str, int]) -> None:
+            for key in finished:
+                current.pop(key, None)
+
+        if finished:
+            _update_entries(store, session_id, drop)
+        if outstanding:
+            raise OmnigentError(
+                "This session can't move to a new conversation while a Slack request is "
+                f"outstanding. {REMEDY}",
+                code=ErrorCode.CONFLICT,
+            )
+    except BaseException:
+        release_closure(store, session_id, token)
+        raise
+
+
+async def close_request_for_continuation(
+    request: Any, store: ConversationStore, session_id: str
+) -> None:
+    """Close *session_id*'s queue for the continuation *request* creates.
+
+    The closure's value is recorded on the request before it's written, and the write
+    finishes even if the request is cancelled, so the create's failure handling
+    (:func:`release_request_closure`) can always reopen the queue.
+    """
+    from omnigent.inner._subprocess_lifecycle import to_thread_joined
+
+    token = uuid.uuid4().hex
+    request.state.factory_inputs_closure = (session_id, token)
+    await to_thread_joined(close_for_continuation, store, session_id, token)
+
+
+def release_closure(store: ConversationStore, session_id: str, token: str) -> None:
+    """Reopen the queue, only if this continuation's closure is still the one set."""
+    store.replace_label_if(session_id, FORWARDED_INPUTS_CLOSED_LABEL, expected=token, value=None)
+
+
+async def release_request_closure(request: Any, store: ConversationStore) -> None:
+    """Reopen the queue a continuation closed in *request*, when its create failed."""
+    import asyncio
+
+    state = getattr(request, "state", None)
+    if state is None:
+        return
+    held = getattr(state, "factory_inputs_closure", None)
+    if held is None:
+        return
+    state.factory_inputs_closure = None
+    session_id, token = held
+    try:
+        await asyncio.shield(asyncio.to_thread(release_closure, store, session_id, token))
+    except Exception:
+        # The create's own error matters more; the queue stays closed, which is logged.
+        _logger.exception("Could not reopen session %s after a failed continuation", session_id)
+
+
+def inputs_closed(store: ConversationStore, session_id: str) -> bool:
+    """Whether a continuation has closed the queue, read from the database."""
+    return FORWARDED_INPUTS_CLOSED_LABEL in store.get_labels(
+        session_id, (FORWARDED_INPUTS_CLOSED_LABEL,)
+    )
 
 
 async def terminal_input(

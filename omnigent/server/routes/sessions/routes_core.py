@@ -2409,6 +2409,10 @@ def register_core_routes(
                 resp.labels.pop(PROJECT_IDENTITY_PENDING_LABEL_KEY, None)
             return resp
         except (Exception, asyncio.CancelledError):
+            from omnigent.server.factory_turn_cap import release_request_closure
+
+            # A continuation that wasn't created reopens its source's queue.
+            await release_request_closure(request, conversation_store)
             if role_session is not None:
                 # Undo failed internal creates before a retry can make another session.
                 await _finish_undo(unreturned)
