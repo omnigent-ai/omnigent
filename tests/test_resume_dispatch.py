@@ -22,6 +22,25 @@ import pytest
 from omnigent import resume_dispatch
 from omnigent.cli_diagnostics import suppresses_recovery_hint
 
+
+@pytest.fixture(autouse=True)
+def ensured_backends(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """
+    Stub the host-daemon start so a remote dispatch never spawns a daemon.
+
+    :param monkeypatch: Pytest monkeypatch fixture.
+    :returns: Servers the dispatcher ensured a backend for, in call order.
+    """
+    ensured: list[str] = []
+
+    def _ensure(server: str) -> str:
+        ensured.append(server)
+        return server
+
+    monkeypatch.setattr("omnigent.cli._ensure_backend", _ensure)
+    return ensured
+
+
 # ── run_resume — top-level entry ──────────────────────────
 
 
@@ -85,6 +104,7 @@ def test_run_resume_picker_cancel_exits_cleanly(monkeypatch: pytest.MonkeyPatch)
 
 def test_dispatch_by_runtime_claude_native_remote_routes_to_wrapper(
     monkeypatch: pytest.MonkeyPatch,
+    ensured_backends: list[str],
 ) -> None:
     """
     Remote claude-native conv ⇒ ``run_claude_native(server=..., session_id=conv_id)``.
@@ -93,7 +113,8 @@ def test_dispatch_by_runtime_claude_native_remote_routes_to_wrapper(
     wrapper's resume kwarg). A bug that passed ``None`` would mint a
     fresh session and the user would lose their prior context.
     Also asserts ``server`` carries through so the wrapper hits the
-    right Omnigent server.
+    right Omnigent server, and that the host daemon the wrapper attaches
+    through is ensured before the wrapper runs.
     """
     monkeypatch.setattr(
         resume_dispatch,
@@ -101,6 +122,7 @@ def test_dispatch_by_runtime_claude_native_remote_routes_to_wrapper(
         lambda *, server, conv_id: "claude-code-native-ui",
     )
     captured: dict[str, Any] = {}
+    ensured_when_run: list[str] = []
 
     def _capture(**kwargs: Any) -> None:
         """
@@ -109,6 +131,7 @@ def test_dispatch_by_runtime_claude_native_remote_routes_to_wrapper(
         :param kwargs: Wrapper kwargs.
         """
         captured.update(kwargs)
+        ensured_when_run.extend(ensured_backends)
 
     monkeypatch.setattr("omnigent.harnesses.claude_native.main.run_claude_native", _capture)
 
@@ -123,6 +146,8 @@ def test_dispatch_by_runtime_claude_native_remote_routes_to_wrapper(
     assert captured["server"] == "https://example.com"
     # No leaking claude args; the wrapper builds its own.
     assert captured["extra_args"] == ()
+    # The host daemon was already ensured when the wrapper ran.
+    assert ensured_when_run == ["https://example.com"]
 
 
 def test_dispatch_by_runtime_opencode_native_routes_to_wrapper(
@@ -348,6 +373,7 @@ def test_dispatch_by_runtime_antigravity_native_local_routes_to_wrapper(
 
 def test_dispatch_by_runtime_claude_native_local_still_routes_to_wrapper(
     monkeypatch: pytest.MonkeyPatch,
+    ensured_backends: list[str],
 ) -> None:
     """
     Local claude-native dispatch remains routed to ``run_claude_native``.
@@ -381,6 +407,7 @@ def test_dispatch_by_runtime_claude_native_local_still_routes_to_wrapper(
     assert captured["session_id"] == "64a784c3aa907d1774f44313546947c6"
     assert captured["server"] is None
     assert captured["extra_args"] == ()
+    assert ensured_backends == []
 
 
 @pytest.mark.parametrize(

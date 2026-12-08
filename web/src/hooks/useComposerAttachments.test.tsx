@@ -5,7 +5,8 @@
 
 import { act, renderHook } from "@testing-library/react";
 import type { ReactNode } from "react";
-import { describe, expect, it, vi } from "vitest";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import { createFakeComposerSurface } from "@/components/composer/engine/testing/fakeComposerSurface";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import {
   FALLBACK_SERVER_INFO,
@@ -23,8 +24,8 @@ function pngFile(name = "shot.png"): File {
 }
 
 /** An unsupported file — validation rejects it before any upload exists. */
-function videoFile(name = "clip.mp4"): File {
-  return new File([new Uint8Array(10)], name, { type: "video/mp4" });
+function videoFile(name = "clip.avi"): File {
+  return new File([new Uint8Array(10)], name, { type: "video/x-msvideo" });
 }
 
 /** Clipboard items as a real paste carries them: text and/or file entries. */
@@ -112,7 +113,8 @@ describe("useComposerAttachments", () => {
 
     expect(result.current.files).toEqual([notes]);
     expect(result.current.attachmentError).toContain("bundle.zip");
-    expect(onRemoved).toHaveBeenCalledOnce();
+    // The removed files are reported, so a composer can drop their chips.
+    expect(onRemoved).toHaveBeenCalledExactlyOnceWith([zip]);
   });
 
   it("starts empty by default and seeds from initialFiles", () => {
@@ -139,7 +141,7 @@ describe("useComposerAttachments", () => {
   it("keeps the supported files from a mixed batch and names every rejection", () => {
     const { result } = renderHook(() => useComposerAttachments());
 
-    act(() => result.current.addFiles([textFile(), videoFile(), videoFile("clip2.mp4")]));
+    act(() => result.current.addFiles([textFile(), videoFile(), videoFile("clip2.avi")]));
 
     expect(result.current.files.map((f) => f.name)).toEqual(["notes.txt"]);
     const error = result.current.attachmentError ?? "";
@@ -147,8 +149,8 @@ describe("useComposerAttachments", () => {
     // reads in the order the user picked the files.
     const lines = error.split("\n");
     expect(lines).toHaveLength(2);
-    expect(lines[0]).toContain("clip.mp4");
-    expect(lines[1]).toContain("clip2.mp4");
+    expect(lines[0]).toContain("clip.avi");
+    expect(lines[1]).toContain("clip2.avi");
   });
 
   it("clears a stale rejection when a clean batch arrives", () => {
@@ -183,19 +185,20 @@ describe("useComposerAttachments", () => {
     expect(onAccepted).toHaveBeenCalledWith([ok]);
 
     // A fully rejected batch appends nothing, so the side effect stays silent.
-    act(() => result.current.addFiles([videoFile("nope.mp4")]));
+    act(() => result.current.addFiles([videoFile("nope.avi")]));
     expect(onAccepted).toHaveBeenCalledTimes(1);
   });
 
-  it("fires onRemoved after a removal", () => {
+  it("fires onRemoved with the removed file after a removal", () => {
     const onRemoved = vi.fn();
+    const notes = textFile();
     const { result } = renderHook(() =>
-      useComposerAttachments({ initialFiles: [textFile()], onRemoved }),
+      useComposerAttachments({ initialFiles: [notes], onRemoved }),
     );
 
     act(() => result.current.removeFile(0));
 
-    expect(onRemoved).toHaveBeenCalledTimes(1);
+    expect(onRemoved).toHaveBeenCalledExactlyOnceWith([notes]);
     expect(result.current.files).toEqual([]);
   });
 
@@ -242,7 +245,7 @@ describe("useComposerAttachments", () => {
 
     // The seeded file is gone; the rejected replacement never lands.
     expect(result.current.files.map((f) => f.name)).toEqual(["shot.png"]);
-    expect(result.current.attachmentError).toContain("clip.mp4");
+    expect(result.current.attachmentError).toContain("clip.avi");
   });
 
   it("replaceFiles with a clean batch clears a stale error", () => {
@@ -261,7 +264,7 @@ describe("useComposerAttachments", () => {
     // silently drop files the composer already accepted.
     const { result } = renderHook(() => useComposerAttachments({ initialFiles: [videoFile()] }));
 
-    expect(result.current.files.map((f) => f.name)).toEqual(["clip.mp4"]);
+    expect(result.current.files.map((f) => f.name)).toEqual(["clip.avi"]);
     expect(result.current.attachmentError).toBeNull();
   });
 
@@ -269,7 +272,7 @@ describe("useComposerAttachments", () => {
     const { result } = renderHook(() => useComposerAttachments());
     act(() => result.current.restoreFiles([videoFile()]));
 
-    expect(result.current.files.map((f) => f.name)).toEqual(["clip.mp4"]);
+    expect(result.current.files.map((f) => f.name)).toEqual(["clip.avi"]);
     expect(result.current.attachmentError).toBeNull();
   });
 
@@ -277,7 +280,7 @@ describe("useComposerAttachments", () => {
     const { result } = renderHook(() => useComposerAttachments());
     act(() => result.current.addFiles([textFile(), videoFile()]));
     const notice = result.current.attachmentError;
-    expect(notice).toContain("clip.mp4");
+    expect(notice).toContain("clip.avi");
 
     act(() => result.current.restoreFiles([textFile()]));
 
@@ -365,7 +368,7 @@ describe("useComposerAttachments", () => {
     const onAccepted = vi.fn();
     const { result } = renderHook(() => useComposerAttachments({ onAccepted }));
 
-    act(() => result.current.addFiles([videoFile(), videoFile("clip2.mp4")]));
+    act(() => result.current.addFiles([videoFile(), videoFile("clip2.avi")]));
 
     expect(result.current.files).toEqual([]);
     expect(result.current.attachmentError).not.toBeNull();
@@ -381,5 +384,41 @@ describe("useComposerAttachments", () => {
     rerender({ initial: [pngFile(), videoFile()] });
 
     expect(result.current.files.map((f) => f.name)).toEqual(["notes.txt"]);
+  });
+});
+
+describe("pasting files as chips into an editor", () => {
+  it("adds placed files as they are, runs refused ones through the tray, and keeps rejections", () => {
+    const editor = createFakeComposerSurface("");
+    onTestFinished(() => {
+      editor.unregister();
+      editor.element.remove();
+    });
+    const shot = pngFile();
+    const plan = pngFile("plan.png");
+    const placed = pngFile("shot (2).png");
+    const onAccepted = vi.fn();
+    const onPasteChips = vi.fn(() => ({ placed: [placed], refused: [plan] }));
+    const { result } = renderHook(() => useComposerAttachments({ onPasteChips, onAccepted }));
+    const exe = new File(["x"], "setup.exe", { type: "application/x-msdownload" });
+    const { event } = pasteEvent({ files: [shot, plan, exe] });
+    act(() => result.current.onPaste({ ...event, currentTarget: editor } as never));
+
+    expect(onPasteChips).toHaveBeenCalledExactlyOnceWith([shot, plan], editor, []);
+    expect(result.current.files).toEqual([placed, plan]);
+    expect(result.current.files[0]).toBe(placed);
+    expect(onAccepted.mock.calls).toEqual([[[placed]], [[plan]]]);
+    expect(result.current.attachmentError).toMatch(/setup\.exe/);
+  });
+});
+
+describe("pasting into a textarea that is still mounted during an engine handoff", () => {
+  it("attaches the file to the tray even when chips are requested", () => {
+    const onPasteChips = vi.fn(() => ({ placed: [], refused: [] }));
+    const { result } = renderHook(() => useComposerAttachments({ onPasteChips }));
+    const shot = pngFile();
+    act(() => result.current.onPaste(pasteEvent({ files: [shot] }).event));
+    expect(onPasteChips).not.toHaveBeenCalled();
+    expect(result.current.files).toEqual([shot]);
   });
 });

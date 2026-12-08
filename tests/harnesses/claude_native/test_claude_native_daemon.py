@@ -10,6 +10,7 @@ designs/NATIVE_RUNNER_SERVER_LAUNCH.md.
 from __future__ import annotations
 
 import json
+import threading
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -419,6 +420,20 @@ def test_run_with_remote_server_routes_through_daemon(
         ensured=ensured,
     )
 
+    caller_thread = threading.get_ident()
+    header_reads: list[int] = []
+
+    def remote_headers(*, server_url: str, host_id: str) -> dict[str, str]:
+        assert server_url == "https://example.com" and host_id == "host_1"
+        if header_reads:
+            assert threading.get_ident() != caller_thread, "reconnect auth blocked the event loop"
+        header_reads.append(1)
+        return {
+            "Authorization": f"Bearer token-{len(header_reads)}",
+            **({"old-selector": "remove-me"} if len(header_reads) == 1 else {}),
+        }
+
+    monkeypatch.setattr("omnigent.chat._remote_headers", remote_headers)
     messages: list[dict[str, Any]] = []
 
     def handle_message(request: httpx.Request) -> httpx.Response:
@@ -436,8 +451,12 @@ def test_run_with_remote_server_routes_through_daemon(
 
     async def attach_with_recovery(**kwargs: Any) -> claude_native._AttachOutcome:
         assert len(messages) == (0 if prompt is None else 1)
+        headers = kwargs["headers"]
         await kwargs["recover"]()
+        assert kwargs["headers"] is headers
+        assert headers == {"Authorization": "Bearer token-2"}
         await kwargs["recover"]()
+        assert headers == {"Authorization": "Bearer token-3"}
         assert len(messages) == (0 if prompt is None else 1)
         return claude_native._AttachOutcome.EXITED
 
@@ -461,6 +480,7 @@ def test_run_with_remote_server_routes_through_daemon(
     assert captured["claude_args"] == ("--dangerously-skip-permissions",)
     assert captured["session_id"] == session_id
     assert "prompt" not in captured
+    assert len(header_reads) == 3
     assert messages == (
         [
             {
