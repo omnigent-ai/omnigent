@@ -32,7 +32,7 @@ from tests.server.test_project_access_provider import ALICE, BOB, _build_app, _s
 
 @pytest.fixture
 def poll_features() -> str:
-    return "server_blocking_executor,poll_single_flight"
+    return "serving_capacity"
 
 
 @pytest.mark.asyncio

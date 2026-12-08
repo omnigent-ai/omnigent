@@ -2524,7 +2524,7 @@ def create_app(
 
         _to_thread.current_default_thread_limiter().total_tokens = 200
         # Executor sizing is startup-only; replacing a live pool leaves its active work running.
-        if app_inst.state.feature_flags.enabled(Feature.SERVER_BLOCKING_EXECUTOR):
+        if app_inst.state.feature_flags.enabled(Feature.SERVING_CAPACITY):
             asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=200))
 
         if plane != "all":
@@ -3605,7 +3605,7 @@ def create_app(
     app.add_middleware(
         PollSingleFlightMiddleware,
         enabled=lambda: (
-            app.state.feature_flags.enabled(Feature.POLL_SINGLE_FLIGHT) and single_flight_enabled()
+            app.state.feature_flags.enabled(Feature.SERVING_CAPACITY) and single_flight_enabled()
         ),
     )
     app.add_middleware(_WebSocketMetricsMiddleware, metrics=server_metrics)

@@ -85,8 +85,7 @@ class Feature(StrEnum):
     TERMINAL_THEME_COLORS = "terminal_theme_colors"
     TERMINAL_FILE_UPLOAD = "terminal_file_upload"
     WORKING_COPY_SNAPSHOT = "working_copy_snapshot"
-    SERVER_BLOCKING_EXECUTOR = "server_blocking_executor"
-    POLL_SINGLE_FLIGHT = "poll_single_flight"
+    SERVING_CAPACITY = "serving_capacity"
 
 
 class FeatureIntent(StrEnum):
@@ -113,16 +112,10 @@ class FeatureDefinition:
 
 FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
     FeatureDefinition(
-        feature=Feature.SERVER_BLOCKING_EXECUTOR,
-        description="Size the server's default asyncio executor to 200 blocking workers",
-        owner="server",
-        review_by_release="0.32.0",
-        frontend_visible=False,
-        default_enabled=False,
-    ),
-    FeatureDefinition(
-        feature=Feature.POLL_SINGLE_FLIGHT,
-        description="Share identical polling reads while their execution is in flight",
+        feature=Feature.SERVING_CAPACITY,
+        description=(
+            "Size the server's blocking-work pool and share identical in-flight polling reads"
+        ),
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,

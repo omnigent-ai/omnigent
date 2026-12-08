@@ -129,10 +129,10 @@ class PollSingleFlightMiddleware:
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if (
-            not deployment_gate_enabled(self._enabled, "poll_single_flight")
-            or scope["type"] != "http"
+            scope["type"] != "http"
             or scope.get("method") != "GET"
             or not any(route.match(scope.get("path", "")) for route in self._routes)
+            or not deployment_gate_enabled(self._enabled, "serving_capacity")
         ):
             await self.app(scope, receive, send)
             return
