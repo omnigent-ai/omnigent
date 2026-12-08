@@ -138,6 +138,7 @@ export function FactoryTeamButton({
   projectName,
   access,
   betaAvailable = false,
+  reviewWorkflow,
   buttonRef,
 }: {
   projectId: string;
@@ -145,6 +146,7 @@ export function FactoryTeamButton({
   access: TeamAccess;
   /** Whether the project's beta features, such as role KPIs, are available. */
   betaAvailable?: boolean;
+  reviewWorkflow: boolean;
   buttonRef?: Ref<HTMLButtonElement>;
 }) {
   const [open, setOpen] = useState(false);
@@ -159,6 +161,7 @@ export function FactoryTeamButton({
           projectName={projectName}
           access={access}
           betaAvailable={betaAvailable}
+          reviewWorkflow={reviewWorkflow}
           onClose={() => setOpen(false)}
         />
       )}
@@ -171,6 +174,7 @@ export function FactoryTeamDialog({
   projectName,
   access,
   betaAvailable = false,
+  reviewWorkflow,
   onClose,
 }: {
   projectId: string;
@@ -178,6 +182,8 @@ export function FactoryTeamDialog({
   access: TeamAccess;
   /** Role KPIs are a beta feature: without it the dialog never asks for them. */
   betaAvailable?: boolean;
+  /** Whether this project has an automatic review handoff stage. */
+  reviewWorkflow: boolean;
   onClose: () => void;
 }) {
   const identities = useQuery({
@@ -198,10 +204,7 @@ export function FactoryTeamDialog({
   const agentSelectionSupported =
     all.length > 0 &&
     all.every((identity) => identity.agent_id === null || typeof identity.agent_id === "string");
-  const reviewerSupported =
-    Array.isArray(identities.data?.reviewer_identity_ids) ||
-    identities.data?.reviewer_identity_id === null ||
-    typeof identities.data?.reviewer_identity_id === "string";
+  const reviewerSupported = reviewerAssignmentSupported(identities.data);
   const roles = all.filter((identity) => !identity.is_lead && !identity.retired);
   const retired = all.filter((identity) => !identity.is_lead && identity.retired);
   // A missing selection, such as a deleted role, falls back to the Lead.
@@ -315,6 +318,7 @@ export function FactoryTeamDialog({
                   reviewerSupported={reviewerSupported}
                   reviewerIdentityId={identities.data?.reviewer_identity_id ?? null}
                   reviewerIdentityIds={identities.data.reviewer_identity_ids}
+                  reviewWorkflow={reviewWorkflow}
                 />
               </section>
               {/* Kept mounted under Routing, so an unsaved draft survives a look at it. */}
@@ -464,7 +468,21 @@ function useIdentityWriteState(projectId: string, identityId: string) {
   };
 }
 
-function useTeamCache(projectId: string) {
+export const REVIEWER_HANDOFF_MISSING_MESSAGE = "Automatic review handoffs need a configured role.";
+
+export function reviewerAssignmentSupported(page: IdentityPage | undefined): boolean {
+  return (
+    Array.isArray(page?.reviewer_identity_ids) ||
+    page?.reviewer_identity_id === null ||
+    typeof page?.reviewer_identity_id === "string"
+  );
+}
+
+export function reviewerEmptyStateText(reviewWorkflow: boolean): string {
+  return reviewWorkflow ? "No reviewer set" : "Project owner only";
+}
+
+export function useTeamCache(projectId: string) {
   const queryClient = useQueryClient();
   const queryKey = factoryKeys.identities(projectId);
   return {
@@ -1227,6 +1245,7 @@ function RoutingChoices({
   reviewerSupported,
   reviewerIdentityId,
   reviewerIdentityIds,
+  reviewWorkflow,
 }: {
   projectId: string;
   identities: ProjectIdentity[];
@@ -1234,6 +1253,7 @@ function RoutingChoices({
   reviewerSupported: boolean;
   reviewerIdentityId: string | null;
   reviewerIdentityIds?: string[];
+  reviewWorkflow: boolean;
 }) {
   const { refresh, cacheAssignment } = useTeamCache(projectId);
   const queryClient = useQueryClient();
@@ -1286,29 +1306,33 @@ function RoutingChoices({
           identities={identities}
           identityIds={reviewerIdentityIds}
           owner={access.owner}
+          reviewWorkflow={reviewWorkflow}
         />
       ) : (
         reviewerSupported && (
-          <label className="flex flex-col gap-1">
-            Reviews changes
-            <select
-              aria-label="Reviews changes"
-              className="rounded-md border bg-background p-2"
-              value={reviewerIdentityId ?? ""}
-              disabled={!access.owner || reviewerBusy}
-              onChange={(event) => {
-                if (queryClient.isMutating(reviewerFilter) === 0)
-                  reviewer.mutate(event.target.value);
-              }}
-            >
-              <option value="">Project owner</option>
-              {available.map((identity) => (
-                <option key={identity.id} value={identity.id}>
-                  {identity.name}
-                </option>
-              ))}
-            </select>
-          </label>
+          <div className="flex flex-col gap-2">
+            {reviewerIdentityId === null && <ReviewerEmptyState reviewWorkflow={reviewWorkflow} />}
+            <label className="flex flex-col gap-1">
+              Reviews changes
+              <select
+                aria-label="Reviews changes"
+                className="rounded-md border bg-background p-2"
+                value={reviewerIdentityId ?? ""}
+                disabled={!access.owner || reviewerBusy}
+                onChange={(event) => {
+                  if (queryClient.isMutating(reviewerFilter) === 0)
+                    reviewer.mutate(event.target.value);
+                }}
+              >
+                <option value="">Project owner</option>
+                {available.map((identity) => (
+                  <option key={identity.id} value={identity.id}>
+                    {identity.name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
         )
       )}
       <InlineError error={router.error ?? reviewer.error} />
@@ -1321,11 +1345,13 @@ function ReviewerChoices({
   identities,
   identityIds,
   owner,
+  reviewWorkflow,
 }: {
   projectId: string;
   identities: ProjectIdentity[];
   identityIds: string[];
   owner: boolean;
+  reviewWorkflow: boolean;
 }) {
   const { refresh, cacheReviewers } = useTeamCache(projectId);
   const queryClient = useQueryClient();
@@ -1363,7 +1389,7 @@ function ReviewerChoices({
         up to {FACTORY_REVIEWERS_MAX}; additional reviewers must be roles created by a person.
       </p>
       {identityIds.length === 0 ? (
-        <p>Project owner only</p>
+        <ReviewerEmptyState reviewWorkflow={reviewWorkflow} />
       ) : (
         <ol className="flex flex-col gap-2">
           {identityIds.map((id, index) => {
@@ -1414,5 +1440,18 @@ function ReviewerChoices({
       {busy && <p role="status">Saving reviewers…</p>}
       <InlineError error={reviewer.error} />
     </fieldset>
+  );
+}
+
+function ReviewerEmptyState({ reviewWorkflow }: { reviewWorkflow: boolean }) {
+  return (
+    <div className="flex flex-col gap-1">
+      <p className={reviewWorkflow ? "text-amber-700 dark:text-amber-300" : undefined}>
+        {reviewerEmptyStateText(reviewWorkflow)}
+      </p>
+      {reviewWorkflow && (
+        <p className="text-muted-foreground">{REVIEWER_HANDOFF_MISSING_MESSAGE}</p>
+      )}
+    </div>
   );
 }
