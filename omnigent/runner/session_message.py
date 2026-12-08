@@ -7,7 +7,6 @@ import httpx
 
 from omnigent.errors import ErrorCode
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
-from omnigent.server.feature_flags import resolve_feature_flags, two_plane_enabled
 from omnigent.session_host import normalize_session_id
 from omnigent.tools.builtins.session_message import (
     INVALID_SESSION_MESSAGE_TARGET,
@@ -81,11 +80,7 @@ async def execute_message_tool(
         the message, else an ``error`` with ``delivery`` saying whether it may be queued.
     """
     raw_target = args.get("session_id")
-    alias = (
-        isinstance(raw_target, str)
-        and raw_target.strip() in SESSION_MESSAGE_ROUTER_ALIASES
-        and two_plane_enabled(resolve_feature_flags())
-    )
+    alias = isinstance(raw_target, str) and raw_target.strip() in SESSION_MESSAGE_ROUTER_ALIASES
     try:
         target = raw_target.strip() if alias else normalize_session_id(raw_target)
     except ValueError:
