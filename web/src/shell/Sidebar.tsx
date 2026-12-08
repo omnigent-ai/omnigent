@@ -97,6 +97,7 @@ import {
   ListFilterIcon,
   LaptopIcon,
   LayoutDashboardIcon,
+  LinkIcon,
   Loader2Icon,
   MailIcon,
   MailOpenIcon,
@@ -235,7 +236,10 @@ import { isFeatureEnabled, isSingleUserMode, SHARING_OFF_REASON } from "@/lib/ca
 import { useProjectKanbanEnabled } from "@/lib/projectKanbanPreferences";
 import { useBranding } from "@/lib/branding";
 import { relativeTime } from "@/lib/relativeTime";
+import { toast } from "sonner";
 import { showToast } from "@/components/ui/toast";
+import { copyText } from "@/lib/clipboard";
+import { getShareableAppLink, getShareableSessionLink } from "@/lib/shareLink";
 import { showArchiveUndoToast } from "./archiveUndoToast";
 import {
   type ProjectExpansionCommand,
@@ -5849,6 +5853,14 @@ const contextBundle: MenuComponents = {
   SubContent: ContextMenuSubContent,
 };
 
+/** Copies a menu item's shareable link, showing the link itself when the clipboard refuses. */
+function copyLinkWithToast(url: string) {
+  void copyText(url).then(
+    () => toast.success("Link copied"),
+    () => toast.error("Couldn’t copy the link", { description: url }),
+  );
+}
+
 // The row menu of a session that isn't open lists no Session chords.
 const NO_DESKTOP_COMMANDS: ReadonlySet<DesktopCommand> = new Set();
 
@@ -5973,6 +5985,7 @@ export function ConversationMenuItems({
   const { conversationId: routeSessionId } = useParams<{ conversationId: string }>();
   const showsOwnSessionWindow = isOwnSessionWindow(conversation.id, routeSessionId);
   const { trackClick } = useOmnigentAnalytics();
+  const rebasePath = useRebasePath();
   const [view, setView] = useState<"main" | "move" | "projects" | "nests">("main");
 
   // The project pick / create / remove flow — shared verbatim by the desktop
@@ -6139,6 +6152,16 @@ export function ConversationMenuItems({
             </TooltipContent>
           </Tooltip>
         ))}
+      {!kanbanCard && (
+        <C.Item
+          className="mobile-touch-target"
+          data-testid="copy-conversation-link"
+          onSelect={() => copyLinkWithToast(getShareableSessionLink(conversation.id, rebasePath))}
+        >
+          <LinkIcon className="size-3.5" />
+          Copy link
+        </C.Item>
+      )}
       <SessionActionMenuItem
         className="mobile-touch-target"
         Item={C.Item}
@@ -7986,6 +8009,7 @@ function ProjectFolderMenuItems({
   hideNewSessionOnDesktop?: boolean;
 }) {
   const { onMenuOpen, onMenuClose } = actions;
+  const rebasePath = useRebasePath();
   useEffect(() => {
     onMenuOpen();
     return onMenuClose;
@@ -8016,6 +8040,15 @@ function ProjectFolderMenuItems({
       <C.Item data-testid="project-settings" onSelect={actions.openSettings}>
         <Settings2Icon className="size-3.5" />
         Project settings
+      </C.Item>
+      <C.Item
+        data-testid="copy-project-link"
+        onSelect={() =>
+          copyLinkWithToast(getShareableAppLink(projectHomePath(projectName), rebasePath))
+        }
+      >
+        <LinkIcon className="size-3.5" />
+        Copy link
       </C.Item>
       {actions.mute && (
         <C.Item
