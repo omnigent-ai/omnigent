@@ -13,7 +13,7 @@
 import type React from "react";
 import { useInRouterContext } from "react-router-dom";
 import { Link } from "@/lib/routing";
-import { cloneElement, createContext, useContext, useId, useMemo, useState } from "react";
+import { cloneElement, createContext, useContext, useMemo, useState } from "react";
 import { createPortal } from "react-dom";
 import {
   BotIcon,
@@ -81,13 +81,12 @@ import {
 import { type CodeHostPullRequest, parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
 import { isTempConvId } from "@/lib/tempConversationId";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
-import {
-  type ChatPullRequestLinkBehavior,
-  useChatPullRequestLinkBehavior,
-} from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
+import { useChatPullRequestLinkBehavior } from "@/shell/pullRequestLinks/chatPullRequestLinkBehavior";
 import {
   type PlainReferenceLook,
   PullRequestReferenceLink,
+  type PullRequestReferenceLinkBehavior,
+  usePullRequestClickDescription,
 } from "@/shell/pullRequestReferences/PullRequestReferenceLink";
 import { usePullRequestReferenceScope } from "@/lib/pullRequestReferences/scope";
 import { usePullRequestMethodServed } from "@/pullRequestPage/pullRequestPageRoute";
@@ -734,36 +733,13 @@ function WithChatPullRequestMenu({
 
 /** The link's own click, after the PR opens where the user chose on a plain click. */
 function openedFirst(
-  behavior: ChatPullRequestLinkBehavior,
+  behavior: PullRequestReferenceLinkBehavior,
   pullRequest: CodeHostPullRequest,
   onClick: React.MouseEventHandler<HTMLAnchorElement> | undefined,
 ): React.MouseEventHandler<HTMLAnchorElement> {
   return (event) => {
     behavior.onClick(pullRequest, event);
     onClick?.(event);
-  };
-}
-
-/**
- * Where a plain click opens a chat PR link, when that isn't the link itself: in its title beside
- * the URL, and as its accessible description, given by the hidden `description` element.
- */
-function useClickDescription(
-  behavior: ChatPullRequestLinkBehavior,
-  pullRequest: CodeHostPullRequest,
-  title: string | undefined,
-): { title: string | undefined; describedBy: string | undefined; description: React.ReactNode } {
-  const id = useId();
-  const where = behavior.clickTitle(pullRequest);
-  if (!where) return { title, describedBy: undefined, description: null };
-  return {
-    title: title ? `${where} · ${title}` : where,
-    describedBy: id,
-    description: (
-      <span id={id} hidden>
-        {where}
-      </span>
-    ),
   };
 }
 
@@ -778,7 +754,7 @@ function ChatPullRequestPlainLink({
   children: React.ReactElement<React.ComponentProps<"a">>;
 }) {
   const behavior = useChatPullRequestLinkBehavior(sessionId);
-  const click = useClickDescription(behavior, pullRequest, children.props.title);
+  const click = usePullRequestClickDescription(behavior, pullRequest, children.props.title);
   return (
     <>
       {behavior.wrapTrigger(
@@ -814,7 +790,7 @@ function ChatPullRequestReferenceLink({
 }) {
   const looksUp = usePullRequestMethodServed(hostSession, "lookupPullRequest");
   const behavior = useChatPullRequestLinkBehavior(sessionId);
-  const click = useClickDescription(behavior, pullRequest, reference.plain.title);
+  const click = usePullRequestClickDescription(behavior, pullRequest, reference.plain.title);
   return (
     <>
       <PullRequestReferenceLink

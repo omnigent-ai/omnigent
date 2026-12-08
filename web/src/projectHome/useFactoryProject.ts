@@ -68,6 +68,8 @@ export async function readFactorySettings(projectId: string) {
 export function useFactoryProject(projectName: string): {
   projectId: string | null;
   canEdit: boolean;
+  /** Beta availability from the existing Factory settings read. */
+  betaAvailable?: boolean;
   /** The caller's level on the project, as its Factory settings report it, once read. */
   permissionLevel: number | null;
   canCreateSession: boolean;
@@ -119,6 +121,7 @@ export function useFactoryProject(projectName: string): {
     settings.error instanceof ApiError && [401, 403, 404].includes(settings.error.status);
   return {
     owner: ownProject !== undefined,
+    betaAvailable: featureOn && !denied && settings.data?.beta_available === true,
     projectId: featureOn && settings.data !== undefined && !denied ? candidateId : null,
     // Session filing resolves personal project names, independently of ticket permissions.
     canCreateSession:

@@ -1330,7 +1330,7 @@ describe("Factory project spend", () => {
     async ({ betaAvailable, view }) => {
       // Direct Summary and Rules links must not bypass beta gating.
       const recorded = serve({ owned: true, level: LEVEL_MANAGE, betaAvailable });
-      renderHome(true, `/projects/Payments?tab=${view}`);
+      renderHome(true, `/projects/Payments?tab=${view}`, { title: true });
       expect(await screen.findByTestId("factory-ticket-board")).toBeVisible();
       expect(recorded.some(({ path }) => path.includes("/factory/beta/"))).toBe(false);
       expect(screen.queryByText(/spend/i, { ignore: '[data-testid="location"]' })).toBeNull();
@@ -1355,7 +1355,7 @@ describe("Factory project spend", () => {
       betaAvailable: true,
       override: (_method, path) => (path === spendPath ? [200, spend] : undefined),
     });
-    const client = renderHome(false, undefined, { factoryAvailable: true });
+    const client = renderHome(false, undefined, { factoryAvailable: true, title: true });
     fireEvent.click(
       await screen.findByRole("button", { name: "Approximate spend: $2.35 · 7 days · Beta" }),
     );
@@ -1410,7 +1410,7 @@ describe("Factory project spend", () => {
               ]
             : undefined,
       });
-      renderHome(true);
+      renderHome(true, undefined, { title: true });
       fireEvent.click(
         await screen.findByRole("button", { name: "Approximate spend: $0.00 · 7 days · Beta" }),
       );
@@ -1437,7 +1437,7 @@ describe("Factory project spend", () => {
               : [200, spend]
             : undefined,
       });
-      const client = renderHome(true);
+      const client = renderHome(true, undefined, { title: true });
       await screen.findByRole("button", { name: /Approximate spend/ });
       failed = true;
       await act(async () => {
@@ -1467,7 +1467,7 @@ describe("Factory project spend", () => {
             : [200, spend]
           : undefined,
     });
-    renderHome(true);
+    renderHome(true, undefined, { title: true });
     await screen.findByRole("button", { name: /Approximate spend/ });
     const reads = () => recorded.filter(({ path }) => path.startsWith(spendPath)).length;
     await act(async () => {

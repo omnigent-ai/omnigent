@@ -24,7 +24,7 @@ import {
 import { setOmnigentHostConfig } from "@/lib/host";
 import { resolveIdentity } from "@/lib/identity";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
-import { LEVEL_MANAGE } from "@/lib/permissionsApi";
+import { LEVEL_MANAGE, LEVEL_READ } from "@/lib/permissionsApi";
 import { encodeTriggerPrompt, emptyTriggerFields } from "@/components/scheduled/triggerTemplates";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { SCHEDULED_TASKS_KEY } from "@/hooks/useScheduledTasks";
@@ -32,10 +32,14 @@ import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { FactoryOptInField } from "./FactoryOptInField";
 import { FactoryShareDialog } from "./FactoryShareDialog";
 import { FactorySlackLinksSettings } from "./FactorySlackLinksSettings";
-import { FactoryStagesDialog } from "./FactoryStagesDialog";
 import { FactoryTicketActivity } from "./FactoryTicketActivity";
 import { FactoryProjectGate } from "./FactoryTicketBoard";
 import { FactoryTicketPanel } from "./FactoryTicketPanel";
+import {
+  ProjectHomeTitle,
+  ProjectHomeHeaderActions,
+  useProjectBoardSearchStore,
+} from "./ProjectHomeHeader";
 import { clearFactoryDraftsForTests } from "./factoryTicketDrafts";
 
 const PROJECT_ID = "0123456789abcdef0123456789abcdef";
@@ -124,9 +128,11 @@ const clients: QueryClient[] = [];
 let unhandled: string[] = [];
 
 /** Stateful HTTP boundary: writes change what subsequent reads and components see. */
-function serve({ enabled = true, betaAvailable = true } = {}) {
+function serve({ enabled = true, betaAvailable = true, headerControls = false } = {}) {
   const state = {
     enabled,
+    permissionLevel: LEVEL_MANAGE,
+    settingsGate: null as Promise<void> | null,
     taskRows: [] as Record<string, unknown>[],
     refuseTasks: false,
     ticket: newTicket(),
@@ -149,7 +155,14 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
     enabled: state.enabled,
     beta_available: betaAvailable,
     mandate: "",
-    permission_level: LEVEL_MANAGE,
+    permission_level: state.permissionLevel,
+    ...(headerControls
+      ? {
+          ticket_filters: true,
+          ticket_filter_groups: ["kind", "owner"],
+          ticket_action_filters: { needs: ["you", "input"], unknown_counts: true },
+        }
+      : {}),
     stages: { stages: state.stages },
   });
   vi.stubGlobal("fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
@@ -176,6 +189,7 @@ function serve({ enabled = true, betaAvailable = true } = {}) {
         config: { factory: { enabled: state.enabled } },
       });
     if (path === `${PROJECT}/factory`) {
+      if (state.settingsGate) await state.settingsGate;
       if (method === "PUT") state.enabled = body.enabled;
       return json(settings());
     }
@@ -368,26 +382,21 @@ function TicketView() {
 }
 
 function BoardView() {
-  const [query, setQuery] = useState("");
-  const [editing, setEditing] = useState(false);
+  const query = useProjectBoardSearchStore((state) => state.query);
   const location = useLocation();
   return (
-    <>
-      <label>
-        Search board
-        <input value={query} onChange={(event) => setQuery(event.target.value)} />
-      </label>
-      <button type="button" onClick={() => setEditing(true)}>
-        Edit stages
-      </button>
-      {editing && <FactoryStagesDialog projectId={PROJECT_ID} onClose={() => setEditing(false)} />}
+    <SidebarDataProvider>
+      <header aria-label="Project header" className="flex items-center justify-between">
+        <ProjectHomeTitle projectName="Payments" />
+        <ProjectHomeHeaderActions projectName="Payments" />
+      </header>
       <FactoryProjectGate
         projectName="Payments"
         searchQuery={query}
         sessionsBoard={<p>Sessions</p>}
       />
       <output aria-label="Current route">{location.search}</output>
-    </>
+    </SidebarDataProvider>
   );
 }
 
@@ -424,6 +433,7 @@ function SettingsView() {
 beforeEach(() => {
   unhandled = [];
   sessionStorage.clear();
+  useProjectBoardSearchStore.setState({ query: "" });
 });
 
 afterEach(() => {
@@ -783,34 +793,96 @@ it("reads activity, loads earlier history and follows an output link", async () 
   expect(screen.queryByRole("button", { name: "Load earlier activity" })).toBeNull();
 });
 
-it("searches the board, opens a result and saves a stage name", async () => {
-  // The gate, search, route, panel and stage editor must share the same server state.
-  const server = serve();
-  await resolveIdentity();
-  mount(
-    <Routes>
-      <Route path="/projects/:projectName" element={<BoardView />} />
-    </Routes>,
-    "/projects/Payments",
-  );
-  await screen.findByRole("link", { name: /Fix the login redirect/ });
-  fireEvent.click(screen.getByRole("button", { name: "Edit stages" }));
-  const dialog = await screen.findByRole("dialog", { name: "Edit stages" });
-  const stage = await within(dialog).findByRole("textbox", { name: "Stage name 1" });
-  fireEvent.change(stage, { target: { value: "Queued" } });
-  fireEvent.click(within(dialog).getByRole("button", { name: "Save stages" }));
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
-  await screen.findByText("Queued");
-  expect(server.stages[0].name).toBe("Queued");
-  fireEvent.change(screen.getByRole("textbox", { name: "Search board" }), {
-    target: { value: "login" },
-  });
-  const results = await screen.findByRole("region", { name: "Ticket search results" });
-  const link = await within(results).findByRole("link", { name: /Fix the login redirect/ });
-  fireEvent.click(link);
-  expect(await screen.findByRole("region", { name: "Fix the login redirect" })).toBeVisible();
-  expect(screen.getByLabelText("Current route")).toHaveTextContent(`ticket=${TICKET_ID}`);
-});
+it.each(["", "login"])(
+  "uses both header rows to filter, search, open a result and save a stage name (pending query %j)",
+  async (pendingQuery) => {
+    // One HTTP journey catches header controls losing the board state or permission gates.
+    const server = serve({ headerControls: true });
+    let loadSettings!: () => void;
+    server.settingsGate = new Promise<void>((resolve) => {
+      loadSettings = resolve;
+    });
+    await resolveIdentity();
+    const view = mount(
+      <Routes>
+        <Route path="/projects/:projectName" element={<BoardView />} />
+      </Routes>,
+      "/projects/Payments",
+      CONNECTIONS_INFO,
+    );
+    const pendingSearch = await screen.findByRole("searchbox", { name: "Search project" });
+    pendingSearch.focus();
+    fireEvent.change(pendingSearch, { target: { value: pendingQuery } });
+    loadSettings();
+    const readySearch = await screen.findByRole("searchbox", { name: "Search tickets" });
+    expect(readySearch).toHaveValue(pendingQuery);
+    expect(readySearch).toHaveFocus();
+    fireEvent.change(readySearch, { target: { value: "login" } });
+    expect(readySearch).toHaveValue("login");
+    fireEvent.click(screen.getByRole("button", { name: "Clear filter" }));
+    await screen.findByRole("link", { name: /Fix the login redirect/ });
+    const header = within(screen.getByRole("banner", { name: "Project header" }));
+    expect(await header.findByRole("button", { name: /^Spend:/ })).toBeVisible();
+    expect(header.getByRole("button", { name: "New ticket" })).toBeVisible();
+    expect(header.getByRole("button", { name: "Connections" })).toBeVisible();
+    expect(header.queryByRole("searchbox")).toBeNull();
+    const controls = within(screen.getByRole("region", { name: "Board controls" }));
+    expect(controls.getByRole("navigation", { name: "Project views" })).toBeVisible();
+    const filters = within(controls.getByRole("group", { name: "Filter tickets" }));
+    expect(filters.getByRole("button", { name: "All tickets" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    fireEvent.click(filters.getByRole("button", { name: "Needs input" }));
+    expect(filters.getByRole("button", { name: "Needs input" })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+    fireEvent.click(filters.getByRole("button", { name: "Yours" }));
+    expect(filters.getByRole("button", { name: "Yours" })).toHaveAttribute("aria-pressed", "true");
+    fireEvent.click(filters.getByRole("button", { name: "All tickets" }));
+    expect(filters.getByRole("button", { name: "Yours" })).toHaveAttribute("aria-pressed", "false");
+    fireEvent.pointerDown(controls.getByRole("button", { name: "Group tickets into lanes" }), {
+      button: 0,
+    });
+    fireEvent.click(await screen.findByRole("menuitemradio", { name: "None" }));
+    fireEvent.click(controls.getByRole("button", { name: "Edit stages" }));
+    const dialog = await screen.findByRole("dialog", { name: "Edit stages" });
+    const stage = await within(dialog).findByRole("textbox", { name: "Stage name 1" });
+    fireEvent.change(stage, { target: { value: "Queued" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Save stages" }));
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    await screen.findByText("Queued");
+    expect(server.stages[0].name).toBe("Queued");
+    fireEvent.change(controls.getByRole("searchbox", { name: "Search tickets" }), {
+      target: { value: "login" },
+    });
+    const results = await screen.findByRole("region", { name: "Ticket search results" });
+    const link = await within(results).findByRole("link", { name: /Fix the login redirect/ });
+    fireEvent.click(link);
+    expect(await screen.findByRole("region", { name: "Fix the login redirect" })).toBeVisible();
+    expect(screen.getByLabelText("Current route")).toHaveTextContent(`ticket=${TICKET_ID}`);
+    server.permissionLevel = LEVEL_READ;
+    await act(() => view.client.invalidateQueries({ queryKey: factoryKeys.settings(PROJECT_ID) }));
+    expect(header.queryByRole("button", { name: "New ticket" })).toBeNull();
+    expect(controls.queryByRole("button", { name: "Edit stages" })).toBeNull();
+    expect(controls.getByRole("searchbox", { name: "Search tickets" })).toHaveValue("login");
+    view.unmount();
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query.startsWith("(max-width:"),
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    mount(<BoardView />, "/projects/Payments", CONNECTIONS_INFO);
+    const phoneControls = within(await screen.findByRole("region", { name: "Board controls" }));
+    fireEvent.click(phoneControls.getByRole("button", { name: "Search tickets" }));
+    const phoneSearch = await screen.findByRole("searchbox", { name: "Search tickets" });
+    expect(phoneSearch).toHaveValue("login");
+    fireEvent.keyDown(phoneSearch, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByRole("searchbox")).toBeNull());
+    expect(phoneControls.getByRole("button", { name: "Search tickets" })).toHaveFocus();
+  },
+);
 
 // A delayed refusal must remain visible when a user attempts to dismiss Share mid-write.
 it("keeps pending sharing open until its error is visible", async () => {
