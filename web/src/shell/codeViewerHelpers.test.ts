@@ -44,6 +44,7 @@ describe("detectLang", () => {
     ["values.yml", "yaml"],
     ["pyproject.toml", "toml"],
     ["README.md", "markdown"],
+    ["page.mdx", "markdown"],
     ["run.sh", "bash"],
     ["profile.bash", "bash"],
     ["aliases.zsh", "bash"],
