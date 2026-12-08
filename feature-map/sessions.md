@@ -1464,7 +1464,8 @@ composer is read-only (for example a Read grant) gets neither **Reply** nor
 **Board:** enable `OMNIGENT_FEATURES=session_board`, reload, and choose
 **Board** in the sidebar's primary navigation (desktop and the mobile drawer),
 or open `/board` directly. With the flag off the route shows Page not found and
-the sidebar has no Board row.
+the sidebar has no Board row. If the session list fails to load, the page shows
+an error with a **Retry** button that reloads it.
 
 **Desktop browser:** choose **+ → Browser** in the Workspace panel or press
 ⌘/Ctrl+T. Agent browser requests and chat links with in-app opening enabled

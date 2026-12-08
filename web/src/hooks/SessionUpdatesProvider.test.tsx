@@ -13,6 +13,7 @@ import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 
 
 import {
   clearSessionTombstones,
+  isLatestLabelWrite,
   markLabelWrite,
   useArchiveConversation,
   useConversations,
@@ -1049,29 +1050,101 @@ describe("SessionUpdatesProvider label write in flight", () => {
     expect(labels()).toEqual({});
   });
 
-  it("lets frames after a label write landed restore the earlier value", () => {
+  it("lets frames after a label write landed restore the earlier value", async () => {
     const client = new QueryClient();
     const key = ["conversations", "", false];
-    const accepted = { ...conv("conv_a"), board_revision: "rev_a", labels: { accepted: "1" } };
+    const at = (accepted: string) => ({
+      ...conv("conv_a"),
+      board_revision: "rev_a",
+      labels: { accepted },
+    });
     client.setQueryData<ConversationsInfiniteData>(key, {
-      pages: [{ data: [accepted], first_id: "conv_a", last_id: "conv_a", has_more: false }],
+      pages: [{ data: [at("101")], first_id: "conv_a", last_id: "conv_a", has_more: false }],
       pageParams: [undefined],
     });
-    // This tab's Reopen landed; another tab then accepted again at the same revision.
-    markLabelWrite("conv_a", {
+    // This tab's Accept of a once-reopened session landed; another tab then reopened it.
+    const accept = {
       key: "accepted",
-      before: "1",
-      value: "",
+      before: "",
+      value: "101",
       boardRevision: "rev_a",
       updatedAt: 0,
       landed: true,
-    });
+    };
+    markLabelWrite("conv_a", accept);
     renderProvider(client, ["/"]);
 
-    act(() => frameHandler()({ type: "changed", items: [{ ...accepted, title: "Later" }] }));
+    act(() => frameHandler()({ type: "changed", items: [at("101")] }));
+    act(() => frameHandler()({ type: "changed", items: [{ ...at(""), title: "Later" }] }));
     expect(client.getQueryData<ConversationsInfiniteData>(key)!.pages[0].data[0].labels).toEqual({
-      accepted: "1",
+      accepted: "",
     });
+    // The frame superseded the Accept, so a list read in its grace window keeps the reopen.
+    expect(isLatestLabelWrite("conv_a", accept)).toBe(false);
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [at("")],
+          first_id: "conv_a",
+          last_id: "conv_a",
+          has_more: false,
+        }),
+      })),
+    );
+    const { result } = renderHook(() => useConversations("", false), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={new QueryClient()}>{children}</QueryClientProvider>
+      ),
+    });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.data!.pages[0].data[0].labels).toEqual({ accepted: "" });
+  });
+
+  it("keeps a landed label write on list reads after a frame read before it committed", async () => {
+    const client = new QueryClient();
+    const accept = {
+      key: "accepted",
+      before: "",
+      value: "101",
+      boardRevision: "rev_a",
+      updatedAt: 0,
+      landed: true,
+    };
+    const at = (accepted: string) => ({
+      ...conv("conv_a"),
+      board_revision: "rev_a",
+      labels: { accepted },
+    });
+    markLabelWrite("conv_a", accept);
+    renderProvider(client, ["/"]);
+
+    // A frame read just before the Accept committed, delivered after its response.
+    act(() => frameHandler()({ type: "changed", items: [at("")] }));
+    expect(isLatestLabelWrite("conv_a", accept)).toBe(true);
+    // A list index that has not caught up with the Accept yet.
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        json: async () => ({
+          data: [at("")],
+          first_id: "conv_a",
+          last_id: "conv_a",
+          has_more: false,
+        }),
+      })),
+    );
+    const { result } = renderHook(() => useConversations("", false), {
+      wrapper: ({ children }: { children: ReactNode }) => (
+        <QueryClientProvider client={new QueryClient()}>{children}</QueryClientProvider>
+      ),
+    });
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.data!.pages[0].data[0].labels).toEqual({ accepted: "101" });
   });
 });
 

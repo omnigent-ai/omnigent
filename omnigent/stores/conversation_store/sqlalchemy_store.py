@@ -754,19 +754,22 @@ def _drop_board_acceptance(session: Session, conversation_id: str) -> None:
 
     Every write that advances a session's ``updated_at`` calls this in its own
     transaction, so a writer that commits after an acceptance clears it
-    whatever timestamp the writer sampled.
+    whatever timestamp the writer sampled. Writes nothing when there is no
+    acceptance; the locking read sees the latest commit, as a DELETE would.
 
     :param session: The activity write's session.
     :param conversation_id: The session whose activity is being written.
     """
-    with query_name_scope("omnigent.conversation_store.drop_board_acceptance"):
-        session.execute(
-            delete(SqlConversationLabel).where(
-                SqlConversationLabel.workspace_id == current_workspace_id(),
-                SqlConversationLabel.conversation_id == conversation_id,
-                SqlConversationLabel.key == BOARD_ACCEPTED_LABEL_KEY,
-            )
-        )
+    acceptance = (
+        SqlConversationLabel.workspace_id == current_workspace_id(),
+        SqlConversationLabel.conversation_id == conversation_id,
+        SqlConversationLabel.key == BOARD_ACCEPTED_LABEL_KEY,
+    )
+    accepted = session.scalar(
+        select(SqlConversationLabel.key).where(*acceptance).limit(1).with_for_update()
+    )
+    if accepted is not None:
+        session.execute(delete(SqlConversationLabel).where(*acceptance))
 
 
 def _fetch_labels(

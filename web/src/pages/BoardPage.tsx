@@ -1,15 +1,4 @@
-/**
- * Board page (`/board`, behind the `session_board` release flag): the viewer's
- * own sessions as cards in work-state columns — Running, Needs you, Needs
- * review and Done.
- *
- * Columns derive from the shared sidebar rows (kept live by the
- * `WS /v1/sessions/updates` stream), so the board needs no extra list fetch.
- * A session reaches Done only when the user accepts it: Accept sends the
- * reviewed `board_revision`, the server stores the `omnigent.board.accepted`
- * label if it is still current, and any later activity deletes the label
- * (see `@/lib/sessionBoard`).
- */
+/** Board view over the sidebar's live session rows (`/board`, flag `session_board`). */
 
 import { useMemo } from "react";
 import {

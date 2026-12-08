@@ -39,7 +39,6 @@ import {
   findCachedListRow,
   lastIdAfterFiltering,
   insertNewRowsIntoPages,
-  LIST_ROW_QUERY_ROOTS,
   markRecentlyCreated,
   mergeItemsIntoPages,
   overlayArchivedIntoCaches,
@@ -591,8 +590,10 @@ export interface LabelWriteTombstone {
   boardRevision: string | null | undefined;
   /** The acted-on activity time, matched when there is no revision. */
   updatedAt: number;
-  /** The server answered; streamed rows, read after the commit, then win. */
+  /** The server answered; streamed rows then win (see `confirmed`). */
   landed?: boolean;
+  /** A streamed row has shown `value` since it landed, so later frames are newer. */
+  confirmed?: boolean;
 }
 
 const labelWrites = new Map<string, Map<string, LabelWriteTombstone>>();
@@ -624,7 +625,8 @@ export function expireLabelWrite(id: string, entry: LabelWriteTombstone): void {
 
 /**
  * Give a fetched row the labels of its in-flight or recent writes. A streamed
- * row (`streamed`) comes from the database, so only in-flight writes apply.
+ * row (`streamed`) comes from the database, so only in-flight writes apply, and
+ * one showing another value after a confirming frame retires a landed write.
  */
 export function withLabelWrite<
   T extends {
@@ -642,7 +644,14 @@ export function withLabelWrite<
       entry.boardRevision != null
         ? row.board_revision === entry.boardRevision
         : row.updated_at === entry.updatedAt;
-    if (!sameState || (streamed && entry.landed)) continue;
+    if (streamed && entry.landed) {
+      // Once a frame confirmed the write, a frame showing another value supersedes
+      // it, and lagging list reads must not put the superseded value back.
+      if (labels[entry.key] === entry.value) entry.confirmed = true;
+      else if (entry.confirmed) unmarkLabelWrite(row.id, entry);
+      continue;
+    }
+    if (!sameState) continue;
     if (labels[entry.key] !== entry.before || entry.before === entry.value) continue;
     labels = Object.fromEntries(Object.entries(labels).filter(([key]) => key !== entry.key));
     if (entry.value !== undefined) labels[entry.key] = entry.value;

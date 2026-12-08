@@ -81,7 +81,7 @@ const InboxPage = withPageView(
 );
 const BoardPage = withPageView(
   "board",
-  lazy(() => import("@/pages/BoardPage").then((m) => ({ default: m.BoardPage }))),
+  withPaneLoading(lazy(() => import("@/pages/BoardPage").then((m) => ({ default: m.BoardPage })))),
 );
 // The shell owns the board so selecting a conversation never unmounts it.
 const CanvasLandingPage = withPageView("canvas", () => null);

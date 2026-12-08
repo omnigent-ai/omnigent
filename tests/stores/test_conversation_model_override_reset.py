@@ -277,13 +277,13 @@ def test_clear_model_override_compiles_portable_exact_blob_comparison(
     dialect: Dialect,
 ) -> None:
     original = '{"model_override":"unavailable-model","future_setting":"é"}'
-    statements: list[Update] = []
+    statements: list[object] = []
 
     class _Session:
         def scalar(self, _statement: object) -> str:
             return original
 
-        def execute(self, statement: Update) -> SimpleNamespace:
+        def execute(self, statement: object) -> SimpleNamespace:
             statements.append(statement)
             return SimpleNamespace(rowcount=1)
 
@@ -297,8 +297,9 @@ def test_clear_model_override_compiles_portable_exact_blob_comparison(
 
     assert conversation_store.clear_model_override_if_matches("a" * 32, "unavailable-model")
 
-    assert len(statements) == 1
-    compiled = statements[0].compile(dialect=dialect)
+    # The settings write may also drop a Board acceptance; check the UPDATE.
+    [update_statement] = [s for s in statements if isinstance(s, Update)]
+    compiled = update_statement.compile(dialect=dialect)
     sql = str(compiled)
     assert "conversations.workspace_id = " in sql
     assert "conversations.id = " in sql

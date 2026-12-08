@@ -85,16 +85,9 @@ function mayHaveCommitted(error: unknown): boolean {
 }
 
 /**
- * Accept a session's work on the board, or reopen it. The card moves before the
- * PATCH returns: the overlay writes the stamp the server stores for an unchanged
- * session, and a tombstone keeps it on lists and stream rows that still show the
- * old label. On success the response's label is applied exactly, including its
- * absence, which means later activity already reopened the session. A refusal
- * restores the previous value and says why; a failure that may have been stored
- * reads the session back first. Outcomes apply only while this is the session's
- * latest write, and only to copies still at the acted-on state, so newer
- * activity wins. A label PATCH leaves the session's `updated_at` alone, so
- * accepting does not mark it as new activity.
+ * Accept a session's work on the board, or reopen it, optimistically. A write's
+ * outcome applies only while it is the session's latest Board write, and only to
+ * cached copies still at the state the user acted on, so newer activity wins.
  */
 export function useSetBoardAccepted() {
   const queryClient = useQueryClient();

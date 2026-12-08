@@ -303,15 +303,15 @@ from omnigent.server.schemas import (
     SupersessionReason,
     UpdateSessionRequest,
 )
-from omnigent.server.session_instructions import with_session_instructions
-from omnigent.server.session_journal import titled_for_workflow_run
-from omnigent.server.session_level_cap import continuation_level_cap, has_level_cap
 from omnigent.server.session_board import (
     BOARD_ACCEPTED_LABEL_KEY,
     drop_board_acceptance_seed,
     resolve_board_acceptance,
     write_board_acceptance,
 )
+from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_journal import titled_for_workflow_run
+from omnigent.server.session_level_cap import continuation_level_cap, has_level_cap
 from omnigent.server.session_orchestration import (
     require_archive_outside_source_lineage,
     require_named_source_private,
