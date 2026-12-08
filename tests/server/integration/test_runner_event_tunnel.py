@@ -10,6 +10,7 @@ import pytest
 from asgiref.testing import ApplicationCommunicator
 from fastapi import FastAPI
 
+from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
 from omnigent.runner.transports.ws_tunnel.event_delivery import (
     RunnerEventDispatcher,
     TunnelEventClient,
@@ -22,7 +23,12 @@ from omnigent.runner.transports.ws_tunnel.frames import (
     decode_frame,
     encode_frame,
 )
+from omnigent.runtime.agent_cache import AgentCache
+from omnigent.server.app import create_app
+from omnigent.server.feature_flags import resolve_feature_flags
+from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
+from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
 from tests.budgets import budget
 from tests.server.helpers import create_test_agent
 
@@ -42,8 +48,9 @@ _ITEM = {
 }
 
 
-async def _connect(app: FastAPI) -> ApplicationCommunicator:
-    path = f"/v1/runners/{_RUNNER_ID}/tunnel"
+async def _connect(app: FastAPI, token: str | None = None) -> ApplicationCommunicator:
+    runner_id = token_bound_runner_id(token) if token else _RUNNER_ID
+    path = f"/v1/runners/{runner_id}/tunnel"
     comm = ApplicationCommunicator(
         app,
         {
@@ -53,7 +60,9 @@ async def _connect(app: FastAPI) -> ApplicationCommunicator:
             "path": path,
             "raw_path": path.encode(),
             "query_string": b"",
-            "headers": [],
+            "headers": [(RUNNER_TUNNEL_TOKEN_HEADER.lower().encode(), token.encode())]
+            if token
+            else [],
             "client": ("127.0.0.1", 50000),
             "server": ("testserver", 80),
             "subprotocols": [],
@@ -93,19 +102,36 @@ async def _close(comm: ApplicationCommunicator) -> None:
         await comm.wait(timeout=budget(2.0))
 
 
+@pytest.mark.parametrize("factory", [False, True])
 async def test_lost_ack_replays_without_duplicate_item(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
+    factory: bool,
+    tmp_path,
 ) -> None:
     agent = await create_test_agent(client)
     created = await client.post("/v1/sessions", json={"agent_id": agent["id"]})
     assert created.status_code == 201
     session_id = created.json()["id"]
-    assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, _RUNNER_ID)
+    token = "local-runner-token" if factory else None
+    store = SqlAlchemyConversationStore(db_uri)
+    assert store.set_runner_id(session_id, token_bound_runner_id(token) if token else _RUNNER_ID)
+    if factory:
+        artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
+        app = create_app(
+            conversation_store=store,
+            agent_store=app.state.agent_store,
+            file_store=SqlAlchemyFileStore(db_uri),
+            artifact_store=artifact_store,
+            agent_cache=AgentCache(artifact_store=artifact_store, cache_dir=tmp_path / "cache"),
+            runner_tunnel_tokens=frozenset({"remote-runner-token"}),
+        )
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        store.set_conversation_project(session_id, "a" * 32)
 
     dispatcher = RunnerEventDispatcher()
-    first = await _connect(app)
+    first = await _connect(app, token)
     first_open = True
     second: ApplicationCommunicator | None = None
     posting: asyncio.Task[httpx.Response] | None = None
@@ -131,7 +157,7 @@ async def test_lost_ack_replays_without_duplicate_item(
             await _close(first)
             first_open = False
 
-            second = await _connect(app)
+            second = await _connect(app, token)
 
             async def second_send(text: str) -> None:
                 assert second is not None
@@ -160,10 +186,12 @@ async def test_lost_ack_replays_without_duplicate_item(
     assert [item["content"][0]["text"] for item in items] == ["recovered after restart"]
 
 
+@pytest.mark.parametrize("factory", [False, True])
 async def test_events_from_a_runner_the_session_moved_off_are_dropped_and_acknowledged(
     app: FastAPI,
     client: httpx.AsyncClient,
     db_uri: str,
+    factory: bool,
 ) -> None:
     """A superseded runner's late item is acknowledged, so its forwarder posts no failure."""
     agent = await create_test_agent(client)
@@ -173,8 +201,12 @@ async def test_events_from_a_runner_the_session_moved_off_are_dropped_and_acknow
     # The session now belongs to a replacement runner; the tunnel below is the old one.
     assert SqlAlchemyConversationStore(db_uri).set_runner_id(session_id, "runner-replacement")
 
+    token = "superseded-runner" if factory else None
+    if factory:
+        app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
+        SqlAlchemyConversationStore(db_uri).set_conversation_project(session_id, "a" * 32)
     dispatcher = RunnerEventDispatcher()
-    comm = await _connect(app)
+    comm = await _connect(app, token)
     posting: asyncio.Task[httpx.Response] | None = None
     try:
 

@@ -1,5 +1,20 @@
+import type { HighlightOptions } from "streamdown";
 import { describe, expect, it, vi } from "vitest";
 import { lazyCodePlugin } from "./lazyCodePlugin";
+
+type Highlighted = NonNullable<ReturnType<typeof lazyCodePlugin.highlight>>;
+
+const highlightAsync = (code: string, language: HighlightOptions["language"]) =>
+  new Promise<Highlighted>((resolve) => {
+    const cached = lazyCodePlugin.highlight(
+      { code, language, themes: ["github-light", "github-dark"] },
+      resolve,
+    );
+    if (cached) resolve(cached);
+  });
+
+const lineText = (line: Highlighted["tokens"][number]) =>
+  line.map((token) => token.content).join("");
 
 describe("lazyCodePlugin — deferred Shiki engine", () => {
   it("satisfies the Streamdown code-highlighter plugin contract", () => {
@@ -9,7 +24,7 @@ describe("lazyCodePlugin — deferred Shiki engine", () => {
 
   it("returns default themes synchronously before the engine loads", () => {
     // getThemes() is called on the render path, so it must resolve without
-    // waiting for the lazily-imported @streamdown/code module.
+    // waiting for the lazily-imported Shiki plugin module.
     expect(lazyCodePlugin.getThemes()).toEqual(["github-light", "github-dark"]);
   });
 
@@ -51,4 +66,38 @@ describe("lazyCodePlugin — deferred Shiki engine", () => {
 
     expect(callback).toHaveBeenCalledTimes(1);
   });
+
+  it("highlights a one-line Go struct with a comment between fields without freezing", async () => {
+    await highlightAsync("package main", "go");
+    const struct =
+      "type Options struct { Name string; Port int; On bool; /* note */ Legacy string }";
+
+    const started = performance.now();
+    const result = await highlightAsync(`${struct}\nfunc main() {}`, "go");
+    // A JavaScript RegExp backtracks exponentially on this line and blocks the
+    // thread, which the test timeout cannot interrupt; bound the elapsed time.
+    expect(performance.now() - started).toBeLessThan(5_000);
+
+    expect(result.tokens.map(lineText)).toEqual([struct, "func main() {}"]);
+    const keyword = result.tokens[1].find((token) => token.content === "func");
+    const plain = result.tokens[1].find((token) => token.content.startsWith("("));
+    expect(keyword).toBeDefined();
+    expect(plain).toBeDefined();
+    expect(keyword?.htmlStyle).not.toEqual(plain?.htmlStyle);
+  }, 30_000);
+
+  it("resolves fence aliases and renders unknown languages as plain text", async () => {
+    const code = "const answer = 42;";
+    const canonical = await highlightAsync(code, "typescript");
+    const alias = "TS" as HighlightOptions["language"];
+    const unknown = "no-such-language" as HighlightOptions["language"];
+
+    expect(lazyCodePlugin.supportsLanguage(alias)).toBe(true);
+    expect(lazyCodePlugin.supportsLanguage(unknown)).toBe(false);
+    expect((await highlightAsync(code, alias)).tokens).toEqual(canonical.tokens);
+    expect(canonical.tokens[0].length).toBeGreaterThan(1);
+    const plain = await highlightAsync(code, unknown);
+    expect(plain.tokens.map(lineText)).toEqual([code]);
+    expect(plain.tokens[0]).toHaveLength(1);
+  }, 30_000);
 });

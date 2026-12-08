@@ -1,0 +1,312 @@
+import {
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useRef,
+  useState,
+  type CSSProperties,
+  type RefObject,
+} from "react";
+import { Minimize2Icon } from "lucide-react";
+import { Button } from "@/components/ui/button";
+import { useConversationEntryState } from "@/hooks/useConversationEntryState";
+import { useIOSNativeKeyboardInset } from "@/hooks/useIOSNativeKeyboardInset";
+import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import {
+  closeSpaceComposerDock,
+  spaceComposerPosition,
+  spaceDraftLabel,
+  reopenSpaceComposerDock,
+  useSessionDraftSummary,
+  resetSpaceComposerDock,
+  setSpaceComposerDockElement,
+  SPACE_COMPOSER_MARGIN,
+  spaceComposerEditorCap,
+  spaceComposerScrollBudget,
+  type SpaceComposerScrollBudget,
+  useSpaceComposerDock,
+} from "@/lib/spaceComposerDock";
+import { exitSpaceRailFullScreen, useSpaceRailRequest } from "@/lib/spaceRailTabs";
+import { cn } from "@/lib/utils";
+import { useSessionControlSlotRef } from "@/shell/MobileHeaderControlsSlot";
+
+const WIDTH = 576;
+
+// How many frames of each session and space pair are mounted, for closing on navigation.
+const mountedFrames = new Map<string, number>();
+
+// Menus and dialogs the composer opens render outside the popover; a click there stays in it.
+const COMPOSER_LAYERS =
+  '[data-radix-popper-content-wrapper], [role="menu"], [role="listbox"], [role="dialog"]';
+
+/**
+ * The session's composer over the space filling the screen beside `sessionId`, next to the
+ * selection Reply quoted (a sheet along the bottom on a phone). The session page renders its own
+ * composer into it, so this holds only the frame: Escape, a click elsewhere, or going back into
+ * the space closes it, keeping the draft, and its button leaves full screen.
+ */
+export function SpaceComposerPopover({
+  spaceId,
+  sessionId,
+  areaRef,
+}: {
+  spaceId: string;
+  sessionId: string;
+  /** The space's area, which the popover stays inside. */
+  areaRef: RefObject<HTMLElement | null>;
+}) {
+  const fullScreen = useSpaceRailRequest((state) => state.fullScreenSpaceId === spaceId);
+  const ours = useSpaceComposerDock(
+    (state) => state.sessionId === sessionId && state.spaceId === spaceId,
+  );
+  const open = useSpaceComposerDock((state) => state.open);
+  // Leaving full screen any way forgets the dock; the composer goes back to the session page.
+  // Only a real exit counts: opened from the space's page, the dock waits while the session's
+  // panel first shows the space full screen.
+  const wasFullScreen = useRef(fullScreen);
+  useEffect(() => {
+    if (ours && wasFullScreen.current && !fullScreen) resetSpaceComposerDock();
+    wasFullScreen.current = fullScreen;
+  }, [ours, fullScreen]);
+  // Leaving the page while it's open (navigation) closes it, keeping where it was for the badge.
+  // It waits a tick, so a remount of the same frame (React's development double mount) keeps it.
+  useEffect(() => {
+    const key = `${sessionId}\n${spaceId}`;
+    mountedFrames.set(key, (mountedFrames.get(key) ?? 0) + 1);
+    return () => {
+      mountedFrames.set(key, (mountedFrames.get(key) ?? 1) - 1);
+      window.setTimeout(() => {
+        if ((mountedFrames.get(key) ?? 0) > 0) return;
+        mountedFrames.delete(key);
+        const dock = useSpaceComposerDock.getState();
+        if (dock.sessionId === sessionId && dock.spaceId === spaceId) closeSpaceComposerDock();
+      }, 0);
+    };
+  }, [sessionId, spaceId]);
+  if (!ours || !open || !fullScreen) return null;
+  return <PopoverFrame sessionId={sessionId} areaRef={areaRef} />;
+}
+
+/** The session composer's own controls, in the phone sheet's header. */
+function SheetControls({ sessionId }: { sessionId: string }) {
+  const host = useSessionControlSlotRef(sessionId, "host");
+  const permission = useSessionControlSlotRef(sessionId, "permission");
+  const harness = useSessionControlSlotRef(sessionId, "harness");
+  return (
+    <div
+      data-testid="space-composer-sheet-controls"
+      className="flex min-w-0 flex-wrap items-center gap-1 px-3 pt-2 empty:hidden"
+    >
+      <div ref={host} className="empty:hidden" />
+      <div ref={permission} className="empty:hidden" />
+      <div ref={harness} className="empty:hidden" />
+    </div>
+  );
+}
+
+function PopoverFrame({
+  sessionId,
+  areaRef,
+}: {
+  sessionId: string;
+  areaRef: RefObject<HTMLElement | null>;
+}) {
+  const anchor = useSpaceComposerDock((state) => state.anchor);
+  const isMobile = useIsMobileViewport();
+  // On iOS the docked keyboard covers the bottom of the layout; the sheet sits above it.
+  const keyboardInset = useIOSNativeKeyboardInset(isMobile);
+  const parked = useConversationEntryState(sessionId).failedUploads.length > 0;
+  const frameRef = useRef<HTMLDivElement>(null);
+  const [area, setArea] = useState({ width: 0, height: 0 });
+  const [size, setSize] = useState({ width: WIDTH, height: 0 });
+  // Caps for the composer's scrolling regions, so a tall draft keeps Send in view.
+  const [budget, setBudget] = useState<(SpaceComposerScrollBudget & { editor: number }) | null>(
+    null,
+  );
+
+  // The composer renders into the body through a portal from the session page.
+  const bodyRef = useCallback((element: HTMLDivElement | null) => {
+    setSpaceComposerDockElement(element);
+  }, []);
+
+  useLayoutEffect(() => {
+    const areaElement = areaRef.current;
+    const frame = frameRef.current;
+    if (!areaElement || !frame) return undefined;
+    const measure = () => {
+      setArea({ width: areaElement.clientWidth, height: areaElement.clientHeight });
+      setSize({ width: frame.offsetWidth, height: frame.offsetHeight });
+      const input = frame.querySelector<HTMLElement>("[data-composer-input-area]");
+      const attachments = frame.querySelector<HTMLElement>("[data-composer-attachments]");
+      const editor = input?.querySelector<HTMLElement>("textarea, .cm-scroller") ?? null;
+      // The input region's padding and quote cards, around the editor.
+      const chrome = input && editor ? input.scrollHeight - editor.offsetHeight : 0;
+      const region = (element: HTMLElement | null) => ({
+        shown: element?.offsetHeight ?? 0,
+        content: element?.scrollHeight ?? 0,
+      });
+      // The input's content counts the editor's whole text, not its capped height, so applying
+      // the caps changes nothing the next time they're measured.
+      const inputRegion = editor
+        ? { shown: input?.offsetHeight ?? 0, content: chrome + editor.scrollHeight }
+        : region(input);
+      const caps = spaceComposerScrollBudget(
+        areaElement.clientHeight - 2 * SPACE_COMPOSER_MARGIN,
+        frame.offsetHeight,
+        inputRegion,
+        region(attachments),
+      );
+      const next = { ...caps, editor: spaceComposerEditorCap(caps.input, chrome) };
+      setBudget((current) =>
+        current?.input === next.input &&
+        current.attachments === next.attachments &&
+        current.editor === next.editor
+          ? current
+          : next,
+      );
+    };
+    measure();
+    // A capped region's content can grow without the popover changing size: typing, or rows
+    // added or removed. Those measure again too.
+    frame.addEventListener("input", measure);
+    const mutations =
+      typeof MutationObserver === "undefined" ? null : new MutationObserver(measure);
+    mutations?.observe(frame, { childList: true, subtree: true });
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(areaElement);
+    observer?.observe(frame);
+    return () => {
+      frame.removeEventListener("input", measure);
+      mutations?.disconnect();
+      observer?.disconnect();
+    };
+  }, [areaRef]);
+
+  useEffect(() => {
+    const closeOutside = (event: PointerEvent) => {
+      const clicked = event.target;
+      if (clicked instanceof Node && frameRef.current?.contains(clicked)) return;
+      if (clicked instanceof Element && clicked.closest(COMPOSER_LAYERS)) return;
+      closeSpaceComposerDock();
+    };
+    const closeOnFrameFocus = () => {
+      // The window blurs when focus moves into the space's frame.
+      window.setTimeout(() => {
+        if (document.activeElement?.tagName === "IFRAME") closeSpaceComposerDock();
+      }, 0);
+    };
+    document.addEventListener("pointerdown", closeOutside, true);
+    window.addEventListener("blur", closeOnFrameFocus);
+    return () => {
+      document.removeEventListener("pointerdown", closeOutside, true);
+      window.removeEventListener("blur", closeOnFrameFocus);
+    };
+  }, []);
+
+  const position = spaceComposerPosition(area, anchor, size);
+  return (
+    <div
+      ref={frameRef}
+      role="dialog"
+      aria-label="Reply"
+      data-testid="space-composer-popover"
+      data-composer-budget={!isMobile && budget ? "" : undefined}
+      onKeyDown={(event) => {
+        // The composer closes it on Escape itself; this covers the popover's own buttons.
+        if (event.key !== "Escape" || event.defaultPrevented) return;
+        event.preventDefault();
+        closeSpaceComposerDock();
+      }}
+      style={
+        isMobile
+          ? keyboardInset > 0
+            ? { bottom: keyboardInset }
+            : undefined
+          : ({
+              left: position.left,
+              top: position.top,
+              width: Math.min(WIDTH, area.width - 16),
+              ...(budget && {
+                "--composer-input-max-height": `${budget.input}px`,
+                "--composer-attachments-max-height": `${budget.attachments}px`,
+                "--composer-editor-max-height": `${budget.editor}px`,
+              }),
+            } as CSSProperties)
+      }
+      className={cn(
+        "z-30 flex flex-col rounded-xl border border-border bg-background shadow-lg",
+        isMobile
+          ? "fixed inset-x-0 bottom-0 rounded-b-none border-x-0 border-b-0 pb-[var(--omnigent-safe-bottom)]"
+          : // No overflow clipping: the composer's slash and "@" menus open above it.
+            "absolute",
+      )}
+    >
+      {/* A phone has no Open session menu over the space: the composer's host, permission and
+      harness controls show in the sheet instead. */}
+      {isMobile && <SheetControls sessionId={sessionId} />}
+      <div className="flex items-center gap-2 px-3 pt-2 text-sm text-muted-foreground">
+        <span className="min-w-0 flex-1 truncate">
+          {parked ? (
+            <span role="alert" className="text-destructive">
+              Couldn’t send a message ·{" "}
+              <Button
+                type="button"
+                variant="link"
+                size="xs"
+                className="h-auto p-0 text-destructive"
+                componentId="spaces.composer_popover.retry_after_exit"
+                onClick={() => exitSpaceRailFullScreen(sessionId)}
+              >
+                Leave full screen to retry
+              </Button>
+            </span>
+          ) : null}
+        </span>
+        <Button
+          type="button"
+          variant="ghost"
+          size="icon-xs"
+          aria-label="Exit full screen, keeping the draft"
+          title="Exit full screen, keeping the draft"
+          componentId="spaces.composer_popover.exit_full_screen"
+          onClick={() => exitSpaceRailFullScreen(sessionId)}
+        >
+          <Minimize2Icon className="size-3.5" />
+        </Button>
+      </div>
+      <div ref={bodyRef} data-testid="space-composer-popover-body" />
+    </div>
+  );
+}
+
+/**
+ * On the Open session button of a space filling the screen, while the session's composer popover
+ * is closed: "Couldn't send" when the session holds a parked upload failure, else the session's
+ * draft. Clicking it opens the composer again where it last was, with the failure's notice.
+ */
+export function SpaceDraftBadge({ sessionId }: { sessionId: string }) {
+  const spaceId = useSpaceRailRequest((state) => state.fullScreenSpaceId);
+  const open = useSpaceComposerDock(
+    (state) => state.open && state.sessionId === sessionId && state.spaceId === spaceId,
+  );
+  const { quotes, any } = useSessionDraftSummary(sessionId);
+  const parked = useConversationEntryState(sessionId).failedUploads.length > 0;
+  if (spaceId === null || open || !(parked || any)) return null;
+  return (
+    <Button
+      type="button"
+      variant="outline"
+      size="xs"
+      componentId={
+        parked ? "spaces.composer_popover.reopen_failed" : "spaces.composer_popover.reopen"
+      }
+      className={cn(
+        "pointer-events-auto rounded-full bg-background",
+        parked && "border-destructive text-destructive",
+      )}
+      onClick={() => reopenSpaceComposerDock(sessionId, spaceId)}
+    >
+      {parked ? "Couldn’t send" : spaceDraftLabel(quotes)}
+    </Button>
+  );
+}

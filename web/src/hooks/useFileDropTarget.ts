@@ -9,6 +9,11 @@ function carriesFiles(transfer: DataTransfer | null | undefined): boolean {
   return Array.from(transfer.types ?? []).includes("Files");
 }
 
+export interface FileDropTargetOptions {
+  /** Keep file drags from reaching drop targets around this one, such as a terminal inside the chat. */
+  exclusive?: boolean;
+}
+
 /**
  * Bind file drag-and-drop on ``target`` and report whether such a drag is in
  * flight over it. Non-file drags (text, links) are left to the browser. A null
@@ -17,6 +22,7 @@ function carriesFiles(transfer: DataTransfer | null | undefined): boolean {
 export function useFileDropTarget(
   target: HTMLElement | null,
   onFiles: (files: File[], event: DragEvent) => void,
+  { exclusive = false }: FileDropTargetOptions = {},
 ): boolean {
   const [isDragActive, setIsDragActive] = useState(false);
   // A rebind between dragenter and drop would lose the depth count.
@@ -27,21 +33,27 @@ export function useFileDropTarget(
     if (!target) return;
     // Enter/leave fire in pairs as the pointer crosses child elements.
     let depth = 0;
+    const claim = (e: DragEvent): void => {
+      if (exclusive) e.stopPropagation();
+    };
 
     const enter = (e: DragEvent): void => {
       if (!carriesFiles(e.dataTransfer)) return;
+      claim(e);
       depth += 1;
       setIsDragActive(true);
     };
 
     const leave = (e: DragEvent): void => {
       if (!carriesFiles(e.dataTransfer)) return;
+      claim(e);
       depth = Math.max(0, depth - 1);
       if (depth === 0) setIsDragActive(false);
     };
 
     const over = (e: DragEvent): void => {
       if (!carriesFiles(e.dataTransfer)) return;
+      claim(e);
       // Without this no drop event fires, and the browser opens the file.
       e.preventDefault();
       // A drag entering from another window can arrive without a dragenter.
@@ -50,6 +62,7 @@ export function useFileDropTarget(
 
     const drop = (e: DragEvent): void => {
       if (!carriesFiles(e.dataTransfer)) return;
+      claim(e);
       e.preventDefault();
       depth = 0;
       setIsDragActive(false);
@@ -76,7 +89,7 @@ export function useFileDropTarget(
       target.removeEventListener("dragend", end);
       setIsDragActive(false);
     };
-  }, [target]);
+  }, [target, exclusive]);
 
   return isDragActive;
 }

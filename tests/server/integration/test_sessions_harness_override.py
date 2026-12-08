@@ -15,6 +15,7 @@ from typing import Any
 import httpx
 import pytest
 
+from omnigent.stores.conversation_store import SIDE_CHAT_LABEL_KEY
 from tests.server.helpers import create_test_agent
 
 pytestmark = pytest.mark.asyncio
@@ -203,6 +204,7 @@ async def test_create_without_harness_override_reports_spec_default(
         raise httpx.ConnectError("Artifact service unavailable")
 
     monkeypatch.setattr(AgentCache, "load", unavailable_bundle)
+    monkeypatch.setattr(AgentCache, "load_spec", unavailable_bundle)
     response = await client.get("/v1/sessions")
     assert response.status_code == 200
     listed_by_id = {item["id"]: item for item in response.json()["data"]}
@@ -472,6 +474,9 @@ async def test_patch_bind_side_chat_init_suppresses_recovery_turn(
     assert init_posts[-1].get("session_init", {}).get("suppress_recovery_turn") is True, (
         f"The side-chat bind init must suppress the recovery turn; got {init_posts[-1]!r}."
     )
+    # The Claude launch reads this label to mark the copied history as reference only.
+    labels = init_posts[-1]["session_init"]["snapshot"]["labels"]
+    assert labels.get(SIDE_CHAT_LABEL_KEY) == "1", init_posts[-1]
 
 
 async def test_runner_body_omits_harness_override_when_unset(

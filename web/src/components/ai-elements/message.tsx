@@ -4,11 +4,13 @@ import { Button } from "@/components/ui/button";
 import { ButtonGroup, ButtonGroupText } from "@/components/ui/button-group";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { copyText } from "@/lib/clipboard";
+import { toggleCodeBlockWordWrap, useCodeBlockWordWrap } from "@/lib/codeWrapPreferences";
 import { getEmbedRoot } from "@/lib/host";
 import { useResolvedThemeMode } from "@/components/theme/useResolvedThemeMode";
 import { cn } from "@/lib/utils";
 import { ShellCommandContext } from "@/shell/ShellCommandContext";
 import type { Comment } from "@/hooks/useComments";
+import { useMarkFullscreenOverlayOpen } from "@/hooks/useMarkFullscreenOverlayOpen";
 import { LOCAL_REVIEW_COMMENT_LANGUAGE, parseLocalReviewComment } from "@/lib/localReviewComments";
 import type { UIMessage } from "ai";
 import { ChevronLeftIcon, ChevronRightIcon, PlayIcon, XIcon } from "lucide-react";
@@ -38,8 +40,18 @@ import {
   type BlockProps,
   type ControlsConfig,
   type StreamdownProps,
+  defaultRemarkPlugins,
 } from "streamdown";
 
+import { VegaLiteChart } from "@/components/charts/VegaLiteChart";
+import { isVegaLiteLanguage } from "@/components/charts/vegaLiteSpec";
+import {
+  rehypeMarkUnclosedFences,
+  remarkFindUnclosedFences,
+  UNCLOSED_FENCE_PROP,
+} from "@/components/charts/unclosedFences";
+import { isFeatureEnabled } from "@/lib/capabilities";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { MarkdownErrorBoundary } from "./MarkdownErrorBoundary";
 import { mermaidOptionsForTheme } from "./MermaidError";
 import { FullscreenIcon, isMermaidPre, MermaidBlock, MERMAID_NO_FULLSCREEN } from "./MermaidBlock";
@@ -117,7 +129,8 @@ export const MessageAction = ({
       type="button"
       variant={variant}
       className={cn(
-        "mobile-touch-target mobile-app:[&_svg]:size-5!",
+        // Full-height touch targets, narrowed so a row of actions sits closer together.
+        "mobile-touch-target mobile-app:min-w-8! mobile-app:[&_svg]:size-4!",
         "text-muted-foreground hover:text-foreground",
         className,
       )}
@@ -336,10 +349,19 @@ export type MessageResponseProps = Omit<StreamdownProps, "rehypePlugins" | "merm
   allowWorkspaceImages?: boolean;
   /** Allow shell drafts in assistant chat when a shell action is available. */
   allowShellCommands?: boolean;
+  /** Draw `vega-lite` fences as charts when the `vega_lite_charts` feature is on. */
+  allowCharts?: boolean;
   /** The text is still growing, so its last code fence may be open. */
   isStreaming?: boolean;
   /** Render sent review snapshots as cards; nested comment bodies remain ordinary Markdown. */
   renderLocalReviewComment?: (comment: Comment) => ReactNode;
+  /**
+   * Rehype plugins that run once sanitizing and hardening are done, for markup the caller's own
+   * components draw, such as GitHub's alerts in a pull request comment. Their output isn't
+   * sanitized or hardened again, so a plugin must vet any URL or attribute it takes from the
+   * Markdown. Pass a stable array.
+   */
+  rehypePluginsAfterSanitizing?: NonNullable<StreamdownProps["rehypePlugins"]>;
 };
 
 const LocalReviewCommentRendererContext =
@@ -364,6 +386,7 @@ export function hasOpenCodeFence(text: string): boolean {
 }
 
 const StreamingTextContext = createContext(false);
+const ChartFenceContext = createContext(false);
 
 // Streamdown marks a block's open fence only while `isAnimating`, which also
 // disables its copy and download buttons, so mark it here for streaming text.
@@ -467,6 +490,7 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
   const showFullscreen = tableControlEnabled(controls, "fullscreen");
   const showControls = showCopy || showDownload || showFullscreen;
   const closeFullscreen = useCallback(() => setFullscreen(false), []);
+  useMarkFullscreenOverlayOpen(fullscreen);
 
   useEffect(() => {
     if (!fullscreen) return;
@@ -483,6 +507,7 @@ function ChatTable({ children, className, node: _node, ...props }: ChatTableProp
           aria-label="View fullscreen"
           aria-modal="true"
           className="fixed inset-0 z-50 flex flex-col bg-background"
+          data-fullscreen-overlay=""
           data-streamdown="table-fullscreen"
           onClick={closeFullscreen}
           role="dialog"
@@ -641,7 +666,10 @@ function ChatCodeBlockWrapToggle({ wrap, onToggle }: { wrap: boolean; onToggle: 
   );
 }
 
-export function ChatCodeBlockPre({ children }: ComponentProps<"pre">) {
+export function ChatCodeBlockPre({
+  children,
+  [UNCLOSED_FENCE_PROP]: unclosedFence,
+}: ComponentProps<"pre"> & { [UNCLOSED_FENCE_PROP]?: unknown }) {
   const code = extractCodeText(children);
   const renderLocalReviewComment = useContext(LocalReviewCommentRendererContext);
   const getCode = useCallback(() => code, [code]);
@@ -655,11 +683,12 @@ export function ChatCodeBlockPre({ children }: ComponentProps<"pre">) {
     ""
   ).toLowerCase();
   const showShellAction = shellCommands && /^(bash|sh|zsh|fish|shell)$/.test(language);
+  const chartFences = useContext(ChartFenceContext);
+  const isChart = chartFences && isVegaLiteLanguage(language);
   // Soft-wrap long lines by default so users don't have to scroll horizontally
   // to read code blocks. The toggle restores Streamdown's native
-  // horizontal-scroll view for when column alignment matters.
-  const [wrap, setWrap] = useState(true);
-  const toggleWrap = useCallback(() => setWrap((w) => !w), []);
+  // horizontal-scroll view for every block, and the choice persists.
+  const wrap = useCodeBlockWordWrap();
   const isMermaid = isMermaidPre(children);
   const fenceOpen = useIsCodeFenceIncomplete();
   // A diagram drawn from a fence that is still streaming redraws on every update,
@@ -690,7 +719,7 @@ export function ChatCodeBlockPre({ children }: ComponentProps<"pre">) {
       {/* Match Streamdown's action-pill height and reserve its rightmost slot
           for download. All controls stay anchored to the header. */}
       <div className="absolute top-2 right-12 z-10 -mr-1.5 flex items-center gap-0.5 border-y border-transparent py-1">
-        <ChatCodeBlockWrapToggle onToggle={toggleWrap} wrap={wrap} />
+        <ChatCodeBlockWrapToggle onToggle={toggleCodeBlockWordWrap} wrap={wrap} />
         {showShellAction && (
           <Button
             aria-label="Open in a new shell"
@@ -717,6 +746,11 @@ export function ChatCodeBlockPre({ children }: ComponentProps<"pre">) {
   ) {
     const comment = parseLocalReviewComment(code);
     if (comment) return renderLocalReviewComment(comment);
+  }
+
+  // A chart draws only after its closing fence, so a reply that stops mid-spec stays code.
+  if (isChart && !fenceOpen && !unclosedFence) {
+    return <VegaLiteChart spec={code} source={codeBlock(block)} />;
   }
 
   if (!isMermaid) return codeBlock(block);
@@ -762,11 +796,15 @@ export const MessageResponse = memo(
     allowGitHubAttachmentImages = false,
     allowWorkspaceImages = false,
     allowShellCommands = false,
+    allowCharts = false,
     isStreaming = false,
     renderLocalReviewComment,
+    rehypePluginsAfterSanitizing,
     ...props
   }: MessageResponseProps) => {
     const themeMode = useResolvedThemeMode();
+    const serverInfo = useServerInfo();
+    const renderCharts = allowCharts && isFeatureEnabled(serverInfo, "vega_lite_charts");
     const shellCommands = useContext(ShellCommandContext);
     const shellAction = useMemo(
       () =>
@@ -785,38 +823,63 @@ export const MessageResponse = memo(
 
     const messageControls = useMemo(() => getChatCodeControls(controls), [controls]);
     const mermaidOptions = useMemo(() => mermaidOptionsForTheme(themeMode), [themeMode]);
-    let rehypePlugins = SECURE_STREAMDOWN_REHYPE_PLUGINS;
-    if (allowWorkspaceImages) rehypePlugins = WORKSPACE_IMAGE_STREAMDOWN_REHYPE_PLUGINS;
-    else if (markFileLinks) rehypePlugins = FILE_LINK_STREAMDOWN_REHYPE_PLUGINS;
-    else if (allowGitHubAttachmentImages)
-      rehypePlugins = GITHUB_ATTACHMENT_STREAMDOWN_REHYPE_PLUGINS;
+    const rehypePlugins = useMemo(() => {
+      let secured = SECURE_STREAMDOWN_REHYPE_PLUGINS;
+      if (allowWorkspaceImages) secured = WORKSPACE_IMAGE_STREAMDOWN_REHYPE_PLUGINS;
+      else if (markFileLinks) secured = FILE_LINK_STREAMDOWN_REHYPE_PLUGINS;
+      else if (allowGitHubAttachmentImages) secured = GITHUB_ATTACHMENT_STREAMDOWN_REHYPE_PLUGINS;
+      const plugins = rehypePluginsAfterSanitizing?.length
+        ? [...secured, ...rehypePluginsAfterSanitizing]
+        : secured;
+      return renderCharts ? [...plugins, rehypeMarkUnclosedFences] : plugins;
+    }, [
+      renderCharts,
+      allowWorkspaceImages,
+      markFileLinks,
+      allowGitHubAttachmentImages,
+      rehypePluginsAfterSanitizing,
+    ]);
+    const requestedRemarkPlugins = props.remarkPlugins;
+    const remarkPlugins = useMemo(
+      () =>
+        renderCharts
+          ? [
+              ...(requestedRemarkPlugins ?? Object.values(defaultRemarkPlugins)),
+              remarkFindUnclosedFences,
+            ]
+          : requestedRemarkPlugins,
+      [renderCharts, requestedRemarkPlugins],
+    );
 
     return (
       <MarkdownErrorBoundary source={props.children}>
         <ShellCommandContext.Provider value={shellAction}>
           <LocalReviewCommentRendererContext.Provider value={renderLocalReviewComment}>
             <StreamingTextContext.Provider value={isStreaming}>
-              {/* Streamdown is memoized and its comparator ignores the mermaid prop,
+              <ChartFenceContext.Provider value={renderCharts}>
+                {/* Streamdown is memoized and its comparator ignores the mermaid prop,
               so remount on theme change to recolor already-rendered diagrams. */}
-              <Streamdown
-                key={themeMode}
-                // wrap-anywhere is inherited, giving every prose descendant (including inline code) a break opportunity.
-                className={cn(
-                  "message-markdown size-full wrap-anywhere [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
-                  className,
-                )}
-                plugins={STREAMDOWN_PLUGINS}
-                // Let links open on a plain click (and cmd/ctrl-click in a new tab)
-                // instead of Streamdown's default "Open external link?" modal.
-                linkSafety={CHAT_LINK_SAFETY}
-                {...props}
-                BlockComponent={StreamingTextBlock}
-                components={messageComponents}
-                controls={messageControls}
-                mermaid={mermaidOptions}
-                // Block remote image fetches that can exfiltrate data through URLs.
-                rehypePlugins={rehypePlugins}
-              />
+                <Streamdown
+                  key={themeMode}
+                  // wrap-anywhere is inherited, giving every prose descendant (including inline code) a break opportunity.
+                  className={cn(
+                    "message-markdown size-full wrap-anywhere [&>*:first-child]:mt-0 [&>*:last-child]:mb-0",
+                    className,
+                  )}
+                  plugins={STREAMDOWN_PLUGINS}
+                  // Let links open on a plain click (and cmd/ctrl-click in a new tab)
+                  // instead of Streamdown's default "Open external link?" modal.
+                  linkSafety={CHAT_LINK_SAFETY}
+                  {...props}
+                  BlockComponent={StreamingTextBlock}
+                  components={messageComponents}
+                  controls={messageControls}
+                  mermaid={mermaidOptions}
+                  remarkPlugins={remarkPlugins}
+                  // Block remote image fetches that can exfiltrate data through URLs.
+                  rehypePlugins={rehypePlugins}
+                />
+              </ChartFenceContext.Provider>
             </StreamingTextContext.Provider>
           </LocalReviewCommentRendererContext.Provider>
         </ShellCommandContext.Provider>
