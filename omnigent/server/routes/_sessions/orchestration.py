@@ -455,7 +455,6 @@ from omnigent.server.session_provenance import with_execution_source
 from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     ManagedStartupInputs,
-    NativeInputUnsettledError,
     StartupInputContext,
     restore_pending_inputs,
     session_inputs,
@@ -9811,31 +9810,10 @@ async def _dispatch_session_event_to_runner_impl(
         queues_message = (
             isinstance(content, list) and bool(content) and not opens_side_chat and not is_btw
         )
-        if queues_message and web_stable_id is not None:
+        if queues_message and web_stable_id is not None and native_admission is None:
             repeated_pending_id = pending_inputs.pending_id_for_stable_id(
                 session_id, web_stable_id
             )
-            if repeated_pending_id is not None and native_admission is not None:
-                repeated_attempt = pending_inputs.delivery_attributes_for(
-                    session_id, repeated_pending_id
-                ).get("delivery_attempt_id")
-                existing = await asyncio.to_thread(
-                    conversation_store.get_item, session_id, web_stable_id
-                )
-                if existing is not None and existing.status != "incomplete":
-                    # A missing row can mean the owning request has not committed yet.
-                    if isinstance(repeated_attempt, str):
-                        pending_inputs.resolve(
-                            session_id,
-                            repeated_pending_id,
-                            expected_delivery_attempt_id=repeated_attempt,
-                        )
-                    repeated_pending_id = None
-            if repeated_pending_id is not None and native_admission is not None:
-                raise OmnigentError(
-                    "This input is still awaiting delivery confirmation. Retry after it settles.",
-                    code=ErrorCode.CONFLICT,
-                )
             if repeated_pending_id is not None:
                 # A client retry of a send the runner already received (its
                 # response was lost in flight). Forwarding it again would run
@@ -10018,7 +9996,6 @@ async def _dispatch_session_event_to_runner_impl(
         admitted: ConversationItem | None = None
         admission_attempt = _NativeForwardAttempt() if native_admission is not None else None
         forward_error: BaseException | None = None
-        unsettled_admission = False
         try:
             if native_admission is not None and queues_message:
                 admission_inputs, admission_headers = native_admission
@@ -10034,16 +10011,12 @@ async def _dispatch_session_event_to_runner_impl(
                 )
                 try:
                     admitted = await asyncio.shield(admission)
-                except NativeInputUnsettledError:
-                    unsettled_admission = True
-                    raise
                 except asyncio.CancelledError:
                     from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 
                     try:
                         await await_cleanup_task(admission)
                     except (Exception, asyncio.CancelledError) as cleanup_error:  # noqa: BLE001
-                        unsettled_admission = isinstance(cleanup_error, NativeInputUnsettledError)
                         # Preserve the outer cancellation after joining a failed admission.
                         _logger.exception(
                             "Native admission failed during cancellation: %s",
@@ -10178,7 +10151,7 @@ async def _dispatch_session_event_to_runner_impl(
                         "Could not settle native admission after forward failure", exc_info=True
                     )
                 finally:
-                    if pending_id is not None and not unsettled_admission:
+                    if pending_id is not None:
                         if native_admission is None:
                             pending_inputs.resolve(session_id, pending_id)
                         elif pending_owner is not None:

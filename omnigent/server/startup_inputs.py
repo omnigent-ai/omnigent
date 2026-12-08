@@ -390,10 +390,6 @@ async def deliver_turn_result(
     return "delivering" if started else None
 
 
-class NativeInputUnsettledError(OmnigentError):
-    """An existing native admission still owns this input ID and its echo correlation."""
-
-
 class ManagedStartupInputs:
     """Recover pending conversation items on the replica connected to their host."""
 
@@ -517,17 +513,6 @@ class ManagedStartupInputs:
                 raise OmnigentError(
                     "Delivery of this message was not confirmed. Check the previous Lead and "
                     "its results before sending it again with a new input id.",
-                    code=ErrorCode.CONFLICT,
-                )
-            if (
-                submitted
-                and saved[0].deduplicated
-                and not saved[0].moved
-                and saved[0].response_id == PENDING_INPUT_RESPONSE_ID
-                and saved[0].status == "incomplete"
-            ):
-                raise NativeInputUnsettledError(
-                    "This input is still awaiting delivery confirmation. Retry after it settles.",
                     code=ErrorCode.CONFLICT,
                 )
             retry_receipt, retry_item = saved[0], item

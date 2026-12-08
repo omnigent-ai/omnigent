@@ -155,11 +155,15 @@ async def client_for(runtime_init: None, db_uri: str, tmp_path: Path) -> AsyncIt
 
     yield make
     for client in clients:
+        app = client._transport.app
+        if app.state.factory_rollover is not None:
+            await app.state.factory_rollover.stop()
         await client._transport.app.state.factory.stop_role_starts()
         await client._transport.app.state.role_session_create.aclose()
         role_sessions = client._transport.app.state.role_sessions
         if isinstance(role_sessions, HttpRoleSessions):
             await role_sessions.aclose()
+        app.state.factory.close()
         await client.aclose()
 
 
@@ -3898,6 +3902,7 @@ async def test_role_handoff_is_only_executable_after_binding(
         "native-expired-bubble",
         "native-cancelled-5xx",
         "native-retry-inflight",
+        "native-retry-restart",
         "native-retry-admission",
         "native-confirmed-retry",
         "native-duplicate-ack",
@@ -4229,10 +4234,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
                                 "accepted_delivery_attempt_id": seen[0]["delivery_attempt_id"],
                             },
                         )
-                    if (
-                        phase in {"native-forward-failed", "native-retry-inflight"}
-                        and len(seen) == 1
-                    ):
+                    if phase == "native-forward-failed" and len(seen) == 1:
                         return httpx.Response(409, json={"detail": "Runner refused input"})
                     if phase in {"native-server-error", "native-cancelled-5xx"}:
                         return httpx.Response(500, json={"detail": "Internal server error"})
@@ -4425,14 +4427,14 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     await asyncio.wait_for(arrived.wait(), timeout=10)
                     await poll_until_async(lambda: sending.done() or retrying.done(), timeout_s=10)
                     loser = sending if sending.done() else retrying
-                    assert (await loser).status_code == 409
+                    assert (await loser).status_code == 202
                     # A losing request must preserve the winner's actual echo correlation.
                     assert len(pending_inputs.snapshot_for(old.id)) == 1
                     release.set()
                     assert sorted(
                         response.status_code
                         for response in await asyncio.gather(sending, retrying)
-                    ) == [202, 409]
+                    ) == [202, 202]
                     assert len(seen) == 1
                     await persist_echo()
                     assert store.get_item(old.id, stable_id).response_id == "native-echo"
@@ -4535,26 +4537,58 @@ async def test_lead_rollover_crash_and_delivery_contract(
                     "native-expired-bubble",
                     "native-cancelled-5xx",
                     "native-retry-inflight",
+                    "native-retry-restart",
                 }:
                     from types import SimpleNamespace
 
                     from tests._helpers.polling import poll_until_async
 
                     inputs = app.state.session_inputs
-                    if phase == "native-retry-inflight":
-                        retry = await client.post(
-                            f"/v1/sessions/{old.id}/events", json=body, headers=headers
-                        )
-                        assert retry.status_code == 409, retry.text
-                        release.set()
-                        assert (await sending).status_code == 502
-                        assert len(seen) == 1
-                        # The conflict did not promise success; the client can retry this ID.
+                    if phase in {"native-retry-inflight", "native-retry-restart"}:
+                        if phase == "native-retry-restart":
+                            from omnigent.server.startup_inputs import ManagedStartupInputs
+
+                            await inputs.shutdown()
+                            pending_inputs.reset_for_tests()
+                            inputs = ManagedStartupInputs(store, app.state.host_registry)
+                            app.state.session_inputs = inputs
+                            assert pending_inputs.snapshot_for(old.id) == []
                         retry = await client.post(
                             f"/v1/sessions/{old.id}/events", json=body, headers=headers
                         )
                         assert retry.status_code == 202, retry.text
-                        assert len(seen) == 2
+                        assert retry.json()["pending_id"]
+                        assert len(seen) == 1
+                        assert store.get_item(old.id, stable_id).position == inflight.position
+                        changed = {
+                            **body,
+                            "data": {
+                                **body["data"],
+                                "content": [{"type": "input_text", "text": "Changed retry"}],
+                            },
+                        }
+                        refused = await client.post(
+                            f"/v1/sessions/{old.id}/events", json=changed, headers=headers
+                        )
+                        assert refused.status_code == 409, refused.text
+                        from starlette.datastructures import Headers
+
+                        with pytest.raises(OmnigentError):
+                            await inputs.enqueue(
+                                old.id,
+                                SessionEventInput.model_validate(body),
+                                user_id=BOB,
+                                headers=Headers(headers),
+                                first=False,
+                                submitted=True,
+                            )
+                        assert len(seen) == 1
+                        release.set()
+                        original = await sending
+                        assert original.status_code == 202, original.text
+                        assert original.json()["pending_id"] == retry.json()["pending_id"]
+                        await persist_echo()
+                        assert store.list_pending_inputs(old.id) == []
                         return
                     if phase == "native-cancelled-5xx":
                         store.set_labels(old.id, {"omnigent.startup": "cancelled"})

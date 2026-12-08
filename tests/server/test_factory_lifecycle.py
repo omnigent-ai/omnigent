@@ -501,7 +501,10 @@ class _PilotOnlyFlags(FeatureFlags):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("features", ["", "factory", "pilot", "background-closed"])
+@pytest.mark.parametrize(
+    "features",
+    ["", "factory", "factory,factory_lead_rollover_writes", "pilot", "background-closed"],
+)
 async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
     runtime_init: None, db_uri: str, tmp_path: Path, features: str
 ) -> None:
@@ -523,6 +526,7 @@ async def test_the_server_starts_and_stops_beta_retention_with_the_flag(
         assert app.state.factory in session_hooks._hooks
     assert task.cancelled()
     assert app.state.factory not in session_hooks._hooks
+    assert session_hooks._hooks == [] and session_hooks._worker is None
 
 
 @pytest.mark.asyncio
