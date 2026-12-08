@@ -9,10 +9,11 @@ import json
 import logging
 import os
 import shutil
+import subprocess
 import sys
 import threading
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, call
@@ -21,6 +22,7 @@ import pytest
 
 from omnigent.debug_logging import record_to_row
 from omnigent.entities import DEFAULT_ENVIRONMENT_ID
+from omnigent.entities.session_resources import terminal_resource_id
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec, TerminalEnvSpec
 from omnigent.inner.os_env import EditEntry, OpResult, OSEnvironment
 from omnigent.inner.terminal import TerminalInstance
@@ -46,13 +48,16 @@ from tests.runner.helpers import make_test_terminal_instance
 _CLAUDE_OSC_PEER_SCRIPT = (
     "import os,sys,tty\n"
     "tty.setraw(0)\n"
+    "def read_reply(prefix,ending):\n"
+    " reply=b''\n"
+    " while prefix not in reply or not reply.endswith(ending): reply+=os.read(0,1)\n"
+    " return reply.partition(prefix)[0]\n"
+    "pending=b''\n"
     "if sys.argv[1]=='osc':\n"
     " os.write(1,b'\\x1b]7501;?\\x1b\\\\\\x1b[c')\n"
-    " reply=b''\n"
-    " while not reply.endswith(b'\\x1b\\\\'): reply+=os.read(0,1)\n"
-    " assert reply.startswith(b'\\x1b]7501;?')\n"
-    " reply=b''\n"
-    " while not reply.endswith(b'c'): reply+=os.read(0,1)\n"
+    # Terminal replies share the input stream with keys typed during startup.
+    " pending+=read_reply(b'\\x1b]7501;?',b'\\x1b\\\\')\n"
+    " pending+=read_reply(b'\\x1b[',b'c')\n"
     " os.write(1,b'\\x1b]7501;state=working:app=claude-code\\x07')\n"
     "reports={b'b':b'state=blocked:kind=permission',b'd':b'state=done',"
     "b'i':b'state=idle',b'e':b'state=error',b'w':b'state=working',"
@@ -60,7 +65,8 @@ _CLAUDE_OSC_PEER_SCRIPT = (
     "b'o':b'state=idle:app=other',b'a':b'state=clear:app=other',"
     "b'y':b'state=clear:id=child'}\n"
     "while True:\n"
-    " key=os.read(0,1)\n"
+    " if pending: key,pending=pending[:1],pending[1:]\n"
+    " else: key=os.read(0,1)\n"
     " if key==b'q': break\n"
     " if key==b'r':\n"
     "  open(sys.argv[2],'w').write(str(tuple(os.get_terminal_size())))\n"
@@ -77,6 +83,40 @@ def _claude_osc_peer(path: Path, *, error_detail: str | None = None) -> Path:
         script = script.replace("b'e':b'state=error'", f"b'e':{report!r}")
     path.write_text(script)
     return path
+
+
+@pytest.mark.posix_only
+def test_claude_osc_peer_preserves_keys_around_negotiation_replies(tmp_path: Path) -> None:
+    import pty
+    import select
+
+    from tests._helpers.live_server import terminate_process
+
+    master, slave = pty.openpty()
+    try:
+        peer = _claude_osc_peer(tmp_path / "peer.py")
+        process = subprocess.Popen(
+            [sys.executable, str(peer), "osc"],
+            stdin=slave,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        try:
+            assert select.select([process.stdout], [], [], 5)[0], "The peer did not negotiate."
+            assert os.read(process.stdout.fileno(), 4096) == b"\x1b]7501;?\x1b\\\x1b[c"
+            os.write(master, b"b\x1b]7501;?1\x1b\\d\x1b[?1;2cq")
+            output, errors = process.communicate(timeout=5)
+            assert process.returncode == 0, errors.decode()
+            assert output == (
+                b"\x1b]7501;state=working:app=claude-code\x07"
+                b"\x1b]7501;app=claude-code:state=blocked:kind=permission\x1b\\"
+                b"\x1b]7501;app=claude-code:state=done\x1b\\"
+            )
+        finally:
+            terminate_process(process)
+    finally:
+        os.close(master)
+        os.close(slave)
 
 
 def _claude_osc_spec(
@@ -559,6 +599,34 @@ def test_list_resources_filters_by_type(tmp_path: Path) -> None:
     assert all(r.type == "terminal" for r in term_page.data)
 
 
+def test_wake_session_terminal_watchers_targets_only_status_terminals(tmp_path: Path) -> None:
+    """A turn edge wakes native agent terminals' watchers, not generic ones."""
+    tr = TerminalRegistry()
+    _seed_terminal(tr, "conv_1", "claude", "main", tmp_path)
+    _seed_terminal(tr, "conv_1", "bash", "s1", tmp_path)
+    reg = SessionResourceRegistry(terminal_registry=tr)
+    reg._terminal_roles[("conv_1", terminal_resource_id("claude", "main"))] = (
+        CLAUDE_NATIVE_TERMINAL_ROLE
+    )
+
+    woke: list[tuple[str, bool]] = []
+    for entry in tr.list_for_conversation("conv_1"):
+        entry.instance.wake_idle_watcher = (  # type: ignore[method-assign]
+            lambda name=entry.terminal_name, *, expect_output=False: woke.append(
+                (name, expect_output)
+            )
+        )
+
+    reg.wake_session_terminal_watchers("conv_1")
+
+    assert woke == [("claude", True)]
+
+
+def test_wake_session_terminal_watchers_without_registry_is_noop() -> None:
+    """With no terminal registry the wake hook is a safe no-op."""
+    SessionResourceRegistry().wake_session_terminal_watchers("conv_x")
+
+
 @pytest.mark.asyncio
 async def test_terminal_resource_role_is_private_and_cleared_on_close(
     tmp_path: Path,
@@ -581,6 +649,7 @@ async def test_terminal_resource_role_is_private_and_cleared_on_close(
     registry = SessionResourceRegistry(terminal_registry=terminal_registry)
     instance = make_test_terminal_instance("codex", "main", tmp_path)
     registry.set_client_surface("conv_codex", "desktop")
+    registry.set_execution_source("conv_codex", "automation")
 
     async def _fake_launch(
         conversation_id: str,
@@ -600,7 +669,11 @@ async def test_terminal_resource_role_is_private_and_cleared_on_close(
         :returns: The fake terminal instance.
         """
         del kwargs
-        assert spec.env == {"OMNIGENT_CLIENT_SURFACE": "desktop", "KEEP_ME": "present"}
+        assert spec.env == {
+            "OMNIGENT_CLIENT_SURFACE": "desktop",
+            "OMNIGENT_EXECUTION_SOURCE": "automation",
+            "KEEP_ME": "present",
+        }
         terminal_registry._by_conversation.setdefault(conversation_id, {})[
             (terminal_name, session_key)
         ] = instance
@@ -655,7 +728,10 @@ async def test_terminal_resource_role_is_private_and_cleared_on_close(
     assert record.attributes["terminal_id"] == view.id
     assert record.attributes["terminal_instance_id"] == instance.diagnostic_id
     await registry.cleanup_session("conv_codex")
-    assert registry.client_surface_env("conv_codex") == {"OMNIGENT_CLIENT_SURFACE": "unknown"}
+    assert registry.client_surface_env("conv_codex") == {
+        "OMNIGENT_CLIENT_SURFACE": "unknown",
+        "OMNIGENT_EXECUTION_SOURCE": "unknown",
+    }
 
 
 @pytest.mark.asyncio
@@ -770,9 +846,11 @@ async def test_auxiliary_terminal_exit_publishes_resource_exit_only(
         on_tick: object | None = None,
         idle_threshold_s: float | None = None,
         poll_interval_s: float | None = None,
+        idle_poll_backoff_allowed: object | None = None,
         replace: bool = False,
     ) -> None:
-        del on_idle, on_activity, on_tick, idle_threshold_s, poll_interval_s
+        del on_idle, on_activity, on_tick, idle_threshold_s
+        del poll_interval_s, idle_poll_backoff_allowed
         callbacks["on_exit"] = on_exit
         callbacks["replace"] = replace
 
@@ -843,9 +921,11 @@ async def test_auxiliary_codex_exit_persists_redacted_final_screen(
         on_tick: object | None = None,
         idle_threshold_s: float | None = None,
         poll_interval_s: float | None = None,
+        idle_poll_backoff_allowed: object | None = None,
         replace: bool = False,
     ) -> None:
-        del on_idle, on_activity, on_tick, idle_threshold_s, poll_interval_s, replace
+        del on_idle, on_activity, on_tick, idle_threshold_s
+        del poll_interval_s, idle_poll_backoff_allowed, replace
         callbacks["on_exit"] = on_exit
 
     instance.start_idle_watcher_thread = _capture_watcher  # type: ignore[method-assign]
@@ -896,9 +976,10 @@ async def _observe_native_agent_terminal_and_capture(
         on_tick: object | None = None,
         idle_threshold_s: float | None = None,
         poll_interval_s: float | None = None,
+        idle_poll_backoff_allowed: object | None = None,
         replace: bool = False,
     ) -> None:
-        del idle_threshold_s, poll_interval_s, replace
+        del idle_threshold_s, poll_interval_s, idle_poll_backoff_allowed, replace
         callbacks["on_idle"] = on_idle
         callbacks["on_activity"] = on_activity
         callbacks["on_exit"] = on_exit
@@ -937,6 +1018,7 @@ class _FakeStatusPoller:
         self._on_failure = on_failure
         self.on_background = on_background
         self.active = False
+        self.reports_idle = False
         self.blocked_on: str | None = None
         self.ticks = 0
         self.retired = False
@@ -1019,6 +1101,7 @@ async def _observe_native_with_fake_poller(
         on_tick: object | None = None,
         idle_threshold_s: float | None = None,
         poll_interval_s: float | None = None,
+        idle_poll_backoff_allowed: object | None = None,
         replace: bool = False,
     ) -> None:
         del idle_threshold_s, poll_interval_s, replace
@@ -1026,6 +1109,7 @@ async def _observe_native_with_fake_poller(
         callbacks["on_activity"] = on_activity
         callbacks["on_exit"] = on_exit
         callbacks["on_tick"] = on_tick
+        callbacks["idle_poll_backoff_allowed"] = idle_poll_backoff_allowed
 
     instance.start_idle_watcher_thread = _capture_watcher  # type: ignore[attr-defined]
     await registry.observe_required_terminal(
@@ -1194,6 +1278,69 @@ async def test_claude_native_wires_status_poller_tick(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
+async def test_claude_native_backoff_predicate_tracks_file_idle(tmp_path: Path) -> None:
+    """Native idle-poll backoff is gated on the status file's idle reading.
+
+    While the file owns the session's status the predicate holds the base
+    cadence until Claude itself reads idle, so a quiet-but-working pane never
+    delays the file-driven turn edge. Without the file, pane quiescence alone
+    governs backoff.
+    """
+    callbacks, _statuses, pollers, _registry = await _observe_native_with_fake_poller(
+        tmp_path, "conv_backoff"
+    )
+    allowed = callbacks["idle_poll_backoff_allowed"]
+    assert callable(allowed)
+    poller = pollers[0]
+
+    # File unresolved: pane quiescence governs, so backoff is allowed.
+    poller.active = False
+    poller.reports_idle = False
+    assert allowed()
+
+    # File owns status while Claude runs (or is unknown): hold the base cadence.
+    poller.active = True
+    poller.reports_idle = False
+    assert not allowed()
+
+    # File owns status and Claude reads idle: allow backoff.
+    poller.reports_idle = True
+    assert allowed()
+
+
+@pytest.mark.asyncio
+async def test_non_claude_native_terminal_has_no_idle_poll_backoff_gate(
+    tmp_path: Path,
+) -> None:
+    """Only claude-native wires the status-file backoff gate.
+
+    Other native roles have no status file to arbitrate their turn edge, so
+    the watcher receives no backoff predicate and pane quiescence alone
+    governs their polling.
+    """
+    terminal_registry = TerminalRegistry()
+    registry = SessionResourceRegistry(terminal_registry=terminal_registry)
+    registry.set_session_status_publisher(lambda *_args: None)
+    registry.set_terminal_exit_publisher(lambda *_args: None)
+    instance = make_test_terminal_instance("codex", "main", tmp_path)
+    terminal_registry._by_conversation.setdefault("conv_codex_gate", {})[("codex", "main")] = (
+        instance
+    )
+    captured: dict[str, object] = {"backoff": "unset"}
+
+    def _capture_watcher(
+        *_args: object, idle_poll_backoff_allowed: object | None = None, **_kwargs: object
+    ) -> None:
+        captured["backoff"] = idle_poll_backoff_allowed
+
+    instance.start_idle_watcher_thread = _capture_watcher  # type: ignore[method-assign]
+    await registry.observe_required_terminal(
+        "conv_codex_gate", "codex", "main", instance, resource_role=CODEX_NATIVE_TERMINAL_ROLE
+    )
+    assert captured["backoff"] is None
+
+
+@pytest.mark.asyncio
 async def test_pane_publishes_no_status_while_the_file_owns_it(tmp_path: Path) -> None:
     """An active file poller is the only status source; the pane publishes none.
 
@@ -1303,9 +1450,13 @@ async def test_hook_status_resyncs_watcher_dedup(tmp_path: Path) -> None:
 @pytest.mark.parametrize("intervening_event", ["none", "failed-hook", "idle-hook", "new-turn"])
 @pytest.mark.parametrize("with_detail", [False, True])
 async def test_queued_fallback_failure_preserves_newer_turn_state(
-    tmp_path: Path, intervening_event: str, with_detail: bool
+    tmp_path: Path,
+    intervening_event: str,
+    with_detail: bool,
+    caplog: pytest.LogCaptureFixture,
 ) -> None:
     """A pending watcher failure must not replace a hook or end a newer turn."""
+    caplog.set_level(logging.INFO, logger="omnigent.runner.resource_registry")
     session_id = "conv_queued_failure"
     failures: list[tuple[str, str]] = []
     _, statuses, pollers, registry = await _observe_native_with_fake_poller(
@@ -1314,10 +1465,12 @@ async def test_queued_fallback_failure_preserves_newer_turn_state(
     poller = pollers[0]
     poller.emit("running")
     await asyncio.sleep(0)
+    poller._last = SimpleNamespace(state="error")
     if with_detail:
         poller.emit_failure("API Error: 499")
     else:
         poller.emit("failed")
+    poller._last = SimpleNamespace(state="blocked")
     if intervening_event != "none":
         registry.note_external_session_status(
             session_id, "idle" if intervening_event == "idle-hook" else "failed"
@@ -1332,6 +1485,16 @@ async def test_queued_fallback_failure_preserves_newer_turn_state(
         [(session_id, "API Error: 499")] if intervening_event == "none" and with_detail else []
     )
     assert registry.session_turn_is_active(session_id) == (intervening_event == "new-turn")
+
+    rows = [
+        r.getMessage()
+        for r in caplog.records
+        if str(r.msg).startswith("Claude native status published:")
+        and "status=failed" in r.getMessage()
+    ]
+    assert len(rows) == (1 if intervening_event == "none" else 0)
+    if rows:
+        assert "source=osc replay=False raw=error" in rows[0]
 
 
 @pytest.mark.asyncio
@@ -2799,9 +2962,11 @@ async def test_required_terminal_exit_without_observed_status_is_failure(tmp_pat
         on_tick: object | None = None,
         idle_threshold_s: float | None = None,
         poll_interval_s: float | None = None,
+        idle_poll_backoff_allowed: object | None = None,
         replace: bool = False,
     ) -> None:
-        del on_idle, on_activity, on_tick, idle_threshold_s, poll_interval_s, replace
+        del on_idle, on_activity, on_tick, idle_threshold_s
+        del poll_interval_s, idle_poll_backoff_allowed, replace
         callbacks["on_exit"] = on_exit
 
     instance.start_idle_watcher_thread = _capture_watcher  # type: ignore[method-assign]
@@ -3087,19 +3252,42 @@ async def test_cleanup_session_closes_primary_env(
 
 
 @pytest.mark.asyncio
-async def test_cleanup_session_primary_close_is_off_loop_and_cancellation_safe() -> None:
-    """Primary environment cleanup finishes after repeated cancellation."""
+@pytest.mark.parametrize("cancel_stage", ["primary_close", "terminal_cleanup"])
+async def test_cleanup_session_primary_close_is_off_loop_and_cancellation_safe(
+    monkeypatch: pytest.MonkeyPatch,
+    cancel_stage: str,
+) -> None:
+    """Every detached environment closes off-loop before repeated cancellation escapes."""
+    import omnigent.inner.os_env as os_env_module
+
     reg = SessionResourceRegistry()
     started = threading.Event()
     release = threading.Event()
     finished = threading.Event()
     heartbeat_ran_while_blocked = asyncio.Event()
+    loop_thread = threading.get_ident()
+    closed_on: list[int] = []
+    if cancel_stage == "terminal_cleanup":
+        terminals = TerminalRegistry()
 
-    class _BlockingEnvironment(_FakeOSEnvironment):
+        async def blocked_terminal_cleanup(session_id: str) -> None:
+            del session_id
+            started.set()
+            await asyncio.Event().wait()
+
+        monkeypatch.setattr(terminals, "cleanup_conversation", blocked_terminal_cleanup)
+        reg._terminal_registry = terminals
+
+    class _TrackedEnvironment(_FakeOSEnvironment):
+        def close(self) -> None:
+            closed_on.append(threading.get_ident())
+            super().close()
+
+    class _BlockingEnvironment(_TrackedEnvironment):
         def close(self) -> None:
             started.set()
             assert release.wait(timeout=2.0)
-            self._closed = True
+            super().close()
             finished.set()
 
     environment = _BlockingEnvironment(
@@ -3107,6 +3295,14 @@ async def test_cleanup_session_primary_close_is_off_loop_and_cancellation_safe()
         cwd=Path("/tmp"),
     )
     reg._primary_envs["conv_blocked_cleanup"] = environment
+    tool_environment = _TrackedEnvironment(spec=environment.spec, cwd=environment.cwd)
+    monkeypatch.setattr(
+        os_env_module, "create_os_environment", lambda *args, **kwargs: tool_environment
+    )
+    lease = await reg.lease_tool_environment("conv_blocked_cleanup", environment.spec)
+    assert lease is not None
+    await lease.release(reusable=True)
+    skills_dir = reg.codex_skills_dir("conv_blocked_cleanup")
 
     async def heartbeat() -> None:
         while not finished.is_set():
@@ -3131,7 +3327,7 @@ async def test_cleanup_session_primary_close_is_off_loop_and_cancellation_safe()
         await asyncio.sleep(0)
         cleanup_task.cancel()
         release.set()
-        with pytest.raises(asyncio.CancelledError):
+        with pytest.raises(asyncio.CancelledError) as cancelled:
             await cleanup_task
     finally:
         release.set()
@@ -3144,6 +3340,10 @@ async def test_cleanup_session_primary_close_is_off_loop_and_cancellation_safe()
 
     assert finished.is_set()
     assert environment._closed
+    assert tool_environment._closed
+    assert len(closed_on) == 2 and all(thread != loop_thread for thread in closed_on)
+    assert cancelled.value is not None
+    assert not skills_dir.exists()
     assert not reg.has_primary_env("conv_blocked_cleanup")
     assert heartbeat_ran_while_blocked.is_set()
 
@@ -3492,9 +3692,10 @@ async def test_blocked_reason_survives_pane_redraws(tmp_path: Path) -> None:
         on_tick: object | None = None,
         idle_threshold_s: float | None = None,
         poll_interval_s: float | None = None,
+        idle_poll_backoff_allowed: object | None = None,
         replace: bool = False,
     ) -> None:
-        del idle_threshold_s, poll_interval_s, replace
+        del idle_threshold_s, poll_interval_s, idle_poll_backoff_allowed, replace
         callbacks["on_idle"] = on_idle
         callbacks["on_activity"] = on_activity
         callbacks["on_exit"] = on_exit
@@ -3553,6 +3754,87 @@ def test_sanitize_session_id_yields_one_safe_component(raw: str, expected: str, 
     assert got, "must never be empty — it becomes a path component"
     assert "/" not in got and "\\" not in got, "must be a single component"
     assert set(got) != {"."}, "must not be '.' or '..'"
+
+
+@pytest.mark.parametrize("windows", [False, True], ids=["posix", "windows"])
+@pytest.mark.parametrize(
+    "root_source",
+    ["default", "tmpdir", "empty-tmpdir", "explicit", "explicit-only", "empty-explicit"],
+)
+def test_session_workspace_uses_platform_temp_default(
+    tmp_path: Path, windows: bool, root_source: str
+) -> None:
+    native_temp = tmp_path / "native temp"
+    native_temp.mkdir()
+    tmpdir = tmp_path / "tmpdir"
+    tmpdir.mkdir()
+    explicit_root = tmp_path / "explicit-root"
+    repo_root = Path(__file__).resolve().parents[2]
+    env = {**os.environ, "TEMP": str(native_temp), "TMP": str(native_temp)}
+    env.pop("TMPDIR", None)
+    env.pop("OMNIGENT_RUNNER_OS_ENV_ROOT", None)
+    if root_source in ("tmpdir", "explicit"):
+        env["TMPDIR"] = str(tmpdir)
+    elif root_source == "empty-tmpdir":
+        env["TMPDIR"] = ""
+    if root_source in ("explicit", "explicit-only"):
+        env["OMNIGENT_RUNNER_OS_ENV_ROOT"] = str(explicit_root)
+    elif root_source == "empty-explicit":
+        env["OMNIGENT_RUNNER_OS_ENV_ROOT"] = ""
+
+    # Reload only the registry in a child so platform branches cannot affect pytest.
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-c",
+            "import importlib, json, os, sys, tempfile\n"
+            "from omnigent import _platform\n"
+            "from omnigent.runner import resource_registry\n"
+            "_platform.IS_WINDOWS = sys.argv[1] == 'True'\n"
+            "tempfile.tempdir = None\n"
+            "def unavailable_tempdir():\n"
+            "    raise OSError('no usable temporary directory')\n"
+            "if sys.argv[2] != 'default':\n"
+            "    tempfile.gettempdir = unavailable_tempdir\n"
+            "importlib.reload(resource_registry)\n"
+            "if sys.argv[2] in ('tmpdir', 'empty-tmpdir'):\n"
+            "    imported_workspace = resource_registry._session_workspace('conv_temp')\n"
+            "    os.environ['TMPDIR'] += '-changed'\n"
+            "    assert resource_registry._session_workspace('conv_temp') == imported_workspace\n"
+            "    del os.environ['TMPDIR']\n"
+            "    assert resource_registry._session_workspace('conv_temp') == imported_workspace\n"
+            "if sys.argv[2] == 'default' and _platform.IS_WINDOWS:\n"
+            "    os.environ['TMPDIR'] = sys.argv[3]\n"
+            "    expected = os.path.join(os.path.realpath(sys.argv[3]),\n"
+            "                            'omnigent-sessions', 'conv_temp', 'workspace')\n"
+            "    assert resource_registry._session_workspace('conv_temp') == expected\n"
+            "    del os.environ['TMPDIR']\n"
+            "    assert resource_registry._session_workspace('conv_temp') == expected\n"
+            "    tempfile.tempdir = None\n"
+            "print(json.dumps(resource_registry._session_workspace('conv_temp')))\n",
+            str(windows),
+            root_source,
+            str(tmpdir),
+        ],
+        cwd=repo_root,
+        env=env,
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    root = (native_temp if windows else Path("/tmp")) / "omnigent-sessions"
+    if root_source == "tmpdir":
+        root = tmpdir / "omnigent-sessions"
+    elif root_source == "empty-tmpdir":
+        root = Path("omnigent-sessions")
+    elif root_source in ("explicit", "explicit-only"):
+        root = explicit_root
+    elif root_source == "empty-explicit":
+        root = Path()
+    assert (
+        Path(json.loads(result.stdout)) == (repo_root / root / "conv_temp" / "workspace").resolve()
+    )
 
 
 def test_sanitize_session_id_keeps_traversal_out_of_the_workspace_path(
@@ -3977,3 +4259,262 @@ async def test_non_claude_terminal_never_acknowledges_billing_notice(
         on_tick()
 
     acknowledge.assert_not_called()
+
+
+@pytest.mark.parametrize("retire_during_replacement", [False, True])
+async def test_cancelled_tool_environment_replacement_closes_the_unused_lease(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, retire_during_replacement: bool
+) -> None:
+    """Cancellation closes an undelivered lease even if session cleanup already retired it."""
+    import omnigent.inner.os_env as os_env_module
+
+    close_started = threading.Event()
+    release_close = threading.Event()
+
+    class _SlowCloseEnvironment(_FakeOSEnvironment):
+        def close(self) -> None:
+            close_started.set()
+            assert release_close.wait(timeout=5)
+            super().close()
+
+    created: list[_SlowCloseEnvironment] = []
+
+    def _create(spec: OSEnvSpec, **kwargs: object) -> _SlowCloseEnvironment:
+        del kwargs
+        created.append(_SlowCloseEnvironment(spec=spec, cwd=Path(spec.cwd or ".")))
+        return created[-1]
+
+    monkeypatch.setattr(os_env_module, "create_os_environment", _create)
+    registry = SessionResourceRegistry()
+    old_spec = _agent_spec_with_sandbox_none(tmp_path / "old").os_env
+    new_spec = _agent_spec_with_sandbox_none(tmp_path / "new").os_env
+
+    first = await registry.lease_tool_environment("conv", old_spec)
+    assert first is not None
+    await first.release(reusable=True)
+
+    replacing = asyncio.create_task(registry.lease_tool_environment("conv", new_spec))
+    assert await asyncio.to_thread(close_started.wait, 5)
+    if retire_during_replacement:
+        await registry.cleanup_session("conv")
+    replacing.cancel()
+    release_close.set()
+    with pytest.raises(asyncio.CancelledError):
+        await replacing
+
+    lease = await registry.lease_tool_environment("conv", new_spec)
+    assert lease is not None
+    assert created[0]._closed and created[1]._closed
+    assert lease.environment is created[2]
+    await lease.release(reusable=True)
+    await registry.cleanup_session("conv")
+    assert created[2]._closed
+
+
+async def test_failed_tool_environment_replacement_keeps_the_old_one_owned(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A spec change whose environment cannot be built leaves the old one for cleanup."""
+    import omnigent.inner.os_env as os_env_module
+
+    def _create(spec: OSEnvSpec, **kwargs: object) -> _FakeOSEnvironment:
+        del kwargs
+        if spec.start_in_scratch:
+            raise ValueError("os_env.start_in_scratch requires an active sandbox")
+        return _FakeOSEnvironment(spec=spec, cwd=Path(spec.cwd or "."))
+
+    monkeypatch.setattr(os_env_module, "create_os_environment", _create)
+    registry = SessionResourceRegistry()
+    spec = _agent_spec_with_sandbox_none(tmp_path).os_env
+    first = await registry.lease_tool_environment("conv", spec)
+    assert first is not None
+    await first.release(reusable=True)
+
+    with pytest.raises(ValueError, match="start_in_scratch"):
+        await registry.lease_tool_environment("conv", replace(spec, start_in_scratch=True))
+
+    environment = first.environment
+    assert isinstance(environment, _FakeOSEnvironment)
+    assert not environment._closed
+    await registry.cleanup_session("conv")
+    assert environment._closed
+
+
+@pytest.mark.parametrize(
+    "changed_key,hold_first",
+    [
+        pytest.param("sandbox", False, id="sandbox"),
+        pytest.param("session", False, id="session"),
+        pytest.param("environment", False, id="environment"),
+        pytest.param("environment", True, id="held-environment"),
+        pytest.param("cwd-symlink", False, marks=pytest.mark.posix_only, id="cwd-symlink"),
+    ],
+)
+async def test_tool_environment_reuse_checks_session_spec_and_resolved_paths(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, changed_key: str, hold_first: bool
+) -> None:
+    """Only an unchanged session, spec and resolved workspace/policy reuse the lease."""
+    import omnigent.inner.os_env as os_env_module
+    import omnigent.runner.resource_registry as registry_module
+    from omnigent.inner.sandbox import resolve_sandbox
+
+    monkeypatch.setattr(
+        os_env_module,
+        "create_os_environment",
+        lambda spec, **kwargs: _FakeOSEnvironment(spec=spec, cwd=Path(spec.cwd or ".").resolve()),
+    )
+    masked = [tmp_path / "first"]
+    monkeypatch.setattr(
+        registry_module,
+        "resolve_sandbox",
+        lambda spec, cwd: replace(resolve_sandbox(spec, cwd), mask_paths=list(masked)),
+    )
+    registry = SessionResourceRegistry()
+    spec = _agent_spec_with_sandbox_none(tmp_path / "workspace").os_env
+    if changed_key == "cwd-symlink":
+        link = tmp_path / "link"
+        link.symlink_to(spec.cwd, target_is_directory=True)
+        spec = replace(spec, cwd=str(link))
+
+    first = await registry.lease_tool_environment("conv", spec)
+    assert first is not None
+    if not hold_first:
+        await first.release(reusable=True)
+        again = await registry.lease_tool_environment("conv", spec)
+        assert again is first
+        await again.release(reusable=True)
+
+    changed_spec = spec
+    session_id = "conv"
+    if changed_key == "sandbox":
+        masked[0] = tmp_path / "retargeted"
+    elif changed_key == "session":
+        session_id = "other"
+    elif changed_key == "environment":
+        changed_spec = replace(
+            spec,
+            sandbox=replace(spec.sandbox, env_passthrough=["TEST_HARMLESS_PASSTHROUGH"]),
+        )
+    elif changed_key == "cwd-symlink":
+        target = tmp_path / "retargeted-workspace"
+        target.mkdir()
+        link.unlink()
+        link.symlink_to(target, target_is_directory=True)
+
+    rebuilt = await registry.lease_tool_environment(session_id, changed_spec)
+    assert rebuilt is not None and rebuilt is not first
+    assert isinstance(first.environment, _FakeOSEnvironment)
+    assert first.environment._closed is (changed_key != "session" and not hold_first)
+    if hold_first:
+        await first.release(reusable=True)
+        assert first.environment._closed
+        assert isinstance(rebuilt.environment, _FakeOSEnvironment)
+        assert not rebuilt.environment._closed
+    await rebuilt.release(reusable=True)
+    again = await registry.lease_tool_environment(session_id, changed_spec)
+    assert again is rebuilt
+    await again.release(reusable=True)
+
+    if changed_key in {"session", "environment"}:
+        restored = await registry.lease_tool_environment("conv", spec)
+        assert restored is not None
+        if changed_key == "session":
+            assert restored is first
+        else:
+            assert restored is not first and restored is not rebuilt
+            assert isinstance(rebuilt.environment, _FakeOSEnvironment)
+            assert rebuilt.environment._closed
+        await restored.release(reusable=True)
+
+    await registry.cleanup_session("conv")
+    await registry.cleanup_session("other")
+    assert first.environment._closed
+    assert isinstance(rebuilt.environment, _FakeOSEnvironment) and rebuilt.environment._closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["status_file", "osc"])
+@pytest.mark.parametrize("logging_fails", [False, True])
+async def test_status_publication_logs_cached_report_once_per_edge(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    source: str,
+    logging_fails: bool,
+) -> None:
+    caplog.set_level(logging.INFO, logger="omnigent.runner.resource_registry")
+    report = tmp_path / "osc.json" if source == "osc" else None
+    on_tick, statuses, registry, status_file = await _observe_native_with_real_poller(
+        tmp_path, monkeypatch, "conv_logs", program_status_path=report
+    )
+    status_file.write_text(
+        json.dumps(
+            {
+                "kind": "interactive",
+                "status": "busy",
+                "statusUpdatedAt": 123,
+                "updatedAt": 456,
+            }
+        )
+    )
+    if report is not None:
+        report.write_text(
+            json.dumps(
+                {
+                    "relay_pid": os.getpid(),
+                    "pid": 123,
+                    "status": {
+                        "state": "working",
+                        "app": "claude-code",
+                        "message": "private text",
+                    },
+                }
+            )
+        )
+    from omnigent.runner import resource_registry
+
+    original = resource_registry._logger.info
+
+    def info(message: str, *args: object, **kwargs: object) -> None:
+        if logging_fails and message.startswith("Claude native status published"):
+            raise OSError("log destination unavailable")
+        original(message, *args, **kwargs)
+
+    monkeypatch.setattr(resource_registry._logger, "info", info)
+    on_tick()
+    await asyncio.sleep(0)
+    on_tick()  # Neither an unchanged poll nor a same-status resync publishes.
+    registry._status_pollers["conv_logs"].resync()
+    on_tick()
+    await asyncio.sleep(0)
+    assert statuses == ["running"]
+    registry.note_external_session_status("conv_logs", "idle")
+    on_tick()  # Claude is still busy inside its Stop hooks.
+    if report is None:
+        # Metadata can change without invalidating this already-queued status replay.
+        modified = status_file.stat().st_mtime_ns + 1_000_000_000
+        record = json.loads(status_file.read_text())
+        record["updatedAt"] = 789
+        status_file.write_text(json.dumps(record))
+        os.utime(status_file, ns=(modified, modified))
+        on_tick()
+    await asyncio.sleep(0)
+    assert statuses == ["running", "running"]
+    rows = [
+        r.getMessage()
+        for r in caplog.records
+        if r.msg.startswith("Claude native status published")
+    ]
+    assert "private text" not in " ".join(rows)
+    if logging_fails:
+        assert rows == []
+    else:
+        assert len(rows) == 2
+        for row, replay in zip(rows, [False, True], strict=True):
+            assert "session=conv_logs status=running" in row
+            assert f"source={source} replay={replay}" in row
+            assert (
+                "raw=working statusUpdatedAt=None updatedAt=None"
+                if report
+                else "raw=busy statusUpdatedAt=123 updatedAt=456"
+            ) in row

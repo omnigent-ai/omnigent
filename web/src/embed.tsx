@@ -1,3 +1,4 @@
+import { ServerRestartBanner } from "@/components/ServerRestartBanner";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { appConfig, type SidebarConfig } from "./appConfig";
 import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
@@ -45,6 +46,7 @@ import {
 } from "./lib/host";
 import { prefetchSessionHostChain } from "./hooks/useSession";
 import { resolveIdentity, setSessionHostResolver } from "./lib/identity";
+import { keepsDesktopLayout } from "./lib/desktopAppLayout";
 import { isMacElectronShell, isNativeShell } from "./lib/nativeBridge";
 import {
   applyStoredUiFontSize,
@@ -220,6 +222,7 @@ function OmnigentProviders({
       ref={scopeRootRef}
       className="omnigent-app"
       data-electron-mac={isMacElectronShell() ? "true" : undefined}
+      data-desktop-app={keepsDesktopLayout() ? "true" : undefined}
       style={{ height: "100%", width: "100%" }}
     >
       <div
@@ -228,6 +231,7 @@ function OmnigentProviders({
         className={cn(isDarkMode && "dark", "text-foreground")}
         style={{ height: "100%", width: "100%", colorScheme: isDarkMode ? "dark" : "light" }}
       >
+        <ServerRestartBanner />
         <TooltipProvider>
           <ImageLightboxProvider>
             <RoutingProvider value={routing}>

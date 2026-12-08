@@ -305,6 +305,37 @@ def test_inline_databricks_gateway_keeps_configured_model_when_listing_fails(
     assert not provider.additional_providers
 
 
+def test_inline_mlflow_gemini_keeps_chat_route_when_discovery_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Inline gateways keep their configured wire when discovery is unavailable."""
+    monkeypatch.setattr(creds, "_fetch_pi_model_lists", lambda *_: ([], [], [], []))
+    monkeypatch.setattr(creds, "_is_databricks_ai_gateway_url", lambda _: True)
+    base_url = "https://workspace.example.test/ai-gateway/mlflow/v1"
+    config = {
+        "providers": {
+            "gateway": {
+                "kind": "gateway",
+                "default": "pi",
+                "openai": {
+                    "base_url": base_url,
+                    "api_key": "synthetic-key",
+                    "wire_api": "chat",
+                    "models": {"default": "system.ai.gemini-example"},
+                },
+            }
+        }
+    }
+
+    provider = creds.resolve_pi_native_provider(config_loader=lambda: config)
+
+    assert provider is not None
+    assert provider.api == "openai-completions"
+    assert provider.base_url == base_url
+    assert provider.model == "system.ai.gemini-example"
+    assert not provider.additional_providers
+
+
 def test_inline_databricks_gateway_respects_curated_tiers(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -3108,8 +3139,9 @@ def _databricks_provider_without_catalog(
         ("system.ai.glm-5-2", "omnigent-openai", "openai-responses"),
         ("databricks-kimi-k3", "omnigent-completions", "openai-completions"),
         ("databricks-gpt-5-5", "omnigent-openai", "openai-responses"),
-        ("system.ai.gemini-3-5-flash", "omnigent-mlflow", "openai-completions"),
+        ("system.ai.gemini-3-5-flash", "omnigent-mlflow", "google-generative-ai"),
         ("databricks-gemini-3-5-flash", "omnigent-completions", "openai-completions"),
+        ("system.ai.llama-4-maverick", "omnigent-mlflow", "openai-completions"),
         ("databricks-llama-4-maverick", "omnigent-completions", "openai-completions"),
         ("databricks-deepseek-v3", "omnigent-completions", "openai-completions"),
     ],
@@ -3128,8 +3160,26 @@ def test_uncataloged_non_claude_model_routed_by_family(
     provider = _databricks_provider_without_catalog(monkeypatch, model)
 
     cfg = provider.to_models_config()
-    assert [m["id"] for m in cfg["providers"][expected_provider]["models"]] == [model]
-    assert cfg["providers"][expected_provider]["api"] == expected_api
+    serving = cfg["providers"][expected_provider]
+    assert [m["id"] for m in serving["models"]] == [model]
+    if expected_api == "google-generative-ai":
+        assert creds.databricks_pi_surface_for_model(model) is creds.DatabricksPiSurface.GEMINI
+        assert serving["api"] == "openai-completions"
+        assert serving["baseUrl"] == "https://wkspc.example.com/ai-gateway/mlflow/v1"
+        assert serving["authHeader"] is True
+        assert serving["apiKey"] == provider.api_key
+        assert serving["models"][0]["api"] == expected_api
+        assert (
+            serving["models"][0]["baseUrl"] == "https://wkspc.example.com/ai-gateway/gemini/v1beta"
+        )
+        assert json.dumps(serving).count(model) == 1
+    else:
+        assert serving["api"] == expected_api
+        if model.startswith("system.ai.llama-"):
+            assert creds.databricks_pi_surface_for_model(model) is creds.DatabricksPiSurface.MLFLOW
+        if model.startswith("databricks-gemini-"):
+            surface = creds.databricks_pi_surface_for_model(model)
+            assert surface is creds.DatabricksPiSurface.COMPLETIONS
     # The Claude-only primary must not also offer it.
     assert cfg["providers"]["omnigent"]["models"] == []
     assert provider.unroutable_model_warning() is None
@@ -3388,6 +3438,7 @@ def test_databricks_builders_carry_reachable_surfaces(monkeypatch: pytest.Monkey
         creds.DatabricksPiSurface.RESPONSES: "https://wkspc.example.com/ai-gateway/codex/v1",
         creds.DatabricksPiSurface.COMPLETIONS: "https://wkspc.example.com/serving-endpoints",
         creds.DatabricksPiSurface.MLFLOW: "https://wkspc.example.com/ai-gateway/mlflow/v1",
+        creds.DatabricksPiSurface.GEMINI: "https://wkspc.example.com/ai-gateway/gemini/v1beta",
     }
 
 
@@ -3527,9 +3578,11 @@ def test_gateway_provider_max_output_tokens_validation_rejects_negative() -> Non
 # ---------------------------------------------------------------------------
 
 
+@pytest.mark.parametrize("catalog_unavailable", [False, True])
 def test_cli_config_pi_provider_uses_live_discovery_over_catalog_default(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
+    catalog_unavailable: bool,
 ) -> None:
     """cli-config Databricks path: live discovery wins over the catalog default.
 
@@ -3542,13 +3595,20 @@ def test_cli_config_pi_provider_uses_live_discovery_over_catalog_default(
     used ``model or catalog_default``, ignoring ``_default_claude_model_from``
     even when a live Claude list was successfully fetched.
     """
+    from omnigent.models.model_resolver import ModelResolutionError
     from omnigent.runtime.credentials.databricks import WorkspaceCreds
 
-    # Stub catalog default to an unserved id (the bug: this must NOT win).
+    # Stub catalog default to an unserved id (the bug: this must NOT win). An
+    # unreachable catalog must not drop the provider either.
     UNSERVED_DEFAULT = "databricks-claude-fable-5"
+
+    def _resolve_catalog_model(provider_name: str, *, family: str, **kwargs: object) -> object:
+        if catalog_unavailable:
+            raise ModelResolutionError("no compatible catalog model")
+        return SimpleNamespace(model_id=UNSERVED_DEFAULT)
+
     monkeypatch.setattr(
-        "omnigent.models.model_catalog.resolve_catalog_model",
-        lambda provider_name, *, family, **kwargs: SimpleNamespace(model_id=UNSERVED_DEFAULT),
+        "omnigent.models.model_catalog.resolve_catalog_model", _resolve_catalog_model
     )
 
     # Stub workspace credentials and live model discovery.
@@ -3592,6 +3652,21 @@ def test_cli_config_pi_provider_uses_live_discovery_over_catalog_default(
     assert provider.model != UNSERVED_DEFAULT, (
         f"selected model must not be the unserved catalog default {UNSERVED_DEFAULT!r}"
     )
+
+
+def test_select_databricks_claude_model_needs_catalog_or_served_claude(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Without a catalog default or a served Claude model, selection still fails."""
+    from omnigent.models.model_resolver import ModelResolutionError
+
+    def _unavailable(provider_name: str, *, family: str, **kwargs: object) -> object:
+        raise ModelResolutionError("no compatible catalog model")
+
+    monkeypatch.setattr("omnigent.models.model_catalog.resolve_catalog_model", _unavailable)
+
+    with pytest.raises(ModelResolutionError):
+        creds._select_databricks_claude_model(None, [])
 
 
 def test_cli_config_pi_provider_explicit_override_wins_over_discovery(

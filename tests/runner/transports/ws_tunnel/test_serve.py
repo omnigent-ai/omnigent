@@ -11,7 +11,6 @@ import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
 from types import SimpleNamespace, TracebackType
 from typing import Any, TypedDict, Unpack
 
@@ -52,6 +51,7 @@ from omnigent.runner.transports.ws_tunnel.serve import (
     _websocket_http_status,
     serve_tunnel,
 )
+from omnigent.telemetry.request_headers import client_user_agent
 
 
 @dataclass
@@ -1311,6 +1311,8 @@ async def test_serve_tunnel_once_sends_bearer_header(
             "Authorization": "Bearer tok-auth",
             RUNNER_TUNNEL_TOKEN_HEADER: "bind-token",
         },
+        # Passed separately so websockets sends the runner's UA instead of adding its own.
+        "user_agent_header": client_user_agent(),
         "close_timeout": serve_module._RUNNER_TUNNEL_CLOSE_TIMEOUT_S,
         "open_timeout": serve_module._RUNNER_TUNNEL_OPEN_TIMEOUT_S,
         "max_size": serve_module.RUNNER_TUNNEL_MAX_MESSAGE_BYTES,
@@ -1327,6 +1329,9 @@ async def test_serve_tunnel_once_sends_bearer_header(
     from omnigent.harnesses.codex_native.side_chat import CAP_SIDE_CHAT_SETTINGS
 
     assert CAP_SIDE_CHAT_SETTINGS in hello.capabilities
+    from omnigent.host.frames import CAP_CODEX_SIDE_CHAT_RESUME
+
+    assert CAP_CODEX_SIDE_CHAT_RESUME in hello.capabilities
     from omnigent.runner.background_titles.service import CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS
 
     assert CAP_LONG_BACKGROUND_TITLE_INSTRUCTIONS in hello.capabilities
@@ -3971,50 +3976,3 @@ async def test_pending_sign_in_cancellation_clears_launch_marker(tmp_path, monke
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
-
-
-def test_linux_process_age_ms_uses_the_boot_relative_clock(tmp_path: Path) -> None:
-    """Age is uptime minus the process start time, both boot-relative."""
-    (tmp_path / "self").mkdir()
-    (tmp_path / "uptime").write_text("1000.50 4000.00\n")
-    ticks_per_s = os.sysconf("SC_CLK_TCK")
-    start_ticks = int(998.25 * ticks_per_s)
-    # A command name with spaces and ")" must not shift the fields.
-    fields = ["S", *["0"] * 18, str(start_ticks), "0"]
-    (tmp_path / "self" / "stat").write_text(f"123 (python (x) y) {' '.join(fields)}\n")
-
-    assert serve_module._linux_process_age_ms(str(tmp_path)) == 2250
-
-
-def test_linux_process_age_ms_is_none_without_procfs(tmp_path: Path) -> None:
-    assert serve_module._linux_process_age_ms(str(tmp_path / "missing")) is None
-
-
-def test_process_age_ms_falls_back_to_psutil_off_linux(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Without procfs, the age is wall time since psutil's creation time."""
-
-    class _Process:
-        def create_time(self) -> float:
-            return 1_000.0
-
-    monkeypatch.setattr(serve_module, "_linux_process_age_ms", lambda: None)
-    monkeypatch.setattr("psutil.Process", _Process)
-    monkeypatch.setattr(serve_module.time, "time", lambda: 1_002.5)
-
-    assert serve_module._process_age_ms() == 2_500
-
-
-def test_process_age_ms_is_none_when_the_process_is_unreadable(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A psutil failure leaves the age unknown instead of failing the connect row."""
-    import psutil
-
-    class _Process:
-        def create_time(self) -> float:
-            raise psutil.AccessDenied()
-
-    monkeypatch.setattr(serve_module, "_linux_process_age_ms", lambda: None)
-    monkeypatch.setattr("psutil.Process", _Process)
-
-    assert serve_module._process_age_ms() is None

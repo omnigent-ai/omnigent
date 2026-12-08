@@ -3,9 +3,15 @@ import {
   extractAssistantText,
   extractErrorText,
   fetchLastAssistantText,
+  fetchPreviousAssistantMessage,
   latestOutput,
+  leadingSentences,
   previewText,
 } from "./lastAssistantText";
+
+function okResponse(data: unknown[]): Response {
+  return { ok: true, json: async () => ({ data }) } as unknown as Response;
+}
 
 describe("extractAssistantText", () => {
   it("joins output_text blocks from an assistant message", () => {
@@ -122,6 +128,26 @@ describe("latestOutput", () => {
   });
 });
 
+describe("leadingSentences", () => {
+  it("keeps the first sentences of the prose, without markdown", () => {
+    const text = [
+      "## Summary",
+      "I reviewed **three** subscriptions. Netflix renews on `May 2`! Spotify is unused.",
+      "```ts",
+      "const ignored = true.",
+      "```",
+    ].join("\n");
+    expect(leadingSentences(text, 2)).toBe(
+      "I reviewed three subscriptions. Netflix renews on May 2!",
+    );
+    expect(leadingSentences("- Fixed the badge\n- Added a test", 2)).toBe(
+      "Fixed the badge Added a test",
+    );
+    expect(leadingSentences("Only one.", 2)).toBe("Only one.");
+    expect(leadingSentences("```\ncode only\n```", 2)).toBe("");
+  });
+});
+
 describe("previewText", () => {
   it("keeps short single-line text intact", () => {
     expect(previewText("All done.")).toBe("All done.");
@@ -149,10 +175,6 @@ describe("fetchLastAssistantText", () => {
   afterEach(() => {
     vi.unstubAllGlobals();
   });
-
-  function okResponse(data: unknown[]): Response {
-    return { ok: true, json: async () => ({ data }) } as unknown as Response;
-  }
 
   it("returns the first assistant text scanning newest-first", async () => {
     // order=desc: newest item first. A trailing tool call precedes the
@@ -199,5 +221,58 @@ describe("fetchLastAssistantText", () => {
     } finally {
       delete window.__OMNIGENT_BASE_PATH__;
     }
+  });
+});
+
+describe("fetchPreviousAssistantMessage", () => {
+  const fetchMock = vi.fn();
+
+  beforeEach(() => {
+    vi.stubGlobal("fetch", fetchMock);
+    fetchMock.mockReset();
+  });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+  });
+
+  const reply = (text: string) => ({
+    type: "message",
+    role: "assistant",
+    content: [{ type: "output_text", text }],
+  });
+
+  it("asks the server for message items only, within a bounded window", async () => {
+    // The server's `type=message` filter already left the tool activity out,
+    // so a reply behind a tool-heavy turn arrives inside the bounded window.
+    fetchMock.mockResolvedValue(
+      okResponse([
+        { type: "message", role: "user", content: [{ type: "input_text", text: "keep going" }] },
+        reply("Started the nested reviews."),
+      ]),
+    );
+    expect(await fetchPreviousAssistantMessage("conv_a")).toBe("Started the nested reviews.");
+    const url = fetchMock.mock.calls[0][0] as string;
+    expect(url).toContain("/v1/sessions/conv_a/items");
+    // Tool calls and outputs never consume the scan window.
+    expect(url).toContain("type=message");
+    expect(url).toContain("order=desc");
+    expect(url).toContain("limit=50");
+  });
+
+  it("returns the newest of several assistant replies", async () => {
+    // order=desc: the page leads with the newest reply.
+    fetchMock.mockResolvedValue(
+      okResponse([
+        { type: "message", role: "user", content: [{ type: "input_text", text: "and next?" }] },
+        reply("Export queued for Friday."),
+        reply("Starting the export now."),
+      ]),
+    );
+    expect(await fetchPreviousAssistantMessage("conv_a")).toBe("Export queued for Friday.");
+  });
+
+  it("returns undefined on a non-ok response", async () => {
+    fetchMock.mockResolvedValue({ ok: false, status: 500 } as unknown as Response);
+    expect(await fetchPreviousAssistantMessage("conv_a")).toBeUndefined();
   });
 });
