@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { QueryClient, QueryClientProvider, useQuery } from "@tanstack/react-query";
 import { afterEach, expect, it, vi } from "vitest";
-import { authenticatedFetch } from "@/lib/identity";
+import { authenticatedFetch, isSignInExpired } from "@/lib/identity";
 import { apiErrorFromResponse } from "@/lib/sessionsApi";
 import { queryRetryDelay } from "@/lib/queryRetry";
 import { ServerRestartBanner } from "./ServerRestartBanner";
@@ -69,6 +69,25 @@ it("shows sustained restart failures and refreshes cached data after recovery", 
   expect(unrelated.message).toBe("Runner offline");
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
 
+  // A successful sign-in probe between stream retries must break the failure streak.
+  response = "network";
+  await act(async () => {
+    await Promise.all(
+      Array.from({ length: 2 }, () =>
+        expect(authenticatedFetch("/v1/sessions/example/stream")).rejects.toBe(networkError),
+      ),
+    );
+  });
+  response = "before";
+  await expect(isSignInExpired()).resolves.toBe(false);
+  response = "network";
+  await act(async () => {
+    await expect(authenticatedFetch("/v1/sessions/example/stream")).rejects.toBe(networkError);
+  });
+  expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  response = "unrelated";
+  await authenticatedFetch("/v1/example");
+
   response = "gateway";
   await act(async () => {
     await Promise.all(
@@ -101,6 +120,12 @@ it("shows sustained restart failures and refreshes cached data after recovery", 
     );
   });
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
+  // An aborted sign-in check must not erase the failures before the next attempt.
+  const abortedProbe = new AbortController();
+  abortedProbe.abort();
+  await expect(isSignInExpired(abortedProbe.signal)).resolves.toBe(false);
+  response = "before";
+  await expect(isSignInExpired(abortedProbe.signal)).resolves.toBe(false);
   response = "gateway";
   await act(async () => {
     const error = await apiErrorFromResponse(await authenticatedFetch("/v1/example"));
@@ -157,6 +182,7 @@ it("keeps loaded project data when a held shared read fails and retries", async 
   vi.useFakeTimers();
   vi.spyOn(Math, "random").mockReturnValue(0.5);
   let projectReads = 0;
+  let sharedReads = 0;
   let holdShared = true;
   let failShared = true;
   let releaseShared: (response: Response) => void = () => {
@@ -168,6 +194,7 @@ it("keeps loaded project data when a held shared read fails and retries", async 
       return new Response(`Project request ${++projectReads}`);
     }
     if (url === "/health") return new Response("Healthy");
+    sharedReads += 1;
     if (holdShared) {
       holdShared = false;
       return new Promise<Response>((resolve) => {
@@ -200,9 +227,11 @@ it("keeps loaded project data when a held shared read fails and retries", async 
   });
   expect(screen.getByText("Shared data")).toBeVisible();
   expect(within(screen.getByRole("complementary")).queryByRole("status")).not.toBeInTheDocument();
+  const sharedReadsBeforeRecovery = sharedReads;
   await act(() => vi.advanceTimersByTimeAsync(2_010));
   expect(screen.queryByRole("status")).not.toBeInTheDocument();
   expect(projectReads).toBe(1);
+  expect(sharedReads).toBe(sharedReadsBeforeRecovery);
   expect(screen.getByText("Project request 1")).toBeVisible();
   client.clear();
 });

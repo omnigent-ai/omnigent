@@ -691,12 +691,19 @@ export async function authenticatedFetch(
   input: RequestInfo | URL,
   options?: AuthenticatedRequestInit,
 ): Promise<Response> {
+  return observeServerResponse(() => fetchWithIdentity(input, options), options?.signal);
+}
+
+async function observeServerResponse(
+  request: () => Promise<Response>,
+  signal?: AbortSignal | null,
+): Promise<Response> {
   try {
-    const response = await fetchWithIdentity(input, options);
-    notifyServerAnswer(isRestartResponse(response));
+    const response = await request();
+    if (!signal?.aborted) notifyServerAnswer(isRestartResponse(response));
     return response;
   } catch (error) {
-    if (!options?.signal?.aborted && isNetworkFailure(error)) {
+    if (!signal?.aborted && isNetworkFailure(error)) {
       notifyServerAnswer(true);
     }
     throw error;
@@ -948,10 +955,14 @@ const SIGN_IN_PROBE_PATH = "/v1/me";
  */
 export async function isSignInExpired(signal?: AbortSignal): Promise<boolean> {
   try {
-    const res = await hostFetch(
-      SIGN_IN_PROBE_PATH,
-      { redirect: "manual", cache: "no-store", signal },
-      { hostless: true },
+    const res = await observeServerResponse(
+      () =>
+        hostFetch(
+          SIGN_IN_PROBE_PATH,
+          { redirect: "manual", cache: "no-store", signal },
+          { hostless: true },
+        ),
+      signal,
     );
     return res.type === "opaqueredirect" || res.status === 401 || res.status === 403;
   } catch {
