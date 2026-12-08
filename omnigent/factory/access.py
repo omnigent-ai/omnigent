@@ -39,22 +39,29 @@ class FactoryCaller:
         which a Manager holds too, so :attr:`is_owner` never reads it.
     :param source_session_id: The verified agent session the request came from, or
         ``None`` for a person.
+    :param level_cap: The level cap of the session the call comes from, which *level*
+        already honors, or ``None``. A capped session works for someone else, so it
+        never counts as the owner.
     """
 
     user_id: str | None
     project: Project
     level: int
     source_session_id: str | None = None
+    level_cap: int | None = None
 
     @property
     def is_owner(self) -> bool:
-        """Whether the caller owns the project, by ``projects.user_id``, never a level."""
-        return self.project.user_id == self.user_id
+        """Whether the caller owns the project, by ``projects.user_id``, never a level,
+        from a session without a level cap."""
+        return self.level_cap is None and self.project.user_id == self.user_id
 
     @property
     def actor(self) -> EventActor:
-        """The caller as recorded on activity it causes."""
-        return EventActor(user_id=self.user_id, session_id=self.source_session_id)
+        """The caller and private cap provenance recorded on the activity it causes."""
+        return EventActor(
+            user_id=self.user_id, session_id=self.source_session_id, level_cap=self.level_cap
+        )
 
 
 @dataclass(frozen=True)
@@ -64,6 +71,33 @@ class FactoryAccess:
     auth_provider: AuthProvider | None
     conversation_store: ConversationStore
     permission_store: PermissionStore | None
+
+
+def _source_level_cap(request: Request, source_session_id: str) -> int | None:
+    """Read the verified source session's own cap, without following ancestors.
+
+    Independently authenticated owner requests and intentionally uncapped delegation
+    to other sessions are outside this boundary.
+
+    :raises OmnigentError: ``FORBIDDEN`` for a cap that can't be read.
+    """
+    from omnigent.factory.notifications import read_level_cap
+    from omnigent.session_level_cap import TURN_LEVEL_CAP_LABEL
+
+    origin = getattr(request.state, "verified_agent_origin", None)
+    source = None if origin is None else origin.source
+    if source is None or source.id != source_session_id:
+        raise OmnigentError("A verified source session is required", code=ErrorCode.FORBIDDEN)
+    written = source.labels.get(TURN_LEVEL_CAP_LABEL)
+    if written is None:
+        return None
+    try:
+        return read_level_cap(written)
+    except OmnigentError as exc:
+        raise OmnigentError(
+            "This session's level cap can't be read, so it can't work on the project",
+            code=ErrorCode.FORBIDDEN,
+        ) from exc
 
 
 def not_found() -> OmnigentError:
@@ -102,6 +136,9 @@ async def require_project(
 ) -> FactoryCaller:
     """Pass the Factory gate for *project_id*, or raise.
 
+    An agent's request acts at most at its source session's level cap, so a capped
+    session does no more through these routes than through its tools.
+
     :param min_level: The least level the route needs.
     :param human_only: Refuse requests a runner makes for an agent.
     :param owner_only: Only the project's owner, by ``projects.user_id``, may call; a
@@ -111,7 +148,8 @@ async def require_project(
     :param cleanup: Allow human Manager cleanup even when feature flags are disabled.
     :raises OmnigentError: ``NOT_FOUND`` while Factory is off for the project owner or the
         project, or without access; ``FORBIDDEN`` for a caller who can see the
-        project but lacks the level, or an agent on a route for people.
+        project but lacks the level, or an agent on a route for people, or a source
+        session whose cap can't be read.
     """
     if cleanup:
         min_level = max(min_level, LEVEL_MANAGE)
@@ -152,7 +190,20 @@ async def require_project(
             if from_agent
             else None
         )
-        return FactoryCaller(user_id, caller.project, caller.level, source)
+        level = caller.level
+        level_cap = None if source is None else _source_level_cap(request, source)
+        if level_cap is not None:
+            # Routes intersect the authenticated account's level with the session cap.
+            # Tools also account for the recorded turn actor; neither grants owner powers.
+            if owner_only:
+                raise OmnigentError("Only the project owner can do this", code=ErrorCode.FORBIDDEN)
+            level = min(level, level_cap)
+            if level < min_level:
+                raise OmnigentError(
+                    f"This needs {LEVEL_NAMES[min_level]} access to the project",
+                    code=ErrorCode.FORBIDDEN,
+                )
+        return FactoryCaller(user_id, caller.project, level, source, level_cap=level_cap)
 
     return await asyncio.to_thread(resolve)
 

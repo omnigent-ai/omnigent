@@ -3922,6 +3922,82 @@ def test_the_owner_sees_an_editors_queued_action_but_only_the_editor_carries_it_
     assert running["value"]["state"] == "running"
 
 
+_MISSING_REQUESTER = object()
+_REQUESTERLESS = [
+    pytest.param(_MISSING_REQUESTER, id="key-missing"),
+    pytest.param(None, id="null"),
+    pytest.param("", id="empty"),
+    pytest.param(7, id="number"),
+    pytest.param([person(1)], id="list"),
+]
+
+
+def _ledger_entry_naming_no_requester(
+    service: SpaceService, app: dict, requested_by: object
+) -> dict:
+    """An action entry whose value names no usable requester."""
+    space, _ = service._resolve(app["id"])
+    value: dict = {
+        "action": "run_card",
+        "params": {"cardId": "c1"},
+        "state": "queued",
+        "summary": None,
+        "session_id": None,
+        "revision_id": "rev-requesterless",
+    }
+    if requested_by is not _MISSING_REQUESTER:
+        value["requested_by"] = requested_by
+    return (
+        service._ledger(space)
+        .create("actions", "requesterless-entry", value, "legacy-write", person(1))
+        .to_dict()
+    )
+
+
+@pytest.mark.parametrize("requested_by", _REQUESTERLESS)
+def test_a_ledger_entry_naming_no_requester_is_yours_for_no_one(
+    spaces: Fixture, requested_by: object
+) -> None:
+    owner = spaces.service()
+    app = publish_actions_board(owner)
+    spaces.access.share(app, 2, EDIT)
+    editor = spaces.service(2)
+    entry = _ledger_entry_naming_no_requester(owner, app, requested_by)
+
+    for viewer in (owner, editor):
+        [seen] = viewer.list_actions(app["id"])["items"]
+        assert seen["id"] == entry["id"] and seen["yours"] is False
+
+
+@pytest.mark.parametrize("requested_by", _REQUESTERLESS)
+def test_no_viewer_may_update_a_ledger_entry_naming_no_requester(
+    spaces: Fixture, requested_by: object
+) -> None:
+    owner = spaces.service()
+    app = publish_actions_board(owner)
+    spaces.access.share(app, 2, EDIT)
+    editor = spaces.service(2)
+    entry = _ledger_entry_naming_no_requester(owner, app, requested_by)
+    stored_before = spaces.snapshot()
+
+    for viewer in (owner, editor):
+        with pytest.raises(SpaceError) as error:
+            viewer.update_action(
+                app["id"],
+                {
+                    "id": entry["id"],
+                    "if_version": entry["version"],
+                    "operation_id": "take-requesterless",
+                    "state": "running",
+                },
+            )
+        assert error.value.code == "PERMISSION_DENIED"
+    # A refused update writes nothing, not even a revision or metadata.
+    assert spaces.snapshot() == stored_before
+    [seen] = owner.list_actions(app["id"])["items"]
+    assert seen["value"]["state"] == "queued"
+
+
 def test_each_viewer_keeps_their_own_space_session(spaces: Fixture) -> None:
     owner = spaces.service()
     app = publish_actions_board(owner)

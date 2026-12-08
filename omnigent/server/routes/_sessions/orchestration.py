@@ -53,6 +53,7 @@ from omnigent.entities.conversation import (
     FunctionCallData,
     FunctionCallOutputData,
     TerminalCommandSubmission,
+    external_item_id,
     parse_item_data,
 )
 from omnigent.entities.permission import SessionPermission
@@ -78,7 +79,6 @@ from omnigent.host.frames import (
     workspace_missing_message as _workspace_missing_message,
 )
 from omnigent.inner._subprocess_lifecycle import await_joined, to_thread_joined
-from omnigent.llms.context_window import resolve_effective_context_window
 from omnigent.mcp_selection import mcp_selection_revision, selected_mcp_spec
 from omnigent.models.model_metadata import concrete_reported_model
 from omnigent.native.failure_telemetry import (
@@ -96,7 +96,6 @@ from omnigent.native.native_coding_agents import (
     native_coding_agent_for_harness,
     native_coding_agent_for_wrapper_label,
 )
-from omnigent.onboarding.provider_config import harness_owns_its_credential
 from omnigent.planes.api import RoleSessionRequest
 from omnigent.policies.types import (
     ElicitationRequest,
@@ -232,6 +231,7 @@ from omnigent.server.routes._sessions.common import (  # noqa: F401
     _SUBAGENT_FORWARD_RECONNECT_WAIT_S,
     _TERMINAL_RESPONSE_EVENT_TYPES,
     _TURN_ACTOR_LABEL,
+    _TURN_LEVEL_CAP_LABEL,
     _deferred_elicitation_clear_tasks,
     _intentional_runner_stop_locks,
     _intentional_stop_sessions,
@@ -386,6 +386,7 @@ from omnigent.server.routes._sessions.helpers import (
     _RunnerForwardResult,
     _scope_muted_label_seed,
     _seed_missing_title_from_user_message,
+    _session_model_and_context_window,
     _session_status_from_cache,
     _session_status_with_child_rollup,
     _SessionEventDispatchResult,
@@ -437,6 +438,11 @@ from omnigent.server.schemas import (
 )
 from omnigent.server.session_hooks import notify_stored_turn_end
 from omnigent.server.session_instructions import with_session_instructions
+from omnigent.server.session_level_cap import (
+    continuation_level_cap,
+    has_level_cap,
+    refuse_capped_identity_session,
+)
 from omnigent.server.session_mcp_selection import (
     mcp_selection_for,
     session_mcp_services,
@@ -3957,12 +3963,7 @@ def _new_external_conversation_item(
                 code=ErrorCode.INVALID_INPUT,
             )
         item = item.model_copy(
-            update={
-                "stable_id": uuid.uuid5(
-                    uuid.NAMESPACE_URL,
-                    f"omnigent-external-item:{session_id}:{source_id.strip()}",
-                ).hex
-            }
+            update={"stable_id": external_item_id(session_id, source_id.strip())}
         )
     return item
 
@@ -7288,6 +7289,8 @@ async def _run_managed_wake(
                 runner_id,
                 tunnel_registry,
                 tracker,
+                conversation_store=conversation_store,
+                host_id=host_id,
                 acknowledged=runner_launch_acknowledged,
             )
             if not connected:
@@ -13316,6 +13319,8 @@ async def _create_session_from_existing_agent(
         Callable[[str, Conversation | None, Callable[[], Awaitable[None]] | None], None] | None
     ) = None,
     identity_source_session_id: str | None = None,
+    continuation: Conversation | None = None,
+    level_cap: int | None = None,
     role_session: RoleSessionRequest | None = None,
 ) -> tuple[SessionResponse, Conversation, SessionCreateInput]:
     """
@@ -13347,8 +13352,8 @@ async def _create_session_from_existing_agent(
         to the runner.
     :param artifact_store: Optional binary content store for the same.
     :param created_by_session_id: Server-authorized source of an independent worker.
-    :param created_by_project_id: That source's project. A worker whose request names
-        no project is filed there, so it sits beside the session that started it.
+    :param created_by_project_id: Where a worker whose request names no project is
+        filed: its source's project, or the automation's when the source is its run.
     :param created_by_scheduled_task_id: The automation whose run is that source, if
         any. A worker whose request carries no launch args runs in its permission mode.
     :param created_by: That source session. A worker that picks no MCP services or
@@ -13363,11 +13368,20 @@ async def _create_session_from_existing_agent(
         function leaves that cleanup to it.
     :param identity_source_session_id: The verified agent session a server route
         starts a project identity's session for, when it isn't the creator above.
+    :param continuation: A native replacement's source, already authorized by the create route.
+    :param level_cap: The most the session may ever do in its project, below
+        *user_id*'s own level, such as ``LEVEL_EDIT``. Only server code passes it. It is
+        written as a server-internal label when the session is stored, and nothing
+        changes that label afterwards. A continuation of a capped session (a native
+        role's ``/clear``) keeps the lower of the two caps. An identity's session
+        can't have a cap.
     :returns: The newly created session snapshot, its conversation row, and
         the request body after project defaults were applied.
     :raises OmnigentError: 404 if no agent matches ``body.agent_id``;
         403/404 if ``parent_session_id`` or session-scoped ``agent_id``
-        fails authorization.
+        fails authorization or a continued session's cap can't be read;
+        400 for a cap other than Viewer
+        or Editor, or a cap on an identity's session.
     """
     from omnigent.server.routes._session_create_validation import (
         IdentitySessionTaken,
@@ -13389,14 +13403,25 @@ async def _create_session_from_existing_agent(
             permission_store=getattr(request.app.state, "permission_store", None),
         )
 
-    continuation = await authorize_role_continuation(
-        request,
-        body,
-        user_id=user_id,
-        conversation_store=conversation_store,
-        permission_store=permission_store,
-    )
+    if level_cap is not None:
+        from omnigent.factory.notifications import LEVEL_CAPS
+
+        if level_cap not in LEVEL_CAPS:
+            raise OmnigentError(
+                "A session can be capped only at Viewer or Editor", code=ErrorCode.INVALID_INPUT
+            )
+        refuse_capped_identity_session(getattr(body, "project_identity_id", None))
+    if continuation is None:
+        continuation = await authorize_role_continuation(
+            request,
+            body,
+            user_id=user_id,
+            conversation_store=conversation_store,
+            permission_store=permission_store,
+        )
     if continuation is not None:
+        # A continuation replaces its source, so it keeps the source's cap.
+        level_cap = continuation_level_cap(continuation, level_cap)
         continuation_harness = await asyncio.to_thread(
             _resolve_harness, continuation, agent_store=agent_store, agent_cache=agent_cache
         )
@@ -13460,6 +13485,9 @@ async def _create_session_from_existing_agent(
                 raise OmnigentError(
                     "Role continuation source is no longer active", code=ErrorCode.CONFLICT
                 )
+    if level_cap is not None:
+        # Also an identity that a capped continuation would take over.
+        refuse_capped_identity_session(project_identity_id)
     # Set when another start of the same identity bound its session first.
     taken_by: str | None = None
     if (
@@ -13607,9 +13635,16 @@ async def _create_session_from_existing_agent(
         require_role_labels(body.labels)
         require_role_launch_flags(body.terminal_launch_args)
 
-    sandbox_profile = await prepare_profile(
-        request, body, user_id=user_id, inherited_session_id=body.parent_session_id
-    )
+    if continuation is not None and has_level_cap(continuation.labels):
+        from omnigent.server.sandbox_profile_launch import saved_profile
+
+        sandbox_profile = await saved_profile(
+            getattr(request.app.state, "sandbox_profiles", None), continuation.id, user_id=user_id
+        )
+    else:
+        sandbox_profile = await prepare_profile(
+            request, body, user_id=user_id, inherited_session_id=body.parent_session_id
+        )
     if sandbox_profile is not None and body.host_type == "managed":
         body = body.model_copy(update={"sandbox_provider": sandbox_profile["provider"]})
 
@@ -13844,7 +13879,11 @@ async def _create_session_from_existing_agent(
 
     # Inherit runner affinity from the parent session so the child
     # is assigned to the same runner (sub-agent co-location).
-    inherited_runner_id: str | None = None
+    inherited_runner_id: str | None = (
+        continuation.runner_id
+        if continuation is not None and has_level_cap(continuation.labels)
+        else None
+    )
     if body.parent_session_id is not None:
         parent_conv = _parent_for_routing
         if parent_conv is not None:
@@ -14295,6 +14334,10 @@ async def _create_session_from_existing_agent(
     # racing the create must never return the row without it.
     if body.host_type == "managed" and body.requested_host_id is not None:
         initial_labels[REQUESTED_HOST_ID_LABEL_KEY] = body.requested_host_id
+    # The cap is stored with the row itself, so no read of the session ever finds it
+    # without its cap, and no turn ever runs without it.
+    if level_cap is not None:
+        initial_labels[_TURN_LEVEL_CAP_LABEL] = str(level_cap)
 
     snapshot_kwargs: dict[str, Any] = (
         {"inference_snapshot": inference_snapshot} if inference_snapshot is not None else {}
@@ -16023,10 +16066,8 @@ async def _get_session_snapshot(
                 "message": exit_error,
             }
             status = "failed"
-    llm_model: str | None = None
-    context_window: int | None = None
     agent_name: str | None = None
-    harness_owns_model = False
+    resolved_spec: AgentSpec | None = None
     if agent_store is not None and agent_cache is not None and conv.agent_id is not None:
         try:
             if agent is None or agent.id != conv.agent_id:
@@ -16044,7 +16085,7 @@ async def _get_session_snapshot(
                         agent.bundle_location,
                         expand_env=agent.operator_authored,
                     )
-                    resolved_spec: AgentSpec | None = loaded.spec
+                    resolved_spec = loaded.spec
                     if conv.sub_agent_name:
                         _sub_spec = _find_spec_by_name(loaded.spec, conv.sub_agent_name)
                         if _sub_spec is None:
@@ -16063,30 +16104,13 @@ async def _get_session_snapshot(
                                 )
                         else:
                             resolved_spec = _sub_spec
-                    if resolved_spec is not None:
-                        # A self-authenticated harness (own-auth ACP) picks its
-                        # own model: the spec's pin is not what the session
-                        # runs, so claim neither it nor its context window.
-                        effective_harness = conv.harness_override or _spec_harness(resolved_spec)
-                        harness_owns_model = harness_owns_its_credential(effective_harness)
-                        # Prefer the spec's name over the agent row's: a
-                        # switch-created session-scoped clone is named
-                        # "<builtin> (switch ag_…)" for row disambiguation,
-                        # but clients display agent_name verbatim — the spec
-                        # carries the clean identity (e.g. "claude-native-ui").
-                        if resolved_spec.name:
-                            agent_name = resolved_spec.name
-                        llm_model = None if harness_owns_model else resolved_spec.executor.model
-
-                        # Offload: may fetch a provider catalog (blocking IO).
-                        context_window = await asyncio.to_thread(
-                            resolve_effective_context_window,
-                            None if harness_owns_model else resolved_spec.executor.context_window,
-                            llm_model,
-                            model_override=conv.model_override,
-                        )
+                    if resolved_spec is not None and resolved_spec.name:
+                        agent_name = resolved_spec.name
         except Exception:  # noqa: BLE001
             pass
+    llm_model, context_window = await asyncio.to_thread(
+        _session_model_and_context_window, conv, resolved_spec
+    )
     # The harness's own report is the display authority: when a session has
     # a verbatim ``reported_model``, it supersedes the spec-derived value on
     # the wire's ``llm_model`` field (the web renders and highlights only
@@ -16127,14 +16151,6 @@ async def _get_session_snapshot(
             harness=harness,
             agent_cache=agent_cache,
         )
-    # Dynamic override from the forwarder (real Claude Code window).
-    # Only present after the first statusLine tick; before that the
-    # spec default applies.
-    raw_window_label = conv.labels.get(_LAST_CONTEXT_WINDOW_LABEL_KEY)
-    if isinstance(raw_window_label, str) and raw_window_label.isdigit():
-        observed = int(raw_window_label)
-        if observed > 0:
-            context_window = observed
     permission_store = (
         getattr(request.app.state, "permission_store", None) if request is not None else None
     )

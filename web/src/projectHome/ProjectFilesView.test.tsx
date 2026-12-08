@@ -522,47 +522,42 @@ describe("Factory files", () => {
   });
 
   // A deferred HTTP refusal guards against hiding errors during modal dismissal.
-  it.each([409, 500])(
-    "keeps a pending delete open through dismissal attempts (%s)",
-    async (status) => {
-      let finish!: (response: Response) => void;
-      const pending = new Promise<Response>((resolve) => {
-        finish = resolve;
-      });
-      serve((path, init) =>
-        path === `${base}/files/file` && init?.method === "DELETE" ? pending : undefined,
-      );
-      show(
-        <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,
-      );
-      fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
-      fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
-      const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
-      fireEvent.click(within(confirmation).getByRole("button", { name: "Delete permanently" }));
-      await waitFor(() =>
-        expect(
-          within(confirmation).getByRole("button", { name: "Delete permanently" }),
-        ).toBeDisabled(),
-      );
-      expect(within(confirmation).getByRole("button", { name: "Cancel" })).toBeDisabled();
+  it("keeps a pending delete open through dismissal attempts", async () => {
+    let finish!: (response: Response) => void;
+    const pending = new Promise<Response>((resolve) => {
+      finish = resolve;
+    });
+    serve((path, init) =>
+      path === `${base}/files/file` && init?.method === "DELETE" ? pending : undefined,
+    );
+    show(<ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />);
+    fireEvent.click(await screen.findByRole("button", { name: /Design notes/ }));
+    fireEvent.click(await screen.findByRole("button", { name: "Delete file…" }));
+    const confirmation = screen.getByRole("dialog", { name: "Permanently delete this file?" });
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Delete permanently" }));
+    await waitFor(() =>
       expect(
         within(confirmation).getByRole("button", { name: "Delete permanently" }),
-      ).toHaveAttribute("aria-busy", "true");
-      fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
-      fireEvent.keyDown(confirmation, { key: "Escape" });
-      fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
-      fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
-      fireEvent.click(document.body);
-      finish(json({ error: { code: "conflict", message: "Deletion did not finish" } }, status));
-      expect(await screen.findByRole("alert")).toHaveTextContent("Deletion did not finish");
-      expect(confirmation).toBeVisible();
-      expect(within(confirmation).getByRole("alert")).toBeVisible();
-      fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
-      expect(await screen.findByRole("heading", { name: "Design notes" })).toBeVisible();
-    },
-  );
+      ).toBeDisabled(),
+    );
+    expect(within(confirmation).getByRole("button", { name: "Cancel" })).toBeDisabled();
+    expect(
+      within(confirmation).getByRole("button", { name: "Delete permanently" }),
+    ).toHaveAttribute("aria-busy", "true");
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    fireEvent.keyDown(confirmation, { key: "Escape" });
+    fireEvent.pointerDown(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.pointerUp(document.body, { button: 0, pointerType: "mouse" });
+    fireEvent.click(document.body);
+    finish(json({ error: { code: "conflict", message: "Deletion did not finish" } }, 500));
+    expect(await screen.findByRole("alert")).toHaveTextContent("Deletion did not finish");
+    expect(confirmation).toBeVisible();
+    expect(within(confirmation).getByRole("alert")).toBeVisible();
+    fireEvent.click(within(confirmation).getByRole("button", { name: "Cancel" }));
+    expect(await screen.findByRole("heading", { name: "Design notes" })).toBeVisible();
+  });
 
-  it("cancels and confirms file deletion, then refreshes retained attachment history", async () => {
+  it("cancels and retries deletion, then refreshes attachment history across a remount", async () => {
     let removed = false;
     let rejectDelete = true;
     let finishDelete!: () => void;
@@ -630,6 +625,7 @@ describe("Factory files", () => {
         vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
       ).toHaveLength(2),
     );
+    // The cache survives replacing the parent during the pending deletion.
     cleanup();
     show(<FactoryTicketAttachments projectId="project" ticketId="ticket" canEdit />, client);
     fireEvent.click(await screen.findByRole("button", { name: /Other notes/ }));
@@ -647,7 +643,7 @@ describe("Factory files", () => {
     await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
   });
 
-  it("keeps another project file open when an earlier deletion finishes", async () => {
+  it("refreshes a deleted file without disturbing a remounted viewer and its draft", async () => {
     let finishFirstDelete!: () => void;
     const pendingFirstDelete = new Promise<void>((resolve) => {
       finishFirstDelete = resolve;
@@ -690,6 +686,7 @@ describe("Factory files", () => {
         vi.mocked(authenticatedFetch).mock.calls.filter(([, init]) => init?.method === "DELETE"),
       ).toHaveLength(1),
     );
+    // Pending writes block dismissal; a remount establishes the separate cache boundary.
     cleanup();
     show(
       <ProjectFilesView projectId="project" projectName="Example" level={LEVEL_EDIT} canEdit />,

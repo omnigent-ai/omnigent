@@ -238,8 +238,15 @@ the header menu), and each place is a separate entry point.
   read it. Disabled beta and older servers without beta availability show no
   spend control.
   The board’s **Team** button opens the roles and role-session controls, starting
-  on the Lead.
-  Under **Reviews changes**, the project owner can use **Add reviewer** and each
+  on the Lead, whose instructions are its **Charter**. Its list runs **New team
+  member** (Managers and the owner), the Lead, the roles, a **Retired** group
+  whose **Restore** brings a role back, and **Routing**. A new member can start
+  from a role template (**Blank**, **Reviewer**, **Designer**, **PM**,
+  **Engineer**) that fills in its name and instructions, then **Add member**.
+  A member's name is edited in its header, and its agent and session settings
+  fold under **Agent & model**, marked **Project defaults** or **Custom**.
+  Under **Routing**, **Receives routed events** picks the router, and under
+  **Reviews changes**, the project owner can use **Add reviewer** and each
   role's **Remove** button to keep an ordered list of up to five reviewers.
   Any selected reviewer can approve changes; tickets entering review go to the
   first listed role. Additional reviewers must be roles created by a person.
@@ -738,8 +745,14 @@ the header menu), and each place is a separate entry point.
   **Write**, beside a rendered **Preview**, and **Save** stores it; a long
   mandate shows its size against the 32,000-byte limit. Everyone else who can
   read the project gets **View mandate**, a read-only rendered view, so a shared
-  Viewer's ⋯ menu holds only that item
-  (`web/src/projectHome/FactoryMandateDialog.test.tsx`). Lane
+  Viewer's ⋯ menu holds only that item. With beta available, agents' proposed
+  replacements show above it under **Proposed changes**, each as a line diff
+  against the current mandate with hidden characters spelled out as ⟨U+…⟩ and
+  counted in a warning; the owner and Managers **Accept** one to make it the
+  mandate (not while edits are unsaved) or **Dismiss** it, and others only read
+  them. If the proposals fail to load, the alert's **Try again** reads them again
+  and lists them. Proposals still listed after an Accept are marked as predating
+  it and can't be accepted (`web/src/projectHome/FactoryMandateDialog.test.tsx`). Lane
   headers show each stage's color, icon and, on hover, its instructions. Editors
   drag a card to another lane to move it (the ticket's Stage picker stays the
   keyboard way). **Collapse** shrinks a lane to a strip, remembered per project;
