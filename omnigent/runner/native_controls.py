@@ -1362,6 +1362,11 @@ def build_native_controls(
         # ``/effort`` also saves the level as the person's default for new
         # sessions; the guard puts their saved default back once Claude writes it.
         guard = await _begin_effort_default_guard(effort)
+        if guard is not None:
+            # Watch while typing: Claude saves as soon as the command runs.
+            task = asyncio.create_task(guard.watch(), name=f"keep-effort-default-{conv_id}")
+            _background_tasks.add(task)
+            task.add_done_callback(_background_tasks.discard)
         try:
             # An effort switch invalidates the prompt cache on a session with
             # history, so Claude Code asks to confirm; the chat UI cannot render
@@ -1386,12 +1391,6 @@ def build_native_controls(
                     ),
                 },
             )
-        finally:
-            # Even a failed injection may have typed the command, so always watch.
-            if guard is not None:
-                task = asyncio.create_task(guard.watch(), name=f"keep-effort-default-{conv_id}")
-                _background_tasks.add(task)
-                task.add_done_callback(_background_tasks.discard)
         return Response(status_code=204)
 
     async def _begin_effort_default_guard(effort: str) -> EffortDefaultGuard | None:

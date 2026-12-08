@@ -108,6 +108,22 @@ def test_overlapping_switches_all_restore_the_default_from_before_the_first(
     assert not list(private_tmp.glob("omnigent-*/claude-effort/*.json"))
 
 
+def test_a_default_the_person_changes_mid_switch_is_the_one_later_restores_keep(
+    private_tmp: Path, tmp_path: Path
+):
+    path = tmp_path / "settings.json"
+    path.write_text(json.dumps({"effortLevel": "medium"}), encoding="utf-8")
+    guard = EffortDefaultGuard("high", path)
+    guard.begin()
+    # The person picks low as their default while the switch to high is pending.
+    path.write_text(json.dumps({"effortLevel": "low"}), encoding="utf-8")
+    assert guard.settle() is False
+    _claude_saves(path, "high")
+    assert guard.settle() is True
+    assert _settings(path) == {"effortLevel": "low"}
+    guard.end()
+
+
 @pytest.mark.asyncio
 async def test_the_watch_undoes_claudes_save_and_then_stops(private_tmp: Path, tmp_path: Path):
     path = tmp_path / "settings.json"

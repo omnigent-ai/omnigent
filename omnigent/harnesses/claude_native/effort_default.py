@@ -5,8 +5,8 @@ sessions: ``effortLevel`` in their ``settings.json``, top-level and per model un
 ``modelSettings``. A live switch from Omnigent should change only its own session.
 Each switch therefore records the saved effort values before it types ``/effort``,
 and a watcher puts back any value that Claude rewrote to a level a pending switch
-asked for. A value the person sets to some other level meanwhile is left alone, and
-nothing else in the file is touched.
+asked for. A value the person sets to some other level meanwhile is kept, and later
+restores put that one back instead. Nothing else in the file is touched.
 
 Switches on one host share one record per settings file, kept under a file lock, so
 overlapping switches all restore the values from before the first of them.
@@ -113,6 +113,32 @@ def restore_efforts(
         if not isinstance(now, str) or now == before or now not in levels:
             continue
         _put_back(settings, key, before)
+        changed = True
+    return changed
+
+
+def adopt_own_changes(
+    baseline: dict[EffortKey, Any], current: Mapping[EffortKey, Any], levels: Collection[str]
+) -> bool:
+    """Take into *baseline* each saved effort the person changed themselves.
+
+    A value that differs from *baseline* and isn't a level a pending switch asked for
+    wasn't saved by Claude for that switch, so it's the person's new default.
+
+    :param baseline: The saved efforts to restore, edited in place.
+    :param current: The saved efforts now, from :func:`saved_efforts`.
+    :param levels: The levels pending switches asked for, e.g. ``{"high"}``.
+    :returns: Whether *baseline* changed.
+    """
+    changed = False
+    for key in set(current) | set(baseline):
+        now = current.get(key, _MISSING)
+        if now == baseline.get(key, _MISSING) or (isinstance(now, str) and now in levels):
+            continue
+        if now is _MISSING:
+            baseline.pop(key, None)
+        else:
+            baseline[key] = now
         changed = True
     return changed
 
@@ -243,7 +269,11 @@ class EffortDefaultGuard:
             if settings is None:
                 return False
             levels = {entry["level"] for entry in record["switches"].values()}
-            if not restore_efforts(settings, _baseline_of(record), levels):
+            baseline = _baseline_of(record)
+            if adopt_own_changes(baseline, saved_efforts(settings), levels):
+                record["baseline"] = [[list(key), value] for key, value in baseline.items()]
+                self._record_path.write_text(json.dumps(record), encoding="utf-8")
+            if not restore_efforts(settings, baseline, levels):
                 return False
             _write_settings(self.settings_path, settings)
             return True
