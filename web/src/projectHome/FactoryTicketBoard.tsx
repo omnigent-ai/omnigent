@@ -34,6 +34,7 @@ import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useViewerId } from "@/hooks/useViewerId";
 import { useElementWidth } from "@/hooks/useElementWidth";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
+import { useInertRef } from "@/hooks/useInertRef";
 import { useResizablePanel } from "@/hooks/useResizablePanel";
 import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
@@ -240,6 +241,8 @@ function FactoryProjectHome({
   // The tool the page loads with leaves focus alone; one opened afterwards takes it.
   const [loadedTool, setLoadedTool] = useState(selectedTool);
   if (loadedTool !== null && selectedTool !== loadedTool) setLoadedTool(null);
+  // A phone's tool covers the ticket, which stays mounted but out of reach until it closes.
+  const ticketPanelRef = useInertRef<HTMLElement>(phone && selectedTool !== null, panelRef);
   const resize = useResizablePanel(
     ticketId !== null && !expanded && !phone,
     40,
@@ -590,7 +593,7 @@ function FactoryProjectHome({
       </div>
       {ticketId !== null && (
         <aside
-          ref={panelRef}
+          ref={ticketPanelRef}
           tabIndex={-1}
           aria-label="Ticket"
           data-escape-owner=""

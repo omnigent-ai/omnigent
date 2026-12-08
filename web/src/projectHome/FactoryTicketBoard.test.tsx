@@ -4627,12 +4627,21 @@ describe("Factory project tools", () => {
     expect(await screen.findByRole("tabpanel", { name: "Team" })).toBeInTheDocument();
     expect(screen.getByTestId("project-session-panel")).toHaveTextContent("Chat with lead-1");
     expect(screen.getByRole("complementary", { name: "Ticket" })).toBeInTheDocument();
+    expect(screen.getByRole("complementary", { name: "Ticket" })).not.toHaveAttribute("inert");
 
     fireEvent.click(screen.getByRole("tab", { name: "Team" }));
     expect(screen.queryByRole("tabpanel")).toBeNull();
     expect(screen.getByTestId("project-session-panel")).toHaveTextContent("Chat with lead-1");
     expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
     expect(screen.getByTestId("location")).toHaveTextContent("chat=lead-1");
+
+    // Beside a ticket on desktop, Escape closes the chat first and leaves Team open.
+    fireEvent.click(screen.getByRole("tab", { name: "Team" }));
+    await screen.findByRole("tabpanel", { name: "Team" });
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await waitFor(() => expect(screen.getByTestId("location")).not.toHaveTextContent("chat="));
+    expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
+    expect(screen.getByRole("tabpanel", { name: "Team" })).toBeInTheDocument();
   });
 
   it("hides Files behind an open ticket until the ticket closes", async () => {
@@ -4819,8 +4828,13 @@ describe("Factory project tools", () => {
       override: serveRoster(),
     });
     renderHome(true, "/projects/Payments?tab=rules", { factoryAvailable: true });
-    const rules = await screen.findByRole("region", { name: "Rules overview" });
+    const rules = await screen.findByRole("region", { name: "Rules content" });
     expect(screen.queryByRole("button", { name: "Team" })).toBeNull();
+    fireEvent.click(
+      within(screen.getByRole("navigation", { name: "Rules sections" })).getByRole("link", {
+        name: "Who approves what",
+      }),
+    );
     fireEvent.click(await within(rules).findByRole("button", { name: "Edit team and routing" }));
     expect(await screen.findByRole("dialog", { name: "Team" })).toBeInTheDocument();
   });
@@ -4856,12 +4870,16 @@ describe("Factory project tools", () => {
       const coveringTeam = await screen.findByRole("tabpanel", { name: "Team" });
       const teamHeading = within(coveringTeam).getByRole("heading", { name: "Team" });
       await waitFor(() => expect(teamHeading).toHaveFocus());
+      // The covered ticket and its chat stay mounted but can't take focus.
+      const coveredTicket = screen.getByTestId("factory-ticket-panel").closest("aside");
+      expect(coveredTicket).toHaveAttribute("inert");
       fireEvent.keyDown(teamHeading, { key: "Escape" });
       expect(screen.queryByRole("tabpanel", { name: "Team" })).toBeNull();
       expect(screen.getByRole("button", { name: "Project actions for Payments" })).toHaveFocus();
       expect(screen.getByTestId("location")).toHaveTextContent(`ticket=${TICKET_ID}`);
       expect(screen.getByTestId("location")).toHaveTextContent("chat=lead-1");
       expect(screen.getByTestId("project-session-panel")).toHaveTextContent("Chat with lead-1");
+      expect(coveredTicket).not.toHaveAttribute("inert");
 
       // Closing the chat, then going back to the board, returns the board for the tools below.
       fireEvent.click(screen.getByRole("button", { name: "Close panel" }));
@@ -8893,6 +8911,7 @@ describe("Rules contents", () => {
       expect(screen.getByRole("textbox", { name: "Comment" })).toHaveValue("Unsent Rules draft");
       // Rules opens sharing itself; the board's toolbar has no Share button to click.
       expect(screen.queryByRole("button", { name: "Share" })).toBeNull();
+      select("Ownership & access");
       fireEvent.click(within(rules).getByRole("button", { name: "Edit access" }));
       await screen.findByTestId("factory-share-dialog");
       // Losing Manager closes it, and getting Manager back doesn't reopen it.
