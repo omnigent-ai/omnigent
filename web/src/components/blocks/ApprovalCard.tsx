@@ -64,6 +64,7 @@ import {
 } from "@/lib/askUserQuestion";
 import { askUserQuestionSignature } from "@/lib/askUserQuestionDrafts";
 import { splitSentSessionMentions } from "@/lib/composerMentions";
+import { approvalHeading, isBuiltInPolicyName, withoutPolicyPrefix } from "@/lib/approvalText";
 import { isNativePolicyName, nativeCodingAgentForPolicyName } from "@/lib/nativeCodingAgents";
 import { formatPreview } from "@/lib/previewFormat";
 import type { RenderItem } from "@/lib/renderItems";
@@ -536,13 +537,20 @@ export function ApprovalCard({
   // that asked — and show nothing when the stamp names no vendor. A real policy
   // name renders verbatim so users can tell which of their policies asked.
   const isNativePolicy = isNativePolicyName(policyName);
+  // A built-in policy's `__` name is internal, so its prompts carry a plain heading instead.
+  const builtInPolicy = isBuiltInPolicyName(policyName);
   const policyLabel = isNativePolicy
     ? (nativeCodingAgentForPolicyName(policyName)?.displayName ?? "")
-    : policyName;
-  // Native prompts also stamp a constant, internal-sounding phase
-  // ("pre_tool_use", "codex_command_approval", ...). It carries no
-  // information the card doesn't already show, so hide it for them.
-  const showPhase = phase !== "" && !isNativePolicy;
+    : builtInPolicy
+      ? ""
+      : policyName;
+  // Native and built-in prompts also stamp a constant, internal-sounding phase
+  // ("pre_tool_use", "tool_call", ...). It carries no information the card
+  // doesn't already show, so hide it for them.
+  const showPhase = phase !== "" && !isNativePolicy && !builtInPolicy;
+  // The engine writes "<policy name>: <reason>"; the title already says who asked.
+  const shownMessage = withoutPolicyPrefix(message, policyName);
+  const pendingHeading = approvalHeading(policyName, message) ?? "Approval required";
   const askUserQuestionTitle = questionPromptTitle(policyName, phase, message);
 
   const fileEditDiff = useMemo(
@@ -965,7 +973,7 @@ export function ApprovalCard({
               </>
             ) : showGatingMessage ? (
               <>
-                <ElicitationMessage message={message} className="whitespace-pre-line" />
+                <ElicitationMessage message={shownMessage} className="whitespace-pre-line" />
                 {agyPermission?.actionDescription && (
                   <span
                     className="text-sm text-muted-foreground"
@@ -1029,7 +1037,7 @@ export function ApprovalCard({
               ? askUserQuestionTitle
               : isMultiChoice
                 ? "Choose an option"
-                : "Approval required"}
+                : pendingHeading}
         {policyLabel && !isAskUserQuestion && !isExitPlanMode && (
           <span className="text-muted-foreground text-sm">· {policyLabel}</span>
         )}
@@ -1076,7 +1084,7 @@ export function ApprovalCard({
           </>
         ) : (
           <>
-            <ElicitationMessage message={message} className="whitespace-pre-line" />
+            <ElicitationMessage message={shownMessage} className="whitespace-pre-line" />
             {agyPermission?.actionDescription && (
               <span className="text-sm text-muted-foreground" data-testid="agy-action-description">
                 {agyPermission.actionDescription}

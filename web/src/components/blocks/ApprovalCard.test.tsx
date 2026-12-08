@@ -45,6 +45,52 @@ afterEach(() => {
   cleanup();
 });
 
+describe("ApprovalCard — plain wording for a built-in policy's prompt", () => {
+  it("heads a new automation plainly and drops the internal policy name", () => {
+    render(
+      <ApprovalCard
+        elicitationId="elic_task"
+        message={
+          "__ask_on_scheduled_task_change: Agent wants to create scheduled task 'Slack mentions intake'.\n" +
+          "Task permission setting: agent default (no task override)\nApprove?"
+        }
+        phase="tool_call"
+        policyName="__ask_on_scheduled_task_change"
+        contentPreview=""
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+      />,
+    );
+
+    const card = screen.getByTestId("approval-card");
+    expect(card).toHaveTextContent("Approve a new automation: Slack mentions intake");
+    expect(card).toHaveTextContent("Agent wants to create scheduled task 'Slack mentions intake'.");
+    expect(card).not.toHaveTextContent("__ask_on_scheduled_task_change");
+    expect(card).not.toHaveTextContent("(tool_call)");
+  });
+
+  it("keeps a person's own policy name, without repeating it in the message", () => {
+    render(
+      <ApprovalCard
+        elicitationId="elic_own"
+        message="approve_shell_commands: Approve running rm -rf /tmp/cache?"
+        phase="tool_call"
+        policyName="approve_shell_commands"
+        contentPreview="rm -rf /tmp/cache"
+        requestedSchema={{}}
+        status="pending"
+        response={null}
+      />,
+    );
+
+    const card = screen.getByTestId("approval-card");
+    expect(card).toHaveTextContent("Approval required· approve_shell_commands");
+    expect(card).toHaveTextContent("Approve running rm -rf /tmp/cache?");
+    expect(card).not.toHaveTextContent("approve_shell_commands: Approve");
+  });
+});
+
 describe("ApprovalCard — binary approve/reject", () => {
   it("renders Approve and Reject buttons when requestedSchema has no enum", () => {
     // Policy-ASK and PermissionRequest cards arrive with an empty
