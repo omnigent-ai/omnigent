@@ -2021,48 +2021,6 @@ describe("omnigent SDK pending input", () => {
       });
       expect(trigger.focus).not.toHaveBeenCalled();
       expect(other.focus).not.toHaveBeenCalled();
-
-      // Parent-focus loss without changing the iframe's activeElement must also suppress restore.
-      const trigger2 = focusableTrigger();
-      const parentBlur = await showFrom(trigger2);
-      Object.assign(parentBlur.document, { hasFocus: () => false });
-      parentBlur.hostPort.postMessage({
-        v: 1,
-        kind: "event",
-        event: "sessions.pendingInputClosed",
-        token: "t1",
-        answered: false,
-        returnFocus: true,
-      });
-      await expect(parentBlur.shown).resolves.toEqual({ answered: false });
-      await new Promise((resolve) => {
-        setTimeout(resolve, FOCUS_SETTLE_MS);
-      });
-      expect(trigger2.focus).not.toHaveBeenCalled();
-    });
-
-    it("does not restore focus when the client is disposed before the restore runs", async () => {
-      const trigger = focusableTrigger();
-      const { hostPort, client, shown } = await showFrom(trigger);
-
-      hostPort.postMessage({
-        v: 1,
-        kind: "event",
-        event: "sessions.pendingInputClosed",
-        token: "t1",
-        answered: true,
-        returnFocus: true,
-      });
-      await new Promise((resolve) => {
-        setTimeout(resolve, 0);
-      });
-      client.dispose();
-
-      await expect(shown).resolves.toEqual({ answered: true });
-      await new Promise((resolve) => {
-        setTimeout(resolve, FOCUS_SETTLE_MS);
-      });
-      expect(trigger.focus).not.toHaveBeenCalled();
     });
 
     it("does not move focus when the client is disposed", async () => {

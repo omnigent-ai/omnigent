@@ -1375,21 +1375,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     pendingInputShown.delete(token);
     shown.resolve(Object.freeze({ answered: answered }));
     if (returnFocus) {
-      // The space re-renders the control when its answer resolves; focus once that has settled.
-      if (restoreFocusTimer !== null) clearTimeout(restoreFocusTimer);
-      restoreFocusTimer = setTimeout(function () {
-        restoreFocusTimer = null;
-        // Leave focus alone once the viewer has moved it inside or outside the space, or the client is gone.
-        var active = document.activeElement;
-        var stillWhereSheetLeftIt = !active || active === document.body || active === shown.trigger;
-        var frameHasFocus = typeof document.hasFocus !== 'function' || document.hasFocus();
-        if (disposed || !frameHasFocus || !stillWhereSheetLeftIt) return;
-        var target = focusReturnTarget(shown);
-        if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
-      }, 100);
+      // The host already waited for the space to settle and verified focus stayed in the space
+      // frame, so restore immediately without a second timer that could race a parent-page click.
+      var active = document.activeElement;
+      var stillWhereSheetLeftIt = !active || active === document.body || active === shown.trigger;
+      if (disposed || !stillWhereSheetLeftIt) return;
+      var target = focusReturnTarget(shown);
+      if (target && typeof target.focus === 'function') target.focus({ preventScroll: true });
     }
   }
-  var restoreFocusTimer = null;
   // The space can re-render the control that opened the answer UI, so its old node may be gone; the
   // interactive element now at the same spot is the control the viewer used.
   function focusReturnTarget(shown) {
@@ -1424,7 +1418,6 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     Array.from(pendingInputShown.keys()).forEach(function (token) {
       settlePendingInputShown(token, false, false);
     });
-    if (restoreFocusTimer !== null) clearTimeout(restoreFocusTimer);
     Array.from(pendingInputChips).forEach(function (entry) {
       dropPendingInputChip(entry);
     });
