@@ -61,6 +61,7 @@ export interface Branding {
 
 /** Release features understood by this frontend build. */
 export type FeatureKey =
+  | "core_hardening"
   | "codex_plan_at_launch"
   | "sandbox_profiles"
   | "usage_page"

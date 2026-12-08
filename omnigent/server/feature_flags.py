@@ -27,6 +27,7 @@ _RETIRED_FEATURES = frozenset({"custom_agents_settings_ui", "gadgets"})
 class Feature(StrEnum):
     """Canonical release-feature keys accepted by ``OMNIGENT_FEATURES``."""
 
+    CORE_HARDENING = "core_hardening"
     SANDBOX_PROFILES = "sandbox_profiles"
     SESSION_ORCHESTRATION = "session_orchestration"
     SCRIPTED_SESSIONS = "scripted_sessions"
@@ -119,6 +120,13 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         owner="server",
         review_by_release="0.32.0",
         frontend_visible=False,
+        default_enabled=False,
+    ),
+    FeatureDefinition(
+        feature=Feature.CORE_HARDENING,
+        description="Non-Factory hardening changes, off by default; each turns on together.",
+        owner="server",
+        review_by_release="0.24.0",
         default_enabled=False,
     ),
     FeatureDefinition(

@@ -45,6 +45,7 @@ def test_unset_or_empty_uses_feature_defaults(environ: dict[str, str]) -> None:
         }
     )
     assert flags.frontend_dict() == {
+        "core_hardening": False,
         "sandbox_profiles": False,
         "usage_page": False,
         "harness_install": False,
@@ -568,3 +569,14 @@ def test_space_sharing_is_on_by_default_and_backend_only() -> None:
     disabled = resolve_feature_flags({FEATURES_ENV_VAR: "-space_sharing"})
     assert not disabled.enabled(Feature.SPACE_SHARING)
     assert "space_sharing" not in disabled.frontend_dict()
+
+
+@pytest.mark.parametrize(
+    ("override", "enabled"),
+    [("", False), ("core_hardening", True), ("-core_hardening", False)],
+)
+def test_core_hardening_is_opt_in_and_frontend_visible(override: str, enabled: bool) -> None:
+    flags = resolve_feature_flags({FEATURES_ENV_VAR: override})
+
+    assert flags.enabled(Feature.CORE_HARDENING) is enabled
+    assert flags.frontend_dict()["core_hardening"] is enabled

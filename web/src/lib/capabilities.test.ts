@@ -254,6 +254,7 @@ describe("resolveServerInfo release features", () => {
   it("keeps boolean feature values and drops malformed entries", async () => {
     const parsed = await probe({
       features: {
+        core_hardening: true,
         usage_page: true,
         harness_install: false,
         automations_v2: true,
@@ -261,17 +262,20 @@ describe("resolveServerInfo release features", () => {
       },
     });
     expect(parsed.features).toEqual({
+      core_hardening: true,
       usage_page: true,
       harness_install: false,
       automations_v2: true,
     });
     const { isFeatureEnabled } = await import("./capabilities");
     expect(isFeatureEnabled(parsed, "automations_v2")).toBe(true);
+    expect(isFeatureEnabled(parsed, "core_hardening")).toBe(true);
   });
 
   it("defaults missing features off", async () => {
     const { isFeatureEnabled } = await import("./capabilities");
     const parsed = await probe({});
+    expect(isFeatureEnabled(parsed, "core_hardening")).toBe(false);
     expect(isFeatureEnabled(parsed, "usage_page")).toBe(false);
     expect(isFeatureEnabled(parsed, "harness_install")).toBe(false);
     expect(isFeatureEnabled(parsed, "canvas")).toBe(false);
