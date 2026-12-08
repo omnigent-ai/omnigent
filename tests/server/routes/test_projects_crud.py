@@ -564,15 +564,17 @@ async def test_agents_create_and_edit_their_own_identities_but_not_the_owners(
 
 async def test_only_the_owner_edits_the_leads_charter_and_only_the_lead_reads_it(
     project_client: httpx.AsyncClient,
+    db_uri: str,
 ) -> None:
     """The Lead lists with its charter; agents can't write it, nobody renames or deletes it."""
     created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
-    agent = {ORCHESTRATION_SOURCE_HEADER: created["main_session_id"]}
+    agent = _as_agent(db_uri, created["main_session_id"])
     lead_path = f"/v1/projects/{created['id']}/identities/orchestrator"
     saved = await project_client.patch(lead_path, json={"instructions": "  Batch reviews.  "})
     assert (saved.json()["name"], saved.json()["instructions"]) == ("Lead", "Batch reviews.")
     refused = await project_client.patch(lead_path, json={"instructions": "x"}, headers=agent)
     assert refused.status_code == 403
+    assert "Only the project's people can edit the Lead" in refused.text
     renamed = await project_client.patch(lead_path, json={"name": "Boss", "instructions": "x"})
     assert renamed.status_code == 400
     assert (await project_client.delete(lead_path)).status_code == 400
@@ -603,6 +605,7 @@ async def test_only_the_owner_edits_the_leads_charter_and_only_the_lead_reads_it
     assert (stored["model"], stored["effort"]) == ("m2", "high")
     refused = await project_client.patch(lead_path, json={"model": "m3"}, headers=agent)
     assert refused.status_code == 403
+    assert "Only the project's people can edit the Lead" in refused.text
     reset = await project_client.patch(lead_path, json={"effort": ""})
     assert (reset.json()["model"], reset.json()["effort"]) == ("m2", None)
 
