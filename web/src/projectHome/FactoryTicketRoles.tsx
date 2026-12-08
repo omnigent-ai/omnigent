@@ -240,10 +240,12 @@ function SessionCard({
       ) : (
         <BotIcon aria-hidden className="mt-0.5 size-5 shrink-0 text-muted-foreground" />
       )}
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm">
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm group-data-[columns=1]/ticket:flex-row group-data-[columns=1]/ticket:flex-wrap group-data-[columns=1]/ticket:items-center group-data-[columns=1]/ticket:gap-x-2">
         <span className="font-medium wrap-anywhere">{name}</span>
-        <span className="text-muted-foreground wrap-anywhere">{card.involvement}</span>
-        <span className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-xs">
+        <span className="text-muted-foreground wrap-anywhere group-data-[columns=1]/ticket:flex-1">
+          {card.involvement}
+        </span>
+        <span className="flex flex-wrap items-center gap-x-3 gap-y-1 pt-0.5 text-xs group-data-[columns=1]/ticket:ml-auto">
           <span
             data-testid="factory-role-status"
             className="flex items-center gap-1.5 text-muted-foreground"
@@ -274,9 +276,11 @@ function UnboundRoleCard({ card }: { card: TicketRoleCard & { role: ProjectIdent
       className="flex min-w-0 items-start gap-2.5 rounded-lg px-2 py-2"
     >
       <FactoryAvatar name={card.role.name} colorKey={card.role.id} className="mt-0.5" />
-      <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm">
+      <span className="flex min-w-0 flex-1 flex-col gap-0.5 text-sm group-data-[columns=1]/ticket:flex-row group-data-[columns=1]/ticket:flex-wrap group-data-[columns=1]/ticket:items-center group-data-[columns=1]/ticket:gap-x-2">
         <span className="font-medium wrap-anywhere">{card.role.name}</span>
-        <span className="text-muted-foreground wrap-anywhere">{card.involvement}</span>
+        <span className="text-muted-foreground wrap-anywhere group-data-[columns=1]/ticket:flex-1">
+          {card.involvement}
+        </span>
         <span data-testid="factory-role-status" className="pt-0.5 text-xs text-muted-foreground">
           No session
         </span>

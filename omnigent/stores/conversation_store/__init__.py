@@ -26,6 +26,17 @@ from omnigent.util.session_lifecycle import CLOSED_LABEL_KEY
 
 _logger = logging.getLogger(__name__)
 
+
+@dataclass(frozen=True)
+class DeliveryClaim:
+    """Complete a pinned receipt atomically with its destination input."""
+
+    conversation_id: str
+    label_key: str
+    expected: str
+    completed: str
+
+
 # Pending inputs share the item store, but are not harness transcript history yet.
 PENDING_INPUT_RESPONSE_ID = "pending_input"
 STARTUP_LABEL = "omnigent.startup"
@@ -245,6 +256,18 @@ SCHEDULED_TASK_SOURCE_LABEL_KEY = "omnigent.scheduled_task_source"
 # sibling session, directly or through other launches. Forks drop it.
 SCHEDULED_TASK_LAUNCH_LABEL_KEY = "omnigent.scheduled_task_launch"
 
+# Server-owned monitoring state. Readers must use stuck_tool_call_labels_are_valid;
+# labels describe a stuck call only while the stored session is running.
+STUCK_LABEL_KEY = "omnigent.stuck"
+# A receipt or pending destination for one item, never for a later call.
+STUCK_NOTIFIED_LABEL_KEY = "omnigent.stuck.notified"
+
+
+def stuck_tool_call_labels_are_valid(conversation: Conversation) -> bool:
+    """Only a stored running, unarchived session can have an active stuck-call label."""
+    return conversation.live_status == "running" and not conversation.archived
+
+
 # Compare-and-swap rounds swap_label tries before giving up on a contended label.
 _LABEL_SWAP_ATTEMPTS = 5
 
@@ -332,6 +355,8 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     # Closing seals only that child (a stopped side chat, a closed sub-agent);
     # forking it is how the user continues it as a session of its own.
     CLOSED_LABEL_KEY,
+    STUCK_LABEL_KEY,
+    STUCK_NOTIFIED_LABEL_KEY,
     SIDE_CHAT_LABEL_KEY,
     SIDE_CHAT_SOURCE_LABEL_KEY,
     _SANDBOX_REPO_LABEL_KEY,
@@ -709,6 +734,8 @@ class ConversationStore(ABC):
         """
         self.storage_location = storage_location
         self.conversation_storage_location = conversation_storage_location
+        # The app supplies a query-free opt-in while the stuck-call checker is installed.
+        self.stuck_tool_call_cleanup_enabled: Callable[[], bool] | None = None
         self._delete_hooks: list[Callable[[Sequence[DeletedConversation]], None]] = []
 
     def has_stored_conversation(self, conversation_id: str) -> bool:
@@ -1131,6 +1158,8 @@ class ConversationStore(ABC):
         self,
         conversation_id: str,
         items: list[NewConversationItem],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
     ) -> list[ConversationItem]:
         """
         Append items to a conversation. Assigns a globally unique
@@ -1151,6 +1180,9 @@ class ConversationStore(ABC):
             e.g. ``"conv_abc123"``.
         :param items: List of :class:`NewConversationItem` objects
             to persist.
+        :param delivery_claim: When provided, conditionally complete this receipt in
+            the same transaction as the input save. A lost claim raises CONFLICT
+            without saving anything. None preserves the ordinary append behavior.
         :returns: The persisted :class:`ConversationItem` list
             with store-assigned IDs and timestamps.
         """

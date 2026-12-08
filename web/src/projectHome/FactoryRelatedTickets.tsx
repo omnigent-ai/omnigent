@@ -7,7 +7,11 @@ import { copyText } from "@/lib/clipboard";
 import { factoryKeys, listRelatedTickets, type FactoryStage } from "@/lib/factoryApi";
 import { Link, useLocation, useRebasePath, useSearchParams } from "@/lib/routing";
 import { getShareableAppLink } from "@/lib/shareLink";
-import { PROJECT_PANEL_TICKET_PARAM, projectTicketPanelSearch } from "./projectHomeNavigation";
+import {
+  PROJECT_ID_PARAM,
+  PROJECT_PANEL_TICKET_PARAM,
+  projectTicketPanelSearch,
+} from "./projectHomeNavigation";
 
 export function FactoryRelatedTickets({
   projectId,
@@ -86,14 +90,13 @@ export function FactoryRelatedTickets({
 
 /** Copies the absolute link that opens this ticket on its project's board. */
 export function CopyTicketLinkButton({ ticketId }: { ticketId: string }) {
-  const { pathname } = useLocation();
+  const { pathname, search } = useLocation();
   const rebasePath = useRebasePath();
   function copy() {
-    const url = getShareableAppLink(
-      pathname,
-      rebasePath,
-      new URLSearchParams({ [PROJECT_PANEL_TICKET_PARAM]: ticketId }),
-    );
+    const params = new URLSearchParams({ [PROJECT_PANEL_TICKET_PARAM]: ticketId });
+    const projectId = new URLSearchParams(search).get(PROJECT_ID_PARAM);
+    if (projectId !== null) params.set(PROJECT_ID_PARAM, projectId);
+    const url = getShareableAppLink(pathname, rebasePath, params);
     void copyText(url).then(
       () => toast.success("Link copied"),
       () => toast.error("Couldn’t copy the link", { description: url }),

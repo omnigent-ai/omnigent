@@ -8892,7 +8892,9 @@ describe("a new automation's random minute", () => {
 
   async function chooseTriggerType(label: string) {
     fireEvent.keyDown(screen.getByTestId("task-trigger-type"), { key: "Enter" });
-    fireEvent.click(await screen.findByRole("option", { name: label }));
+    fireEvent.click(
+      await within(screen.getByRole("listbox")).findByRole("option", { name: label }),
+    );
     if (label === "Schedule") openAutomationSection("Schedule");
   }
 
@@ -8943,6 +8945,15 @@ describe("a new automation's random minute", () => {
     await chooseTriggerType("Slack");
     await chooseTriggerType("Schedule");
     expect(timeField()).toHaveValue("09:30 AM");
+  });
+
+  it("keeps the polling interval when a schedule draft switches back to Slack", async () => {
+    vi.spyOn(Math, "random").mockReturnValueOnce(0.5).mockReturnValue(0.9);
+    render(<CreateScheduledTaskDialog open onOpenChange={vi.fn()} initialTrigger="slack" />, {
+      info: AUTOMATION_INFO,
+    });
+    // Return to the saved Slack draft after opening its Schedule draft.
+    await chooseTriggerType("Schedule");
     await chooseTriggerType("Slack");
     fireEvent.change(screen.getByTestId("task-trigger-scope"), { target: { value: "support" } });
     fireEvent.change(screen.getByTestId("task-trigger-instructions"), {
