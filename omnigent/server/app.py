@@ -2868,16 +2868,23 @@ def create_app(
                 owner_scope=factory_owner_scope,
                 running_sessions=running_session_ids,
             )
-            if app.state.factory is not None and conversation_store is not None
+            if (
+                app.state.factory is not None
+                and conversation_store is not None
+                and app.state.factory.may_be_enabled()
+            )
             else None
         )
-        if stuck_tool_calls is not None:
+        if stuck_tool_calls is not None and conversation_store is not None:
+            conversation_store.stuck_tool_call_cleanup_enabled = factory_background_open
             stuck_tool_calls.start()
         try:
             with monitor_event_loop():
                 yield
         finally:
             if stuck_tool_calls is not None:
+                if conversation_store is not None:
+                    conversation_store.stuck_tool_call_cleanup_enabled = None
                 await stuck_tool_calls.stop()
             if factory_notifications is not None:
                 await factory_notifications.stop()

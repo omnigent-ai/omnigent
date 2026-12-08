@@ -519,6 +519,48 @@ def test_runner_session_status_pages_do_not_read_conversation_db(
         event.remove(store._conv_engine, "before_cursor_execute", unavailable)
 
 
+@pytest.mark.parametrize(
+    ("operation", "disabled_callback"),
+    [
+        ("status", False),
+        ("intentional", False),
+        ("orphan", False),
+        ("archive", False),
+        ("status", True),
+    ],
+)
+def test_factory_off_stop_paths_skip_monitor_cleanup(
+    store: SqlAlchemyConversationStore, operation: str, disabled_callback: bool
+) -> None:
+    # Disabled Factory must not add AP work to ordinary core lifecycle writes.
+    from tests._helpers.statements import recorded_statements
+
+    if disabled_callback:
+        store.stuck_tool_call_cleanup_enabled = lambda: False
+    conv = store.create_conversation(runner_id="stopped-runner")
+    store.set_session_live_status(conv.id, "running")
+    with recorded_statements(engines=[store._conv_engine]) as statements:
+        if operation == "status":
+            store.set_session_live_status(conv.id, "idle")
+        elif operation == "intentional":
+            assert store.settle_intentionally_stopped_session(conv.id, "stopped-runner")
+        elif operation == "orphan":
+            assert store.settle_orphaned_live_status(conv.id, 2**31)
+        else:
+            store.update_conversation(conv.id, archived=True)
+    if operation == "archive":
+        # Archive owns AP rows; only the additional monitor delete/savepoint is forbidden.
+        assert not any("SAVEPOINT" in sql.upper() for sql in statements)
+        assert not any(
+            sql.lstrip().upper().startswith("DELETE") and "conversation_labels" in sql
+            for sql in statements
+        )
+        assert store.get_conversation(conv.id).archived
+    else:
+        assert statements == []
+        assert store.get_conversation(conv.id).live_status == "idle"
+
+
 @pytest.mark.parametrize("cleanup_fails", [False, True])
 def test_intentional_stop_commits_before_bounded_label_cleanup(
     store: SqlAlchemyConversationStore, omnigent_db: Path, cleanup_fails: bool
@@ -530,6 +572,7 @@ def test_intentional_stop_commits_before_bounded_label_cleanup(
     from omnigent.db.enum_codecs import encode_session_live_status
     from tests._helpers.statements import recorded_statements
 
+    store.stuck_tool_call_cleanup_enabled = lambda: True
     conv = store.create_conversation(runner_id="runner-stopped")
     store.set_session_live_status(conv.id, "running")
     store.set_labels(

@@ -5608,6 +5608,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         self, conversation_id: str, *, session: Session | None = None
     ) -> None:
         """Best-effort cleanup; a stale label is inert after the stored status changes."""
+        enabled = self.stuck_tool_call_cleanup_enabled
+        if enabled is None:
+            return
 
         def clear(transaction: Session) -> None:
             transaction.execute(
@@ -5619,6 +5622,8 @@ class SqlAlchemyConversationStore(ConversationStore):
             )
 
         try:
+            if not enabled():
+                return
             if session is not None:
                 # A failed cleanup must not abort the surrounding archive transaction.
                 with session.begin_nested():

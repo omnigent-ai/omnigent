@@ -128,6 +128,7 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
     stores = SqlAlchemyConversationStore(db_uri)
     projects = SqlAlchemyProjectStore(db_uri)
     enabled = scenario != "factory-off"
+    stores.stuck_tool_call_cleanup_enabled = lambda: enabled
     factory = FactoryRuntime(
         db_uri,
         enabled_for=lambda _: enabled,
@@ -495,6 +496,7 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                             assert response.status_code == 200, response.text
             # Reopen stores and lose all checker memory, as a new server does.
             stores = SqlAlchemyConversationStore(db_uri)
+            stores.stuck_tool_call_cleanup_enabled = lambda: enabled
             delivery = InProcessTurnDelivery(app, ManagedStartupInputs(stores, HostRegistry()))
             check = StuckToolCallCheck(
                 factory,
