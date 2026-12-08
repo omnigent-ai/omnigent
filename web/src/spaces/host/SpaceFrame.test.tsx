@@ -1110,7 +1110,10 @@ describe("SpaceFrame", () => {
           expect.objectContaining({ token, answered: true }),
         ]);
       });
-      expect(eventsOf("sessions.pendingInput")).toEqual([expect.objectContaining({ items: [] })]);
+      // The sidebar still lists the session with nothing waiting, so the frame hears it was answered.
+      expect(eventsOf("sessions.pendingInput")).toEqual([
+        expect.objectContaining({ items: [], answered: ["sess_1"] }),
+      ]);
     });
 
     it("asks the frame to return focus when the viewer closes the sheet with Escape", async () => {
@@ -1208,6 +1211,9 @@ describe("SpaceFrame", () => {
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([
         expect.objectContaining({ token, answered: false }),
       ]);
+      expect(eventsOf("sessions.pendingInput")).toEqual([
+        expect.objectContaining({ items: [], answered: [] }),
+      ]);
     });
 
     it("shows a prompt mirrored into a parent under either session it is listed for", async () => {
@@ -1289,6 +1295,30 @@ describe("SpaceFrame", () => {
         expect(eventsOf("sessions.pendingInputClosed")).toEqual([
           expect.objectContaining({ token, answered: true }),
         ]),
+      );
+
+      // A mirrored child answered directly in its session or Inbox (without opening the space's
+      // popover) is still reported as answered when its parent row clears.
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [
+          { ...PROMPT, params: { ...PROMPT.params, target_session_id: "child_2" } },
+        ],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 1 }, server: { parent: 1 }, serverUpdatedAt: 1_700_000_500 });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: expect.arrayContaining([expect.objectContaining({ sessionId: "child_2" })]),
+        }),
+      );
+      vi.mocked(sessionsApi.getSession).mockResolvedValue({
+        pendingElicitations: [],
+      } as unknown as Awaited<ReturnType<typeof sessionsApi.getSession>>);
+      setCounts({ local: { parent: 0 }, server: { parent: 0 }, serverUpdatedAt: 1_700_000_600 });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: [],
+          answered: expect.arrayContaining(["child_2"]),
+        }),
       );
     });
 
@@ -1467,18 +1497,23 @@ describe("SpaceFrame", () => {
       await act(async () => {
         await Promise.resolve();
       });
-      // The card stays on screen, showing the prompt rather than Loading.
+      // The card stays on screen, showing the prompt rather than Loading, and the frame is not
+      // told the session was answered while submission is still in flight.
       const inFlightPopover = screen.getByTestId("space-pending-input-popover");
       expect(inFlightPopover).toHaveTextContent("Deploy to staging?");
       expect(inFlightPopover).not.toHaveTextContent("Loading…");
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+        items: [],
+        answered: [],
+      });
 
       await act(async () => {
         rejectAnswer(new Error("offline"));
         await Promise.resolve();
       });
       setCounts({ local: { sess_1: 1 }, server: { sess_1: 1 } });
-      // The card comes back to be answered again, and the frame heard nothing closed.
+      // The card comes back to be answered again, and the frame heard nothing closed or answered.
       await waitFor(() =>
         expect(
           within(screen.getByTestId("space-pending-input-popover")).getByRole("button", {
@@ -1487,6 +1522,10 @@ describe("SpaceFrame", () => {
         ).toBeEnabled(),
       );
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+        items: [expect.objectContaining({ sessionId: "sess_1" })],
+        answered: [],
+      });
 
       // Closed by the viewer before any answer landed: not answered.
       fireEvent.click(screen.getByRole("button", { name: "Close" }));
@@ -1499,6 +1538,23 @@ describe("SpaceFrame", () => {
         expect(eventsOf("sessions.pendingInputFocus")).toEqual([
           expect.objectContaining({ token }),
         ]),
+      );
+
+      // A later in-flight answer whose local list is already empty delivers answered once the
+      // server confirms it.
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 1 } });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: [],
+          answered: [],
+        }),
+      );
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: [],
+          answered: ["sess_1"],
+        }),
       );
     });
 

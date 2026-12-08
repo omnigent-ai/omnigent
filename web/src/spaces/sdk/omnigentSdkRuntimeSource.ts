@@ -197,7 +197,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       return;
     }
     if (data.kind === 'event' && data.event === 'sessions.pendingInput' && Array.isArray(data.items)) {
-      deliverPendingInput(data.items);
+      deliverPendingInput(data.items, data.answered);
       return;
     }
     if (data.kind === 'event' && data.event === 'sessions.pendingInputClosed' && typeof data.token === 'string') {
@@ -1362,12 +1362,15 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
     return button;
   }
 
-  function deliverPendingInput(items) {
+  var noPendingInputChange = Object.freeze({ answeredSessionIds: Object.freeze([]) });
+  function deliverPendingInput(items, answered) {
     pendingInputReports += 1;
     pendingInputItems = copyPendingInput(items);
     syncPendingInputChips(pendingInputItems);
+    var answeredIds = Array.isArray(answered) ? answered.filter(function (id) { return typeof id === 'string'; }) : [];
+    var change = Object.freeze({ answeredSessionIds: Object.freeze(answeredIds) });
     pendingInputListeners.slice().forEach(function (entry) {
-      try { entry.listener(pendingInputItems); } catch (error) { setTimeout(function () { throw error; }, 0); }
+      try { entry.listener(pendingInputItems, change); } catch (error) { setTimeout(function () { throw error; }, 0); }
     });
   }
   function onPendingInputChange(listener, onError) {
@@ -1381,7 +1384,7 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
       var report = pendingInputReports;
       setTimeout(function () {
         // A newer report already reached this listener: the one it was added with is out of date.
-        if (report === pendingInputReports && pendingInputListeners.indexOf(entry) !== -1) listener(current);
+        if (report === pendingInputReports && pendingInputListeners.indexOf(entry) !== -1) listener(current, noPendingInputChange);
       }, 0);
     } else if (!pendingInputSubscribing) {
       pendingInputSubscribing = true;
