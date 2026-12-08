@@ -272,9 +272,7 @@ def test_sqlite_bounds_match_between_migration_and_metadata(tmp_path: Path) -> N
     try:
         migrated_checks = _check_constraints(migrated)
         assert migrated_checks == _check_constraints(created)
-        # Every original payload or scalar column carries a bound. The optional
-        # ticket number deliberately has no database CHECK; the allocator owns
-        # its range in the later service rollout.
+        # Every column has a bound except the ticket number, whose range the allocator enforces.
         for table, columns in _COLUMNS.items():
             bounded = {
                 name.removeprefix(f"ck_{table}_").rsplit("_", 1)[0]
