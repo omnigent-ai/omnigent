@@ -2,7 +2,7 @@ import { McpRegistryPicker } from "@/components/McpRegistry";
 // Agent info surface: the MCP-server and policy badges, and the
 // header info-icon popover that displays them.
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   CheckIcon,
   CopyIcon,
@@ -58,6 +58,7 @@ import { nativeCodingAgentForAgentName } from "@/lib/nativeCodingAgents";
 import { copyText } from "@/lib/clipboard";
 import { useChatStore } from "@/store/chatStore";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { isFeatureEnabled } from "@/lib/capabilities";
 import { useSessionHostVersion } from "@/hooks/RunnerHealthProvider";
 
 const MCP_SERVERS_UPDATED_TOAST = (
@@ -1309,6 +1310,8 @@ interface AgentInfoProps {
   mcpDirty?: boolean;
   /** Update the controlled MCP restart-warning state. */
   onMcpDirtyChange?: (dirty: boolean) => void;
+  /** Leave out the cost block when the session overview shows it instead. */
+  hideSessionCost?: boolean;
 }
 
 /**
@@ -1332,6 +1335,7 @@ export function AgentInfoContent({
   onSubdialogOpenChange,
   mcpDirty,
   onMcpDirtyChange,
+  hideSessionCost = false,
 }: AgentInfoProps) {
   const servers = agent?.mcp_servers ?? [];
   const mcpEditable = agent?.mcp_servers_editable === true && isOwnerLevel(permissionLevel);
@@ -1377,7 +1381,9 @@ export function AgentInfoContent({
   // the owner) to know they've granted access to anyone else or made it
   // public. Mirrors the author-label gate in ChatPage.
   const viewerOwnsSession = owner != null && owner === viewerId;
-  const { data: ownerGrants } = usePermissions(viewerOwnsSession ? (sessionId ?? null) : null);
+  const { data: ownerGrants } = usePermissions(
+    viewerOwnsSession && sessionId ? { kind: "session", id: sessionId } : null,
+  );
   const isSessionShared = isSessionSharedWithOthers(owner ?? null, viewerId, ownerGrants);
 
   useEffect(() => {
@@ -1452,6 +1458,7 @@ export function AgentInfoContent({
         </div>
       )}
       {sessionId &&
+        !hideSessionCost &&
         (sessionCostUsd != null ||
           (usageByModel != null && Object.keys(usageByModel).length > 0)) && (
           <div className="flex flex-col gap-2 py-3">
@@ -1528,7 +1535,11 @@ export const HOVER_CLICK_GRACE_MS = 30;
  * which opens {@link AgentInfoContent} in a dialog. Self-hides when the agent has
  * neither tools nor policies.
  */
-export function AgentInfoButton({ agent, sessionId, permissionLevel }: AgentInfoProps) {
+export const AgentInfoButton = memo(function AgentInfoButton({
+  agent,
+  sessionId,
+  permissionLevel,
+}: AgentInfoProps) {
   const [open, setOpen] = useState(false);
   const [mcpDirty, setMcpDirty] = useState(false);
   const sessionStatus = useChatStore((s) => s.sessionStatus);
@@ -1542,6 +1553,9 @@ export function AgentInfoButton({ agent, sessionId, permissionLevel }: AgentInfo
   // the same gesture (pointer arrival + click) and would otherwise toggle the
   // just-hover-opened panel straight back shut. See HOVER_CLICK_GRACE_MS.
   const hoverOpenedAtRef = useRef(0);
+  // WIP(session_overview): desktop cost moves to the session overview; the mobile
+  // Agent info dialog keeps it.
+  const sessionOverview = isFeatureEnabled(useServerInfo(), "session_overview");
 
   useEffect(() => {
     return () => {
@@ -1646,7 +1660,7 @@ export function AgentInfoButton({ agent, sessionId, permissionLevel }: AgentInfo
       </Tooltip>
       <PopoverContent
         align="end"
-        className="menu-surface w-80 rounded-[12px] ring-0"
+        className="menu-surface max-h-[var(--radix-popover-content-available-height)] w-80 overflow-y-auto rounded-[12px] ring-0"
         data-testid="agent-info-panel"
         onPointerEnter={cancelCloseOnEnter}
         onPointerLeave={scheduleCloseOnLeave}
@@ -1675,6 +1689,7 @@ export function AgentInfoButton({ agent, sessionId, permissionLevel }: AgentInfo
           permissionLevel={permissionLevel}
           mcpDirty={mcpDirty}
           onMcpDirtyChange={setMcpDirty}
+          hideSessionCost={sessionOverview}
           onSubdialogOpenChange={(isOpen) => {
             subdialogOpenRef.current = isOpen;
           }}
@@ -1682,4 +1697,4 @@ export function AgentInfoButton({ agent, sessionId, permissionLevel }: AgentInfo
       </PopoverContent>
     </Popover>
   );
-}
+});

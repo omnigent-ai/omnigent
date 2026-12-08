@@ -1,3 +1,4 @@
+import { ServerRestartBanner } from "@/components/ServerRestartBanner";
 import { appConfig } from "./appConfig";
 import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
@@ -21,6 +22,7 @@ import { ExtensionProvider } from "./extensions/ExtensionProvider";
 import { createBootServerInfo, withBootTimeout } from "./lib/bootCapabilities";
 import { isLoginRedirectPending, resolveIdentity, setSessionHostResolver } from "./lib/identity";
 import { hideNativeChatTerminalBar } from "./lib/nativeChatTerminalBar";
+import { applyDesktopAppAttribute } from "./lib/desktopAppLayout";
 import { applyMacElectronShellAttribute } from "./lib/nativeBridge";
 import { applyMobileAppTargetAttribute } from "./lib/mobileAppTargets";
 import { initNativeInsets } from "./lib/nativeInsets";
@@ -34,6 +36,7 @@ import { migrateLegacyProjectFolderPagination } from "./lib/projectFolderPaginat
 import { applyThemePalette, readThemePalette } from "./lib/themePalette";
 import { applyCustomTheme, readCustomTheme } from "./lib/customTheme";
 import { initChatStore } from "./store/chatStore";
+import { followThemePaletteChanges } from "./store/themePalette";
 import "katex/dist/katex.min.css";
 import "streamdown/styles.css";
 import "./index.css";
@@ -87,6 +90,8 @@ initNativeInsets();
 
 // Scope the macOS frameless-window CSS from <html> before first paint.
 applyMacElectronShellAttribute();
+// Keep the desktop layout in the desktop app, whatever its window width.
+applyDesktopAppAttribute();
 applyMobileAppTargetAttribute();
 
 // The Chat/Terminal switcher lives in the header (ViewModeToggle) on every
@@ -115,6 +120,8 @@ migrateLegacyProjectFolderPagination();
 // so the app renders in the chosen theme rather than flashing the brand default.
 applyCustomTheme(readCustomTheme());
 applyThemePalette(readThemePalette());
+// The floating panel is a second window on this origin; it follows a palette changed in another.
+followThemePaletteChanges();
 
 // Probe /v1/info BEFORE the first render so the route table knows
 // whether to mount accounts routes. The probe is unauthed and the
@@ -159,6 +166,7 @@ function RootApp({ initialInfo }: { initialInfo: ServerInfo | "loading" }) {
       <QueryClientProvider client={queryClient}>
         <ExtensionProvider>
           <ThemeProvider>
+            <ServerRestartBanner />
             <TooltipProvider>
               <ImageLightboxProvider>
                 <BrowserRouter basename={getBasePath() || undefined}>

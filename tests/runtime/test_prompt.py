@@ -7,6 +7,7 @@ from typing import cast
 import pytest
 
 from omnigent.entities import ConversationItem, FunctionCallOutputData, MessageData
+from omnigent.harness_capabilities import InstructionDelivery
 from omnigent.runner.subagent_work import (
     _format_subagent_wake_notice,
 )
@@ -15,15 +16,22 @@ from omnigent.runtime.prompt import (
     EMBEDDED_BROWSER_PRIORITY_INSTRUCTION,
     SUBAGENT_WAKE_NOTICE_INSTRUCTION,
     SUBAGENT_WAKE_NOTICE_SHAPE,
+    WORKSPACE_IMAGE_INSTRUCTION,
     append_framework_instructions,
     build_instructions,
     build_instructions_nullable,
+    build_native_startup_instructions,
+    compose_delivered_instructions,
     history_to_input_items,
     raw_author_instructions,
 )
 from omnigent.spec import AgentSpec
+from omnigent.spec.types import SkillSpec
 from tests._image_fixtures import _TINY_PNG_BASE64
 
+_DEFAULT_FRAMEWORK_INSTRUCTIONS = (
+    f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+)
 _SAMPLE_FRAMEWORK_INSTRUCTION = "Framework instruction for testing build_instructions_nullable."
 
 
@@ -260,8 +268,7 @@ def test_framework_instructions_append_after_custom_prompts() -> None:
     )
 
     assert result == (
-        "Agent prompt\n\nRequest prompt\n\n"
-        f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\nFramework prompt"
+        f"Agent prompt\n\nRequest prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}\n\nFramework prompt"
     )
 
 
@@ -269,7 +276,7 @@ def test_empty_framework_instructions_do_not_change_default() -> None:
     spec = _spec(None)
 
     assert build_instructions(spec, None, [], framework_instructions=("", "   ")) == (
-        f"You are a helpful assistant.\n\n{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}"
+        f"You are a helpful assistant.\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}"
     )
 
 
@@ -279,11 +286,11 @@ def test_framework_only_instructions_use_shared_composer() -> None:
 
 def test_build_instructions_nullable_unauthored_never_fabricates_fallback() -> None:
     """No author text → the always-on framework guidance alone, never the
-    fabricated fallback (and never ``None``, since the embedded-browser
+    fabricated fallback (and never ``None``, since workspace-image
     guidance applies to every agent)."""
     spec = _spec(None)
     result = build_instructions_nullable(spec, None, [])
-    assert result == EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
+    assert result == _DEFAULT_FRAMEWORK_INSTRUCTIONS
     assert "You are a helpful assistant." not in result
 
 
@@ -292,13 +299,11 @@ def test_build_instructions_nullable_whitespace_only_treated_as_absent() -> None
     raw_author_instructions' non-empty/non-whitespace gate, so authored_present
     and composed agree on what counts as "authored"."""
     spec = _spec("   \n  ")
-    assert build_instructions_nullable(spec, None, []) == EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
+    assert build_instructions_nullable(spec, None, []) == _DEFAULT_FRAMEWORK_INSTRUCTIONS
     result = build_instructions_nullable(
         spec, None, [], framework_instructions=(_SAMPLE_FRAMEWORK_INSTRUCTION,)
     )
-    assert result == (
-        f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\n{_SAMPLE_FRAMEWORK_INSTRUCTION}"
-    )
+    assert result == (f"{_DEFAULT_FRAMEWORK_INSTRUCTIONS}\n\n{_SAMPLE_FRAMEWORK_INSTRUCTION}")
 
 
 def test_build_instructions_nullable_whitespace_only_per_request_treated_as_absent() -> None:
@@ -306,15 +311,11 @@ def test_build_instructions_nullable_whitespace_only_per_request_treated_as_abse
     the same non-empty/non-whitespace gate applies to both instruction
     sources, not just spec.instructions."""
     spec = _spec(None)
-    assert (
-        build_instructions_nullable(spec, "   \n  ", []) == EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
-    )
+    assert build_instructions_nullable(spec, "   \n  ", []) == _DEFAULT_FRAMEWORK_INSTRUCTIONS
     result = build_instructions_nullable(
         spec, "   \n  ", [], framework_instructions=(_SAMPLE_FRAMEWORK_INSTRUCTION,)
     )
-    assert result == (
-        f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\n{_SAMPLE_FRAMEWORK_INSTRUCTION}"
-    )
+    assert result == (f"{_DEFAULT_FRAMEWORK_INSTRUCTIONS}\n\n{_SAMPLE_FRAMEWORK_INSTRUCTION}")
 
 
 def test_build_instructions_nullable_authored_present() -> None:
@@ -324,8 +325,7 @@ def test_build_instructions_nullable_authored_present() -> None:
         spec, "Request prompt", [], framework_instructions=("Framework prompt",)
     )
     assert result == (
-        "Agent prompt\n\nRequest prompt\n\n"
-        f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\nFramework prompt"
+        f"Agent prompt\n\nRequest prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}\n\nFramework prompt"
     )
 
 
@@ -343,9 +343,7 @@ def test_build_instructions_nullable_framework_only_omits_fallback() -> None:
     result = build_instructions_nullable(
         spec, None, [], framework_instructions=(_SAMPLE_FRAMEWORK_INSTRUCTION,)
     )
-    assert result == (
-        f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\n{_SAMPLE_FRAMEWORK_INSTRUCTION}"
-    )
+    assert result == (f"{_DEFAULT_FRAMEWORK_INSTRUCTIONS}\n\n{_SAMPLE_FRAMEWORK_INSTRUCTION}")
     assert "You are a helpful assistant." not in (result or "")
 
     # The comparison this helper replaces would have misclassified the
@@ -378,12 +376,12 @@ def test_subagent_wake_instruction_added_for_dispatching_agents(
     result = build_instructions(dispatching, None, [], framework_instructions=("Turn note",))
     assert result == (
         f"Agent prompt\n\n{SUBAGENT_WAKE_NOTICE_INSTRUCTION}\n\n"
-        f"{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}\n\nTurn note"
+        f"{_DEFAULT_FRAMEWORK_INSTRUCTIONS}\n\nTurn note"
     )
 
     unauthored = _spec(None, agents=agents, spawn=spawn, builtins=builtins)
     assert build_instructions_nullable(unauthored, None, []) == (
-        f"{SUBAGENT_WAKE_NOTICE_INSTRUCTION}\n\n{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}"
+        f"{SUBAGENT_WAKE_NOTICE_INSTRUCTION}\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}"
     )
 
 
@@ -398,7 +396,7 @@ def test_embedded_browser_guidance_included_for_every_agent() -> None:
     """
     authored = _spec("Agent prompt")
     assert build_instructions(authored, None, []) == (
-        f"Agent prompt\n\n{EMBEDDED_BROWSER_PRIORITY_INSTRUCTION}"
+        f"Agent prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}"
     )
 
 
@@ -413,17 +411,20 @@ def test_embedded_browser_guidance_names_registered_tools() -> None:
         assert name in EMBEDDED_BROWSER_PRIORITY_INSTRUCTION
 
 
-def test_subagent_wake_notice_shape_matches_runner_notice() -> None:
+@pytest.mark.parametrize("pending", [None, 1, 2], ids=["count-free", "singular", "plural"])
+def test_subagent_wake_notice_shape_matches_runner_notice(pending: int | None) -> None:
     """
     The announced shape must track the notice the runner actually posts.
     """
-    expected = (
-        SUBAGENT_WAKE_NOTICE_SHAPE.replace("<agent>/<title>", "researcher/auth")
-        .replace("<status>", "completed")
-        .replace("<N>", "2")
+    expected = SUBAGENT_WAKE_NOTICE_SHAPE.replace("<agent>/<title>", "researcher/auth").replace(
+        "<status>", "completed"
     )
+    # Production uses no count; retain full-shape coverage for counted compatibility notices.
+    if pending is not None:
+        noun = "result" if pending == 1 else "results"
+        expected = expected.replace("— results waiting", f"— {pending} {noun} waiting")
     notice = _format_subagent_wake_notice(
-        agent="researcher", title="auth", status="completed", pending=2
+        agent="researcher", title="auth", status="completed", pending=pending
     )
     assert notice == expected
 
@@ -445,12 +446,16 @@ def test_raw_author_instructions_verbatim_and_none() -> None:
 def test_browser_guidance_omitted_when_browser_group_disabled() -> None:
     """
     With the ``browser_*`` tools unregistered, the prompt must not steer
-    the model toward them: author text composes alone, and an unauthored
-    spec yields ``None`` rather than guidance for tools it lacks.
+    the model toward them; workspace-image guidance still applies.
     """
     spec = _spec("You are a helpful assistant.", browser=False)
-    assert build_instructions_nullable(spec, None, []) == "You are a helpful assistant."
-    assert build_instructions_nullable(_spec(None, browser=False), None, []) is None
+    assert build_instructions_nullable(spec, None, []) == (
+        f"You are a helpful assistant.\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+    )
+    assert (
+        build_instructions_nullable(_spec(None, browser=False), None, [])
+        == WORKSPACE_IMAGE_INSTRUCTION
+    )
 
 
 def test_browser_group_disabled_keeps_wake_notice_for_spawning_agent() -> None:
@@ -458,5 +463,101 @@ def test_browser_group_disabled_keeps_wake_notice_for_spawning_agent() -> None:
     wake notice still rides its own dispatch gate."""
     spec = _spec(None, spawn=True, browser=False)
     result = build_instructions_nullable(spec, None, [])
-    assert result == SUBAGENT_WAKE_NOTICE_INSTRUCTION
+    assert result == f"{SUBAGENT_WAKE_NOTICE_INSTRUCTION}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
     assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in result
+
+
+def test_native_startup_instructions_keep_only_stable_image_guidance() -> None:
+    """Native startup preserves author text without unrelated tool/turn guidance."""
+    spec = _spec("  Follow the user's directions.  ", spawn=True)
+    result = build_native_startup_instructions(spec)
+    assert result == f"{spec.instructions}\n\n{WORKSPACE_IMAGE_INSTRUCTION}"
+    assert EMBEDDED_BROWSER_PRIORITY_INSTRUCTION not in result
+    assert SUBAGENT_WAKE_NOTICE_INSTRUCTION not in result
+    assert build_native_startup_instructions(None) == WORKSPACE_IMAGE_INSTRUCTION
+
+
+@pytest.mark.parametrize(
+    ("harness", "delivery", "text"),
+    [
+        (
+            "openai-agents",
+            InstructionDelivery.COMPOSED_PER_TURN,
+            f"Agent prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}",
+        ),
+        (
+            "claude-sdk",
+            InstructionDelivery.COMPOSED_SESSION_SNAPSHOT,
+            f"Agent prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}",
+        ),
+        (
+            "cursor",
+            InstructionDelivery.FIRST_USER_PREFIX,
+            f"Agent prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}",
+        ),
+        (
+            "claude-native",
+            InstructionDelivery.AGENT_STARTUP_ADDITIVE,
+            f"Agent prompt\n\n{WORKSPACE_IMAGE_INSTRUCTION}",
+        ),
+        ("cursor-native", InstructionDelivery.NOT_DELIVERED, None),
+        # An in-process harness that declares no mode is still handed the instructions.
+        (
+            "agents_sdk",
+            InstructionDelivery.UNKNOWN,
+            f"Agent prompt\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}",
+        ),
+    ],
+)
+def test_delivered_instructions_follow_the_harness_delivery_mode(
+    harness: str | None, delivery: InstructionDelivery, text: str | None
+) -> None:
+    delivered = compose_delivered_instructions(_spec("Agent prompt"), harness)
+
+    assert (delivered.delivery, delivered.text, delivered.skill_listing) == (delivery, text, None)
+
+
+def test_delivered_instructions_are_absent_for_an_undeclared_native_harness(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A terminal harness with no declared channel is not assumed to receive any."""
+    monkeypatch.setattr(
+        "omnigent.runtime.prompt.is_native_harness", lambda harness: harness == "new-native"
+    )
+
+    delivered = compose_delivered_instructions(_spec("Agent prompt"), "new-native")
+
+    assert (delivered.delivery, delivered.text) == (InstructionDelivery.UNKNOWN, None)
+
+
+def test_delivered_instructions_gate_the_fallback_line_per_harness() -> None:
+    """A gated harness gets nothing fabricated; the others get the fallback seed."""
+    spec = _spec(None)
+
+    assert compose_delivered_instructions(spec, "opencode-native").text == (
+        _DEFAULT_FRAMEWORK_INSTRUCTIONS
+    )
+    assert compose_delivered_instructions(spec, "hermes").text == _DEFAULT_FRAMEWORK_INSTRUCTIONS
+    assert compose_delivered_instructions(spec, "openai-agents").text == (
+        f"You are a helpful assistant.\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}"
+    )
+
+
+def test_delivered_instructions_report_the_skill_listing_only_when_injected() -> None:
+    spec = _spec("Agent prompt")
+    spec.skills = [SkillSpec(name="triage", description="Sort issues.", content="body")]
+    load_skill = [{"type": "function", "function": {"name": "load_skill"}}]
+    listing = "Available skills (use the load_skill tool to load one):\n- triage: Sort issues."
+
+    # The runner composes without tool schemas, so the prompt names no skills.
+    assert compose_delivered_instructions(spec, "openai-agents").skill_listing is None
+    injected = compose_delivered_instructions(
+        spec, "openai-agents", per_request_instructions="Request prompt", tool_schemas=load_skill
+    )
+    assert injected.skill_listing == listing
+    assert injected.text == (
+        f"Agent prompt\n\nRequest prompt\n\n{listing}\n\n{_DEFAULT_FRAMEWORK_INSTRUCTIONS}"
+    )
+    # A startup channel carries no listing whatever the turn's tools.
+    startup = compose_delivered_instructions(spec, "claude-native", tool_schemas=load_skill)
+    assert startup.skill_listing is None

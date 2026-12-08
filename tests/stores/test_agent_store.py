@@ -7,6 +7,7 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
 from threading import Barrier
+from typing import Any
 
 import pytest
 import sqlalchemy as sa
@@ -230,6 +231,106 @@ def test_list_asc_with_after_cursor(agent_store: SqlAlchemyAgentStore) -> None:
     all_ids = [a.id for a in page1.data + page2.data + page3.data]
     full_asc = agent_store.list(limit=100, order="asc")
     assert all_ids == [a.id for a in full_asc.data]
+
+
+@pytest.mark.parametrize("listing", ["asc", "desc", "project"])
+def test_list_pages_seek_the_cursor_among_rows_sharing_its_created_at(
+    agent_store: SqlAlchemyAgentStore, monkeypatch: pytest.MonkeyPatch, listing: str
+) -> None:
+    """Rows sharing a timestamp page by id, and each page seeks the whole sort key."""
+    monkeypatch.setattr("omnigent.stores.agent_store.sqlalchemy_store.now_epoch", lambda: 1_000)
+    project_id = uuid.uuid4().hex
+    for i in range(7):
+        agent_id = uuid.uuid4().hex
+        if listing == "project":
+            agent_store.create_project_agent(
+                agent_id,
+                f"agent-{i}",
+                f"{agent_id}/hash",
+                owner=None,
+                project_id=project_id,
+            )
+        else:
+            agent_store.create(agent_id, f"agent-{i}", f"{agent_id}/hash")
+
+    def page_after(limit: int, after: str | None = None):
+        if listing == "project":
+            return agent_store.list_project_agents(None, project_id, limit=limit, after=after)
+        return agent_store.list(limit=limit, after=after, order=listing)
+
+    everything = [a.id for a in page_after(100).data]
+    assert len(everything) == 7
+    statements: list[tuple[str, object]] = []
+
+    def capture(
+        _conn: object, _cursor: object, statement: str, params: object, *_: object
+    ) -> None:
+        if "LIMIT" in statement:
+            statements.append((statement, params))
+
+    sa.event.listen(agent_store._engine, "before_cursor_execute", capture)
+    try:
+        walked, after = [], None
+        while True:
+            page = page_after(3, after)
+            walked += [a.id for a in page.data]
+            if not page.has_more:
+                break
+            after = page.last_id
+        if listing != "project":
+            back = agent_store.list(limit=3, before=everything[3], order=listing)
+            assert [a.id for a in back.data] == everything[:3]
+    finally:
+        sa.event.remove(agent_store._engine, "before_cursor_execute", capture)
+
+    assert walked == everything
+    assert len(statements) >= 3
+    if agent_store._engine.dialect.name != "sqlite":
+        return
+    with agent_store._engine.connect() as connection:
+        for statement, params in statements[1:]:
+            plan = str(connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, params).all())
+            index = (
+                "ix_agents_owner_project_created"
+                if listing == "project"
+                else "ix_agents_kind_owner_created"
+            )
+            assert index in plan and "(created_at,id)" in plan, plan
+
+
+def test_list_mysql_deep_page_seeks_to_the_cursor(
+    agent_store: SqlAlchemyAgentStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """On MySQL a page deep in rows sharing one timestamp examines O(limit) rows."""
+    import re
+
+    if agent_store._engine.dialect.name != "mysql":
+        pytest.skip("MySQL execution-plan regression")
+    monkeypatch.setattr("omnigent.stores.agent_store.sqlalchemy_store.now_epoch", lambda: 1_000)
+    for i in range(600):
+        agent_store.create(uuid.uuid4().hex, f"agent-{i}", f"loc-{i}/hash")
+    with agent_store._engine.begin() as connection:
+        connection.exec_driver_sql("ANALYZE TABLE agents").all()
+    cursor = agent_store.list(limit=500, order="asc").data[-1].id
+    plans: list[str] = []
+
+    def explain(conn: Any, _cursor: object, statement: str, params: object, *_: object) -> None:
+        if statement.startswith("SELECT agents.") and "LIMIT" in statement:
+            plans.append(conn.exec_driver_sql("EXPLAIN ANALYZE " + statement, params).scalar_one())
+
+    sa.event.listen(agent_store._engine, "before_cursor_execute", explain)
+    try:
+        page = agent_store.list(limit=50, after=cursor, order="asc")
+    finally:
+        sa.event.remove(agent_store._engine, "before_cursor_execute", explain)
+
+    assert len(page.data) == 50
+    assert len(plans) == 1
+    assert "Index range scan" in plans[0], plans[0]
+    examined = [
+        float(value) for value in re.findall(r"actual time=[^)]*? rows=([\d.]+)", plans[0])
+    ]
+    assert examined and max(examined) <= 51, plans[0]
 
 
 # ── Update tests ───────────────────────────────────────────────
@@ -925,3 +1026,56 @@ def test_agent_updates_are_workspace_scoped(agent_store: SqlAlchemyAgentStore) -
     assert updated is not None and updated.version == 3
     with workspace_scope(42):
         assert agent_store.get(agent.id) == other
+
+
+def test_project_agent_pages_and_promotions_keep_ordinary_reads_unchanged(
+    agent_store: SqlAlchemyAgentStore, clock: None
+) -> None:
+    project, other_project = uuid.uuid4().hex, uuid.uuid4().hex
+    personal = _user_agent(agent_store, "personal")
+
+    def in_project(name: str, project_id: str = project, owner: str = _OWNER) -> Agent:
+        agent_id = uuid.uuid4().hex
+        return agent_store.create_project_agent(
+            agent_id, name, f"{agent_id}/{_SHA}", owner=owner, project_id=project_id
+        )
+
+    first, second = in_project("first"), in_project("second")
+    in_project("elsewhere", other_project)
+    in_project("bobs", owner="bob@example.com")
+    assert (first.project_id, personal.project_id) == (project, None)
+
+    page = agent_store.list_project_agents(_OWNER, project, limit=1)
+    assert _names(page) == ["second"] and page.has_more
+    rest = agent_store.list_project_agents(_OWNER, project, limit=1, after=page.last_id)
+    assert _names(rest) == ["first"] and not rest.has_more
+    assert _names(agent_store.list_user_agents(_OWNER)) == [
+        "elsewhere",
+        "second",
+        "first",
+        "personal",
+    ]
+    ordinary = agent_store.get(first.id)
+    scoped = agent_store.get_for_factory(first.id)
+    assert ordinary is not None and ordinary.project_id is None
+    assert scoped is not None and scoped.project_id == project
+
+    # Only the owner promotes, only from the agent's own project.
+    assert (
+        agent_store.promote_project_agent(second.id, owner=_OWNER, project_id=other_project)
+        is None
+    )
+    assert (
+        agent_store.promote_project_agent(second.id, owner="bob@example.com", project_id=project)
+        is None
+    )
+    assert agent_store.promote_project_agent(personal.id, owner=_OWNER, project_id=project) is None
+    promoted = agent_store.promote_project_agent(second.id, owner=_OWNER, project_id=project)
+    assert promoted is not None and promoted.project_id is None
+    assert _names(agent_store.list_user_agents(_OWNER)) == [
+        "elsewhere",
+        "second",
+        "first",
+        "personal",
+    ]
+    assert _names(agent_store.list_project_agents(_OWNER, project)) == ["first"]

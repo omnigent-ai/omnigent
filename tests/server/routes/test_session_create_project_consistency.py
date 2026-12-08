@@ -13,13 +13,16 @@ from fastapi import FastAPI
 from pydantic.version import version_short
 
 from omnigent.db.utils import builtin_agent_id
+from omnigent.errors import OmnigentError
 from omnigent.native._native_supersession import clear_replacement_create_body
 from omnigent.runtime.agent_cache import AgentCache
 from omnigent.server.app import create_app
-from omnigent.server.auth import UnifiedAuthProvider
+from omnigent.server.auth import LEVEL_OWNER, LEVEL_READ, UnifiedAuthProvider
+from omnigent.server.managed_hosts import parse_sandbox_config
 from omnigent.server.routes._session_create_validation import (
     resolve_project_session_create,
 )
+from omnigent.server.routes.sessions import routes_core
 from omnigent.server.schemas import (
     ProjectSessionCreateRequest,
     SessionCreateRequest,
@@ -29,8 +32,10 @@ from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
 from omnigent.stores.artifact_store.local import LocalArtifactStore
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
+from omnigent.stores.host_store import HostStore
 from omnigent.stores.permission_store.sqlalchemy_store import SqlAlchemyPermissionStore
 from omnigent.stores.project_store.sqlalchemy_store import SqlAlchemyProjectStore
+from tests._helpers.polling import poll_until_async
 from tests.server.helpers import build_agent_bundle
 
 pytestmark = pytest.mark.asyncio
@@ -105,6 +110,87 @@ async def test_omitted_values_are_filled_and_membership_is_immediate(
     assert body["agent_id"] == CUSTOM_AGENT_ID
     assert body["workspace"] == "/work/project"
     assert body["project_id"] == project_id
+
+
+@pytest.mark.parametrize("archived_workers", [False, True], ids=["all-live", "archived"])
+async def test_full_session_family_reuses_archived_workers(
+    project_create_client: httpx.AsyncClient,
+    db_uri: str,
+    archived_workers: bool,
+) -> None:
+    # Admission spans concurrent requests; detached workers must remain readable in the archive.
+    import asyncio
+
+    from omnigent.stores.conversation_store import (
+        ARCHIVED_AT_LABEL_KEY,
+        MAX_SESSION_FAMILY_MEMBERS,
+        family_pinned_label_key,
+    )
+
+    client = project_create_client
+    project_id = await _project(client, {"agent_id": CUSTOM_AGENT_ID})
+    created = await client.post(
+        "/v1/sessions", json={"project_id": project_id}, headers=_headers()
+    )
+    assert created.status_code == 201, created.text
+    source_id = created.json()["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    workers = []
+    for _ in range(MAX_SESSION_FAMILY_MEMBERS - 1):
+        worker = store.create_conversation(agent_id=CUSTOM_AGENT_ID)
+        store.add_new_sibling(source_id, worker.id, user_id=ALICE)
+        workers.append(worker.id)
+    body = {"agent_id": CUSTOM_AGENT_ID, "sibling_source_id": source_id}
+    if not archived_workers:
+        refused = await client.post("/v1/sessions", json=body, headers=_headers())
+        assert refused.status_code == 400, refused.text
+        assert "Archive finished sessions" in refused.text
+        assert len(store.get_session_family(source_id)) == MAX_SESSION_FAMILY_MEMBERS
+        return
+
+    store.set_family_pin(source_id, "123", user_id=ALICE)
+    store.set_family_pin(source_id, "456", user_id=BOB)
+    # Creation order differs from archive order; labels survive later session updates.
+    newer, oldest = workers[:2]
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    for worker_id, stamp in ((newer, "200"), (oldest, "100")):
+        permissions.grant(ALICE, worker_id, LEVEL_OWNER)
+        permissions.grant(BOB, worker_id, LEVEL_READ)
+        shared = await client.get(f"/v1/sessions/{worker_id}", headers=_headers(BOB))
+        assert shared.status_code == 200, shared.text
+        store.update_conversation(worker_id, archived=True)
+        store.set_labels(worker_id, {ARCHIVED_AT_LABEL_KEY: stamp})
+    admitted = await client.post("/v1/sessions", json=body, headers=_headers())
+    assert admitted.status_code == 201, admitted.text
+    members = {member.id for member in store.get_session_family(source_id)}
+    assert len(members) == MAX_SESSION_FAMILY_MEMBERS
+    assert oldest not in members and newer in members and admitted.json()["id"] in members
+
+    # Only one archived slot remains when two independent requests race for room.
+    outcomes = await asyncio.gather(
+        *(client.post("/v1/sessions", json=body, headers=_headers()) for _ in range(2))
+    )
+    assert sorted(response.status_code for response in outcomes) == [201, 400]
+    members = {member.id for member in store.get_session_family(source_id)}
+    assert len(members) == MAX_SESSION_FAMILY_MEMBERS
+    assert newer not in members
+    for worker_id in (oldest, newer):
+        # HTTP reads use the same permission path after family membership is removed.
+        store_row = store.get_conversation(worker_id)
+        assert store_row is not None and store_row.archived and store_row.family_id is None
+        assert store_row.project_id == project_id
+        assert family_pinned_label_key(ALICE) not in store_row.labels
+        assert store_row.labels[family_pinned_label_key(BOB)] == "456"
+        for user in (ALICE, BOB):
+            readable = await client.get(f"/v1/sessions/{worker_id}", headers=_headers(user))
+            assert readable.status_code == 200, readable.text
+            assert readable.json()["archived"] is True
+    for user in (ALICE, BOB):
+        archive = await client.get(
+            "/v1/sessions", params={"visibility": "archived"}, headers=_headers(user)
+        )
+        assert archive.status_code == 200, archive.text
+        assert {oldest, newer} <= {row["id"] for row in archive.json()["data"]}
 
 
 async def test_explicit_values_are_not_overridden(
@@ -380,7 +466,17 @@ async def test_legacy_multi_error_order_starts_with_agent_id(
     ]
 
 
-@pytest.mark.parametrize("config_field", [("workspace", 123), ("git", "yes")])
+@pytest.mark.parametrize(
+    "config_field",
+    [
+        ("workspace", 123),
+        ("git", "yes"),
+        # The proactive-agent guard reads agent_id only after it validates.
+        ("agent_id", 123),
+        ("agent_id", ["not", "an", "id"]),
+        ("agent_id", {"id": "x"}),
+    ],
+)
 async def test_malformed_project_config_is_structured_400(
     project_create_client: httpx.AsyncClient,
     config_field: tuple[str, object],
@@ -546,6 +642,37 @@ async def test_shared_chokepoint_is_reusable_by_non_route_creators(
     assert resolved.body.workspace == "/scheduled"
 
 
+async def test_a_project_default_cannot_bind_the_proactive_agent(
+    project_create_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """The hidden agent runs only on its schedule, whichever way a create names it."""
+    from omnigent.server.proactive_agent import PROACTIVE_AGENT_ID
+
+    # Seeded at boot, so a create that names it would otherwise find it.
+    SqlAlchemyAgentStore(db_uri).create(
+        PROACTIVE_AGENT_ID, "proactive", f"{CUSTOM_AGENT_ID}/bundle"
+    )
+    project_id = await _project(
+        project_create_client, {"agent_id": PROACTIVE_AGENT_ID, "workspace": "/work/project"}
+    )
+    response = await project_create_client.post(
+        "/v1/sessions", json={"project_id": project_id}, headers=_headers()
+    )
+    assert response.status_code == 400, response.text
+    assert "built-in schedule" in response.text
+    listed = await project_create_client.get("/v1/sessions", headers=_headers())
+    assert listed.json()["data"] == []
+    # Uploads and imports resolve project defaults through the same chokepoint.
+    project = SqlAlchemyProjectStore(db_uri).get(project_id, user_id=ALICE)
+    assert project is not None
+    with pytest.raises(OmnigentError, match="built-in schedule"):
+        await resolve_project_session_create(
+            body=ProjectSessionCreateRequest(project_id=project_id),
+            user_id=ALICE,
+            project_store=SqlAlchemyProjectStore(db_uri),
+        )
+
+
 def _import_payload(external_session_id: str, **extra: object) -> dict[str, object]:
     return {
         "source": "claude",
@@ -574,6 +701,7 @@ def _seed_claude_import_agent(db_uri: str) -> None:
 
 async def test_import_with_project_defaults_workspace_and_files_session(
     project_create_client: httpx.AsyncClient,
+    project_create_app: FastAPI,
     db_uri: str,
 ) -> None:
     """An import naming a project consumes the resolver's decisions for real."""
@@ -592,6 +720,29 @@ async def test_import_with_project_defaults_workspace_and_files_session(
     assert session.json()["workspace"] == "/work/import"
     assert session.json()["project_id"] == project_id
 
+    from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER
+    from omnigent.server.feature_flags import resolve_feature_flags
+    from tests.server.integration.test_sessions_attribution import _bind_runner
+
+    source_id = response.json()["session_id"]
+    project_create_app.state.feature_flags = resolve_feature_flags(
+        {"OMNIGENT_FEATURES": "factory"}
+    )
+    agent_headers = {
+        **_headers(),
+        **_bind_runner(db_uri, source_id),
+        ORCHESTRATION_SOURCE_HEADER: source_id,
+    }
+    inherited = await project_create_client.post(
+        "/v1/imports",
+        json=_import_payload("inherited-import"),
+        headers=agent_headers,
+    )
+    assert inherited.status_code == 201, inherited.text
+    imported = SqlAlchemyConversationStore(db_uri).get_conversation(inherited.json()["session_id"])
+    assert imported is not None and imported.project_id == project_id
+    assert imported.workspace is None
+
 
 async def test_import_with_unowned_or_unknown_project_is_404(
     project_create_client: httpx.AsyncClient,
@@ -607,3 +758,257 @@ async def test_import_with_unowned_or_unknown_project_is_404(
         )
         assert response.status_code == 404, response.text
         assert "Project not found" in response.text
+
+
+PROJECT_REPOSITORY_URL = "https://git.example.com/team/app.git"
+OTHER_REPOSITORY_URL = "https://git.example.com/team/other.git"
+
+
+@pytest.fixture()
+def managed_project_app(
+    project_create_app: FastAPI, db_uri: str, monkeypatch: pytest.MonkeyPatch
+) -> FastAPI:
+    """The project app with two sandbox providers and a recorder for managed launches.
+
+    :param project_create_app: The shared project-create app.
+    :param db_uri: Database the managed host store reads.
+    :param monkeypatch: Replaces the background launch with a recorder.
+    :returns: The same app, now able to provision managed sandboxes.
+    """
+    project_create_app.state.host_store = HostStore(db_uri)
+    project_create_app.state.sandbox_config = parse_sandbox_config(
+        {
+            "server_url": "https://managed-test.example.com",
+            "providers": [{"provider": "modal"}, {"provider": "daytona"}],
+        }
+    )
+    launches: list[dict[str, object]] = []
+
+    async def record_launch(**kwargs: object) -> None:
+        launches.append(kwargs)
+
+    monkeypatch.setattr(routes_core, "_run_managed_launch", record_launch)
+    project_create_app.state.recorded_launches = launches
+    return project_create_app
+
+
+def _launched(app: FastAPI) -> tuple[list[str], str | None]:
+    """The repositories and provider of the single managed launch the app recorded."""
+    (launch,) = app.state.recorded_launches
+    repos = [
+        repo.url if repo.branch is None else f"{repo.url}#{repo.branch}"
+        for repo in launch["repos"]
+    ]
+    return repos, launch["provider"]
+
+
+async def _await_launch(app: FastAPI) -> None:
+    await poll_until_async(lambda: app.state.recorded_launches, timeout_s=5)
+
+
+MANAGED_PROJECT_CONFIG: dict[str, object] = {
+    "agent_id": CUSTOM_AGENT_ID,
+    "repository": {"url": PROJECT_REPOSITORY_URL, "branch": "main"},
+    "sandbox_provider": "modal",
+}
+
+
+@pytest.mark.parametrize("shape", ["json", "multipart"])
+async def test_managed_project_defaults_reach_the_launch(
+    managed_project_app: FastAPI,
+    project_create_client: httpx.AsyncClient,
+    shape: str,
+) -> None:
+    """A managed create from a sandbox project launches its saved repository and provider."""
+    project_id = await _project(project_create_client, MANAGED_PROJECT_CONFIG)
+    if shape == "json":
+        response = await project_create_client.post(
+            "/v1/sessions",
+            json={"project_id": project_id, "host_type": "managed"},
+            headers=_headers(),
+        )
+    else:
+        response = await project_create_client.post(
+            "/v1/sessions",
+            data={"metadata": json.dumps({"project_id": project_id, "host_type": "managed"})},
+            files={
+                "bundle": (
+                    "agent.tar.gz",
+                    build_agent_bundle(name="managed-project-upload"),
+                    "application/gzip",
+                )
+            },
+            headers=_headers(),
+        )
+    assert response.status_code == 201, response.text
+    await _await_launch(managed_project_app)
+    assert _launched(managed_project_app) == ([f"{PROJECT_REPOSITORY_URL}#main"], "modal")
+
+
+@pytest.mark.parametrize(
+    ("extra", "expected_repos", "expected_provider"),
+    [
+        ({}, [f"{PROJECT_REPOSITORY_URL}#main"], "modal"),
+        ({"workspaces": []}, [], "modal"),
+        ({"workspace": None}, [], "modal"),
+        ({"workspaces": None}, [], "modal"),
+        ({"sandbox_provider": None}, [f"{PROJECT_REPOSITORY_URL}#main"], None),
+        (
+            {"sandbox_provider": "daytona", "workspaces": [OTHER_REPOSITORY_URL]},
+            [OTHER_REPOSITORY_URL],
+            "daytona",
+        ),
+    ],
+    ids=[
+        "omitted",
+        "empty-workspaces-list-wins",
+        "null-workspace-wins",
+        "null-workspaces-wins",
+        "null-provider-wins",
+        "explicit-provider-and-repos",
+    ],
+)
+async def test_explicit_managed_fields_override_project_defaults(
+    managed_project_app: FastAPI,
+    project_create_client: httpx.AsyncClient,
+    extra: dict[str, object],
+    expected_repos: list[str],
+    expected_provider: str | None,
+) -> None:
+    """Only omitted fields take the project's repository and provider."""
+    project_id = await _project(project_create_client, MANAGED_PROJECT_CONFIG)
+    response = await project_create_client.post(
+        "/v1/sessions",
+        json={"project_id": project_id, "host_type": "managed", **extra},
+        headers=_headers(),
+    )
+    assert response.status_code == 201, response.text
+    await _await_launch(managed_project_app)
+    assert _launched(managed_project_app) == (expected_repos, expected_provider)
+
+
+async def test_non_managed_and_placement_creates_take_no_saved_repository(db_uri: str) -> None:
+    """Connected-host, sibling and non-managed creates never inherit the saved repository."""
+    project_store = SqlAlchemyProjectStore(db_uri)
+    project = project_store.create(
+        "687b7cb7ac30abf4debfaa578d052ec6",
+        "placement-matrix",
+        ALICE,
+        {**MANAGED_PROJECT_CONFIG, "workspace": "/work/project"},
+    )
+
+    host = await resolve_project_session_create(
+        body=ProjectSessionCreateRequest(
+            project_id=project.id, host_id="host_abc", workspace="/work/other"
+        ),
+        user_id=ALICE,
+        project_store=project_store,
+    )
+    assert host.body.workspaces is None
+    assert host.body.workspace == "/work/other"
+
+    sibling = await resolve_project_session_create(
+        body=ProjectSessionCreateRequest(
+            project_id=project.id,
+            agent_id=CUSTOM_AGENT_ID,
+            host_type="managed",
+            sibling_source_id="conv_source",
+        ),
+        user_id=ALICE,
+        project_store=project_store,
+    )
+    assert sibling.body.workspaces is None
+    assert sibling.body.sandbox_provider is None
+
+    external = await resolve_project_session_create(
+        body=ProjectSessionCreateRequest(project_id=project.id),
+        user_id=ALICE,
+        project_store=project_store,
+    )
+    assert external.body.workspaces is None
+    assert external.body.workspace == "/work/project"
+
+
+async def test_unconfigured_saved_provider_creates_on_the_default_provider(
+    managed_project_app: FastAPI,
+    project_create_client: httpx.AsyncClient,
+) -> None:
+    """A JSON managed create whose saved provider was removed still launches, on the default."""
+    project_id = await _project(
+        project_create_client,
+        {"agent_id": CUSTOM_AGENT_ID, "sandbox_provider": "withdrawn"},
+    )
+    response = await project_create_client.post(
+        "/v1/sessions",
+        json={"project_id": project_id, "host_type": "managed"},
+        headers=_headers(),
+    )
+    assert response.status_code == 201, response.text
+    await _await_launch(managed_project_app)
+    assert _launched(managed_project_app) == ([], None)
+
+
+@pytest.mark.parametrize("launchable", [("modal",), ()], ids=["offered", "withdrawn"])
+async def test_saved_provider_is_inherited_only_while_the_server_offers_it(
+    db_uri: str, launchable: tuple[str, ...]
+) -> None:
+    """A saved provider that is no longer configured is not inherited into the create."""
+    project_store = SqlAlchemyProjectStore(db_uri)
+    project = project_store.create(
+        "987b7cb7ac30abf4debfaa578d052ec6",
+        f"provider-{len(launchable)}",
+        ALICE,
+        {**MANAGED_PROJECT_CONFIG, "repository": None},
+    )
+    resolved = await resolve_project_session_create(
+        body=ProjectSessionCreateRequest(project_id=project.id, host_type="managed"),
+        user_id=ALICE,
+        project_store=project_store,
+        launchable_sandbox_providers=launchable,
+    )
+    assert resolved.body.sandbox_provider == ("modal" if launchable else None)
+
+
+async def test_managed_child_inherits_its_parent_instead_of_project_defaults(db_uri: str) -> None:
+    """A child of a managed session keeps its parent's placement, not the project's."""
+    project_store = SqlAlchemyProjectStore(db_uri)
+    project = project_store.create(
+        "887b7cb7ac30abf4debfaa578d052ec6",
+        "child-inherits",
+        ALICE,
+        MANAGED_PROJECT_CONFIG,
+    )
+    child = await resolve_project_session_create(
+        body=ProjectSessionCreateRequest(
+            project_id=project.id,
+            agent_id=CUSTOM_AGENT_ID,
+            host_type="managed",
+            parent_session_id="conv_parent",
+        ),
+        user_id=ALICE,
+        project_store=project_store,
+    )
+    assert child.body.sandbox_provider is None
+    assert child.body.workspaces is None
+
+
+async def test_legacy_string_repository_is_ignored_without_failing_the_create(db_uri: str) -> None:
+    """A repository saved as a bare string or with extra keys is ignored, not an error."""
+    project_store = SqlAlchemyProjectStore(db_uri)
+    for index, repository in enumerate(
+        [PROJECT_REPOSITORY_URL, {"url": PROJECT_REPOSITORY_URL, "extra": 1}]
+    ):
+        project = project_store.create(
+            f"787b7cb7ac30abf4debfaa578d05{index}ec6",
+            f"legacy-repository-{index}",
+            ALICE,
+            {"agent_id": CUSTOM_AGENT_ID, "repository": repository, "sandbox_provider": "modal"},
+        )
+        resolved = await resolve_project_session_create(
+            body=ProjectSessionCreateRequest(project_id=project.id, host_type="managed"),
+            user_id=ALICE,
+            project_store=project_store,
+            launchable_sandbox_providers=("modal",),
+        )
+        assert resolved.body.workspaces is None
+        assert resolved.body.sandbox_provider == "modal"

@@ -30,21 +30,14 @@ const _PARK_ATTEMPT_TIMEOUT_MS = 240_000;
 const _PARK_TOTAL_BUDGET_MS = 86_400_000;
 // Budget for retrying genuinely transient transport errors (connect
 // refused / reset / 5xx) before failing CLOSED. Distinct from the long park
-// budget: a server that is actually down should resolve quickly (fail
-// closed) rather than hang, so the transient-error budget is short.
-const _TRANSIENT_RETRY_BUDGET_MS = 30_000;
+// budget. Generated configs carry the shared native policy outage budget;
+// the default also covers configs written by older launchers.
+const _TRANSIENT_RETRY_BUDGET_MS = 180_000;
 const _TRANSIENT_RETRY_INITIAL_BACKOFF_MS = 1_000;
 const _TRANSIENT_RETRY_MAX_BACKOFF_MS = 10_000;
-// A genuine connect error (refused / reset) throws fast — well under the
-// per-attempt park timeout. A legitimate long-poll abort only throws once
-// our own _PARK_ATTEMPT_TIMEOUT_MS timer fires (the server held the
-// connection open the whole time). We use the attempt's elapsed wall-time
-// to disambiguate the two even when controller.signal.aborted has already
-// flipped true (the abort-timer race): only an attempt that
-// survived to ~the per-attempt timeout is treated as a re-attachable park;
-// anything that failed materially sooner is a genuine transport error and
-// is charged against the transient budget (→ eventually fail CLOSED).
-const _PARK_REATTACH_MIN_ELAPSED_MS = _PARK_ATTEMPT_TIMEOUT_MS - 5_000;
+// A poll held for at least ten seconds is healthy. A proxy cut resets the
+// outage budget and reattaches immediately; fast failures back off instead.
+const _PARK_REATTACH_MIN_ELAPSED_MS = 10_000;
 // Cap on consecutive raw POLICY_ACTION_ASK rounds that never collapse to a
 // hard verdict. A writable session's ASK is resolved server-side (the gate
 // parks and returns ALLOW/DENY); a *raw* ASK that keeps coming back means the
@@ -200,7 +193,9 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
     ? { "content-type": "application/json", authorization: `Bearer ${relay.token}` }
     : { "content-type": "application/json", ...freshAuthHeaders(config.authHeaders) };
 
-  let transientDeadline = Date.now() + _TRANSIENT_RETRY_BUDGET_MS;
+  const transientBudgetMs = config.policyRetryBudgetMs ?? _TRANSIENT_RETRY_BUDGET_MS;
+  // Healthy waiting does not spend the continuous-outage budget.
+  let transientDeadline = null;
   let transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
   let emptyResponses = 0;
 
@@ -234,20 +229,27 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
     } catch (_err) {
       if ((callerSignal && callerSignal.aborted) || Date.now() >= parkDeadline) return null;
       if (timer) clearTimeout(timer);
-      const aborted = !!(controller && controller.signal.aborted);
       const elapsed = Date.now() - attemptStart;
-      const reattachFloor = Math.min(
-        _PARK_REATTACH_MIN_ELAPSED_MS,
-        Math.max(attemptMs - 5_000, attemptMs * 0.8),
-      );
-      const isLongPollReattach = aborted && elapsed >= reattachFloor;
+      const code = _err?.cause?.code;
+      const neverConnected = [
+        "UND_ERR_CONNECT_TIMEOUT", "ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN",
+        "ETIMEDOUT", "ENETUNREACH", "EHOSTUNREACH",
+      ].includes(code);
+      const establishedSever = [
+        "UND_ERR_SOCKET", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT",
+      ].includes(code);
+      const isLongPollReattach = !neverConnected
+        && elapsed >= _PARK_REATTACH_MIN_ELAPSED_MS
+        && (controller?.signal.aborted || establishedSever);
       if (isLongPollReattach) {
         if (Date.now() >= parkDeadline) return null;
-        transientDeadline = Date.now() + _TRANSIENT_RETRY_BUDGET_MS;
+        transientDeadline = null;
         transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
         continue;
       }
-      if (Date.now() + transientBackoff >= transientDeadline) return null;
+      if (transientDeadline === null) transientDeadline = attemptStart + transientBudgetMs;
+      const retryAt = Date.now() + transientBackoff;
+      if (retryAt >= transientDeadline || retryAt >= parkDeadline) return null;
       await sleep(transientBackoff, signal);
       transientBackoff = Math.min(
         transientBackoff * 2,
@@ -263,7 +265,10 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
     if (!resp.ok) {
       if (resp.status === 404 || resp.status === 405) return _UNSUPPORTED_ENDPOINT;
       if (resp.status >= 500) {
-        if (Date.now() + transientBackoff >= transientDeadline) return null;
+        // An HTTP error alone does not prove the server held the request.
+        if (transientDeadline === null) transientDeadline = attemptStart + transientBudgetMs;
+        const retryAt = Date.now() + transientBackoff;
+        if (retryAt >= transientDeadline || retryAt >= parkDeadline) return null;
         await sleep(transientBackoff, signal);
         transientBackoff = Math.min(
           transientBackoff * 2,
@@ -277,7 +282,7 @@ async function postParkedJson(config, relayPath, serverPath, payload, {
     if (!text && retryEmpty) {
       // Bound empty proxy responses; explicit server cancellation never re-parks.
       if (++emptyResponses >= 3 || Date.now() >= parkDeadline) return null;
-      transientDeadline = Date.now() + _TRANSIENT_RETRY_BUDGET_MS;
+      transientDeadline = null;
       transientBackoff = _TRANSIENT_RETRY_INITIAL_BACKOFF_MS;
       // A server that answers immediately (consumed tombstone, a proxy that
       // ends the long poll) would otherwise spin here with no delay.
@@ -380,7 +385,8 @@ async function evalNativePolicyHttp(config, toolName, args) {
     if (json.result === "POLICY_ACTION_DENY") {
       return { block: true, reason: json.reason || "blocked by Omnigent policy" };
     }
-    if (json.result !== "POLICY_ACTION_ASK") return { block: false, reason: "" };
+    if (json.result === "POLICY_ACTION_ALLOW") return { block: false, reason: "" };
+    if (json.result !== "POLICY_ACTION_ASK") return failClosedVerdict();
     if (round + 1 < _MAX_RAW_ASK_ROUNDS) await sleep(_TRANSIENT_RETRY_INITIAL_BACKOFF_MS);
   }
   return failClosedVerdict();
@@ -2537,6 +2543,9 @@ module.exports = function (pi) {
     agentRunning = false;
     setOmnigentStatus(config, ctx, "idle");
     activeResponseId = null;
+    // Accepted prompts that Pi never consumed (discarded queue, extension
+    // commands) must not hide a later prompt consumed without ``input``.
+    if (!ctx?.hasPendingMessages?.()) unconsumedMirroredPrompts.length = 0;
     // Last-chance usage capture from the agent loop's final message set, in
     // case neither ``message_end`` nor ``turn_end`` carried usage for some
     // call. ``event.messages`` may hold the whole conversation; the
@@ -2688,23 +2697,15 @@ module.exports = function (pi) {
     await postToolResult(event, currentResponseId());
   });
 
-  pi.on("input", async (event, ctx) => {
-    rememberContext(ctx);
-    setOmnigentStatus(config, ctx, "running");
-    const text = event && typeof event.text === "string" ? event.text : "";
-    if (!text) return;
-    await pendingSettingsChange;
-    // Route TUI input once. Stop after a final decision or failure so later
-    // prompts do not repeatedly wait for an unreachable server.
-    if (!turnRoutingDone && event.source !== "extension" && !text.startsWith("/")) {
-      const decision = await routeTurn(config, text, modelReference(ctx && ctx.model));
-      if (!decision || decision.terminal || decision.action === "route") {
-        turnRoutingDone = true;
-      }
-      if (decision && decision.action === "route" && decision.model) {
-        await applyModelChange(pi, config, ctx, decision.model);
-      }
-    }
+  // Prompts mirrored from ``input`` that Pi has not consumed yet. Pi fires
+  // ``input`` when it accepts a prompt, including queued steers and
+  // follow-ups, so Chat shows the prompt right away. ``message_start`` then
+  // skips these so an accepted prompt appears once, while a prompt that
+  // reaches Pi without an ``input`` callback is still mirrored.
+  const unconsumedMirroredPrompts = [];
+  const UNCONSUMED_MIRRORED_PROMPTS_CAP = 64;
+
+  function mirrorUserPrompt(text) {
     const responseId = newResponseId("user");
     history.enqueue(
       {
@@ -2717,6 +2718,49 @@ module.exports = function (pi) {
       },
       `pi:user:${responseId}`,
     );
+  }
+
+  pi.on("input", async (event, ctx) => {
+    rememberContext(ctx);
+    setOmnigentStatus(config, ctx, "running");
+    const text = event && typeof event.text === "string" ? event.text : "";
+    if (!text) return;
+    // Mirror before any await: Pi runs the prompt even when this handler
+    // fails later, so a settings or routing failure must not drop it from Chat.
+    mirrorUserPrompt(text);
+    unconsumedMirroredPrompts.push(text);
+    if (unconsumedMirroredPrompts.length > UNCONSUMED_MIRRORED_PROMPTS_CAP) {
+      unconsumedMirroredPrompts.shift();
+    }
+    await pendingSettingsChange;
+    // Route TUI input once. Stop after a final decision or failure so later
+    // prompts do not repeatedly wait for an unreachable server.
+    if (!turnRoutingDone && event.source !== "extension" && !text.startsWith("/")) {
+      const decision = await routeTurn(config, text, modelReference(ctx && ctx.model));
+      if (!decision || decision.terminal || decision.action === "route") {
+        turnRoutingDone = true;
+      }
+      if (decision && decision.action === "route" && decision.model) {
+        await applyModelChange(pi, config, ctx, decision.model);
+      }
+    }
+  });
+
+  pi.on("message_start", async (event, ctx) => {
+    const message = event ? event.message : undefined;
+    if (messageRole(message) !== "user") return;
+    rememberContext(ctx);
+    const text = textFromMessage(message);
+    if (!text) return;
+    // Pi expands skill commands and prompt templates after ``input``, so the
+    // consumed text can differ from the accepted one; the oldest unconsumed
+    // prompt is then the one being consumed.
+    const index = unconsumedMirroredPrompts.indexOf(text);
+    if (index !== -1 || unconsumedMirroredPrompts.length) {
+      unconsumedMirroredPrompts.splice(index === -1 ? 0 : index, 1);
+      return;
+    }
+    mirrorUserPrompt(text);
   });
 
   pi.on("message_end", async (event, ctx) => {
