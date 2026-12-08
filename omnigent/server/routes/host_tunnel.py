@@ -44,6 +44,7 @@ from omnigent.host.frames import (
     HostCreateDirResultFrame,
     HostCreateWorktreeResultFrame,
     HostDetectCredentialsResultFrame,
+    HostDiskStatusFrame,
     HostFsResultFrame,
     HostHarnessLoginCancelResultFrame,
     HostHarnessLoginCompletedFrame,
@@ -965,6 +966,16 @@ async def _receive_loop(
                     _recover_sessions(on_session_recovery, conn, frame.runners),
                     name=f"host-recovery:{host_id}",
                 )
+            continue
+
+        if isinstance(frame, HostDiskStatusFrame):
+            conn.disk_status = frame
+            conn.disk_checked_at = time.time()
+            if on_host_update is not None:
+                try:
+                    await on_host_update(host_id, conn.owner)
+                except Exception:
+                    _logger.exception("on_host_update callback failed for %s", host_id)
             continue
 
         if isinstance(frame, HostHarnessReadinessFrame):

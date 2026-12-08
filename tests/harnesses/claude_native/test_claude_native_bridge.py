@@ -16528,6 +16528,7 @@ def _policy_retry_clock(monkeypatch: pytest.MonkeyPatch) -> Mock:
 
     clock.sleep.side_effect = advance
     monkeypatch.setattr(claude_native_bridge, "time", clock)
+    monkeypatch.setattr("omnigent.util.http_retry.random.uniform", lambda lower, _upper: lower)
     return clock
 
 
@@ -16974,13 +16975,13 @@ async def test_hook_evaluate_endpoint_exhausts_connect_retry_budget(
             assert json.loads(body)["hookSpecificOutput"]["permissionDecision"] == "ask"
         else:
             assert body == "", "PostToolUse must still fail open"
-        assert client.calls == 6
+        assert client.calls == 21
         assert [call.args[0] for call in _policy_retry_clock.sleep.call_args_list] == [
             1,
             2,
             4,
             8,
-            10,
+            *([10] * 16),
         ]
     finally:
         relay.close()
@@ -16997,7 +16998,7 @@ async def test_hook_evaluate_endpoint_preserves_non_connect_retries(
     _policy_retry_clock: Mock,
     failure: int | Exception,
 ) -> None:
-    """HTTP, auth, and held-poll failures retain the existing three attempts."""
+    """Transient faults use the outage budget; permanent rejections stop immediately."""
     client = _ScriptedPolicyClient(failure)
     relay, bridge_dir = _hook_relay(tmp_path, monkeypatch, client)
     try:
@@ -17009,8 +17010,11 @@ async def test_hook_evaluate_endpoint_preserves_non_connect_retries(
         )
         output = json.loads(body)
         assert output["hookSpecificOutput"]["permissionDecision"] == "ask"
-        assert client.calls == 3
-        assert [call.args[0] for call in _policy_retry_clock.sleep.call_args_list] == [0.4, 0.4]
+        transient = failure == 504 or isinstance(failure, httpx.ReadError)
+        assert client.calls == (21 if transient else 1)
+        assert [call.args[0] for call in _policy_retry_clock.sleep.call_args_list] == (
+            [1, 2, 4, 8, *([10] * 16)] if transient else []
+        )
     finally:
         relay.close()
 
@@ -17111,12 +17115,19 @@ async def test_curl_evaluate_policy_command_round_trips(
     )
     settings = _load_invocation_settings(args)
     pre_entries = [entry for entry in settings["hooks"]["PreToolUse"] if "matcher" not in entry]
+    # Leave only a second of the hook's deadline for the refused-connection wait.
+    clock_dir = tmp_path / "clock"
+    clock_dir.mkdir()
+    date = clock_dir / "date"
+    date.write_text(f"#!/bin/sh\necho {int(time.time()) - 539}\n", encoding="utf-8")
+    date.chmod(0o755)
     result = subprocess.run(
         ["/bin/sh", "-c", pre_entries[0]["hooks"][0]["command"]],
         input=json.dumps(_PRE_TOOL_USE_PAYLOAD),
         capture_output=True,
         text=True,
         timeout=60,
+        env={**os.environ, "PATH": f"{clock_dir}{os.pathsep}{os.environ['PATH']}"},
     )
     assert result.returncode == 0, result.stderr
     output = json.loads(result.stdout)

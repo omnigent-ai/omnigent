@@ -12,6 +12,7 @@ import tarfile
 import time
 import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, asynccontextmanager, suppress
 from dataclasses import dataclass
 from functools import partial
@@ -2360,9 +2361,12 @@ def create_app(
     scheduler_settings = resolved_server_config.get("scheduled_task_scheduler")
     if not automations_v2_enabled:
         scheduler_settings = (
-            {"startup_retry_seconds": scheduler_settings["startup_retry_seconds"]}
+            {
+                key: value
+                for key, value in scheduler_settings.items()
+                if key in {"startup_retry_seconds", "host_reconnect_grace_seconds"}
+            }
             if isinstance(scheduler_settings, dict)
-            and "startup_retry_seconds" in scheduler_settings
             else {}
         )
     dispatch_config = (
@@ -2498,11 +2502,11 @@ def create_app(
         :param app_inst: The FastAPI app, used to attach
             per-AP state via ``app_inst.state.*``.
         """
-        # Bump AnyIO default thread limiter from 40 → 200; every
-        # ``asyncio.to_thread`` and FastAPI sync route grabs one.
+        # Size both FastAPI sync work and asyncio.to_thread work to the same limit.
         from anyio import to_thread as _to_thread
 
         _to_thread.current_default_thread_limiter().total_tokens = 200
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=200))
 
         if plane != "all":
             logging.getLogger(__name__).info("Starting server plane: %s", plane)
@@ -2691,6 +2695,7 @@ def create_app(
                 FireDeps,
                 build_busy_until,
                 build_on_fire,
+                build_on_missed,
                 build_run_now,
                 build_session_busy,
             )
@@ -2717,6 +2722,7 @@ def create_app(
                 app_state=app_inst.state,
                 project_store=project_store,
                 single_user_owner=RESERVED_USER_LOCAL if auth_provider is not None else None,
+                host_reconnect_grace_s=dispatch_config.host_reconnect_grace_seconds,
             )
             if not automations_v2_enabled:
                 # Legacy Run now uses this fire path, including for paused tasks.
@@ -2725,6 +2731,7 @@ def create_app(
                 scheduled_task_scheduler = ScheduledTaskScheduler(
                     store=scheduled_task_store,
                     on_fire=build_on_fire(fire_deps),
+                    on_missed=build_on_missed(fire_deps),
                 )
             else:
                 assert isinstance(scheduled_task_store, ScheduledTaskDispatchStore)
@@ -3543,6 +3550,10 @@ def create_app(
     app.state.managed_launches = ManagedLaunchTracker()
     app.state.server_metrics = server_metrics
     app.state.server_metrics_otel = server_metrics_otel
+    from omnigent.server.single_flight import PollSingleFlightMiddleware, single_flight_enabled
+
+    if single_flight_enabled():
+        app.add_middleware(PollSingleFlightMiddleware)
     app.add_middleware(_WebSocketMetricsMiddleware, metrics=server_metrics)
     # CSWSH guard: reject cross-origin WebSocket handshakes before any
     # route accepts them. Added after the metrics middleware so it is the

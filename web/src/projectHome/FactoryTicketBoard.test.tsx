@@ -1664,7 +1664,6 @@ describe("Factory project KPI definitions", () => {
     const heldValues: (() => void)[] = [];
     const initial = { ...measured, metric: "future_metric" };
     let kpis = [{ ...measured, name: "A newer definition" }];
-    let refuseReload = false;
     let deferReload = false;
     let finishReload!: (reply: Reply) => void;
     let deferRead = false;
@@ -1722,11 +1721,6 @@ describe("Factory project KPI definitions", () => {
             finishSave = resolve;
           });
         }
-        if (method === "GET" && refuseReload)
-          return [
-            503,
-            { error: { code: "unavailable", message: "Reload temporarily unavailable" } },
-          ];
         if (method === "GET" && deferReload)
           return new Promise<Reply>((resolve) => {
             finishReload = resolve;
@@ -1759,7 +1753,6 @@ describe("Factory project KPI definitions", () => {
     act(() => client.setQueryData(factoryKeys.kpis(PROJECT_ID), { revision, kpis }));
     fireEvent.click(dialog.getByRole("button", { name: "Save KPIs" }));
     await dialog.findByRole("alert");
-    refuseReload = false;
     deferReload = true;
     // Reset produces an uncached first fetch; invalidation alone would reuse it.
     holdNextValues = true;
@@ -5182,9 +5175,12 @@ describe("Factory board groups", () => {
     ).toBeInTheDocument();
     expect(within(samDone).queryByText("No tickets yet")).toBeNull();
 
+    const grouped = {
+      queryKey: [...factoryKeys.boardView(PROJECT_ID, null, {}), "group"],
+    };
+    expect(client.getQueryCache().findAll(grouped).length).toBeGreaterThan(0);
     await chooseGroup("Group: Owner", "None");
     await screen.findByTestId("factory-ticket-board");
-    const grouped = { queryKey: [...factoryKeys.board(PROJECT_ID), "group"] };
     await waitFor(() => expect(client.getQueryCache().findAll(grouped)).toEqual([]));
     await chooseGroup("Group tickets into lanes", "Owner");
     const again = await laneCell("pat@example.com");
@@ -5641,9 +5637,12 @@ describe("Factory board groups", () => {
     await chooseGroup("Group tickets into lanes", "Owner");
     await waitFor(() => expect(cellRequests()).toHaveLength(1));
     // Leave the grouping and come back while its first cell read is still out.
+    const grouped = {
+      queryKey: [...factoryKeys.boardView(PROJECT_ID, null, {}), "group"],
+    };
+    expect(client.getQueryCache().findAll(grouped).length).toBeGreaterThan(0);
     await chooseGroup("Group: Owner", "None");
     await screen.findByRole("link", { name: /Fix the login redirect/ });
-    const grouped = { queryKey: [...factoryKeys.board(PROJECT_ID), "group"] };
     await waitFor(() => expect(client.getQueryCache().findAll(grouped)).toEqual([]));
     await chooseGroup("Group tickets into lanes", "Owner");
     const cell = await laneCell("pat@example.com");
@@ -5753,9 +5752,12 @@ describe("Factory board groups", () => {
     fireEvent.click(screen.getByRole("button", { name: "Load more lanes" }));
     await waitFor(() => expect(lanesRead(nextLanes)).toHaveLength(1));
     // Leave the grouping and come back while that page is still out.
+    const grouped = {
+      queryKey: [...factoryKeys.boardView(PROJECT_ID, null, {}), "group"],
+    };
+    expect(client.getQueryCache().findAll(grouped).length).toBeGreaterThan(0);
     await chooseGroup("Group: Owner", "None");
     await screen.findByTestId("factory-ticket-board");
-    const grouped = { queryKey: [...factoryKeys.board(PROJECT_ID), "group"] };
     await waitFor(() => expect(client.getQueryCache().findAll(grouped)).toEqual([]));
     await chooseGroup("Group tickets into lanes", "Owner");
     await screen.findByRole("region", { name: "pat@example.com lane" });
@@ -8392,6 +8394,7 @@ describe("Rules contents", () => {
       ]);
       expect(within(rules).queryByText("Synthetic helper")).toBeNull();
       expect(within(rules).queryByText(/viewer@example.test/)).toBeNull();
+      expect(within(rules).queryByText(/second@example.test/)).toBeNull();
       rolesUnavailable = false;
       sharesUnavailable = false;
       fireEvent.click(within(rules).getByRole("button", { name: "Retry roles" }));
@@ -8399,6 +8402,7 @@ describe("Rules contents", () => {
       await Promise.all([
         within(rules).findByText("Synthetic helper"),
         within(rules).findByText(/viewer@example.test/),
+        within(rules).findByText(/second@example.test/),
       ]);
       fireEvent.click(within(rules).getByRole("button", { name: "Edit mandate" }));
       const dialog = await screen.findByRole("dialog", { name: "Mandate" });
@@ -8420,6 +8424,7 @@ describe("Rules contents", () => {
       expect(await within(rules).findByText(/Rules are unavailable/)).toBeVisible();
       expect(within(rules).queryByText(mandate)).toBeNull();
       expect(within(rules).queryByText("Synthetic helper")).toBeNull();
+      if (manager) expect(within(rules).queryByText(/second@example.test/)).toBeNull();
       if (!manager) {
         fireEvent.keyDown(await screen.findByRole("dialog", { name: "Team" }), { key: "Escape" });
         await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
