@@ -376,6 +376,7 @@ class ChromeProfileSetup:
         self._cancel = asyncio.Event()
         self._resetting = False
         self._setup_process: asyncio.subprocess.Process | None = None
+        self._reset_task: asyncio.Task[tuple[str, str | None]] | None = None
         # Set by close(): the host is stopping, so setup doesn't relaunch Chrome.
         self._stopping = False
 
@@ -471,13 +472,25 @@ class ChromeProfileSetup:
         if self._chrome.mode is not ChromeBrowserMode.RUNNING:
             return RESET_UNAVAILABLE, "The host's Chrome isn't running."
         self._resetting = True
+        # Its own task, so a cancelled frame handler can't release Chrome while
+        # the profile is still being deleted; close() waits for it too.
+        self._reset_task = asyncio.create_task(
+            self._run_reset(session_id), name="chrome-profile-reset"
+        )
+        return await asyncio.shield(self._reset_task)
+
+    async def _run_reset(self, session_id: str | None) -> tuple[str, str | None]:
         try:
             try:
                 # Inside the try: a hold that fails part-way still leaves Chrome held.
                 await self._chrome.hold_for_setup()
                 await asyncio.to_thread(self._wipe_profile)
             finally:
-                await self._chrome.release_from_setup()
+                # A stopping host stops Chrome next; relaunching it first is wasted.
+                if not self._stopping:
+                    await self._chrome.release_from_setup()
+            if self._stopping:
+                return RESET_UNAVAILABLE, "The host is stopping."
             if not await self._wait_for_relaunch():
                 return RESET_UNAVAILABLE, "The profile was reset, but Chrome didn't restart."
         except (RuntimeError, OSError):
@@ -489,13 +502,17 @@ class ChromeProfileSetup:
         return RESET_OK, None
 
     async def close(self) -> None:
-        """Cancel a running setup; for host shutdown, before the Chrome stops."""
+        """Cancel a running setup and let a reset finish; for host shutdown."""
         self._stopping = True
         task = self._task
         if task is not None and not task.done():
             self._cancel.set()
             with contextlib.suppress(Exception):
                 await asyncio.wait_for(asyncio.shield(task), timeout=_CLOSE_GRACE_S * 3)
+        reset = self._reset_task
+        if reset is not None and not reset.done():
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(asyncio.shield(reset), timeout=_CLOSE_GRACE_S * 3)
 
     def _unavailable_reason(self) -> str | None:
         if self._resetting:
@@ -812,11 +829,14 @@ class ChromeProfileSetup:
     async def _wait_for_relaunch(self) -> bool:
         """Wait for the host to have headless Chrome running again."""
         deadline = self._clock() + self._relaunch_timeout_s
-        while self._clock() < deadline:
+        while self._clock() < deadline and not self._stopping:
             if self._chrome.pid is not None:
                 return True
             await asyncio.sleep(0.1)
-        _logger.warning("Chrome browser did not restart within %.0fs", self._relaunch_timeout_s)
+        if not self._stopping:
+            _logger.warning(
+                "Chrome browser did not restart within %.0fs", self._relaunch_timeout_s
+            )
         return False
 
     async def _record_completed(self, profile_directory: str | None) -> None:

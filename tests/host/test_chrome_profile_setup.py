@@ -13,6 +13,7 @@ import os
 import socket
 import subprocess
 import sys
+import threading
 from collections.abc import AsyncIterator, Callable, Sequence
 from pathlib import Path
 from typing import Any
@@ -568,3 +569,60 @@ async def test_a_setup_cancelled_while_it_starts_ends_without_holding_chrome(
     assert host.pid == pid
     with pytest.raises(asyncio.CancelledError):
         await start
+
+
+async def test_a_cancelled_reset_keeps_chrome_held_until_the_profile_is_deleted(
+    host: ChromeBrowserHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup = _setup(host, [])
+    wiping, proceed = threading.Event(), threading.Event()
+    wipe = setup._wipe_profile
+
+    def blocked_wipe() -> None:
+        wiping.set()
+        proceed.wait(timeout=30)
+        wipe()
+
+    monkeypatch.setattr(setup, "_wipe_profile", blocked_wipe)
+    handler = asyncio.create_task(setup.reset("session-a"))
+    await asyncio.to_thread(wiping.wait, 10)
+    # The reset's frame handler is cancelled, e.g. by a tunnel drop, mid-delete.
+    handler.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await handler
+    await asyncio.sleep(0.2)
+    assert host.mode is ChromeBrowserMode.HELD_FOR_SETUP
+    assert (await setup.reset())[0] == "busy"
+
+    proceed.set()
+    await poll_until_async(lambda: host.mode is ChromeBrowserMode.RUNNING, timeout_s=15)
+    await poll_until_async(lambda: host.pid is not None, timeout_s=15)
+    assert read_state(host.state_file).profile_directory is None
+
+
+async def test_host_shutdown_during_reset_waits_for_the_delete_and_does_not_relaunch(
+    host: ChromeBrowserHost, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup = _setup(host, [])
+    wiping, proceed = threading.Event(), threading.Event()
+    deleted: list[bool] = []
+    wipe = setup._wipe_profile
+
+    def blocked_wipe() -> None:
+        wiping.set()
+        proceed.wait(timeout=30)
+        wipe()
+        deleted.append(True)
+
+    monkeypatch.setattr(setup, "_wipe_profile", blocked_wipe)
+    reset = asyncio.create_task(setup.reset("session-a"))
+    await asyncio.to_thread(wiping.wait, 10)
+    close = asyncio.create_task(setup.close())
+    await asyncio.sleep(0.2)
+    assert not close.done()
+    proceed.set()
+    await close
+
+    assert deleted == [True]
+    assert await reset == ("unavailable", "The host is stopping.")
+    assert host.mode is ChromeBrowserMode.HELD_FOR_SETUP
