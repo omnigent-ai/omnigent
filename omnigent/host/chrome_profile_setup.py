@@ -584,7 +584,7 @@ class ChromeProfileSetup:
                 await self._chrome.release_from_setup()
                 held = False
                 if await self._wait_for_relaunch():
-                    await self._reopen(pages)
+                    await self._reopen(pages, previous.session_runners)
         except Exception:
             _logger.exception("Chrome browser setup %s failed", setup_id)
             # Past recording, the sign-in itself succeeded.
@@ -782,14 +782,23 @@ class ChromeProfileSetup:
             for session_id, tabs in state.tabs.items()
         }
 
-    async def _reopen(self, pages: Mapping[str, list[str]]) -> None:
+    async def _reopen(
+        self, pages: Mapping[str, list[str]], runners_before: Mapping[str, str]
+    ) -> None:
         """Open each session's saved pages, close Chrome's startup tab, and record them.
 
         A startup tab left open would be the first unowned tab a session claims,
         and that session would land on it instead of its own page.
+
+        :param runners_before: ``session_runners`` before setup. A session that has
+            since lost its runner record ended during setup, so its pages stay closed.
         """
         if not any(pages.values()):
             return
+
+        def ended(state: ChromeBrowserState, session_id: str) -> bool:
+            return session_id in runners_before and session_id not in state.session_runners
+
         opened: dict[str, list[str]] = {}
         try:
             async with self._browser() as cdp:
@@ -801,6 +810,8 @@ class ChromeProfileSetup:
                     if _is_page(info) and state.tab_owner(str(info["targetId"])) is None
                 ]
                 for session_id, urls in pages.items():
+                    if ended(state, session_id):
+                        continue
                     for url in urls:
                         created = await cdp.command("Target.createTarget", {"url": url})
                         opened.setdefault(session_id, []).append(str(created["targetId"]))
@@ -813,6 +824,11 @@ class ChromeProfileSetup:
         def record(state: ChromeBrowserState) -> None:
             # Reopened pages first: they are what the session had open.
             for session_id, target_ids in opened.items():
+                if ended(state, session_id):
+                    # Ended while its pages reopened: queue them with the other
+                    # closing tabs, which the next runner stop closes.
+                    state.closing_tabs.extend(target_ids)
+                    continue
                 kept = [tab for tab in state.tabs.get(session_id, []) if tab not in target_ids]
                 state.tabs[session_id] = [*target_ids, *kept]
 

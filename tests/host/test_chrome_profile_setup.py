@@ -626,3 +626,29 @@ async def test_host_shutdown_during_reset_waits_for_the_delete_and_does_not_rela
     assert deleted == [True]
     assert await reset == ("unavailable", "The host is stopping.")
     assert host.mode is ChromeBrowserMode.HELD_FOR_SETUP
+
+
+async def test_a_session_that_ends_during_setup_gets_no_reopened_pages(
+    host: ChromeBrowserHost,
+) -> None:
+    await _open_session_tab(host, "session-a", "https://a.example.com/doc")
+    await _open_session_tab(host, "session-b", "https://b.example.com/mail")
+
+    def served(state: Any) -> None:
+        state.session_runners.update({"session-a": "runner-a", "session-b": "runner-b"})
+
+    update_state(host.state_file, served)
+    outcomes: list[SetupOutcome] = []
+    setup = _setup(host, outcomes, "idle")
+    await setup.start("setup-1", "session-a")
+    await poll_until_async(lambda: host.mode is ChromeBrowserMode.HELD_FOR_SETUP)
+
+    # Session b's runner stops while Chrome is held, so its tabs can't close yet.
+    await host.close_runner_tabs("runner-b", "session-b", live_sessions=["session-a"])
+    assert await setup.cancel()
+
+    state = read_state(host.state_file)
+    assert set(state.tabs) == {"session-a"}
+    urls = await _page_urls(host)
+    assert [urls[tab] for tab in state.tabs["session-a"]] == ["https://a.example.com/doc"]
+    assert "https://b.example.com/mail" not in urls.values()
