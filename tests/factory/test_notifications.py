@@ -229,7 +229,8 @@ def board(db_uri: str) -> Iterator[_Board]:
 
 
 @pytest.mark.parametrize(
-    "base_seconds,max_seconds", [(0.25, 30.0), (0.5, 30.0), (5.0, 30.0), (30.0, 300.0)]
+    "base_seconds,max_seconds",
+    [(0.25, 30.0), (0.5, 30.0), (1.0, 60.0), (5.0, 30.0), (30.0, 300.0)],
 )
 def test_delivery_retry_delay_grid(base_seconds: float, max_seconds: float) -> None:
     # This grid guards against synchronized retries and overflow after long outages.

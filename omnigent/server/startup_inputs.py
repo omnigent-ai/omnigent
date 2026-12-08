@@ -413,7 +413,7 @@ class ManagedStartupInputs:
         self.session_access: ProjectSessionAccess | None = None
         # Sessions whose capped input waited on a continuation's closure: when to try
         # again and the current back-off, doubling up to a minute.
-        self._closed_retries: dict[tuple[int, str], tuple[float, float]] = {}
+        self._closed_retries: dict[tuple[int, str], tuple[float, int]] = {}
 
     async def enqueue(
         self,
@@ -1416,9 +1416,10 @@ class ManagedStartupInputs:
         finally:
             self._deliveries.pop(key, None)
             if context is not None and context.deferred:
-                _, previous = self._closed_retries.get(key, (0.0, 0.0))
-                backoff = min(max(previous * 2, 1.0), 60.0)
-                self._closed_retries[key] = (time.monotonic() + backoff, backoff)
+                _, previous = self._closed_retries.get(key, (0.0, 0))
+                attempts = previous + 1
+                backoff = retry_delay(attempts, base_seconds=1.0, max_seconds=60.0)
+                self._closed_retries[key] = (time.monotonic() + backoff, attempts)
             else:
                 self._closed_retries.pop(key, None)
 

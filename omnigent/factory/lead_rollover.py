@@ -24,6 +24,7 @@ from omnigent.stores.conversation_store import (
     PROJECT_IDENTITY_ROLLOVER_PREFIX,
     TRANSFERRED_INPUT_RESPONSE_ID,
 )
+from omnigent.util.backoff import retry_delay
 
 HANDOFF_MAX_BYTES = 24 * 1024
 HANDOFF_TICKETS = 30
@@ -386,7 +387,7 @@ class LeadRollover:
                     return
             except Exception:
                 logging.getLogger(__name__).exception("Factory Lead rollover will retry")
-            await asyncio.sleep(min(2 ** min(attempt, 6), 60))
+            await asyncio.sleep(retry_delay(attempt + 1, base_seconds=1.0, max_seconds=60.0))
         logging.getLogger(__name__).warning("Factory Lead rollover exhausted its retry budget")
         _record_stalled()
 
