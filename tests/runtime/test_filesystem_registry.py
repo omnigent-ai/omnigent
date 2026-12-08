@@ -29,6 +29,7 @@ from omnigent.runtime.filesystem_registry import (
     GitFilesystemRegistry,
     GitStatusUnavailable,
     MultiRepositoryFilesystemRegistry,
+    RunnerRequired,
     _count_untracked_lines,
     _git_timeout_seconds,
     _normalize_path,
@@ -2017,8 +2018,10 @@ def test_multi_repo_baseline_failures_are_not_missing_originals(
 def test_multi_repo_requires_runner_and_surfaces_failed_repository(tmp_path: Path) -> None:
     (tmp_path / "broken" / ".git").mkdir(parents=True)
     registry = MultiRepositoryFilesystemRegistry(tmp_path)
-    with pytest.raises(GitStatusUnavailable, match="session runner"):
+    with pytest.raises(RunnerRequired, match="session runner"):
         registry.list_changed_files("session", limit=100)
+    with pytest.raises(RunnerRequired, match="session runner"):
+        registry.get_changed_file("session", "broken/file.txt")
     with pytest.raises(GitStatusUnavailable, match="Repository 'broken': git status exited"):
         registry.with_git_runner(_trusted_test_git).list_changed_files("session", limit=100)
 

@@ -289,6 +289,9 @@ export const FilesPanel = memo(function FilesPanel({
   const runnerOnline = useSessionRunnerOnline(conversationId);
   const hostOnline = useSessionHostOnline(conversationId);
   const servedFromHost = runnerOnline === false && hostOnline === true;
+  // A 503 while the host is up means only the runner can read this workspace
+  // (a multi-repository one, for example), so it reads as asleep too.
+  const showRunnerAsleep = runnerWentOffline || servedFromHost;
   const [changedSearch, setChangedSearch] = useState("");
   const [treeSearch, setTreeSearch] = useState("");
   const [debouncedTreeSearch, setDebouncedTreeSearch] = useState("");
@@ -696,7 +699,7 @@ export const FilesPanel = memo(function FilesPanel({
             searchQuery={changedSearch}
             sort={changedSort}
             conversationId={conversationId}
-            runnerWentOffline={runnerWentOffline}
+            runnerWentOffline={showRunnerAsleep}
             scrollParentRef={scrollRef}
           />
         )}
@@ -710,7 +713,7 @@ export const FilesPanel = memo(function FilesPanel({
             onShowHidden={() => onShowHiddenChange(true)}
             changedFiles={changedQuery.data?.data}
             sort={changedSort}
-            runnerWentOffline={runnerWentOffline}
+            runnerWentOffline={showRunnerAsleep}
             searchQuery={debouncedTreeSearch}
             // Suppress keep-previous placeholder data: while a new query is in
             // flight React Query returns the PRIOR term's results (isPlaceholderData),

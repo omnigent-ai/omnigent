@@ -133,6 +133,10 @@ class GitStatusUnavailable(RuntimeError):
         self.reason = reason
 
 
+class RunnerRequired(GitStatusUnavailable):
+    """Git for this workspace runs only through the session runner, which is not connected."""
+
+
 # Filename patterns for ephemeral process artifacts that should never appear in
 # the Files panel regardless of .gitignore rules.  These are write-temp files
 # produced by editors, package managers, and system tools (not real source
@@ -1752,7 +1756,7 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
 
     def _reader(self, root: Path) -> GitFilesystemRegistry:
         if self._run_repository_git is None:
-            raise GitStatusUnavailable(
+            raise RunnerRequired(
                 "Multi-repository changes require the session runner; reconnect to refresh"
             )
         # Child readers do not start optional Git configuration writes.
@@ -1773,6 +1777,8 @@ class MultiRepositoryFilesystemRegistry(AgentEditFilesystemRegistry):
         for prefix, root in sorted(roots.items()):
             try:
                 repository_records, repository_untracked = self._reader(root)._list_git_changes()
+            except RunnerRequired:
+                raise
             except GitStatusUnavailable as exc:
                 raise GitStatusUnavailable(
                     f"Repository {prefix or root.name!r}: {exc.reason}"
