@@ -74,6 +74,42 @@ async def board(server: Any, db_uri: str) -> Any:
     )
 
 
+async def test_create_can_attach_an_external_link_without_changing_ordinary_tickets(
+    board: Any, db_uri: str
+) -> None:
+    """Guards link creation and pre-write refusal across HTTP, agent scanning and real stores."""
+    call = board.request
+    url = "https://tracker.example.test/issues/7?view=full#discussion"
+    agent = _from_agent(db_uri, ALICE)
+    created = await call("POST", title="Linked work", external_ref=url, user=agent)
+    events = (await call("GET", f"/{created['id']}/events"))["data"]
+    assert [event["kind"] for event in events] == ["created", "output"]
+    assert events[1]["payload"] == {"type": "link", "url": url}
+    repeated = await call("POST", title="Linked work", external_ref=url)
+    assert repeated["id"] != created["id"]
+
+    ordinary = await call("POST", title="Ordinary work")
+    plain = (await call("GET", f"/{ordinary['id']}/events"))["data"]
+    assert [event["kind"] for event in plain] == ["created"]
+    assert "external_ref" not in ordinary and "external_ref" not in plain[0]["payload"]
+
+    before = board.factory.tickets.count_project_tickets(board.project)
+    for rejected, status in (
+        ("javascript:alert(1)", 400),
+        ("https://example.test/" + "a" * 2048, 422),
+    ):
+        await call("POST", title="Invalid link", external_ref=rejected, status=status)
+    for secret_url in (
+        f"https://tracker.example.test/{SECRET}",
+        "https://tracker.example.test/doc?%74oken%3Dexample",
+    ):
+        refused = await call(
+            "POST", title="Secret link", external_ref=secret_url, user=agent, status=400
+        )
+        assert refused["error"]["code"] == "invalid_input"
+    assert board.factory.tickets.count_project_tickets(board.project) == before
+
+
 async def test_shared_roles_hold_their_levels_and_owner_gates(board: Any, db_uri: str) -> None:
     """Guards critical access grids across HTTP, source identity, sharing and disabled flags."""
     call = board.request

@@ -92,6 +92,12 @@ class TicketCreate(BaseModel):
     stage_id: Id | None = None
     labels: list[Label] = Field(default_factory=list, max_length=tickets.LABELS_MAX)
     related_ids: list[Id] = Field(default_factory=list, max_length=RELATED_IDS_MAX)
+    external_ref: str | None = Field(
+        default=None,
+        min_length=1,
+        max_length=OUTPUT_URL_MAX_CHARS,
+        description="Optional HTTP or HTTPS URL saved as a link on the new ticket.",
+    )
 
 
 class TicketEdit(BaseModel):
