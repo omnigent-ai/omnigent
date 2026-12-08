@@ -2313,7 +2313,6 @@ async def test_an_expiring_reservation_does_not_discard_a_new_ticket(
 async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
     board: _Board, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    # Real batches expose crash double-counting, ambiguous saves and unbounded label reads.
     from fastapi import FastAPI
     from sqlalchemy import event
     from sqlalchemy.orm import Session
@@ -2392,9 +2391,12 @@ async def test_two_expired_batches_do_not_recount_after_a_settlement_crash(
             assert await worker._deliver_digest(project, batches[1], batches[1].input_id)
     elif mode in ("saved", "saved_then_dropped"):
         worker._deliver = save_batch
-        with pytest.raises(RuntimeError, match="after saving before settlement"):
-            await worker._deliver_digest(project, batches[1], batches[1].input_id)
-        event.remove(Session, "before_commit", crash_before_settlement)
+        try:
+            with pytest.raises(RuntimeError, match="after saving before settlement"):
+                await worker._deliver_digest(project, batches[1], batches[1].input_id)
+        finally:
+            if event.contains(Session, "before_commit", crash_before_settlement):
+                event.remove(Session, "before_commit", crash_before_settlement)
         if mode == "saved_then_dropped":
             assert original is not None and await inputs._expire_automatic(lead, original)
             assert (

@@ -481,7 +481,6 @@ async def test_dropped_automatic_turn_gets_one_note_and_refused_notes_fail_visib
     client_for: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    # Real delivery and stores distinguish a dropped original from its failed catch-up note.
     from omnigent.server.startup_inputs import automatic_kind
     from omnigent.stores.automatic_updates import parse_automatic_expiry
 

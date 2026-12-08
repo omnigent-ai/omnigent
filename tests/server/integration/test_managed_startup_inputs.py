@@ -37,6 +37,7 @@ from omnigent.server.startup_inputs import (
     STARTUP_LABEL,
     ManagedStartupInputs,
     StartupInputContext,
+    automatic_kind,
     restore_pending_inputs,
     wake_startup_worker,
 )
@@ -166,7 +167,6 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
     previous_failed: bool,
     scheduled_run_context: ScheduledRunLogContext,
 ) -> None:
-    # Real-store windows expose replay and ledger-loss bugs across a save/send crash.
     import time
 
     from sqlalchemy import event
@@ -318,7 +318,6 @@ async def test_dropped_automatic_windows_keep_authored_inputs_and_queue_one_catc
 async def test_catch_up_failures_leave_authored_inputs_deliverable(
     auth_app: FastAPI, db_uri: str, fault: str, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    # Real admission and dispatch keep housekeeping faults from hiding a person's input.
     from sqlalchemy import insert
     from starlette.websockets import WebSocket
 
@@ -406,6 +405,7 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
 
         record_expired_automatic(store, session.id, trigger=uuid4().hex, since=human.created_at)
         if fault == "full_queue":
+            original_count = store.get_automatic_expiry(session.id)
             store.append(
                 session.id,
                 [
@@ -422,6 +422,12 @@ async def test_catch_up_failures_leave_authored_inputs_deliverable(
         await service._housekeeping(auth_app, session.id)
         queued, failed = await service.snapshot(session.id)
         assert any(entry["content"] == human.data.model_dump()["content"] for entry in queued)
+        if fault == "full_queue":
+            assert store.get_automatic_expiry(session.id) == original_count
+            assert not any(
+                automatic_kind(item, session.id) == "catch_up"
+                for item in store.list_pending_inputs(session.id)
+            )
         if fault == "refused_note":
             assert len(failed) == 1
             assert len(queued) == 2
@@ -2420,6 +2426,7 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
     assert conversation is not None
     startup = env.app.state.startup_inputs
     if failed_reads == "blocked_catch_up":
+        caplog.set_level(logging.INFO)
         # Admission refusal must not turn a failed-only queue into busy-looping work.
         from omnigent.runner.transports.ws_tunnel.frames import HelloFrame
         from omnigent.runner.transports.ws_tunnel.registry import TunnelRegistry
@@ -2465,7 +2472,18 @@ async def test_runner_recovery_backs_off_resets_for_work_and_stops_on_disconnect
         assert blocked_delays == [0.5, 1, 2, 4, 8, 16, 30, 30]
         assert env.conv_store.get_automatic_expiry(conversation.id) == original_count
         assert len(env.conv_store.list_pending_inputs(conversation.id)) == MAX_PENDING_INPUTS
-        assert len([record for record in caplog.records if "catch-up" in record.getMessage()]) == 1
+        assert (
+            len(
+                [
+                    record
+                    for record in caplog.records
+                    if record.name == "omnigent.server.startup_inputs"
+                    and record.levelno == logging.WARNING
+                    and record.msg == "Admission refused catch-up for session %s: %s"
+                ]
+            )
+            == 1
+        )
         assert not startup._runner_workers
         return
     tunnels = Mock()
