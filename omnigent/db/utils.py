@@ -1540,6 +1540,7 @@ def generate_item_id(item_type: str) -> str:
 # ── FTS (SQLite FTS5) ─────────────────────────────────
 
 _FTS_TABLE = "conversation_items_fts"
+_FTS_DELETE_WINDOW = 200
 
 _CREATE_FTS = text(
     f"CREATE VIRTUAL TABLE IF NOT EXISTS {_FTS_TABLE} USING fts5("
@@ -1698,21 +1699,28 @@ def delete_fts_rowid_range(
     """
     Remove a conversation's FTS rows whose rowids are in ``(after_rowid, last_rowid]``.
 
-    The rowid range bounds the scan; the conversation filter keeps any other
-    conversation's rows in that range. No-op on dialects without FTS5.
+    Each statement scans at most ``_FTS_DELETE_WINDOW`` rowids, because the range
+    can also hold rows other writers inserted (D1 doesn't isolate them); the
+    conversation filter keeps those rows. No-op on dialects without FTS5.
 
     :param session: An active SQLAlchemy session.
     :param conversation_id: The conversation whose rows should be removed.
     :param after_rowid: The highest rowid before the rows were inserted.
     :param last_rowid: The highest rowid after they were inserted.
     """
-    if session.bind and _supports_fts5(session.bind.dialect.name):
+    if not (session.bind and _supports_fts5(session.bind.dialect.name)):
+        return
+    for window_start in range(after_rowid, last_rowid, _FTS_DELETE_WINDOW):
         session.execute(
             text(
                 f"DELETE FROM {_FTS_TABLE} WHERE rowid > :after_rowid "
                 "AND rowid <= :last_rowid AND conversation_id = :cid"
             ),
-            {"after_rowid": after_rowid, "last_rowid": last_rowid, "cid": conversation_id},
+            {
+                "after_rowid": window_start,
+                "last_rowid": min(window_start + _FTS_DELETE_WINDOW, last_rowid),
+                "cid": conversation_id,
+            },
         )
 
 

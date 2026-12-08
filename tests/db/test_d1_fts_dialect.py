@@ -18,10 +18,11 @@ import sqlite3
 import httpx
 import pytest
 import respx
-from sqlalchemy import create_engine, text
+from sqlalchemy import create_engine, event, text
 from sqlalchemy.orm import Session
 
 from omnigent.db.utils import (
+    _FTS_DELETE_WINDOW,
     _FTS_TABLE,
     _supports_fts5,
     delete_fts_by_conversation,
@@ -130,24 +131,33 @@ def test_fts_lifecycle_on_d1(d1_engine):
 
 
 def test_fts_rowid_range_delete_on_d1(d1_engine):
-    """A writer removes only its conversation's rows in the rowid range it inserted."""
+    """A writer removes only its conversation's rows in its rowid range, in bounded windows."""
     fork_id, other_id = "1" * 32, "2" * 32
+    concurrent_rows = 2 * _FTS_DELETE_WINDOW + 50
+    deleted_windows: list[tuple[int, int]] = []
+
+    @event.listens_for(d1_engine, "before_cursor_execute")
+    def record_range_delete(conn, cursor, statement, parameters, context, executemany):
+        if statement.startswith(f"DELETE FROM {_FTS_TABLE} WHERE rowid >"):
+            bounds = context.compiled_parameters[0]
+            deleted_windows.append((bounds["after_rowid"], bounds["last_rowid"]))
+
     ensure_fts_table(d1_engine)
     with Session(d1_engine) as s:
         after_rowid = last_fts_rowid(s)
+        insert_fts(s, "a" * 32, fork_id, "staged")
+        # D1 commits each statement, so other writers' rows can land inside a writer's range.
         insert_fts_bulk(
-            s,
-            [
-                ("a" * 32, fork_id, "staged"),
-                ("b" * 32, other_id, "concurrent"),
-                ("c" * 32, fork_id, "staged"),
-            ],
+            s, [(f"{index:032x}", other_id, "concurrent") for index in range(concurrent_rows)]
         )
+        insert_fts(s, "c" * 32, fork_id, "staged")
         last_rowid = last_fts_rowid(s)
         insert_fts(s, "d" * 32, fork_id, "later")
         delete_fts_rowid_range(s, fork_id, after_rowid, last_rowid)
         s.commit()
     with d1_engine.connect() as conn:
         remaining = conn.execute(text(f"SELECT search_text FROM {_FTS_TABLE}")).scalars().all()
-    assert (after_rowid, last_rowid) == (0, 3)
-    assert sorted(remaining) == ["concurrent", "later"]
+    assert (after_rowid, last_rowid) == (0, concurrent_rows + 2)
+    assert sorted(remaining) == ["concurrent"] * concurrent_rows + ["later"]
+    window = _FTS_DELETE_WINDOW
+    assert deleted_windows == [(0, window), (window, 2 * window), (2 * window, last_rowid)]

@@ -7793,6 +7793,7 @@ class SqlAlchemyConversationStore(ConversationStore):
             try:
                 self._discard_unpublished_fork_items(new_conv_id, search_rowid_ranges)
             except Exception:
+                # The leftovers stay unreachable; only a retry of this id sweeps them.
                 _logger.warning(
                     "couldn't remove the staged items of failed fork %s",
                     new_conv_id,
