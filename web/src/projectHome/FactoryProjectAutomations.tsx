@@ -203,7 +203,6 @@ function AutomationRow({ task }: { task: ScheduledTask }) {
         busy={update.isPending || runNow.isPending}
         hideActions={isSharedWithViewer(task)}
         onEdit={openAutomation}
-        onDelete={openAutomation}
         onPauseToggle={(target) =>
           update.mutate(
             { id: target.id, input: { state: target.state === "paused" ? "active" : "paused" } },

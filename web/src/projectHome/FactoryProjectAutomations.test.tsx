@@ -211,16 +211,14 @@ describe("FactoryProjectAutomations", () => {
     );
   });
 
-  it.each(["Edit", "Delete"])(
-    "opens the automation's page from the ⋯ menu's %s, where it is changed or confirmed",
-    async (action) => {
-      serve({ own: [task({ id: "st_own" })] });
-      renderPanel();
-      openActions(await screen.findByTestId("factory-automation-row"));
-      fireEvent.click(await screen.findByRole("menuitem", { name: action }));
-      expect(screen.getByTestId("location")).toHaveTextContent(/^\/tasks\/st_own$/);
-    },
-  );
+  it("opens the automation's page from the ⋯ menu's Edit, and offers no Delete", async () => {
+    serve({ own: [task({ id: "st_own" })] });
+    renderPanel();
+    openActions(await screen.findByTestId("factory-automation-row"));
+    expect(screen.queryByRole("menuitem", { name: "Delete" })).not.toBeInTheDocument();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Edit" }));
+    expect(screen.getByTestId("location")).toHaveTextContent(/^\/tasks\/st_own$/);
+  });
 
   it("opens a row's automation when its card is chosen, shared rows included", async () => {
     serve({ shared: [sharedTask("st_shared", "Theirs")] });

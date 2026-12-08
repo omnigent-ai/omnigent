@@ -75,7 +75,8 @@ export function ScheduledTaskRow({
   onEdit: (task: ScheduledTask) => void;
   onPauseToggle: (task: ScheduledTask) => void;
   onRunNow: (task: ScheduledTask) => void;
-  onDelete: (task: ScheduledTask) => void;
+  /** Omitted, the menu has no Delete. */
+  onDelete?: (task: ScheduledTask) => void;
   /** Offers Share when set: the viewer owns the task and the server can share automations. */
   onShare?: (task: ScheduledTask) => void;
   /** Shows Share disabled with this reason, e.g. while the server turns sharing off. */
@@ -327,7 +328,8 @@ function TaskMenuItems({
   onEdit: (task: ScheduledTask) => void;
   onPauseToggle: (task: ScheduledTask) => void;
   onRunNow: (task: ScheduledTask) => void;
-  onDelete: (task: ScheduledTask) => void;
+  /** Omitted, the menu has no Delete. */
+  onDelete?: (task: ScheduledTask) => void;
   onShare?: (task: ScheduledTask) => void;
   shareDisabledReason?: string;
   onClone?: (task: ScheduledTask) => void;
@@ -441,19 +443,20 @@ function TaskMenuItems({
           </>
         ),
       )}
-      {action(
-        "task-delete",
-        OWNER_ONLY_REASONS.delete,
-        () => {
-          trackClick("tasks.scheduled.delete", "button");
-          onDelete(task);
-        },
-        <>
-          <Trash2Icon className="size-4" />
-          Delete
-        </>,
-        "destructive",
-      )}
+      {onDelete &&
+        action(
+          "task-delete",
+          OWNER_ONLY_REASONS.delete,
+          () => {
+            trackClick("tasks.scheduled.delete", "button");
+            onDelete(task);
+          },
+          <>
+            <Trash2Icon className="size-4" />
+            Delete
+          </>,
+          "destructive",
+        )}
     </>
   );
 }

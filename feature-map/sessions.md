@@ -818,8 +818,8 @@ the header menu), and each place is a separate entry point.
   choose **Automations**. The panel opens beside the board on desktop and full-screen
   on a phone, and the board stays mounted. Choose a row to open its
   automation's page. An owner's row opens its ⋯ menu for **Run now**, **Pause** or
-  **Resume**, **Edit** and **Delete**; Edit and Delete open that page to finish
-  there. A shared row has no menu. With no automations, the owner sees
+  **Resume**, and **Edit**, which opens that page; delete from the page. A shared
+  row has no menu. With no automations, the owner sees
   **New automation**, which opens setup with this project chosen. The entry is
   absent when automations are off or the server does not file them under projects.
 
