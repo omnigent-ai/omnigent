@@ -27,7 +27,6 @@ import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
 
 import { QueryClient, QueryClientProvider, useQueryClient } from "@tanstack/react-query";
 import { APP_QUERY_DEFAULTS } from "./lib/queryRetry";
-import { watchFactoryRoleAccess } from "./projectHome/factoryRoleAccess";
 import { ThemeProvider } from "./components/theme/ThemeProvider";
 import { useResolvedThemeMode } from "./components/theme/useResolvedThemeMode";
 import { type ReactNode, useCallback, useEffect, useMemo, useState } from "react";
@@ -88,7 +87,6 @@ const queryClient = new QueryClient({
     queries: APP_QUERY_DEFAULTS,
   },
 });
-watchFactoryRoleAccess(queryClient);
 
 export type { SidebarConfig } from "./appConfig";
 

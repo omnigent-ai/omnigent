@@ -8,6 +8,7 @@ import { formatSessionCostUsd } from "./formatCost";
 import { LEVEL_EDIT, LEVEL_MANAGE } from "./permissionsApi";
 import { ApiError, apiErrorFromResponse } from "./sessionsApi";
 import type { Comment } from "@/hooks/useComments";
+import { readFactoryRoleResource } from "./factoryRoleAccess";
 
 /**
  * Whether the caller's `permission_level` may file, edit, comment on and move tickets:
@@ -650,7 +651,9 @@ export function listTicketOwnerCandidates(
 }
 
 export function getFactorySettings(projectId: string): Promise<FactorySettings> {
-  return request(projectPath(projectId, "/factory"));
+  return readFactoryRoleResource(projectId, "settings", () =>
+    request(projectPath(projectId, "/factory")),
+  );
 }
 
 export function getFactorySpend(projectId: string, days: number): Promise<FactorySpend> {
@@ -1233,11 +1236,18 @@ export async function listIdentities(
   projectId: string,
   { after = null, signal }: { after?: string | null; signal?: AbortSignal } = {},
 ): Promise<IdentityPage> {
-  const page = await request<IdentityPage>(
-    projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
-    { signal },
+  return readFactoryRoleResource(
+    projectId,
+    "identities",
+    async () => {
+      const page = await request<IdentityPage>(
+        projectPath(projectId, `/identities${query({ after, limit: IDENTITY_PAGE })}`),
+        { signal },
+      );
+      return { ...page, data: page.data.map(normalizeIdentity) };
+    },
+    signal,
   );
-  return { ...page, data: page.data.map(normalizeIdentity) };
 }
 
 function normalizeIdentity(identity: ProjectIdentity): ProjectIdentity {

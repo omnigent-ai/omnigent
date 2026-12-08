@@ -1,7 +1,7 @@
-import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useCallback, useSyncExternalStore } from "react";
 import { factoryKeys, listIdentities } from "@/lib/factoryApi";
-import { factoryRoleAccessRefused, watchFactoryRoleAccess } from "./factoryRoleAccess";
+import { factoryRoleAccessRefused, subscribeFactoryRoleAccess } from "@/lib/factoryRoleAccess";
 import { apiRoleId } from "./factoryTicketLabels";
 import { readFactorySettings, useFactoryFeature } from "./useFactoryProject";
 
@@ -14,25 +14,23 @@ export function useFactorySessionRole({
   projectId: string | null | undefined;
   labels?: Record<string, string> | null;
 }) {
-  const client = useQueryClient();
   const featureOn = useFactoryFeature();
   const identityId = labels?.["omnigent.project_identity_id"];
   const enabled = featureOn && !!projectId && !!sessionId && !!identityId;
   const subscribeAccess = useCallback(
     (changed: () => void) => {
-      watchFactoryRoleAccess(client);
-      return client.getQueryCache().subscribe(changed);
+      return enabled ? subscribeFactoryRoleAccess(projectId!, changed) : () => undefined;
     },
-    [client],
+    [enabled, projectId],
   );
   const settingsRefused = useSyncExternalStore(
     subscribeAccess,
-    () => enabled && factoryRoleAccessRefused(client, factoryKeys.settings(projectId)),
+    () => enabled && factoryRoleAccessRefused(projectId!, "settings"),
     () => false,
   );
   const identitiesRefused = useSyncExternalStore(
     subscribeAccess,
-    () => enabled && factoryRoleAccessRefused(client, factoryKeys.identities(projectId)),
+    () => enabled && factoryRoleAccessRefused(projectId!, "identities"),
     () => false,
   );
   const settings = useQuery({

@@ -3,7 +3,6 @@ import { appConfig } from "./appConfig";
 import { IdentityAwareSidebarDataProvider } from "./hooks/useSidebarData";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { APP_QUERY_DEFAULTS } from "./lib/queryRetry";
-import { watchFactoryRoleAccess } from "./projectHome/factoryRoleAccess";
 import { StrictMode, useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { BrowserRouter } from "react-router-dom";
@@ -58,7 +57,6 @@ const queryClient = new QueryClient({
     queries: APP_QUERY_DEFAULTS,
   },
 });
-watchFactoryRoleAccess(queryClient);
 
 // Hand the QueryClient to the chat store so its actions can
 // invalidate cached queries (e.g. the conversations list when a new
