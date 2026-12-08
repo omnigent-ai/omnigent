@@ -72,6 +72,7 @@ import { FactoryProjectSummary } from "./FactoryProjectSummary";
 import { FactoryNewTicketTrigger, focusNewTicketTrigger } from "./FactoryProjectActions";
 import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamButton, teamAccess } from "./FactoryTeamDialog";
+import { FactoryReviewerStatus, hasReviewWorkflow } from "./FactoryReviewerStatus";
 import { FactoryTicketGroups, TicketGroupMenu } from "./FactoryTicketGroups";
 import { TicketCard, TicketCardRelationsProvider, TicketCards } from "./FactoryTicketCards";
 import { FactoryNewTicketPanel } from "./FactoryNewTicketPanel";
@@ -417,6 +418,7 @@ function FactoryProjectHome({
   const { stages } = settings.data.stages;
   const initialStageId = stages[0]?.id ?? "";
   const level = settings.data.permission_level;
+  const reviewWorkflow = hasReviewWorkflow(settings.data.review_stage);
   // Ticket and composer navigation temporarily covers Files, preserving its folder URL.
   return (
     <div ref={splitRef} className="flex min-h-0 min-w-0 flex-1">
@@ -518,7 +520,20 @@ function FactoryProjectHome({
                   projectName={projectName}
                   access={teamAccess(owner, level)}
                   betaAvailable={settings.data.beta_available === true}
+                  reviewWorkflow={reviewWorkflow}
                 />
+              }
+              reviewerStatus={
+                reviewWorkflow ? (
+                  <FactoryReviewerStatus
+                    projectId={projectId}
+                    owner={owner}
+                    reviewWorkflow
+                    label="Agent review"
+                    compact
+                    fetchIdentities={false}
+                  />
+                ) : null
               }
               filesButton={
                 <Button
@@ -679,6 +694,7 @@ const DRAG_CLICK_SUPPRESS_MS = 250;
 
 export function FactoryTicketBoard({
   teamButton,
+  reviewerStatus,
   filesButton,
   betaViews,
   viewNavigation,
@@ -707,6 +723,7 @@ export function FactoryTicketBoard({
   /** Editors move cards between lanes by dragging them. */
   canEdit: boolean;
   teamButton: ReactNode;
+  reviewerStatus?: ReactNode;
   filesButton: ReactNode;
   /** Groupings the server can page exactly; none hides the Group menu. */
   groupings: TicketGroup[];
@@ -910,6 +927,7 @@ export function FactoryTicketBoard({
         </div>
       )}
       {teamButton}
+      {reviewerStatus && <div className="order-last basis-full">{reviewerStatus}</div>}
       {filesButton}
       {betaViews}
       {move.isError && (
