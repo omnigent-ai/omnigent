@@ -12,10 +12,12 @@ import sys
 from collections.abc import Callable
 from dataclasses import asdict, replace
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from omnigent.errors import OmnigentError
+from omnigent.inner import bwrap_sandbox
 from omnigent.inner.bwrap_sandbox import BwrapSandboxBackend
 from omnigent.inner.datamodel import OSEnvSandboxSpec, OSEnvSpec
 from omnigent.inner.loader import _parse_os_env_sandbox_spec
@@ -118,6 +120,12 @@ def test_docker_build_configuration(
                 platform != "linux"
             )
         if platform == "linux" and expected:
+            # Resolve policy against fixed platform and binary-discovery observations.
+            monkeypatch.setattr(bwrap_sandbox, "os", SimpleNamespace(name="posix"))
+            monkeypatch.setattr(bwrap_sandbox, "sys", SimpleNamespace(platform="linux"))
+            monkeypatch.setattr(
+                bwrap_sandbox, "shutil", SimpleNamespace(which=lambda _: "/usr/bin/bwrap")
+            )
             resolved = resolve_sandbox(OSEnvSpec(sandbox=sandbox), tmp_path)
             assert resolved.active and resolved.docker_build
             assert "This release does not include a Docker build engine." in caplog.text
@@ -211,7 +219,7 @@ def test_docker_build_configuration(
     assert engine in docker_build_diagnostics(observed)
 
 
-# The old Docker integration made every bwrap launch depend on a safe account home.
+# Disabled builds must not read account-home prerequisites at startup.
 @pytest.mark.skipif(
     not sys.platform.startswith("linux") or shutil.which("bwrap") is None,
     reason="Requires Linux and bwrap",
@@ -254,13 +262,19 @@ def test_docker_build_off_keeps_startup_reads(
         monkeypatch.setattr(module, name, recorder(getattr(module, name)))
     policies = []
     launches = []
-    for raw in ({"type": "linux_bwrap"}, {"type": "linux_bwrap", "docker_build": False}):
-        spec = OSEnvSpec(sandbox=_parse_os_env_sandbox_spec(raw))
-        policy = resolve_sandbox(spec, workspace)
-        policies.append(policy.to_jsonable())
-        launches.append(BwrapSandboxBackend().wrap_launcher_argv(["/bin/true"], policy, workspace))
-    assert policies[0] == policies[1]
-    assert launches[0] == launches[1]
+    for parse in (_parse_os_env_sandbox_spec, _parse_os_env_sandbox):
+        for raw in ({"type": "linux_bwrap"}, {"type": "linux_bwrap", "docker_build": False}):
+            spec = OSEnvSpec(sandbox=parse(raw))
+            legacy_payload = asdict(spec)
+            legacy_payload["sandbox"].pop("docker_build")
+            assert _serialize_os_env(spec) == json.dumps(legacy_payload)
+            policy = resolve_sandbox(spec, workspace)
+            policies.append(policy.to_jsonable())
+            launches.append(
+                BwrapSandboxBackend().wrap_launcher_argv(["/bin/true"], policy, workspace)
+            )
+    assert all(policy == policies[0] for policy in policies)
+    assert all(launch == launches[0] for launch in launches)
     assert all("docker_build" not in policy for policy in policies)
     assert not any(
         str(home) in name
