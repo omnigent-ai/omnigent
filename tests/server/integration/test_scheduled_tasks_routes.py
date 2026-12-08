@@ -6851,24 +6851,60 @@ async def test_only_a_roles_own_session_changes_automations_for_it(
 
 @pytest.mark.parametrize("auth_app", [True], indirect=True)
 @pytest.mark.parametrize("factory_on", [False, True])
+@pytest.mark.parametrize("runner", ["crowded", "allow_listed"])
+@pytest.mark.parametrize("continued", ["ordinary", "role_side_chat"])
 async def test_an_older_runner_naming_no_session_deletes_where_factory_is_off(
-    auth_app: FastAPI, auth_client: httpx.AsyncClient, db_uri: str, factory_on: bool
+    auth_app: FastAPI,
+    auth_client: httpx.AsyncClient,
+    db_uri: str,
+    factory_on: bool,
+    runner: str,
+    continued: str,
 ) -> None:
-    """However many sessions it hosts, an older runner keeps its owner's deletes outside
-    Factory. With Factory on, sessions it can't all name are refused."""
+    """An older runner whose sessions can't all be listed still deletes an automation that
+    continues a session it hosts, checked as that session; elsewhere Factory changes nothing."""
     from omnigent.server.routes._agent_origin import MAX_RUNNER_SESSIONS
+    from omnigent.stores.conversation_store import (
+        PROJECT_IDENTITY_LABEL_KEY,
+        ROLE_APPROVAL_REQUIRED_LABEL_KEY,
+    )
 
-    task_id = await _create_task(auth_client)
-    for _ in range(MAX_RUNNER_SESSIONS + 1):
-        headers = _agent_headers(db_uri, token="older-runner-token")
-    unnamed = {k: v for k, v in headers.items() if k != ORCHESTRATION_SOURCE_HEADER}
+    token = "older-runner-token"
+    role = _agent_headers(db_uri, labels={PROJECT_IDENTITY_LABEL_KEY: uuid.uuid4().hex})
+    target = _agent_headers(
+        db_uri,
+        token=token,
+        **(
+            {
+                "side_chat_parent_id": role[ORCHESTRATION_SOURCE_HEADER],
+                "labels": {ROLE_APPROVAL_REQUIRED_LABEL_KEY: "1"},
+            }
+            if continued == "role_side_chat"
+            else {}
+        ),
+    )
+    if runner == "crowded":
+        for _ in range(MAX_RUNNER_SESSIONS):
+            _agent_headers(db_uri, token=token)
+    else:
+        auth_app.state.runner_tunnel_tokens = {token}
+    task = SqlAlchemyScheduledTaskStore(db_uri).create(
+        scheduled_task_id=uuid.uuid4().hex,
+        user_id="alice@example.com",
+        **{
+            **_create_body(),
+            "session_mode": "continue",
+            "session_id": target[ORCHESTRATION_SOURCE_HEADER],
+        },
+    )
+    unnamed = {k: v for k, v in target.items() if k != ORCHESTRATION_SOURCE_HEADER}
     auth_app.state.feature_flags = resolve_feature_flags(
         {"OMNIGENT_FEATURES": f"{'' if factory_on else '-'}factory,automations_v2"}
     )
-    deleted = await auth_client.delete(f"/v1/scheduled-tasks/{task_id}", headers=unnamed)
-    if factory_on:
+    deleted = await auth_client.delete(f"/v1/scheduled-tasks/{task.id}", headers=unnamed)
+    if factory_on and continued == "role_side_chat":
         assert deleted.status_code == 403, deleted.text
-        assert "needs the session it comes from" in deleted.text
+        assert "role's own session" in deleted.text
     else:
         assert deleted.status_code == 200, deleted.text
 

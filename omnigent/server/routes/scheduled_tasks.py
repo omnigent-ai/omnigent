@@ -58,7 +58,11 @@ from omnigent.server.proactive_agent import (
     is_proactive_task,
     reject_proactive_agent_id,
 )
-from omnigent.server.routes._agent_origin import require_agent_origin, resolve_agent_origin
+from omnigent.server.routes._agent_origin import (
+    require_agent_origin,
+    resolve_agent_origin,
+    runner_hosts_session,
+)
 from omnigent.server.routes._auth_helpers import require_access_and_level, require_user
 from omnigent.server.routes._host_launch import resolve_host_owner
 from omnigent.server.routes._session_create_validation import (
@@ -1002,14 +1006,19 @@ def create_scheduled_tasks_router(
 
     _reject_proactive_agent = reject_proactive_agent_id
 
-    async def _refuse_role_side_chat(request: Request, owner: str, action: str) -> None:
+    async def _refuse_role_side_chat(
+        request: Request, owner: str, action: str, target_session_id: str | None = None
+    ) -> None:
         """Refuse an agent in a side chat of a project role, or under one.
 
         Only the role's own session changes automations for it; see
         :meth:`~omnigent.factory.runtime.FactoryRuntime.require_coordination`. A request
         naming no session speaks for every session its runner hosts, so it is refused
-        if any of them is such a side chat, or if they can't all be read. Only the owner
-        starts a side chat of their session, so an owner without Factory has none.
+        if any of them is such a side chat. An older runner hosting more sessions than
+        that reads, or sending an allow-listed token, acts for *target_session_id*, the
+        session the automation continues, when it hosts it, and is checked as that session.
+        Only the owner starts a side chat of their session, so an owner without Factory has
+        none.
         """
         factory = getattr(request.app.state, "factory", None)
         if (
@@ -1033,10 +1042,25 @@ def create_scheduled_tasks_router(
                     code=ErrorCode.FORBIDDEN,
                 )
             if origin.overflow or not origin.session_ids:
-                raise OmnigentError(
-                    f"{action} from an agent needs the session it comes from",
-                    code=ErrorCode.FORBIDDEN,
+                target = (
+                    conversation_store.get_conversation(target_session_id)
+                    if target_session_id is not None
+                    else None
                 )
+                if target is None or not runner_hosts_session(
+                    request,
+                    target,
+                    owner=owner,
+                    auth_provider=auth_provider,
+                    conversation_store=conversation_store,
+                    permission_store=permission_store,
+                ):
+                    raise OmnigentError(
+                        f"{action} from an agent needs the session it comes from",
+                        code=ErrorCode.FORBIDDEN,
+                    )
+                factory.require_coordination(target.id, action)
+                return
             for session_id in sorted(origin.session_ids):
                 factory.require_coordination(session_id, action)
 
@@ -1706,7 +1730,7 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
-        await _refuse_role_side_chat(request, owner, "Creating automations")
+        await _refuse_role_side_chat(request, owner, "Creating automations", body.session_id)
         await require_automation_scope(request, body.session_id, body.project_id, rrule=body.rrule)
         _reject_proactive_agent(body.agent_id)
         workflow: Workflow | None = None
@@ -2445,7 +2469,7 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(task)
-        await _refuse_role_side_chat(request, owner, "Running automations")
+        await _refuse_role_side_chat(request, owner, "Running automations", task.session_id)
         restricted = await require_automation_scope(request, task.session_id, task.project_id)
         authorized_session = task.session_id if restricted else None
         if getattr(request.app.state, "scheduled_task_dispatch_enabled", False):
@@ -2499,9 +2523,9 @@ def create_scheduled_tasks_router(
             conversation_store=conversation_store,
             permission_store=permission_store,
         )
-        await _refuse_role_side_chat(request, owner, "Changing automations")
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         stored = _require_owned(scheduled_task_id, owner_id)
+        await _refuse_role_side_chat(request, owner, "Changing automations", stored.session_id)
         await require_automation_scope(
             request, stored.session_id, stored.project_id, rrule=stored.rrule
         )
@@ -2857,7 +2881,7 @@ def create_scheduled_tasks_router(
         owner = _owner(request)
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
-        await _refuse_role_side_chat(request, owner, "Deleting automations")
+        await _refuse_role_side_chat(request, owner, "Deleting automations", task.session_id)
         await require_automation_scope(request, task.session_id, task.project_id)
         from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY
 
