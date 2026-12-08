@@ -46,10 +46,16 @@ to customize.
   back to Jira, Slack, GitHub, Linear, PagerDuty (as an incident note), or Google
   Calendar (in the event description). Sessions start whether it is checked or not.
 - `slack-thread-replies`: Slack **Message posted in a channel** triggers also send
-  later replies in a handled message's thread to the session that handled it, which
-  posts in the thread only when a reply needs it; no reply starts a session. The form
-  has no control for it. Threads are followed for 24 hours after their latest reply,
-  at most 10 at a time; DM triggers don't follow threads.
+  later replies in a handled message's thread to the session that handled it. The
+  session must reply to each canonical mention of the Omnigent bot; for other replies
+  it may respond when asked or needed, not for acknowledgements or conversation
+  between people. The manager resolves and saves the bot's Slack user ID and marks
+  mentions before truncating text. If identity or text cannot be verified, it still
+  forwards replies and the session uses the non-mention judgment. Factory followed
+  threads use the same rule. No reply starts a session, and the form has no control
+  for it. Saving an existing form-based trigger again picks up the rule. Threads are
+  followed for 24 hours after their latest reply, at most 10 at a time; DM and group
+  DM triggers don't follow threads.
 - `task-session`: when creating a trigger, Advanced shows **Start a new session for
   each match**, on by default. Turning it off sends every match to one task session,
   titled after the automation and started on the first match; later matches arrive
