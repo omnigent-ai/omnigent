@@ -5015,6 +5015,51 @@ describe("Factory project automations tool", () => {
       await within(panel).findByText("No automations are filed in this project yet."),
     ).toBeInTheDocument();
   });
+
+  // The phone project menu opens a tool, and it needs the folder menu's actions to render.
+  function mockProjectFolderMenu() {
+    vi.mocked(useProjectFolderMenu).mockReturnValue({
+      actions: {
+        openRename: () => undefined,
+        openSettings: () => undefined,
+        openDelete: () => undefined,
+        onMenuOpen: () => undefined,
+        onMenuClose: () => undefined,
+        onCloseAutoFocus: () => undefined,
+      },
+      dialogs: null,
+    } as unknown as ReturnType<typeof useProjectFolderMenu>);
+  }
+
+  it("opens Automations full-screen from a phone's project menu when the gate is on", async () => {
+    viewport.phone = true;
+    mockProjectFolderMenu();
+    const roster = serveRoster();
+    serve({
+      owned: true,
+      level: LEVEL_EDIT,
+      override: (method, path) =>
+        path === "/v1/scheduled-tasks" ? [200, { scheduled_tasks: [] }] : roster(method, path),
+    });
+    renderHome(true, undefined, { serverInfo: { scheduled_task_projects: true } });
+    await screen.findByTestId("factory-ticket-board");
+    openProjectMenu();
+    fireEvent.click(await screen.findByRole("menuitem", { name: "Automations" }));
+    const panel = await screen.findByRole("tabpanel", { name: "Automations" });
+    expect(panel).toHaveClass("fixed", "inset-0");
+    expect(screen.getByTestId("location")).toHaveTextContent("tool=automations");
+  });
+
+  it("leaves Automations out of a phone's project menu when the gate is off", async () => {
+    viewport.phone = true;
+    mockProjectFolderMenu();
+    serve({ owned: true, level: LEVEL_EDIT, override: serveRoster() });
+    renderHome(true, undefined, { serverInfo: { scheduled_task_projects: false } });
+    await screen.findByTestId("factory-ticket-board");
+    openProjectMenu();
+    expect(await screen.findByRole("menuitem", { name: "Team" })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Automations" })).toBeNull();
+  });
 });
 
 describe("Factory board background refresh", () => {
