@@ -704,6 +704,56 @@ def test_a_section_tab_shows_keyboard_focus_as_a_soft_ring_alone(
         _assert_no_gh_call_failed(session.gh_binary)
 
 
+# A revision that adds one file and deletes another, as GitHub lists them.
+_ADDED_AND_DELETED = {
+    HEAD: {
+        "files": [
+            {"filename": "parser/strip.py", "status": "added", "additions": 2, "deletions": 0},
+            {"filename": "parser/old.py", "status": "removed", "additions": 0, "deletions": 1},
+        ],
+        "patch": (
+            "diff --git a/parser/strip.py b/parser/strip.py\n"
+            "new file mode 100644\n"
+            "index 0000000..4b825dc\n"
+            "--- /dev/null\n"
+            "+++ b/parser/strip.py\n"
+            "@@ -0,0 +1,2 @@\n"
+            "+def strip(text):\n"
+            "+    return text.strip()\n"
+            "diff --git a/parser/old.py b/parser/old.py\n"
+            "deleted file mode 100644\n"
+            "index e69de29..0000000\n"
+            "--- a/parser/old.py\n"
+            "+++ /dev/null\n"
+            "@@ -1,1 +0,0 @@\n"
+            "-OLD = True\n"
+        ),
+    }
+}
+
+
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_changes_marks_added_and_deleted_files_by_their_icon_alone(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """An added or deleted file's header shows its status icon and line counts, with no label."""
+    page.emulate_media(color_scheme=color_scheme)
+    with _pull_request_stack(tmp_path, revisions=_ADDED_AND_DELETED) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        sidebar.get_by_role("button", name="Full screen").click()
+        sidebar.get_by_role("tab", name=re.compile(r"^Changes")).click()
+        review = sidebar.get_by_test_id("diff-review")
+        for path in ("parser/strip.py", "parser/old.py"):
+            expect(review.get_by_role("button", name=f"More actions for {path}")).to_be_visible(
+                timeout=60_000
+            )
+        page.screenshot(path=str(tmp_path / f"added-deleted-{color_scheme}.png"))
+        expect(review.get_by_text("Added", exact=True)).to_have_count(0)
+        expect(review.get_by_text("Deleted", exact=True)).to_have_count(0)
+        _assert_no_gh_call_failed(session.gh_binary)
+
+
 def _open_listed_pull_request(
     sidebar: Locator, number: int, list_root: Locator | None = None
 ) -> None:

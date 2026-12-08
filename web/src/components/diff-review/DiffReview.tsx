@@ -1906,7 +1906,6 @@ export function DiffReview<A = undefined>({
     },
     [fileActions, opensInNewTab],
   );
-  const showChangeBadges = presentation?.fileBadges !== "icons";
   const renderHeaderMetadata = useCallback(
     (item: CodeViewItem<A>) => {
       const path = pathFromReviewItemId(item.id);
@@ -1920,17 +1919,6 @@ export function DiffReview<A = undefined>({
       const actions = menuActionsFor(file);
       return (
         <span className="flex items-center gap-1.5 text-xs">
-          {/* A narrow header keeps the name: the file's icon already shows the change. */}
-          {showChangeBadges && file.change === "added" && (
-            <Badge variant="outline" className="@max-[22rem]:hidden">
-              Added
-            </Badge>
-          )}
-          {showChangeBadges && file.change === "deleted" && (
-            <Badge variant="outline" className="@max-[22rem]:hidden">
-              Deleted
-            </Badge>
-          )}
           {richAction && <RichDiffToggle path={path} action={richAction} />}
           {file.ownedByViewer && ownedFiles && (
             <OwnedFilesToggle command={ownedFilesCommand(ownedFiles)} />
@@ -1982,7 +1970,6 @@ export function DiffReview<A = undefined>({
       toggleFileViewed,
       viewedMarksOffered,
       titleShowsCopy,
-      showChangeBadges,
     ],
   );
 

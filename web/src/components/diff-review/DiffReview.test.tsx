@@ -2130,21 +2130,18 @@ describe("an opt-in presentation", () => {
     expect(given.setFiltersOpen).toBeTypeOf("function");
   });
 
-  it("marks added and deleted files by icon only with fileBadges icons", () => {
-    const added = props(ready, {
-      files: [reviewFile(PATH, "added", { additions: 1, deletions: 0 })],
-    });
+  it("marks added and deleted files by their icon alone, with no label beside the counts", () => {
     const header = () =>
       render(
         <TooltipProvider>
           {codeView.props?.renderHeaderMetadata?.(codeView.items[0])}
         </TooltipProvider>,
       ).container;
-    render(<DiffReview {...added} />);
-    expect(header()).toHaveTextContent("Added");
-    cleanup();
-    render(<DiffReview {...added} presentation={{ fileBadges: "icons" }} />);
-    expect(header()).not.toHaveTextContent("Added");
+    for (const change of ["added", "deleted"] as const) {
+      render(<DiffReview {...props(ready, { files: [reviewFile(PATH, change)] })} />);
+      expect(header()).not.toHaveTextContent(/Added|Deleted/);
+      cleanup();
+    }
   });
 
   it("uses its code size and line height, and the Appearance font's without", () => {
