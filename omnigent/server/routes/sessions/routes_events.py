@@ -1684,7 +1684,11 @@ def register_events_routes(
             )
 
             context = await asyncio.to_thread(
-                peer_message_context, request.app.state, source, session_id
+                peer_message_context,
+                request.app.state,
+                source,
+                session_id,
+                request=cast(Request, request),
             )
             if context is not None:
                 forwarding_source_id = source.id
@@ -2000,6 +2004,7 @@ def register_events_routes(
                     current_source,
                     session_id,
                     input_available=False,
+                    request=cast(Request, request),
                 )
                 raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
 
@@ -2025,7 +2030,11 @@ def register_events_routes(
                     manager_alias=manager_alias,
                 )
                 await asyncio.to_thread(
-                    peer_message_context, request.app.state, current_source, session_id
+                    peer_message_context,
+                    request.app.state,
+                    current_source,
+                    session_id,
+                    request=cast(Request, request),
                 )
             # Identity is needed for deferred authorization; a saved task stays
             # accepted after later sharing.
@@ -4333,7 +4342,11 @@ def register_events_routes(
                 manager_alias=manager_alias,
             )
             await asyncio.to_thread(
-                peer_message_context, request.app.state, current_source, session_id
+                peer_message_context,
+                request.app.state,
+                current_source,
+                session_id,
+                request=cast(Request, request),
             )
         start_fire_stage("prompt_prepare", session_id=session_id)
         pending_background_title = prepare_background_session_title(

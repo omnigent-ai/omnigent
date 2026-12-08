@@ -3,13 +3,16 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+import threading
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from omnigent.db.account_authority import current_account_user
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory.instructions import fenced_data
+from omnigent.factory.slack_trigger import factory_target
 from omnigent.server.feature_flags import deployment_gate_enabled
+from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY
 
 if TYPE_CHECKING:
     from omnigent.entities import Conversation
@@ -26,6 +29,27 @@ class ForwardingDestination:
     context: str
 
 
+@dataclass
+class ForwardingRequestChecks:
+    """Remember only legacy-task classification within one HTTP request."""
+
+    _legacy_targets: dict[tuple[str, str], bool] = field(default_factory=dict)
+    _lock: threading.Lock = field(default_factory=threading.Lock)
+
+    def legacy_manager(self, tasks: ScheduledTaskStore | None, source: Conversation) -> bool:
+        task_id = source.labels.get(SCHEDULED_TASK_ORIGIN_LABEL_KEY)
+        if not task_id or tasks is None:
+            return False
+        key = (source.id, task_id)
+        with self._lock:
+            if key not in self._legacy_targets:
+                task = tasks.get(task_id)
+                self._legacy_targets[key] = (
+                    task is not None and factory_target(task.prompt) is not None
+                )
+            return self._legacy_targets[key]
+
+
 def forwarding_destination(
     factory: FactoryRuntime | None,
     tasks: ScheduledTaskStore | None,
@@ -33,6 +57,7 @@ def forwarding_destination(
     *,
     input_available: bool = True,
     forwarding_enabled: bool = True,
+    request_checks: ForwardingRequestChecks | None = None,
 ) -> ForwardingDestination | None:
     """Run the beta hook only while Factory is on for the verified source owner."""
     if (
@@ -43,6 +68,9 @@ def forwarding_destination(
         )
     ):
         if source.labels.get(MANAGER_TARGET_LABEL):
+            raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
+        checks = request_checks if request_checks is not None else ForwardingRequestChecks()
+        if checks.legacy_manager(tasks, source):
             raise OmnigentError("Slack forwarding is not available", code=ErrorCode.FORBIDDEN)
         return None
     from omnigent.factory.beta.slack_forwarding import forwarding_destination as destination
@@ -58,6 +86,7 @@ def forwarding_context(
     *,
     input_available: bool = True,
     forwarding_enabled: bool = True,
+    request_checks: ForwardingRequestChecks | None = None,
 ) -> str | None:
     """Validate a concrete destination after the messaging path resolves its alias."""
     destination = forwarding_destination(
@@ -66,6 +95,7 @@ def forwarding_context(
         source,
         input_available=input_available,
         forwarding_enabled=forwarding_enabled,
+        request_checks=request_checks,
     )
     if destination is None:
         return None

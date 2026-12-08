@@ -199,23 +199,18 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
                 "runner_last_seen" in sql or "hosts" in sql for sql in single_server_statements
             )
             elsewhere.state.host_sharded = True
-            # A closed plane gate does no work; Factory alone cannot open the remote path.
+            # Rollback keeps terminal refusals and the existing stable-ID read.
             for enabled in (
                 frozenset(),
                 frozenset({Feature.FACTORY}),
                 frozenset({Feature.TWO_PLANE}),
             ):
                 elsewhere.state.feature_flags = FeatureFlags(enabled)
-                candidates = (
-                    (session,)
-                    if Feature.TWO_PLANE in enabled
-                    else (
-                        session,
-                        replace(session, archived=True),
-                        replace(session, agent_id=None),
-                    )
-                )
-                for candidate in candidates:
+                for candidate, expected, reads in (
+                    (session, None, 1),
+                    (replace(session, archived=True), False, 0),
+                    (replace(session, agent_id=None), False, 0),
+                ):
                     with recorded_statements(db_uri) as off_statements:
                         assert (
                             await deliver_turn(
@@ -226,17 +221,41 @@ async def test_a_turn_is_saved_once_and_delivered_in_order_where_its_runner_is(
                                 user_id=None,
                                 stable_id="9" * 32,
                             )
-                            is None
+                            is expected
                         )
                     queries = [
                         sql for sql in off_statements if sql.lstrip().upper().startswith("SELECT")
                     ]
-                    assert len(queries) == int(Feature.TWO_PLANE in enabled)
+                    assert len(queries) == reads
                     assert all("conversation_items" in sql for sql in queries)
-                    if Feature.TWO_PLANE not in enabled:
-                        assert off_statements == []
                 assert not inputs._drains
                 assert conversations.get_item(session.id, "9" * 32) is None
+            saved_id = "8" * 32
+            conversations.append(
+                session.id,
+                [
+                    NewConversationItem(
+                        stable_id=saved_id,
+                        type="message",
+                        response_id="received",
+                        data=MessageData(role="user", agent="worker", content=[]),
+                    )
+                ],
+            )
+            elsewhere.state.feature_flags = FeatureFlags(frozenset({Feature.FACTORY}))
+            with recorded_statements(db_uri) as saved_queries:
+                assert (
+                    await deliver_turn(
+                        elsewhere,
+                        inputs,
+                        session,
+                        "Already saved",
+                        user_id=None,
+                        stable_id=saved_id,
+                    )
+                    is True
+                )
+            assert not any("runner_last_seen" in sql or "hosts" in sql for sql in saved_queries)
             elsewhere.state.feature_flags = FeatureFlags(
                 frozenset({Feature.FACTORY, Feature.TWO_PLANE})
             )

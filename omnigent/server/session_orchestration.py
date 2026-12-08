@@ -250,7 +250,7 @@ def require_orchestration_source(
             )
         # Resolve the manager's live router before checking a stale destination,
         # so a stopped router produces the dedicated, retryable refusal.
-        peer_message_context(request.app.state, source, target_id)
+        peer_message_context(request.app.state, source, target_id, request=request)
         target = require_owned_session(
             target_id, user_id, conversations, permissions, min_level=LEVEL_EDIT
         )
@@ -288,10 +288,19 @@ def orchestration_message(
 
 
 def peer_message_context(
-    state: Any, source: Conversation, target_id: str, *, input_available: bool = True
+    state: Any,
+    source: Conversation,
+    target_id: str,
+    *,
+    input_available: bool = True,
+    request: Request | None = None,
 ) -> str | None:
     """Apply the associated manager's restriction after ordinary source verification."""
-    from omnigent.factory.session_messaging import MANAGER_TARGET_LABEL, forwarding_context
+    from omnigent.factory.session_messaging import (
+        MANAGER_TARGET_LABEL,
+        ForwardingRequestChecks,
+        forwarding_context,
+    )
 
     if source.labels.get(MANAGER_TARGET_LABEL) and (
         not state.feature_flags.enabled(Feature.SESSION_ORCHESTRATION)
@@ -299,6 +308,11 @@ def peer_message_context(
     ):
         raise OmnigentError("Messaging other sessions is disabled", code=ErrorCode.FORBIDDEN)
 
+    request_checks = None
+    if request is not None:
+        request_checks = request.scope.setdefault("state", {}).setdefault(
+            "factory_forwarding_checks", ForwardingRequestChecks()
+        )
     return forwarding_context(
         getattr(state, "factory", None),
         getattr(state, "scheduled_task_store", None),
@@ -306,6 +320,7 @@ def peer_message_context(
         target_id,
         input_available=input_available,
         forwarding_enabled=factory_enabled(state.feature_flags),
+        request_checks=request_checks,
     )
 
 

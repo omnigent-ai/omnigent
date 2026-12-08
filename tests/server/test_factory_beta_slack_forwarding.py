@@ -1063,11 +1063,13 @@ async def test_a_slack_answer_becomes_a_capped_lead_comment(
 
 
 @pytest.mark.parametrize("two_plane", [False, True])
-@pytest.mark.parametrize("source_kind", ["marked", "legacy", "ordinary", "missing-task"])
+@pytest.mark.parametrize("source_kind", ["marked", "legacy", "ordinary", "missing-task", "plain"])
 async def test_forwarding_uses_only_the_live_owner_factory_gate(
     manager: Any, two_plane: bool, source_kind: str
 ) -> None:
-    # Owner-off messaging must add no read, while plane rollback preserves owner-on forwarding.
+    # Factory rollback keeps legacy refusals, with one task read per scheduled origin.
+    from fastapi import Request
+
     from omnigent.db.account_authority import account_authority_scope, current_account_user
     from omnigent.server.feature_flags import Feature, FeatureFlags
     from omnigent.server.session_orchestration import peer_message_context
@@ -1081,6 +1083,8 @@ async def test_forwarding_uses_only_the_live_owner_factory_gate(
             env.tasks.update(env.task_id, prompt="Ordinary scheduled work")
         elif source_kind == "missing-task":
             env.conversations.set_labels(env.source, {ORIGIN_LABEL: uuid.uuid4().hex})
+        elif source_kind == "plain":
+            env.conversations.delete_label(env.source, ORIGIN_LABEL)
     enabled = [False]
 
     class OwnerFlags(FeatureFlags):
@@ -1103,61 +1107,163 @@ async def test_forwarding_uses_only_the_live_owner_factory_gate(
         enabled[0] = factory_on
         source = env.conversations.get_conversation(env.source)
         available = factory_on and owner == ALICE
+        request = Request({"type": "http", "app": env.app, "headers": []})
+        marked = bool(source.labels.get(TARGET_LABEL))
+        refused = not available and (marked or source_kind == "legacy")
         with (
             account_authority_scope(owner, None),
             recorded_statements(
                 engines=[get_or_create_engine(env.db_uri), env.beta._engine]
             ) as sql,
         ):
-            if not available and source.labels.get(TARGET_LABEL):
+            if refused:
                 with pytest.raises(OmnigentError) as error:
-                    peer_message_context(env.app.state, source, env.router)
+                    peer_message_context(env.app.state, source, env.router, request=request)
                 assert error.value.code == ErrorCode.FORBIDDEN
             else:
-                context = peer_message_context(env.app.state, source, env.router)
+                context = peer_message_context(env.app.state, source, env.router, request=request)
                 if available and source_kind in {"marked", "legacy"}:
                     assert context and "channel member, not the project owner" in context
                 else:
                     assert context is None
             if not available:
-                if source.labels.get(TARGET_LABEL):
+                checks = request.scope["state"]["factory_forwarding_checks"]
+                if refused:
                     with pytest.raises(OmnigentError):
                         session_messaging.forwarding_context(
-                            env.factory, env.tasks, source, env.router
+                            env.factory, env.tasks, source, env.router, request_checks=checks
                         )
                 else:
                     assert (
                         session_messaging.forwarding_context(
-                            env.factory, env.tasks, source, env.router
+                            env.factory, env.tasks, source, env.router, request_checks=checks
                         )
                         is None
                     )
         if not available:
-            assert sql == []
+            queries = [
+                statement for statement in sql if statement.lstrip().upper().startswith("SELECT")
+            ]
+            assert len(queries) == int(not marked and bool(source.labels.get(ORIGIN_LABEL)))
+            assert all("scheduled_tasks" in statement for statement in queries)
+            assert not _beta_reads(sql)
         elif source_kind in {"ordinary", "missing-task"}:
             assert not _beta_reads(sql)
 
 
-@pytest.mark.parametrize("target", ["peer", "lead", "orchestrator"])
-async def test_off_peer_requests_and_alias_refusals_do_not_read_tasks(
+@pytest.mark.parametrize("target", ["peer", "plain-peer", "lead", "orchestrator"])
+async def test_off_peer_requests_and_alias_refusals_keep_safeguard_budget(
     manager: Any, target: str
 ) -> None:
     # Count the whole HTTP request so repeated forwarding checks cannot hide task reads.
     env = manager
     env.conversations.delete_label(env.source, TARGET_LABEL)
+    if target == "plain-peer":
+        env.conversations.delete_label(env.source, ORIGIN_LABEL)
+    peer = target in {"peer", "plain-peer"}
     env.app.state.feature_flags = resolve_feature_flags(
-        {"OMNIGENT_FEATURES": "-factory" if target == "peer" else "factory"}
+        {"OMNIGENT_FEATURES": "-factory" if peer else "factory"}
     )
-    destination = env.source if target == "peer" else target
+    destination = env.source if peer else target
     with recorded_statements(engines=[get_or_create_engine(env.db_uri), env.beta._engine]) as sql:
         response = await env.client.post(
             f"/v1/sessions/{destination}/events",
             headers=env.headers,
             json={"type": "session_message", "data": {"message": "Closed-gate request"}},
         )
-    assert response.status_code == 400, response.text
-    assert (
-        "Choose another session" if target == "peer" else "Provide a valid session_id"
-    ) in response.text
-    assert not any("scheduled_tasks" in statement for statement in sql)
+    assert response.status_code == (403 if target == "peer" else 400), response.text
+    expected = (
+        "Slack forwarding is not available"
+        if target == "peer"
+        else ("Choose another session" if peer else "Provide a valid session_id")
+    )
+    assert expected in response.text
+    task_reads = [statement for statement in sql if "scheduled_tasks" in statement]
+    assert len(task_reads) == int(target == "peer")
     assert not _beta_reads(sql)
+
+
+@pytest.mark.parametrize("source_kind", ["legacy", "scheduled", "plain", "marked"])
+async def test_off_manager_task_lookup_is_shared_only_within_one_request(
+    manager: Any, source_kind: str
+) -> None:
+    # Repeated real-store validation across thread hops must share one request-local task read.
+    from fastapi import Request
+
+    from omnigent.db.account_authority import account_authority_scope
+    from omnigent.server.session_orchestration import (
+        peer_message_context,
+        require_orchestration_source,
+    )
+
+    env = manager
+    original_prompt = env.tasks.get(env.task_id).prompt
+    if source_kind == "marked":
+        env.conversations.set_labels(env.source, {TARGET_LABEL: f"{env.project}:{env.binding}"})
+    else:
+        env.conversations.delete_label(env.source, TARGET_LABEL)
+        if source_kind == "scheduled":
+            env.tasks.update(env.task_id, prompt="Ordinary scheduled work")
+        elif source_kind == "plain":
+            env.conversations.delete_label(env.source, ORIGIN_LABEL)
+    env.app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "-factory"})
+    for attempt in range(2):
+        if attempt and source_kind == "scheduled":
+            env.tasks.update(env.task_id, prompt=original_prompt)
+        refused = source_kind in {"legacy", "marked"} or (attempt and source_kind == "scheduled")
+        request = Request(
+            {
+                "type": "http",
+                "app": env.app,
+                "headers": [
+                    (key.lower().encode(), value.encode()) for key, value in env.headers.items()
+                ],
+            }
+        )
+        source = env.conversations.get_conversation(env.source)
+        with (
+            account_authority_scope(ALICE, None),
+            recorded_statements(
+                engines=[get_or_create_engine(env.db_uri), env.beta._engine]
+            ) as sql,
+        ):
+            if refused:
+                with pytest.raises(OmnigentError):
+                    await asyncio.to_thread(
+                        require_orchestration_source,
+                        request,
+                        ALICE,
+                        env.conversations,
+                        env.permissions,
+                        target_id=env.router,
+                        manager_alias=True,
+                    )
+            else:
+                await asyncio.to_thread(
+                    require_orchestration_source,
+                    request,
+                    ALICE,
+                    env.conversations,
+                    env.permissions,
+                    target_id=env.router,
+                )
+            results = await asyncio.gather(
+                *(
+                    asyncio.to_thread(
+                        peer_message_context,
+                        env.app.state,
+                        source,
+                        env.router,
+                        request=request,
+                    )
+                    for _ in range(4)
+                ),
+                return_exceptions=True,
+            )
+            if refused:
+                assert all(isinstance(result, OmnigentError) for result in results)
+            else:
+                assert results == [None] * 4
+        task_reads = [statement for statement in sql if "scheduled_tasks" in statement]
+        assert len(task_reads) == int(source_kind in {"legacy", "scheduled"})
+        assert not _beta_reads(sql)
