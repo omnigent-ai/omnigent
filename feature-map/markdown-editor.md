@@ -8,10 +8,17 @@ and the recording protocol for comparing revisions.
 ## Sub-features
 
 - `read`: headings, lists, tasks, tables, links, quotes, and fenced code render.
+- `mermaid`: in Edit, a Mermaid block shows only its diagram. Its own
+  Diagram/Source toggle (separate from the file's Source mode) adds the editable
+  source above a live diagram. The source also shows while the block is empty or
+  holds the caret, the current find match, or the active comment.
 - `edit-save`: typing preserves the caret and autosave survives reopening.
 - `find`: search finds edited content without typing into the document.
 - `modes`: Edit, Source, and Preview retain the same saved content.
 - `review`: selected text anchors a comment; an unsent draft remains editable.
+- `copy`: copying in Edit pastes as Markdown into plain-text targets (inline
+  Markdown for part of a block, the file's source for the whole document) and
+  as formatting into rich-text targets. Preview still copies rendered text.
 - `responsive`: desktop and mobile show the file and retain edits and drafts.
 - `load`: fixed mixed-content documents expose parsing and rendering costs.
 - `offline`: unsaved edits remain guarded when the workspace cannot save.
@@ -27,11 +34,19 @@ and the recording protocol for comparing revisions.
 - `changes`: select an existing changed Markdown file, then exit diff to edit it.
   Deleted files stay in diff; select another file to continue editing.
 - `direct-link`: open a session URL with a selected Markdown file.
+- Desktop with `workspace_direct_access` on, for a host on another machine:
+  the first file opened may ask, in a native dialog, to read that host's files
+  over SSH. "Not now" keeps reading through the server.
 - `chat-link`: follow a Markdown file link in a message; a line citation opens
   Source at that line, rather than the rich editor, and a range (`:12-18`,
   `#L12-L18`) highlights every cited line. Right-clicking or long-pressing the
-  link offers Copy path, which copies its path (absolute when the workspace root
-  is known).
+  link opens its menu. Where the window's file action host runs (the tabs
+  sidebar), a path the resolver accepts gets the shared file actions: Open file
+  at the cited line (only once the file is found), Copy path, Copy relative path,
+  Copy link to file in a session, and, in the desktop app, Show in Finder and
+  Open in an editor. Without the tabs sidebar, on a page without the host (such
+  as the approval page), or for a path the resolver rejects, the menu offers
+  Copy path, which copies its path (absolute when the workspace root is known).
 - `tool-row`: click the path on an agent's Read, Write, or Edit row for a
   Markdown file, including one the agent just created; absolute paths open too.
 - `agent-api`: ask the agent to use `ui_open_file` with a workspace-relative
@@ -40,6 +55,14 @@ and the recording protocol for comparing revisions.
   background requests are not replayed.
 - `document-link`: click a web or relative file link directly in the editor;
   Alt-click or move the caret with the keyboard to edit it and use its link popup.
+- `tabs-sidebar`: with `workspace_sidebar_v2` on and the `spaces` feature off, in a desktop app or desktop browser (not a
+  touch client), file links, tool rows and `?file=` links open
+  the file in its Files tab, at the cited line. A `?comment=` link opens the file
+  at that comment's thread, a `?diff=1` link opens its diff in the Changes tab,
+  and `?fullscreen=1` fills the window with the sidebar. The strip's All tabs list
+  groups file tabs under **Files**, whose **Close all** (⌘K: **Close all file tabs**)
+  keeps pinned tabs and asks once about unsaved edits; cancelling closes none. A file tab's
+  breadcrumb lists each folder's files; picking one opens it in the same tab.
 - `mobile`: use the session Files surface or a file link at a phone width.
 
 ## Driving it with the repro environment
@@ -192,10 +215,15 @@ These runs do not cover every Markdown shape or establish the limits for every m
   `tests/browser_ui/files/test_file_line_navigation.py::test_citation_preserves_offline_markdown_draft_with_diff_preference`
   exercises a citation, offline editing, and the dirty-navigation guard. Its
   health polling uses simulated time; it is not a performance sample.
-- `chat-link` Copy path: the "copying a file link's path" component tests in
-  `web/src/components/blocks/ChatMarkdown.fileLinks.test.tsx` cover openable,
-  missing, and unverified links. Manually long-press a link in the mobile apps
-  and right-click one in the desktop app; neither should open the file.
+- `chat-link` menu: in `web/src/components/blocks/ChatMarkdown.fileLinks.test.tsx`,
+  the "copying a file link's path" tests cover the classic Copy path for
+  openable, missing, and unverified links. The "a file link's menu with the tabs
+  sidebar" tests cover the hosted actions, including a confirmed-missing link
+  with no Open file, rejected paths, and the no-host fallback.
+  `tests/e2e_ui/chat/test_citation_link_reveals_cited_line.py::test_chat_file_link_menu_opens_the_cited_line_and_copies_paths`
+  copies both paths and opens the cited line with the tabs sidebar on. Manually
+  long-press a link in the mobile apps and right-click one in the desktop app;
+  copying shouldn't open the file.
 - `changes`: manually open Markdown from Changes, exit diff, edit and save,
   then re-enter diff and verify the saved edit. The standard CUJ starts from a
   direct link; it does not establish this entry point's correctness.

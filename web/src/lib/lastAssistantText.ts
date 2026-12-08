@@ -13,7 +13,7 @@
 // unexpected wire shape all resolve to `undefined`, and the caller falls back
 // to the generic body. This module never takes down the notification path.
 
-import { hostFetch } from "./host";
+import { authenticatedFetch } from "./identity";
 
 /**
  * How many trailing items to scan for the last assistant message. A turn
@@ -137,6 +137,30 @@ export function previewText(
 }
 
 /**
+ * The first `count` sentences of assistant text as plain prose: code blocks and
+ * heading lines are dropped, and list/quote markers and emphasis are stripped.
+ *
+ * :param text: The full assistant message text.
+ * :param count: How many sentences to keep.
+ * :returns: The sentences joined by spaces; empty when no prose remains.
+ */
+export function leadingSentences(text: string, count: number): string {
+  const prose = text
+    .replace(/```[\s\S]*?(?:```|$)/g, "\n")
+    .split("\n")
+    .filter((line) => !/^\s*#{1,6}\s/.test(line))
+    .map((line) => line.replace(/^\s*(?:>\s?|[-*+]\s+|\d+[.)]\s+)/, "").trim())
+    .filter((line) => line.length > 0)
+    .join("\n")
+    .replace(/\*\*|__|`/g, "");
+  const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(prose);
+  return [...sentences]
+    .slice(0, count)
+    .map(({ segment }) => segment.trim())
+    .join(" ");
+}
+
+/**
  * Best-effort fetch of the agent's final message text for a session, ready to
  * use as a notification body. Returns `undefined` on any failure or when the
  * session has no trailing assistant text (e.g. it ended on a tool call), so
@@ -154,21 +178,78 @@ export async function fetchLastAssistantText(
   sessionId: string,
   maxChars: number = DEFAULT_MAX_CHARS,
 ): Promise<string | undefined> {
+  const text = await fetchLastAssistantMessage(sessionId);
+  return text === undefined ? undefined : previewText(text, maxChars);
+}
+
+/**
+ * Best-effort fetch of the agent's final message for a session, untrimmed.
+ * Same scan and failure handling as {@link fetchLastAssistantText}.
+ *
+ * :param sessionId: Session/conversation id, e.g. ``"conv_abc123"``.
+ * :returns: The full assistant text, or ``undefined``.
+ */
+export async function fetchLastAssistantMessage(sessionId: string): Promise<string | undefined> {
+  const items = await fetchSessionItems(
+    sessionId,
+    new URLSearchParams({ limit: String(SCAN_ITEMS), order: "desc" }),
+  );
+  return firstAssistantText(items);
+}
+
+/**
+ * How many trailing message items the board's response preview scans. The
+ * server filters to `message` items, so tool calls and outputs never consume
+ * the window and this spans many turns of tool-heavy activity.
+ */
+const PREVIEW_SCAN_MESSAGES = 50;
+
+/**
+ * The session's most recent assistant message, even mid-turn. A running turn
+ * keeps showing its previous response on the project board, so the scan must
+ * reach past tool activity; unlike {@link fetchLastAssistantMessage} this does
+ * not require the reply to be trailing.
+ *
+ * :param sessionId: Session/conversation id, e.g. ``"conv_abc123"``.
+ * :returns: The full assistant text, or ``undefined``.
+ */
+export async function fetchPreviousAssistantMessage(
+  sessionId: string,
+): Promise<string | undefined> {
+  const items = await fetchSessionItems(
+    sessionId,
+    new URLSearchParams({ limit: String(PREVIEW_SCAN_MESSAGES), order: "desc", type: "message" }),
+  );
+  return firstAssistantText(items);
+}
+
+/**
+ * One bounded page of a session's newest items, or ``[]`` on any failure —
+ * same defensive contract as the fetches above.
+ */
+async function fetchSessionItems(
+  sessionId: string,
+  params: URLSearchParams,
+): Promise<readonly unknown[]> {
   try {
-    const params = new URLSearchParams({ limit: String(SCAN_ITEMS), order: "desc" });
-    // `hostFetch` applies the deployment base path (e.g. `/proxy/6767`) in
-    // standalone and routes through the embed host transport when embedded.
-    const res = await hostFetch(`/v1/sessions/${encodeURIComponent(sessionId)}/items?${params}`);
-    if (!res.ok) return undefined;
+    // Session-scoped, so it carries the session's host key (see `authenticatedFetch`).
+    const res = await authenticatedFetch(
+      `/v1/sessions/${encodeURIComponent(sessionId)}/items?${params}`,
+    );
+    if (!res.ok) return [];
     const json = (await res.json()) as { data?: unknown };
-    const items = Array.isArray(json.data) ? json.data : [];
-    for (const item of items) {
-      const text = extractAssistantText(item);
-      if (text !== undefined) return previewText(text, maxChars);
-    }
-    return undefined;
+    return Array.isArray(json.data) ? json.data : [];
   } catch {
-    // Network error, non-JSON body, etc. — fall back to the generic message.
-    return undefined;
+    // Network error, non-JSON body, etc. — the caller falls back.
+    return [];
   }
+}
+
+/** The newest assistant text in the page, or ``undefined`` when none. */
+function firstAssistantText(items: readonly unknown[]): string | undefined {
+  for (const item of items) {
+    const text = extractAssistantText(item);
+    if (text !== undefined) return text;
+  }
+  return undefined;
 }
