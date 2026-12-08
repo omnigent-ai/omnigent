@@ -418,9 +418,14 @@ describe("desktop_updater — downloads", () => {
       lastError: "download interrupted",
     });
 
-    h.autoUpdater.downloadUpdate = () => Promise.reject(feedHttpError(503));
+    const err = feedHttpError(503);
+    h.autoUpdater.downloadUpdate = () => Promise.reject(err);
     const expected = "The update server returned HTTP 503 (Service Unavailable). Try again later.";
-    await assert.rejects(h.updater.downloadUpdate(), { message: expected });
+    await assert.rejects(h.updater.downloadUpdate(), (rejection) => {
+      assert.equal(rejection.message, expected);
+      assert.equal(rejection.cause, err);
+      return true;
+    });
     assert.deepEqual(plain(h.updater.getStatus()), { state: "idle", lastError: expected });
   });
 });
