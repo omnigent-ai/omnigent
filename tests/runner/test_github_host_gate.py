@@ -29,6 +29,7 @@ from omnigent.runner import github_resource as github
 from omnigent.runner.git_providers import ReviewerRef
 from omnigent.runner.git_providers.github import PULL_REQUESTS
 from omnigent.runner.session_prs import PullRequestRef
+from tests.runner.helpers import gh_argument_hosts
 
 UNKNOWN_HOST = "pr-host.example"
 KNOWN_HOST = "ghe.example"
@@ -52,7 +53,11 @@ class GhStarts:
         return [argv[1:] for argv in self.argvs if argv[0] == "gh"]
 
     def naming(self, host: str) -> list[list[str]]:
-        return [argv for argv in self.gh() if any(host in arg for arg in argv)]
+        return [argv for argv in self.gh() if host in gh_argument_hosts(argv)]
+
+    def reads(self, host: str) -> list[list[str]]:
+        """The calls naming *host* that talk to GitHub, leaving out local ``auth`` lookups."""
+        return [argv for argv in self.naming(host) if argv[0] != "auth"]
 
 
 @pytest.fixture
@@ -205,6 +210,25 @@ def test_an_unknown_host_is_refused_with_a_message_that_names_no_command(
     assert gh_starts.gh() == []
 
 
+@pytest.mark.parametrize(
+    ("argv", "hosts"),
+    [
+        (["api", "--hostname", "GHE.example", "repos/o/r"], {"ghe.example"}),
+        (["auth", "token", "-h", "ghe.example"], {"ghe.example"}),
+        (["pr", "view", "7", "-R", "ghe.example/o/r"], {"ghe.example"}),
+        (["api", "-X", "POST", "https://ghe.example/api/uploads?x=1"], {"ghe.example"}),
+        # A host that only contains the one asked about is another host.
+        (
+            ["pr", "view", "7", "-R", "ghe.example.pr-host.example/o/r"],
+            {"ghe.example.pr-host.example"},
+        ),
+        (["api", "repos/o/r/pulls/7"], set()),
+    ],
+)
+def test_the_host_matcher_compares_whole_hosts(argv: list[str], hosts: set[str]) -> None:
+    assert gh_argument_hosts(argv) == hosts
+
+
 def _known_by(how: str, monkeypatch: pytest.MonkeyPatch) -> None:
     if how == "gh-host":
         monkeypatch.setenv("GH_HOST", KNOWN_HOST)
@@ -224,9 +248,10 @@ def test_a_known_enterprise_host_is_read_without_a_sign_in_check(
     _known_by(how, monkeypatch)
     reference = PullRequestRef.from_url(_pr_url(KNOWN_HOST))
 
-    _call(ENTRY_POINTS[entry], str(tmp_path), reference)
+    error = _call(ENTRY_POINTS[entry], str(tmp_path), reference)
 
-    assert gh_starts.naming(KNOWN_HOST)
+    assert error is None or "isn't set up for GitHub" not in str(error)
+    assert gh_starts.reads(KNOWN_HOST)
     assert not [argv for argv in gh_starts.gh() if argv[:3] == ["auth", "status", "-h"]]
 
 
@@ -243,9 +268,10 @@ def test_github_com_is_read_as_before(
         monkeypatch.setenv("GH_TOKEN", ambient)
     reference = PullRequestRef.from_url(_pr_url("github.com"))
 
-    _call(ENTRY_POINTS[entry], str(tmp_path), reference)
+    error = _call(ENTRY_POINTS[entry], str(tmp_path), reference)
 
-    assert gh_starts.naming("github.com")
+    assert error is None or "isn't set up for GitHub" not in str(error)
+    assert gh_starts.reads("github.com")
 
 
 def test_a_mixed_case_pull_request_host_matches_its_lowercase_setting(
@@ -257,7 +283,7 @@ def test_a_mixed_case_pull_request_host_matches_its_lowercase_setting(
     github._repo_labels(str(tmp_path), reference)
 
     assert gh_starts.naming(KNOWN_HOST) == gh_starts.gh() != []
-    assert not [argv for argv in gh_starts.gh() if any("GHE.Example" in arg for arg in argv)]
+    assert not [arg for argv in gh_starts.gh() for arg in argv if arg.startswith("GHE.Example")]
 
 
 def test_the_upload_posts_to_the_known_hosts_own_attachments_url(

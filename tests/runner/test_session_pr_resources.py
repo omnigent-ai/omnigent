@@ -31,7 +31,7 @@ from omnigent.runner.slow_io import run_slow_io
 from omnigent.workspace_fs import WorkspaceReader
 from tests._helpers.polling import poll_until, poll_until_async
 from tests.budgets import budget
-from tests.runner.helpers import NullServerClient
+from tests.runner.helpers import NullServerClient, gh_argument_hosts
 
 A = "https://github.com/example/one/pull/42"
 B = "https://github.com/example/two/pull/42"
@@ -1829,7 +1829,7 @@ def test_an_enterprise_host_never_set_up_retains_selection_without_gh(
     monkeypatch.setattr(github, "_list_accounts", lambda _: (True, []))
 
     def gh(args: list[str], **_kwargs: object) -> tuple[int, str, str]:
-        assert not any("github.example.org" in arg for arg in args), args
+        assert "github.example.org" not in gh_argument_hosts(args), args
         assert args[args.index("-R") + 1] in {
             "github.com/example/one",
             "github.com/example/two",
@@ -1949,5 +1949,5 @@ def test_a_linked_pr_reaches_gh_only_on_a_host_the_user_set_up(
         assert calls == []
         assert info["authenticated"] is False
     else:
-        assert f"pr view 7 -R {host}/example/one" in "\n".join(calls)
+        assert any(call.startswith(f"pr view 7 -R {host}/example/one ") for call in calls)
         assert not [call for call in calls if call.startswith("auth status -h")]
