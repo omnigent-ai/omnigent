@@ -77,6 +77,57 @@ export const VOICE_TTS_SPEED_ENTRY = settingsEntry({
   keywords: ["read aloud", "speed", "rate", "pace", "tts"],
 });
 
+export const VOICE_CONVERSATION_MODE_ENTRY = settingsEntry({
+  id: "voice-conversation-mode",
+  section: "voice",
+  label: "Default conversation mode",
+  description:
+    "Choose whether the composer Voice Conversation panel opens in Turn-based (Cascaded STT → Agent → TTS) or Live (OpenAI Realtime WebRTC + Sideband).",
+  keywords: ["conversation", "live", "cascaded", "realtime", "webrtc", "voice"],
+});
+
+export const VOICE_CONVERSATION_MODEL_ENTRY = settingsEntry({
+  id: "voice-conversation-model",
+  section: "voice",
+  label: "Live conversation model",
+  description: "Select the OpenAI full-duplex realtime model used for Live WebRTC conversations.",
+  keywords: ["conversation", "live", "model", "realtime", "openai"],
+});
+
+export const VOICE_CONVERSATION_VOICE_ENTRY = settingsEntry({
+  id: "voice-conversation-voice",
+  section: "voice",
+  label: "Live conversation voice",
+  description: "Select the voice spoken by the OpenAI Realtime conversation.",
+  keywords: ["conversation", "live", "voice", "coral", "realtime"],
+});
+
+export const VOICE_CONVERSATION_INSTRUCTIONS_ENTRY = settingsEntry({
+  id: "voice-conversation-instructions",
+  section: "voice",
+  label: "Live voice style instructions",
+  description:
+    "Optional tone, brevity, or vocabulary preferences appended after Omnigent’s core voice and approval rules (max 500 characters).",
+  keywords: ["conversation", "live", "prompt", "instructions", "style", "persona", "tone"],
+});
+
+export const VOICE_CONVERSATION_TURN_MODE_ENTRY = settingsEntry({
+  id: "voice-conversation-turn-mode",
+  section: "voice",
+  label: "Turn-based commit policy",
+  description:
+    "In Turn-based mode, either confirm & send each spoken turn manually (allows long thinking pauses) or auto-send after a silence pause.",
+  keywords: ["conversation", "turn", "push to talk", "manual", "silence", "pause"],
+});
+
+export const VOICE_CONVERSATION_PROFILE_ENTRY = settingsEntry({
+  id: "voice-conversation-profile",
+  section: "voice",
+  label: "Live conversation profile",
+  description: "Choose a server-authorized OpenAI Realtime model and voice.",
+  keywords: ["live", "conversation", "profile", "realtime"],
+});
+
 export const VOICE_SETTINGS = [
   VOICE_CLOUD_OPT_IN_ENTRY,
   VOICE_STT_PROVIDER_ENTRY,
@@ -87,4 +138,10 @@ export const VOICE_SETTINGS = [
   VOICE_TTS_MODEL_ENTRY,
   VOICE_TTS_VOICE_ENTRY,
   VOICE_TTS_SPEED_ENTRY,
+  VOICE_CONVERSATION_MODE_ENTRY,
+  VOICE_CONVERSATION_MODEL_ENTRY,
+  VOICE_CONVERSATION_VOICE_ENTRY,
+  VOICE_CONVERSATION_INSTRUCTIONS_ENTRY,
+  VOICE_CONVERSATION_TURN_MODE_ENTRY,
+  VOICE_CONVERSATION_PROFILE_ENTRY,
 ] as const;

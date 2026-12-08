@@ -604,7 +604,7 @@ disable them.
 
 </details>
 
-#### Dictate a message or listen to a reply
+#### Use voice in a chat
 
 In the web or desktop app, use the composer microphone to dictate a message.
 See the [composer controls](feature-map/composer.md#sub-features) for how to
@@ -613,16 +613,42 @@ aloud** to listen, then **Stop reading aloud** to stop playback. The speech
 filter skips recognized code blocks, tables and URLs and redacts common
 credential patterns.
 
-Open **Settings → Voice** to choose dictation and playback independently.
+Open **Settings → Voice** to choose dictation, playback and the default conversation mode.
 The built-in profile uses automatic dictation and a local browser voice for
 playback when one is available for your language. Browser dictation may send
 audio to the browser's speech service.
 
 To use OpenAI or ElevenLabs, check the provider under **Server providers**,
 turn on **Allow cloud voice providers**, then choose a server profile or
-customize the provider for either role. Omnigent sends microphone audio for
+customize the provider if your server allows it. Omnigent sends microphone audio for
 dictation or filtered reply text for playback to the selected provider.
 See [server profiles and credentials](designs/provider-neutral-voice.md#configuration-and-capability-discovery).
+
+In an existing chat where you can send messages, open **Voice conversation**
+with the waveform button beside the composer microphone. Check the target
+session and data destination shown in the dock.
+
+- **Turn-based** uses your dictation and read-aloud settings. Choose **Start
+  speaking**, then **Stop listening** to review the draft. Edit it and choose
+  **Confirm & send**. The dock shows elapsed time while the agent works and
+  reads its completed reply aloud. If the browser requires a playback gesture,
+  choose **Play reply**. If you prefer automatic sending, select
+  **Auto-send after silence pause** under **Settings → Voice**. With automatic
+  dictation, the dock can use browser speech recognition when server dictation
+  is unavailable.
+- **Live (OpenAI Realtime)** requires cloud opt-in and an OpenAI key with
+  Realtime access on the server. Choose **Connect live voice** to exchange
+  audio directly with OpenAI. Use **Mute mic** to pause your audio.
+  On a custom conversation profile, you can optionally add up to 500 characters
+  of **Live voice style instructions** under **Settings → Voice** to tune
+  spoken tone, brevity, or vocabulary (they never override tool or approval
+  rules and are disabled on named server profiles).
+  When the voice assistant proposes work, review the full instruction and
+  choose **Confirm & dispatch** or **Cancel**.
+  Protected actions still require approval in the coding session.
+
+Use **Stop playback** to silence the reply or **End conversation** to close
+the dock. Both leave the coding turn running. Choose **Interrupt agent** to stop it.
 
 ### 3. Choose & switch models
 

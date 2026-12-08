@@ -1078,6 +1078,18 @@
       "CancelledEvent": {
         "description": "Terminal event for a turn cancelled before completion.",
         "properties": {
+          "input_stable_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Input Stable Id"
+          },
           "response": {
             "$ref": "#/components/schemas/ResponseObject",
             "description": "The final response object with `status=\"cancelled\"`."
@@ -2123,6 +2135,18 @@
       "CompletedEvent": {
         "description": "Terminal event for a successfully completed turn.\n\nCarries the final\n`omnigent.server.schemas.ResponseObject`.",
         "properties": {
+          "input_stable_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Input Stable Id"
+          },
           "response": {
             "$ref": "#/components/schemas/ResponseObject",
             "description": "The final response object with `status=\"completed\"`."
@@ -2967,6 +2991,71 @@
           "handler"
         ],
         "title": "CreateSessionPolicyRequest",
+        "type": "object"
+      },
+      "CreateVoiceSessionPayload": {
+        "additionalProperties": false,
+        "description": "Request payload for `POST /v1/voice/sessions`.",
+        "properties": {
+          "instructions": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Instructions"
+          },
+          "model": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Model"
+          },
+          "profile": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Profile"
+          },
+          "target_session_id": {
+            "maxLength": 128,
+            "minLength": 1,
+            "title": "Target Session Id",
+            "type": "string"
+          },
+          "voice": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Voice"
+          }
+        },
+        "required": [
+          "target_session_id"
+        ],
+        "title": "CreateVoiceSessionPayload",
         "type": "object"
       },
       "CreateWorkflowRequest": {
@@ -3894,6 +3983,18 @@
       "FailedEvent": {
         "description": "Terminal event for a turn that ended with an error.\n\nCarries a `omnigent.server.schemas.FailedResponseObject`\nwhose `error` field describes the failure. Response metadata may\nbe absent when the failure occurs before response allocation.",
         "properties": {
+          "input_stable_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Input Stable Id"
+          },
           "response": {
             "anyOf": [
               {
@@ -4744,6 +4845,18 @@
       "InProgressEvent": {
         "description": "Event emitted once the task transitions to in-progress.\n\nAlways follows `response.created` (and `response.queued`\nfor background tasks).",
         "properties": {
+          "input_stable_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Input Stable Id"
+          },
           "response": {
             "$ref": "#/components/schemas/ResponseObject",
             "description": "The response object with `status=\"in_progress\"`."
@@ -4949,6 +5062,18 @@
       "IncompleteEvent": {
         "description": "Terminal event for a turn that ended without completing\n(e.g. hit the iteration cap or token budget).",
         "properties": {
+          "input_stable_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "title": "Input Stable Id"
+          },
           "response": {
             "$ref": "#/components/schemas/ResponseObject",
             "description": "The final response object with `status=\"incomplete\"` and `incomplete_details` populated describing the reason."
@@ -6276,6 +6401,23 @@
           }
         },
         "title": "NativeUsageBaseline",
+        "type": "object"
+      },
+      "NegotiateVoiceSessionPayload": {
+        "additionalProperties": false,
+        "description": "WebRTC SDP offer payload for `POST /v1/voice/sessions/{id}/negotiate`.",
+        "properties": {
+          "sdp": {
+            "maxLength": 262144,
+            "minLength": 1,
+            "title": "Sdp",
+            "type": "string"
+          }
+        },
+        "required": [
+          "sdp"
+        ],
+        "title": "NegotiateVoiceSessionPayload",
         "type": "object"
       },
       "OpenFileRequest": {
@@ -17776,6 +17918,66 @@
             "default": false,
             "title": "Cloud Opt In",
             "type": "boolean"
+          },
+          "conversation_instructions": {
+            "anyOf": [
+              {
+                "maxLength": 500,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Instructions"
+          },
+          "conversation_mode": {
+            "default": "cascaded",
+            "enum": [
+              "cascaded",
+              "live"
+            ],
+            "title": "Conversation Mode",
+            "type": "string"
+          },
+          "conversation_model": {
+            "anyOf": [
+              {
+                "maxLength": 128,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Model"
+          },
+          "conversation_profile": {
+            "default": "custom",
+            "maxLength": 128,
+            "title": "Conversation Profile",
+            "type": "string"
+          },
+          "conversation_turn_mode": {
+            "default": "manual",
+            "enum": [
+              "manual",
+              "silence"
+            ],
+            "title": "Conversation Turn Mode",
+            "type": "string"
+          },
+          "conversation_voice": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Conversation Voice"
           },
           "stt_keyterms": {
             "items": {
@@ -32689,6 +32891,301 @@
           }
         },
         "summary": "Save Provider Credential",
+        "tags": [
+          "voice"
+        ]
+      }
+    },
+    "/v1/voice/sessions": {
+      "post": {
+        "description": "Create an authorized, session-bound OpenAI Realtime conversation session.",
+        "operationId": "create_voice_session_v1_voice_sessions_post",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/CreateVoiceSessionPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Create Voice Session V1 Voice Sessions Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Voice Session",
+        "tags": [
+          "voice"
+        ]
+      }
+    },
+    "/v1/voice/sessions/{voice_session_id}": {
+      "delete": {
+        "description": "Close the live voice session & sideband without cancelling coding agent work.",
+        "operationId": "close_voice_session_v1_voice_sessions__voice_session_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "voice_session_id",
+            "required": true,
+            "schema": {
+              "title": "Voice Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Close Voice Session V1 Voice Sessions  Voice Session Id  Delete",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Close Voice Session",
+        "tags": [
+          "voice"
+        ]
+      },
+      "get": {
+        "description": "Return bounded live session context and outstanding receipts (rechecks auth).",
+        "operationId": "get_voice_session_v1_voice_sessions__voice_session_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "voice_session_id",
+            "required": true,
+            "schema": {
+              "title": "Voice Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Get Voice Session V1 Voice Sessions  Voice Session Id  Get",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Voice Session",
+        "tags": [
+          "voice"
+        ]
+      }
+    },
+    "/v1/voice/sessions/{voice_session_id}/negotiate": {
+      "post": {
+        "description": "Relay WebRTC SDP offer to OpenAI and attach server-side sideband control.",
+        "operationId": "negotiate_voice_session_v1_voice_sessions__voice_session_id__negotiate_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "voice_session_id",
+            "required": true,
+            "schema": {
+              "title": "Voice Session Id",
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/NegotiateVoiceSessionPayload"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Negotiate Voice Session V1 Voice Sessions  Voice Session Id  Negotiate Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Negotiate Voice Session",
+        "tags": [
+          "voice"
+        ]
+      }
+    },
+    "/v1/voice/sessions/{voice_session_id}/receipts/{receipt_id}/cancel": {
+      "post": {
+        "description": "Cancel a pending live voice delegation receipt without dispatching.",
+        "operationId": "cancel_voice_receipt_v1_voice_sessions__voice_session_id__receipts__receipt_id__cancel_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "voice_session_id",
+            "required": true,
+            "schema": {
+              "title": "Voice Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "receipt_id",
+            "required": true,
+            "schema": {
+              "title": "Receipt Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Cancel Voice Receipt V1 Voice Sessions  Voice Session Id  Receipts  Receipt Id  Cancel Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Cancel Voice Receipt",
+        "tags": [
+          "voice"
+        ]
+      }
+    },
+    "/v1/voice/sessions/{voice_session_id}/receipts/{receipt_id}/confirm": {
+      "post": {
+        "description": "Explicitly confirm and dispatch a pending live voice delegation receipt.",
+        "operationId": "confirm_voice_receipt_v1_voice_sessions__voice_session_id__receipts__receipt_id__confirm_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "voice_session_id",
+            "required": true,
+            "schema": {
+              "title": "Voice Session Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "receipt_id",
+            "required": true,
+            "schema": {
+              "title": "Receipt Id",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "additionalProperties": true,
+                  "title": "Response Confirm Voice Receipt V1 Voice Sessions  Voice Session Id  Receipts  Receipt Id  Confirm Post",
+                  "type": "object"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Confirm Voice Receipt",
         "tags": [
           "voice"
         ]

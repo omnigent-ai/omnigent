@@ -1438,7 +1438,7 @@ export interface ChatActions {
     files?: File[],
     replyDraft?: StoredReplyDraft,
     conversationId?: string,
-    opts?: { waitingForHost?: boolean; drainInStore?: boolean },
+    opts?: { waitingForHost?: boolean; drainInStore?: boolean; stableId?: string },
   ) => void;
   /** Let a conversation's messages held for an offline host flush again. */
   releaseHostHeldMessages: (conversationId: string) => void;
@@ -2660,13 +2660,14 @@ export const useChatStore = create<ChatState>((_rootSet, get) => ({
     ) {
       void get().send(text, boundAgentId, files, {
         replyDraft,
+        stableId: opts?.stableId,
         pinnedConversationId: conversationId,
       });
       return;
     }
     queueSeq += 1;
     const queueId = `q_${queueSeq}`;
-    const stableId = randomUUID().replace(/-/g, "");
+    const stableId = opts?.stableId ?? randomUUID().replace(/-/g, "");
     const offScreen = targetId !== undefined && targetId !== get().conversationId;
     target.write((s) => ({
       // Queueing consumes the composer like a send does: a restored failed
@@ -8690,7 +8691,12 @@ export async function pumpStreamEvents(
         // turn via `set()` and emits no `response_start`, so it never double-opens.
         onResponseStart(id, block.responseId);
         flush(block, {
-          activeResponse: { responseId: block.responseId, state: "streaming", error: null },
+          activeResponse: {
+            responseId: block.responseId,
+            inputStableId: block.inputStableId,
+            state: "streaming",
+            error: null,
+          },
           status: "streaming",
         });
         const adopted = adoptCompactionSpinners(get().blocks, block.responseId);
@@ -8867,7 +8873,13 @@ export async function pumpStreamEvents(
         // are the authoritative source for user-initiated terminals.
         if (active?.state !== "cancelled") {
           const errorMsg = block.response?.error?.message ?? null;
-          finalizeActive(set, block.status as ActiveResponse["state"], errorMsg);
+          finalizeActive(
+            set,
+            block.status as ActiveResponse["state"],
+            errorMsg,
+            endedId,
+            block.response?.inputStableId,
+          );
         }
         // agent_run complete + create_session settle. Read the finalized state so
         // a `session.interrupted` cancelled (kept above) wins over block.status.
@@ -11025,7 +11037,13 @@ function finalizeCurrentActive(
     if (s.activeResponse === null && responseIdOverride === undefined) return {};
     const responseId = s.activeResponse?.responseId ?? responseIdOverride ?? "";
     return {
-      activeResponse: { responseId, state, error: null, completedAt: Date.now() },
+      activeResponse: {
+        ...s.activeResponse,
+        responseId,
+        state,
+        error: null,
+        completedAt: Date.now(),
+      },
     };
   });
 }
@@ -11045,12 +11063,19 @@ function finalizeActive(
   state: ActiveResponse["state"],
   error: string | null,
   responseIdOverride?: string | null,
+  inputStableId?: string,
 ): void {
   set((s) => {
     if (s.activeResponse === null && !responseIdOverride) return {};
     const responseId = s.activeResponse?.responseId ?? responseIdOverride ?? "";
     return {
-      activeResponse: { responseId, state, error, completedAt: Date.now() },
+      activeResponse: {
+        responseId,
+        inputStableId: inputStableId ?? s.activeResponse?.inputStableId,
+        state,
+        error,
+        completedAt: Date.now(),
+      },
     };
   });
 }

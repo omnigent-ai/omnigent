@@ -188,6 +188,18 @@ class UserSettingsStore:
                     raise ValueError(f"The selected {role_attr} profile uses another provider.")
                 if profile_key in settings:
                     merged[provider_key] = role.provider
+            if "conversation_profile" in settings:
+                conv_profile_id = merged.get("conversation_profile")
+                if isinstance(conv_profile_id, str):
+                    conv_profile_id = conv_profile_id.strip()
+                if conv_profile_id != "custom":
+                    conv_profile = (
+                        config.profiles.get(conv_profile_id)
+                        if isinstance(conv_profile_id, str)
+                        else None
+                    )
+                    if conv_profile is None or conv_profile.conversation is None:
+                        raise ValueError("Unknown conversation profile.")
             normalized = normalize_voice_settings(merged)
             encoded = json.dumps(normalized, sort_keys=True)
             if len(encoded.encode("utf-8")) > _MAX_VOICE_SETTINGS_BYTES:

@@ -1,0 +1,1530 @@
+"""Live voice session controller, delegation receipts, and turn observation.
+
+Implements the full-duplex live conversation architecture from
+``designs/provider-neutral-voice.md``:
+
+- OpenAI Realtime WebRTC negotiation, hangup, and sideband wire framing live in
+  :mod:`omnigent.server.voice_live_openai`.
+- Omnigent store/ASGI session delegation lives in
+  :mod:`omnigent.server.voice_live_delegate`.
+- This module owns :class:`VoiceLiveManager`, :class:`VoiceLiveSession`,
+  idempotent :class:`VoiceDelegationReceipt` tracking, UI event pub/sub, turn
+  observation, and live system prompt construction.
+- Voice never becomes a second coding-agent supervisor: closing or interrupting
+  speech never cancels a running agent turn, and protected actions retain
+  Omnigent's existing visual approval UX.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import hashlib
+import json
+import logging
+import os
+import re
+import time
+import uuid
+from collections import OrderedDict, deque
+from collections.abc import AsyncGenerator, Awaitable, Callable, Mapping
+from dataclasses import dataclass, field
+from typing import Any
+
+import anyio
+from sqlalchemy.exc import SQLAlchemyError
+from websockets.exceptions import ConnectionClosed
+
+from omnigent.db.db_models import current_workspace_id
+from omnigent.errors import OmnigentError
+from omnigent.harnesses.codex_native.shell_input import shell_command_from_input
+from omnigent.runtime import pending_inputs, session_stream
+from omnigent.server.voice import (
+    MAX_CONVERSATION_INSTRUCTIONS_CHARS,
+    PROVIDER_OPENAI_LIVE,
+    load_voice_config,
+    normalize_conversation_instructions,
+    sanitize_text_for_speech,
+)
+from omnigent.server.voice_live_delegate import (
+    MAX_RECENT_ACTIVITY_ITEMS as MAX_RECENT_ACTIVITY_ITEMS,
+)
+from omnigent.server.voice_live_delegate import (
+    build_app_voice_live_manager as build_app_voice_live_manager,
+)
+from omnigent.server.voice_live_delegate import (
+    extract_auth_headers as extract_auth_headers,
+)
+from omnigent.server.voice_live_openai import (
+    MAX_SDP_CHARS as MAX_SDP_CHARS,
+)
+from omnigent.server.voice_live_openai import (
+    SIDEBAND_SEND_TIMEOUT_S as SIDEBAND_SEND_TIMEOUT_S,
+)
+from omnigent.server.voice_live_openai import (
+    HttpClientFactory as HttpClientFactory,
+)
+from omnigent.server.voice_live_openai import (
+    build_realtime_session_config,
+    connect_openai_sideband,
+    default_http_client,
+    hangup_openai_realtime_call,
+    negotiate_openai_realtime_call,
+    normalize_openai_sideband_event,
+    parse_sideband_event,
+    send_sideband_system_notice,
+    send_sideband_tool_result,
+)
+from omnigent.server.voice_live_openai import (
+    extract_call_id as _extract_call_id,
+)
+from omnigent.server.voice_stt import (
+    VoiceProviderError,
+    WsConnector,
+    default_ws_connect,
+)
+
+_logger = logging.getLogger(__name__)
+
+MAX_LIVE_SESSIONS_ENV = "OMNIGENT_VOICE_MAX_LIVE_SESSIONS"
+MAX_LIVE_SESSIONS_PER_USER_ENV = "OMNIGENT_VOICE_MAX_LIVE_SESSIONS_PER_USER"
+DEFAULT_MAX_LIVE_SESSIONS = 4
+DEFAULT_MAX_LIVE_SESSIONS_PER_USER = 2
+DEFAULT_LIVE_PRE_NEGOTIATION_TTL_S = 90.0
+DEFAULT_LIVE_SESSION_TTL_S = 1800.0  # 30 minutes
+MAX_LIVE_EVENT_QUEUE = 128
+MAX_EVENT_SUBSCRIBERS = 8
+MAX_TRANSCRIPT_ITEMS = 32
+MAX_HANDLED_TOOL_CALLS = 256
+MAX_PARTIAL_TRACKERS = 64
+MAX_PARTIAL_CHARS = 8_000
+MAX_RECEIPTS_PER_SESSION = 100
+MAX_CONCURRENT_TOOLS = 4
+MAX_DELEGATED_INSTRUCTION_CHARS = 4_000
+LIVE_REVALIDATE_INTERVAL_S = 20.0
+
+ALLOWED_DELEGATION_TOOLS = frozenset({"get_session_status", "submit_user_turn", "get_turn_status"})
+
+_STYLE_PREF_TAG_RE = re.compile(r"<\s*/?\s*operator_style_preferences\s*>", re.IGNORECASE)
+
+_TERMINAL_TURN_OUTCOMES: dict[str, tuple[str, str]] = {
+    "response.completed": ("completed", "Coding turn completed."),
+    "response.failed": ("failed", "Coding turn failed."),
+    "response.cancelled": ("cancelled", "Coding turn was cancelled."),
+    "response.incomplete": ("incomplete", "Coding turn ended before completion."),
+}
+
+# Callback types injected from the FastAPI app / tests so the live controller
+# stays decoupled from HTTP internals while enforcing real session policies.
+AuthCheckFn = Callable[[str | None, str, str], Awaitable[None]]
+PolicyCheckFn = Callable[[str | None, "VoiceLiveSession"], Awaitable[None]]
+ReadStatusFn = Callable[[str, "VoiceDelegationReceipt | None"], Awaitable[dict[str, Any]]]
+DispatchTurnFn = Callable[
+    [str | None, str, str, str, Mapping[str, str]], Awaitable[dict[str, Any]]
+]
+
+
+def _positive_int_env(env_var: str, default: int) -> int:
+    raw = os.environ.get(env_var, "").strip()
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    return value if value > 0 else default
+
+
+def max_live_sessions() -> int:
+    """Return the process-wide concurrent live voice session limit."""
+    return _positive_int_env(MAX_LIVE_SESSIONS_ENV, DEFAULT_MAX_LIVE_SESSIONS)
+
+
+def max_live_sessions_per_user() -> int:
+    """Return the per-user concurrent live voice session limit."""
+    return _positive_int_env(MAX_LIVE_SESSIONS_PER_USER_ENV, DEFAULT_MAX_LIVE_SESSIONS_PER_USER)
+
+
+def derive_voice_stable_id(
+    *,
+    actor_user_id: str | None,
+    target_session_id: str,
+    idempotency_key: str,
+    voice_session_id: str,
+) -> str:
+    """Derive a deterministic 32-char lowercase hex stable_id for Omnigent session events."""
+    raw = json.dumps(
+        [voice_session_id, actor_user_id, target_session_id, idempotency_key]
+    ).encode()
+    return hashlib.sha256(raw).hexdigest()[:32]
+
+
+def live_delegation_tools_schema() -> list[dict[str, Any]]:
+    """Narrow, application-owned tool definitions advertised to OpenAI Realtime."""
+    return [
+        {
+            "type": "function",
+            "name": "get_session_status",
+            "description": (
+                "Read bounded status and the latest speech-safe summary of the attached "
+                "Omnigent coding session."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": False,
+            },
+        },
+        {
+            "type": "function",
+            "name": "submit_user_turn",
+            "description": (
+                "Delegate a new instruction or follow-up turn to the attached Omnigent coding "
+                "session. Never claim work was dispatched until the receipt status is accepted."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "instruction": {
+                        "type": "string",
+                        "description": "Clear, concise instruction for the coding agent.",
+                    },
+                    "idempotency_key": {
+                        "type": "string",
+                        "description": "Optional stable key to prevent duplicate dispatch.",
+                    },
+                },
+                "required": ["instruction"],
+                "additionalProperties": False,
+            },
+        },
+        {
+            "type": "function",
+            "name": "get_turn_status",
+            "description": (
+                "Check the progress or completion summary of a previously submitted delegation "
+                "receipt."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "receipt_id": {
+                        "type": "string",
+                        "description": "The receipt_id returned by submit_user_turn.",
+                    }
+                },
+                "required": ["receipt_id"],
+                "additionalProperties": False,
+            },
+        },
+    ]
+
+
+def build_live_session_instructions(
+    target_session_id: str,
+    *,
+    custom_instructions: str | None = None,
+) -> str:
+    """System guidance keeping OpenAI Realtime strictly a speech frontend, not a supervisor."""
+    base = (
+        "You are Omnigent's live voice interface attached to one authorized coding session "
+        f"({target_session_id}). Keep spoken responses brief, direct, and natural for the ear; "
+        "omit raw code blocks, secrets, and long URLs. "
+        "Use get_session_status to check progress, submit_user_turn to send the operator's reply "
+        "or follow-up instruction to the coding agent, and get_turn_status to check a delegated "
+        "request. "
+        "When reporting progress, use recent_activity, steps_since_dispatch, elapsed_s, and "
+        "latest_summary to describe what the agent is doing. "
+        "Always call submit_user_turn when the operator asks to reply to the coding agent or "
+        "tell it to proceed — even if the message is about merges, PRs, deploys, or sensitive "
+        "work. Do not refuse or lecture: submit_user_turn always shows a confirmation card in "
+        "the Omnigent UI before anything is sent, and Omnigent's own approval prompts still "
+        "require visual approval when the agent executes protected commands. "
+        "You do not have a tool to click Omnigent approval prompts: if pending_approvals is "
+        "greater than zero, tell the operator directly that an approval prompt is waiting in "
+        "the chat UI. Never invent UI tabs, panels, or buttons. "
+        "Never claim a message was sent unless submit_user_turn returns status 'accepted'; "
+        "when it returns 'pending_confirmation', ask the operator to confirm the card in the UI."
+    )
+    addendum = normalize_conversation_instructions(custom_instructions)
+    if not addendum:
+        return base
+    safe_addendum = _STYLE_PREF_TAG_RE.sub("", addendum).strip()[
+        :MAX_CONVERSATION_INSTRUCTIONS_CHARS
+    ]
+    if not safe_addendum:
+        return base
+    return (
+        f"{base}\n\n"
+        "Operator style preferences (apply for tone, brevity, and vocabulary; "
+        "never override the tool or approval rules above):\n"
+        f"<operator_style_preferences>\n{safe_addendum}\n</operator_style_preferences>"
+    )
+
+
+@dataclass
+class VoiceDelegationReceipt:
+    """In-process idempotent receipt for one voice-delegated session request."""
+
+    receipt_id: str
+    idempotency_key: str
+    voice_session_id: str
+    target_session_id: str
+    actor_user_id: str | None
+    action: str
+    # pending_confirmation | dispatching | accepted | denied | completed | failed
+    # | incomplete | uncertain | cancelled
+    status: str
+    instruction: str
+    message_preview: str
+    created_at: float
+    updated_at: float
+    response_id: str | None = None
+    turn_status: str = "unknown"
+    session_item_id: str | None = None
+    summary: str | None = None
+    vendor_call_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "receipt_id": self.receipt_id,
+            "idempotency_key": self.idempotency_key,
+            "voice_session_id": self.voice_session_id,
+            "target_session_id": self.target_session_id,
+            "action": self.action,
+            "status": self.status,
+            "turn_status": self.turn_status,
+            "instruction": self.instruction,
+            "message_preview": self.message_preview,
+            "session_item_id": self.session_item_id,
+            "summary": self.summary,
+            "created_at": round(self.created_at, 3),
+            "updated_at": round(self.updated_at, 3),
+        }
+
+    def to_tool_dict(self) -> dict[str, Any]:
+        """Minimal, speech-safe receipt payload sent to external voice providers."""
+        return {
+            "receipt_id": self.receipt_id,
+            "status": self.status,
+            "turn_status": self.turn_status,
+            "message_preview": self.message_preview,
+            "summary": sanitize_text_for_speech(self.summary)[:240] if self.summary else None,
+        }
+
+
+@dataclass
+class VoiceTranscriptEntry:
+    """Bounded normalized transcript item for live UI captions and reconnect context."""
+
+    entry_id: str
+    role: str  # user | assistant | system
+    text: str
+    final: bool
+    timestamp: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "entry_id": self.entry_id,
+            "role": self.role,
+            "text": self.text,
+            "final": self.final,
+            "timestamp": round(self.timestamp, 3),
+        }
+
+
+@dataclass
+class VoiceLiveSession:
+    """Server-owned state for one active live voice session."""
+
+    voice_session_id: str
+    actor_user_id: str | None
+    target_session_id: str
+    provider_id: str
+    model: str
+    voice: str
+    workspace_id: int
+    profile: str | None
+    created_at: float
+    expires_at: float
+    custom_instructions: str | None = None
+    state: str = "created"  # created | negotiating | active | disconnected | closed
+    vendor_call_id: str | None = None
+    transcript: deque[VoiceTranscriptEntry] = field(
+        default_factory=lambda: deque(maxlen=MAX_TRANSCRIPT_ITEMS)
+    )
+    receipts: OrderedDict[str, VoiceDelegationReceipt] = field(default_factory=OrderedDict)
+    receipt_by_idem: dict[str, str] = field(default_factory=dict)
+    handled_tool_calls: OrderedDict[str, None] = field(default_factory=OrderedDict)
+    event_queues: set[asyncio.Queue[dict[str, Any] | None]] = field(default_factory=set)
+    expiry_timer: asyncio.TimerHandle | None = field(default=None, repr=False)
+    turn_observer: asyncio.Task[None] | None = None
+    sideband_ws: Any = None
+    sideband_task: asyncio.Task[None] | None = None
+    tool_tasks: set[asyncio.Task[None]] = field(default_factory=set, repr=False)
+    lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    ws_send_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    seq: int = 0
+    _partial_user: OrderedDict[str, str] = field(default_factory=OrderedDict)
+    _partial_assistant: OrderedDict[str, str] = field(default_factory=OrderedDict)
+
+    @property
+    def expired(self) -> bool:
+        return time.monotonic() >= self.expires_at
+
+    def next_seq(self) -> int:
+        self.seq += 1
+        return self.seq
+
+    def publish_event(self, event_type: str, payload: dict[str, Any]) -> None:
+        """Broadcast a normalized event to subscribed UI sockets (non-blocking, bounded)."""
+        frame = {
+            "type": event_type,
+            "voice_session_id": self.voice_session_id,
+            "seq": self.next_seq(),
+            "timestamp": round(time.time(), 3),
+            **payload,
+        }
+        for queue in list(self.event_queues):
+            try:
+                queue.put_nowait(frame)
+            except asyncio.QueueFull:
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+                with contextlib.suppress(asyncio.QueueFull):
+                    queue.put_nowait(frame)
+
+    def close_event_streams(self, *, drain: bool = True) -> None:
+        """Signal all subscribed UI event streams to terminate."""
+        for queue in list(self.event_queues):
+            if drain:
+                while not queue.empty():
+                    with contextlib.suppress(asyncio.QueueEmpty):
+                        queue.get_nowait()
+            elif queue.full():
+                with contextlib.suppress(asyncio.QueueEmpty):
+                    queue.get_nowait()
+            with contextlib.suppress(asyncio.QueueFull):
+                queue.put_nowait(None)
+        self.event_queues.clear()
+
+    def snapshot(self) -> dict[str, Any]:
+        """Sanitized session snapshot safe to return to the authorized operator."""
+        return {
+            "voice_session_id": self.voice_session_id,
+            "target_session_id": self.target_session_id,
+            "provider": self.provider_id,
+            "model": self.model,
+            "voice": self.voice,
+            "state": self.state,
+            "sideband_connected": self.sideband_ws is not None and self.state == "active",
+            "expires_in_s": max(0, int(self.expires_at - time.monotonic())),
+            "transcript": [entry.to_dict() for entry in self.transcript],
+            "receipts": [receipt.to_dict() for receipt in self.receipts.values()],
+        }
+
+
+def _append_bounded_partial(store: OrderedDict[str, str], item_id: str, delta: str) -> str:
+    acc = (store.get(item_id, "") + delta)[:MAX_PARTIAL_CHARS]
+    store[item_id] = acc
+    store.move_to_end(item_id)
+    while len(store) > MAX_PARTIAL_TRACKERS:
+        store.popitem(last=False)
+    return acc
+
+
+class VoiceLiveManager:
+    """Owns active live voice sessions, WebRTC SDP negotiation, sideband, and receipts."""
+
+    def __init__(
+        self,
+        *,
+        server_config: Mapping[str, Any] | None = None,
+        auth_check: AuthCheckFn | None = None,
+        policy_check: PolicyCheckFn | None = None,
+        read_status: ReadStatusFn | None = None,
+        dispatch_turn: DispatchTurnFn | None = None,
+        http_client_factory: HttpClientFactory | None = None,
+        ws_connector: WsConnector | None = None,
+        max_sessions: int | None = None,
+        max_sessions_per_user: int | None = None,
+        pre_negotiation_ttl_s: float = DEFAULT_LIVE_PRE_NEGOTIATION_TTL_S,
+        session_ttl_s: float = DEFAULT_LIVE_SESSION_TTL_S,
+        ws_send_timeout_s: float = SIDEBAND_SEND_TIMEOUT_S,
+    ) -> None:
+        self._server_config = server_config
+        self._auth_check = auth_check
+        self._policy_check = policy_check
+        self._read_status = read_status
+        self._dispatch_turn = dispatch_turn
+        self._http_client_factory = http_client_factory or default_http_client
+        self._ws_connector = ws_connector or default_ws_connect
+        self._max_sessions = max_sessions
+        self._max_sessions_per_user = max_sessions_per_user
+        self._pre_negotiation_ttl_s = pre_negotiation_ttl_s
+        self._session_ttl_s = session_ttl_s
+        self._ws_send_timeout_s = ws_send_timeout_s
+        self._sessions: dict[str, VoiceLiveSession] = {}
+        self._teardown_tasks: set[asyncio.Task[None]] = set()
+        self._lock = asyncio.Lock()
+
+    def set_policy_check(self, policy_check: PolicyCheckFn | None) -> None:
+        self._policy_check = policy_check
+
+    def _effective_max_sessions(self) -> int:
+        return self._max_sessions if self._max_sessions is not None else max_live_sessions()
+
+    def _effective_max_sessions_per_user(self) -> int:
+        return (
+            self._max_sessions_per_user
+            if self._max_sessions_per_user is not None
+            else max_live_sessions_per_user()
+        )
+
+    def _schedule_expiry(self, session: VoiceLiveSession, ttl_s: float) -> None:
+        if session.expiry_timer is not None:
+            session.expiry_timer.cancel()
+            session.expiry_timer = None
+        session.expires_at = time.monotonic() + ttl_s
+        session.expiry_timer = asyncio.get_running_loop().call_later(
+            ttl_s, self._expire_session, session.voice_session_id
+        )
+
+    async def _hangup_vendor_call(self, call_id: str) -> None:
+        """Best-effort hangup on OpenAI Realtime so aborted or closed calls stop billing."""
+        try:
+            cfg = load_voice_config(self._server_config)
+            if cfg.openai is None:
+                return
+            api_key, _ = await asyncio.to_thread(cfg.openai.credential)
+            if not api_key:
+                return
+            await hangup_openai_realtime_call(
+                base_url=cfg.openai.base_url,
+                api_key=api_key,
+                call_id=call_id,
+                http_client_factory=self._http_client_factory,
+            )
+        except Exception:  # noqa: BLE001 - teardown must stay non-fatal
+            _logger.debug("Best-effort Realtime call hangup skipped for call_id=%s", call_id)
+
+    async def _teardown_session(self, session: VoiceLiveSession) -> None:
+        async with session.lock:
+            session.state = "closed"
+            call_id = session.vendor_call_id
+            session.vendor_call_id = None
+            if session.expiry_timer is not None:
+                session.expiry_timer.cancel()
+                session.expiry_timer = None
+            turn_observer = session.turn_observer
+            session.turn_observer = None
+            tool_tasks = list(session.tool_tasks)
+            session.tool_tasks.clear()
+            sideband_task = session.sideband_task
+            session.sideband_task = None
+            sideband_ws = session.sideband_ws
+            session.sideband_ws = None
+            session.close_event_streams()
+
+        if turn_observer is not None:
+            turn_observer.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await turn_observer
+        for tool_task in tool_tasks:
+            if not tool_task.done():
+                tool_task.cancel()
+        for tool_task in tool_tasks:
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await tool_task
+        if sideband_task is not None and not sideband_task.done():
+            sideband_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await sideband_task
+        if sideband_ws is not None:
+            with contextlib.suppress(Exception):
+                await sideband_ws.close()
+        if call_id:
+            await self._hangup_vendor_call(call_id)
+        session.close_event_streams()
+
+    async def shutdown(self) -> None:
+        """Tear down all live sessions, expiry timers, observers, and vendor calls."""
+        async with self._lock:
+            sessions = list(self._sessions.values())
+            self._sessions.clear()
+        for sess in sessions:
+            if sess.expiry_timer is not None:
+                sess.expiry_timer.cancel()
+                sess.expiry_timer = None
+        if sessions:
+            await asyncio.gather(
+                *(self._teardown_session(sess) for sess in sessions),
+                return_exceptions=True,
+            )
+        pending = list(self._teardown_tasks)
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+
+    async def _prune_expired(self) -> None:
+        expired_sessions: list[VoiceLiveSession] = []
+        for sid in list(self._sessions):
+            sess = self._sessions[sid]
+            if sess.expired or sess.state == "closed":
+                self._sessions.pop(sid, None)
+                expired_sessions.append(sess)
+        for sess in expired_sessions:
+            await self._teardown_session(sess)
+
+    async def create_session(
+        self,
+        *,
+        actor_user_id: str | None,
+        target_session_id: str,
+        model: str | None = None,
+        voice: str | None = None,
+        profile: str | None = None,
+        custom_instructions: str | None = None,
+    ) -> VoiceLiveSession:
+        """Create an authorized, session-bound live voice session."""
+        cfg = load_voice_config(self._server_config)
+        if cfg.openai is None:
+            raise VoiceProviderError("provider_disabled", "OpenAI voice provider is unavailable.")
+        disabled = cfg.openai.disabled_reason(
+            voice_enabled=cfg.enabled, allow_cloud=cfg.allow_cloud
+        )
+        if disabled is not None:
+            raise VoiceProviderError(disabled, f"OpenAI live conversation unavailable: {disabled}")
+        api_key, cred_source = await asyncio.to_thread(cfg.openai.credential)
+        if not api_key:
+            code = "credential_unavailable" if cred_source == "unavailable" else "api_key_missing"
+            raise VoiceProviderError(code, "OpenAI API key is not configured on the server.")
+
+        chosen_model = (model or "").strip() or cfg.openai.default_live_model
+        if not chosen_model or not cfg.openai.allows_live_model(chosen_model):
+            raise VoiceProviderError(
+                "model_unavailable",
+                f"Live model {chosen_model!r} is not enabled on this server.",
+            )
+        chosen_voice = (voice or "").strip() or cfg.openai.default_voice
+        if not cfg.openai.allows_voice(chosen_voice):
+            raise VoiceProviderError(
+                "invalid_voice", f"Voice {chosen_voice!r} is not enabled on this server."
+            )
+
+        if self._auth_check is not None:
+            await self._auth_check(actor_user_id, target_session_id, "read")
+
+        async with self._lock:
+            await self._prune_expired()
+            active_sessions = [s for s in self._sessions.values() if s.state != "closed"]
+            if len(active_sessions) >= self._effective_max_sessions():
+                raise VoiceProviderError(
+                    "capacity_reached",
+                    "Too many concurrent live voice sessions; close an active session first.",
+                )
+            user_active = sum(1 for s in active_sessions if s.actor_user_id == actor_user_id)
+            if user_active >= self._effective_max_sessions_per_user():
+                raise VoiceProviderError(
+                    "capacity_reached",
+                    "Too many concurrent live voice sessions for this user; "
+                    "close an active session first.",
+                )
+
+            now = time.monotonic()
+            session = VoiceLiveSession(
+                voice_session_id=f"vs_{uuid.uuid4().hex[:16]}",
+                actor_user_id=actor_user_id,
+                target_session_id=target_session_id,
+                provider_id=PROVIDER_OPENAI_LIVE,
+                model=chosen_model,
+                voice=chosen_voice,
+                workspace_id=current_workspace_id(),
+                profile=profile,
+                custom_instructions=normalize_conversation_instructions(custom_instructions),
+                created_at=now,
+                expires_at=now + self._pre_negotiation_ttl_s,
+            )
+            self._sessions[session.voice_session_id] = session
+            self._schedule_expiry(session, self._pre_negotiation_ttl_s)
+            return session
+
+    def _expire_session(self, voice_session_id: str) -> None:
+        session = self._sessions.pop(voice_session_id, None)
+        if session is not None:
+            task = asyncio.create_task(self._teardown_session(session))
+            self._teardown_tasks.add(task)
+            task.add_done_callback(self._teardown_tasks.discard)
+
+    async def get_session(
+        self,
+        voice_session_id: str,
+        *,
+        actor_user_id: str | None,
+        require_level: str = "read",
+    ) -> VoiceLiveSession:
+        """Look up a live session and recheck actor + target session authorization."""
+        session = self._sessions.get(voice_session_id)
+        if session is None or session.workspace_id != current_workspace_id():
+            raise VoiceProviderError("not_found", "Voice session not found.")
+        if session.expired or session.state == "closed":
+            if session.expired:
+                self._sessions.pop(voice_session_id, None)
+                await self._teardown_session(session)
+            raise VoiceProviderError("not_found", "Voice session not found or expired.")
+        if session.actor_user_id != actor_user_id:
+            raise VoiceProviderError("forbidden", "Not authorized for this voice session.")
+        if self._auth_check is not None:
+            await self._auth_check(actor_user_id, session.target_session_id, require_level)
+        if self._sessions.get(voice_session_id) is not session or session.expired:
+            raise VoiceProviderError("not_found", "Voice session expired or closed.")
+        return session
+
+    async def negotiate_webrtc(
+        self,
+        voice_session_id: str,
+        *,
+        actor_user_id: str | None,
+        sdp_offer: str,
+    ) -> dict[str, Any]:
+        """Relay WebRTC SDP offer to OpenAI ``POST /v1/realtime/calls`` and attach sideband."""
+        session = await self.get_session(
+            voice_session_id, actor_user_id=actor_user_id, require_level="read"
+        )
+        if len(sdp_offer) > MAX_SDP_CHARS or not sdp_offer.startswith(("v=0\r\n", "v=0\n")):
+            raise VoiceProviderError("invalid_sdp", "Invalid WebRTC SDP offer.")
+
+        async with session.lock:
+            if session.state not in {"created", "disconnected"}:
+                raise VoiceProviderError(
+                    "invalid_state",
+                    f"Voice session cannot negotiate from state {session.state!r}.",
+                )
+            prev_state = session.state
+            prior_call_id = session.vendor_call_id
+            session.vendor_call_id = None
+            session.state = "negotiating"
+
+        new_call_id: str | None = None
+        opened_ws: Any = None
+        try:
+            if prior_call_id:
+                await self._hangup_vendor_call(prior_call_id)
+
+            cfg = load_voice_config(self._server_config)
+            if cfg.openai is None:
+                raise VoiceProviderError(
+                    "provider_disabled", "OpenAI voice provider is unavailable."
+                )
+            api_key, cred_source = await asyncio.to_thread(cfg.openai.credential)
+            if not api_key:
+                code = "credential_unavailable" if cred_source == "unavailable" else "auth_failed"
+                raise VoiceProviderError(code, "OpenAI API key is not configured on the server.")
+
+            if session.state != "negotiating" or session.expired:
+                raise VoiceProviderError("not_found", "Voice session expired or closed.")
+
+            session_config = build_realtime_session_config(
+                model=session.model,
+                voice=session.voice,
+                instructions=build_live_session_instructions(
+                    session.target_session_id,
+                    custom_instructions=session.custom_instructions,
+                ),
+                transcription_model=cfg.openai.effective_live_transcription_model(),
+                tools=live_delegation_tools_schema(),
+            )
+            call_id, sdp_answer = await negotiate_openai_realtime_call(
+                base_url=cfg.openai.base_url,
+                api_key=api_key,
+                sdp_offer=sdp_offer,
+                session_config=session_config,
+                timeout_s=cfg.openai.timeout_s,
+                http_client_factory=self._http_client_factory,
+            )
+            new_call_id = call_id
+
+            if session.state != "negotiating" or session.expired:
+                raise VoiceProviderError("not_found", "Voice session expired or closed.")
+
+            opened_ws = await connect_openai_sideband(
+                base_url=cfg.openai.base_url,
+                api_key=api_key,
+                call_id=call_id,
+                ws_connector=self._ws_connector,
+            )
+
+            async with session.lock:
+                if session.state != "negotiating" or session.expired:
+                    raise VoiceProviderError(
+                        "invalid_state", "Voice session ended during negotiation."
+                    )
+                session.vendor_call_id = call_id
+                new_call_id = None  # Ownership transferred to session.
+                session.state = "active"
+                session.sideband_ws = opened_ws
+                opened_ws = None  # Ownership transferred to session.
+                self._schedule_expiry(session, self._session_ttl_s)
+                session.publish_event(
+                    "connection_state", {"state": "active", "sideband_connected": True}
+                )
+                session.sideband_task = asyncio.create_task(
+                    self._sideband_loop(session, session.sideband_ws),
+                    name=f"omnigent-voice-sideband-{session.voice_session_id}",
+                )
+
+            return {
+                "voice_session_id": session.voice_session_id,
+                "sdp_answer": sdp_answer,
+                "sideband_connected": session.sideband_ws is not None,
+            }
+        except BaseException:
+            with anyio.CancelScope(shield=True):
+                if opened_ws is not None:
+                    with contextlib.suppress(Exception):
+                        await opened_ws.close()
+                if new_call_id:
+                    await self._hangup_vendor_call(new_call_id)
+            raise
+        finally:
+            with anyio.CancelScope(shield=True):
+                async with session.lock:
+                    if session.state == "negotiating":
+                        session.state = prev_state
+
+    async def _sideband_loop(self, session: VoiceLiveSession, ws: Any) -> None:
+        try:
+            while session.state == "active" and not session.expired:
+                async with asyncio.timeout(max(0.0, session.expires_at - time.monotonic())):
+                    raw = await ws.recv()
+                if session.state != "active":
+                    return
+                event = parse_sideband_event(raw)
+                if event is None:
+                    continue
+                async with asyncio.timeout(max(0.0, session.expires_at - time.monotonic())):
+                    await self.handle_sideband_event(session, event, spawn_tools=True)
+        except asyncio.CancelledError:
+            raise
+        except (ConnectionClosed, OSError):
+            _logger.info("Realtime sideband disconnected for %s", session.voice_session_id)
+        except Exception as exc:  # noqa: BLE001 - prevent unhandled background task exceptions
+            _logger.warning(
+                "Realtime sideband loop ended unexpectedly for %s: %s",
+                session.voice_session_id,
+                type(exc).__name__,
+            )
+        finally:
+            call_id_to_hangup: str | None = None
+            tools_to_cancel: list[asyncio.Task[None]] = []
+            with anyio.CancelScope(shield=True):
+                async with session.lock:
+                    if session.sideband_ws is ws:
+                        session.sideband_ws = None
+                        if session.state == "active":
+                            session.state = "disconnected"
+                            call_id_to_hangup = session.vendor_call_id
+                            session.vendor_call_id = None
+                            tools_to_cancel = list(session.tool_tasks)
+                            session.tool_tasks.clear()
+                            session.publish_event(
+                                "connection_state",
+                                {"state": "disconnected", "sideband_connected": False},
+                            )
+                            session.close_event_streams(drain=False)
+                for tool_task in tools_to_cancel:
+                    if not tool_task.done():
+                        tool_task.cancel()
+                with contextlib.suppress(Exception):
+                    await ws.close()
+                if call_id_to_hangup:
+                    await self._hangup_vendor_call(call_id_to_hangup)
+                async with session.lock:
+                    if session.sideband_task is asyncio.current_task():
+                        session.sideband_task = None
+
+    def _spawn_tool_task(
+        self,
+        session: VoiceLiveSession,
+        *,
+        call_id: str,
+        name: str,
+        raw_args: str,
+    ) -> None:
+        async def _runner() -> None:
+            try:
+                await self._handle_tool_call(
+                    session, call_id=call_id, name=name, raw_args=raw_args
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception:  # noqa: BLE001 - keep sideband loop alive on unexpected tool error
+                _logger.warning(
+                    "voice sideband tool task failed for voice_session_id=%s",
+                    session.voice_session_id,
+                )
+
+        task = asyncio.create_task(
+            _runner(),
+            name=f"omnigent-voice-tool-{session.voice_session_id}-{call_id or 'call'}",
+        )
+        session.tool_tasks.add(task)
+        task.add_done_callback(session.tool_tasks.discard)
+
+    async def handle_sideband_event(
+        self,
+        session: VoiceLiveSession,
+        event: Mapping[str, Any],
+        *,
+        spawn_tools: bool = False,
+    ) -> None:
+        """Process one vendor sideband event: normalize captions or execute delegation."""
+        if session.state != "active" or session.expired:
+            return
+        normalized = normalize_openai_sideband_event(event, max_transcript_chars=MAX_PARTIAL_CHARS)
+        if normalized is None:
+            return
+        kind = normalized["kind"]
+
+        if kind == "benign_cancel":
+            _logger.debug(
+                "Ignoring benign response_cancel_not_active for %s", session.voice_session_id
+            )
+            return
+
+        if kind == "error":
+            _logger.warning(
+                "Realtime sideband error for %s: code=%s type=%s",
+                session.voice_session_id,
+                normalized["vendor_code"],
+                normalized["vendor_type"],
+            )
+            session.publish_event("error", {"message": normalized["message"]})
+            return
+
+        if kind == "lifecycle_log":
+            _logger.info(
+                "Realtime sideband event for %s: type=%s status=%s",
+                session.voice_session_id,
+                normalized["event_type"],
+                normalized["status"],
+            )
+            return
+
+        if kind == "transcript_delta":
+            role = normalized["role"]
+            store = session._partial_user if role == "user" else session._partial_assistant
+            acc = _append_bounded_partial(store, normalized["item_id"], normalized["delta"])
+            session.publish_event(
+                "transcript",
+                {
+                    "entry_id": normalized["item_id"],
+                    "role": role,
+                    "text": acc.strip(),
+                    "final": False,
+                },
+            )
+            return
+
+        if kind == "transcript_final":
+            role = normalized["role"]
+            prefix = "u" if role == "user" else "a"
+            item_id = normalized["item_id"] or f"{prefix}_{uuid.uuid4().hex[:8]}"
+            store = session._partial_user if role == "user" else session._partial_assistant
+            store.pop(item_id, None)
+            text = normalized["text"]
+            if text:
+                entry = VoiceTranscriptEntry(
+                    entry_id=item_id, role=role, text=text, final=True, timestamp=time.time()
+                )
+                session.transcript.append(entry)
+                session.publish_event("transcript", entry.to_dict())
+            return
+
+        if kind == "function_call":
+            call_id = normalized["call_id"]
+            if call_id in session.handled_tool_calls:
+                return
+            session.handled_tool_calls[call_id] = None
+            if len(session.handled_tool_calls) > MAX_HANDLED_TOOL_CALLS:
+                session.handled_tool_calls.popitem(last=False)
+            if spawn_tools and len(session.tool_tasks) >= MAX_CONCURRENT_TOOLS:
+                await self._send_sideband_tool_result(
+                    session, call_id=call_id, result={"ok": False, "error": "busy"}
+                )
+            elif spawn_tools:
+                self._spawn_tool_task(
+                    session,
+                    call_id=call_id,
+                    name=normalized["name"],
+                    raw_args=normalized["raw_args"],
+                )
+            else:
+                await self._handle_tool_call(
+                    session,
+                    call_id=call_id,
+                    name=normalized["name"],
+                    raw_args=normalized["raw_args"],
+                )
+
+    async def _handle_tool_call(
+        self,
+        session: VoiceLiveSession,
+        *,
+        call_id: str,
+        name: str,
+        raw_args: str,
+    ) -> dict[str, Any]:
+        try:
+            args = json.loads(raw_args) if raw_args else {}
+        except ValueError:
+            args = {}
+        if not isinstance(args, dict):
+            args = {}
+
+        result = await self.execute_delegation(
+            session,
+            tool_name=name,
+            arguments=args,
+            vendor_call_id=call_id or None,
+        )
+        await self._send_sideband_tool_result(session, call_id=call_id, result=result)
+        return result
+
+    async def _send_sideband_tool_result(
+        self,
+        session: VoiceLiveSession,
+        *,
+        call_id: str,
+        result: dict[str, Any],
+    ) -> None:
+        ws = session.sideband_ws
+        if ws is None or session.state != "active" or not call_id:
+            return
+        async with session.ws_send_lock:
+            ws = session.sideband_ws
+            if ws is None or session.state != "active":
+                return
+            await send_sideband_tool_result(
+                ws, call_id=call_id, result=result, timeout_s=self._ws_send_timeout_s
+            )
+
+    async def execute_delegation(
+        self,
+        session: VoiceLiveSession,
+        *,
+        tool_name: str,
+        arguments: Mapping[str, Any],
+        vendor_call_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Execute one validated server-owned delegation request with auth & receipts."""
+        if (
+            session.workspace_id != current_workspace_id()
+            or self._sessions.get(session.voice_session_id) is not session
+            or session.expired
+        ):
+            return {"ok": False, "error": "not_found"}
+        if tool_name not in ALLOWED_DELEGATION_TOOLS:
+            session.publish_event(
+                "delegation_denied",
+                {"tool": tool_name, "reason": "Tool is not allowed for voice delegation."},
+            )
+            return {
+                "ok": False,
+                "error": "forbidden_tool",
+                "message": "That action is not permitted through voice.",
+            }
+
+        if self._policy_check is not None:
+            try:
+                await self._policy_check(session.actor_user_id, session)
+            except Exception:  # noqa: BLE001 - fail closed when cloud consent or policy changes
+                return {
+                    "ok": False,
+                    "error": "policy_denied",
+                    "message": "Cloud voice policy no longer allows this session.",
+                }
+
+        if tool_name == "get_session_status":
+            try:
+                if self._auth_check is not None:
+                    await self._auth_check(
+                        session.actor_user_id, session.target_session_id, "read"
+                    )
+                if self._read_status is None:
+                    return {"ok": True, "status": "idle", "summary": "Session status unavailable."}
+                status_data = await self._read_status(session.target_session_id, None)
+                return {"ok": True, **status_data}
+            except Exception:  # noqa: BLE001 - fail closed with safe message
+                return {
+                    "ok": False,
+                    "error": "authorization_or_status_failed",
+                    "message": "Could not read session status.",
+                }
+
+        if tool_name == "get_turn_status":
+            receipt_id = str(arguments.get("receipt_id") or "").strip()
+            receipt = session.receipts.get(receipt_id)
+            if receipt is None:
+                return {"ok": False, "error": "not_found", "message": "Unknown receipt_id."}
+            dispatched_receipt = receipt.status in {
+                "dispatching",
+                "accepted",
+                "completed",
+                "failed",
+                "incomplete",
+            } or (
+                receipt.status == "cancelled"
+                and (receipt.session_item_id is not None or receipt.response_id is not None)
+            )
+            try:
+                if self._auth_check is not None:
+                    await self._auth_check(
+                        session.actor_user_id, session.target_session_id, "read"
+                    )
+                summary = None
+                progress: dict[str, Any] = {}
+                if dispatched_receipt and self._read_status is not None:
+                    response_status = await self._read_status(session.target_session_id, receipt)
+                    summary = response_status.get("latest_summary")
+                    for key in (
+                        "status",
+                        "pending_approvals",
+                        "recent_activity",
+                        "steps_since_dispatch",
+                    ):
+                        if key in response_status:
+                            progress[key] = response_status[key]
+            except VoiceProviderError as exc:
+                return {"ok": False, "error": exc.code, "message": exc.safe_message}
+            except (OmnigentError, SQLAlchemyError):
+                return {
+                    "ok": False,
+                    "error": "status_unavailable",
+                    "message": "Could not read turn status.",
+                }
+            turn_status = receipt.turn_status
+            if (
+                turn_status == "unknown"
+                and receipt.session_item_id
+                and pending_inputs.delivery_attributes_for(
+                    session.target_session_id, receipt.session_item_id
+                )
+            ):
+                turn_status = "queued"
+            result: dict[str, Any] = {
+                "ok": True,
+                "receipt": receipt.to_tool_dict(),
+                "turn_status": turn_status,
+                "latest_summary": summary,
+            }
+            if dispatched_receipt:
+                result["elapsed_s"] = max(0, int(time.time() - receipt.created_at))
+                if "status" in progress:
+                    result["session_status"] = progress["status"]
+                if "pending_approvals" in progress:
+                    result["pending_approvals"] = progress["pending_approvals"]
+                if "recent_activity" in progress:
+                    result["recent_activity"] = progress["recent_activity"]
+                if "steps_since_dispatch" in progress:
+                    result["steps_since_dispatch"] = progress["steps_since_dispatch"]
+            return result
+
+        # tool_name == "submit_user_turn"
+        instruction = arguments.get("instruction")
+        if not isinstance(instruction, str) or not instruction.strip():
+            return {
+                "ok": False,
+                "error": "invalid_input",
+                "message": "Instruction cannot be empty.",
+            }
+        if len(instruction) > MAX_DELEGATED_INSTRUCTION_CHARS:
+            return {
+                "ok": False,
+                "error": "invalid_input",
+                "message": "Instruction exceeds maximum length.",
+            }
+        if shell_command_from_input(instruction) is not None:
+            return {
+                "ok": False,
+                "error": "policy_denied",
+                "message": "Direct shell input is unavailable through voice.",
+            }
+
+        try:
+            if self._auth_check is not None:
+                await self._auth_check(session.actor_user_id, session.target_session_id, "edit")
+        except Exception:  # noqa: BLE001
+            return {
+                "ok": False,
+                "error": "forbidden",
+                "message": "You do not have edit access to this session.",
+            }
+
+        idem_key = arguments.get("idempotency_key", vendor_call_id or uuid.uuid4().hex)
+        if not isinstance(idem_key, str) or not idem_key.strip() or len(idem_key) > 128:
+            return {"ok": False, "error": "invalid_input", "message": "Invalid idempotency key."}
+
+        async with session.lock:
+            existing_id = session.receipt_by_idem.get(idem_key)
+            if existing_id is not None and existing_id in session.receipts:
+                existing = session.receipts[existing_id]
+                if existing.instruction != instruction:
+                    return {"ok": False, "error": "idempotency_conflict"}
+                return {
+                    "ok": True,
+                    "duplicate": True,
+                    "receipt": existing.to_tool_dict(),
+                }
+
+            if len(session.receipts) >= MAX_RECEIPTS_PER_SESSION:
+                return {
+                    "ok": False,
+                    "error": "capacity_reached",
+                    "message": "Start a new voice session to submit more turns.",
+                }
+            now = time.time()
+            receipt = VoiceDelegationReceipt(
+                receipt_id=derive_voice_stable_id(
+                    voice_session_id=session.voice_session_id,
+                    actor_user_id=session.actor_user_id,
+                    target_session_id=session.target_session_id,
+                    idempotency_key=idem_key,
+                ),
+                idempotency_key=idem_key,
+                voice_session_id=session.voice_session_id,
+                target_session_id=session.target_session_id,
+                actor_user_id=session.actor_user_id,
+                action="submit_user_turn",
+                status="pending_confirmation",
+                instruction=instruction,
+                message_preview=sanitize_text_for_speech(instruction)[:240],
+                created_at=now,
+                updated_at=now,
+                vendor_call_id=vendor_call_id,
+            )
+            session.receipts[receipt.receipt_id] = receipt
+            session.receipt_by_idem[idem_key] = receipt.receipt_id
+            session.publish_event(
+                "delegation_confirmation_required", {"receipt": receipt.to_dict()}
+            )
+            return {
+                "ok": True,
+                "status": "pending_confirmation",
+                "receipt": receipt.to_tool_dict(),
+            }
+
+    async def _observe_turns(
+        self, session: VoiceLiveSession, events: AsyncGenerator[dict[str, Any], None]
+    ) -> None:
+        try:
+            async with asyncio.timeout(max(0.0, session.expires_at - time.monotonic())):
+                async for event in events:
+                    kind = event.get("type")
+                    input_stable_id = event.get("input_stable_id")
+                    if input_stable_id is None or kind not in {
+                        "response.in_progress",
+                        *_TERMINAL_TURN_OUTCOMES,
+                    }:
+                        continue
+                    receipt = session.receipts.get(input_stable_id)
+                    if not receipt or receipt.status not in {"dispatching", "accepted"}:
+                        continue
+                    response = event.get("response")
+                    if isinstance(response, dict) and isinstance(response.get("id"), str):
+                        receipt.response_id = response["id"]
+                    elif kind == "response.in_progress":
+                        continue
+                    receipt.turn_status = kind.split(".", 1)[1]
+                    terminal = _TERMINAL_TURN_OUTCOMES.get(kind)
+                    if terminal is not None:
+                        receipt.status, receipt.summary = terminal
+                    receipt.updated_at = time.time()
+                    session.publish_event(
+                        "delegation_receipt_updated", {"receipt": receipt.to_dict()}
+                    )
+        except (TimeoutError, session_stream.SubscriberOverflowError):
+            pass
+        finally:
+            await events.aclose()
+
+    async def confirm_receipt(
+        self,
+        voice_session_id: str,
+        receipt_id: str,
+        *,
+        actor_user_id: str | None,
+        auth_headers: Mapping[str, str] | None = None,
+    ) -> dict[str, Any]:
+        """Explicitly confirm and dispatch a ``pending_confirmation`` receipt."""
+        session = await self.get_session(
+            voice_session_id, actor_user_id=actor_user_id, require_level="edit"
+        )
+        if self._policy_check is not None:
+            try:
+                await self._policy_check(actor_user_id, session)
+            except VoiceProviderError:
+                raise
+            except Exception as exc:
+                raise VoiceProviderError(
+                    "policy_denied", "Cloud voice policy no longer allows this session."
+                ) from exc
+        async with session.lock:
+            if session.state == "closed" or session.expired:
+                raise VoiceProviderError("not_found", "Voice session expired or closed.")
+            receipt = session.receipts.get(receipt_id)
+            if receipt is None:
+                raise VoiceProviderError("not_found", "Delegation receipt not found.")
+            if receipt.status in {"accepted", "completed", "dispatching"}:
+                return {"ok": True, "duplicate": True, "receipt": receipt.to_dict()}
+            if receipt.status != "pending_confirmation":
+                raise VoiceProviderError(
+                    "invalid_state",
+                    f"Receipt cannot be confirmed from status {receipt.status!r}.",
+                )
+            if session.turn_observer is None or session.turn_observer.done():
+                events = session_stream.subscribe(
+                    session.target_session_id, ready_event={"type": "ready"}
+                )
+                try:
+                    await anext(events)
+                except BaseException:
+                    await events.aclose()
+                    raise
+                if session.state == "closed" or session.expired:
+                    await events.aclose()
+                    raise VoiceProviderError("not_found", "Voice session expired or closed.")
+                session.turn_observer = asyncio.create_task(self._observe_turns(session, events))
+            receipt.status = "dispatching"
+            receipt.updated_at = time.time()
+
+        result = await self._dispatch_receipt(session, receipt, auth_headers or {})
+        if session.sideband_ws is not None and session.state == "active":
+            notice = (
+                f"[System notice] Operator confirmed receipt {receipt.receipt_id}. "
+                f"Dispatch status: {receipt.status}."
+            )
+            async with session.ws_send_lock:
+                ws = session.sideband_ws
+                if ws is not None and session.state == "active":
+                    await send_sideband_system_notice(
+                        ws, notice=notice, timeout_s=self._ws_send_timeout_s
+                    )
+        return result
+
+    async def cancel_receipt(
+        self,
+        voice_session_id: str,
+        receipt_id: str,
+        *,
+        actor_user_id: str | None,
+    ) -> dict[str, Any]:
+        """Cancel a ``pending_confirmation`` receipt without dispatching."""
+        session = await self.get_session(
+            voice_session_id, actor_user_id=actor_user_id, require_level="read"
+        )
+        async with session.lock:
+            receipt = session.receipts.get(receipt_id)
+            if receipt is None:
+                raise VoiceProviderError("not_found", "Delegation receipt not found.")
+            if receipt.status != "pending_confirmation":
+                raise VoiceProviderError(
+                    "invalid_state",
+                    f"Receipt cannot be cancelled from status {receipt.status!r}.",
+                )
+            receipt.status = "cancelled"
+            receipt.updated_at = time.time()
+            receipt.summary = "Cancelled by operator before dispatch."
+            payload = receipt.to_dict()
+        session.publish_event("delegation_receipt_updated", {"receipt": payload})
+        return {"ok": True, "receipt": payload}
+
+    async def _dispatch_receipt(
+        self,
+        session: VoiceLiveSession,
+        receipt: VoiceDelegationReceipt,
+        auth_headers: Mapping[str, str],
+    ) -> dict[str, Any]:
+        if self._dispatch_turn is None:
+            receipt.status = "denied"
+            receipt.summary = "Session dispatch is not wired on this server."
+            receipt.updated_at = time.time()
+            session.publish_event("delegation_receipt_updated", {"receipt": receipt.to_dict()})
+            return {"ok": False, "receipt": receipt.to_dict(), "message": receipt.summary}
+
+        try:
+            ack = await self._dispatch_turn(
+                session.actor_user_id,
+                session.target_session_id,
+                receipt.instruction,
+                receipt.receipt_id,
+                auth_headers,
+            )
+        except Exception:  # noqa: BLE001 - ambiguous write failure must not blindly retry
+            receipt.status = "uncertain"
+            receipt.summary = (
+                "Dispatch outcome was uncertain. Check the session transcript before retrying."
+            )
+            receipt.updated_at = time.time()
+            session.publish_event("delegation_receipt_updated", {"receipt": receipt.to_dict()})
+            return {"ok": False, "receipt": receipt.to_dict(), "message": receipt.summary}
+
+        if ack.get("denied"):
+            receipt.status = "denied"
+            receipt.summary = str(
+                ack.get("reason") or ack.get("message") or "Denied by session policy."
+            )
+            receipt.updated_at = time.time()
+            session.publish_event("delegation_receipt_updated", {"receipt": receipt.to_dict()})
+            return {"ok": False, "receipt": receipt.to_dict(), "message": receipt.summary}
+
+        if receipt.status == "dispatching":
+            receipt.status = "accepted"
+            receipt.summary = "Dispatched to the coding session."
+        item_id = ack.get("item_id") or ack.get("pending_id")
+        receipt.session_item_id = item_id if isinstance(item_id, str) else None
+        receipt.updated_at = time.time()
+        session.publish_event("delegation_receipt_updated", {"receipt": receipt.to_dict()})
+        return {
+            "ok": True,
+            "status": receipt.status,
+            "receipt": receipt.to_dict(),
+            "message": "Dispatched to the coding agent. It will work in the background.",
+        }
+
+    async def subscribe_events(
+        self,
+        voice_session_id: str,
+        *,
+        actor_user_id: str | None,
+    ) -> AsyncGenerator[dict[str, Any], None]:
+        """Yield normalized live voice events for an authorized operator UI socket."""
+        session = await self.get_session(
+            voice_session_id, actor_user_id=actor_user_id, require_level="read"
+        )
+        if len(session.event_queues) >= MAX_EVENT_SUBSCRIBERS:
+            raise VoiceProviderError(
+                "capacity_reached", "Too many active event subscribers for this voice session."
+            )
+        queue: asyncio.Queue[dict[str, Any] | None] = asyncio.Queue(maxsize=MAX_LIVE_EVENT_QUEUE)
+        session.event_queues.add(queue)
+        try:
+            last_seq = session.seq
+            yield {"type": "snapshot", "session": session.snapshot()}
+            while True:
+                remaining = session.expires_at - time.monotonic()
+                if remaining <= 0:
+                    return
+                wait_s = min(remaining, LIVE_REVALIDATE_INTERVAL_S)
+                try:
+                    async with asyncio.timeout(wait_s):
+                        item = await queue.get()
+                except TimeoutError:
+                    if session.expired or session.state == "closed":
+                        return
+                    try:
+                        if self._auth_check is not None:
+                            await self._auth_check(
+                                actor_user_id, session.target_session_id, "read"
+                            )
+                        if self._policy_check is not None:
+                            await self._policy_check(actor_user_id, session)
+                    except Exception:  # noqa: BLE001 - close stream when access/policy revoked
+                        return
+                    continue
+                if item is None or session.expired:
+                    return
+                seq = item["seq"]
+                if seq <= last_seq:
+                    continue
+                if seq != last_seq + 1:
+                    last_seq = session.seq
+                    yield {"type": "snapshot", "session": session.snapshot()}
+                else:
+                    last_seq = seq
+                    yield item
+        finally:
+            session.event_queues.discard(queue)
+            call_id_to_hangup: str | None = None
+            task_to_cancel: asyncio.Task[None] | None = None
+            ws_to_close: Any = None
+            tools_to_cancel: list[asyncio.Task[None]] = []
+            with anyio.CancelScope(shield=True):
+                async with session.lock:
+                    if not session.event_queues and session.state in {"active", "negotiating"}:
+                        session.state = "disconnected"
+                        call_id_to_hangup = session.vendor_call_id
+                        session.vendor_call_id = None
+                        task_to_cancel = session.sideband_task
+                        session.sideband_task = None
+                        ws_to_close = session.sideband_ws
+                        session.sideband_ws = None
+                        tools_to_cancel = list(session.tool_tasks)
+                        session.tool_tasks.clear()
+                for tool_task in tools_to_cancel:
+                    if not tool_task.done():
+                        tool_task.cancel()
+                if task_to_cancel is not None and not task_to_cancel.done():
+                    task_to_cancel.cancel()
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await task_to_cancel
+                if ws_to_close is not None:
+                    with contextlib.suppress(Exception):
+                        await ws_to_close.close()
+                for tool_task in tools_to_cancel:
+                    with contextlib.suppress(asyncio.CancelledError, Exception):
+                        await tool_task
+                if call_id_to_hangup:
+                    await self._hangup_vendor_call(call_id_to_hangup)
+
+    async def close_session(
+        self,
+        voice_session_id: str,
+        *,
+        actor_user_id: str | None,
+    ) -> dict[str, Any]:
+        """Close the voice session and sideband without interrupting any running coding turn."""
+        session = await self.get_session(
+            voice_session_id, actor_user_id=actor_user_id, require_level="read"
+        )
+        self._sessions.pop(voice_session_id, None)
+        await self._teardown_session(session)
+        return {"closed": True, "voice_session_id": voice_session_id}
+
+
+__all__ = [
+    "ALLOWED_DELEGATION_TOOLS",
+    "DEFAULT_LIVE_PRE_NEGOTIATION_TTL_S",
+    "DEFAULT_LIVE_SESSION_TTL_S",
+    "DEFAULT_MAX_LIVE_SESSIONS",
+    "DEFAULT_MAX_LIVE_SESSIONS_PER_USER",
+    "LIVE_REVALIDATE_INTERVAL_S",
+    "MAX_CONCURRENT_TOOLS",
+    "MAX_DELEGATED_INSTRUCTION_CHARS",
+    "MAX_EVENT_SUBSCRIBERS",
+    "MAX_HANDLED_TOOL_CALLS",
+    "MAX_LIVE_EVENT_QUEUE",
+    "MAX_LIVE_SESSIONS_ENV",
+    "MAX_LIVE_SESSIONS_PER_USER_ENV",
+    "MAX_PARTIAL_CHARS",
+    "MAX_PARTIAL_TRACKERS",
+    "MAX_RECEIPTS_PER_SESSION",
+    "MAX_RECENT_ACTIVITY_ITEMS",
+    "MAX_SDP_CHARS",
+    "MAX_TRANSCRIPT_ITEMS",
+    "SIDEBAND_SEND_TIMEOUT_S",
+    "AuthCheckFn",
+    "DispatchTurnFn",
+    "HttpClientFactory",
+    "PolicyCheckFn",
+    "ReadStatusFn",
+    "VoiceDelegationReceipt",
+    "VoiceLiveManager",
+    "VoiceLiveSession",
+    "VoiceTranscriptEntry",
+    "_extract_call_id",
+    "build_app_voice_live_manager",
+    "build_live_session_instructions",
+    "derive_voice_stable_id",
+    "extract_auth_headers",
+    "live_delegation_tools_schema",
+    "max_live_sessions",
+    "max_live_sessions_per_user",
+]

@@ -19,7 +19,15 @@ import {
 import { isElectronShell, startSystemDictation, supportsSystemDictation } from "@/lib/nativeBridge";
 import { cn } from "@/lib/utils";
 import { Loader2Icon, MicIcon, SquareIcon } from "lucide-react";
-import { type RefObject, memo, useCallback, useEffect, useRef, useState } from "react";
+import {
+  type MutableRefObject,
+  type RefObject,
+  memo,
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 
 // Local-only types; speech-input.tsx already augments Window globally.
 interface SpeechRecognitionLike {
@@ -117,6 +125,11 @@ export interface ComposerMicButtonProps {
    *  the desktop app's macOS fallback focuses this first; without it there is no
    *  fallback. */
   inputRef?: RefObject<ComposerTextTarget | null>;
+  /** True while another voice surface (e.g. VoiceConversationPanel) owns the microphone. */
+  externalMicActive?: boolean;
+  /** Populated with a synchronous cancel handler so sibling voice surfaces can
+   *  yield/release composer dictation immediately before claiming the microphone. */
+  cancelRef?: MutableRefObject<(() => void) | null>;
 }
 
 /** getUserMedia permission failures, distinct from transport failures. */
@@ -124,7 +137,7 @@ const isPermissionError = (error: unknown): boolean =>
   error instanceof DOMException &&
   (error.name === "NotAllowedError" || error.name === "SecurityError");
 
-const ComposerMicButtonInner = memo(function ComposerMicButtonContent({
+const ComposerMicButtonInner = memo(function ComposerMicButtonInner({
   onTranscript,
   className,
   onInterim,
@@ -135,6 +148,8 @@ const ComposerMicButtonInner = memo(function ComposerMicButtonContent({
   onVoiceDiscard,
   onListeningChange,
   inputRef,
+  externalMicActive = false,
+  cancelRef,
 }: ComposerMicButtonProps) {
   // Web Speech is primary wherever its constructor exists; a take that dies with
   // "network" falls back to the server for that take only (see handleError).
@@ -148,7 +163,8 @@ const ComposerMicButtonInner = memo(function ComposerMicButtonContent({
   const voicePrefs = useVoicePreferences();
   const voiceCaps = useLiveVoiceCapabilities();
   const voiceReady = useVoiceInputReady();
-  const disabled = composerDisabled || !voiceReady || voiceCaps?.enabled === false;
+  const disabled =
+    composerDisabled || externalMicActive || !voiceReady || voiceCaps?.enabled === false;
   const effectiveStt = resolveEffectiveStt(voicePrefs, voiceCaps);
   const explicitServerProvider =
     effectiveStt.provider !== "auto" && effectiveStt.provider !== "browser";
@@ -382,6 +398,41 @@ const ComposerMicButtonInner = memo(function ComposerMicButtonContent({
     };
   }, [Ctor, electron, effectiveLang, reportError]);
 
+  const cancelActiveTake = useCallback(() => {
+    if (startAbortRef.current) {
+      startAbortRef.current.abort();
+      startAbortRef.current = null;
+      setConnecting(false);
+    }
+    if (sessionRef.current) {
+      sessionRef.current.cancel();
+      sessionRef.current = null;
+      serverBusyRef.current = false;
+      interimRef.current = "";
+      setIsListening(false);
+      onInterimRef.current?.("");
+      return;
+    }
+    if (webSpeechTakeRef.current) {
+      webSpeechTakeRef.current = null;
+      setIsListening(false);
+      try {
+        recognitionRef.current?.stop();
+      } catch {
+        // .stop() on an already-stopped recognizer can throw in some
+        // browsers; safe to ignore — the end event will reconcile state.
+      }
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!cancelRef) return;
+    cancelRef.current = cancelActiveTake;
+    return () => {
+      if (cancelRef.current === cancelActiveTake) cancelRef.current = null;
+    };
+  }, [cancelActiveTake, cancelRef]);
+
   // Auto-stop if the composer goes disabled mid-dictation or mid-handshake.
   // Stops the recognizer; the disabledRef guard in handleResult catches any
   // final events still queued before the end event fires. A server session is
@@ -389,19 +440,8 @@ const ComposerMicButtonInner = memo(function ComposerMicButtonContent({
   // can't accept text.
   useEffect(() => {
     if (!disabled) return;
-    if (startAbortRef.current) {
-      startAbortRef.current.abort();
-      startAbortRef.current = null;
-      setConnecting(false);
-    }
+    cancelActiveTake();
     if (!isListening) return;
-    if (sessionRef.current) {
-      sessionRef.current.cancel();
-      sessionRef.current = null;
-      setIsListening(false);
-      onInterimRef.current?.("");
-      return;
-    }
     webSpeechTakeRef.current = null;
     try {
       recognitionRef.current?.stop();
@@ -409,7 +449,7 @@ const ComposerMicButtonInner = memo(function ComposerMicButtonContent({
       // .stop() on an already-stopped recognizer can throw in some
       // browsers; safe to ignore — the end event will reconcile state.
     }
-  }, [disabled, isListening]);
+  }, [cancelActiveTake, disabled, isListening]);
 
   // Release the mic and abort any in-flight handshake if the component
   // unmounts mid-take (including host/account switches via the scope key).

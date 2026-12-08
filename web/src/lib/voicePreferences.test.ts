@@ -15,6 +15,7 @@ import {
   parseServerPreferences,
   readVoicePreferences,
   resetVoicePreferencesCache,
+  resolveEffectiveConversation,
   resolveEffectiveStt,
   resolveEffectiveTts,
   sanitizeTextForSpeech,
@@ -473,8 +474,95 @@ describe("buildDictationUrl", () => {
   });
 });
 
-describe("upstream resilience for custom models, voices, and advertised speed bounds", () => {
-  it("preserves custom STT/TTS model and voice IDs when unpinned and honors speed bounds", () => {
+describe("conversation_instructions normalization and resolution", () => {
+  it("trims, strips control chars, and caps conversation_instructions at 500 chars", () => {
+    const normalized = normalizeVoicePreferences({
+      conversation_instructions: `  Be terse.\u0000 ${"x".repeat(600)}`,
+    });
+    expect(normalized.conversation_instructions).not.toBeNull();
+    expect(normalized.conversation_instructions).not.toContain("\u0000");
+    expect(normalized.conversation_instructions?.length).toBe(500);
+    expect(normalized.conversation_instructions?.startsWith("Be terse. ")).toBe(true);
+
+    expect(
+      normalizeVoicePreferences({ conversation_instructions: "   " }).conversation_instructions,
+    ).toBeNull();
+  });
+
+  it("includes instructions for custom live mode and omits them for named profiles or cascaded mode", () => {
+    const caps: VoiceCapabilities = {
+      enabled: true,
+      allow_cloud: true,
+      custom_cloud_allowed: true,
+      default_profile: "local",
+      default_dictation_engine: "sherpa",
+      transcription_providers: [],
+      synthesis_providers: [],
+      conversation_providers: [
+        {
+          id: "openai-live",
+          label: "OpenAI Realtime",
+          roles: ["conversation"],
+          available: true,
+          unavailable_reason: null,
+          external_data: true,
+          data_destination: "OpenAI",
+          streaming: true,
+          models: ["gpt-realtime"],
+          default_model: "gpt-realtime",
+          voices: [{ id: "coral", label: "Coral" }],
+          default_voice: "coral",
+          supports_language: false,
+          supports_keyterms: false,
+          supports_speed: false,
+        },
+      ],
+      profiles: [
+        {
+          id: "team",
+          label: "Team",
+          transcription: null,
+          synthesis: null,
+          conversation: { provider: "openai-live", model: "gpt-realtime", voice: "coral" },
+        },
+      ],
+    };
+    const customLive = resolveEffectiveConversation(
+      {
+        ...DEFAULT_VOICE_PREFERENCES,
+        cloud_opt_in: true,
+        conversation_mode: "live",
+        conversation_profile: "custom",
+        conversation_instructions: "Keep replies short.",
+      },
+      caps,
+    );
+    expect(customLive.instructions).toBe("Keep replies short.");
+
+    const namedProfileLive = resolveEffectiveConversation(
+      {
+        ...DEFAULT_VOICE_PREFERENCES,
+        cloud_opt_in: true,
+        conversation_mode: "live",
+        conversation_profile: "team",
+        conversation_instructions: "Keep replies short.",
+      },
+      caps,
+    );
+    expect(namedProfileLive.instructions).toBeNull();
+
+    const cascaded = resolveEffectiveConversation(
+      {
+        ...DEFAULT_VOICE_PREFERENCES,
+        conversation_mode: "cascaded",
+        conversation_instructions: "Keep replies short.",
+      },
+      caps,
+    );
+    expect(cascaded.instructions).toBeNull();
+  });
+
+  it("preserves custom model and voice IDs when unpinned and honors advertised speed bounds", () => {
     const caps: VoiceCapabilities = {
       enabled: true,
       allow_cloud: true,
@@ -526,6 +614,27 @@ describe("upstream resilience for custom models, voices, and advertised speed bo
           max_speed: 1.8,
         },
       ],
+      conversation_providers: [
+        {
+          id: "openai-live",
+          label: "OpenAI Realtime",
+          roles: ["conversation"],
+          available: true,
+          unavailable_reason: null,
+          external_data: true,
+          data_destination: "OpenAI",
+          streaming: true,
+          models: ["gpt-realtime"],
+          default_model: "gpt-realtime",
+          allows_custom_models: true,
+          voices: [{ id: "coral", label: "Coral" }],
+          default_voice: "coral",
+          allows_custom_voices: true,
+          supports_language: false,
+          supports_keyterms: false,
+          supports_speed: false,
+        },
+      ],
     };
 
     const stt = resolveEffectiveStt(
@@ -555,6 +664,20 @@ describe("upstream resilience for custom models, voices, and advertised speed bo
     expect(tts.model).toBe("gpt-tts-2099");
     expect(tts.voice).toBe("juniper");
     expect(tts.speed).toBe(1.75);
+
+    const live = resolveEffectiveConversation(
+      {
+        ...DEFAULT_VOICE_PREFERENCES,
+        cloud_opt_in: true,
+        conversation_mode: "live",
+        conversation_profile: "custom",
+        conversation_model: "gpt-realtime-2099",
+        conversation_voice: "juniper",
+      },
+      caps,
+    );
+    expect(live.model).toBe("gpt-realtime-2099");
+    expect(live.voice).toBe("juniper");
   });
 
   it("accepts open provider IDs from newer servers and derives cloud status from descriptor.external_data", () => {
@@ -713,5 +836,72 @@ describe("voicePreferences F4 save resilience and F5 older-server / retry semant
       allow_cloud: true,
       default_profile: "local",
     });
+  });
+
+  it("selects live conversation provider dynamically from advertised conversation_providers", () => {
+    const caps: VoiceCapabilities = {
+      ...SAMPLE_CAPS,
+      conversation_providers: [
+        {
+          id: "cascaded",
+          label: "Turn-based",
+          roles: ["conversation"],
+          available: true,
+          unavailable_reason: null,
+          external_data: false,
+          data_destination: "Local",
+          streaming: true,
+          models: [],
+          default_model: null,
+          voices: [],
+          default_voice: null,
+          supports_language: true,
+          supports_keyterms: false,
+          supports_speed: true,
+        },
+        {
+          id: "openai-live",
+          label: "OpenAI Realtime",
+          roles: ["conversation"],
+          available: false,
+          unavailable_reason: "api_key_missing",
+          external_data: true,
+          data_destination: "OpenAI Realtime",
+          streaming: true,
+          models: ["gpt-realtime"],
+          default_model: "gpt-realtime",
+          voices: [{ id: "coral", label: "Coral" }],
+          default_voice: "coral",
+          supports_language: false,
+          supports_keyterms: false,
+          supports_speed: false,
+        },
+        {
+          id: "gemini-live",
+          label: "Gemini Live",
+          roles: ["conversation"],
+          available: true,
+          unavailable_reason: null,
+          external_data: true,
+          data_destination: "Gemini Live API",
+          streaming: true,
+          models: ["gemini-live-2.5"],
+          default_model: "gemini-live-2.5",
+          voices: [{ id: "aoede", label: "Aoede" }],
+          default_voice: "aoede",
+          supports_language: false,
+          supports_keyterms: false,
+          supports_speed: false,
+        },
+      ],
+    };
+    const resolved = resolveEffectiveConversation(
+      { ...DEFAULT_VOICE_PREFERENCES, cloud_opt_in: true, conversation_mode: "live" },
+      caps,
+    );
+    expect(resolved.provider).toBe("gemini-live");
+    expect(resolved.model).toBe("gemini-live-2.5");
+    expect(resolved.voice).toBe("aoede");
+    expect(resolved.blockedReason).toBeNull();
   });
 });

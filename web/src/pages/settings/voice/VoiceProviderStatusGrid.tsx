@@ -33,6 +33,7 @@ function credentialSourceLabel(source: string | undefined): string | null {
 export interface VoiceProviderStatusGridProps {
   sttProviders: readonly VoiceProviderCapability[];
   ttsProviders: readonly VoiceProviderCapability[];
+  conversationProviders?: readonly VoiceProviderCapability[];
   profiles: readonly VoiceProfileCapability[];
   selectedProfile: string | undefined;
   voiceEnabled: boolean;
@@ -48,9 +49,12 @@ export interface VoiceProviderStatusGridProps {
   onApplyProfile: (profile: VoiceProfileCapability) => void;
 }
 
+const EMPTY_PROVIDERS: readonly VoiceProviderCapability[] = [];
+
 export function VoiceProviderStatusGrid({
   sttProviders,
   ttsProviders,
+  conversationProviders = EMPTY_PROVIDERS,
   profiles,
   selectedProfile,
   voiceEnabled,
@@ -65,8 +69,13 @@ export function VoiceProviderStatusGrid({
   onRemoveApiKey,
   onApplyProfile,
 }: VoiceProviderStatusGridProps) {
+  const liveConversationProviders = conversationProviders.filter((p) => p.id !== "cascaded");
   const providerIds = Array.from(
-    new Set([...sttProviders, ...ttsProviders].map((provider) => provider.id)),
+    new Set(
+      [...sttProviders, ...ttsProviders, ...liveConversationProviders].map(
+        (provider) => provider.id,
+      ),
+    ),
   );
 
   return (
@@ -75,8 +84,11 @@ export function VoiceProviderStatusGrid({
         {providerIds.map((pid) => {
           const dictation = findProvider(sttProviders, pid);
           const synthesis = findProvider(ttsProviders, pid);
-          const item =
-            synthesis?.available && !dictation?.available ? synthesis : (dictation ?? synthesis);
+          const conversation = findProvider(liveConversationProviders, pid);
+          const candidates = [dictation, synthesis, conversation].filter(
+            (entry): entry is VoiceProviderCapability => entry !== undefined,
+          );
+          const item = candidates.find((entry) => entry.available) ?? candidates[0];
           if (!item) return null;
           const ready = item.available;
           const roles: string[] = [];
@@ -103,6 +115,19 @@ export function VoiceProviderStatusGrid({
               );
             }
           }
+          if (conversation) {
+            const roleUnavailable = ready && !conversation.available;
+            roles.push(
+              `Live conversation · ${conversation.data_destination}${roleUnavailable ? " (Unavailable)" : ""}`,
+            );
+            if (roleUnavailable) {
+              partialRoleReasons.push(
+                `Live conversation unavailable: ${unavailableReasonText(conversation.unavailable_reason, pid)}`,
+              );
+            }
+          }
+          const canManageCardCredentials =
+            Boolean(dictation || synthesis) && item.external_data && item.can_manage_credentials;
           return (
             <div
               key={pid}
@@ -146,7 +171,7 @@ export function VoiceProviderStatusGrid({
                   {reason}
                 </p>
               ))}
-              {item.external_data && item.can_manage_credentials && (
+              {canManageCardCredentials && (
                 <VoiceCredentialCard
                   provider={item}
                   ready={ready}

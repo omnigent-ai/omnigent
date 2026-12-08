@@ -19,6 +19,7 @@ import {
   resolveEffectiveTts,
   saveVoiceProviderCredential,
   saveVoiceSettings,
+  selectLiveConversationProvider,
   sttProfileSettings,
   ttsProfileSettings,
   useLiveVoiceCapabilities,
@@ -31,6 +32,7 @@ import { VOICE_CLOUD_OPT_IN_ENTRY } from "@/pages/settings/search/catalog/voice"
 import { SettingsEntryLabel, SettingsItem } from "@/pages/settings/search/SettingsItem";
 import { settingsControlProps } from "@/pages/settings/search/settingsControl";
 import { cn } from "@/lib/utils";
+import { VoiceConversationSection } from "./voice/VoiceConversationSection";
 import { VoiceDictationSection } from "./voice/VoiceDictationSection";
 import { VoiceProviderStatusGrid } from "./voice/VoiceProviderStatusGrid";
 import { VoiceReadAloudSection } from "./voice/VoiceReadAloudSection";
@@ -38,9 +40,10 @@ import { VoiceReadAloudSection } from "./voice/VoiceReadAloudSection";
 /**
  * Voice Settings section (``/settings/voice``).
  *
- * Configures provider-neutral Dictation (STT) and Read Aloud (TTS) preferences
- * while keeping API keys strictly server-side. Cloud providers require explicit
- * opt-in and show clear server readiness and data-destination notices.
+ * Configures provider-neutral Dictation (STT), Read Aloud (TTS), and Voice
+ * Conversation preferences while keeping API keys strictly server-side. Cloud
+ * providers require explicit opt-in and show clear server readiness and
+ * data-destination notices.
  */
 export function SettingsVoiceSection() {
   const scope = useVoiceScope();
@@ -62,6 +65,7 @@ function VoiceSettings({ scope }: { scope: string }) {
 
   const sttProviders = useMemo(() => caps?.transcription_providers ?? [], [caps]);
   const ttsProviders = useMemo(() => caps?.synthesis_providers ?? [], [caps]);
+  const conversationProviders = useMemo(() => caps?.conversation_providers ?? [], [caps]);
   const profiles = useMemo(() => caps?.profiles ?? [], [caps]);
 
   const selectedSttDescriptor = useMemo(
@@ -72,13 +76,18 @@ function VoiceSettings({ scope }: { scope: string }) {
     () => findProvider(ttsProviders, tts.provider),
     [ttsProviders, tts.provider],
   );
+  const { provider: liveProviderId, descriptor: liveDescriptor } = useMemo(
+    () => selectLiveConversationProvider(caps, prefs.conversation_profile),
+    [caps, prefs.conversation_profile],
+  );
 
   const providerLabel = useCallback(
     (providerId: string) =>
       findProvider(sttProviders, providerId)?.label ||
       findProvider(ttsProviders, providerId)?.label ||
+      findProvider(conversationProviders, providerId)?.label ||
       providerId,
-    [sttProviders, ttsProviders],
+    [conversationProviders, sttProviders, ttsProviders],
   );
 
   const persistPrefs = useCallback(
@@ -151,14 +160,18 @@ function VoiceSettings({ scope }: { scope: string }) {
     [providerLabel, scope],
   );
 
+  const liveProfiles = profiles.filter((profile) => Boolean(profile.conversation));
   const cloudPolicyAllows = caps?.allow_cloud === true;
   const customCloudAllowed = caps?.custom_cloud_allowed === true;
   const sttUsesCloud = isCloudVoiceProvider(stt.provider, selectedSttDescriptor);
   const ttsUsesCloud = isCloudVoiceProvider(tts.provider, selectedTtsDescriptor);
+  const conversationUsesCloud =
+    prefs.conversation_mode === "live" && isCloudVoiceProvider(liveProviderId, liveDescriptor);
   const sttCustomAllowed = !sttUsesCloud || customCloudAllowed;
   const ttsCustomAllowed = !ttsUsesCloud || customCloudAllowed;
   const canCustomizeStt = prefs.stt_profile === "custom" && sttCustomAllowed;
   const canCustomizeTts = prefs.tts_profile === "custom" && ttsCustomAllowed;
+  const canCustomizeLive = prefs.conversation_profile === "custom" && customCloudAllowed;
   const settingsUnavailable = configStatus === "unsupported" || configStatus === "error";
 
   const selectedProfile = profiles.find(
@@ -172,6 +185,7 @@ function VoiceSettings({ scope }: { scope: string }) {
   const applyProfile = useCallback(
     (profile: VoiceProfileCapability) => {
       void persistPrefs({
+        ...(profile.conversation && { conversation_profile: profile.id }),
         ...(profile.transcription && sttProfileSettings(profile.id, profile.transcription)),
         ...(profile.synthesis && ttsProfileSettings(profile.id, profile.synthesis)),
       });
@@ -185,9 +199,9 @@ function VoiceSettings({ scope }: { scope: string }) {
         <div>
           <h1 className="text-xl font-semibold tracking-tight text-foreground">Voice</h1>
           <p className="mt-1 text-sm text-muted-foreground">
-            Configure speech-to-text dictation and read-aloud synthesis. Credentials remain on the
-            server. OpenAI and ElevenLabs require opt-in. Browser dictation may send audio to the
-            browser’s speech service.
+            Configure speech-to-text dictation, read-aloud synthesis, and voice conversations.
+            Credentials remain on the server. OpenAI and ElevenLabs require opt-in. Browser
+            dictation may send audio to the browser’s speech service.
           </p>
         </div>
         <Button
@@ -242,6 +256,7 @@ function VoiceSettings({ scope }: { scope: string }) {
       <VoiceProviderStatusGrid
         sttProviders={sttProviders}
         ttsProviders={ttsProviders}
+        conversationProviders={conversationProviders}
         profiles={profiles}
         selectedProfile={selectedProfile}
         voiceEnabled={caps?.enabled === true}
@@ -285,15 +300,18 @@ function VoiceSettings({ scope }: { scope: string }) {
                 This server is running in local-only voice mode (cloud speech disabled by policy).
               </p>
             )}
-            {(sttUsesCloud || ttsUsesCloud) && !prefs.cloud_opt_in && cloudPolicyAllows && (
-              <p
-                className="mt-2 flex items-center gap-1.5 text-xs text-amber-700 dark:text-amber-300"
-                data-testid="voice-cloud-opt-in-warning"
-              >
-                <ShieldAlertIcon className="size-3.5 shrink-0" />
-                Cloud opt-in is currently off. Turn it on above before using cloud voice providers.
-              </p>
-            )}
+            {(sttUsesCloud || ttsUsesCloud || conversationUsesCloud) &&
+              !prefs.cloud_opt_in &&
+              cloudPolicyAllows && (
+                <p
+                  className="mt-2 flex items-center gap-1.5 text-xs text-amber-700 dark:text-amber-300"
+                  data-testid="voice-cloud-opt-in-warning"
+                >
+                  <ShieldAlertIcon className="size-3.5 shrink-0" />
+                  Cloud opt-in is currently off. Turn it on above before using cloud voice
+                  providers.
+                </p>
+              )}
           </SettingsItem>
         </SettingsGroup>
       </div>
@@ -330,7 +348,17 @@ function VoiceSettings({ scope }: { scope: string }) {
         />
       </div>
 
-      {/* Slot for Part 2 VoiceConversationSection */}
+      <div className="mt-6">
+        <VoiceConversationSection
+          prefs={prefs}
+          liveDescriptor={liveDescriptor}
+          liveProfiles={liveProfiles}
+          customCloudAllowed={customCloudAllowed}
+          canCustomizeLive={canCustomizeLive}
+          disabled={settingsUnavailable}
+          onPersistPrefs={persistPrefs}
+        />
+      </div>
     </div>
   );
 }

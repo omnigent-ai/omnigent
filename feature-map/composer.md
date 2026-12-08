@@ -380,6 +380,8 @@ apply only to that side chat. See the [side-chat settings recipe](sessions.md).
   engine cannot, so there the button uses the connected server's dictation.
   Without it, the button starts macOS Dictation in the message box on a Mac,
   which then uses its own Dictation controls, and is absent elsewhere.
+- `voice-conversation`: for the in-session waveform button and its turn-based
+  and live controls, see [Use voice in a chat](../README.md#use-voice-in-a-chat).
 - `send-shortcut`: Enter or Mod+Enter, chosen in settings; only one gesture sends.
   Shift+Enter and Alt/Option+Enter insert a newline in both composers. The
   Inbox reply box follows the same shortcut.

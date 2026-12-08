@@ -35,8 +35,8 @@ import { createPortal } from "react-dom";
 import { create } from "zustand";
 import { isKeyOwningOverlayOpen } from "@/lib/hotkeys";
 import { isImeCompositionKeyEvent } from "@/lib/ime";
-import { BotIcon, FileTextIcon, Loader2Icon, XIcon } from "lucide-react";
-import { Tooltip, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
+import { AudioLinesIcon, BotIcon, FileTextIcon, Loader2Icon, XIcon } from "lucide-react";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import {
   composerSendShortcutKeys,
   ESC_KEY,
@@ -305,6 +305,8 @@ import { FileMentionMenu } from "@/components/FileMentionMenu";
 import { FileDropOverlay } from "@/components/FileDropOverlay";
 import { FilePathAwareMessageResponse } from "@/components/blocks/ChatMarkdown";
 import { ComposerMicButton } from "@/components/ComposerMicButton";
+import { VoiceConversationPanel } from "@/components/VoiceConversationPanel";
+import { useLiveVoiceCapabilities, useVoiceScope } from "@/lib/voicePreferences";
 import { ComposerAttachments } from "@/components/ComposerAttachments";
 import { ComposerLocalReviewChips } from "@/components/composer/ComposerLocalReviewChips";
 import { isSubagentRoutingSession } from "@/components/CostRoutingControl";
@@ -1015,6 +1017,7 @@ export function ChatPage() {
       replyDraft?: StoredReplyDraft,
       options?: ComposerSendOptions,
     ) => {
+      const stableId = options?.stableId;
       if (!agentId) return;
       // No server session yet (still creating) — nothing to POST to.
       if (isTempConvId(effectiveConvId)) return;
@@ -1024,6 +1027,7 @@ export function ChatPage() {
       // into a session the user may switch to first; carry any attachments
       // so the replay sends the same payload.
       if (effectiveConvId && runnerOnline === false && routesToResumePicker) {
+        if (stableId) return;
         setPendingResumePrompt({
           sessionId: effectiveConvId,
           text,
@@ -1038,9 +1042,11 @@ export function ChatPage() {
         void reconnect();
         // Posting now could record a failed turn, so the message waits for the host.
         if (sendReconnectsArca) {
-          useChatStore
-            .getState()
-            .enqueueMessage(text, files, replyDraft, effectiveConvId, { waitingForHost: true });
+          useChatStore.getState().enqueueMessage(text, files, replyDraft, effectiveConvId, {
+            waitingForHost: true,
+            stableId,
+          });
+          return stableId;
         }
         return;
       }
@@ -1066,12 +1072,13 @@ export function ChatPage() {
           holdsInitialDraft(chat),
         )
       ) {
-        chat.enqueueMessage(text, files, replyDraft, effectiveConvId);
-        return;
+        chat.enqueueMessage(text, files, replyDraft, effectiveConvId, { stableId });
+        return stableId;
       }
       void useChatStore.getState().send(text, agentId, files, {
         pinnedConversationId: effectiveConvId,
         replyDraft,
+        stableId,
         onConversationCreated: (newId) => {
           // Eager URL update: the moment the server tells us this
           // conversation's id, promote `/` → `/c/:newId`. Replace (not
@@ -1080,6 +1087,7 @@ export function ChatPage() {
           navigate(`/c/${newId}`, { replace: true });
         },
       });
+      return stableId;
     },
     [
       agentId,
@@ -1433,7 +1441,7 @@ interface MainAgentSurfaceProps {
     files?: File[],
     replyDraft?: StoredReplyDraft,
     options?: ComposerSendOptions,
-  ) => void;
+  ) => string | void;
   /**
    * Invoke a skill via the `slash_command` event path. Gated off inside
    * `MainAgentSurface` for terminal-first (native) sessions, where `/skill`
@@ -1780,7 +1788,7 @@ const MainAgentSurface = memo(function MainAgentSurfaceImpl({
   const handleSend = useCallback(
     (...args: Parameters<MainAgentSurfaceProps["onSend"]>) => {
       setSendScrollNonce((n) => n + 1);
-      onSend(...args);
+      return onSend(...args);
     },
     [onSend],
   );
@@ -2184,7 +2192,7 @@ interface ComposerProps {
     files?: File[],
     replyDraft?: StoredReplyDraft,
     options?: ComposerSendOptions,
-  ) => void;
+  ) => string | void;
   /**
    * Send a recognised skill as a `slash_command` event (the REPL's wire
    * shape) instead of plaintext. When present and the typed command names
@@ -3102,6 +3110,26 @@ function ComposerImpl(
   const voiceSnapshotRef = useRef("");
   // While dictation listens, Esc cancels the take instead of interrupting the turn.
   const [dictating, setDictating] = useState(false);
+  // Session-scoped voice conversation dock (Turn-based cascaded / OpenAI Realtime).
+  const voiceCaps = useLiveVoiceCapabilities();
+  const voiceScope = useVoiceScope();
+  const voiceEnabled = voiceCaps?.enabled !== false;
+  const cancelComposerMicRef = useRef<(() => void) | null>(null);
+  const handleBeforeVoiceDockMicStart = useCallback(() => {
+    cancelComposerMicRef.current?.();
+  }, []);
+  const [voiceConversationOpen, setVoiceConversationOpen] = useState(false);
+  const [voiceDockMicActive, setVoiceDockMicActive] = useState(false);
+  useEffect(() => {
+    setVoiceConversationOpen(false);
+    setVoiceDockMicActive(false);
+  }, [conversationId, voiceScope]);
+  useEffect(() => {
+    if (isReadOnly || composerLockedByBtw || !voiceEnabled) {
+      setVoiceConversationOpen(false);
+      setVoiceDockMicActive(false);
+    }
+  }, [composerLockedByBtw, isReadOnly, voiceEnabled]);
   // On mobile, programmatic focus immediately summons the software keyboard.
   // Keep desktop's fast-type affordance, but let mobile users explicitly tap
   // the composer when switching back from Terminal or changing sessions.
@@ -5156,6 +5184,47 @@ function ComposerImpl(
           }
         </ComposerGitStatusSource>
       </div>
+      {voiceEnabled &&
+        voiceConversationOpen &&
+        composerSession?.id &&
+        !isReadOnly &&
+        !composerLockedByBtw && (
+          <div className={cn("mx-auto", COMPOSER_COLUMN_WIDTH)}>
+            <VoiceConversationPanel
+              key={`${composerSession.id}:${voiceScope}`}
+              sessionId={composerSession.id}
+              sessionLabel={composerSession.title || composerSession.id}
+              isAgentRunning={isWorking}
+              sendDisabled={
+                disabled ||
+                isReadOnly ||
+                sendDisabledReason !== null ||
+                hasPendingElicitation ||
+                composerLockedByBtw
+              }
+              onSendTurn={(text, targetId, stableId) => {
+                const state = useChatStore.getState();
+                if (
+                  state.conversationId !== targetId ||
+                  disabled ||
+                  isReadOnly ||
+                  composerLockedByBtw ||
+                  sendDisabledReason !== null ||
+                  hasPendingOwnElicitation(state.blocks, targetId)
+                )
+                  return;
+                return onSend(text, undefined, undefined, { stableId });
+              }}
+              onInterruptAgent={isWorking ? onStop : undefined}
+              onBeforeMicStart={handleBeforeVoiceDockMicStart}
+              onMicActiveChange={setVoiceDockMicActive}
+              onClose={() => {
+                setVoiceDockMicActive(false);
+                setVoiceConversationOpen(false);
+              }}
+            />
+          </div>
+        )}
       <ChatComposer
         appearance={isMobile ? "glass" : "default"}
         hasContent={
@@ -5493,6 +5562,8 @@ function ComposerImpl(
                 className="size-8 md:size-7"
                 enableHotkey
                 disabled={disabled || isReadOnly || hasPendingElicitation || composerLockedByBtw}
+                externalMicActive={voiceDockMicActive}
+                cancelRef={cancelComposerMicRef}
                 onVoiceStart={handleVoiceStart}
                 onVoiceDiscard={handleVoiceDiscard}
                 onListeningChange={handleListeningChange}
@@ -5500,6 +5571,32 @@ function ComposerImpl(
                 onTranscript={handleVoiceTranscript}
                 onInterim={handleVoiceInterim}
               />
+              {voiceEnabled && composerSession?.id && !isReadOnly && !composerLockedByBtw && (
+                <TooltipProvider>
+                  <Tooltip>
+                    <TooltipTrigger asChild>
+                      <Button
+                        type="button"
+                        size="icon"
+                        variant={voiceConversationOpen ? "secondary" : "ghost"}
+                        disabled={disabled || hasPendingElicitation}
+                        aria-pressed={voiceConversationOpen}
+                        aria-label="Voice conversation"
+                        data-testid="composer-voice-conversation-toggle"
+                        onClick={() => setVoiceConversationOpen((open) => !open)}
+                        className="size-8 mobile-touch-target md:size-7"
+                      >
+                        <AudioLinesIcon className="size-4" data-icon-size="16" />
+                      </Button>
+                    </TooltipTrigger>
+                    <TooltipContent>
+                      {voiceConversationOpen
+                        ? "Hide voice conversation"
+                        : "Voice conversation (Turn-based or OpenAI Realtime)"}
+                    </TooltipContent>
+                  </Tooltip>
+                </TooltipProvider>
+              )}
               <TooltipProvider>
                 <Tooltip>
                   <TooltipTrigger asChild>

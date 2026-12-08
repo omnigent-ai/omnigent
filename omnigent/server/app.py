@@ -2971,6 +2971,9 @@ def create_app(
             set_harness_process_manager(None)
             await harness_pm.shutdown()
             await get_terminal_registry().shutdown()
+            voice_live_manager = getattr(app.state, "voice_live_manager", None)
+            if voice_live_manager is not None:
+                await voice_live_manager.shutdown()
             # Shut down all AP-side MCP connections opened by the proxy
             # endpoint. Best-effort — individual close failures are logged
             # inside shutdown_all().
@@ -5072,11 +5075,21 @@ def create_app(
         prefix="/v1",
         tags=["dictation"],
     )
+    from omnigent.server.voice_live import build_app_voice_live_manager
+
+    voice_live_manager = build_app_voice_live_manager(
+        app=app,
+        server_config=resolved_server_config,
+        conversation_store=conversation_store,
+        permission_store=permission_store,
+    )
+    app.state.voice_live_manager = voice_live_manager
     app.include_router(
         create_voice_router(
             auth_provider=auth_provider,
             server_config=resolved_server_config,
             user_settings_store=user_settings_store,
+            live_manager=voice_live_manager,
         ),
         prefix="/v1",
         tags=["voice"],
