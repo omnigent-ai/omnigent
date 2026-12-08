@@ -181,6 +181,18 @@ function reloadPage() {
   return renderLanding();
 }
 
+/** Leave the viewer unknown until the returned function resolves identity. */
+function delayIdentity(): (user: string) => void {
+  let resolveViewer: (user: string) => void = () => {};
+  vi.mocked(getCurrentUserId).mockReturnValue(null);
+  vi.mocked(resolveIdentity).mockReturnValue(
+    new Promise((resolve) => {
+      resolveViewer = resolve;
+    }),
+  );
+  return resolveViewer;
+}
+
 beforeEach(() => {
   vi.mocked(useHosts).mockReturnValue({
     data: [{ host_id: "host_1", name: "box", owner: "me", status: "online" } as Host],
@@ -501,6 +513,27 @@ describe("embedded prompt link", () => {
     expect(await screen.findByTestId("new-chat-landing-input")).toHaveValue("");
   });
 
+  it.each([
+    ["another viewer", "bob", false, ""],
+    ["another viewer after a remount", "bob", true, ""],
+    ["the same viewer", "alice", false, "hello_world"],
+  ])(
+    "checks a prompt restored before identity resolves against %s",
+    async (_case, viewer, remount, expected) => {
+      renderLanding();
+      const resolveViewer = delayIdentity();
+      reloadPage();
+      expect(composer()).toHaveValue("hello_world");
+      if (remount) cleanup();
+      await act(async () => resolveViewer(viewer));
+      vi.mocked(getCurrentUserId).mockReturnValue(viewer);
+      if (remount) renderLanding();
+      expect(composer()).toHaveValue(expected);
+      reloadPage();
+      expect(composer()).toHaveValue(expected);
+    },
+  );
+
   it("forgets the kept prompt when a handoff replaces the draft", () => {
     renderLanding();
     cleanup();
@@ -585,13 +618,7 @@ describe("typed draft", () => {
     fireEvent.change(composer(), { target: { value: "Read @pla", selectionStart: 9 } });
     fireEvent.click(screen.getByTitle("Tag session Plan"));
     const typed = (composer() as HTMLTextAreaElement).value;
-    let resolveViewer: (user: string) => void = () => {};
-    vi.mocked(getCurrentUserId).mockReturnValue(null);
-    vi.mocked(resolveIdentity).mockReturnValue(
-      new Promise((resolve) => {
-        resolveViewer = resolve;
-      }),
-    );
+    const resolveViewer = delayIdentity();
     reloadPage();
     expect(composer()).toHaveValue("");
     await act(async () => resolveViewer(viewer));
@@ -600,6 +627,20 @@ describe("typed draft", () => {
     vi.mocked(getCurrentUserId).mockReturnValue("alice");
     reloadPage();
     expect(composer()).toHaveValue(typed);
+  });
+
+  it("forgets a stored draft sent before identity resolves", async () => {
+    allowSessionStart({ ok: true, body: { id: "conv_new" } });
+    renderLanding();
+    fireEvent.change(composer(), { target: { value: "Request A" } });
+    const resolveViewer = delayIdentity();
+    reloadPage();
+    fireEvent.change(composer(), { target: { value: "Request B" } });
+    await submitWhenReady();
+    await act(async () => resolveViewer("alice"));
+    vi.mocked(getCurrentUserId).mockReturnValue("alice");
+    reloadPage();
+    expect(composer()).toHaveValue("");
   });
 
   it("keeps a newer composer's text across a reload when an earlier create fails", async () => {
