@@ -1,6 +1,6 @@
 /**
  * Client-side voice preferences store, host-scoped server sync, and React hooks
- * for Dictation (STT) and Read Aloud (TTS).
+ * for Dictation (STT), Read Aloud (TTS), and Voice Conversation.
  *
  * Non-secret settings only: API keys remain strictly on the server and are never
  * stored in localStorage or serialized to clients. Default posture preserves local
@@ -28,20 +28,28 @@ import {
 export { omitMarkdownBlocks, sanitizeTextForSpeech, type SanitizedSpeech } from "./speechSanitizer";
 export {
   DEFAULT_VOICE_PREFERENCES,
+  MAX_CONVERSATION_INSTRUCTIONS_CHARS,
   buildDictationStartOptions,
   effectiveSpeechSpeed,
   findProvider,
   isCloudVoiceProvider,
   isValidVoiceProviderId,
+  normalizeConversationInstructions,
   normalizeVoicePreferences,
   parseServerPreferences,
+  resolveEffectiveConversation,
   resolveEffectiveStt,
   resolveEffectiveTts,
+  selectLiveConversationProvider,
   sttProfileSettings,
   ttsProfileSettings,
   unavailableReasonText,
+  type EffectiveConversationSelection,
   type EffectiveSttSelection,
   type EffectiveTtsSelection,
+  type LiveConversationProviderMatch,
+  type VoiceConversationMode,
+  type VoiceConversationTurnMode,
   type VoicePreferences,
 } from "./voicePolicy";
 

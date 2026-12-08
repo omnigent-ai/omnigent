@@ -775,6 +775,40 @@ def test_explicit_fake_requires_the_configured_fake_engine(
         assert ws.receive_json()["type"] == "error"
 
 
+def test_voice_settings_round_trip_conversation_instructions(
+    voice_store: UserSettingsStore,
+) -> None:
+    app = FastAPI()
+    app.include_router(
+        create_voice_router(
+            auth_provider=_FixedUserAuthProvider("alice"),
+            user_settings_store=voice_store,
+        ),
+        prefix="/v1",
+    )
+    with TestClient(app) as tc:
+        saved = tc.put(
+            "/v1/settings/voice",
+            json={"conversation_instructions": "  Be concise.\x00 Use British English.  "},
+        )
+        assert saved.status_code == 200
+        assert saved.json()["conversation_instructions"] == "Be concise. Use British English."
+
+        fetched = tc.get("/v1/settings/voice")
+        assert fetched.status_code == 200
+        assert fetched.json()["conversation_instructions"] == "Be concise. Use British English."
+
+        too_long = tc.put(
+            "/v1/settings/voice",
+            json={"conversation_instructions": "a" * 501},
+        )
+        assert too_long.status_code == 422
+
+        cleared = tc.put("/v1/settings/voice", json={"conversation_instructions": "   "})
+        assert cleared.status_code == 200
+        assert cleared.json()["conversation_instructions"] is None
+
+
 async def test_tts_adapter_resilience_future_ids_pinning_and_tolerant_reader(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1195,3 +1229,72 @@ def test_dictation_ws_rejects_oversized_binary_frame(
         assert "maximum allowed size" in frame["message"]
         assert ws.receive()["type"] == "websocket.close"
     assert engine.last_stream is not None and engine.last_stream.closed
+
+
+def test_voice_settings_validates_conversation_profile_modes_and_model_id(
+    voice_store: UserSettingsStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Section 3.6: Validate conversation_profile, literal modes, model ID, profile strip."""
+    monkeypatch.setenv("OMNIGENT_LOCAL_SINGLE_USER", "1")
+    monkeypatch.setenv(OPENAI_API_KEY_ENV, "sk-live-test-key-12345678")
+    config = {
+        "voice": {
+            "allow_cloud": True,
+            "profiles": {
+                "team": {"conversation": {"provider": "openai-live", "voice": "ash"}},
+                "stt-only": {"transcription": {"provider": "sherpa"}},
+            },
+        }
+    }
+    app = FastAPI()
+    app.include_router(
+        create_voice_router(
+            auth_provider=_FixedUserAuthProvider("alice"),
+            user_settings_store=voice_store,
+            server_config=config,
+        ),
+        prefix="/v1",
+    )
+    with TestClient(app) as tc:
+        # Invalid Literal values for conversation_mode / conversation_turn_mode return 422.
+        assert (
+            tc.put("/v1/settings/voice", json={"conversation_mode": "invalid"}).status_code == 422
+        )
+        assert (
+            tc.put("/v1/settings/voice", json={"conversation_turn_mode": "invalid"}).status_code
+            == 422
+        )
+        # Unknown or non-conversation profile returns 400.
+        assert (
+            tc.put("/v1/settings/voice", json={"conversation_profile": "unknown"}).status_code
+            == 400
+        )
+        assert (
+            tc.put("/v1/settings/voice", json={"conversation_profile": "stt-only"}).status_code
+            == 400
+        )
+        # Valid conversation profile and custom profile succeed.
+        ok = tc.put(
+            "/v1/settings/voice",
+            json={
+                "conversation_mode": "live",
+                "conversation_turn_mode": "silence",
+                "conversation_profile": "team",
+                "conversation_model": "../escape",
+                "cloud_opt_in": True,
+            },
+        )
+        assert ok.status_code == 200
+        data = ok.json()
+        assert data["conversation_profile"] == "team"
+        assert data["conversation_mode"] == "live"
+        assert data["conversation_turn_mode"] == "silence"
+        assert data["conversation_model"] is None  # rejected traversal id
+
+        # Profile with surrounding whitespace is stripped cleanly on POST /v1/voice/sessions.
+        sess = tc.post(
+            "/v1/voice/sessions",
+            json={"target_session_id": "chat_1", "profile": "  team  "},
+        )
+        assert sess.status_code == 201
+        assert sess.json()["voice"] == "ash"

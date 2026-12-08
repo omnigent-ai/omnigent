@@ -392,7 +392,7 @@ describe("SettingsVoiceSection", () => {
     });
   });
 
-  it("distinguishes unsupported 404 servers from local-only policy", async () => {
+  it("distinguishes unsupported 404 servers from local-only policy and disables Live mode", async () => {
     mocks.hostFetch.mockResolvedValue({ ok: false, status: 404 });
 
     render(
@@ -406,6 +406,7 @@ describe("SettingsVoiceSection", () => {
     );
     expect(screen.queryByTestId("voice-local-only-policy-notice")).toBeNull();
     expect(screen.queryByTestId("voice-config-error")).toBeNull();
+    expect(screen.getByTestId("voice-conversation-mode-select")).toBeDisabled();
   });
 
   it("shows a retryable error banner on transient 5xx load failures and recovers on Retry", async () => {
@@ -543,5 +544,199 @@ describe("SettingsVoiceSection", () => {
 
     finishSave(Response.json({ ...settings, cloud_opt_in: true }));
     toastErrorSpy.mockRestore();
+  });
+
+  it("saves optional live voice style instructions on blur, resets whitespace, and saves on Cmd/Ctrl+Enter", async () => {
+    const savedPatches: Record<string, unknown>[] = [];
+    const capsWithLive = {
+      ...mocks.serverInfo.voice,
+      custom_cloud_allowed: true,
+      conversation_providers: [
+        {
+          id: "openai-live",
+          label: "OpenAI Realtime (WebRTC + Sideband)",
+          roles: ["conversation"],
+          available: true,
+          unavailable_reason: null,
+          external_data: true,
+          data_destination: "OpenAI Realtime WebRTC + server sideband",
+          streaming: true,
+          models: ["gpt-realtime"],
+          default_model: "gpt-realtime",
+          voices: [{ id: "coral", label: "Coral" }],
+          default_voice: "coral",
+          supports_language: false,
+          supports_keyterms: false,
+          supports_speed: false,
+        },
+      ],
+    };
+
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/capabilities") {
+        return { ok: true, json: async () => capsWithLive };
+      }
+      if (path === "/v1/settings/voice" && init?.method === "PUT") {
+        const patch = JSON.parse(String(init.body)) as Record<string, unknown>;
+        savedPatches.push(patch);
+        return { ok: true, json: async () => ({ ...DEFAULT_VOICE_PREFERENCES, ...patch }) };
+      }
+      if (path === "/v1/settings/voice") {
+        return { ok: true, json: async () => DEFAULT_VOICE_PREFERENCES };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/settings/voice"]}>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+
+    const input = await screen.findByTestId("voice-conversation-instructions-input");
+    // Whitespace-only text resets to empty string on blur without saving a no-op null patch.
+    fireEvent.change(input, { target: { value: "   \u0007  " } });
+    fireEvent.blur(input);
+    expect(input).toHaveValue("");
+    expect(savedPatches).toEqual([]);
+
+    // Cmd/Ctrl+Enter saves immediately.
+    fireEvent.change(input, { target: { value: "  Keep updates to one sentence.  " } });
+    fireEvent.keyDown(input, { key: "Enter", metaKey: true });
+
+    await waitFor(() => {
+      expect(savedPatches).toContainEqual({
+        conversation_instructions: "Keep updates to one sentence.",
+      });
+    });
+    expect(input).toHaveValue("Keep updates to one sentence.");
+  });
+
+  it("shows unavailable live provider in status grid, disables Live option, and warns on live cloud opt-in", async () => {
+    const capsWithUnavailableLive = {
+      ...mocks.serverInfo.voice,
+      custom_cloud_allowed: true,
+      conversation_providers: [
+        {
+          id: "openai-live",
+          label: "OpenAI Realtime (WebRTC + Sideband)",
+          roles: ["conversation"],
+          available: false,
+          unavailable_reason: "api_key_missing",
+          external_data: true,
+          data_destination: "OpenAI Realtime WebRTC + server sideband",
+          streaming: true,
+          models: ["gpt-realtime"],
+          default_model: "gpt-realtime",
+          voices: [{ id: "coral", label: "Coral" }],
+          default_voice: "coral",
+          supports_language: false,
+          supports_keyterms: false,
+          supports_speed: false,
+        },
+      ],
+    };
+
+    mocks.hostFetch.mockImplementation(async (path: string) => {
+      if (path === "/v1/voice/capabilities") {
+        return { ok: true, json: async () => capsWithUnavailableLive };
+      }
+      if (path === "/v1/settings/voice") {
+        return {
+          ok: true,
+          json: async () => ({
+            ...DEFAULT_VOICE_PREFERENCES,
+            conversation_mode: "live",
+            cloud_opt_in: false,
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/settings/voice"]}>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+
+    const liveCard = await screen.findByTestId("voice-provider-status-openai-live");
+    expect(liveCard).toHaveTextContent("Unavailable");
+    expect(liveCard).toHaveTextContent("Set OPENAI_API_KEY on the server");
+
+    // Cloud opt-in warning banner appears when conversation_mode === "live" even if STT/TTS are local.
+    expect(screen.getByTestId("voice-cloud-opt-in-warning")).toBeInTheDocument();
+
+    // Opening conversation mode select shows Live option disabled.
+    const modeSelect = screen.getByTestId("voice-conversation-mode-select");
+    fireEvent.keyDown(modeSelect, { key: "Enter" });
+    const liveOption = await screen.findByRole("option", {
+      name: /Live \(OpenAI Realtime WebRTC\)/i,
+    });
+    expect(liveOption).toHaveAttribute("aria-disabled", "true");
+  });
+
+  it("displays and saves a custom live model ID when provider allows custom models", async () => {
+    const savedPatches: Record<string, unknown>[] = [];
+    const capsWithCustomLive = {
+      ...mocks.serverInfo.voice,
+      custom_cloud_allowed: true,
+      conversation_providers: [
+        {
+          id: "openai-live",
+          label: "OpenAI Realtime (WebRTC + Sideband)",
+          roles: ["conversation"],
+          available: true,
+          unavailable_reason: null,
+          external_data: true,
+          data_destination: "OpenAI Realtime WebRTC + server sideband",
+          streaming: true,
+          models: ["gpt-realtime"],
+          default_model: "gpt-realtime",
+          allows_custom_models: true,
+          voices: [{ id: "coral", label: "Coral" }],
+          default_voice: "coral",
+          allows_custom_voices: true,
+          supports_language: false,
+          supports_keyterms: false,
+          supports_speed: false,
+        },
+      ],
+    };
+
+    mocks.hostFetch.mockImplementation(async (path: string, init?: RequestInit) => {
+      if (path === "/v1/voice/capabilities") {
+        return { ok: true, json: async () => capsWithCustomLive };
+      }
+      if (path === "/v1/settings/voice" && init?.method === "PUT") {
+        const patch = JSON.parse(String(init.body)) as Record<string, unknown>;
+        savedPatches.push(patch);
+        return { ok: true, json: async () => ({ ...DEFAULT_VOICE_PREFERENCES, ...patch }) };
+      }
+      if (path === "/v1/settings/voice") {
+        return {
+          ok: true,
+          json: async () => ({
+            ...DEFAULT_VOICE_PREFERENCES,
+            conversation_model: "gpt-realtime-2099",
+          }),
+        };
+      }
+      return { ok: false, status: 404 };
+    });
+
+    render(
+      <MemoryRouter initialEntries={["/settings/voice"]}>
+        <SettingsVoiceSection />
+      </MemoryRouter>,
+    );
+
+    const customInput = await screen.findByTestId("voice-conversation-model-custom-input");
+    fireEvent.change(customInput, { target: { value: "gpt-realtime-next" } });
+    fireEvent.blur(customInput);
+
+    await waitFor(() => {
+      expect(savedPatches).toContainEqual({ conversation_model: "gpt-realtime-next" });
+    });
   });
 });

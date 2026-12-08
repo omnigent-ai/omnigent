@@ -1,6 +1,7 @@
 # Provider-neutral voice interfaces
 
-Status: Slices 1 and 2 implement dictation and read-aloud. The conversation modes remain proposals.
+Slices 1–4 implement dictation, read-aloud, turn-based conversation and OpenAI
+Realtime conversation. Slice 5 remains proposed.
 Date: 2026-12-08
 
 ## Problem and intent
@@ -59,19 +60,19 @@ continue to use the session API and its access checks.
 | Dictate | Tap mic, see partials, edit final text, send explicitly | Ordinary composer send; no automatic agent dispatch |
 | Read aloud | Play/stop a completed assistant reply | No new model turn or agent action |
 | Turn-based conversation | Speak, confirm/send at turn boundary, listen, speak again | Existing agent session; voice loop waits or reports progress |
-| Live conversation | Talk naturally, interrupt speech, discuss while work continues | Voice frontend delegates to authorized session or supervisor; backend work remains independent |
+| Live conversation | Talk naturally, interrupt speech, discuss while work continues | Omnigent handles delegation on the server for the selected session |
 
 Dictation is not live conversation. A finalized transcript segment is not
 necessarily a complete user intent. In hands-free modes, use an explicit
-turn policy (push-to-talk/manual commit initially; optional silence or
-semantic endpointing). Allow correction and longer thinking pauses. Provide
+turn policy that allows corrections and longer thinking pauses. Provide
 visible microphone state, captions, a stop/mute control, selected provider,
 privacy notice and target session/account. Distinguish stop listening, stop
 playback, end conversation and interrupt agent; none silently implies another.
+For the available controls, see [Use voice in a chat](../README.md#use-voice-in-a-chat).
 
-First implement scoped conversation from the composer/session header. A
-global voice entry point can later select an authorized supervisor or session;
-changing target must be visible and require explicit selection. Read-aloud
+The conversation dock uses the session open in the composer. A future
+global voice entry point could select an authorized supervisor or session.
+Changing target must be visible and require explicit selection. Read-aloud
 should omit or summarize code blocks, secrets, tables and URLs for the ear,
 while leaving the original response unchanged for review. Never turn a
 summary into an approval receipt.
@@ -105,12 +106,11 @@ dispatch, policy checks and durable agent state. Providers own their
 transport, audio encoding, recognition/synthesis and vendor-specific event
 semantics. Do not route private agent credentials through a voice vendor.
 
-Prefer existing authenticated same-origin routes and existing host URL
-resolution. For a cascaded conversation, use the existing STT connection
-and session events plus a speech output stream. For GPT-Live use
-browser WebRTC with server-created session configuration and server-side
-sideband for private delegation. Provider-specific handshakes and event
-parsers stay in their adapter, not in the UI or agent runtime.
+Turn-based conversation reuses dictation, the session event stream and
+read-aloud. The main Omnigent server handles live negotiation and delegation
+in process. Both conversation modes run without a separate voice server.
+Use authenticated same-origin routes and existing host resolution. Keep
+provider-specific handshakes and event parsing in the adapter.
 For another provider, negotiate its documented transport without assuming
 WebRTC, sideband, server tools or interrupt semantics exist.
 
@@ -125,7 +125,7 @@ Reuse existing types and narrow the implementation after transport spikes.
 | TranscriptionProvider | open stream, feed typed PCM frames, receive ordered partial/final events, commit/flush, close; carry segment identity, optional timestamps and confidence |
 | SynthesisProvider | speak sanitized text with voice/options, stream typed audio chunks, cancel/close; optionally expose playback markers |
 | ConversationProvider | open/configure, exchange media/handshake, observe normalized events, return delegation results, send progress where supported, interrupt playback and close |
-| SessionDelegate | resolve allowed target, read bounded status/context, submit a normal user turn, subscribe to results, return durable receipt and cancellation status |
+| SessionDelegate | resolve allowed target, read bounded status/context, submit a normal user turn, subscribe to results, return receipt and cancellation status |
 
 Adapters register stable IDs with a factory, validated per-provider config
 schema and cheap readiness probe. Runtime selection uses provider ID plus
@@ -137,12 +137,18 @@ docs and shared conformance tests, not edits to the agent dispatch layer or
 generic controls. Prefer explicit registration of trusted built-ins over
 loading arbitrary code or accepting arbitrary provider URLs from clients.
 
+In Slices 1–4, STT and TTS use provider resolvers while Live conversation in
+`omnigent/server/voice_live.py`, `omnigent/server/voice_live_openai.py`,
+`omnigent/server/voice_live_delegate.py`, and `omnigent/server/routes/voice.py`
+targets `openai-live` directly; extracting a multi-provider `ConversationProvider`
+registry is deferred to Slice 5 when a second realtime provider is added.
+
 ### Provider coverage
 
 | Provider | Dictation | Read aloud | Conversation |
 | --- | --- | --- | --- |
 | Browser / existing local sherpa / remote | Existing paths | Browser synthesis where available | Cascaded, optional |
-| OpenAI | Realtime transcription, configurable model (initial candidate `gpt-live-transcribe`) | Realtime WebSocket (`/v1/realtime`, e.g. `gpt-realtime-2.1-mini`) | GPT-Live client delegation (full duplex, Part 2 follow-up); Realtime turn-based later if useful |
+| OpenAI | Realtime transcription, configurable model (initial candidate `gpt-live-transcribe`) | Realtime WebSocket (`/v1/realtime`, e.g. `gpt-realtime-2.1-mini`) | OpenAI Realtime WebRTC with server-side function calls (full duplex) |
 | ElevenLabs | Scribe realtime, configurable model (initial candidate `scribe_v3_live`; v2 available) | Streaming TTS | Cascaded first; native ElevenAgents only after private delegation and lifecycle spike |
 | Deepgram / other STT | Future adapter | Not implied | Via cascade if supported |
 | Cartesia / Kokoro / other TTS | Not implied | Future adapter | Via cascade if supported |
@@ -152,17 +158,18 @@ Model names are initial candidates from current docs, not permanent defaults
 or promises of account access. OpenAI and ElevenLabs are first-class targets
 for the initial two-provider STT conformance test; local stays the default.
 A provider must pass acceptance tests before being advertised as supported.
-Native ElevenAgents is not assumed to have GPT-Live-style client delegation;
+Native ElevenAgents is not assumed to have Realtime-style server-side function calls;
 if it requires publicly accessible privileged callbacks, do not enable that
 path by default. Its STT/TTS cascade can work without exposing any inbound
 private service. No automatic substitution of paid or external providers.
 
 ### Configuration and capability discovery
 
-In server YAML, a named profile can supply a transcription role, a synthesis
-role, or both. For example, the following profile offers OpenAI dictation and
-ElevenLabs playback. Set `voice.default_profile` to a profile ID to change
-the initial selection. The example keeps the built-in `local` default.
+In server YAML, a named profile can supply any combination of transcription,
+synthesis and conversation roles. This profile offers OpenAI dictation,
+ElevenLabs playback and OpenAI Realtime conversation. Set `voice.default_profile`
+to a profile ID to change the initial selection. The example keeps the built-in
+`local` default.
 
 ```yaml
 voice:
@@ -171,7 +178,28 @@ voice:
     cloud:
       transcription: { provider: openai }
       synthesis: { provider: elevenlabs }
+      conversation: { provider: openai-live }
 ```
+
+For a named live profile, set `model` and `voice` under `conversation` to
+restrict that selection; omitted values use the OpenAI provider defaults.
+Named live profiles are strictly immutable (including in single-user mode):
+requesting a different `model`, `voice`, or custom `instructions` against a
+named live profile returns HTTP 403. On a custom live profile, operators may
+save optional `conversation_instructions` (up to 500 characters) in
+**Settings → Voice** (`PUT /v1/settings/voice`) and forward them in
+`POST /v1/voice/sessions`. The server strips control characters and delimiter
+tags and appends the addendum inside `<operator_style_preferences>` delimiters
+after immutable tool and approval rules.
+
+Set the available live models in `voice.providers.openai.live_models` and
+the default in `voice.providers.openai.default_live_model`
+(`OMNIGENT_VOICE_OPENAI_LIVE_MODEL` overrides the default). OpenAI Realtime
+input transcription uses a `server_vad`-compatible model configured via
+`voice.providers.openai.live_transcription_model` or
+`OMNIGENT_VOICE_OPENAI_LIVE_TRANSCRIPTION_MODEL` (defaulting to
+`gpt-4o-mini-transcribe`), decoupled from manual-commit-only dictation STT
+models such as `gpt-live-transcribe`.
 
 Supply an OpenAI Platform API key or an ElevenLabs API key with access to the
 selected model. For credits linked to ChatGPT Pro, use a key from the linked
@@ -210,20 +238,39 @@ voices, custom-selection flags, and unavailability reasons. A ready cloud
 provider has a credential. The provider checks model access when used. Use
 `GET /v1/settings/voice` to read the caller's non-secret preferences and `PUT`
 on the same path to update them. `POST /v1/voice/tts` streams audio for an
-authenticated caller. For request schemas, including the write-only credential
-routes, see the [OpenAPI specification](../openapi.json).
+authenticated caller. For the live session, receipt, settings, and write-only
+credential HTTP operations, see the [OpenAPI specification](../openapi.json).
 
 ### Transport and normalized events
 
-Propose an authenticated voice-session creation operation plus status/close
-and negotiation/control endpoints for live mode. Exact URLs and schemas
-belong to implementation PRs; use existing router and auth conventions.
-Provider keys stay server-side; negotiate SDP or short-lived scoped media
-credentials where supported. The browser may send audio directly to the
-selected vendor over negotiated media, as disclosed in the UI. Backend
-delegation/control uses an outbound trusted server connection where
-supported; no public callback to the agent runtime. If a provider requires
-server-proxied audio, keep the same privacy and resource boundaries.
+For OpenAI Realtime, the browser submits a WebRTC offer to Omnigent. The
+server checks the caller's saved cloud opt-in, sends the offer to OpenAI
+with its API key and returns the answer to the browser. Audio flows directly
+between the browser and OpenAI. A separate outbound WebSocket (the sideband)
+lets Omnigent receive captions and handle tool calls for the same call.
+The dock receives snapshots and updates over
+`WS /v1/voice/sessions/{voice_session_id}/events`.
+
+Live Voice routes are a human-UI surface and reject agent-originated calls
+(HTTP 403 / WebSocket 1008) in addition to enforcing target-session scope.
+Implemented live resource bounds:
+
+- Concurrent live sessions: default `4` per server process
+  (`OMNIGENT_VOICE_MAX_LIVE_SESSIONS`) and `2` per user
+  (`OMNIGENT_VOICE_MAX_LIVE_SESSIONS_PER_USER`); creation returns HTTP 429 when
+  either cap is reached.
+- Session lifetime: `90` seconds before WebRTC negotiation completes
+  (`created`), extended to a `30`-minute (`1800` s) wall-clock TTL once
+  `active`. Active sessions and vendor calls are torn down on server shutdown,
+  negotiation abort/failure, re-negotiation, and UI event-stream disconnect.
+- Per-session payload and fan-out bounds: `100` delegation receipts, `4`
+  concurrent sideband tool executions, `256 KiB` maximum SDP offer, `4,000`
+  characters per delegated instruction, `8,000` characters per partial or final
+  transcript item, `5` s sideband send timeout.
+
+Future providers that proxy audio through the server must preserve the same
+privacy and resource boundaries.
+
 For STT use the current 16 kHz client format where possible; adapter
 resamples to the vendor's declared format when necessary. Preserve order,
 timestamps and final flush semantics. Use bounded buffering, backpressure,
@@ -234,7 +281,7 @@ source, timestamp, partial/final transcript, speech start/end, connection
 state, delegation request/status/result, playback start/end/interruption,
 usage and errors. Preserve vendor correlation IDs internally, never expose
 raw vendor payloads in generic UI or logs. Provider-specific optional events
-stay in adapter metadata. GPT-Live transcript fragments and delegation events
+stay in adapter metadata. Realtime transcript fragments and function-call events
 are distinct: assemble bounded context by timestamps and IDs, rather than
 treating each delta as a command. ElevenLabs partial transcripts are
 replacement previews; committed segments are appended once.
@@ -255,12 +302,14 @@ replacement previews; committed segments are appended once.
    agent session policy and permissions as typed input. No arbitrary
    command executor, policy override, account override or direct worker
    spawn through voice. A supervisor can delegate using its existing tools.
-4. Persist a request receipt before dispatch; use a unique idempotency key
-   scoped to actor/target/voice-session/turn/action. Use existing durable
-   message/event IDs where possible. Reconcile uncertain writes with
-   the session before retry; if outcome is unknowable show pending/manual
-   resolution rather than blindly resend. Do not promise exactly-once
-   dispatch unless atomic storage and reconciliation actually prove it.
+4. The server keeps delegation receipts in memory. Each ID derives from the
+   operator, target session, voice session and idempotency key. On confirmation,
+   Omnigent submits the instruction to the target session's events route with
+   the receipt ID as the message's `stable_id`. Reconnecting to the same voice
+   session can recover the receipt. Closing the session, expiry or a server
+   restart discards it. If dispatch is uncertain, check the coding session
+   transcript before retrying. Receipt deduplication applies within the
+   lifetime of the voice session.
 5. Return verified acceptance, progress, completion or a decision-needed
    event. Correlate all replies to the originating request; surface full
    evidence in the session, give the provider a minimal speech-safe result.
@@ -290,18 +339,19 @@ Never claim a task was dispatched until the backend confirms it.
   the voice service. Existing agent transcripts and explicit final messages
   follow existing retention policy; no duplicate durable voice transcript
   unless explicitly enabled. Never expose secrets in speech by default.
-- Same-origin/CSRF, tenant authorization, rate and concurrency caps,
-  per-session audio duration/idle limits, bounded queues and cancellation.
-  Use verified TLS for non-loopback external connections. Provider errors
-  are sanitized; never log audio, credentials, signed tokens or raw text
-  in metrics. A disconnected provider must release sockets and mic.
-- Track time to first partial, finalization delay after stop, time to first
-  audible response, interruption-to-silence, delegation acceptance latency,
-  reconnects, duplicate prevention, usage/duration and failures per
-  provider/profile. Distinguish voice fees from coding-agent costs; show
-  estimates only where grounded, and cap spend via provider limits and
-  local usage policy. Idle/disconnected conversations stop accruing
-  avoidable usage; do not claim zero vendor charges without receipts.
+- Implemented operational controls: same-origin/CSRF checks, tenant and
+  target-session authorization, human-only route enforcement on live voice,
+  process-wide and per-user concurrency caps, pre-negotiation (`90` s) and
+  active (`30` m) wall-clock TTLs, bounded queues, sideband send timeouts,
+  verified TLS for non-loopback external connections, sanitized provider
+  errors, and vendor call hangup on disconnect/abort/shutdown. Never log audio,
+  credentials, signed tokens or raw text in metrics.
+- Planned operational controls (not yet implemented in Slices 1–4): active
+  audio idle-timeout cutoff, per-provider/profile latency and usage/cost
+  telemetry (time to first partial, finalization delay, interruption latency,
+  usage/duration, spend estimates separate from coding-agent costs), and a
+  multi-provider `ConversationProvider` registry (Slice 5). Do not claim zero
+  vendor charges without provider receipts.
 - Preserve private network deployment: browser or server initiates outbound
   vendor connections. Keep authenticated application routes private where
   deployed privately; no new ingress requirement for the initial providers.
@@ -317,7 +367,7 @@ and a rollback or disable path.
 | 1 | Register OpenAI and ElevenLabs STT adapters, common config and opt-in provider selection. Preserve existing local/browser defaults and edit-before-send. Shared contract tests pass both adapters and fake engine. |
 | 2 | Add independent read-aloud/TTS seam; browser and ElevenLabs/OpenAI candidate adapters, play/stop, safe text, no duplicated dispatch. |
 | 3 | Add cascaded conversation against existing selected session. Turn lifecycle, long pauses, progress, cancel playback independently of worker. |
-| 4 | Add GPT-Live WebRTC + sideband client delegation. Begin with read-only status, then confirmed submit/steer; verify server-owned authorization, transcript alignment, reconnect and durable receipts. |
+| 4 | Add OpenAI Realtime WebRTC and sideband delegation. Begin with read-only status, then confirmed submit/steer; verify server-owned authorization, transcript alignment and receipt recovery on reconnect. |
 | 5 | Spike native ElevenAgents and another realtime provider; prove capability extension without generic UI or agent-policy changes. Ship only supported profiles. Global supervisor/fleet entry follows, not required for generic release. |
 
 Proposed measurable acceptance thresholds are starting targets, not current
@@ -367,10 +417,8 @@ primitives over parallel frameworks.
 
 Provider protocol references:
 [OpenAI streaming transcription](https://developers.openai.com/api/docs/guides/realtime-transcription),
-[GPT-Live](https://developers.openai.com/api/docs/guides/live),
-[WebRTC](https://developers.openai.com/api/docs/guides/voice-webrtc),
-[client delegation](https://developers.openai.com/api/docs/guides/live-delegation),
-[server-side controls](https://developers.openai.com/api/docs/guides/voice-server-controls),
+[WebRTC](https://developers.openai.com/api/docs/guides/voice-webrtc?voice-api=realtime),
+[server-side controls](https://developers.openai.com/api/docs/guides/voice-server-controls?voice-api=realtime),
 [ElevenLabs server STT](https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/server-side-streaming),
 [ElevenLabs commit strategies](https://elevenlabs.io/docs/eleven-api/guides/how-to/speech-to-text/realtime/transcripts-and-commit-strategies),
 [ElevenAgents WebSocket](https://elevenlabs.io/docs/eleven-agents/libraries/web-sockets),
@@ -380,9 +428,7 @@ Provider protocol references:
 
 - Confirm provider access, models, latency/cost/retention and account
   entitlements with actual project keys. No subscription assumption in code.
-- Confirm mobile background limitations before adding conversation controls.
-- Verify current session event APIs and idempotency support before choosing
-  persistence strategy. Native realtime providers have distinct delegation
-  capabilities; do not claim interoperability until conformance is proven.
+- Confirm mobile background limitations for the conversation dock.
+- Verify delegation capabilities before enabling another realtime provider.
 - Decide whether to contribute generic voice components upstream in small PRs.
   Keep deployment-specific orchestration adapters outside the generic core.
