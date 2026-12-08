@@ -508,6 +508,11 @@ export function InboxPage() {
   // A question with unsent answers stays for the user to finish.
   const declinable = visibleApprovals.filter(
     (item) =>
+      // Read-only, as the card treats it: a structurally read-only session, no edit access,
+      // or the server already refused (403).
+      !(approvalAccessById.get(item.elicitation.elicitationId)?.structurallyReadOnly ?? true) &&
+      isEditorLevel(item.row.permission_level) &&
+      failureFor(item)?.reason !== "forbidden" &&
       verdictFor(item) === undefined &&
       (item.elicitation.nativeDelivery?.state ?? "ready") === "ready" &&
       !questionDraftIds.has(item.elicitation.elicitationId),
