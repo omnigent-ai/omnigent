@@ -3539,6 +3539,78 @@ describe("session PR selection", () => {
         "github.enterprise.example.com/acme/an-extremely-long-repository-name #12345";
       expect(screen.getByRole("button", { name: untitled })).toHaveTextContent(untitled);
     });
+
+    it("keeps the menu's tooltip closed when focus returns after the menu closes", async () => {
+      const user = userEvent.setup();
+      linkPrs();
+      renderPanel();
+      const trigger = screen.getByRole("button", { name: "Show fields" });
+      await user.hover(trigger);
+      expect(await screen.findByRole("tooltip")).toHaveTextContent("Show fields");
+      await user.click(trigger);
+      await user.keyboard("{Escape}");
+      expect(trigger).toHaveFocus();
+      expect(screen.queryByRole("tooltip")).toBeNull();
+    });
+
+    it("keeps the from-branch marker with the number hidden", () => {
+      window.localStorage.setItem(FIELDS_KEY, JSON.stringify({ number: false }));
+      const url = "https://github.com/example/one/pull/42";
+      Object.assign(state.info!.data!, {
+        tracking_available: true,
+        selected_pr_url: url,
+        prs: [
+          OTHER_PR,
+          {
+            url,
+            host: "github.com",
+            repository: "example/one",
+            number: 42,
+            title: "Branch work",
+            relationship: "inferred",
+          },
+        ],
+      });
+      renderPanel();
+      expect(
+        screen.getByRole("button", { name: "example/one #42 (from branch) — Branch work" }),
+      ).toHaveTextContent(/^Branch work \(from branch\)$/);
+    });
+
+    it("keeps the merge action and the Host offline note with Status hidden", () => {
+      window.localStorage.setItem(FIELDS_KEY, JSON.stringify({ status: false }));
+      const pr = {
+        ...state.info!.data!.pr!,
+        checks: { total: 1, passing: 1, failing: 0, pending: 0, runs: [] },
+        merge_state_status: "CLEAN",
+        head_sha: "head",
+      };
+      Object.assign(state.info!.data!, {
+        pr,
+        capabilities: { merging: true },
+        tracking_available: true,
+        prs: [
+          OTHER_PR,
+          {
+            url: pr.url,
+            repository: "example/repo",
+            host: "github.com",
+            number: pr.number,
+            title: "Ready work",
+            state: "OPEN",
+            relationship: "created",
+          },
+        ],
+      });
+      const { rerender } = renderPanel();
+      expect(screen.getByRole("button", { name: "Merge" })).toBeVisible();
+
+      state.info = { ...state.info!, error: new RunnerOfflineError() };
+      rerender(<PullRequestPanel conversationId="conv_1" />);
+      const list = screen.getByRole("list", { name: "Pull requests" });
+      expect(within(list).getAllByText("Host offline")).toHaveLength(2);
+      expect(within(list).queryByLabelText("Pull request status: Open")).toBeNull();
+    });
   });
 
   it("shows the server's stored PRs and lets them be unlinked while the host is offline", async () => {

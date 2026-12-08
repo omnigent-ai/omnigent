@@ -99,6 +99,7 @@ import {
   useWorkspaceServeable,
 } from "@/hooks/useWorkspaceChangedFiles";
 import { useSandboxStarting } from "@/hooks/useSessionReconnect";
+import { useMenuGuardedTooltip } from "@/hooks/useMenuGuardedTooltip";
 import {
   sessionPullRequestsKey,
   type StoredPullRequests,
@@ -833,17 +834,17 @@ function PullRequestCommentsTab({
 function pullRequestIdentityParts(pr: PullRequestAssociation, sessionProvider?: string | null) {
   const copy = gitProviderCopy(pr.provider ?? sessionProvider, undefined, pr.provider_display);
   const host = pr.host === copy.defaultHost ? "" : `${pr.host}/`;
-  const inferred = pr.relationship === "inferred" ? " (from branch)" : "";
   return {
     repository: `${host}${pr.repository}`,
-    number: `${copy.prNumberPrefix}${pr.number}${inferred}`,
+    number: `${copy.prNumberPrefix}${pr.number}`,
+    inferred: pr.relationship === "inferred" ? "(from branch)" : "",
   };
 }
 
 /** A PR's picker label: its full identity, then its title. */
 function pullRequestLabel(pr: PullRequestAssociation, sessionProvider?: string | null): string {
-  const { repository, number } = pullRequestIdentityParts(pr, sessionProvider);
-  const identity = `${repository} ${number}`;
+  const { repository, number, inferred } = pullRequestIdentityParts(pr, sessionProvider);
+  const identity = [repository, number, inferred].filter(Boolean).join(" ");
   const title = pr.title?.trim();
   return title ? `${identity} — ${title}` : identity;
 }
@@ -918,9 +919,11 @@ function PullRequestListRow({
   const identity = pullRequestLabel({ ...association, title: null });
   const label = title ? `${identity} — ${title}` : identity;
   const identityParts = pullRequestIdentityParts(association);
+  // The from-branch marker says why the PR is listed, so no field toggle hides it.
   const shownIdentity = [
     fields.repository && identityParts.repository,
     fields.number && identityParts.number,
+    identityParts.inferred,
   ]
     .filter(Boolean)
     .join(" ");
@@ -1172,9 +1175,12 @@ function PullRequestFieldMenu({
   onChange: (next: PullRequestPanelFields) => void;
 }) {
   const label = "Show fields";
+  const [menuOpen, setMenuOpen] = useState(false);
+  // Closing the menu hands focus back to the trigger, which would otherwise reopen the tooltip.
+  const tooltip = useMenuGuardedTooltip(menuOpen);
   return (
-    <DropdownMenu>
-      <Tooltip>
+    <DropdownMenu open={menuOpen} onOpenChange={setMenuOpen}>
+      <Tooltip open={tooltip.open} onOpenChange={tooltip.onOpenChange}>
         <TooltipTrigger asChild>
           <DropdownMenuTrigger asChild>
             <Button
@@ -1182,6 +1188,7 @@ function PullRequestFieldMenu({
               size="icon-xs"
               aria-label={label}
               className="shrink-0 text-muted-foreground"
+              {...tooltip.triggerProps}
             >
               <Columns3Icon className="size-3.5" aria-hidden="true" />
             </Button>
