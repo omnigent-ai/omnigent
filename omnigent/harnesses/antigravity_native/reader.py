@@ -65,6 +65,7 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Literal
 
 import httpx
 
@@ -100,6 +101,7 @@ from omnigent.harnesses.antigravity_native.steps import (
     PendingInteraction,
     _execution_discriminator,
     _step_index,
+    _tool_call_block,
     _tool_call_id,
     _trajectory_id,
     map_step_to_events,
@@ -724,7 +726,7 @@ def _is_assistant_text_close_step(step: dict[str, object]) -> bool:
     return not (isinstance(tool_calls, list) and tool_calls)
 
 
-def _is_turn_close_step(step: dict[str, object]) -> bool:
+def _is_turn_close_step(step: dict[str, object], *, close_on_reply: bool = True) -> bool:
     """
     Return whether a step ends the current turn (fire the IDLE edge).
 
@@ -755,9 +757,10 @@ def _is_turn_close_step(step: dict[str, object]) -> bool:
     recovery/answer planner; closing on it would pre-empt that planner).
 
     :param step: One RPC step dict.
+    :param close_on_reply: Whether a text reply can close this reader's turn.
     :returns: ``True`` when this step ends the turn.
     """
-    if _is_assistant_text_close_step(step):
+    if close_on_reply and _is_assistant_text_close_step(step):
         return True
     if step.get("type") != _TYPE_PLANNER_RESPONSE:
         return False
@@ -1666,6 +1669,7 @@ async def _process_committed_step(
     cascade_id: str,
     state: _ReaderState,
     on_pending_interaction: OnPendingInteraction,
+    close_on_reply: bool = True,
 ) -> None:
     """
     Emit one step's committed items + status edges + interaction (poll path).
@@ -1690,6 +1694,7 @@ async def _process_committed_step(
     :param cascade_id: agy cascade id (namespaces ids).
     :param state: Per-run shared trackers.
     :param on_pending_interaction: Async callback for a distinct interaction.
+    :param close_on_reply: Whether a text reply can close the turn without a status check.
     :returns: None.
     """
     key = _step_key(step)
@@ -1715,6 +1720,7 @@ async def _process_committed_step(
             session_id=session_id,
             cascade_id=cascade_id,
             turn_active=state.turn_active,
+            close_on_reply=close_on_reply,
         )
         # Telemetry: model-change detection on USER_INPUT (design §10.4).
         await _maybe_emit_model_change(
@@ -1853,10 +1859,7 @@ async def _subagent_cascade_is_idle(port: int, child_cascade_id: str) -> bool:
     """
     Ask agy whether a sub-agent cascade has stopped running.
 
-    The authoritative completion signal, used only to break a stall: a child that
-    has gone quiet without a recognizable closing step. Fail-safe on any RPC
-    trouble — reporting "not idle" keeps mirroring, where a wrong "idle" would
-    truncate a sub-agent mid-run.
+    Missing status or an RPC failure keeps the mirror alive for the next poll.
 
     :param port: agy connect-RPC port.
     :param child_cascade_id: The sub-agent's agy conversation id.
@@ -1877,9 +1880,60 @@ async def _subagent_cascade_is_idle(port: int, child_cascade_id: str) -> bool:
     return _cascade_is_idle(summaries, child_cascade_id)
 
 
+def _subagent_turn_step(step: dict[str, object], parent_cascade_id: str) -> dict[str, object]:
+    """Treat a parent's structured assignment as the input to its child's turn."""
+    message = step.get("systemMessage")
+    if not isinstance(message, dict) or message.get("eventType") != "agent_message":
+        return step
+    assignment = message.get("agentMessage")
+    if not isinstance(assignment, dict) or assignment.get("sender") != parent_cascade_id:
+        return step
+    content = assignment.get("content")
+    if not isinstance(content, str) or not content.strip() or step.get("status") != _STATUS_DONE:
+        return step
+    return {**step, "type": _TYPE_USER_INPUT, "userInput": {"userResponse": content}}
+
+
+def _subagent_schedule_state(
+    steps: list[dict[str, object]],
+) -> Literal["running", "awaiting_notification"] | None:
+    """Find one-shot timers still running or waiting for their own wake notification."""
+    fired: set[str] = set()
+    notified: set[str] = set()
+    for step in steps:
+        if not isinstance(step, dict):
+            continue
+        message = step.get("systemMessage")
+        if isinstance(message, dict) and message.get("eventType") == "task_notification":
+            agent_message = message.get("agentMessage")
+            if isinstance(agent_message, dict) and isinstance(
+                sender := agent_message.get("sender"), str
+            ):
+                notified.add(sender)
+        if (_tool_call_block(step) or {}).get("name") != "schedule":
+            continue
+        generic = step.get("generic")
+        result = generic.get("result") if isinstance(generic, dict) else None
+        payload = result.get("payload") if isinstance(result, dict) else None
+        if not isinstance(payload, dict) or payload.get("mode") != "timer":
+            continue
+        if step.get("status") == "CORTEX_STEP_STATUS_RUNNING":
+            return "running"
+        details = step.get("taskDetails")
+        task_id = details.get("id") if isinstance(details, dict) else None
+        if (
+            step.get("status") == _STATUS_DONE
+            and payload.get("outcome") == "fired"
+            and isinstance(task_id, str)
+        ):
+            fired.add(task_id)
+    return "awaiting_notification" if fired - notified else None
+
+
 async def _mirror_subagent_cascade(
     *,
     port: int,
+    parent_cascade_id: str,
     child_cascade_id: str,
     client: httpx.AsyncClient,
     child_session_id: str,
@@ -1892,31 +1946,13 @@ async def _mirror_subagent_cascade(
     same status edges. Its ``_ReaderState`` is private to the child so its
     de-dup and turn flag cannot collide with the parent's.
 
-    **The parent's step is not the finish signal.** ``invoke_subagent`` is
-    fire-and-forget: its step reaches DONE the moment the child is spawned, while
-    the child runs on for minutes afterwards (live-verified — a child kept
-    working 23s past its spawning step's ``completedAt``, and accumulated 35
-    steps). Stopping on it mirrored only the child's opening prompt and left the
-    rail spinning forever, so the child's OWN turn decides:
-
-    * the turn opened and then closed — the ordinary path, and the close is what
-      posts the child's IDLE edge;
-    * the turn is open but the child has gone quiet for
-      :data:`_SUBAGENT_QUIESCENT_POLLS` polls AND agy reports the cascade idle —
-      its closing step was not recognizable, so IDLE is posted here instead.
-      Without this a child whose turn never closes polls for the whole session
-      and shows as running forever. A "still running" answer only vetoes the
-      close, so the window then widens toward
-      :data:`_SUBAGENT_QUIESCENT_POLLS_MAX` rather than re-asking at the same
-      cadence forever.
-
-    Sub-agents are headless (they never raise an interaction), so the pending
-    handler is a no-op rather than the parent's bridge.
-
-    Runs until one of those two ends; the caller cancels it on reader teardown.
-    Whichever way it ends, it takes its own nested mirrors down with it.
+    A child can post a reply and yield while a scheduled task is still running.
+    Mirror its replies immediately and close only after its own cascade is idle
+    and its scheduled work has finished. A terminal planner error still fails
+    the turn. The caller cancels the mirror on teardown.
 
     :param port: agy connect-RPC port (shared with the parent).
+    :param parent_cascade_id: The cascade assigning work to this child.
     :param child_cascade_id: The sub-agent's agy conversation id.
     :param client: HTTP client for Omnigent event posts.
     :param child_session_id: The Omnigent child conversation to mirror into.
@@ -1924,15 +1960,18 @@ async def _mirror_subagent_cascade(
     """
 
     async def _no_interaction(_cascade: str, _port: int, _pending: PendingInteraction) -> None:
-        """A sub-agent has no terminal to prompt in; nothing to bridge."""
+        """Only the parent session has an interaction bridge."""
         return
 
     child_state = _ReaderState(seen=set(), interacted=set(), port=port)
     turn_opened = False
     quiet_polls = 0
     quiescent_window = _SUBAGENT_QUIESCENT_POLLS
+    check_idle = False
     try:
         while True:
+            # Read status before the snapshot so any final output is drained first.
+            idle = check_idle and await _subagent_cascade_is_idle(port, child_cascade_id)
             try:
                 steps = await asyncio.to_thread(get_trajectory_steps, port, child_cascade_id)
             except (httpx.HTTPError, ValueError) as exc:
@@ -1944,42 +1983,50 @@ async def _mirror_subagent_cascade(
                 await _sleep(_SUBAGENT_POLL_INTERVAL_S)
                 continue
             mirrored_before = len(child_state.seen)
+            last_step = steps[-1] if steps else None
+            new_reply = (
+                isinstance(last_step, dict)
+                and _step_key(last_step) not in child_state.seen
+                and _is_assistant_text_close_step(last_step)
+            )
             for step in steps:
                 if not isinstance(step, dict):
                     continue
                 await _process_committed_step(
-                    step,
+                    _subagent_turn_step(step, parent_cascade_id),
                     client=client,
                     session_id=child_session_id,
                     cascade_id=child_cascade_id,
                     state=child_state,
                     on_pending_interaction=_no_interaction,
+                    close_on_reply=False,
                 )
-                # Checked per step, not per poll: a child that finishes between two
-                # polls delivers its whole transcript in ONE pass, opening and
-                # closing the turn before the poll returns.
                 if child_state.turn_active:
                     turn_opened = True
             if turn_opened and not child_state.turn_active:
-                return
+                return  # terminal planner error already posted
+            schedule_state = _subagent_schedule_state(steps)
             if len(child_state.seen) != mirrored_before:
                 quiet_polls = 0
-                quiescent_window = _SUBAGENT_QUIESCENT_POLLS
+                # A fired timer may be visible before its wake, even on the very first poll.
+                check_idle = new_reply and child_state.turn_active and schedule_state is None
+                quiescent_window = 1 if check_idle else _SUBAGENT_QUIESCENT_POLLS
                 continue
+            if idle and schedule_state != "running":
+                _logger.info(
+                    "agy sub-agent finished: child=%s session=%s",
+                    child_cascade_id,
+                    child_session_id,
+                )
+                await _post_event(client, child_session_id, _status_event(_STATUS_IDLE))
+                return
             quiet_polls += 1
-            if turn_opened and quiet_polls >= quiescent_window:
-                if await _subagent_cascade_is_idle(port, child_cascade_id):
-                    _logger.info(
-                        "agy sub-agent went quiet with its turn open and agy reports it "
-                        "idle; closing it: child=%s session=%s",
-                        child_cascade_id,
-                        child_session_id,
-                    )
-                    await _post_event(client, child_session_id, _status_event(_STATUS_IDLE))
-                    return
-                # agy says it is still working, so keep mirroring — but a child
-                # that never reports idle would otherwise re-ask every window for
-                # the life of the session, so widen it geometrically.
+            check_idle = (
+                child_state.turn_active
+                and schedule_state != "running"
+                and quiet_polls >= quiescent_window
+            )
+            if check_idle:
                 quiet_polls = 0
                 quiescent_window = min(quiescent_window * 2, _SUBAGENT_QUIESCENT_POLLS_MAX)
             await _sleep(_SUBAGENT_POLL_INTERVAL_S)
@@ -2057,6 +2104,7 @@ async def _maybe_mirror_subagents(
         task = asyncio.create_task(
             _mirror_subagent_cascade(
                 port=state.port,
+                parent_cascade_id=cascade_id,
                 child_cascade_id=child_cascade_id,
                 client=client,
                 child_session_id=child_session_id,
@@ -2452,6 +2500,7 @@ async def _emit_step(
     session_id: str,
     cascade_id: str,
     turn_active: bool,
+    close_on_reply: bool = True,
 ) -> bool:
     """
     Emit one new step's status edges + mapped conversation items.
@@ -2466,6 +2515,7 @@ async def _emit_step(
     :param session_id: Omnigent conversation id to mirror into.
     :param cascade_id: agy cascade id (namespaces response/call ids).
     :param turn_active: Whether a turn is currently considered open on entry.
+    :param close_on_reply: Whether a text reply can close the turn without a status check.
     :returns: The updated ``turn_active`` flag after this step.
     """
     if _is_user_turn_step(step) and not turn_active:
@@ -2479,7 +2529,7 @@ async def _emit_step(
         event.data["source_id"] = "agy:" + hashlib.sha256(identity.encode()).hexdigest()
         await _post_event(client, session_id, event)
 
-    if _is_turn_close_step(step) and turn_active:
+    if turn_active and _is_turn_close_step(step, close_on_reply=close_on_reply):
         turn_active = False
         # An ERROR planner closes the turn as FAILED, not a clean idle: a model /
         # safety-policy / rate-limit / provider-overload error must surface as a
@@ -3118,7 +3168,8 @@ async def _request_agy_elicitation(
 # rotation's external_session_id PATCH then hit that already-set, set-once-immutable
 # field → 400 → rotation aborted, but the cold-start had already rebound the reader
 # to its fresh cascade → the detector re-fired → an infinite session-spawn loop. The
-# fix: drop the external_session_id PATCH entirely (claude never does it) AND gate
+# fix: drop the external_session_id PATCH from the rotation sequence (the caller
+# records it, best-effort, only after the rotation has committed) AND gate
 # the runner's antigravity auto-create on an inbound-transfer check (mirroring
 # claude's ``_terminal_inbound`` guard) so the cold-start is skipped for a rotation
 # target and the existing agy is transferred instead.
@@ -3200,7 +3251,8 @@ async def _record_external_session_id(
 
     So a later ``omnigent antigravity --resume`` / omnigent server restart
     relaunches agy with ``--conversation <cascade_id>`` and continues THIS
-    conversation. Called on first-cascade adoption with the TUI-minted cascade.
+    conversation. Called on first-cascade adoption with the TUI-minted cascade,
+    and after a ``/clear`` rotation with the replacement session's cascade.
 
     The cold-start no longer records its headless ``StartCascade`` phantom (which
     the agy TUI never displays) — that was the data-loss bug: a resume launched
@@ -3267,11 +3319,11 @@ async def _rotate_session_for_cascade(
        owns it), when the old session had one.
     4. POST the terminal ``/transfer`` to move the live agy tmux pane old→new (the
        pane — the SAME agy process — keeps running under the new conversation).
-       NO ``external_session_id`` PATCH is made: unlike a resume launch, the new
-       cascade ``new_cascade_id`` is ALREADY live on the existing agy and reached via
-       the rewritten bridge state below, not via a later ``--resume``. (The old code
-       PATCHed it, which 400'd on the auto-cold-started session's already-set,
-       set-once-immutable field and looped the rotation — see the module header.)
+       NO ``external_session_id`` PATCH is made here: a rejected PATCH would abort
+       the rotation. (The old code PATCHed it, which 400'd on the auto-cold-started
+       session's already-set, set-once-immutable field and looped the rotation —
+       see the module header.) The caller records it, best-effort, once the
+       rotation has committed, so a later cold relaunch resumes the new cascade.
     5. Rewrite agy bridge state in ``bridge_dir`` with the new session id + new
        conversation id (the reader re-reads this on rebind to bind the new cascade).
     6. PATCH the old session's ``runner_id`` to ``""`` to release it (best-effort;
@@ -3554,4 +3606,7 @@ async def run_reader_with_bridge(
                 # on this same cascade (it would just fail again every few seconds).
                 failed_rotations.add(new_cascade_id)
                 continue
+            # A cold relaunch of the replacement session (idle reap, runner restart,
+            # --resume) resumes agy only from external_session_id.
+            await _record_external_session_id(client, new_session_id, new_cascade_id)
             current["session_id"] = new_session_id

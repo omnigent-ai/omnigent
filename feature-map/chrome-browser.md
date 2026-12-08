@@ -1,0 +1,46 @@
+# Chrome browser
+
+A workspace tab that shows a Chrome running on the session's host as a live picture. Only the session's owner can see it, and they can click, type, scroll and navigate in it. It is off unless the server enables `chrome_browser` and the host's runner is given a Chrome DevTools address; see the [operator guide](../docs/chrome-browser.md).
+
+## Sub-features
+
+- `chrome-browser-open`: with the feature on, **+** > **Chrome browser** opens one closable tab per session, remembered on this device.
+- `chrome-browser-view`: the page appears as a live picture sized to the pane, and follows pane resizes.
+- `chrome-browser-input`: clicks, drags, wheel scrolling, typing and paste reach the page; the address bar, Back, Forward and Reload navigate it.
+- `chrome-browser-host-owned`: with `host.chrome_browser: host` (or `omnigent host --chrome-browser`) the host runs headless Chrome itself on a saved loopback port, restarts it on exit, and the tab shows why when the port is taken.
+- `chrome-browser-session-tabs`: with host-owned Chrome each session opens its own tab, lists only its own tabs, gets the pop-ups its tabs open, and its tabs close when the server stops its runner.
+- `chrome-browser-tabs`: when Chrome has several tabs, a toolbar picker switches the picture between them. Tabs Chrome refuses to attach to (a managed extension's New Tab page) are left out until they show another page; with only those open, a blank tab is opened.
+- `chrome-browser-profile-setup`: when a page needs a signed-in profile, the tab offers **Set up browser** and **Not now**; during setup it says to finish signing in in the Chrome window on the host, with **Cancel**, and other sessions on the host say which session started it; a failed setup shows the reason with **Try again**; after success the tab opens the typed address again. A host too old for setup says so.
+- `chrome-browser-reset`: **⋯** > **Reset browser…** in the tab's toolbar, after a confirm, signs the host's Chrome out by deleting its profile; `omnigent host --reset-chrome-browser` does the same with the host stopped.
+- `chrome-browser-default-browser`: with the feature on, **Settings** > **General** > **Links** > **Default browser** (System / In-app / Chrome browser; a plain browser has no In-app) replaces the "Open links in the in-app browser" switch, keeping its value. With Chrome browser chosen, chat links (plain and Cmd/Ctrl+click) open in the session's Chrome browser tab, and the desktop's New Browser Tab (⌘T) opens that tab; Shift+click opens the system browser. A link the tab can't open (not the owner, offline, setup running, needs a sign-in, no connection within 10 s) goes to the in-app browser, else the system browser, else a link the tab offers.
+- `chrome-browser-owner-only`: a viewer who does not own the session, an administrator included, gets no **+** entry or tab, and the server refuses their attach with "Only the session owner can see this browser."
+- `chrome-browser-unavailable`: a host with no browser configured says so and stops retrying; a session whose runner isn't connected says "This session isn't running right now.", redials with a backoff up to 30 s, and offers **Retry**; a dropped stream says it is reconnecting and reattaches on its own.
+
+## How to get to it (user POV)
+
+- Workspace rail: **+** > **Chrome browser**. The entry is absent when the server has the feature off.
+- Session grid: a grid cell's workspace has the same **+** > **Chrome browser** entry.
+- Settings: **General** > **Links** > **Default browser**, only with the feature on.
+- Reopen: the tab stays in the rail's tab strip until closed, including after a reload.
+- Panel picker: when the rail is too narrow for its tab strip, the panel picker lists **Chrome browser** among the open tabs.
+- Close: the tab's close button; desktop Close (⌘W / Ctrl+W) while the rail has focus and the Chrome browser is on screen; or a tab's right-click **Close other tabs** / **Close all tabs**.
+
+## Driving it with the repro environment
+
+Preconditions: a server started with `OMNIGENT_FEATURES=chrome_browser`, and a host that either owns its Chrome (`chrome_browser: host` under `host:` in `config.yaml`, or a foreground `omnigent host --chrome-browser`) or whose runner has `OMNIGENT_CHROME_BROWSER_CDP_URL` pointing at a Chrome started with `--remote-debugging-port` and its own `--user-data-dir`.
+
+- Runner bridge (frame pacing, input translation, navigation rules, tab switching, refused tabs, screencast restart on resize, dialogs): `uv run --no-sync pytest tests/runner/test_chrome_browser.py`.
+- Host-owned Chrome (fixed port, restarts, leftover Chrome, stale lock, port taken, hold for setup, session tab cleanup) against a fake Chrome process: `uv run --no-sync pytest tests/host/test_chrome_browser_host.py tests/runner/test_chrome_browser_state.py`.
+- Server relay, owner-only access and the offline close: `uv run --no-sync pytest tests/server/routes/test_chrome_browser_attach.py`.
+- Pane, protocol, setup cards, reset and rail wiring: `pnpm --filter web test src/components/ChromeBrowserPane src/shell/WorkspacePanel.test.tsx src/shell/workspaceActiveView.test.ts`.
+- Default browser: preference, routing and fallbacks `pnpm --filter web test src/lib/chromeBrowserLinks.test.ts`; the setting `pnpm --filter web test src/pages/SettingsPage.test.tsx -t "where links open"`.
+- Offline reset and `--reset-chrome-browser`: `uv run --no-sync pytest tests/host/test_chrome_browser_host.py -k reset`.
+- Real Chrome, opt-in: `OMNIGENT_TEST_CHROME_BINARY=<path to Chrome> uv run --no-sync pytest tests/host/test_chrome_browser_real_chrome.py`. It uses a throwaway profile.
+- Human check: open the tab, load a page from the address bar, click a link, type into a field, scroll, resize the rail, and confirm each shows in the picture. Stop Chrome and confirm the pane says it is reconnecting, then start it again and confirm the picture returns.
+
+## Gotchas
+
+- The picture is a canvas, so page text is not in the DOM; assert on what the runner received or on the page itself, not on the pane's text.
+- The desktop app's Browser tab and the agent's `browser_*` tools are a different surface and do not drive this Chrome.
+- Only the classic workspace rail has the entry; the tabbed workspace sidebar (`workspace_sidebar_v2`) does not yet.
+- A Chrome on the host's own display is driven by the pane and by anyone at that machine at once.

@@ -64,10 +64,12 @@ from omnigent.db.enum_codecs import (
 from omnigent.db.keyset import keyset_after
 from omnigent.db.preference_rows import upsert_preference_row
 from omnigent.db.utils import (
+    SchemaPolicy,
     get_or_create_engine,
     make_named_managed_session_maker,
     now_epoch,
     run_write_transaction,
+    schema_options,
 )
 from omnigent.entities import ScheduledTask, ScheduledTaskRun
 from omnigent.errors import ErrorCode, OmnigentError
@@ -643,7 +645,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
     _active_boot_batch_size = 10_000
     _cleanup_batch_size = 100
 
-    def __init__(self, storage_location: str) -> None:
+    def __init__(self, storage_location: str, *, schema_policy: SchemaPolicy = "create") -> None:
         """
         Initialize the SQLAlchemy scheduled-task store.
 
@@ -656,7 +658,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         super().__init__(storage_location)
         self._dispatch_enabled = False
         self._trigger_poll_seconds: int | None = None
-        self._engine = get_or_create_engine(storage_location)
+        self._engine = get_or_create_engine(storage_location, **schema_options(schema_policy))
         self._session = make_named_managed_session_maker(
             self._engine,
             query_name_prefix="omnigent.scheduled_task_store",
@@ -1202,8 +1204,9 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         scheduled_task_id: str,
         *,
         guard: Callable[[ScheduledTask], None] | None = None,
+        drain_history: bool = True,
     ) -> bool:
-        """Hide the task, then remove history in bounded transactions, preserving live claims."""
+        """Hide the task and purge history, optionally stopping after one bounded page."""
 
         def write(session: Session) -> bool:
             # Match admission and session deletion's host-before-task lock order.
@@ -1238,7 +1241,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         try:
             while True:
                 cursor = self._purge_deleted_task_page(scheduled_task_id, after=cursor)
-                if cursor is None:
+                if cursor is None or not drain_history:
                     break
         except Exception:
             # Deletion already committed; cleanup can be retried explicitly.
@@ -1495,6 +1498,7 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
         *,
         limit: int = 100,
         after_id: str | None = None,
+        scheduled_through: int | None = None,
     ) -> tuple[builtins.list[ScheduledTaskRun], str | None]:
         """List a task's runs ordered by ``scheduled_at DESC, id DESC``.
 
@@ -1507,6 +1511,8 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
 
         :param scheduled_task_id: The task whose runs to return.
         :param limit: Maximum number of runs per page.
+        :param scheduled_through: Include only occurrences scheduled at or before
+            this epoch. Uses the task/time index without scanning newer history.
         :param after_id: Return runs ordered after this run id (exclusive).
         :returns: ``(runs, next_cursor)``.
         """
@@ -1517,6 +1523,12 @@ class SqlAlchemyScheduledTaskStore(ScheduledTaskStore):
                 .where(SqlScheduledTaskRun.scheduled_task_id == scheduled_task_id)
                 .order_by(desc(SqlScheduledTaskRun.scheduled_at), desc(SqlScheduledTaskRun.id))
             )
+            if scheduled_through is not None:
+                stmt = stmt.where(SqlScheduledTaskRun.scheduled_at <= scheduled_through).with_hint(
+                    SqlScheduledTaskRun,
+                    "FORCE INDEX (ix_scheduled_task_runs_scheduled_task_id)",
+                    "mysql",
+                )
             if after_id is not None:
                 cursor_scheduled_at = (
                     select(SqlScheduledTaskRun.scheduled_at)

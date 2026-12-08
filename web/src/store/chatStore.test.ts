@@ -1,3 +1,4 @@
+import * as capabilities from "@/lib/capabilities";
 import type * as IdentityModule from "@/lib/identity";
 import { sideChatSettingsMutationKey } from "@/lib/sideChat";
 
@@ -8,6 +9,7 @@ import { useSetConversationMuted } from "@/hooks/useConversations";
 import type { TerminalInfo } from "@/hooks/useTerminals";
 import { terminalsQueryKey } from "@/hooks/useTerminals";
 import { getAskUserQuestionDraft } from "@/lib/askUserQuestionDrafts";
+import * as sessionTimersApi from "@/lib/sessionTimersApi";
 import type {
   AnyBlock,
   ElicitationBlock,
@@ -82,7 +84,6 @@ import {
   handleSessionEvent,
   hydrateLocalConversation,
   initChatStore,
-  isListeningForInitialPrompt,
   isTempConvId,
   onPendingInitialPrompt,
   pumpStreamEvents,
@@ -145,6 +146,25 @@ vi.mock("@/lib/identity", async (importOriginal) => {
     subscribeIdentity: vi.fn(actual.subscribeIdentity),
   };
 });
+
+/** Stub whether the session a viewer was moved on from had a loop to stop. */
+function stubLoopStop(hadLoop: boolean | Error, loopSupport: boolean | null = true) {
+  const serverInfo = vi.spyOn(capabilities, "getCachedServerInfo").mockReturnValue({
+    ...capabilities.FALLBACK_SERVER_INFO,
+    session_loops: loopSupport ?? undefined,
+    session_loop_creation: false,
+  });
+  const stop = vi.spyOn(sessionTimersApi, "stopSupersededSessionLoop");
+  if (hadLoop instanceof Error) stop.mockRejectedValue(hadLoop);
+  else stop.mockResolvedValue(hadLoop);
+  const info = vi.spyOn(toast, "info").mockReturnValue("loop-stopped");
+  onTestFinished(() => {
+    stop.mockRestore();
+    info.mockRestore();
+    serverInfo.mockRestore();
+  });
+  return { stop, info };
+}
 
 describe("chatStore — handleSessionEvent (session.* events)", () => {
   // These cases call `handleSessionEvent` directly, without the stream that
@@ -250,6 +270,72 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
       });
       expect(useChatStore.getState().redirectToConversationId).toBeNull();
     });
+
+    it.each(["clear", "rewind"] as const)(
+      "stops the source session's loop after /%s and says so",
+      async (reason) => {
+        const { stop, info } = stubLoopStop(true);
+        useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+        handleSessionEvent({
+          type: "session_superseded",
+          conversationId: "conv_old",
+          targetConversationId: "conv_new",
+          reason,
+        });
+        await vi.waitFor(() => expect(info).toHaveBeenCalledTimes(1));
+        expect(stop).toHaveBeenCalledExactlyOnceWith("conv_old");
+        expect(info.mock.calls[0]?.[0]).toBe(
+          "The loop stopped when this chat moved to a new session. Run /loop again to restart it.",
+        );
+      },
+    );
+
+    it.each([
+      ["the session had no loop", false],
+      ["cleanup failed", new Error("Not Found")],
+    ])("says nothing about a loop when %s", async (_, answer) => {
+      const { stop, info } = stubLoopStop(answer);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      handleSessionEvent({
+        type: "session_superseded",
+        conversationId: "conv_old",
+        targetConversationId: "conv_new",
+        reason: "clear",
+      });
+      await vi.waitFor(() => expect(stop).toHaveBeenCalledTimes(1));
+      await tick();
+      expect(info).not.toHaveBeenCalled();
+      // The redirect never waits on it.
+      expect(useChatStore.getState().redirectToConversationId).toBe("conv_new");
+    });
+
+    it.each([false, null])("redirects without loop cleanup when support is %s", async (support) => {
+      const { stop, info } = stubLoopStop(true, support);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      handleSessionEvent({
+        type: "session_superseded",
+        conversationId: "conv_old",
+        targetConversationId: "conv_new",
+        reason: "clear",
+      });
+      await tick();
+      expect(stop).not.toHaveBeenCalled();
+      expect(info).not.toHaveBeenCalled();
+      expect(useChatStore.getState().redirectToConversationId).toBe("conv_new");
+    });
+
+    it("leaves a loop alone in a session the viewer is not being moved on from", async () => {
+      const { stop } = stubLoopStop(true);
+      useChatStore.setState({ conversationId: "conv_current", redirectToConversationId: null });
+      handleSessionEvent({
+        type: "session_superseded",
+        conversationId: "conv_other",
+        targetConversationId: "conv_new",
+        reason: "clear",
+      });
+      await tick();
+      expect(stop).not.toHaveBeenCalled();
+    });
   });
 
   describe("clearContext", () => {
@@ -330,6 +416,46 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
 
       expect(useChatStore.getState().redirectToConversationId).toBeNull();
     });
+
+    it.each([
+      ["once, from the reply, when the live redirect was missed", false, 1],
+      ["once more, to no effect, when the live redirect lands after the reply", true, 2],
+    ])("reports the session's stopped loop %s", async (_, lateRedirect, asked) => {
+      const { stop, info } = stubLoopStop(true);
+      // A second ask finds the loop already stopped.
+      stop.mockResolvedValueOnce(true).mockResolvedValue(false);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      answerClear({ queued: false, session_id: "conv_new" })();
+
+      await useChatStore.getState().clearContext();
+      if (lateRedirect) {
+        handleSessionEvent({
+          type: "session_superseded",
+          conversationId: "conv_old",
+          targetConversationId: "conv_new",
+          reason: "clear",
+        });
+      }
+      await vi.waitFor(() => expect(stop).toHaveBeenCalledTimes(asked));
+      await tick();
+
+      expect(stop).toHaveBeenCalledWith("conv_old");
+      expect(info).toHaveBeenCalledTimes(1);
+    });
+
+    it("says nothing about a loop for a clear the viewer switched away from", async () => {
+      const { stop } = stubLoopStop(true);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: null });
+      const acknowledge = answerClear({ queued: false, session_id: "conv_new" });
+
+      const clearing = useChatStore.getState().clearContext();
+      useChatStore.setState({ conversationId: "conv_other" });
+      acknowledge();
+      await clearing;
+      await tick();
+
+      expect(stop).not.toHaveBeenCalled();
+    });
   });
 
   describe("rewindToPrompt", () => {
@@ -380,6 +506,26 @@ describe("chatStore — handleSessionEvent (session.* events)", () => {
         });
       },
     );
+
+    it.each([
+      ["from its reply", null, 1],
+      ["only once when the live redirect already did", "conv_new", 0],
+    ])("reports the session's stopped loop %s", async (_, pending, asked) => {
+      onTestFinished(() => {
+        clearSessionDrafts();
+        useChatStore.setState({ rewindPrefill: null });
+      });
+      const { stop, info } = stubLoopStop(true);
+      useChatStore.setState({ conversationId: "conv_old", redirectToConversationId: pending });
+      answerRewind(Response.json({ session_id: "conv_new", prompt: "Add parser tests" }));
+
+      await useChatStore.getState().rewindToPrompt("msg_second");
+      await tick();
+
+      expect(stop).toHaveBeenCalledTimes(asked);
+      expect(info).toHaveBeenCalledTimes(asked);
+      expect(useChatStore.getState().redirectToConversationId).toBe("conv_new");
+    });
 
     it("stays put when the user switched away before the rewind was acknowledged", async () => {
       onTestFinished(() => {
@@ -4701,6 +4847,25 @@ describe("chatStore — submitApproval", () => {
     expect(useChatStore.getState().blocks[0]).toMatchObject({
       status: "pending",
       nativeDelivery: { state: "unconfirmed", attempt: "retry-1", action: "decline" },
+    });
+  });
+
+  it("keeps a verdict the server didn't take, with why, so its card can retry it", async () => {
+    useChatStore.setState({ conversationId: "conv_abc", blocks: [elicitationBlock("elic_retry")] });
+
+    fetchMock.mockImplementationOnce(() => Promise.reject(new TypeError("Failed to fetch")));
+    await useChatStore.getState().submitApproval("elic_retry", "accept");
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "pending",
+      response: null,
+      sendFailure: { reason: "offline", action: "accept" },
+    });
+
+    fetchMock.mockImplementationOnce(() => mockResponse({}, { ok: false, status: 403 }));
+    await useChatStore.getState().submitApproval("elic_retry", "decline");
+    expect(useChatStore.getState().blocks[0]).toMatchObject({
+      status: "pending",
+      sendFailure: { reason: "forbidden", action: "decline" },
     });
   });
 
@@ -11208,12 +11373,9 @@ describe("pending initial prompt transport", () => {
   it("tells a page's listener about prompts stashed for its conversation, until it unsubscribes", () => {
     const heard: string[] = [];
     const stop = onPendingInitialPrompt("conv_listened", () => heard.push("conv_listened"));
-    expect(isListeningForInitialPrompt("conv_listened")).toBe(true);
-    expect(isListeningForInitialPrompt("conv_other")).toBe(false);
     setPendingInitialPrompt("conv_listened", { text: "first", skill: null });
     setPendingInitialPrompt("conv_other", { text: "elsewhere", skill: null });
     stop();
-    expect(isListeningForInitialPrompt("conv_listened")).toBe(false);
     setPendingInitialPrompt("conv_listened", { text: "second", skill: null });
     expect(heard).toEqual(["conv_listened"]);
     expect(consumePendingInitialPrompt("conv_listened")?.text).toBe("first");

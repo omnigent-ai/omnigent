@@ -8,6 +8,8 @@ import {
   reopenSpaceComposerDock,
   resetSpaceComposerDock,
   setSpaceComposerDockElement,
+  spaceComposerEditorCap,
+  spaceComposerScrollBudget,
   thenCloseSpaceComposerDock,
   useSpaceComposerDock,
   useSpaceComposerDockTarget,
@@ -78,8 +80,54 @@ describe("where the composer popover goes in the space", () => {
     });
   });
 
+  it("keeps a popover taller than the space at the top edge, for its scroll caps to fit", () => {
+    expect(
+      spaceComposerPosition(
+        { width: 600, height: 300 },
+        { x: 100, y: 120, width: 100, height: 20 },
+        { width: 500, height: 900 },
+      ),
+    ).toEqual({ left: 8, top: 8 });
+  });
+
   it("opens at the bottom center without a selection", () => {
     expect(spaceComposerPosition(AREA, null, SIZE)).toEqual({ left: 250, top: 592 });
+  });
+});
+
+describe("the composer's scroll caps in the popover", () => {
+  const region = (shown: number, content = shown) => ({ shown, content });
+
+  it("let a draft that fits show in full", () => {
+    // 600 of room, 200 of it the composer's fixed rows: quotes and attachments fit.
+    expect(spaceComposerScrollBudget(600, 500, region(200), region(100))).toEqual({
+      input: 400,
+      attachments: 400,
+    });
+  });
+
+  it("shrink an oversized draft's quotes and attachments so the whole popover fits", () => {
+    const budget = spaceComposerScrollBudget(400, 950, region(500), region(250));
+    // The fixed rows (Send among them) take 200; the rest share 200.
+    expect(budget).toEqual({ input: 120, attachments: 80 });
+    // Measured again once capped (shown at the caps, the content unchanged): the same caps.
+    expect(spaceComposerScrollBudget(400, 400, region(120, 500), region(80, 250))).toEqual(budget);
+  });
+
+  it("give the room a short draft doesn't use to the attachments", () => {
+    expect(spaceComposerScrollBudget(400, 560, region(60), region(400))).toEqual({
+      input: 60,
+      attachments: 240,
+    });
+  });
+
+  it("never cap the input below a usable height", () => {
+    expect(spaceComposerScrollBudget(150, 600, region(300), region(0)).input).toBe(48);
+  });
+
+  it("leave the input region's padding and quotes out of the editor's cap, down to one line", () => {
+    expect(spaceComposerEditorCap(180, 16)).toBe(164);
+    expect(spaceComposerEditorCap(60, 200)).toBe(24);
   });
 });
 

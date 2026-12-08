@@ -39,6 +39,7 @@ import * as capabilities from "@/lib/capabilities";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
 import { switchSessionBeforeNavigate, isWarmSwitchPending } from "@/lib/warmSessionSwitch";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
+import { useSessionNumberHotkeys } from "@/hooks/useSessionNumberHotkeys";
 import { skillsQueryKey } from "@/hooks/useSkills";
 import { childSessionsQueryKey, type ChildSessionInfo } from "@/hooks/useChildSessions";
 import { conversationRegistry } from "@/store/conversationRegistry";
@@ -55,7 +56,25 @@ import * as alwaysSteer from "@/lib/alwaysSteerPreferences";
 import { resetStreamSlotManager } from "@/store/streamSlots";
 import * as sessionsApi from "@/lib/sessionsApi";
 import type { Session } from "@/lib/types";
+import type * as NativeBridgeModule from "@/lib/nativeBridge";
+import { acceptLaunchOffer } from "@/shell/floatingComposer/floatingLaunch";
+import { setSplitOnScreen } from "@/shell/chatPaneToolbarHost";
 import { ChatPage } from "./ChatPage";
+
+// The desktop shell's floating-panel bridge, present only in the launch hand-off test.
+const launchShell = vi.hoisted(() => ({
+  current: undefined as
+    | {
+        takeLaunchOffer: ReturnType<typeof vi.fn>;
+        confirmLaunchOffer: ReturnType<typeof vi.fn>;
+        declineLaunchOffer: ReturnType<typeof vi.fn>;
+      }
+    | undefined,
+}));
+vi.mock("@/lib/nativeBridge", async (importOriginal) => ({
+  ...(await importOriginal<typeof NativeBridgeModule>()),
+  floatingComposerBridge: () => launchShell.current,
+}));
 
 // Observe the committed menu destination without replacing its real actions.
 vi.mock("@/shell/HeaderConversationMenu", async (importOriginal) => {
@@ -152,6 +171,12 @@ function SessionLink({
   );
 }
 
+/** The sidebar's ⌘1…⌘9 keys, over the sessions the test seeds, as a Mac reports them. */
+function SessionNumberKeys() {
+  useSessionNumberHotkeys(["conv_a", "conv_b", "conv_c"], true);
+  return null;
+}
+
 function SubagentRevealProbe() {
   const open = useContext(SubagentPanelOpenerContext);
   return (
@@ -189,6 +214,7 @@ function renderPage(
     sidebar?: boolean;
     shell?: boolean;
     revealProbe?: boolean;
+    numberKeys?: boolean;
     onCommit?: () => void;
   } = {},
 ) {
@@ -226,6 +252,7 @@ function renderPage(
                       <>
                         <RouteCommitLog />
                         {options.revealProbe && <SubagentRevealProbe />}
+                        {options.numberKeys && <SessionNumberKeys />}
                         {options.sidebar && (
                           <TooltipProvider>
                             <Sidebar open onClose={() => {}} />
@@ -347,6 +374,7 @@ function renderHeaderPage(
   configureQueries?: (client: QueryClient) => void,
   betaSearch?: string,
   revealProbe = false,
+  info?: Partial<capabilities.ServerInfo>,
 ) {
   const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   initChatStore(qc);
@@ -402,6 +430,7 @@ function renderHeaderPage(
     initialSearch,
     betaSearch,
     revealProbe,
+    info,
     onCommit: () => frames.push(headerSnapshot()),
   });
   return qc;
@@ -429,6 +458,7 @@ afterEach(() => {
   localStorage.clear();
   sessionStorage.clear();
   consumePendingInitialPrompt("conv_a");
+  launchShell.current = undefined;
   useChatStore.setState(initialStoreState);
   commitLog.length = 0;
   if (vi.isFakeTimers()) vi.clearAllTimers();
@@ -945,6 +975,29 @@ describe("ChatPage warm switch", () => {
     expect(transcriptNode()).not.toBe(alphaSurface);
   });
 
+  it("a session's number key keeps the surface mounted for a live target, as a click does", async () => {
+    const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    initChatStore(qc);
+    seedLiveEntry("conv_a", "alpha transcript");
+    seedLiveEntry("conv_b", "beta transcript");
+    renderPage(qc, { numberKeys: true });
+    await waitFor(() => expect(document.body.textContent).toContain("alpha transcript"));
+    const surfaceBefore = transcriptNode();
+    commitLog.length = 0;
+
+    // A browser's chord for the second session: ⌘⌥2, matched by its key code.
+    act(() => {
+      fireEvent.keyDown(window, { key: "2", code: "Digit2", metaKey: true, altKey: true });
+    });
+
+    expect(window.location.pathname).toBe("/c/conv_b");
+    expect(useChatStore.getState().conversationId).toBe("conv_b");
+    expect(screen.queryByText("Loading conversation…")).toBeNull();
+    expect(transcriptNode()).toBe(surfaceBefore);
+    await waitFor(() => expect(document.body.textContent).toContain("beta transcript"));
+    expect(commitLog.every((commit) => commit.activeConversationId === "conv_b")).toBe(true);
+  });
+
   it("cold target still shows the placeholder", async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
     initChatStore(qc);
@@ -967,6 +1020,76 @@ describe("ChatPage warm switch", () => {
     expect(screen.getByText("Loading conversation…")).toBeInTheDocument();
     expect(transcriptNode()).not.toBe(surfaceBefore);
   });
+
+  it.each([false, true])(
+    "shows a floating-panel launch's prompt and Working until its send (route committed first: %s)",
+    async (routeFirst) => {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      initChatStore(qc);
+      seedLiveEntry("conv_a", "alpha transcript");
+      // conv_c is the launched session, never opened here; its snapshot never lands, so the
+      // page would show the hydrating placeholder for it.
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(() => new Promise<Response>(() => {})),
+      );
+      const send = vi.fn().mockResolvedValue(undefined);
+      useChatStore.setState({ send });
+      renderPage(qc, { deferNavigation: true });
+      await screen.findByText("alpha transcript");
+      launchShell.current = {
+        takeLaunchOffer: vi
+          .fn()
+          .mockResolvedValue({ text: "Fix the build", skill: null, files: [] }),
+        confirmLaunchOffer: vi.fn().mockResolvedValue(true),
+        declineLaunchOffer: vi.fn().mockResolvedValue(true),
+      };
+
+      // The shell routes the page, then offers it the launch's message, usually while the route
+      // still renders, so no page is listening for conv_c yet.
+      window.history.pushState({}, "", "/c/conv_c");
+      const commitRoute = () =>
+        fireEvent.click(screen.getByRole("link", { name: "finish gamma navigation" }));
+      if (routeFirst) {
+        commitRoute();
+        expect(screen.getByText("Loading conversation…")).toBeInTheDocument();
+      }
+      await act(() => acceptLaunchOffer({ offerId: 1, sessionId: "conv_c" }));
+
+      expect(launchShell.current.declineLaunchOffer).not.toHaveBeenCalled();
+      expect(launchShell.current.confirmLaunchOffer).toHaveBeenCalledWith(1);
+      expect(useChatStore.getState()).toMatchObject({
+        conversationId: "conv_c",
+        loadingConversation: true,
+      });
+      expect(screen.queryByText("Loading conversation…")).toBeNull();
+      expect(screen.getByText("Fix the build")).toBeInTheDocument();
+      expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
+
+      if (!routeFirst) commitRoute();
+      expect(commitLog.at(-1)).toMatchObject({
+        urlConvId: "conv_c",
+        activeConversationId: "conv_c",
+      });
+      expect(screen.queryByText("Loading conversation…")).toBeNull();
+      expect(screen.getByText("Fix the build")).toBeInTheDocument();
+      expect(screen.getByTestId("working-indicator")).toBeInTheDocument();
+      expect(send).not.toHaveBeenCalled();
+
+      // Once the session loads, the page sends the prompt once, under the bubble showing it.
+      act(() =>
+        conversationRegistry
+          .peek("conv_c")!
+          .setState({ loadingConversation: false, boundAgentId: "agent_example" }),
+      );
+      await waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+      const [bubble] = useChatStore.getState().pendingUserMessages;
+      expect(send).toHaveBeenCalledWith("Fix the build", "agent_example", [], {
+        pinnedConversationId: "conv_c",
+        reusePendingTempId: bubble!.tempId,
+      });
+    },
+  );
 
   it("keeps C mounted through two warm clicks before the router commits", async () => {
     const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
@@ -1304,11 +1427,11 @@ describe("ChatPage warm switch", () => {
     window.getSelection()?.removeAllRanges();
     window.getSelection()?.addRange(range);
     fireEvent(document, new Event("selectionchange"));
-    expect(screen.getByRole("button", { name: "Reply ↵" })).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Reply" })).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
 
-    expect(screen.queryByRole("button", { name: "Reply ↵" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Reply" })).toBeNull();
     expect(transcriptNode()).toBe(surface);
   });
 });
@@ -1410,7 +1533,9 @@ describe("warm switch panel mask", () => {
     ).not.toBeNull();
     browserSetActive.mockClear();
     fireEvent.click(screen.getByRole("link", { name: "open beta" }));
-    expect(browserSetActive).toHaveBeenCalledWith(null);
+    // Detached once the switch's change settles, before the next paint.
+    await waitFor(() => expect(browserSetActive).toHaveBeenCalledWith(null));
+    expect(browserSetActive).not.toHaveBeenCalledWith("browser-tab:conv_a:docs");
     expect(document.querySelector("[data-native-browser-view]")).toBeNull();
   });
 
@@ -1452,5 +1577,144 @@ describe("warm switch panel mask", () => {
     expect(screen.queryByText("Loading workspace…")).toBeNull();
     expect(readSessionWorkspaceState("conv_a").widthPx).toBe(320);
     expect(readSessionWorkspaceState("conv_b")).toMatchObject({ open: true, widthPx: 420 });
+  });
+});
+
+describe("warm switch main column with the tabs sidebar", () => {
+  /** A wide desktop window: every min-width query matches and no max-width one does. */
+  const stubDesktopWindow = () =>
+    vi.spyOn(window, "matchMedia").mockImplementation(
+      (query: string) =>
+        ({
+          matches: query.includes("min-width"),
+          media: query,
+          onchange: null,
+          addEventListener: () => {},
+          removeEventListener: () => {},
+          addListener: () => {},
+          removeListener: () => {},
+          dispatchEvent: () => false,
+        }) as unknown as MediaQueryList,
+    );
+  const column = () => {
+    const main = document.querySelector<HTMLElement>("main[data-session-id]");
+    return {
+      session: main?.dataset.sessionId ?? null,
+      view: main?.parentElement?.closest<HTMLElement>("[data-main-view]")?.dataset.mainView ?? null,
+      chatPaneStrip: main?.hasAttribute("data-chat-pane-strip") ?? false,
+    };
+  };
+  const tabsSidebar: Partial<capabilities.ServerInfo> = {
+    features: {
+      ...FALLBACK_SERVER_INFO.features,
+      workspace_sidebar_v2: true,
+      floating_panes: true,
+    },
+  };
+
+  afterEach(() => {
+    setSplitOnScreen("conv_a", false);
+    setSplitOnScreen("conv_b", false);
+  });
+
+  it("switches the column with the incoming session's panes before the route commits", async () => {
+    stubDesktopWindow();
+    // B's panes view, kept warm, shows its split; A is a lone chat card.
+    setSplitOnScreen("conv_b", true);
+    renderHeaderPage(false, [], true, undefined, undefined, undefined, false, tabsSidebar);
+    await screen.findByText("alpha transcript");
+    expect(column()).toMatchObject({ session: "conv_a", view: "chat" });
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    expect(commitLog.at(-1)).toMatchObject({ urlConvId: "conv_a", activeConversationId: "conv_b" });
+    // B's split draws its own cards from the first pending frame, not inside A's card.
+    expect(column()).toMatchObject({ session: "conv_b", view: "terminal" });
+
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    expect(column()).toMatchObject({ session: "conv_b", view: "terminal" });
+  });
+
+  it("gives a terminal-first incoming session its chat pane row while the switch is pending", async () => {
+    stubDesktopWindow();
+    renderHeaderPage(
+      false,
+      [],
+      true,
+      undefined,
+      (client) => {
+        const beta = client.getQueryData<Session>(["session", "conv_b"])!;
+        client.setQueryData(["session", "conv_b"], {
+          ...beta,
+          labels: { "omnigent.ui": "terminal" },
+        });
+      },
+      undefined,
+      false,
+      tabsSidebar,
+    );
+    await screen.findByText("alpha transcript");
+    expect(column()).toMatchObject({ session: "conv_a", chatPaneStrip: false });
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    expect(column()).toMatchObject({ session: "conv_b", chatPaneStrip: true });
+  });
+
+  it("keeps the Chat/Terminal switch in the chat pane row, never the header, through the switch", async () => {
+    stubDesktopWindow();
+    renderHeaderPage(
+      false,
+      [],
+      true,
+      undefined,
+      (client) => {
+        for (const id of ["conv_a", "conv_b"]) {
+          const session = client.getQueryData<Session>(["session", id])!;
+          client.setQueryData(["session", id], {
+            ...session,
+            labels: { "omnigent.ui": "terminal" },
+          });
+        }
+      },
+      undefined,
+      false,
+      tabsSidebar,
+    );
+    await screen.findByText("alpha transcript");
+    // The row itself, not <main>, which also carries data-chat-pane-strip.
+    const chatPaneRow = () => screen.queryByRole("group", { name: "Chat pane" });
+    const switchPlaces = () =>
+      [...document.querySelectorAll('[data-testid="view-mode-toggle"]')].map((toggle) =>
+        chatPaneRow()?.contains(toggle)
+          ? "chat pane row"
+          : toggle.closest("header")
+            ? "header"
+            : "elsewhere",
+      );
+    expect(switchPlaces()).toEqual(["chat pane row"]);
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    // The switch shows the routed session's view, so it waits for the route; the row keeps its room.
+    expect(switchPlaces()).toEqual([]);
+    expect(column()).toMatchObject({ session: "conv_b", chatPaneStrip: true });
+    const pendingRow = chatPaneRow();
+    expect(pendingRow).not.toBeNull();
+    expect(pendingRow).not.toHaveAttribute("hidden");
+    expect(pendingRow!.closest("main[data-session-id]")).toHaveAttribute(
+      "data-session-id",
+      "conv_b",
+    );
+
+    fireEvent.click(screen.getByRole("link", { name: "finish beta navigation" }));
+    expect(switchPlaces()).toEqual(["chat pane row"]);
+  });
+
+  it("keeps the column on the routed session without the tabs sidebar", async () => {
+    stubDesktopWindow();
+    setSplitOnScreen("conv_b", true);
+    renderHeaderPage(false, [], true);
+    await screen.findByText("alpha transcript");
+
+    fireEvent.click(screen.getByRole("link", { name: "open beta" }));
+    expect(column().session).toBe("conv_a");
   });
 });

@@ -6371,17 +6371,15 @@ async def test_result_message_usage_populates_turn_complete_usage(
         "extra usage keys from ResultMessage.usage should be forwarded verbatim."
     )
 
-    # context_tokens is the real prompt size = input + cache_creation +
-    # cache_read (500 + 0 + 50). The runner reads this to track context-window
-    # fill; without it the runner falls back to total_tokens (input + output,
-    # non-cached only), which under-counts because the bulk of a long
-    # conversation's prompt lives in cache_read_input_tokens. Note it differs
-    # from total_tokens here (550 != 700) precisely because total ignores the
-    # cached prompt while context includes it.
-    assert turn.usage["context_tokens"] == 550, (
-        f"context_tokens {turn.usage.get('context_tokens')} != 550 (500+0+50) — "
-        "context_tokens must sum input + cache_creation + cache_read so the "
-        "runner reports accurate, accumulating context-window fill."
+    # A one-call turn (num_turns=1): its total is that call's usage, so
+    # context_tokens = input + cache_creation + cache_read + reply
+    # (500 + 0 + 50 + 200). It differs from total_tokens (750 != 700) because
+    # total ignores the cached prompt while context includes it. After a
+    # compaction the total also holds the summarizing call, so it measures nothing.
+    expected_context = None if replacement == "policy" else 750
+    assert turn.usage.get("context_tokens") == expected_context, (
+        f"context_tokens {turn.usage.get('context_tokens')} != {expected_context} — "
+        "context_tokens must sum the call's input, cache buckets and reply."
     )
 
     # The resolved model is forwarded in usage so the server cost path can
@@ -6905,6 +6903,231 @@ async def test_context_tokens_uses_last_call_not_cumulative_on_multi_iteration_t
         f"total_tokens {turn.usage.get('total_tokens')} != 1050 (800+250) — total must "
         "be the cumulative input + output for billing."
     )
+
+
+def _scripted_usage_sdk(turn_scripts: list[list[object]]):
+    """Real SDK message types whose client replays one script per turn."""
+    from claude_agent_sdk import types as sdk_types
+
+    class _FakeSDK(_sdk_types()):
+        AssistantMessage = sdk_types.AssistantMessage
+        UserMessage = sdk_types.UserMessage
+        SystemMessage = sdk_types.SystemMessage
+        StreamEvent = sdk_types.StreamEvent
+        ResultMessage = sdk_types.ResultMessage
+        ClaudeAgentOptions = sdk_types.ClaudeAgentOptions
+        TextBlock = sdk_types.TextBlock
+        ThinkingBlock = sdk_types.ThinkingBlock
+        ToolUseBlock = sdk_types.ToolUseBlock
+        ToolResultBlock = sdk_types.ToolResultBlock
+
+        class ClaudeSDKClient(_SDKClient):
+            async def receive_response(self):
+                for message in turn_scripts.pop(0):
+                    yield message
+
+    return _FakeSDK
+
+
+def _sdk_result(usage: dict[str, int], num_turns: int):
+    from claude_agent_sdk.types import ResultMessage
+
+    return ResultMessage(
+        subtype="result",
+        session_id="s1",
+        result="done",
+        total_cost_usd=0.0,
+        duration_ms=100,
+        duration_api_ms=80,
+        is_error=False,
+        num_turns=num_turns,
+        usage=usage,
+    )
+
+
+async def _run_usage_turns(turn_scripts: list[list[object]]) -> list[dict]:
+    """Drive the real executor through each scripted turn; return each turn's usage."""
+    from omnigent.inner.claude_sdk_executor import ClaudeSDKExecutor
+
+    executor = ClaudeSDKExecutor()
+    usages = []
+    with patch(
+        "omnigent.inner.claude_sdk_executor._ensure_sdk",
+        return_value=_scripted_usage_sdk(turn_scripts),
+    ):
+        while turn_scripts:
+            events = [
+                event
+                async for event in executor.run_turn([{"role": "user", "content": "hi"}], [], "")
+            ]
+            turn = next(event for event in events if isinstance(event, TurnComplete))
+            assert turn.usage is not None
+            usages.append(turn.usage)
+    await executor.close()
+    return usages
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("streaming", [False, True], ids=["non_streaming", "streaming"])
+async def test_context_tokens_measure_last_main_call_with_subagent_traffic(
+    streaming: bool,
+) -> None:
+    """Context is the last main-session call's prompt plus reply; billing sums every call.
+
+    The turn reads a file, delegates to a subagent, and replies. Subagent calls
+    (``parent_tool_use_id`` set) arrive mid-turn and again after the final main
+    call, as a background agent's would; neither may move the parent's meter.
+    """
+    from claude_agent_sdk.types import (
+        AssistantMessage,
+        StreamEvent,
+        TextBlock,
+        ToolResultBlock,
+        ToolUseBlock,
+        UserMessage,
+    )
+
+    first_call = {
+        "input_tokens": 300,
+        "cache_creation_input_tokens": 200,
+        "cache_read_input_tokens": 10000,
+        "output_tokens": 40,
+    }
+    final_call = {
+        "input_tokens": 500,
+        "cache_creation_input_tokens": 0,
+        "cache_read_input_tokens": 10540,
+        "output_tokens": 60,
+    }
+    subagent_call = {"input_tokens": 90000, "output_tokens": 900}
+    turn_total = {
+        "input_tokens": 800,
+        "cache_creation_input_tokens": 200,
+        "cache_read_input_tokens": 20540,
+        "output_tokens": 100,
+    }
+
+    def call(blocks, usage, parent=None):
+        messages: list[object] = []
+        if streaming:
+            # The prompt arrives first; the reply's size only in message_delta.
+            prompt = {**usage, "output_tokens": 1}
+            messages += [
+                StreamEvent(
+                    uuid="u",
+                    session_id="s1",
+                    event={"type": "message_start", "message": {"usage": prompt}},
+                    parent_tool_use_id=parent,
+                ),
+                StreamEvent(
+                    uuid="u",
+                    session_id="s1",
+                    event={
+                        "type": "message_delta",
+                        "usage": {"output_tokens": usage["output_tokens"]},
+                    },
+                    parent_tool_use_id=parent,
+                ),
+            ]
+            # A streamed AssistantMessage carries the stale message_start usage.
+            usage = prompt
+        messages.append(
+            AssistantMessage(
+                content=blocks, model="claude-sonnet-4", parent_tool_use_id=parent, usage=usage
+            )
+        )
+        return messages
+
+    script = [
+        *call([ToolUseBlock(id="toolu_read", name="Read", input={})], first_call),
+        UserMessage(content=[ToolResultBlock(tool_use_id="toolu_read", content="x")]),
+        *call([TextBlock(text="sub")], subagent_call, parent="toolu_task"),
+        *call([TextBlock(text="done")], final_call),
+        *call([TextBlock(text="late")], subagent_call, parent="toolu_task"),
+        _sdk_result(turn_total, num_turns=2),
+    ]
+
+    [usage] = await _run_usage_turns([script])
+
+    # 500 + 0 + 10540 + 60: the final main call's prompt and reply, not the
+    # turn total (21540 + 100) and not a subagent's call.
+    assert usage["context_tokens"] == 11100
+    assert usage["input_tokens"] == 800
+    assert usage["output_tokens"] == 100
+    assert usage["total_tokens"] == 900
+    assert usage["cache_read_input_tokens"] == 20540
+    assert usage["cache_creation_input_tokens"] == 200
+
+
+@pytest.mark.asyncio
+async def test_context_tokens_not_measured_from_multi_call_turn_total() -> None:
+    """A provider that reports only a multi-call turn total measures no context.
+
+    A one-call turn's total is that call, so it measures the window. A later
+    multi-call turn without per-call usage keeps that reading until compaction
+    makes it stale; after that it reports no ``context_tokens`` until a call
+    made after compaction measures the window again.
+    """
+    from claude_agent_sdk.types import AssistantMessage, StreamEvent, SystemMessage, TextBlock
+
+    def reply():
+        return AssistantMessage(content=[TextBlock(text="ok")], model="claude-sonnet-4")
+
+    single_call_total = {"input_tokens": 500, "cache_read_input_tokens": 50, "output_tokens": 200}
+    multi_call_total = {
+        "input_tokens": 3000,
+        "cache_read_input_tokens": 30000,
+        "output_tokens": 400,
+    }
+    pre_compaction_call = StreamEvent(
+        uuid="u",
+        session_id="s1",
+        event={"type": "message_start", "message": {"usage": {"input_tokens": 150000}}},
+    )
+
+    post_compaction_call = [
+        StreamEvent(
+            uuid="u",
+            session_id="s1",
+            event={"type": "message_start", "message": {"usage": {"input_tokens": 9000}}},
+        ),
+        StreamEvent(
+            uuid="u",
+            session_id="s1",
+            event={"type": "message_delta", "usage": {"output_tokens": 30}},
+        ),
+    ]
+
+    measured, carried, compacted, after_compaction, remeasured = await _run_usage_turns(
+        [
+            [reply(), _sdk_result(single_call_total, num_turns=1)],
+            [reply(), reply(), _sdk_result(multi_call_total, num_turns=3)],
+            [
+                pre_compaction_call,
+                SystemMessage(subtype="compact_boundary", data={}),
+                reply(),
+                _sdk_result(multi_call_total, num_turns=2),
+            ],
+            [reply(), reply(), _sdk_result(multi_call_total, num_turns=3)],
+            [
+                pre_compaction_call,
+                SystemMessage(subtype="compact_boundary", data={}),
+                *post_compaction_call,
+                reply(),
+                _sdk_result(multi_call_total, num_turns=2),
+            ],
+        ]
+    )
+    assert measured["context_tokens"] == 750
+    assert carried["context_tokens"] == 750
+    assert carried["input_tokens"] == 3000
+    assert carried["output_tokens"] == 400
+    assert carried["total_tokens"] == 3400
+    assert "context_tokens" not in compacted
+    assert "context_tokens" not in after_compaction
+    assert after_compaction["total_tokens"] == 3400
+    # A call made after compaction measures the window again.
+    assert remeasured["context_tokens"] == 9030
 
 
 @pytest.mark.asyncio

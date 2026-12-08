@@ -9,7 +9,7 @@ it; :func:`require_agent_origin` is the one that refuses unverified agent reques
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fastapi import Request
 from starlette.requests import HTTPConnection
@@ -21,6 +21,7 @@ from omnigent.runner.identity import (
     token_bound_runner_id,
 )
 from omnigent.server.auth import RESERVED_USER_LOCAL, AuthProvider, bind_host_is_loopback
+from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
 from omnigent.server.routes.runner_tunnel import _expected_runner_id_from_headers
 from omnigent.server.session_orchestration import require_owned_session
 from omnigent.stores import ConversationStore, PermissionStore
@@ -48,9 +49,11 @@ class AgentOrigin:
     runner_id: str | None = None
     #: What a named source session lacked, e.g. ``"an owned source session"``.
     missing: str | None = None
-    #: Whether the token's runner hosts more sessions than are checked. If it does, no
-    #: session is verified, rather than an arbitrary subset of them.
+    #: Whether the runner exceeded the lookup limit or a bound session's parent
+    #: chain could not be resolved. No partial set of sessions is verified.
     overflow: bool = False
+    #: The verified named source, including its level cap, reused by mutation guards.
+    source: Conversation | None = field(default=None, compare=False, repr=False)
 
 
 def is_agent_connection(connection: HTTPConnection) -> bool:
@@ -61,6 +64,29 @@ def is_agent_connection(connection: HTTPConnection) -> bool:
     )
 
 
+def _parent_chain_is_unresolved(
+    session: Conversation, conversation_store: ConversationStore
+) -> bool:
+    """Check whether ownership failed before reaching a root session.
+
+    A chain that cannot be followed cannot prove whose session it is, even on a
+    shared runner. Token-only calls must then verify nothing rather than guess.
+    """
+    seen: set[str] = set()
+    # Use the same chain limit as require_owned_session.
+    for _ in range(32):
+        if session.id in seen:
+            return True
+        seen.add(session.id)
+        if session.parent_conversation_id is None:
+            return False
+        parent = conversation_store.get_conversation(session.parent_conversation_id, label_keys=())
+        if parent is None:
+            return True
+        session = parent
+    return True
+
+
 def resolve_agent_origin(
     connection: HTTPConnection,
     *,
@@ -68,6 +94,7 @@ def resolve_agent_origin(
     auth_provider: AuthProvider | None,
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
+    extra_label_keys: tuple[str, ...] = (),
 ) -> AgentOrigin:
     """Verify the session and runner an agent's request claims to come from.
 
@@ -77,7 +104,7 @@ def resolve_agent_origin(
       unless the session is bound to a token's runner.
     - Without a named session, a runner token speaks for the caller's sessions bound
       to its runner. A runner with more than :data:`MAX_RUNNER_SESSIONS` sessions
-      reports an overflow instead.
+      reports an overflow instead, as does a runner with an unresolved bound session.
     - Anything else verifies no session.
 
     The token-only answer may name several sessions. A limit that restricts agents
@@ -98,12 +125,17 @@ def resolve_agent_origin(
         return AgentOrigin(is_agent=False)
     auth_off = auth_provider is None or owner == RESERVED_USER_LOCAL
 
-    def owned(session_id: str) -> Conversation | None:
+    def owned(session_id: str, *, allow_inactive: bool = False) -> Conversation | None:
         if owner is None or permission_store is None:
             return None
         try:
             return require_owned_session(
-                session_id, owner, conversation_store, permission_store, label_keys=()
+                session_id,
+                owner,
+                conversation_store,
+                permission_store,
+                allow_inactive=allow_inactive,
+                label_keys=(_TURN_LEVEL_CAP_LABEL, *extra_label_keys),
             )
         except OmnigentError:
             return None
@@ -121,9 +153,13 @@ def resolve_agent_origin(
         )
         if len(bound) > MAX_RUNNER_SESSIONS:
             return AgentOrigin(is_agent=True, overflow=True)
-        session_ids = frozenset(
-            session.id for session in bound if auth_off or owned(session.id) is not None
-        )
+        verified: set[str] = set()
+        for session in bound:
+            if auth_off or owned(session.id, allow_inactive=True) is not None:
+                verified.add(session.id)
+            elif _parent_chain_is_unresolved(session, conversation_store):
+                return AgentOrigin(is_agent=True, overflow=True)
+        session_ids = frozenset(verified)
         return AgentOrigin(
             is_agent=True, session_ids=session_ids, runner_id=runner_id if session_ids else None
         )
@@ -131,9 +167,13 @@ def resolve_agent_origin(
     source_id = (connection.headers.get(ORCHESTRATION_SOURCE_HEADER) or "").strip()
     if not source_id or (not auth_off and permission_store is None):
         return AgentOrigin(is_agent=True, missing="a source session")
-    # One local user owns every session with auth off; the runner binding is still checked.
+    # One local user owns every session with auth off; the runner binding is still checked,
+    # and the source loads the same cap labels as on the authenticated path.
     source = (
-        conversation_store.get_conversation(normalize_uuid(source_id) or source_id, label_keys=())
+        conversation_store.get_conversation(
+            normalize_uuid(source_id) or source_id,
+            label_keys=(_TURN_LEVEL_CAP_LABEL, *extra_label_keys),
+        )
         if auth_off
         else owned(source_id)
     )
@@ -154,7 +194,10 @@ def resolve_agent_origin(
     ):
         return AgentOrigin(is_agent=True, missing="the source session's bound runner")
     return AgentOrigin(
-        is_agent=True, session_ids=frozenset({source.id}), runner_id=source.runner_id
+        is_agent=True,
+        session_ids=frozenset({source.id}),
+        runner_id=source.runner_id,
+        source=source,
     )
 
 
@@ -238,6 +281,7 @@ def require_agent_origin(
     conversation_store: ConversationStore,
     permission_store: PermissionStore | None,
     required: bool = False,
+    extra_label_keys: tuple[str, ...] = (),
 ) -> str | None:
     """Bind a runner-marked request to the owner's source session and runner.
 
@@ -266,7 +310,9 @@ def require_agent_origin(
         auth_provider=auth_provider,
         conversation_store=conversation_store,
         permission_store=permission_store,
+        extra_label_keys=extra_label_keys,
     )
+    request.state.verified_agent_origin = origin
     if origin.missing is not None:
         raise OmnigentError(f"{action} require {origin.missing}", code=ErrorCode.FORBIDDEN)
     (verified_id,) = origin.session_ids

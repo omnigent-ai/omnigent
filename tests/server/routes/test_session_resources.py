@@ -55,6 +55,7 @@ from omnigent.server.routes._gzip_route import (
 )
 from omnigent.server.routes.sessions import _ancestor_session_ids, create_sessions_router
 from omnigent.server.schemas import SessionEventInput
+from omnigent.stores.conversation_store import DeliveryClaim
 from omnigent.stores.conversation_store.sqlalchemy_store import SqlAlchemyConversationStore
 from omnigent.stores.host_store import HostStore
 from tests._helpers.polling import poll_until_async
@@ -252,6 +253,8 @@ class _ConversationStore:
         self,
         conversation_id: str,
         items: list[Any],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
     ) -> list[Any]:
         """Record appended items and return them with fake ids.
 
@@ -3788,6 +3791,87 @@ async def test_the_server_vouches_for_its_prs_and_owns_unlinks(
     assert runner.post_json_calls[-1][1]["action"] == "remove"
 
 
+def _association_reply(selected: str | None = None) -> dict[str, object]:
+    """A newer runner's answer to a link or unlink that asked for only the session's links."""
+    first = {**_reported_pr(_FIRST_PR, 42, "attached"), "state": "OPEN", "title": "Ship it"}
+    return {
+        "reply": "association",
+        "tracking_available": True,
+        "prs": [first, _reported_pr(_SECOND_PR, 7, "inferred")],
+        **({"selected_pr_url": selected} if selected else {}),
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("runner_reply", ["association", "full"], ids=["new_runner", "old_runner"])
+async def test_links_and_unlinks_ask_for_only_the_sessions_links(
+    pr_client: httpx.AsyncClient, runner_reply: str
+) -> None:
+    """A client's opt-in and every unlink reach the runner; an older runner's full read works."""
+    payload = _association_reply(_FIRST_PR) if runner_reply == "association" else _pr_info()
+    runner = _FakeRunnerClient(payload=payload)
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    path = f"/v1/sessions/{_PR_SESSION}/resources/github/prs"
+
+    # An older web client sends no opt-in, so the runner reads the whole panel as before.
+    plain = await pr_client.post(path, json={"url": _FIRST_PR, "action": "attach"})
+    assert plain.status_code == 200, plain.text
+    assert "reply" not in runner.post_json_calls[-1][1]
+
+    linked = await pr_client.post(
+        path, json={"url": _FIRST_PR, "action": "attach", "reply": "association"}
+    )
+    assert linked.status_code == 200, linked.text
+    assert runner.post_json_calls[-1][1]["reply"] == "association"
+    assert linked.json()["selected_pr_url"] == _FIRST_PR
+    assert [pr["url"] for pr in linked.json()["prs"]] == [_FIRST_PR, _SECOND_PR]
+    listed = await pr_client.get(f"/v1/sessions/{_PR_SESSION}/pull-requests")
+    assert (listed.json()["data"][0]["title"], listed.json()["data"][0]["state"]) == (
+        "Ship it",
+        "OPEN",
+    )
+
+    unlinked = await pr_client.delete(
+        f"/v1/sessions/{_PR_SESSION}/pull-requests", params={"url": _FIRST_PR}
+    )
+    assert unlinked.status_code == 200, unlinked.text
+    forwarded = runner.post_json_calls[-1][1]
+    assert (forwarded["action"], forwarded["reply"]) == ("remove", "association")
+    assert [pr["url"] for pr in unlinked.json()["data"]] == [_SECOND_PR]
+
+
+@pytest.mark.asyncio
+async def test_a_reply_with_only_links_does_not_count_as_a_read_of_their_states(
+    runner_globals_reset: None, db_uri: str
+) -> None:
+    """A turn's end still asks for a refresh after a link that read no PR states."""
+    del runner_globals_reset
+    noted: list[str] = []
+
+    class _Refresher:
+        def bind(self, _refresh: Any) -> None:
+            pass
+
+        def note_read(self, session_id: str, _requested_at: float) -> None:
+            noted.append(session_id)
+
+    app = _pr_app(db_uri, pull_request_refresher=_Refresher())
+    runner = _FakeRunnerClient(payload=_association_reply(_FIRST_PR))
+    set_runner_router(_FakeRunnerRouter(runner))  # type: ignore[arg-type]
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://server"
+    ) as client:
+        path = f"/v1/sessions/{_PR_SESSION}/resources/github"
+        linked = await client.post(
+            f"{path}/prs", json={"url": _FIRST_PR, "action": "attach", "reply": "association"}
+        )
+        assert linked.status_code == 200, linked.text
+        assert noted == []
+        runner._payload = _pr_info()
+        assert (await client.get(path)).status_code == 200
+        assert noted == [_PR_SESSION]
+
+
 @pytest.mark.asyncio
 async def test_a_cached_runner_answer_does_not_replace_a_newer_stored_state(
     pr_client: httpx.AsyncClient,
@@ -6985,7 +7069,13 @@ async def test_kiro_duplicate_repost_restores_skipped_entries_unpersisted() -> N
     class _DedupingStore(_ConversationStore):
         """Store whose matched item is already persisted: every append dedupes."""
 
-        def append(self, conversation_id: str, items: list[Any]) -> list[Any]:
+        def append(
+            self,
+            conversation_id: str,
+            items: list[Any],
+            *,
+            delivery_claim: DeliveryClaim | None = None,
+        ) -> list[Any]:
             result = [
                 ConversationItem(
                     id=item.stable_id or f"item_{i}",
@@ -7455,14 +7545,20 @@ class _BlockingStore(_ConversationStore):
         self.release_first_append = threading.Event()
         self.append_count = 0
 
-    def append(self, conversation_id: str, items: list[Any]) -> list[Any]:
+    def append(
+        self,
+        conversation_id: str,
+        items: list[Any],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
+    ) -> list[Any]:
         self.append_count += 1
         if self.append_count == 1:
             self.first_append_started.set()
             assert self.release_first_append.wait(timeout=5)
             if self.fail_first_append:
                 raise RuntimeError("database unavailable")
-        return super().append(conversation_id, items)
+        return super().append(conversation_id, items, delivery_claim=delivery_claim)
 
 
 class _FailOnceStore(_ConversationStore):
@@ -7472,11 +7568,17 @@ class _FailOnceStore(_ConversationStore):
         super().__init__()
         self.failures_left = 1
 
-    def append(self, conversation_id: str, items: list[Any]) -> list[Any]:
+    def append(
+        self,
+        conversation_id: str,
+        items: list[Any],
+        *,
+        delivery_claim: DeliveryClaim | None = None,
+    ) -> list[Any]:
         if self.failures_left:
             self.failures_left -= 1
             raise RuntimeError("database unavailable")
-        return super().append(conversation_id, items)
+        return super().append(conversation_id, items, delivery_claim=delivery_claim)
 
 
 @pytest.mark.asyncio

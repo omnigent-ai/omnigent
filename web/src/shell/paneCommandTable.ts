@@ -7,7 +7,7 @@ export type PaneMenu = "context" | "pane" | "palette";
 export interface PaneCommandEntry {
   readonly id: string;
   readonly label: string;
-  /** The label while the command's state is on, such as Restore Panes while one is maximized. */
+  /** The label while the command's state is on, such as Restore panes while one is maximized. */
   readonly checkedLabel?: string;
   /** Entries in different groups get a separator between them. */
   readonly group: string;
@@ -20,41 +20,41 @@ const PANE_COMMAND_DEFINITIONS = [
   { id: "find", label: "Find…", group: "buffer", menus: ["context", "palette"] },
   {
     id: "clear-scrollback",
-    label: "Clear Scrollback",
+    label: "Clear scrollback",
     group: "buffer",
     menus: ["context", "pane"],
   },
   {
     id: "terminal.splitRight",
-    label: "Split Right",
+    label: "Split right",
     group: "panes",
     menus: ["context", "pane", "palette"],
   },
   {
     id: "terminal.splitDown",
-    label: "Split Down",
+    label: "Split down",
     group: "panes",
     menus: ["context", "pane", "palette"],
   },
   {
     id: "terminal.toggleZoom",
-    label: "Maximize Pane",
-    checkedLabel: "Restore Panes",
+    label: "Maximize pane",
+    checkedLabel: "Restore panes",
     group: "panes",
     menus: ["context", "pane"],
   },
-  { id: "terminal.equalize", label: "Equalize Panes", group: "panes", menus: ["pane", "palette"] },
+  { id: "terminal.equalize", label: "Equalize panes", group: "panes", menus: ["pane", "palette"] },
   // ⌘K's, for the pane you're in: it lists where the pane can go.
-  { id: "terminal.movePane", label: "Move Pane…", group: "panes", menus: ["palette"] },
-  { id: "terminal.swapLeft", label: "Swap with Pane Left", group: "panes", menus: ["palette"] },
-  { id: "terminal.swapRight", label: "Swap with Pane Right", group: "panes", menus: ["palette"] },
-  { id: "terminal.swapUp", label: "Swap with Pane Above", group: "panes", menus: ["palette"] },
-  { id: "terminal.swapDown", label: "Swap with Pane Below", group: "panes", menus: ["palette"] },
-  { id: "terminal.focusLeft", label: "Focus Pane Left", group: "focus", menus: ["palette"] },
-  { id: "terminal.focusRight", label: "Focus Pane Right", group: "focus", menus: ["palette"] },
-  { id: "terminal.focusUp", label: "Focus Pane Above", group: "focus", menus: ["palette"] },
-  { id: "terminal.focusDown", label: "Focus Pane Below", group: "focus", menus: ["palette"] },
-  { id: "close", label: "Close Pane", group: "terminal", menus: ["context", "pane", "palette"] },
+  { id: "terminal.movePane", label: "Move pane…", group: "panes", menus: ["palette"] },
+  { id: "terminal.swapLeft", label: "Swap with pane left", group: "panes", menus: ["palette"] },
+  { id: "terminal.swapRight", label: "Swap with pane right", group: "panes", menus: ["palette"] },
+  { id: "terminal.swapUp", label: "Swap with pane above", group: "panes", menus: ["palette"] },
+  { id: "terminal.swapDown", label: "Swap with pane below", group: "panes", menus: ["palette"] },
+  { id: "terminal.focusLeft", label: "Focus pane left", group: "focus", menus: ["palette"] },
+  { id: "terminal.focusRight", label: "Focus pane right", group: "focus", menus: ["palette"] },
+  { id: "terminal.focusUp", label: "Focus pane above", group: "focus", menus: ["palette"] },
+  { id: "terminal.focusDown", label: "Focus pane below", group: "focus", menus: ["palette"] },
+  { id: "close", label: "Close pane", group: "terminal", menus: ["context", "pane", "palette"] },
 ] as const satisfies readonly PaneCommandEntry[];
 
 export type PaneCommandId = (typeof PANE_COMMAND_DEFINITIONS)[number]["id"];
