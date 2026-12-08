@@ -145,7 +145,7 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
         )
     )
     delivery = InProcessTurnDelivery(app, inputs)
-    now = [time.time()]
+    now = [0.0]
     replacements = {}
     stop_on_clock: set[int] = set()
 
@@ -198,7 +198,7 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                     }
                     else "Bash"
                 )
-                stores.append(
+                (call,) = stores.append(
                     worker.id,
                     [
                         NewConversationItem(
@@ -213,6 +213,8 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                         )
                     ],
                 )
+                # Slow setup must not consume the fake clock's overdue margin.
+                now[0] = max(now[0], call.created_at)
         check = StuckToolCallCheck(
             factory,
             stores,
@@ -230,7 +232,7 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                     workers.append(extra.id)
                     stores.set_session_live_status(extra.id, "running")
                     _session_status_cache[extra.id] = "running"
-                    stores.append(
+                    (call,) = stores.append(
                         extra.id,
                         [
                             NewConversationItem(
@@ -245,6 +247,7 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                             )
                         ],
                     )
+                    now[0] = max(now[0], call.created_at)
             now[0] += 21 * 60
             with recorded_statements(db_uri) as first_pass:
                 await check.check_once()
