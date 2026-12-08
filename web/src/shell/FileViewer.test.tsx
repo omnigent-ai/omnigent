@@ -15,7 +15,16 @@
 //      comments panel is open — never from merely opening the file.
 
 import { type ComponentProps, useMemo } from "react";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import {
+  act,
+  cleanup,
+  fireEvent,
+  render,
+  renderHook,
+  screen,
+  waitFor,
+  within,
+} from "@testing-library/react";
 import { QueryClient, QueryClientProvider, type UseQueryResult } from "@tanstack/react-query";
 import { MemoryRouter, useSearchParams } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -230,6 +239,8 @@ import { encodePdfAnchor } from "./pdfCommentHelpers";
 import {
   DEFAULT_FILE_VIEW_PREFERENCES,
   readFileViewPreferences,
+  useFileViewPreference,
+  writeFileViewPreference,
   writeFileViewPreferences,
 } from "@/lib/fileViewPreferences";
 import type { ChangedSort } from "./FlatFileList";
@@ -2215,6 +2226,30 @@ describe("FileViewer view-preference persistence across refresh", () => {
     fireEvent.click(screen.getByRole("button", { name: "Show diff" }));
     expect(await screen.findByTestId("diff-viewer")).toBeInTheDocument();
     expect(readFileViewPreferences()).toMatchObject({ diffActive: true, stickyScroll: false });
+  });
+
+  it("keeps the layout, whitespace and wrapping another view chose when it toggles Show diff", async () => {
+    useCommentsMock.mockReturnValue(makeCommentsQuery([]));
+    // Mounted on the defaults, as a viewer left open in another pane.
+    render(viewerTree({ open: true }));
+    const observer = renderHook(() => useFileViewPreference("diffLayout"));
+    // Diffs chooses split, hidden whitespace and wrapping.
+    act(() => {
+      writeFileViewPreference("diffLayout", "split");
+      writeFileViewPreference("hideWhitespace", true);
+      writeFileViewPreference("wrapLines", true);
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Show diff" }));
+    expect(await screen.findByTestId("diff-viewer")).toBeInTheDocument();
+    expect(readFileViewPreferences()).toMatchObject({
+      diffActive: true,
+      diffLayout: "split",
+      hideWhitespace: true,
+      wrapLines: true,
+    });
+    expect(observer.result.current).toBe("split");
+    // The viewer shows the choice too: its toggle offers the other layout.
+    expect(screen.getByRole("button", { name: "Unified view" })).toBeInTheDocument();
   });
 
   it("?diff=1 forces diff on even when the persisted preference is diff-off", async () => {

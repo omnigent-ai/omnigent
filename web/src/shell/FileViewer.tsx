@@ -134,7 +134,12 @@ import { copyText } from "@/lib/clipboard";
 import { absoluteWorkspacePath } from "@/lib/composerContext";
 import { isFileComment } from "@/lib/localReviewComments";
 import { useIsMobileViewport } from "@/hooks/useIsMobileViewport";
-import { readFileViewPreferences, writeFileViewPreferences } from "@/lib/fileViewPreferences";
+import {
+  readFileViewPreferences,
+  useFileViewPreference,
+  writeFileViewPreference,
+  writeFileViewPreferences,
+} from "@/lib/fileViewPreferences";
 import { isComponentFindActive } from "@/lib/findRouting";
 import { hasCommandModifier } from "@/lib/hotkeys";
 import { type ChangedSort, groupChangedFiles } from "./FlatFileList";
@@ -1090,13 +1095,10 @@ function FileViewerBody({
         // The mounted viewer retries initialization and surfaces load errors.
       });
   }, [prepareDiff, lang]);
-  const [diffLayout, setDiffLayout] = useState<"unified" | "split">(
-    () => persistedPrefsRef.current.diffLayout,
-  );
-  const [hideWhitespace, setHideWhitespace] = useState(
-    () => persistedPrefsRef.current.hideWhitespace,
-  );
-  const [wrapLines, setWrapLines] = useState(() => persistedPrefsRef.current.wrapLines);
+  // Shared live with every review, so a choice made in Diffs shows here and isn't written back over.
+  const diffLayout = useFileViewPreference("diffLayout");
+  const hideWhitespace = useFileViewPreference("hideWhitespace");
+  const wrapLines = useFileViewPreference("wrapLines");
   const [previewableViewMode, setPreviewableViewMode] = useState<"editor" | "preview" | "source">(
     () => persistedPrefsRef.current.previewableViewMode,
   );
@@ -1142,20 +1144,13 @@ function FileViewerBody({
     }
   }, [markdownSourceFallback, conversationId, path]);
 
-  // Persist the global view preferences so they survive a refresh. commentsOpen
+  // Persist this viewer's own preferences so they survive a refresh. commentsOpen
   // is intentionally excluded — it's contextual (per-open), not a sticky
-  // preference. Idempotent on mount (writes back the seeded values). Fields this viewer
-  // doesn't show, such as the CodeMirror viewer's sticky scroll, keep their saved value.
+  // preference. Idempotent on mount (writes back the seeded values). The rest, such as the
+  // layout another view just chose, keep their saved value.
   useEffect(() => {
-    writeFileViewPreferences({
-      ...readFileViewPreferences(),
-      diffActive,
-      diffLayout,
-      previewableViewMode,
-      hideWhitespace,
-      wrapLines,
-    });
-  }, [diffActive, diffLayout, previewableViewMode, hideWhitespace, wrapLines]);
+    writeFileViewPreferences({ ...readFileViewPreferences(), diffActive, previewableViewMode });
+  }, [diffActive, previewableViewMode]);
   // Markdown supports all three previewable modes (preview / editor / source).
   // HTML and notebooks have no rich-text editor, so their "editor" preference
   // falls back to the rendered preview; "preview" / "source" pass through. The shared
@@ -1631,7 +1626,8 @@ function FileViewerBody({
         ) : (
           <RowsIcon className="size-4" />
         ),
-      onSelect: () => setDiffLayout((l) => (l === "unified" ? "split" : "unified")),
+      onSelect: () =>
+        writeFileViewPreference("diffLayout", diffLayout === "unified" ? "split" : "unified"),
     });
   }
   // One "⋯" menu holds Find, Download, Open in GitHub, Wrap lines (Monaco views) and
@@ -1694,7 +1690,7 @@ function FileViewerBody({
       icon: <WrapTextIcon className="size-4" />,
       active: wrapLines,
       keepOpen: true,
-      onSelect: () => setWrapLines((prev) => !prev),
+      onSelect: () => writeFileViewPreference("wrapLines", !wrapLines),
     });
   }
   if (viewMode === "diff") {
@@ -1706,7 +1702,7 @@ function FileViewerBody({
       keepOpen: true,
       // The eye icon already flips open/closed to show state — no check needed.
       noActiveCheck: true,
-      onSelect: () => setHideWhitespace((prev) => !prev),
+      onSelect: () => writeFileViewPreference("hideWhitespace", !hideWhitespace),
     });
   }
   toolbarActions.push({
