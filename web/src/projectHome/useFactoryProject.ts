@@ -84,6 +84,9 @@ export function useFactoryProject(projectName: string): {
     queryFn: () => getFactorySettings(candidateId!),
     enabled: featureOn && candidateId !== null,
     retry: false,
+    // A 404 means Factory is off. Pages mount more readers once the lookup settles, so
+    // refetching an error on mount would flip back to pending and loop.
+    retryOnMount: false,
     staleTime: 30_000,
   });
   const unavailable = settings.error instanceof ApiError && settings.error.status === 404;
