@@ -50,9 +50,20 @@ def _type_sql(column: Mapping[str, Any]) -> str:
     return column["type"].compile(dialect=op.get_bind().dialect).upper()
 
 
+def _expected_bigint_sql() -> str:
+    # CockroachDB reflects its INT8 columns as SQLAlchemy Integer.
+    return "INTEGER" if op.get_bind().dialect.name == "cockroachdb" else "BIGINT"
+
+
+def _validate_writable_column(table: str, column: Mapping[str, Any]) -> None:
+    if column.get("computed") is not None or column.get("identity") is not None:
+        raise RuntimeError(f"{table}.{column['name']} must be an ordinary writable column")
+
+
 def _validate_number_column(column: Mapping[str, Any]) -> None:
+    _validate_writable_column(_TICKETS, column)
     actual = (_type_sql(column), bool(column["nullable"]), column["default"])
-    expected = ("BIGINT", True, None)
+    expected = (_expected_bigint_sql(), True, None)
     if actual != expected:
         raise RuntimeError(
             f"{_TICKETS}.{_NUMBER} has definition {actual!r}; expected {expected!r}"
@@ -70,9 +81,26 @@ def _number_column() -> ReflectedColumn | None:
     )
 
 
+def _is_default_index_option(name: str, value: Any) -> bool:
+    if value is None or value is False:
+        return True
+    if isinstance(value, (dict, list, tuple)) and not value:
+        return True
+    return name.endswith("_using") and value == "btree"
+
+
 def _validate_number_index(index: Mapping[str, Any]) -> None:
-    actual = (index["column_names"], bool(index["unique"]))
-    expected = (_NUMBER_INDEX_COLUMNS, True)
+    dialect_options = index.get("dialect_options") or {}
+    has_nondefault_options = any(
+        not _is_default_index_option(name, value) for name, value in dialect_options.items()
+    )
+    actual = (
+        index["column_names"],
+        bool(index["unique"]),
+        has_nondefault_options,
+        bool(index.get("include_columns")),
+    )
+    expected = (_NUMBER_INDEX_COLUMNS, True, False, False)
     if actual != expected:
         raise RuntimeError(f"{_NUMBER_INDEX} has definition {actual!r}; expected {expected!r}")
 
@@ -95,13 +123,23 @@ def _validate_postgres_number_index(index: Mapping[str, Any]) -> None:
         )
 
 
+def _postgres_nulls_not_distinct_expression(
+    server_version: tuple[int, ...] | None,
+) -> str:
+    return "i.indnullsnotdistinct" if (server_version or ()) >= (15,) else "false"
+
+
 def _postgres_number_index() -> dict[str, Any] | None:
+    server_version = op.get_bind().dialect.server_version_info
+    nulls_not_distinct = _postgres_nulls_not_distinct_expression(server_version)
+    nulls_not_distinct_group = ", i.indnullsnotdistinct" if (server_version or ()) >= (15,) else ""
     row = (
         op.get_bind()
         .execute(
             sa.text(
                 "SELECT i.indisvalid, n.nspname, i.indisunique, "
-                "i.indnullsnotdistinct, am.amname AS access_method, "
+                f"{nulls_not_distinct} AS indnullsnotdistinct, "
+                "am.amname AS access_method, "
                 "i.indpred IS NULL AS covers_all_rows, "
                 "i.indexprs IS NULL AS uses_plain_columns, "
                 "i.indnkeyatts = i.indnatts AS has_only_key_columns, "
@@ -114,8 +152,9 @@ def _postgres_number_index() -> dict[str, Any] | None:
                 "ON k.ordinality <= i.indnkeyatts "
                 "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
                 "WHERE i.indrelid = to_regclass(:table) AND c.relname = :name "
-                "GROUP BY i.indisvalid, n.nspname, i.indisunique, "
-                "i.indnullsnotdistinct, am.amname, i.indpred IS NULL, i.indexprs IS NULL, "
+                "GROUP BY i.indisvalid, n.nspname, i.indisunique"
+                f"{nulls_not_distinct_group}, am.amname, i.indpred IS NULL, "
+                "i.indexprs IS NULL, "
                 "i.indnkeyatts, i.indnatts"
             ),
             {"table": _TICKETS, "name": _NUMBER_INDEX},
@@ -149,10 +188,11 @@ def _validate_counter_table() -> None:
     expected_types = {
         "workspace_id": _type_sql(ticket_columns["workspace_id"]),
         "project_id": _type_sql(ticket_columns["project_id"]),
-        "last_number": "BIGINT",
+        "last_number": _expected_bigint_sql(),
     }
     expected_nullable = dict.fromkeys(_COUNTER_COLUMNS, False)
     for column in columns:
+        _validate_writable_column(_COUNTERS, column)
         actual = (_type_sql(column), bool(column["nullable"]), column["default"])
         expected = (expected_types[column["name"]], expected_nullable[column["name"]], None)
         if actual != expected:
@@ -269,11 +309,30 @@ def _drop_number_column() -> None:
     column = _number_column()
     if column is not None:
         _validate_number_column(column)
-        op.drop_column(_TICKETS, _NUMBER)
+        with op.batch_alter_table(_TICKETS) as batch_op:
+            batch_op.drop_column(_NUMBER)
         _publish_schema_changes()
 
 
+def _ensure_unallocated() -> None:
+    bind = op.get_bind()
+    if (
+        _number_column() is not None
+        and bind.execute(
+            sa.text(f"SELECT 1 FROM {_TICKETS} WHERE {_NUMBER} IS NOT NULL LIMIT 1")
+        ).first()
+    ):
+        raise RuntimeError("cannot downgrade after ticket numbers have been allocated")
+    if (
+        sa.inspect(bind).has_table(_COUNTERS)
+        and bind.execute(sa.text(f"SELECT 1 FROM {_COUNTERS} LIMIT 1")).first()
+    ):
+        raise RuntimeError("cannot downgrade after ticket number counters have been created")
+
+
 def downgrade() -> None:
-    _drop_counter_table()
+    _ensure_unallocated()
+    # PostgreSQL concurrent index work must precede transactional DDL.
     _drop_number_index()
+    _drop_counter_table()
     _drop_number_column()

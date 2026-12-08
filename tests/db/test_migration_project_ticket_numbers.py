@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import os
 import re
 from collections.abc import Iterator
@@ -54,7 +55,20 @@ def previous_revision_engine(tmp_path: Path) -> Iterator[sa.Engine]:
                 connection.execute(sa.text(f"CREATE DATABASE {database}"))
             uri = admin.url.set(database=database).render_as_string(hide_password=False)
         engine = sa.create_engine(uri)
-        _migrate(engine, "upgrade", _PREVIOUS)
+        if engine.dialect.name == "cockroachdb":
+            metadata = sa.MetaData()
+            tickets = SqlProjectTicket.__table__.to_metadata(metadata)
+            tickets.indexes.remove(
+                next(index for index in tickets.indexes if index.name == _INDEX)
+            )
+            tickets._columns.remove(tickets.c.number)
+            with engine.connect() as connection:
+                connection.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+                metadata.create_all(connection)
+                connection.commit()
+            _migrate(engine, "stamp", _PREVIOUS)
+        else:
+            _migrate(engine, "upgrade", _PREVIOUS)
         yield engine
     finally:
         if engine is not None:
@@ -92,7 +106,8 @@ def _assert_schema(engine: sa.Engine) -> None:
     inspector = sa.inspect(engine)
     columns = {column["name"]: column for column in inspector.get_columns(_TICKETS)}
     number = columns["number"]
-    assert number["type"].compile(dialect=engine.dialect).upper() == "BIGINT"
+    expected_bigint = "INTEGER" if engine.dialect.name == "cockroachdb" else "BIGINT"
+    assert number["type"].compile(dialect=engine.dialect).upper() == expected_bigint
     assert number["nullable"] is True and number["default"] is None
     index = {item["name"]: item for item in inspector.get_indexes(_TICKETS)}[_INDEX]
     assert index["column_names"] == _INDEX_COLUMNS
@@ -109,10 +124,11 @@ def _assert_schema(engine: sa.Engine) -> None:
     model_columns = {column.name: column for column in SqlProjectTicketCounter.__table__.columns}
     for column in counter_columns:
         model_column = model_columns[column["name"]]
-        assert (
-            column["type"].compile(dialect=engine.dialect).upper()
-            == model_column.type.compile(dialect=engine.dialect).upper()
-        )
+        actual_type = column["type"].compile(dialect=engine.dialect).upper()
+        expected_type = model_column.type.compile(dialect=engine.dialect).upper()
+        if engine.dialect.name == "cockroachdb" and isinstance(model_column.type, sa.BigInteger):
+            expected_type = "INTEGER"
+        assert actual_type == expected_type
         assert column["nullable"] == model_column.nullable
         assert column["default"] is model_column.server_default is None
     assert inspector.get_pk_constraint(_COUNTERS)["constrained_columns"] == [
@@ -124,21 +140,13 @@ def _assert_schema(engine: sa.Engine) -> None:
     assert inspector.get_foreign_keys(_COUNTERS) == []
     assert inspector.get_check_constraints(_COUNTERS) == []
     ticket_checks = {check["name"] for check in inspector.get_check_constraints(_TICKETS)}
-    assert not any("number" in name for name in ticket_checks)
+    assert not any(name is not None and "number" in name for name in ticket_checks)
 
     with engine.connect() as connection:
         assert (
             connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
             == _REVISION
         )
-
-
-def _ddl(statements: list[str]) -> list[str]:
-    return [
-        " ".join(statement.split())
-        for statement in statements
-        if re.match(r"\s*(?:CREATE|ALTER|DROP)\b", statement, re.IGNORECASE)
-    ]
 
 
 def test_upgrade_matches_models_and_enforces_project_scoped_uniqueness(
@@ -315,6 +323,47 @@ def test_upgrade_rejects_an_existing_object_with_the_right_name_and_wrong_shape(
         _migrate(engine, "upgrade", _REVISION)
 
 
+@pytest.mark.parametrize(
+    "wrong_object",
+    ["partial_index", "generated_number", "generated_counter"],
+)
+def test_sqlite_upgrade_rejects_non_writable_or_partial_schema(
+    tmp_path: Path, wrong_object: str
+) -> None:
+    engine = sa.create_engine(f"sqlite:///{tmp_path / 'wrong-shape.db'}")
+    try:
+        _migrate(engine, "upgrade", _PREVIOUS)
+        with engine.begin() as connection:
+            if wrong_object == "partial_index":
+                connection.execute(sa.text("ALTER TABLE project_tickets ADD COLUMN number BIGINT"))
+                connection.execute(
+                    sa.text(
+                        "CREATE UNIQUE INDEX uq_project_tickets_number "
+                        "ON project_tickets (workspace_id, project_id, number) WHERE number < 0"
+                    )
+                )
+            elif wrong_object == "generated_number":
+                connection.execute(
+                    sa.text(
+                        "ALTER TABLE project_tickets ADD COLUMN number BIGINT "
+                        "GENERATED ALWAYS AS (workspace_id) VIRTUAL"
+                    )
+                )
+            else:
+                connection.execute(
+                    sa.text(
+                        "CREATE TABLE project_ticket_counters ("
+                        "workspace_id BIGINT NOT NULL, project_id BLOB NOT NULL, "
+                        "last_number BIGINT GENERATED ALWAYS AS (workspace_id) STORED NOT NULL, "
+                        "PRIMARY KEY (workspace_id, project_id))"
+                    )
+                )
+        with pytest.raises(RuntimeError, match=r"definition|writable"):
+            _migrate(engine, "upgrade", _REVISION)
+    finally:
+        engine.dispose()
+
+
 def test_downgrade_drops_only_the_new_schema_and_upgrade_restores_it(
     previous_revision_engine: sa.Engine,
 ) -> None:
@@ -327,25 +376,85 @@ def test_downgrade_drops_only_the_new_schema_and_upgrade_restores_it(
         "tables": inspector.get_table_names(),
         "ticket_columns": [column["name"] for column in inspector.get_columns(_TICKETS)],
         "ticket_indexes": [index["name"] for index in inspector.get_indexes(_TICKETS)],
+        "ticket_checks": sorted(
+            (check["name"], " ".join(check["sqltext"].split()))
+            for check in inspector.get_check_constraints(_TICKETS)
+        ),
     }
 
     _migrate(engine, "upgrade", _REVISION)
     _assert_schema(engine)
-    with recorded_statements(engines=[engine]) as statements:
-        _migrate(engine, "downgrade", _PREVIOUS)
-    assert any(_COUNTERS in statement for statement in _ddl(statements))
+    _migrate(engine, "downgrade", _PREVIOUS)
     inspector = sa.inspect(engine)
     assert inspector.get_table_names() == before["tables"]
     assert [column["name"] for column in inspector.get_columns(_TICKETS)] == before[
         "ticket_columns"
     ]
     assert [index["name"] for index in inspector.get_indexes(_TICKETS)] == before["ticket_indexes"]
+    assert (
+        sorted(
+            (check["name"], " ".join(check["sqltext"].split()))
+            for check in inspector.get_check_constraints(_TICKETS)
+        )
+        == before["ticket_checks"]
+    )
     with engine.connect() as connection:
         assert (
             connection.execute(sa.text("SELECT COUNT(*) FROM project_tickets")).scalar_one() == 1
         )
     _migrate(engine, "upgrade", _REVISION)
     _assert_schema(engine)
+
+
+@pytest.mark.parametrize("allocated_state", ["ticket", "counter"])
+def test_downgrade_refuses_allocated_numbers(
+    previous_revision_engine: sa.Engine, allocated_state: str
+) -> None:
+    engine = previous_revision_engine
+    _migrate(engine, "upgrade", _REVISION)
+    with engine.begin() as connection:
+        if allocated_state == "ticket":
+            tickets = sa.Table(_TICKETS, sa.MetaData(), autoload_with=connection)
+            connection.execute(tickets.insert().values(**{**_ticket_values(1), "number": 1}))
+        else:
+            connection.execute(
+                sa.text(
+                    "INSERT INTO project_ticket_counters "
+                    "(workspace_id, project_id, last_number) VALUES (1, :project, 1)"
+                ),
+                {"project": b"p" * 16},
+            )
+    with pytest.raises(RuntimeError, match="cannot downgrade"):
+        _migrate(engine, "downgrade", _PREVIOUS)
+    _assert_schema(engine)
+
+
+def test_postgres_catalog_query_supports_versions_before_15() -> None:
+    migration = importlib.import_module(
+        "omnigent.db.migrations.versions.6f11a0d98172_add_project_ticket_number_schema"
+    )
+    assert migration._postgres_nulls_not_distinct_expression((14, 12)) == "false"
+    assert migration._postgres_nulls_not_distinct_expression((15, 0)) == ("i.indnullsnotdistinct")
+
+
+def test_number_index_allows_benign_reflected_dialect_defaults() -> None:
+    migration = importlib.import_module(
+        "omnigent.db.migrations.versions.6f11a0d98172_add_project_ticket_number_schema"
+    )
+    migration._validate_number_index(
+        {
+            "column_names": _INDEX_COLUMNS,
+            "unique": True,
+            "dialect_options": {
+                "postgresql_include": [],
+                "postgresql_nulls_not_distinct": False,
+                "postgresql_using": "btree",
+                "postgresql_where": None,
+                "postgresql_with": {},
+            },
+            "include_columns": [],
+        }
+    )
 
 
 def test_postgres_rebuilds_an_invalid_interrupted_unique_index(
@@ -410,6 +519,10 @@ def test_postgres_rejects_a_named_index_with_wrong_semantics(
     engine = previous_revision_engine
     if _CONFIGURED_DIALECT != "postgresql":
         pytest.skip("requires PostgreSQL")
+    if wrong_semantics == "nulls_not_distinct" and (engine.dialect.server_version_info or ()) < (
+        15,
+    ):
+        pytest.skip("NULLS NOT DISTINCT requires PostgreSQL 15")
     suffix = {
         "partial": " WHERE number IS NOT NULL",
         "nulls_not_distinct": " NULLS NOT DISTINCT",
