@@ -846,9 +846,10 @@ async def test_replacement_save_keeps_identity_and_refuses_foreign_or_person_ite
     assert app.state.factory.file_lifecycle._page(project_id, "deleting", limit=10) == []
 
 
+@pytest.mark.parametrize("window", ["before-get", "before-open"])
 @pytest.mark.parametrize("replacements", [1, 2, 4], ids=["one-swap", "two-swaps", "busy"])
 async def test_content_read_refreshes_metadata_when_replacement_removes_captured_blob(
-    board: Any, monkeypatch: pytest.MonkeyPatch, replacements: int
+    board: Any, monkeypatch: pytest.MonkeyPatch, replacements: int, window: str
 ) -> None:
     """A paused real-store read must survive replacement and return the current ETag."""
     import asyncio
@@ -865,16 +866,32 @@ async def test_content_read_refreshes_metadata_when_replacement_removes_captured
     resume = [threading.Event() for _ in range(replacements)]
     reads = 0
 
-    def pause_old_read(key: str) -> bytes:
+    def pause() -> None:
         nonlocal reads
         index = reads
         reads += 1
         if index < replacements:
             captured[index].set()
             assert resume[index].wait(10), "The replacement did not release the paused read"
-        return get(key)
 
-    monkeypatch.setattr(blobs, "get", pause_old_read)
+    if window == "before-get":
+
+        def pause_old_read(key: str) -> bytes:
+            pause()
+            return get(key)
+
+        monkeypatch.setattr(blobs, "get", pause_old_read)
+    else:
+        # Exercise the real local store's existence-check/open race at the filesystem boundary.
+        open_file = Path.open
+        paused_paths = {blobs._resolve(original["id"])}
+
+        def pause_open(path: Path, mode: str = "r", *args: Any, **kwargs: Any) -> Any:
+            if mode == "rb" and path in paused_paths:
+                pause()
+            return open_file(path, mode, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "open", pause_open)
     reading = asyncio.create_task(client.get(original["url"], headers=AS_ALICE))
     try:
         for index in range(replacements):
@@ -893,6 +910,12 @@ async def test_content_read_refreshes_metadata_when_replacement_removes_captured
                     replace_id=original["id"],
                 )
             )
+            if window == "before-open":
+                stored = app.state.factory.file_store.get(
+                    original["id"], session_id=file_lifecycle.scope(project_id)
+                )
+                assert stored is not None
+                paused_paths.add(blobs._resolve(stored.blob_key or stored.id))
             resume[index].set()
     finally:
         for event in resume:

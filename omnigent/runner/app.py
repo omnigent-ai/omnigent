@@ -4913,6 +4913,11 @@ def create_runner_app(
         """Reject a repeated accepted input, without confusing persistence with acceptance."""
         pending_id = body.get("pending_id")
         identities = _taken_input_identities(body)
+        persisted_id = body.get("persisted_item_id")
+        if isinstance(persisted_id, str) and persisted_id:
+            # An edited send can reuse a client alias but has a distinct stored item.
+            identities = {f"stored:{persisted_id}"}
+            pending_id = None
         taken = _turn_pending_ids.get(conv_id)
         if taken is not None:
             for identity in identities:
