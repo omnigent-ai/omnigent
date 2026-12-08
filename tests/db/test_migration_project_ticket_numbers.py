@@ -1,0 +1,427 @@
+"""Stable Factory ticket-number schema (revision 6f11a0d98172)."""
+
+from __future__ import annotations
+
+import os
+import re
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+import sqlalchemy as sa
+from alembic import command, op
+from alembic.runtime.migration import HeadMaintainer
+from sqlalchemy.exc import IntegrityError
+from sqlalchemy.orm import Session
+
+from omnigent.db.db_models import SqlProjectTicket, SqlProjectTicketCounter, Uuid16
+from omnigent.db.utils import _build_alembic_config, clear_engine_cache
+from tests._helpers.statements import recorded_statements
+
+_PREVIOUS = "2f989bb985f7"
+_REVISION = "6f11a0d98172"
+_TICKETS = "project_tickets"
+_COUNTERS = "project_ticket_counters"
+_INDEX = "uq_project_tickets_number"
+_INDEX_COLUMNS = ["workspace_id", "project_id", "number"]
+_CONFIGURED_DIALECT = sa.engine.make_url(
+    os.environ.get("OMNIGENT_TEST_DB_URI") or "sqlite://"
+).get_backend_name()
+
+
+def _migrate(engine: sa.Engine, step: str, target: str) -> None:
+    config = _build_alembic_config(engine.url.render_as_string(hide_password=False))
+    with engine.connect() as connection:
+        if engine.dialect.name == "cockroachdb":
+            connection.execute(sa.text("SET TRANSACTION ISOLATION LEVEL SERIALIZABLE"))
+        config.attributes["connection"] = connection
+        getattr(command, step)(config, target)
+        connection.commit()
+
+
+@pytest.fixture
+def previous_revision_engine(tmp_path: Path) -> Iterator[sa.Engine]:
+    """Use a private database so migration tests never rewind a shared database."""
+    root_uri = os.environ.get("OMNIGENT_TEST_DB_URI")
+    admin = sa.create_engine(root_uri, isolation_level="AUTOCOMMIT") if root_uri else None
+    database = f"ticket_numbers_{os.getpid()}_{tmp_path.name.replace('-', '_')}"
+    uri = f"sqlite:///{tmp_path / 'tickets.db'}"
+    engine = None
+    try:
+        if admin is not None:
+            with admin.connect() as connection:
+                connection.execute(sa.text(f"CREATE DATABASE {database}"))
+            uri = admin.url.set(database=database).render_as_string(hide_password=False)
+        engine = sa.create_engine(uri)
+        _migrate(engine, "upgrade", _PREVIOUS)
+        yield engine
+    finally:
+        if engine is not None:
+            engine.dispose()
+        clear_engine_cache()
+        if admin is not None:
+            with admin.connect() as connection:
+                cascade = " CASCADE" if admin.dialect.name == "cockroachdb" else ""
+                connection.execute(sa.text(f"DROP DATABASE IF EXISTS {database}{cascade}"))
+            admin.dispose()
+
+
+def _ticket_values(
+    number: int, *, project: bytes = b"p" * 16, ticket: bytes | None = None
+) -> dict[str, Any]:
+    return {
+        "workspace_id": 1,
+        "project_id": project,
+        "id": ticket or number.to_bytes(16, "big"),
+        "title": b"title",
+        "description": b"description",
+        "stage_id": "open",
+        "tags": b"[]",
+        "related_ids": None,
+        "latest_update": b"",
+        "requested_by": None,
+        "comment_count": 0,
+        "next_event_position": 0,
+        "created_at": number,
+        "updated_at": number,
+    }
+
+
+def _assert_schema(engine: sa.Engine) -> None:
+    inspector = sa.inspect(engine)
+    columns = {column["name"]: column for column in inspector.get_columns(_TICKETS)}
+    number = columns["number"]
+    assert number["type"].compile(dialect=engine.dialect).upper() == "BIGINT"
+    assert number["nullable"] is True and number["default"] is None
+    index = {item["name"]: item for item in inspector.get_indexes(_TICKETS)}[_INDEX]
+    assert index["column_names"] == _INDEX_COLUMNS
+    assert bool(index["unique"])
+
+    assert inspector.get_table_names().count(_COUNTERS) == 1
+    counter_columns = inspector.get_columns(_COUNTERS)
+    assert [column["name"] for column in counter_columns] == [
+        "workspace_id",
+        "project_id",
+        "last_number",
+    ]
+    assert all(not column["nullable"] and column["default"] is None for column in counter_columns)
+    model_columns = {column.name: column for column in SqlProjectTicketCounter.__table__.columns}
+    for column in counter_columns:
+        model_column = model_columns[column["name"]]
+        assert (
+            column["type"].compile(dialect=engine.dialect).upper()
+            == model_column.type.compile(dialect=engine.dialect).upper()
+        )
+        assert column["nullable"] == model_column.nullable
+        assert column["default"] is model_column.server_default is None
+    assert inspector.get_pk_constraint(_COUNTERS)["constrained_columns"] == [
+        "workspace_id",
+        "project_id",
+    ]
+    assert inspector.get_indexes(_COUNTERS) == []
+    assert inspector.get_unique_constraints(_COUNTERS) == []
+    assert inspector.get_foreign_keys(_COUNTERS) == []
+    assert inspector.get_check_constraints(_COUNTERS) == []
+    ticket_checks = {check["name"] for check in inspector.get_check_constraints(_TICKETS)}
+    assert not any("number" in name for name in ticket_checks)
+
+    with engine.connect() as connection:
+        assert (
+            connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
+            == _REVISION
+        )
+
+
+def _ddl(statements: list[str]) -> list[str]:
+    return [
+        " ".join(statement.split())
+        for statement in statements
+        if re.match(r"\s*(?:CREATE|ALTER|DROP)\b", statement, re.IGNORECASE)
+    ]
+
+
+def test_upgrade_matches_models_and_enforces_project_scoped_uniqueness(
+    previous_revision_engine: sa.Engine,
+) -> None:
+    engine = previous_revision_engine
+    tickets = sa.Table(_TICKETS, sa.MetaData(), autoload_with=engine)
+    with engine.begin() as connection:
+        connection.execute(tickets.insert().values(**_ticket_values(1)))
+
+    _migrate(engine, "upgrade", _REVISION)
+    _assert_schema(engine)
+    inspector = sa.inspect(engine)
+    assert [column.name for column in SqlProjectTicket.__table__.columns] == [
+        column["name"] for column in inspector.get_columns(_TICKETS)
+    ]
+    assert [column.name for column in SqlProjectTicketCounter.__table__.columns] == [
+        column["name"] for column in inspector.get_columns(_COUNTERS)
+    ]
+
+    tickets = sa.Table(_TICKETS, sa.MetaData(), autoload_with=engine)
+    counters = sa.Table(_COUNTERS, sa.MetaData(), autoload_with=engine)
+    with engine.begin() as connection:
+        assert connection.execute(sa.select(tickets.c.number)).scalar_one() is None
+        connection.execute(
+            tickets.insert(),
+            [
+                {**_ticket_values(2), "number": None},
+                {**_ticket_values(3), "number": None},
+                {**_ticket_values(4), "number": 1},
+                {**_ticket_values(5, project=b"q" * 16), "number": 1},
+                {**_ticket_values(6), "workspace_id": 2, "number": 1},
+            ],
+        )
+        connection.execute(
+            counters.insert(),
+            [
+                {"workspace_id": 1, "project_id": b"p" * 16, "last_number": 1},
+                {"workspace_id": 1, "project_id": b"q" * 16, "last_number": 1},
+                {"workspace_id": 2, "project_id": b"p" * 16, "last_number": 1},
+            ],
+        )
+    with pytest.raises(IntegrityError), engine.begin() as connection:
+        connection.execute(tickets.insert().values(**{**_ticket_values(6), "number": 1}))
+    with pytest.raises(IntegrityError), engine.begin() as connection:
+        connection.execute(
+            counters.insert().values(workspace_id=1, project_id=b"p" * 16, last_number=2)
+        )
+
+
+def test_current_writers_omit_number_and_updates_preserve_it(
+    previous_revision_engine: sa.Engine,
+) -> None:
+    engine = previous_revision_engine
+    _migrate(engine, "upgrade", _REVISION)
+    ticket_id = "1" * 32
+    project_id = "2" * 32
+    with recorded_statements(engines=[engine]) as statements:
+        with Session(engine) as session:
+            session.add(
+                SqlProjectTicket(
+                    workspace_id=1,
+                    project_id=project_id,
+                    id=ticket_id,
+                    title="title",
+                    description="description",
+                    stage_id="open",
+                    labels=[],
+                    related_ids=None,
+                    latest_update="",
+                    requested_by=None,
+                    comment_count=0,
+                    next_event_position=0,
+                    created_at=1,
+                    updated_at=1,
+                )
+            )
+            session.commit()
+    inserts = [
+        statement for statement in statements if statement.lstrip().upper().startswith("INSERT")
+    ]
+    assert inserts and all(not re.search(r"\bnumber\b", statement) for statement in inserts)
+
+    with engine.begin() as connection:
+        connection.execute(
+            sa.text(
+                "UPDATE project_tickets SET number=7 "
+                "WHERE workspace_id=1 AND project_id=:project AND id=:ticket"
+            ),
+            {"project": bytes.fromhex(project_id), "ticket": bytes.fromhex(ticket_id)},
+        )
+    with recorded_statements(engines=[engine]) as statements:
+        with Session(engine) as session:
+            row = session.get(SqlProjectTicket, (1, project_id, ticket_id))
+            assert row is not None
+            with pytest.raises(sa.exc.InvalidRequestError, match="raiseload"):
+                _ = row.number
+            row.title = "updated"
+            session.commit()
+    updates = [
+        statement for statement in statements if statement.lstrip().upper().startswith("UPDATE")
+    ]
+    assert updates and all(not re.search(r"\bnumber\b", statement) for statement in updates)
+    with engine.connect() as connection:
+        assert connection.execute(sa.text("SELECT number FROM project_tickets")).scalar_one() == 7
+
+
+@pytest.mark.parametrize("failure_after", range(1, 5))
+def test_upgrade_resumes_after_each_step(
+    previous_revision_engine: sa.Engine,
+    monkeypatch: pytest.MonkeyPatch,
+    failure_after: int,
+) -> None:
+    engine = previous_revision_engine
+    calls = 0
+
+    def interrupt_after(original: Any) -> Any:
+        def invoke(*args: Any, **kwargs: Any) -> Any:
+            nonlocal calls
+            result = original(*args, **kwargs)
+            calls += 1
+            if calls == failure_after:
+                raise RuntimeError("injected interruption")
+            return result
+
+        return invoke
+
+    with monkeypatch.context() as patch:
+        patch.setattr(op, "add_column", interrupt_after(op.add_column))
+        patch.setattr(op, "create_index", interrupt_after(op.create_index))
+        patch.setattr(op, "create_table", interrupt_after(op.create_table))
+        patch.setattr(
+            HeadMaintainer, "update_to_step", interrupt_after(HeadMaintainer.update_to_step)
+        )
+        with pytest.raises(RuntimeError, match="injected interruption"):
+            _migrate(engine, "upgrade", _REVISION)
+    _migrate(engine, "upgrade", _REVISION)
+    _assert_schema(engine)
+
+
+@pytest.mark.parametrize("wrong_object", ["column", "index", "non_unique_index", "table"])
+def test_upgrade_rejects_an_existing_object_with_the_right_name_and_wrong_shape(
+    previous_revision_engine: sa.Engine, wrong_object: str
+) -> None:
+    engine = previous_revision_engine
+    if wrong_object == "table":
+        metadata = sa.MetaData()
+        sa.Table(
+            _COUNTERS,
+            metadata,
+            sa.Column("workspace_id", sa.BigInteger(), primary_key=True, nullable=False),
+            sa.Column("project_id", Uuid16(), primary_key=True, nullable=False),
+            sa.Column("last_number", sa.String(32), nullable=False),
+        ).create(engine)
+    else:
+        with engine.begin() as connection:
+            if wrong_object == "column":
+                connection.execute(sa.text("ALTER TABLE project_tickets ADD COLUMN number TEXT"))
+            else:
+                connection.execute(sa.text("ALTER TABLE project_tickets ADD COLUMN number BIGINT"))
+                columns = (
+                    "workspace_id, project_id, number"
+                    if wrong_object == "non_unique_index"
+                    else "workspace_id, number"
+                )
+                unique = "" if wrong_object == "non_unique_index" else "UNIQUE "
+                connection.execute(
+                    sa.text(
+                        f"CREATE {unique}INDEX uq_project_tickets_number "
+                        f"ON project_tickets ({columns})"
+                    )
+                )
+    with pytest.raises(RuntimeError, match=r"expected|must not"):
+        _migrate(engine, "upgrade", _REVISION)
+
+
+def test_downgrade_drops_only_the_new_schema_and_upgrade_restores_it(
+    previous_revision_engine: sa.Engine,
+) -> None:
+    engine = previous_revision_engine
+    tickets = sa.Table(_TICKETS, sa.MetaData(), autoload_with=engine)
+    with engine.begin() as connection:
+        connection.execute(tickets.insert().values(**_ticket_values(1)))
+    inspector = sa.inspect(engine)
+    before = {
+        "tables": inspector.get_table_names(),
+        "ticket_columns": [column["name"] for column in inspector.get_columns(_TICKETS)],
+        "ticket_indexes": [index["name"] for index in inspector.get_indexes(_TICKETS)],
+    }
+
+    _migrate(engine, "upgrade", _REVISION)
+    _assert_schema(engine)
+    with recorded_statements(engines=[engine]) as statements:
+        _migrate(engine, "downgrade", _PREVIOUS)
+    assert any(_COUNTERS in statement for statement in _ddl(statements))
+    inspector = sa.inspect(engine)
+    assert inspector.get_table_names() == before["tables"]
+    assert [column["name"] for column in inspector.get_columns(_TICKETS)] == before[
+        "ticket_columns"
+    ]
+    assert [index["name"] for index in inspector.get_indexes(_TICKETS)] == before["ticket_indexes"]
+    with engine.connect() as connection:
+        assert (
+            connection.execute(sa.text("SELECT COUNT(*) FROM project_tickets")).scalar_one() == 1
+        )
+    _migrate(engine, "upgrade", _REVISION)
+    _assert_schema(engine)
+
+
+def test_postgres_rebuilds_an_invalid_interrupted_unique_index(
+    previous_revision_engine: sa.Engine,
+) -> None:
+    engine = previous_revision_engine
+    if _CONFIGURED_DIALECT != "postgresql":
+        pytest.skip("requires PostgreSQL")
+    with engine.begin() as connection:
+        connection.execute(sa.text("ALTER TABLE project_tickets ADD COLUMN number BIGINT"))
+        tickets = sa.Table(_TICKETS, sa.MetaData(), autoload_with=connection)
+        connection.execute(
+            tickets.insert(),
+            [
+                {**_ticket_values(1), "number": 1},
+                {**_ticket_values(2), "number": 1},
+            ],
+        )
+    with (
+        pytest.raises(IntegrityError),
+        engine.connect().execution_options(isolation_level="AUTOCOMMIT") as connection,
+    ):
+        connection.execute(
+            sa.text(
+                "CREATE UNIQUE INDEX CONCURRENTLY uq_project_tickets_number "
+                "ON project_tickets (workspace_id, project_id, number)"
+            )
+        )
+    with engine.connect() as connection:
+        assert (
+            connection.execute(
+                sa.text(
+                    "SELECT indisvalid FROM pg_index "
+                    "WHERE indexrelid = 'uq_project_tickets_number'::regclass"
+                )
+            ).scalar_one()
+            is False
+        )
+    with engine.begin() as connection:
+        connection.execute(
+            sa.text("DELETE FROM project_tickets WHERE id=:ticket"),
+            {"ticket": (2).to_bytes(16, "big")},
+        )
+    _migrate(engine, "upgrade", _REVISION)
+    _assert_schema(engine)
+    with engine.connect() as connection:
+        assert (
+            connection.execute(
+                sa.text(
+                    "SELECT indisvalid FROM pg_index "
+                    "WHERE indexrelid = 'uq_project_tickets_number'::regclass"
+                )
+            ).scalar_one()
+            is True
+        )
+
+
+@pytest.mark.parametrize("wrong_semantics", ["partial", "nulls_not_distinct", "included"])
+def test_postgres_rejects_a_named_index_with_wrong_semantics(
+    previous_revision_engine: sa.Engine, wrong_semantics: str
+) -> None:
+    engine = previous_revision_engine
+    if _CONFIGURED_DIALECT != "postgresql":
+        pytest.skip("requires PostgreSQL")
+    suffix = {
+        "partial": " WHERE number IS NOT NULL",
+        "nulls_not_distinct": " NULLS NOT DISTINCT",
+        "included": " INCLUDE (id)",
+    }[wrong_semantics]
+    with engine.begin() as connection:
+        connection.execute(sa.text("ALTER TABLE project_tickets ADD COLUMN number BIGINT"))
+        connection.execute(
+            sa.text(
+                "CREATE UNIQUE INDEX uq_project_tickets_number "
+                "ON project_tickets (workspace_id, project_id, number)" + suffix
+            )
+        )
+    with pytest.raises(RuntimeError, match="PostgreSQL semantics"):
+        _migrate(engine, "upgrade", _REVISION)
