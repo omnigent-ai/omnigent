@@ -137,9 +137,9 @@ export function OttoChatHeader({
       <span
         role="img"
         aria-label="Otto"
-        className="m-1 flex size-12 items-center justify-center rounded-full border border-border/70 bg-background bg-radial from-background via-muted/30 to-muted shadow-sm ring-4 ring-muted/20"
+        className="m-1 flex size-20 items-center justify-center rounded-full border border-border/70 bg-background bg-radial from-background via-muted/30 to-muted shadow-sm ring-4 ring-muted/20"
       >
-        <OttoIcon aria-hidden className={cn("size-7", working && "otto-working")} />
+        <OttoIcon aria-hidden className={cn("size-12", working && "otto-working")} />
       </span>
       {children}
     </div>
