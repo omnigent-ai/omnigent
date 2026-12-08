@@ -2602,9 +2602,40 @@ async def test_the_owners_agents_in_the_project_start_identities_but_never_the_l
     assert resumed.json() == {**started.json(), "created": False}
 
     spoofed = {**HEADERS, ORCHESTRATION_SOURCE_HEADER: uuid.uuid4().hex}
-    for headers in (agent, _token_only(ALICE), spoofed):
-        lead = await _start(client, project_id, "orchestrator", headers)
-        assert lead.status_code == 403, lead.text
+    # A late authorization refusal must not reset a crashed Lead's owner-authorized recovery.
+    from tests.server.helpers import all_session_ids
+
+    factory = client._transport.app.state.factory
+    keeper = factory.role_keepalive
+    lead = await _start(client, project_id, "orchestrator")
+    assert lead.status_code == 200, lead.text
+    wake = asyncio.Event()
+    keeper.attach(wake.set)
+    try:
+        factory.role_session_ended(
+            factory.conversation_store.get_conversation(lead.json()["session_id"]), crashed=True
+        )
+        await keeper.run_pass()
+        wake.clear()
+        retry_before = {key: replace(state) for key, state in keeper._retry.items()}
+        assert any(
+            key[2] == LEAD_IDENTITY_UUID
+            and state.failures
+            and state.not_before > factory._monotonic()
+            for key, state in retry_before.items()
+        )
+        pending_before = tuple(keeper._pending)
+        bindings_before = factory.identities.list_identities(project_id).items
+        sessions_before = all_session_ids(db_uri)
+        for headers in (agent, _token_only(ALICE), spoofed):
+            refused = await _start(client, project_id, "orchestrator", headers)
+            assert refused.status_code == 403, refused.text
+            assert keeper._retry == retry_before
+            assert tuple(keeper._pending) == pending_before and not wake.is_set()
+            assert factory.identities.list_identities(project_id).items == bindings_before
+            assert all_session_ids(db_uri) == sessions_before
+    finally:
+        keeper.detach()
     for headers in (_from_agent(db_uri, ALICE), _token_only(ALICE), spoofed):
         refused = await _start(client, project_id, identity_id, headers)
         assert refused.status_code == 403, refused.text

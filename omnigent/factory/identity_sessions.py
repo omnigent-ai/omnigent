@@ -291,10 +291,6 @@ async def start_identity_session(
             "Only the project owner can start an identity's session", code=ErrorCode.FORBIDDEN
         )
     # The role transport owns the shared create flight and its borrowed candidates.
-    if not automatic and caller.user_id == caller.project.user_id:
-        factory.wake_role_sessions(
-            caller.project.id, reset=True, identity_id=identity_key(identity_id) or identity_id
-        )
     scope = (
         await asyncio.to_thread(request.app.state.factory_owner_scope, caller.project.user_id)
         if manager_start or current_account_user() is None
@@ -314,6 +310,7 @@ async def start_identity_session(
             identity_id,
             started_by=caller.user_id if manager_start else None,
             starter_authority=starter_authority,
+            automatic=automatic,
             required_host_id=required_host_id,
         )
 
@@ -326,6 +323,7 @@ async def _start_identity_session(
     *,
     started_by: str | None = None,
     starter_authority: RoleSessionAuthority | None = None,
+    automatic: bool = False,
     required_host_id: str | None = None,
 ) -> dict[str, Any]:
     """Resume the identity's live session, or start one.
@@ -379,6 +377,8 @@ async def _start_identity_session(
         return identity
 
     snapshot = await asyncio.to_thread(check_existing_start)
+    if not automatic:
+        factory.wake_role_sessions(project.id, reset=True, identity_id=snapshot.id)
 
     def join_live(identity: ProjectIdentity) -> RoleSessionReply | None:
         factory.check_identity_start(
