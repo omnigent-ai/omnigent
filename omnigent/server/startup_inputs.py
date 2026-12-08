@@ -1525,11 +1525,7 @@ class ManagedStartupInputs:
                 session_id, item_id, pending_id, admission_position
             )
             return
-        await asyncio.sleep(_RECEIPT_TIMEOUT_S)
-        while (
-            held_ago := pending_inputs.seconds_since_delivery_held(session_id, pending_id)
-        ) is not None and held_ago < _RECEIPT_TIMEOUT_S:
-            await asyncio.sleep(_RECEIPT_TIMEOUT_S - held_ago)
+        await self._wait_for_receipt_deadline(session_id, pending_id)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None:
             return
@@ -1554,12 +1550,20 @@ class ManagedStartupInputs:
         if (drain := self._drains.get((current_workspace_id(), session_id))) is not None:
             drain[1].set()
 
+    async def _wait_for_receipt_deadline(self, session_id: str, pending_id: str) -> None:
+        """Keep accepted input pending while the runner freshly reports it held."""
+        await asyncio.sleep(_RECEIPT_TIMEOUT_S)
+        while (
+            held_ago := pending_inputs.seconds_since_delivery_held(session_id, pending_id)
+        ) is not None and held_ago < _RECEIPT_TIMEOUT_S:
+            await asyncio.sleep(_RECEIPT_TIMEOUT_S - held_ago)
+
     async def _expire_native_admission(
         self, session_id: str, item_id: str, pending_id: str, admission_position: int
     ) -> None:
         """Keep the same generation's deadline alive across transient storage failures."""
         while True:
-            await asyncio.sleep(_RECEIPT_TIMEOUT_S)
+            await self._wait_for_receipt_deadline(session_id, pending_id)
             try:
                 conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
                 if conv is None:
