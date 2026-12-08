@@ -213,6 +213,9 @@ function PullRequestLabelPicker({
       onToggle={onToggle}
     />
   );
+  const recentGroup = groups.recent.length > 0 && (
+    <CommandGroup heading="Recent">{groups.recent.map(option)}</CommandGroup>
+  );
   return (
     <Popover
       open={open}
@@ -241,14 +244,28 @@ function PullRequestLabelPicker({
         <Command label="Filter labels">
           <CommandInput placeholder="Filter labels…" value={query} onValueChange={setQuery} />
           <CommandList>
+            {/* The labels added recently are on this device, so they show before GitHub's list. */}
             {repoLabels.isPending ? (
-              <p role="status" className="py-6 text-center text-ui text-muted-foreground">
-                Loading labels…
-              </p>
+              <>
+                {recentGroup}
+                <p
+                  role="status"
+                  className={
+                    recentGroup
+                      ? cn(PICKER_NOTE_CLASS, "text-muted-foreground")
+                      : "py-6 text-center text-ui text-muted-foreground"
+                  }
+                >
+                  {recentGroup ? "Loading the rest of the labels…" : "Loading labels…"}
+                </p>
+              </>
             ) : repoLabels.isError && !repoLabels.data ? (
-              <p role="alert" className="px-2 py-6 text-center text-ui text-destructive">
-                {repoLabels.error.message}
-              </p>
+              <>
+                {recentGroup}
+                <p role="alert" className="px-2 py-6 text-center text-ui text-destructive">
+                  {repoLabels.error.message}
+                </p>
+              </>
             ) : (
               <>
                 <CommandEmpty>
@@ -258,9 +275,7 @@ function PullRequestLabelPicker({
                       ? "No listed labels match."
                       : "No labels match."}
                 </CommandEmpty>
-                {groups.recent.length > 0 && (
-                  <CommandGroup heading="Recent">{groups.recent.map(option)}</CommandGroup>
-                )}
+                {recentGroup}
                 {groups.listed.length > 0 && (
                   <CommandGroup heading={groups.recent.length > 0 ? "All labels" : undefined}>
                     {groups.listed.map(option)}

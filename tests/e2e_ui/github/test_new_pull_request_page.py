@@ -7,17 +7,18 @@ marks it ready through the host, and the list's Link a PR button and ⌘K open t
 which links a pasted PR through the host. The list shows each PR's diff size and last update
 from the host's stats read, newest update first, and a merged PR in the theme's merged
 purple. A PR's Overview names its base branch, then its head (a fork's as ``owner:branch``),
-whose name it copies, a conversation comment's time links to the comment, and its Activity's Add
-a comment opens the pinned comment box. A PR opened from the list shows full width, and the list
-shows beside it only once shown in that tab, which keeps it. A PR link in the chat opens a menu
-that shows the
+whose name it copies, a conversation comment's time links to the comment, its Activity's Add a
+comment opens the pinned comment box, and its label picker lists a label added before at once,
+while the repository's labels still load. A PR opened from the list shows full width, and the
+list shows beside it only once shown in that tab, which keeps it. A PR link in the chat opens a
+menu that shows the
 PR in a sidebar tab. A push while Changes is open keeps the previous push's changes, marked
 Outdated, until the new ones load, its file filters stay across Overview and Back, and a narrow
-rail gathers its toolbar's filters and view toggles into Diff options. With ``pull_requests_v2``
-off, the same host's session shows the classic page in the tabs sidebar, and a checkout with
-no remote says so there instead of pointing at sign-in. On a server with sidebar v2 and Pull
-Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes, and Automatic turns
-them off again.
+rail gathers its toolbar's filters and view toggles into Diff options. With
+``pull_requests_v2`` off, the same host's session shows the classic page in the tabs sidebar,
+and a checkout with no remote says so there instead of pointing at sign-in. On a server with
+sidebar v2 and Pull Requests v2 off, ⌘K's UI flag overrides turn each on, with floating panes,
+and Automatic turns them off again.
 
 All pull requests in a PR tab opened from a chat link steps that same tab to the list.
 """
@@ -52,6 +53,7 @@ from tests.e2e_ui.github._pull_request_page_gh import (
     pull_request_config,
     push,
     slow_changes,
+    slow_label_list,
     take_pull_request_off_branch,
     write_fake_gh,
 )
@@ -767,6 +769,46 @@ def test_changes_marks_added_and_deleted_files_by_their_icon_alone(
         expect(review.get_by_text("Added", exact=True)).to_have_count(0)
         expect(review.get_by_text("Deleted", exact=True)).to_have_count(0)
         _assert_no_gh_call_failed(session.gh_binary)
+
+
+_REMEMBERS_A_RECENT_LABEL = (
+    "() => Object.keys(localStorage).some((key) => key.startsWith('omnigent:recent-labels'))"
+)
+
+
+@pytest.mark.parametrize("color_scheme", ["light", "dark"])
+def test_a_label_added_once_shows_first_while_the_label_list_loads(
+    page: Page, built_spa: None, tmp_path: Path, color_scheme: Literal["light", "dark"]
+) -> None:
+    """The label picker lists a label added before at once, while GitHub's list still loads."""
+    page.emulate_media(color_scheme=color_scheme)
+    with _pull_request_stack(tmp_path) as session:
+        sidebar = _open_pull_request_list(page, session)
+        _open_listed_pull_request(sidebar, _NUMBER)
+        labels = sidebar.get_by_role("button", name="Edit labels").filter(visible=True)
+        labels.click()
+        page.get_by_role("option", name=re.compile("^automerge")).click()
+        page.keyboard.press("Escape")
+        expect(page.get_by_role("option", name=re.compile("^automerge"))).to_have_count(0)
+        # The add is remembered once the host makes it.
+        page.wait_for_function(_REMEMBERS_A_RECENT_LABEL, timeout=30_000)
+
+        # A fresh page has no label list yet, and this one takes a while to answer.
+        slow_label_list(session.gh_binary)
+        page.reload()
+        # The sidebar reopens on the PR's tab.
+        edit_labels = sidebar.get_by_role("button", name="Edit labels").filter(visible=True)
+        expect(edit_labels).to_be_visible(timeout=60_000)
+        edit_labels.click()
+        recent = page.get_by_role("group", name="Recent")
+        expect(recent.get_by_role("option", name=re.compile("^automerge"))).to_be_visible(
+            timeout=10_000
+        )
+        expect(page.get_by_text("Loading the rest of the labels…")).to_be_visible()
+        expect(recent.get_by_role("option", name=re.compile("^automerge"))).to_have_attribute(
+            "aria-checked", "true"
+        )
+        page.screenshot(path=str(tmp_path / f"recent-labels-{color_scheme}.png"))
 
 
 def _open_listed_pull_request(
