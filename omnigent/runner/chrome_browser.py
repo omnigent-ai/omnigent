@@ -518,6 +518,10 @@ class ChromeBrowserSession:
         except Exception:
             with contextlib.suppress(Exception):
                 await self._detach(session_id)
+            if self._target_id is not None:
+                # Setup brought the new tab to the front; put the shown one back.
+                with contextlib.suppress(Exception):
+                    await self._cdp.command("Target.activateTarget", {"targetId": self._target_id})
             raise
         finally:
             self._incoming_session_id = None

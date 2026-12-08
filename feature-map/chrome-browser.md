@@ -8,12 +8,13 @@ A workspace tab that shows a Chrome running on the session's host as a live pict
 - `chrome-browser-view`: the page appears as a live picture sized to the pane, and follows pane resizes.
 - `chrome-browser-input`: clicks, drags, wheel scrolling, typing and paste reach the page; the address bar, Back, Forward and Reload navigate it.
 - `chrome-browser-tabs`: when Chrome has several tabs, a toolbar picker switches the picture between them. Tabs Chrome refuses to attach to (a managed extension's New Tab page) are left out until they show another page; with only those open, a blank tab is opened.
-- `chrome-browser-owner-only`: a viewer who does not own the session gets no **+** entry or tab, and the server refuses their attach with "Only the session owner can see this browser."
+- `chrome-browser-owner-only`: a viewer who does not own the session, an administrator included, gets no **+** entry or tab, and the server refuses their attach with "Only the session owner can see this browser."
 - `chrome-browser-unavailable`: a host with no browser configured says so and stops retrying; a session whose runner isn't connected says "This session isn't running right now.", redials with a backoff up to 30 s, and offers **Retry**; a dropped stream says it is reconnecting and reattaches on its own.
 
 ## How to get to it (user POV)
 
 - Workspace rail: **+** > **Chrome browser**. The entry is absent when the server has the feature off.
+- Session grid: a grid cell's workspace has the same **+** > **Chrome browser** entry.
 - Reopen: the tab stays in the rail's tab strip until closed, including after a reload.
 
 ## Driving it with the repro environment

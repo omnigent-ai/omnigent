@@ -372,6 +372,17 @@ describe("ChromeBrowserPane", () => {
 
       expect(FakeWebSocket.instances).toHaveLength(2);
       expect(socket(1).url).not.toContain("host-a");
+
+      // The keyless dial reaches the wrong replica too: stop rather than redial.
+      vi.useFakeTimers();
+      act(() => socket(1).drop(4400));
+      act(() => {
+        vi.advanceTimersByTime(120_000);
+      });
+      expect(FakeWebSocket.instances).toHaveLength(2);
+      expect(screen.getByRole("status")).toHaveTextContent(
+        "Can't reach this session's host from here.",
+      );
     } finally {
       clearHostKeyless("host-a");
       setSessionHost("conv_routed", null);

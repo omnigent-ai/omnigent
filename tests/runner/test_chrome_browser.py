@@ -462,6 +462,7 @@ async def test_a_tab_that_fails_to_set_up_leaves_the_current_one_streaming() -> 
     assert not task.done()
     # Only the new tab's session is let go; the current one keeps streaming.
     assert chrome.sent("Target.detachFromTarget") == [{"sessionId": "session-2"}]
+    assert chrome.sent("Target.activateTarget")[-1] == {"targetId": "page-1"}
     assert viewer.of_type("state")[-1]["tab_id"] == "page-1"
     await _finish(viewer, task)
 

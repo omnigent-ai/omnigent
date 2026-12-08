@@ -32,7 +32,8 @@ import {
   type ChromeBrowserStopReason,
 } from "./chromeBrowserProtocol";
 
-type Status = "connecting" | "live" | "reconnecting" | "offline" | ChromeBrowserStopReason;
+type Status =
+  "connecting" | "live" | "reconnecting" | "offline" | "unroutable" | ChromeBrowserStopReason;
 
 /** Wait this long after the pane stops resizing before asking Chrome to lay out again. */
 const RESIZE_SETTLE_MS = 150;
@@ -48,6 +49,7 @@ const STATUS_TEXT: Record<Exclude<Status, "live">, string> = {
   offline: "This session isn't running right now.",
   refused: "You don't have access to this session's Chrome browser.",
   unsupported: "This session's host needs an update to show its Chrome browser.",
+  unroutable: "Can't reach this session's host from here.",
 };
 
 const TOOLBAR_BUTTON =
@@ -55,7 +57,7 @@ const TOOLBAR_BUTTON =
 
 export interface ChromeBrowserPaneProps {
   conversationId: string;
-  /** Show the page without sending input; for viewers who don't own the session. */
+  /** Show the page without sending input. */
   readOnly?: boolean;
   /** Whether the pane is on screen; an inactive pane holds no connection. */
   active?: boolean;
@@ -177,7 +179,12 @@ export function ChromeBrowserPane({
       socket.addEventListener("close", (event) => {
         if (disposed || socketRef.current !== socket) return;
         socketRef.current = null;
-        if (event.code === WS_CLOSE_WRONG_REPLICA && isDatabricksWorkspace() && !keyless) {
+        if (event.code === WS_CLOSE_WRONG_REPLICA && isDatabricksWorkspace()) {
+          // Keyless also reached the wrong replica: the host is unreachable from here, so stop.
+          if (keyless) {
+            setStatus("unroutable");
+            return;
+          }
           keyless = true;
           const hostId = getSessionHost(conversationId);
           if (hostId) markHostKeyless(hostId);

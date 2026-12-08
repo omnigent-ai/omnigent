@@ -59,19 +59,23 @@ def _app_with_permissions() -> FastAPI:
     return app
 
 
-def test_owner_attach_relays_frames_both_ways() -> None:
+@pytest.mark.parametrize(("query", "runner_query"), [("", "false"), ("?read_only=true", "true")])
+def test_owner_attach_relays_frames_both_ways(query: str, runner_query: str) -> None:
     conn = _FakeRunnerWSConn(outgoing=[b"frame", '{"type":"ready"}'], wait_close_after=1)
     factory = _FakeRunnerWSFactory(conn)
     set_runner_ws_factory(factory)
 
-    with TestClient(_app_with_permissions()).websocket_connect(_ATTACH_PATH, headers=_OWNER) as ws:
+    with TestClient(_app_with_permissions()).websocket_connect(
+        f"{_ATTACH_PATH}{query}", headers=_OWNER
+    ) as ws:
         assert ws.receive_bytes() == b"frame"
         assert ws.receive_text() == '{"type":"ready"}'
         ws.send_text('{"type":"reload"}')
         with pytest.raises(WebSocketDisconnect):
             ws.receive_bytes()
 
-    assert factory.calls == [f"{_ATTACH_PATH}?read_only=false"]
+    # The server relays; the runner is what drops a read-only viewer's input.
+    assert factory.calls == [f"{_ATTACH_PATH}?read_only={runner_query}"]
     assert conn.received == ['{"type":"reload"}']
 
 
@@ -105,17 +109,6 @@ def test_no_access_or_no_sign_in_keeps_the_policy_refusal(headers: dict[str, str
 
     assert refused.value.code == 1008
     assert factory.calls == []
-
-
-def test_owner_may_attach_read_only() -> None:
-    factory = _FakeRunnerWSFactory(_FakeRunnerWSConn(outgoing=[b"frame"]))
-    set_runner_ws_factory(factory)
-
-    with TestClient(_app_with_permissions()).websocket_connect(
-        f"{_ATTACH_PATH}?read_only=true", headers=_OWNER
-    ) as ws:
-        assert ws.receive_bytes() == b"frame"
-    assert factory.calls == [f"{_ATTACH_PATH}?read_only=true"]
 
 
 def test_an_offline_runner_closes_with_its_own_code() -> None:
