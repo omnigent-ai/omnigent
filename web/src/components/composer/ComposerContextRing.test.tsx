@@ -5,10 +5,14 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { ComposerContextRing, contextUsedPercent } from "./ComposerContextRing";
 
-function renderRing(contextWindow: number | null, tokensUsed: number | null) {
+function renderRing(
+  contextWindow: number | null,
+  tokensUsed: number | null,
+  props: Partial<Parameters<typeof ComposerContextRing>[0]> = {},
+) {
   return render(
     <TooltipProvider>
-      <ComposerContextRing contextWindow={contextWindow} tokensUsed={tokensUsed} />
+      <ComposerContextRing contextWindow={contextWindow} tokensUsed={tokensUsed} {...props} />
     </TooltipProvider>,
   );
 }
@@ -46,6 +50,75 @@ describe("ComposerContextRing", () => {
       "text-neutral-400",
       "dark:text-muted-foreground",
     );
+  });
+
+  it("keeps the landing tooltip a plain summary with nothing to click", async () => {
+    const user = userEvent.setup();
+    renderRing(1000, 123);
+    await user.tab();
+    const headline = await screen.findByText("12% context used");
+    expect(headline.tagName).toBe("P");
+    expect(headline.closest('[data-slot="tooltip-content"]')).not.toBeNull();
+    expect(screen.queryByRole("button", { name: "12% context used" })).not.toBeInTheDocument();
+    expect(screen.queryByText("Click for breakdown")).not.toBeInTheDocument();
+    expect(screen.getByTestId("composer-context-ring")).not.toHaveAttribute("aria-expanded");
+  });
+
+  it("turns the headline into a link in a hover card that holds while the pointer moves in", async () => {
+    const onToggleBreakdown = vi.fn();
+    const user = userEvent.setup();
+    renderRing(1000, 123, { onToggleBreakdown });
+
+    await user.hover(screen.getByTestId("composer-context-ring"));
+    const link = await screen.findByRole("button", { name: "12% context used" });
+    const card = link.closest<HTMLElement>('[data-slot="hover-card-content"]');
+    expect(card).not.toBeNull();
+    expect(card).toHaveTextContent("123 / 1K tokens");
+    expect(screen.queryByText("Click for breakdown")).not.toBeInTheDocument();
+    // Positioned against the ring, not parked off-screen for want of an anchor.
+    const wrapper = card?.closest<HTMLElement>("[data-radix-popper-content-wrapper]");
+    await waitFor(() => expect(wrapper?.style.transform).not.toContain("-200%"));
+
+    await user.hover(link);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 250);
+    });
+    expect(link).toBeInTheDocument();
+    await user.click(link);
+    expect(onToggleBreakdown).toHaveBeenCalledTimes(1);
+    await waitFor(() => expect(link).not.toBeInTheDocument());
+  });
+
+  it("opens the hover card from the keyboard and toggles the tray from the ring", async () => {
+    const onToggleBreakdown = vi.fn();
+    const user = userEvent.setup();
+    const { rerender } = renderRing(1000, 123, { onToggleBreakdown });
+
+    await user.tab();
+    expect(await screen.findByRole("button", { name: "12% context used" })).toBeInTheDocument();
+    const ring = screen.getByTestId("composer-context-ring");
+    expect(ring).toHaveAttribute("aria-expanded", "false");
+    await user.keyboard("{Enter}");
+    expect(onToggleBreakdown).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <TooltipProvider>
+        <ComposerContextRing
+          contextWindow={1000}
+          tokensUsed={123}
+          onToggleBreakdown={onToggleBreakdown}
+          breakdownOpen
+        />
+      </TooltipProvider>,
+    );
+    expect(ring).toHaveAttribute("aria-expanded", "true");
+    expect(ring).toHaveAttribute("aria-controls", "composer-context-tray");
+    // The summary stays quiet while the tray it summarizes is open.
+    await user.hover(ring);
+    await new Promise((resolve) => {
+      setTimeout(resolve, 400);
+    });
+    expect(screen.queryByText("12% context used")).not.toBeInTheDocument();
   });
 
   it.each([

@@ -698,8 +698,12 @@ async def test_role_continuations_detach_only_deleted_identities(
     command: str,
     identity_state: str,
 ) -> None:
-    from omnigent.factory.role_launch import ROLE_CONTINUATION_SOURCE_LABEL_KEY
+    from omnigent.factory.role_launch import (
+        ROLE_CONTINUATION_SOURCE_LABEL_KEY,
+        role_requires_approval,
+    )
     from omnigent.runner.identity import RUNNER_TUNNEL_TOKEN_HEADER, token_bound_runner_id
+    from omnigent.server.routes._sessions.common import _TURN_LEVEL_CAP_LABEL
     from omnigent.stores.conversation_store import (
         PROJECT_IDENTITY_LABEL_KEY,
         PROJECT_IDENTITY_PENDING_LABEL_KEY,
@@ -738,6 +742,8 @@ async def test_role_continuations_detach_only_deleted_identities(
     elif identity_state == "deleted_project":
         deleted = await client.delete(f"/v1/projects/{project_id}")
         assert deleted.status_code == 200, deleted.text
+        if command == "native":
+            store.set_conversation_project(source_id, None)
     elif identity_state == "globally_disabled":
         app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": ""})
     elif identity_state == "stale":
@@ -747,11 +753,21 @@ async def test_role_continuations_detach_only_deleted_identities(
     source = store.get_conversation(source_id)
     assert source is not None
 
+    filed_peer = None
     with recorded_statements(db_uri) as statements:
         async with install_live_runner(app, monkeypatch):
             if command == "native":
                 token = f"runner-{uuid.uuid4().hex}"
                 store.replace_runner_id(source_id, token_bound_runner_id(token))
+                if identity_state == "deleted_project":
+                    assert source.project_id is None and role_requires_approval(source.labels)
+                    assert _TURN_LEVEL_CAP_LABEL not in source.labels
+                    other_project = await _create_project(client)
+                    filed_peer = store.create_conversation(
+                        agent_id=source.agent_id,
+                        project_id=other_project,
+                        runner_id=token_bound_runner_id(token),
+                    )
                 response = await client.post(
                     "/v1/sessions",
                     json={
@@ -779,6 +795,10 @@ async def test_role_continuations_detach_only_deleted_identities(
     assert successor is not None
     assert successor.labels[ROLE_APPROVAL_REQUIRED_LABEL_KEY] == "1"
     assert successor.project_id == (None if identity_state == "deleted_project" else project_id)
+    if filed_peer is not None:
+        assert response.json()["project_id"] is None
+        assert _TURN_LEVEL_CAP_LABEL not in successor.labels
+        assert store.get_conversation(filed_peer.id).project_id == filed_peer.project_id
     if identity_state == "live":
         assert active is not None and active.active_session_id == successor.id
         assert successor.labels[PROJECT_IDENTITY_LABEL_KEY] == identity.id

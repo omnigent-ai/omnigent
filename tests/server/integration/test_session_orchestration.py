@@ -11,7 +11,7 @@ from omnigent._wrapper_labels import WRAPPER_LABEL_KEY
 from omnigent.native.permission_modes import PERMISSION_LAUNCH_ARGS
 from omnigent.runner.identity import ORCHESTRATION_SOURCE_HEADER, RUNNER_TUNNEL_TOKEN_HEADER
 from omnigent.runner.tool_dispatch import execute_tool
-from omnigent.server.auth import LEVEL_EDIT, LEVEL_OWNER, LEVEL_READ
+from omnigent.server.auth import LEVEL_EDIT, LEVEL_MANAGE, LEVEL_OWNER, LEVEL_READ
 from omnigent.server.feature_flags import (
     FEATURES_ENV_VAR,
     Feature,
@@ -120,6 +120,99 @@ async def test_private_sender_can_message_shared_receiver(
     store = SqlAlchemyConversationStore(db_uri)
     assert store.get_conversation(target["id"]).parent_conversation_id is None
     assert store.get_conversation(source["id"]).parent_conversation_id is None
+
+
+@pytest.mark.parametrize(
+    ("case", "accepted", "expected"),
+    [
+        pytest.param("edit", True, None, id="edit"),
+        pytest.param("manage", True, None, id="manage"),
+        pytest.param("inherited_only", False, "not owned or available", id="inherited-only"),
+        pytest.param("read", False, "needs edit permission", id="read"),
+        pytest.param("none", False, "Conversation not found", id="none"),
+        pytest.param("public_edit", False, "needs edit permission", id="public_edit"),
+        pytest.param("closed_edit", False, "is closed", id="closed_edit"),
+        pytest.param("archived_edit", False, "is archived", id="archived_edit"),
+        pytest.param("child_of_edit_parent", True, None, id="child_of_edit_parent"),
+        pytest.param("side_chat_edit", True, None, id="side_chat_edit"),
+        pytest.param(
+            "side_chat_source_edit_only",
+            False,
+            "Conversation not found",
+            id="side_chat_source_edit_only",
+        ),
+    ],
+)
+async def test_edit_granted_destination_accepts_messages(
+    case, accepted, expected, auth_client, peers, db_uri, monkeypatch
+):
+    source, _, captured = peers
+    permissions = SqlAlchemyPermissionStore(db_uri)
+    permissions.ensure_user("bob")
+    permissions.ensure_user("__public__")
+    target = await _create_session_as(auth_client, "", "bob")
+    destination = target
+    if case == "manage":
+        permissions.grant("alice", target["id"], LEVEL_MANAGE)
+    elif case == "inherited_only":
+        permissions.grant("alice", target["id"], LEVEL_EDIT)
+        get_direct = SqlAlchemyPermissionStore.get_direct
+
+        def direct_grant(store, user_id, conversation_id):
+            if user_id == "alice" and conversation_id == target["id"]:
+                return None
+            return get_direct(store, user_id, conversation_id)
+
+        monkeypatch.setattr(SqlAlchemyPermissionStore, "get_direct", direct_grant)
+    elif case == "read":
+        permissions.grant("alice", target["id"], LEVEL_READ)
+    elif case == "public_edit":
+        permissions.grant("__public__", target["id"], LEVEL_EDIT)
+    elif case in {"closed_edit", "archived_edit"}:
+        permissions.grant("alice", target["id"], LEVEL_EDIT)
+        store = SqlAlchemyConversationStore(db_uri)
+        if case == "closed_edit":
+            store.set_labels(target["id"], {CLOSED_LABEL_KEY: CLOSED_LABEL_VALUE})
+        else:
+            store.update_conversation(target["id"], archived=True)
+    elif case == "child_of_edit_parent":
+        permissions.grant("alice", target["id"], LEVEL_EDIT)
+        response = await auth_client.post(
+            "/v1/sessions",
+            headers={"X-Forwarded-Email": "bob"},
+            json={"agent_id": target["agent_id"], "parent_session_id": target["id"]},
+        )
+        assert response.status_code == 201, response.text
+        destination = response.json()
+    elif case in {"side_chat_edit", "side_chat_source_edit_only"}:
+        response = await auth_client.post(
+            f"/v1/sessions/{target['id']}/fork",
+            headers={"X-Forwarded-Email": "bob"},
+            json={"side_chat": True},
+        )
+        assert response.status_code == 201, response.text
+        destination = response.json()
+        if case == "side_chat_edit":
+            permissions.grant("alice", destination["id"], LEVEL_EDIT)
+        else:
+            permissions.grant("alice", target["id"], LEVEL_EDIT)
+    elif case == "edit":
+        permissions.grant("alice", target["id"], LEVEL_EDIT)
+    # "none" holds no grant on the destination.
+    captured.clear()
+    result = await _send(auth_client, source, destination)
+    if accepted:
+        assert result.get("queued") is True, result
+        assert "Please inspect the PR" in json.dumps(captured)
+        items = await auth_client.get(f"/v1/sessions/{destination['id']}/items")
+        assert f"[Message from session {source['id']}]" in items.text
+    else:
+        assert result.get("queued") is not True, result
+        # The route's own edit check refuses read-only, ungranted and
+        # public-only callers before the orchestration check runs; a closed
+        # or archived destination passes it and is named by that check.
+        assert expected in result["detail"], result
+        assert not captured.get("posts")
 
 
 async def test_message_long_enough_for_automation_instructions_is_delivered(auth_client, peers):
@@ -232,9 +325,9 @@ async def test_refusal_before_delivery(condition, auth_client, auth_app, peers, 
         permissions.grant(user, source["id"], LEVEL_EDIT)
     if condition in {"other_owner", "admin"}:
         other = await _create_session_as(auth_client, "", "bob")
-        permissions.grant("alice", other["id"], LEVEL_EDIT)
         target = other
         if condition == "admin":
+            # Admin rights alone do not open another owner's session.
             permissions.set_admin("alice", True)
     if condition == "missing_binding":
         del auth_client.headers[RUNNER_TUNNEL_TOKEN_HEADER]
@@ -258,7 +351,10 @@ async def test_refusal_before_delivery(condition, auth_client, auth_app, peers, 
             },
         },
     )
-    assert response.status_code in {400, 403}, response.text
+    # A destination the caller cannot see at all is a 404 from the route's
+    # own access check, before the orchestration check runs.
+    expected_statuses = {404} if condition == "other_owner" else {400, 403}
+    assert response.status_code in expected_statuses, response.text
     assert not captured.get("posts")
 
 
@@ -289,7 +385,7 @@ async def test_refusal_before_delivery(condition, auth_client, auth_app, peers, 
         ),
         pytest.param(
             "archived_other_owner",
-            "Session is not owned or available",
+            "Session {receiver} is archived; unarchive it or use another session",
             id="archived_other_owner",
         ),
     ],
