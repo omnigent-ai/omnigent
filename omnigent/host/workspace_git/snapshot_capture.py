@@ -557,6 +557,8 @@ class WorkingCopySnapshots:
         path = self._stores.path_for(checkout.top_level)
         if await asyncio.to_thread(reachable_by_sandboxes, path, workspace):
             return _answer(CapturePhase.FAILED, problem=CaptureProblem.UNAVAILABLE)
+        if self._closed:  # shut down during the check: the store may be gone
+            return _answer(CapturePhase.FAILED, problem=CaptureProblem.UNAVAILABLE)
         if self._reusable(state):
             # A capture finished seconds ago: answer with it, without running Git.
             return _answer(CapturePhase.DONE, snapshot=state.snapshot, reused=True)

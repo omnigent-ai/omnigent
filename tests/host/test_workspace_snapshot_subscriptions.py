@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+import threading
 from pathlib import Path
 from typing import Any
 
@@ -527,7 +528,47 @@ async def test_a_workspace_a_sandbox_could_reach_the_store_from_never_joins(
     ]
     assert len(snapshots._checkouts[checkout.top_level].subscriptions) == 1
     gate.release()
-    assert (await _collect(running))[-1].phase is CapturePhase.DONE
+    finished = (await _collect(running))[-1]
+    assert finished.phase is CapturePhase.DONE and finished.snapshot is not None
+
+    # The capture that just finished would be reused, but not for this workspace either.
+    reused = await _collect(await snapshots.request_capture(checkout, root))
+    refused_again = await _collect(await snapshots.request_capture(checkout, sandboxed))
+
+    assert [(each.phase, each.reused) for each in reused] == [(CapturePhase.DONE, True)]
+    assert [(each.phase, each.problem, each.snapshot) for each in refused_again] == [
+        (CapturePhase.FAILED, CaptureProblem.UNAVAILABLE, None)
+    ]
+
+
+async def test_a_request_still_in_the_sandbox_check_at_shutdown_reuses_nothing(
+    stores: SnapshotStores, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A capture finished seconds ago, but shutdown removes its store meanwhile."""
+    root, checkout = await _edited(tmp_path)
+    snapshots = WorkingCopySnapshots(stores)
+    assert (await _collect(await snapshots.request_capture(checkout, root)))[-1].snapshot
+    checking, release = threading.Event(), threading.Event()
+
+    def held_check(_store: Path, _workspace: Path) -> bool:
+        checking.set()
+        assert release.wait(10)
+        return False
+
+    monkeypatch.setattr(snapshot_capture, "reachable_by_sandboxes", held_check)
+    try:
+        pending = asyncio.ensure_future(snapshots.request_capture(checkout, root))
+        assert await asyncio.to_thread(checking.wait, 10)
+
+        await snapshots.cancel_captures()
+        release.set()
+        answer = await _collect(await pending)
+    finally:
+        release.set()  # never leave the check's thread waiting
+
+    assert [(each.phase, each.problem, each.snapshot) for each in answer] == [
+        (CapturePhase.FAILED, CaptureProblem.UNAVAILABLE, None)
+    ]
 
 
 async def test_a_checkout_with_no_store_free_is_told_to_ask_later(
