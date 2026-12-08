@@ -316,6 +316,7 @@ from omnigent.server.routes._sessions.common import (
     _browser_action_claims as _browser_action_claims,
     _browser_action_owners as _browser_action_owners,
     _browser_action_registry as _browser_action_registry,
+    _declined_mcp_elicitations as _declined_mcp_elicitations,
     _deferred_elicitation_clear_tasks as _deferred_elicitation_clear_tasks,
     _intentional_stop_sessions as _intentional_stop_sessions,
     _interrupt_fenced_sessions as _interrupt_fenced_sessions,
