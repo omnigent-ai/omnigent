@@ -267,7 +267,9 @@ async def test_archiving_only_stops_a_runner_when_a_person_requests_it(
                 )
                 assert response.status_code == 200, response.text
         await asyncio.gather(*list(orchestration._pending_archive_stops.values()))
-        assert conversations.get_conversation(candidate.id).archived
+        archived = conversations.get_conversation(candidate.id)
+        assert archived.archived
+        assert archived.updated_at > candidate.updated_at
         if archive_mode == "automatic":
             assert not peer.frames
             assert not peer.requests
@@ -290,6 +292,7 @@ async def test_archiving_only_stops_a_runner_when_a_person_requests_it(
         "recent",
         "interactive",
         "continued",
+        "continued_by_another_task",
         "continued_interleaved",
         "continued_after_check",
         "candidate_failure",
@@ -317,7 +320,13 @@ async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
         app.state.factory.settings.update(
             project_id, actor_user_id=None, changes={"enabled": True}
         )
-    count = session_retention.RUN_PAGE + 7 if scenario == "pages" else 9
+    count = (
+        session_retention.RUN_PAGE + 7
+        if scenario == "pages"
+        else 7
+        if scenario == "continued_by_another_task"
+        else 9
+    )
     ids = []
     for offset in range(count):
         labels = (
@@ -346,6 +355,18 @@ async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
         conversations.update_conversation(ids[1], title="Recently used")
     elif scenario == "continued":
         tasks.update(task.id, session_id=ids[1], session_mode="continue")
+    elif scenario == "continued_by_another_task":
+        other = tasks.create(
+            uuid.uuid4().hex, "other", "Work", "FREQ=HOURLY", None, agent_id, "UTC"
+        )
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.patch(
+                f"/v1/scheduled-tasks/{other.id}",
+                json={"session_id": ids[1], "session_mode": "continue"},
+            )
+            assert response.status_code == 200, response.text
     elif scenario == "busy":
         conversations.set_session_live_status(ids[1], "running")
     if scenario in ("family_pinned", "family_pin_interleaved"):
@@ -470,6 +491,24 @@ async def test_old_run_retention_grid(setup, monkeypatch, scenario, db_uri):
             conversations.get_conversation(ids[1]).labels[family_pinned_label_key("owner")]
             == "true"
         )
+    if scenario == "continued_by_another_task":
+        key = "omnigent.continued_by." + other.id
+        token = conversations.get_labels(ids[1], (key,))[key]
+        replacement = conversations.create_conversation(agent_id=agent_id)
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), base_url="http://test"
+        ) as client:
+            response = await client.patch(
+                f"/v1/scheduled-tasks/{other.id}", json={"session_id": replacement.id}
+            )
+            assert response.status_code == 200, response.text
+            assert not conversations.get_labels(ids[1], (key,))
+            conversations.set_labels(ids[1], {key: "pending:new-assignment"})
+            assert not conversations.replace_label_if(ids[1], key, expected=token, value=None)
+            assert conversations.has_pins(ids[1])
+            response = await client.delete(f"/v1/scheduled-tasks/{other.id}")
+            assert response.status_code == 200, response.text
+            assert not conversations.get_labels(replacement.id, (key,))
     if expected:
         archived_id = next(iter(expected))
         assert conversations.get_conversation(archived_id).labels[ARCHIVED_AT_LABEL_KEY] == str(
@@ -604,8 +643,18 @@ async def test_retention_task_pages_have_an_indexed_query_budget(setup, db_uri):
 
 
 # A saved continuation must win whether retention archives before validation or during the save.
-@pytest.mark.parametrize("timing", ["already_archived", "during_save", "manual"])
-async def test_task_update_preserves_a_retention_archived_target(setup, timing, tmp_path):
+@pytest.mark.parametrize(
+    "timing,operation",
+    [
+        ("already_archived", "update"),
+        ("during_save", "update"),
+        ("manual", "update"),
+        ("already_archived", "create"),
+    ],
+)
+async def test_task_update_preserves_a_retention_archived_target(
+    setup, timing, operation, tmp_path
+):
     app, conversations, tasks, agent_id = setup
     tasks = SqlAlchemyScheduledTaskStore(f"sqlite:///{tmp_path / 'separate-tasks.db'}")
     app = create_app(
@@ -625,29 +674,132 @@ async def test_task_update_preserves_a_retention_archived_target(setup, timing, 
         if (
             timing == "during_save"
             and not interleaved
-            and "UPDATE scheduled_tasks SET" in statement
+            and (
+                "UPDATE scheduled_tasks SET" in statement
+                if operation == "update"
+                else "INSERT INTO scheduled_tasks" in statement
+            )
         ):
             interleaved = True
-            assert conversations.archive_if_unchanged(target)
+            assert not conversations.archive_if_unchanged(target)
 
     event.listen(tasks._engine, "before_cursor_execute", archive_before_save)
     try:
         async with httpx.AsyncClient(
             transport=httpx.ASGITransport(app=app), base_url="http://test"
         ) as client:
-            response = await client.patch(
-                f"/v1/scheduled-tasks/{task.id}",
-                json={"session_id": target.id, "session_mode": "continue"},
-            )
+            body = {"session_id": target.id, "session_mode": "continue"}
+            if operation == "update":
+                response = await client.patch(f"/v1/scheduled-tasks/{task.id}", json=body)
+            else:
+                response = await client.post(
+                    "/v1/scheduled-tasks",
+                    json=dict(
+                        body, agent_id=agent_id, name="new", prompt="Work", rrule="FREQ=HOURLY"
+                    ),
+                )
     finally:
         event.remove(tasks._engine, "before_cursor_execute", archive_before_save)
         app.state.factory.close()
     assert response.status_code == (400 if timing == "manual" else 200), response.text
     assert conversations.get_conversation(target.id).archived is (timing == "manual")
     if timing != "manual":
-        assert tasks.get(task.id).session_id == target.id
+        saved_id = response.json()["id"]
+        assert tasks.get(saved_id).session_id == target.id
+        assert conversations.has_pins(target.id)
     if timing == "during_save":
         assert interleaved
+
+
+# Older writes and archives without the new guard must never undo a person's archive.
+@pytest.mark.parametrize("write", ["same_second_older_writer", "legacy_without_guard"])
+async def test_older_writer_archive_prevents_continuation_restore(setup, monkeypatch, write):
+    app, conversations, tasks, agent_id = setup
+    now = int(time.time())
+    clock = _Clock(now - 10000)
+    monkeypatch.setattr(time, "time", clock.now)
+    task = tasks.create(uuid.uuid4().hex, "hourly", "Work", "FREQ=HOURLY", None, agent_id, "UTC")
+    target = conversations.create_conversation(agent_id=agent_id)
+    clock.value = now
+    assert conversations.archive_if_unchanged(target)
+    retained = conversations.get_conversation(target.id)
+    assert retained.updated_at > target.updated_at
+    if write == "same_second_older_writer":
+        conversations.update_conversation(target.id, archived=True)
+        # An older writer leaves the server-only markers behind on a redundant archive.
+        conversations.set_labels(target.id, retained.labels)
+    else:
+        conversations.delete_label(target.id, "omnigent.retention_archive_guard")
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        response = await client.patch(
+            f"/v1/scheduled-tasks/{task.id}",
+            json={"session_id": target.id, "session_mode": "continue"},
+        )
+    assert response.status_code == 400, response.text
+    assert not conversations.restore_retention_archive(target.id)
+    assert conversations.get_conversation(target.id).archived
+
+
+# Tasks saved before protection labels existed must repair only retention-owned archives at fire.
+async def test_legacy_continuation_repairs_retention_archive_at_fire(setup, monkeypatch):
+    from omnigent.server.scheduled import fire
+
+    app, conversations, tasks, agent_id = setup
+    now = int(time.time())
+    clock = _Clock(now - 10000)
+    monkeypatch.setattr(time, "time", clock.now)
+    host_id = uuid.uuid4().hex
+    peer = _HostPeer(app, conversations, host_id)
+    peer.work.append(asyncio.create_task(peer.host()))
+    target = conversations.create_conversation(
+        agent_id=agent_id,
+        host_id=host_id,
+        workspace="/repo",
+        labels={SCHEDULED_TASK_INITIAL_RUN_LABEL_KEY: uuid.uuid4().hex},
+    )
+    task = tasks.create(
+        uuid.uuid4().hex,
+        "legacy",
+        "Work",
+        "FREQ=HOURLY",
+        None,
+        agent_id,
+        "UTC",
+        session_mode="continue",
+        session_id=target.id,
+        host_id=host_id,
+        workspace="/repo",
+    )
+    clock.value = now
+    assert conversations.archive_if_unchanged(target)
+    deps = fire.FireDeps(
+        scheduled_task_store=tasks,
+        agent_store=app.state.retention_test_stores["agent_store"],
+        conversation_store=conversations,
+        permission_store=None,
+        host_store=app.state.host_store,
+        host_registry=app.state.host_registry,
+        agent_cache=app.state.retention_test_stores["agent_cache"],
+        runner_router=app.state.runner_router,
+        tunnel_registry=app.state.tunnel_registry,
+        startup_inputs=app.state.startup_inputs,
+        app_state=app.state,
+    )
+    try:
+        await fire.build_on_fire(deps)(current_workspace_id(), task.id)
+        async with asyncio.timeout(20):
+            while fire._PENDING_FIRES:
+                await asyncio.gather(*list(fire._PENDING_FIRES))
+        runs, _ = tasks.list_runs(task.id)
+        assert runs[0].status == "succeeded", runs[0].error
+        assert not conversations.get_conversation(target.id).archived
+        assert conversations.has_pins(target.id)
+        assert any(frame.path.endswith("/events") for frame in peer.requests)
+    finally:
+        await peer.close()
+        await app.state.runner_router.aclose()
 
 
 # A store that lacks id mapping for the new methods must not break task saves or flood the log.

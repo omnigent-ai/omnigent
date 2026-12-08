@@ -354,9 +354,11 @@ from omnigent.stores import AgentStore, ConversationStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
     ARCHIVED_AT_LABEL_KEY,
+    CONTINUED_BY_LABEL_PREFIX,
     FORK_SOURCE_LABEL_KEY,
     MUTED_LABEL_KEY,
     PINNED_LABEL_KEY,
+    RETENTION_ARCHIVE_GUARD_LABEL_KEY,
     RETENTION_ARCHIVED_AT_LABEL_KEY,
     ConversationNotFoundError,
     NameAlreadyExistsError,
@@ -12080,7 +12082,17 @@ def _reject_server_reserved_label_seed(
     # only; a client write would forge the retention clock, including on shared
     # sessions the caller does not own.
     if internal := next(
-        (key for key in (ARCHIVED_AT_LABEL_KEY, RETENTION_ARCHIVED_AT_LABEL_KEY) if key in labels),
+        (
+            key
+            for key in labels
+            if key
+            in (
+                ARCHIVED_AT_LABEL_KEY,
+                RETENTION_ARCHIVED_AT_LABEL_KEY,
+                RETENTION_ARCHIVE_GUARD_LABEL_KEY,
+            )
+            or key.startswith(CONTINUED_BY_LABEL_PREFIX)
+        ),
         None,
     ):
         raise OmnigentError(

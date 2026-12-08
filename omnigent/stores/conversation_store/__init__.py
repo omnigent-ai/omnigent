@@ -215,6 +215,21 @@ def muted_labels(user_id: str | None) -> dict[str, str]:
 # match that fallback's unit.
 ARCHIVED_AT_LABEL_KEY = "omnigent.archived_at"
 RETENTION_ARCHIVED_AT_LABEL_KEY = "omnigent.retention_archived_at"
+RETENTION_ARCHIVE_GUARD_LABEL_KEY = "omnigent.retention_archive_guard"
+CONTINUED_BY_LABEL_PREFIX = "omnigent.continued_by."
+
+
+def retention_archive_restorable(
+    *, archived: bool, updated_at: int, labels: Mapping[str, str]
+) -> bool:
+    """Whether retention still owns this archive, without any later session write."""
+    return (
+        archived
+        and bool(labels.get(RETENTION_ARCHIVED_AT_LABEL_KEY))
+        and labels.get(RETENTION_ARCHIVED_AT_LABEL_KEY) == labels.get(ARCHIVED_AT_LABEL_KEY)
+        and labels.get(RETENTION_ARCHIVE_GUARD_LABEL_KEY) == str(updated_at)
+    )
+
 
 # Server-owned origin, retained when a schedule's run history is deleted.
 SCHEDULED_TASK_ORIGIN_LABEL_KEY = "omnigent.scheduled_task_origin"
@@ -323,6 +338,7 @@ _FORK_ONLY_DROPPED_LABEL_KEYS = IMPORT_PROVENANCE_LABEL_KEYS | {
     SCHEDULED_TASK_ACTIVITY_LABEL_KEY,
     ARCHIVED_AT_LABEL_KEY,
     RETENTION_ARCHIVED_AT_LABEL_KEY,
+    RETENTION_ARCHIVE_GUARD_LABEL_KEY,
     # A fork of an automation's copy isn't what the automation runs from.
     SCHEDULED_TASK_SOURCE_LABEL_KEY,
     # Nor is a fork of a session a run launched; the automation doesn't share it.

@@ -143,10 +143,12 @@ from omnigent.server.workflows import require_workflows
 from omnigent.stores import AgentStore, ConversationStore, PermissionStore
 from omnigent.stores.artifact_store import ArtifactStore
 from omnigent.stores.conversation_store import (
+    CONTINUED_BY_LABEL_PREFIX,
     LOOP_TIMER_LABEL_KEY,
     LOOP_TIMER_SUPERSEDED_LABEL_KEY,
     SCHEDULED_TASK_RUN_LABEL_KEY,
     LoopSessionSupersededError,
+    retention_archive_restorable,
 )
 from omnigent.stores.permission_store import MAX_SHARED_SCHEDULED_TASKS_PAGE_SIZE
 from omnigent.stores.project_store import ProjectStore
@@ -821,6 +823,47 @@ async def _restore_retention_archive(
         )
 
 
+def _protect_continuation(store: ConversationStore, session_id: str, task_id: str) -> str:
+    token = "pending:" + uuid.uuid4().hex
+    store.set_labels(session_id, {CONTINUED_BY_LABEL_PREFIX + task_id: token})
+    return token
+
+
+def _continuation_token(store: ConversationStore, task: ScheduledTask) -> tuple[str, str] | None:
+    if not task.continues_session or task.session_id is None:
+        return None
+    key = CONTINUED_BY_LABEL_PREFIX + task.id
+    token = store.get_labels(task.session_id, (key,)).get(key)
+    return (task.session_id, token) if token and token.startswith("active:") else None
+
+
+async def _settle_continuation_protection(
+    store: ConversationStore,
+    task_id: str,
+    target: str | None,
+    token: str | None,
+    old_target: tuple[str, str] | None = None,
+) -> None:
+    key = CONTINUED_BY_LABEL_PREFIX + task_id
+    try:
+        if target is not None and token is not None:
+            await asyncio.to_thread(
+                store.replace_label_if,
+                target,
+                key,
+                expected=token,
+                value="active:" + token.removeprefix("pending:"),
+            )
+        if old_target is not None:
+            await asyncio.to_thread(
+                store.replace_label_if, old_target[0], key, expected=old_target[1], value=None
+            )
+    except Exception as exc:  # noqa: BLE001 — failed cleanup leaves the target protected
+        _logger.warning(
+            "Could not settle continuation protection: %s: %s", type(exc).__name__, exc
+        )
+
+
 def create_scheduled_tasks_router(
     store: ScheduledTaskStore,
     *,
@@ -1114,17 +1157,8 @@ def create_scheduled_tasks_router(
         assert task.session_id is not None
         await require_session_scope(request, task.session_id)
         conv = await asyncio.to_thread(conversation_store.get_conversation, task.session_id)
-        from omnigent.stores.conversation_store import (
-            ARCHIVED_AT_LABEL_KEY,
-            RETENTION_ARCHIVED_AT_LABEL_KEY,
-        )
-
-        if (
-            conv is not None
-            and conv.archived
-            and conv.labels.get(RETENTION_ARCHIVED_AT_LABEL_KEY)
-            and conv.labels.get(RETENTION_ARCHIVED_AT_LABEL_KEY)
-            == conv.labels.get(ARCHIVED_AT_LABEL_KEY)
+        if conv is not None and retention_archive_restorable(
+            archived=conv.archived, updated_at=conv.updated_at, labels=conv.labels
         ):
             conv = replace(conv, archived=False)
         problem = await continued_session_problem(
@@ -1799,6 +1833,7 @@ def create_scheduled_tasks_router(
                 bound = await _bind_agent(agent, owner_id)
             project_id: str | None = None
             source_copy: Conversation | None = None
+            continuation_token: str | None = None
             try:
                 if body.project_id is not None:
                     project_id = await _owned_project_id(project_owner, body.project_id)
@@ -1814,6 +1849,10 @@ def create_scheduled_tasks_router(
                         browser_labels=browser_agent_tools_creation_labels(request.headers),
                     )
                 # Synchronous, so a cancel can't land after the save and release the saved ID.
+                if body.session_mode == "continue" and body.session_id is not None:
+                    continuation_token = _protect_continuation(
+                        conversation_store, body.session_id, task_id
+                    )
                 task = store.create(
                     scheduled_task_id=task_id,
                     name=body.name,
@@ -1877,6 +1916,12 @@ def create_scheduled_tasks_router(
                         code=ErrorCode.INVALID_INPUT,
                     ) from exc
                 raise
+        if continuation_token is not None:
+            await asyncio.shield(
+                _settle_continuation_protection(
+                    conversation_store, task.id, task.session_id, continuation_token
+                )
+            )
         if task.session_id is not None:
             await asyncio.shield(_restore_retention_archive(conversation_store, task.session_id))
         if source_copy is not None:
@@ -2744,8 +2789,11 @@ def create_scheduled_tasks_router(
         cancellation: asyncio.CancelledError | None = None
         # Rechecked under the task's lock, so a grant made meanwhile counts.
         shared_target_guard = agent_shared_target_guard(request, fields, permission_store)
+        old_protection: tuple[str, str] | None = None
+        continuation_token: str | None = None
 
         def guard(locked: ScheduledTask) -> None:
+            nonlocal old_protection
             if agent_scope_enabled(request):
                 for target, destination, rule in (
                     (locked.session_id, locked.project_id, locked.rrule),
@@ -2772,6 +2820,11 @@ def create_scheduled_tasks_router(
                 if locked_change not in workflow_checks:
                     workflow_checks[locked_change] = workflow_session_reuse_error(*locked_change)
                 _refuse_workflow_reuse(workflow_checks[locked_change])
+            if (
+                fields.get("session_id", locked.session_id) != locked.session_id
+                or fields.get("session_mode", locked.session_mode) != "continue"
+            ):
+                old_protection = _continuation_token(conversation_store, locked)
 
         try:
             # Inside the try, so a refusal deletes the agent copy bound above.
@@ -2783,6 +2836,10 @@ def create_scheduled_tasks_router(
             await require_agent_keeps_shared_target(request, fields, existing, permission_store)
             if fields.get("project_id") is not None:
                 fields["project_id"] = await _owned_project_id(project_owner, fields["project_id"])
+            if continuing.continues_session and continuing.session_id is not None:
+                continuation_token = await asyncio.to_thread(
+                    _protect_continuation, conversation_store, continuing.session_id, existing.id
+                )
             # Off the event loop: a deployment's store may call out while it writes.
             updating = asyncio.ensure_future(
                 asyncio.to_thread(
@@ -2815,6 +2872,16 @@ def create_scheduled_tasks_router(
                     code=ErrorCode.INVALID_INPUT,
                 ) from exc
             raise
+        if continuation_token is not None or old_protection is not None:
+            await asyncio.shield(
+                _settle_continuation_protection(
+                    conversation_store,
+                    updated.id,
+                    continuing.session_id,
+                    continuation_token,
+                    old_protection,
+                )
+            )
         if updated.session_id is not None:
             await asyncio.shield(
                 _restore_retention_archive(conversation_store, updated.session_id)
@@ -2862,11 +2929,15 @@ def create_scheduled_tasks_router(
                 conversation_store.delete_label, copy_id, SCHEDULED_TASK_SOURCE_LABEL_KEY
             )
 
+        old_protection: tuple[str, str] | None = None
+
         def guard(locked: ScheduledTask) -> None:
+            nonlocal old_protection
             if agent_scope_enabled(request):
                 request.app.state.agent_session_scope.require_automation(
                     request, locked.session_id, locked.project_id
                 )
+            old_protection = _continuation_token(conversation_store, locked)
 
         try:
             await asyncio.to_thread(store.delete, scheduled_task_id, guard=guard)
@@ -2880,6 +2951,12 @@ def create_scheduled_tasks_router(
                         {SCHEDULED_TASK_SOURCE_LABEL_KEY: task.id},
                     )
             raise
+        if old_protection is not None:
+            await asyncio.shield(
+                _settle_continuation_protection(
+                    conversation_store, task.id, None, None, old_protection
+                )
+            )
         # After the task, so a grant racing the delete is refused rather than left behind.
         await delete_task_grants(permission_store, scheduled_task_id)
         scheduler = _scheduler(request)
