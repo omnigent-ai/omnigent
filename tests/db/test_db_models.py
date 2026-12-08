@@ -46,6 +46,7 @@ from omnigent.db.enum_codecs import (
     encode_policy_type,
 )
 from omnigent.db.utils import get_or_create_engine, make_managed_session_maker
+from omnigent.server.feature_flags import Feature, FeatureFlags, register_process_feature_flags
 
 # ── helpers ───────────────────────────────────────────
 
@@ -162,13 +163,30 @@ class TestSqlAgent:
             assert loaded.description == "A test agent"
             assert loaded.updated_at is not None
 
-    @pytest.mark.parametrize("features", ["", "core_hardening", "-core_hardening"])
+    @pytest.mark.parametrize(
+        ("features", "registered", "enabled"),
+        [
+            ("", None, False),
+            ("core_hardening", None, True),
+            ("-core_hardening", None, False),
+            ("", True, True),
+            ("core_hardening", False, False),
+        ],
+    )
     def test_description_caps_stored_size_only_on_mysql(
-        self, db_uri: str, monkeypatch: pytest.MonkeyPatch, features: str
+        self,
+        db_uri: str,
+        monkeypatch: pytest.MonkeyPatch,
+        features: str,
+        registered: bool | None,
+        enabled: bool,
     ) -> None:
         """The default permits binding; the gate refuses oversize MySQL values early."""
         monkeypatch.setenv("OMNIGENT_FEATURES", features)
-        enabled = features == "core_hardening"
+        if registered is not None:
+            register_process_feature_flags(
+                FeatureFlags(frozenset({Feature.CORE_HARDENING} if registered else ()))
+            )
         column_type = SqlAgent.__table__.c.description.type
         mysql_dialect = mysql.dialect()
         assert column_type.compile(dialect=mysql_dialect) == "BLOB"

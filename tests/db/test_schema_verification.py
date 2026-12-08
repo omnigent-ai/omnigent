@@ -7,6 +7,7 @@ from pathlib import Path
 import pytest
 import sqlalchemy as sa
 
+from omnigent.server.feature_flags import Feature, FeatureFlags, register_process_feature_flags
 from tests._helpers.statements import is_write_statement, recorded_statements
 
 
@@ -116,10 +117,20 @@ def test_isolation_verification_gate_is_read_on_each_use(tmp_path, monkeypatch, 
     try:
         with recorded_statements(engines=[engine]) as statements:
             sa.event.listen(engine, "before_cursor_execute", isolation_results, retval=True)
-            for features in ("", "core_hardening", "-core_hardening"):
+            for features, registered, enabled in (
+                ("", None, False),
+                ("core_hardening", None, True),
+                ("-core_hardening", None, False),
+                ("", True, True),
+                ("core_hardening", False, False),
+            ):
                 monkeypatch.setenv("OMNIGENT_FEATURES", features)
+                register_process_feature_flags(
+                    None
+                    if registered is None
+                    else FeatureFlags(frozenset({Feature.CORE_HARDENING} if registered else ()))
+                )
                 statements.clear()
-                enabled = features == "core_hardening"
                 message = "requires READ COMMITTED" if enabled else "requires a ready"
                 with pytest.raises(RuntimeError, match=message):
                     if boundary == "primary":

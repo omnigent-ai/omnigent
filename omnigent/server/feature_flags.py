@@ -637,6 +637,21 @@ class FeatureFlags:
         return tuple(sorted(feature.value for feature in self.enabled_features))
 
 
+_process_feature_flags: FeatureFlags | None = None
+
+
+def register_process_feature_flags(flags: FeatureFlags | None) -> None:
+    """Register the app's live provider, or clear it for non-app callers."""
+    global _process_feature_flags
+    _process_feature_flags = flags
+
+
+def get_process_feature_flags() -> FeatureFlags:
+    """Use the registered provider, falling back to the process environment."""
+    flags = _process_feature_flags
+    return resolve_feature_flags() if flags is None else flags
+
+
 # A deployment's per-request gate: a static bool, or a callable read on each request.
 DeploymentGate = bool | Callable[[], bool]
 HarnessInstallGate = DeploymentGate

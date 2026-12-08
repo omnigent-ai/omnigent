@@ -37,7 +37,7 @@ from omnigent.db.cockroachdb import (
 from omnigent.db.metrics import record_transaction_retry
 from omnigent.db.query_context import query_name_scope
 from omnigent.entities import NewConversationItem
-from omnigent.server.feature_flags import Feature, resolve_feature_flags
+from omnigent.server.feature_flags import Feature, get_process_feature_flags
 
 _logger = logging.getLogger(__name__)
 
@@ -562,7 +562,7 @@ def get_or_create_conversation_engine(
 def _ensure_conversation_tables(engine: Engine, *, schema_policy: SchemaPolicy = "create") -> None:
     """Prepare conversation tables, or verify an existing schema without writes."""
     if schema_policy == "verify":
-        if is_cockroachdb(engine.dialect.name) and resolve_feature_flags().enabled(
+        if is_cockroachdb(engine.dialect.name) and get_process_feature_flags().enabled(
             Feature.CORE_HARDENING
         ):
             _verify_crdb_read_committed(engine, _crdb_server_version(engine))
@@ -878,7 +878,7 @@ def _initialize_or_verify_schema(
         not bring the database to head.
     """
     if schema_policy == "verify":
-        if is_cockroachdb(engine.dialect.name) and resolve_feature_flags().enabled(
+        if is_cockroachdb(engine.dialect.name) and get_process_feature_flags().enabled(
             Feature.CORE_HARDENING
         ):
             _verify_crdb_read_committed(engine, _crdb_server_version(engine))

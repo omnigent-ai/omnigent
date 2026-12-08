@@ -135,6 +135,7 @@ from omnigent.server.feature_flags import (
     deployment_gate_enabled,
     factory_enabled,
     harness_install_enabled,
+    register_process_feature_flags,
     resolve_feature_flags,
 )
 from omnigent.server.fork_environment_instructions import ForkEnvironmentInstructionsProvider
@@ -2354,6 +2355,7 @@ def create_app(
     trigger_poll_minutes = automation_trigger_poll_minutes(resolved_server_config)
     read_only_hosts = read_only_code_hosts(resolved_server_config)
     resolved_feature_flags = feature_flags or resolve_feature_flags()
+    register_process_feature_flags(resolved_feature_flags)
     if harness_install is None:
         app_harness_install: bool | Callable[[], bool] = resolved_feature_flags.enabled(
             Feature.HARNESS_INSTALL

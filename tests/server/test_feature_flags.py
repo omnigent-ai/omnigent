@@ -580,3 +580,27 @@ def test_core_hardening_is_opt_in_and_frontend_visible(override: str, enabled: b
 
     assert flags.enabled(Feature.CORE_HARDENING) is enabled
     assert flags.frontend_dict()["core_hardening"] is enabled
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+def test_app_provider_controls_mysql_description_binds(
+    db_uri, runtime_init, tmp_path, monkeypatch, enabled
+):
+    # App construction must connect database binds to the app's provider.
+    from sqlalchemy.dialects import mysql
+
+    from omnigent.db.db_models import SqlAgent
+    from tests.db.test_db_models import _incompressible_text
+    from tests.server.test_app import _build_branding_app
+
+    monkeypatch.setenv(FEATURES_ENV_VAR, "" if enabled else "core_hardening")
+    flags = FeatureFlags(frozenset({Feature.CORE_HARDENING} if enabled else ()))
+    _build_branding_app(db_uri, tmp_path, "description", feature_flags=flags)
+    dialect = mysql.dialect()
+    codec = SqlAgent.__table__.c.description.type.dialect_impl(dialect)
+    value = _incompressible_text(100_000)
+    if enabled:
+        with pytest.raises(ValueError, match="size limit"):
+            codec.process_bind_param(value, dialect)
+    else:
+        assert len(codec.process_bind_param(value, dialect)) > 65_535

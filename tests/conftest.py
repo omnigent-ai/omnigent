@@ -388,6 +388,18 @@ def pytest_addoption(parser):
 
 
 @pytest.fixture(autouse=True)
+def _clear_process_feature_flags() -> Generator[None, None, None]:
+    """Keep an app's registered feature provider from leaking into another test."""
+    from omnigent.server.feature_flags import register_process_feature_flags
+
+    register_process_feature_flags(None)
+    try:
+        yield
+    finally:
+        register_process_feature_flags(None)
+
+
+@pytest.fixture(autouse=True)
 def _forget_cached_gh_accounts() -> Generator[None, None, None]:
     """Start and end each test without the PR panel's cached ``gh`` accounts and sign-ins."""
     _forget_gh_accounts_if_loaded()

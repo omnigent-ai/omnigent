@@ -36,7 +36,7 @@ from omnigent.db.bounded_binary import BoundedBinary
 from omnigent.db.compression import CompressedText
 from omnigent.db.envelope import FACTORY_ENVELOPE_DOMAIN, EnvelopedJSON, EnvelopedText
 from omnigent.entities.comment import COMMENT_ANCHOR_MAX_STORED_BYTES
-from omnigent.server.feature_flags import Feature, resolve_feature_flags
+from omnigent.server.feature_flags import Feature, get_process_feature_flags
 from omnigent.util.uuid import InvalidUuidError as InvalidUuidError
 from omnigent.util.uuid import normalize_uuid as normalize_uuid
 from omnigent.util.uuid import uuid_to_bytes as uuid_to_bytes
@@ -63,7 +63,7 @@ class _AgentDescriptionText(CompressedText):
     cache_ok = True
 
     def process_bind_param(self, value: str | None, dialect: object) -> bytes | None:
-        if resolve_feature_flags().enabled(Feature.CORE_HARDENING):
+        if get_process_feature_flags().enabled(Feature.CORE_HARDENING):
             return super().process_bind_param(value, dialect)
         return CompressedText().process_bind_param(value, dialect)
 
