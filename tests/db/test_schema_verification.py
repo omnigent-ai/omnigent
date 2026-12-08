@@ -95,3 +95,44 @@ def test_project_plane_checks_existing_database_revision(
         assert sa.inspect(engine).get_table_names() == ["alembic_version"]
     finally:
         engine.dispose()
+
+
+@pytest.mark.parametrize("boundary", ["primary", "conversation"])
+def test_isolation_verification_gate_is_read_on_each_use(tmp_path, monkeypatch, boundary):
+    # A real SQLite connection supplies the two CockroachDB-specific query results.
+    from omnigent.db import utils
+
+    uri = f"sqlite:///{tmp_path / 'isolation.db'}"
+    engine = sa.create_engine(uri)
+    engine.dialect.name = "cockroachdb"
+
+    def isolation_results(conn, cursor, statement, parameters, context, executemany):
+        if statement == "SELECT version()":
+            return "SELECT 'CockroachDB CCL v25.2.10'", ()
+        if statement == "SHOW transaction_isolation":
+            return "SELECT 'serializable'", ()
+        return statement, parameters
+
+    try:
+        with recorded_statements(engines=[engine]) as statements:
+            sa.event.listen(engine, "before_cursor_execute", isolation_results, retval=True)
+            for features in ("", "core_hardening", "-core_hardening"):
+                monkeypatch.setenv("OMNIGENT_FEATURES", features)
+                statements.clear()
+                enabled = features == "core_hardening"
+                message = "requires READ COMMITTED" if enabled else "requires a ready"
+                with pytest.raises(RuntimeError, match=message):
+                    if boundary == "primary":
+                        utils._initialize_or_verify_schema(engine, uri, schema_policy="verify")
+                    else:
+                        utils._ensure_conversation_tables(engine, schema_policy="verify")
+                checks = [
+                    sql
+                    for sql in statements
+                    if sql in {"SELECT version()", "SHOW transaction_isolation"}
+                ]
+                assert checks == (
+                    ["SELECT version()", "SHOW transaction_isolation"] if enabled else []
+                )
+    finally:
+        engine.dispose()

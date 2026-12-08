@@ -71,7 +71,10 @@ def test_cockroachdb_uses_read_committed(db_uri: str) -> None:
 
 
 @pytest.mark.parametrize("entrypoint", ["primary", "conversation", "cached-conversation"])
-def test_verification_rejects_serializable_isolation(db_uri: str, entrypoint: str) -> None:
+def test_verification_rejects_serializable_isolation(
+    db_uri: str, entrypoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("OMNIGENT_FEATURES", "core_hardening")
     # A live driver can silently substitute isolation even when the schema revision matches.
     engine = _crdb_engine(db_uri)
     if entrypoint == "cached-conversation":
