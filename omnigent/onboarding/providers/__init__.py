@@ -650,9 +650,12 @@ _BEDROCK_ANTHROPIC_PATTERN = re.compile(
     re.IGNORECASE,
 )
 
-# Databricks Unity Catalog system models (``system.ai.<model>``): the same
-# model the workspace serves as its ``databricks-<model>`` endpoint.
-_DATABRICKS_SYSTEM_AI_PREFIX = "system.ai."
+# Databricks Unity Catalog model names (``<catalog>.<schema>.<model>``, such as
+# ``system.ai.<model>``): the model the workspace serves as ``databricks-<model>``.
+_UNITY_CATALOG_MODEL_PATTERN = re.compile(
+    r"^[a-z_][a-z0-9_]*\.(?P<schema>[a-z_][a-z0-9_]*)\.(?P<model>[^/]+)$",
+    re.IGNORECASE,
+)
 
 # Fireworks gateway IDs retain their account namespace in the catalog.
 _FIREWORKS_MODEL_PREFIX = "accounts/fireworks/"
@@ -744,8 +747,10 @@ def _catalog_lookup_targets(model: str) -> list[tuple[str, str]]:
         _add("openrouter", normalized)
         return targets
 
-    if normalized.lower().startswith(_DATABRICKS_SYSTEM_AI_PREFIX):
-        bare = normalized[len(_DATABRICKS_SYSTEM_AI_PREFIX) :]
+    unity_catalog = _UNITY_CATALOG_MODEL_PATTERN.match(normalized)
+    # A provider-named schema is vendor-namespaced, e.g. Bedrock's ``global.openai.<model>``.
+    if unity_catalog and unity_catalog.group("schema").lower() not in known_providers:
+        bare = unity_catalog.group("model")
         _add("databricks", f"databricks-{bare}")
         _add(_inferred_catalog_provider(bare), bare)
         _add("openrouter", bare)

@@ -317,6 +317,10 @@ def test_get_models_preserves_context_and_cache_pricing_metadata() -> None:
         ("system.ai.kimi-k3", "databricks", "databricks-kimi-k3"),
         ("SYSTEM.AI.KIMI-K3", "databricks", "databricks-kimi-k3"),
         ("system.ai.kimi-k2.7-code", "moonshot", "kimi-k2.7-code"),
+        ("my_catalog.my_schema.kimi-k3", "databricks", "databricks-kimi-k3"),
+        ("My_Catalog.Default.KIMI-K3", "databricks", "databricks-kimi-k3"),
+        ("my_catalog.my_schema.kimi-k2.7-code", "moonshot", "kimi-k2.7-code"),
+        ("my_catalog.my_schema.claude-opus-4-8", "anthropic", "claude-opus-4-8"),
         ("kimi-k3-databricks", "moonshot", "kimi-k3"),
         ("claude-opus-4-8[1m]", "anthropic", "claude-opus-4-8"),
         ("CLAUDE-OPUS-4-8[1M]", "anthropic", "claude-opus-4-8"),
@@ -365,6 +369,21 @@ def test_kimi_native_forwarder_ids_price_and_size_from_the_catalog() -> None:
     assert find_model_context_window("kimi-k3-databricks") == 262_144
 
     assert fetch_model_pricing("system.ai.no-such-model") is None
+
+
+def test_unity_catalog_model_names_price_as_their_system_ai_model() -> None:
+    """Any ``<catalog>.<schema>.<model>`` name prices like ``system.ai.<model>``.
+
+    A model the catalog does not list, such as a custom endpoint, stays unpriced.
+    """
+    from omnigent.llms.context_window import fetch_model_pricing, find_model_context_window
+
+    pricing = fetch_model_pricing("my_catalog.my_schema.kimi-k3")
+    assert pricing is not None
+    assert pricing == fetch_model_pricing("system.ai.kimi-k3")
+    assert find_model_context_window("my_catalog.my_schema.kimi-k3") == 1_000_000
+
+    assert fetch_model_pricing("my_catalog.my_schema.no-such-model") is None
 
 
 @pytest.mark.parametrize(
@@ -1126,6 +1145,20 @@ def test_unknown_provider_gets_default_api_key_mode() -> None:
 )
 def test_fireworks_catalog_lookup_scope(model: str, target: tuple[str, str]) -> None:
     assert _providers_mod._catalog_lookup_targets(model)[0] == target
+
+
+@pytest.mark.parametrize(
+    ("model", "unity_catalog"),
+    [
+        ("my_catalog.my_schema.gpt-6-1-sol", True),
+        ("global.openai.gpt-6.1-sol", False),
+        ("qwen3.5.1-coder", False),
+    ],
+)
+def test_unity_catalog_lookup_scope(model: str, unity_catalog: bool) -> None:
+    """Only ``<catalog>.<schema>.<model>`` names look up a Databricks serving row."""
+    providers = {provider for provider, _ in _providers_mod._catalog_lookup_targets(model)}
+    assert ("databricks" in providers) is unity_catalog
 
 
 def test_find_catalog_models_prices_fireworks_gateway_id() -> None:
