@@ -67,10 +67,9 @@ _WITHDRAWN_INPUT_NOTE = (
 _FAILED_INPUT_NOTE = (
     "The message could not be delivered: the sandbox it was waiting for failed to launch."
 )
-# How long a submitted native input waits for its transcript echo before it stops
-# holding back the messages behind it. The CLI can take a message without ever
-# recording it (e.g. a slash command Claude Code answers only in its TUI), and then
-# no echo comes. Matches the in-memory pending-input TTL.
+# How long a submitted native input holds back later messages awaiting its transcript
+# echo, which never comes if the CLI takes it unrecorded (e.g. a TUI-only slash command).
+# Matches the in-memory pending-input TTL and restarts while the runner reports it held.
 _RECEIPT_TIMEOUT_S = 600.0
 _UNCONFIRMED_INPUT_NOTE = (
     "The agent never confirmed it received this message. Check the terminal; "
@@ -1297,6 +1296,10 @@ class ManagedStartupInputs:
     async def _expire_unconfirmed(self, session_id: str, item_id: str, pending_id: str) -> None:
         """Fail a submitted input whose transcript echo never came, freeing the ones behind it."""
         await asyncio.sleep(_RECEIPT_TIMEOUT_S)
+        while (
+            held_ago := pending_inputs.seconds_since_delivery_held(session_id, pending_id)
+        ) is not None and held_ago < _RECEIPT_TIMEOUT_S:
+            await asyncio.sleep(_RECEIPT_TIMEOUT_S - held_ago)
         conv = await asyncio.to_thread(self.conversations.get_conversation, session_id)
         if conv is None:
             return

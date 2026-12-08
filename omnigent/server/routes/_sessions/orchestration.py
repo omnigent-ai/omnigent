@@ -4210,7 +4210,7 @@ def _native_input_reason_code(event: Mapping[str, Any]) -> str:
 
 
 def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) -> None:
-    """Retain an identity-linked runner lifecycle edge on its queued web input."""
+    """Retain an identity-linked runner lifecycle edge or hold report on its queued web input."""
     event_type = event.get("type")
     stage = _NATIVE_INPUT_LIFECYCLE_STAGES.get(event_type) if isinstance(event_type, str) else None
     identity = input_attributes(event)
@@ -4222,6 +4222,16 @@ def _record_native_input_lifecycle(session_id: str, event: Mapping[str, Any]) ->
     stable_id = identity.get("input_stable_id")
     pending_id = identity.get("pending_id")
     delivery_attempt_id = identity.get("delivery_attempt_id")
+    if event_type == "response.heartbeat" and event.get("input_held") is True:
+        pending_inputs.mark_delivery_held(
+            session_id,
+            stable_id if isinstance(stable_id, str) else None,
+            pending_id=pending_id if isinstance(pending_id, str) else None,
+            delivery_attempt_id=(
+                delivery_attempt_id if isinstance(delivery_attempt_id, str) else None
+            ),
+        )
+        return
     if stage is None:
         return
     raw_response = event.get("response")

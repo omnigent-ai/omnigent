@@ -8186,8 +8186,11 @@ def create_runner_app(
                                 continue
                             if (
                                 event.get("type") in _INPUT_LIFECYCLE_EVENT_TYPES
-                                and turn_input_identity
-                            ):
+                                or (
+                                    event.get("type") == "response.heartbeat"
+                                    and event.get("input_held") is True
+                                )
+                            ) and turn_input_identity:
                                 event.update(turn_input_identity)
                                 if data_index is not None:
                                     frame_lines[data_index] = f"data: {_json.dumps(event)}"
