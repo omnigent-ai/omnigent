@@ -21,6 +21,7 @@ A tab's Switch app, from its menu or ⌘K, closes it and shows a New tab in its 
 from __future__ import annotations
 
 import contextlib
+import os
 import re
 import shutil
 import subprocess
@@ -948,6 +949,35 @@ def test_files_lists_git_ignored_files_marked_as_ignored_only_once_switched_on(
 
     switch_ignored_files()
     expect(build).to_have_count(0, timeout=30_000)
+
+
+def test_files_hides_git_ignored_folders_where_other_folders_rules_are_slow_to_read(
+    page: Page, git_session: tuple[str, str], tmp_path: Path
+) -> None:
+    """In a checkout with two million files, the ignore check outran its deadline and the tree
+    showed every ignored folder. A folder whose rules never finish reading stands in for it."""
+    base_url, session_id = git_session
+    repository = tmp_path / "repository"
+    (repository / ".gitignore").write_text("build/\n")
+    (repository / "build").mkdir()
+    (repository / "build" / "app.bin").write_text("x")
+    (repository / "docs").mkdir()
+    _commit(repository, "docs/guide.md", "Add the guide")
+    os.mkfifo(repository / "docs" / ".gitignore")
+    _set_flag(page, True)
+    _open_session(page, base_url, session_id, "desktop")
+    open_right_rail(page)
+    sidebar = page.get_by_role("complementary", name="Workspace")
+    expect(sidebar.get_by_role("group", name="Workspace history")).to_be_visible(timeout=60_000)
+    _open_app(page, sidebar, "Files")
+    page.get_by_role("button", name="Full screen", exact=True).click()
+    # The listing waits for the ignore check, which gives up after 10 seconds.
+    expect(sidebar.get_by_role("treeitem", name="docs", exact=True)).to_be_visible(timeout=30_000)
+    for scheme in ("light", "dark"):
+        page.emulate_media(color_scheme=scheme)
+        sidebar.screenshot(path=str(tmp_path / f"files-tree-{scheme}.png"))
+
+    expect(sidebar.get_by_role("treeitem", name=re.compile(r"^build\b"))).to_have_count(0)
 
 
 def _add_worktree(tmp_path: Path) -> None:
