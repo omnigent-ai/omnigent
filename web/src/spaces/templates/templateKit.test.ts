@@ -1535,10 +1535,32 @@ describe("createPendingInput settlement", () => {
     expect(pending.settled(taskV2)).toBe(false);
     expect(pending.taskWaits(taskV2, true)).toBe(true);
 
-    // Permission failure + watch restart before the next report keeps the task record fallback.
+    // Asking again on the same session clears prior settlement; switching sessions does too.
+    expect(pending.settled(taskV1)).toBe(true);
+    report(sessions, ["w1"]);
+    expect(pending.settled(taskV1)).toBe(false);
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+    report(sessions, [], ["w1"]);
+    expect(pending.settled(taskV1)).toBe(true);
+    const switched = task("t1", "v1", "needs_input", "w2");
+    expect(pending.settled(switched)).toBe(false);
+    expect(pending.taskWaits(switched, true)).toBe(true);
+
+    // Confirming an answer after an intermediate empty in-flight report still settles the task.
+    report(sessions, ["w1"]);
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+    report(sessions, []);
+    expect(pending.settled(taskV1)).toBe(false);
+    report(sessions, [], ["w1"]);
+    expect(pending.settled(taskV1)).toBe(true);
+
+    // Permission failure + watch restart resets prior settlement both before and after the first report.
     sessions.onError!(new Error("denied"));
     expect(pending.status).toBe("denied");
     pending.start();
+    expect(pending.settled(taskV1)).toBe(false);
+    expect(pending.taskWaits(taskV1, true)).toBe(true);
+    report(sessions, []);
     expect(pending.settled(taskV1)).toBe(false);
     expect(pending.taskWaits(taskV1, true)).toBe(true);
   });
@@ -1579,23 +1601,30 @@ describe("createPendingInput settlement", () => {
     expect(document.body.textContent).toContain("Needs input ↑");
   });
 
-  it("never relabels a done or skipped task that shares the answered session", () => {
+  it("never relabels a done, skipped, or failed task that shares the answered session", () => {
     const { sessions, pending } = started();
     const open = task("t1", "v1", "needs_input");
     const done = task("t2", "v1", "done");
     const skipped = task("t3", "v1", "skipped");
+    const failed = task("t4", "v1", "failed");
     report(sessions, ["w1"]);
-    for (const item of [open, done, skipped]) {
+    expect(pending.taskWaits(failed, false)).toBe(false);
+    for (const item of [open, done, skipped, failed]) {
       pending.taskWaits(item, item.value.status === "needs_input");
     }
     report(sessions, [], ["w1"]);
     expect(pending.settled(open)).toBe(true);
     expect(pending.settled(done)).toBe(false);
     expect(pending.settled(skipped)).toBe(false);
+    expect(pending.settled(failed)).toBe(false);
     expect(pending.taskWaits(done, false)).toBe(false);
-    document.body.replaceChildren(taskCardsFor([open, done, skipped], pending).tasksCard(null));
+    expect(pending.taskWaits(failed, false)).toBe(false);
+    document.body.replaceChildren(
+      taskCardsFor([open, done, skipped, failed], pending).tasksCard(null),
+    );
     expect(answeredLabel()).toBe(1);
     expect(document.body.textContent).toContain("done");
     expect(document.body.textContent).toContain("skipped");
+    expect(document.body.textContent).toContain("failed");
   });
 });

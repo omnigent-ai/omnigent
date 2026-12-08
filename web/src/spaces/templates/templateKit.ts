@@ -863,13 +863,14 @@ export const SPACE_TASK_HELPERS = `
       if (typeof sessionId === "string" && sessionId) seenTask.set(task.id, { sessionId, version: task.version });
       else seenTask.delete(task.id);
     }
+    const TERMINAL = ["done", "skipped", "failed"];
     // Settled only when the report said the viewer answered the session (not evicted from the
     // sidebar's loaded rows), and this record version is the one rendered while it waited.
     function isSettled(task) {
       const sessionId = task.value.session_id;
       if (status !== "watching" || !reported || typeof sessionId !== "string" || !sessionId) return false;
       if (waitingIds.has(sessionId)) return false;
-      if (["done", "skipped"].includes(task.value.status)) return false;
+      if (TERMINAL.includes(task.value.status)) return false;
       const recorded = settledTask.get(task.id);
       return !!recorded && recorded.sessionId === sessionId && recorded.version === task.version;
     }
@@ -884,7 +885,7 @@ export const SPACE_TASK_HELPERS = `
       taskWaits(task, recordWaits) {
         observe(task);
         const sessionId = task.value.session_id;
-        if (["done", "skipped"].includes(task.value.status)) return false;
+        if (TERMINAL.includes(task.value.status)) return false;
         if (status !== "watching" || !reported || typeof sessionId !== "string" || !sessionId) return recordWaits;
         if (waitingIds.has(sessionId)) return true;
         if (isSettled(task)) return false;
@@ -896,16 +897,15 @@ export const SPACE_TASK_HELPERS = `
         reported = false;
         scheduleRender();
         stop = sessions.onPendingInputChange((items, change) => {
-          const prev = waitingIds;
           waitingIds = new Set((items || []).map((item) => item && item.sessionId).filter((id) => typeof id === "string"));
           const answered = new Set(change && Array.isArray(change.answeredSessionIds) ? change.answeredSessionIds : []);
           for (const [taskId, recorded] of settledTask) {
             if (waitingIds.has(recorded.sessionId)) settledTask.delete(taskId);
           }
-          // Only a confirmed answer settles. A session that left the report for another reason
-          // (evicted from the loaded rows) keeps each task on its record.
-          for (const id of prev) {
-            if (waitingIds.has(id) || !answered.has(id)) continue;
+          // Only a confirmed answer settles (even when the item already left the optimistic list
+          // while in flight). Eviction from the loaded rows sends no answered ID and keeps records.
+          for (const id of answered) {
+            if (waitingIds.has(id)) continue;
             for (const [taskId, seen] of seenTask) {
               if (seen.sessionId === id) settledTask.set(taskId, { sessionId: id, version: seen.version });
             }
@@ -918,6 +918,7 @@ export const SPACE_TASK_HELPERS = `
           status = "denied";
           reported = false;
           waitingIds = new Set();
+          settledTask.clear();
           scheduleRender();
         });
       },

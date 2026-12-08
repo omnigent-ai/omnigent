@@ -92,7 +92,6 @@ import type {
   SpaceFrameErrorCategory,
   SpaceInitContext,
   SpaceMethod,
-  SpacePendingInputItem,
   SpaceSessionListRequest,
   SpaceTheme,
 } from "../sdk/spaceProtocol";
@@ -708,6 +707,9 @@ export function SpaceFrame({
   const snapshotVersionKey = pendingApprovals.versionKey;
   // The server's counts, before answers in flight are subtracted: a confirmed answer.
   const serverPendingRows = sidebar?.serverInboxRows ?? NO_ROWS;
+  const serverPendingInputKey = JSON.stringify(
+    spacePendingInputItems(serverPendingRows, retainedItems),
+  );
   const pendingLatest = {
     items: pendingInputItems,
     rows: pendingRows,
@@ -761,30 +763,33 @@ export function SpaceFrame({
     (waitingSessionId: string) => sessionState(waitingSessionId) === "waiting",
     [sessionState],
   );
-  // The items last sent to the frame. A session that left them is reported as answered only when
-  // the sidebar still lists it with nothing waiting; `unknown` (no longer in the loaded rows) is
-  // not an answer, so the frame keeps its own record of that task.
-  const sentPendingInputRef = useRef<SpacePendingInputItem[]>([]);
+  // Sessions observed waiting while subscribed. A session is reported as answered only once the
+  // server's count confirms it (not while an answer is still in flight), and `unknown` (evicted
+  // from the loaded rows) drops it without reporting an answer.
+  const observedWaitingRef = useRef(new Set<string>());
   useEffect(() => {
     if (!pendingInputActive) return;
     const latest = pendingLatestRef.current;
     // Record which parent row mirrors each waiting child before it leaves, so answering it outside
     // the space's popover still resolves as answered instead of unknown.
-    for (const [targetId, target] of pendingInputTargets(latest.rows, latest.bySession)) {
+    for (const [targetId, target] of pendingInputTargets(latest.serverRows, latest.bySession)) {
       if (target.rowId !== targetId) mirroredUnderRef.current.set(targetId, target.rowId);
     }
     const items = latest.items;
-    const sent = sentPendingInputRef.current;
-    sentPendingInputRef.current = items;
-    const answered = sent
-      .map((item) => item.sessionId)
-      .filter(
-        (waitingId) =>
-          !items.some((item) => item.sessionId === waitingId) &&
-          sessionState(waitingId) === "answered",
-      );
+    const observed = observedWaitingRef.current;
+    for (const item of items) observed.add(item.sessionId);
+    const answered: string[] = [];
+    for (const waitingId of [...observed]) {
+      const state = sessionState(waitingId, { confirmed: true });
+      if (state === "answered") {
+        answered.push(waitingId);
+        observed.delete(waitingId);
+      } else if (state === "unknown") {
+        observed.delete(waitingId);
+      }
+    }
     bridgeRef.current?.setPendingInput(items, answered);
-  }, [pendingInputActive, pendingInputKey, sessionState]);
+  }, [pendingInputActive, pendingInputKey, serverPendingInputKey, sessionState]);
 
   const readPendingInput = useCallback(
     async (signal: AbortSignal) => {

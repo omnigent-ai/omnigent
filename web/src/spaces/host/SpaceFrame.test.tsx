@@ -1416,18 +1416,23 @@ describe("SpaceFrame", () => {
       await act(async () => {
         await Promise.resolve();
       });
-      // The card stays on screen, showing the prompt rather than Loading.
+      // The card stays on screen, showing the prompt rather than Loading, and the frame is not
+      // told the session was answered while submission is still in flight.
       const inFlightPopover = screen.getByTestId("space-pending-input-popover");
       expect(inFlightPopover).toHaveTextContent("Deploy to staging?");
       expect(inFlightPopover).not.toHaveTextContent("Loading…");
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+        items: [],
+        answered: [],
+      });
 
       await act(async () => {
         rejectAnswer(new Error("offline"));
         await Promise.resolve();
       });
       setCounts({ local: { sess_1: 1 }, server: { sess_1: 1 } });
-      // The card comes back to be answered again, and the frame heard nothing closed.
+      // The card comes back to be answered again, and the frame heard nothing closed or answered.
       await waitFor(() =>
         expect(
           within(screen.getByTestId("space-pending-input-popover")).getByRole("button", {
@@ -1436,12 +1441,33 @@ describe("SpaceFrame", () => {
         ).toBeEnabled(),
       );
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([]);
+      expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+        items: [expect.objectContaining({ sessionId: "sess_1" })],
+        answered: [],
+      });
 
       // Closed by the viewer before any answer landed: not answered.
       fireEvent.click(screen.getByRole("button", { name: "Close" }));
       expect(eventsOf("sessions.pendingInputClosed")).toEqual([
         expect.objectContaining({ token, answered: false }),
       ]);
+
+      // A later in-flight answer whose local list is already empty delivers answered once the
+      // server confirms it.
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 1 } });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: [],
+          answered: [],
+        }),
+      );
+      setCounts({ local: { sess_1: 0 }, server: { sess_1: 0 } });
+      await waitFor(() =>
+        expect(eventsOf("sessions.pendingInput").at(-1)).toMatchObject({
+          items: [],
+          answered: ["sess_1"],
+        }),
+      );
     });
 
     it("keeps a call waiting with no deadline while the viewer decides, then answers it", async () => {
