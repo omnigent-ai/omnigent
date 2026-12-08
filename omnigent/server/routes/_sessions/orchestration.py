@@ -2349,9 +2349,9 @@ def _persist_native_cumulative_usage(
       cost-budget gate). claude-native forwards ``max(S, real-time
       transcript estimate)`` here so the gate reflects in-flight sub-agent
       spend while the displayed ``S`` is frozen for the sub-agent's run.
-      Stored verbatim in ``policy_cost_usd`` (the policy engine seeds from
-      it, falling back to ``total_cost_usd`` when absent). Not fed into the
-      daily rollup — that uses the authoritative ``total_cost_usd``.
+      Stored in ``policy_cost_usd``, never lowered (the policy engine seeds
+      from it, falling back to ``total_cost_usd`` when absent). Not fed into
+      the daily rollup — that uses the authoritative ``total_cost_usd``.
     - ``cumulative_input_tokens`` / ``cumulative_output_tokens`` — total session
       tokens, e.g. codex-native's ``tokenUsage.total``. When
       ``cumulative_cost_usd`` is absent, cost is computed from these via
@@ -2535,16 +2535,28 @@ def _persist_native_cumulative_usage(
                 0.0, float(current["total_cost_usd"]) - old_cost
             )
 
-    # Enforcement value (claude-native display/policy split). Stored
-    # separately from the displayed ``total_cost_usd`` so the gate can read
-    # the real-time figure (incl. in-flight sub-agent spend) while the badge
-    # shows the frozen statusLine total. Monotonic, like total_cost_usd: this
-    # is the value the cost-budget gate actually reads, so a forged low report
-    # must never lower it. When an in-flight estimate later resolves below a
-    # prior peak the clamp keeps the peak — conservative (the gate errs toward
-    # MORE enforcement, never less), which is the safe direction for a budget.
+    # Enforcement value read by the cost gate; never lowered, so a forged report
+    # can't reset it. While the reporter's own figure lags it (e.g. after a Claude
+    # restart), display growth advances it, including on display-only reports.
+    policy_report = current.get("native_policy_report")
+    reported_policy_cost: float | None = None
+    # A marker is stale once another writer (e.g. an older server) moved enforcement.
+    if isinstance(policy_report, dict) and policy_report.get("enforced_usd") == current.get(
+        "policy_cost_usd"
+    ):
+        reported_policy_cost = float(policy_report["reported_usd"])
     if policy_cost is not None:
-        current["policy_cost_usd"] = max(old_policy_cost, float(policy_cost))
+        reported_policy_cost = float(policy_cost)
+    if reported_policy_cost is not None:
+        if reported_policy_cost >= old_policy_cost:
+            current["policy_cost_usd"] = reported_policy_cost
+        else:
+            display_growth = float(current.get("total_cost_usd", 0.0) or 0.0) - old_cost
+            current["policy_cost_usd"] = old_policy_cost + max(0.0, display_growth)
+        current["native_policy_report"] = {
+            "reported_usd": reported_policy_cost,
+            "enforced_usd": current["policy_cost_usd"],
+        }
     if subagent_costs:
         stored = current.get("subagent_costs_usd")
         merged: dict[str, float] = dict(stored) if isinstance(stored, dict) else {}
