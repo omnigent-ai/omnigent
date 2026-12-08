@@ -261,9 +261,12 @@ export function ChromeBrowserPane({
   // A page this tab couldn't open, offered as a link where nothing else can take it.
   const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
 
-  const send = useCallback((message: ChromeBrowserClientMessage) => {
+  /** Send on the current connection; false when there is none open to take it. */
+  const send = useCallback((message: ChromeBrowserClientMessage): boolean => {
     const socket = socketRef.current;
-    if (socket?.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+    if (socket?.readyState !== WebSocket.OPEN) return false;
+    socket.send(JSON.stringify(message));
+    return true;
   }, []);
 
   const sendViewport = useCallback(() => {
@@ -308,6 +311,8 @@ export function ChromeBrowserPane({
 
   useEffect(() => {
     sessionRef.current = conversationId;
+    // A confirmation asked for one session's host never resets another's.
+    setResetConfirmOpen(false);
     setSetupBusy(false);
     setSetupError(null);
     setSetupNotSupported(false);
@@ -341,11 +346,12 @@ export function ChromeBrowserPane({
   const openLinkHere = useCallback(() => {
     const link = linkRef.current;
     if (link === null || link.navigated || !liveRef.current) return;
+    // Counts as opened only once a live connection took it; else the next ready opens it.
+    if (!send({ type: "navigate", url: link.url })) return;
     link.navigated = true;
     // Remembered like a typed address, so a sign-in it needs reopens it after setup.
     typedUrlRef.current = link.url;
     shownSinceTypedRef.current = new Set();
-    send({ type: "navigate", url: link.url });
     // A sign-in the page needs shows soon after; past that the page counts as opened.
     if (linkTimerRef.current !== null) clearTimeout(linkTimerRef.current);
     linkTimerRef.current = setTimeout(clearLink, LINK_WAIT_MS);
@@ -485,17 +491,17 @@ export function ChromeBrowserPane({
         // Setup stops the host's Chrome, which drops the stream before attaches get the
         // setting-up close. Neither is a failure: keep asking at a steady pace. Only a few
         // plain drops count, so a host that never comes back falls to the usual backoff.
+        const settingUpClose = isSettingUpClose(event.code);
         const setupDrop =
-          stopReason === null && setupSeenRef.current && setupDropsLeftRef.current > 0;
+          !settingUpClose &&
+          stopReason === null &&
+          setupSeenRef.current &&
+          setupDropsLeftRef.current > 0;
         // A page waiting for this tab goes elsewhere when the tab can't be used soon.
-        if (
-          stopReason !== null ||
-          isRunnerOfflineClose(event.code) ||
-          isSettingUpClose(event.code)
-        ) {
+        if (stopReason !== null || isRunnerOfflineClose(event.code) || settingUpClose) {
           fallBackFromLink();
         }
-        if (isSettingUpClose(event.code) || setupDrop) {
+        if (settingUpClose || setupDrop) {
           if (setupDrop) setupDropsLeftRef.current -= 1;
           else noteSetupRunning();
           setStatus("setting-up");
@@ -521,6 +527,7 @@ export function ChromeBrowserPane({
     connect();
     return () => {
       disposed = true;
+      liveRef.current = false;
       if (retryTimer !== null) clearTimeout(retryTimer);
       socketRef.current?.close(1000);
       socketRef.current = null;
@@ -872,23 +879,26 @@ export function ChromeBrowserPane({
             View only
           </span>
         )}
-        {!readOnly && serverHasSetup && (status === "live" || status === "setting-up") && (
-          <DropdownMenu>
-            <DropdownMenuTrigger asChild>
-              <button type="button" aria-label="Browser menu" className={TOOLBAR_BUTTON}>
-                <EllipsisIcon className="size-4" />
-              </button>
-            </DropdownMenuTrigger>
-            <DropdownMenuContent align="end">
-              <DropdownMenuItem variant="destructive" onSelect={() => setResetConfirmOpen(true)}>
-                Reset browser…
-              </DropdownMenuItem>
-            </DropdownMenuContent>
-          </DropdownMenu>
-        )}
+        {!readOnly &&
+          !viewOnly &&
+          serverHasSetup &&
+          (status === "live" || status === "setting-up") && (
+            <DropdownMenu>
+              <DropdownMenuTrigger asChild>
+                <button type="button" aria-label="Browser menu" className={TOOLBAR_BUTTON}>
+                  <EllipsisIcon className="size-4" />
+                </button>
+              </DropdownMenuTrigger>
+              <DropdownMenuContent align="end">
+                <DropdownMenuItem variant="destructive" onSelect={() => setResetConfirmOpen(true)}>
+                  Reset browser…
+                </DropdownMenuItem>
+              </DropdownMenuContent>
+            </DropdownMenu>
+          )}
       </div>
       <Dialog
-        open={resetConfirmOpen}
+        open={resetConfirmOpen && !viewOnly}
         onOpenChange={(open) => !resetBusy && setResetConfirmOpen(open)}
       >
         <DialogContent>

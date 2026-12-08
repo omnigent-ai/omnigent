@@ -636,26 +636,46 @@ describe("ChromeBrowserPane", () => {
     );
     expect(screen.queryByText(/Reconnecting/)).toBeNull();
 
-    // Setup ended, but the host never comes back: a few plain drops later it reconnects as usual.
-    for (let tries = 6; tries <= 8; tries += 1) {
+    // Setup ended, but the host never comes back: two plain drops still read as setup,
+    // each retried after 2 s; the third reconnects with the usual backoff.
+    for (const tries of [6, 7]) {
       act(() => {
         vi.advanceTimersByTime(2_000);
       });
       act(() => socket(tries).drop(4502));
+      expect(screen.getByRole("region", { name: "Browser setup" })).toBeInTheDocument();
     }
+    act(() => {
+      vi.advanceTimersByTime(1_999);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(8);
+    act(() => {
+      vi.advanceTimersByTime(1);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(9);
+    act(() => socket(8).drop(4502));
     expect(screen.getByRole("status")).toHaveTextContent("Reconnecting to the Chrome browser…");
     expect(screen.queryByRole("region", { name: "Browser setup" })).toBeNull();
+    // The usual first backoff is at most 250 ms, well before setup's 2 s.
+    act(() => {
+      vi.advanceTimersByTime(250);
+    });
+    expect(FakeWebSocket.instances).toHaveLength(10);
   });
 
   it("reopens the page the user asked for once setup signs the browser in", async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true });
     // Before setup the profile has never finished one; the host still says running
     // for a moment after the tabs come back.
-    // A check that fails on the way is asked again.
+    // A check that fails on the way is asked again, and five without an answer leave the
+    // setup pending for the next ready profile.
     vi.mocked(getChromeBrowserSetup)
       .mockResolvedValueOnce({ status: "idle" })
       .mockResolvedValueOnce({ status: "running", startedBySession: "conv_1" })
       .mockResolvedValueOnce({ status: "error", error: "Couldn't reach the server. Try again." })
+      .mockResolvedValueOnce({ status: "running", startedBySession: "conv_1" })
+      .mockResolvedValueOnce({ status: "running", startedBySession: "conv_1" })
+      .mockResolvedValueOnce({ status: "running", startedBySession: "conv_1" })
       .mockResolvedValue({ status: "idle", setupCompletedAt: "2026-12-03T10:00:00+00:00" });
     render(<ChromeBrowserPane conversationId="conv_1" />);
     await goLive();
@@ -686,16 +706,23 @@ describe("ChromeBrowserPane", () => {
       socket(2).receiveJson({ type: "profile", status: "ready" });
     });
 
-    // Two one-second waits: the host still says running, then the check fails once.
+    // Five checks a second apart, none with an answer: nothing reopens yet.
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(2_000);
+      await vi.advanceTimersByTimeAsync(5_000);
+    });
+    expect(getChromeBrowserSetup).toHaveBeenCalledTimes(6);
+    expect(socket(2).sentOfType("navigate")).toEqual([]);
+
+    // A later ready profile asks again, and this time setup has signed the browser in.
+    await act(async () => {
+      socket(2).receiveJson({ type: "profile", status: "ready" });
     });
     await waitFor(() =>
       expect(socket(2).sentOfType("navigate")).toEqual([
         { type: "navigate", url: "https://wiki.example.com/" },
       ]),
     );
-    expect(getChromeBrowserSetup).toHaveBeenCalledTimes(4);
+    expect(getChromeBrowserSetup).toHaveBeenCalledTimes(7);
     expect(screen.getByText("The browser is signed in. Opening your page again.")).toBeVisible();
   });
 
@@ -901,6 +928,20 @@ describe("ChromeBrowserPane", () => {
     expect(screen.queryByRole("dialog")).toBeNull();
   });
 
+  it("closes the reset confirmation when the pane moves to another session", async () => {
+    const user = userEvent.setup();
+    const { rerender } = render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive();
+    await user.click(screen.getByRole("button", { name: "Browser menu" }));
+    await user.click(screen.getByRole("menuitem", { name: "Reset browser…" }));
+
+    rerender(<ChromeBrowserPane conversationId="conv_3" />);
+    await goLiveOn(1);
+
+    expect(screen.queryByRole("dialog")).toBeNull();
+    expect(resetChromeBrowser).not.toHaveBeenCalled();
+  });
+
   it("hides the browser menu while the session isn't running", async () => {
     render(<ChromeBrowserPane conversationId="conv_1" />);
     act(() => socket().drop(4503));
@@ -928,6 +969,13 @@ describe("ChromeBrowserPane", () => {
     expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   });
 
+  it("offers no reset when the server makes an owner's pane view-only", async () => {
+    render(<ChromeBrowserPane conversationId="conv_1" />);
+    await goLive(true);
+
+    expect(screen.queryByRole("button", { name: "Browser menu" })).toBeNull();
+  });
+
   describe("a page opened here from a link", () => {
     beforeEach(() => {
       openElsewhere.mockReset().mockReturnValue(true);
@@ -941,6 +989,22 @@ describe("ChromeBrowserPane", () => {
       await goLive();
 
       expect(socket().sentOfType("navigate")).toEqual([
+        { type: "navigate", url: "https://wiki.example.com/page" },
+      ]);
+      expect(openElsewhere).not.toHaveBeenCalled();
+    });
+
+    it("opens a page queued while the tab was off screen once it is back and live", async () => {
+      const { rerender } = render(<ChromeBrowserPane conversationId="conv_1" />);
+      await goLive();
+      rerender(<ChromeBrowserPane conversationId="conv_1" active={false} />);
+
+      act(() => queueChromeBrowserLink("conv_1", "https://wiki.example.com/page"));
+      rerender(<ChromeBrowserPane conversationId="conv_1" />);
+      await goLiveOn(1);
+
+      expect(socket(0).sentOfType("navigate")).toEqual([]);
+      expect(socket(1).sentOfType("navigate")).toEqual([
         { type: "navigate", url: "https://wiki.example.com/page" },
       ]);
       expect(openElsewhere).not.toHaveBeenCalled();
