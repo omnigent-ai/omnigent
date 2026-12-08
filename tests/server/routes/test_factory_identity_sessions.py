@@ -3836,6 +3836,7 @@ async def test_role_handoff_is_only_executable_after_binding(
         "retried-before-transfer",
         "submitted",
         "submitted-gate-off",
+        "submitted-project-off",
         "archive-gate-pulse",
         "archive-replica-reopen",
         "archive-running",
@@ -5199,6 +5200,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
         "retried-before-transfer",
         "submitted",
         "submitted-gate-off",
+        "submitted-project-off",
         "archive-gate-pulse",
         "archive-replica-reopen",
         "archive-running",
@@ -5229,7 +5231,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
             headers=Headers(),
             first=False,
         )
-        if phase in {"submitted", "submitted-gate-off"}:
+        if phase in {"submitted", "submitted-gate-off", "submitted-project-off"}:
             waiting = await session_inputs(app).enqueue(
                 old.id,
                 SessionEventInput.model_validate(_message("Wait behind the receipt")),
@@ -5237,7 +5239,12 @@ async def test_lead_rollover_crash_and_delivery_contract(
                 headers=Headers(),
                 first=False,
             )
-        if phase in {"submitted", "submitted-gate-off", "unconfirmed-timeout"}:
+        if phase in {
+            "submitted",
+            "submitted-gate-off",
+            "submitted-project-off",
+            "unconfirmed-timeout",
+        }:
             assert store.transition_pending_input(
                 old.id, pending.id, expected="in_progress", status="incomplete"
             )
@@ -5245,6 +5252,7 @@ async def test_lead_rollover_crash_and_delivery_contract(
         "swapped",
         "submitted",
         "submitted-gate-off",
+        "submitted-project-off",
         "unconfirmed-timeout",
         "next-touch",
         "next-touch-http",
@@ -5264,7 +5272,11 @@ async def test_lead_rollover_crash_and_delivery_contract(
                 start_key=f"rollover:{LEAD_IDENTITY_UUID}:{old.id}",
                 user_id=ALICE,
                 title="Lead",
-                fields={"agent_id": PROJECT_AGENT_ID},
+                fields={
+                    "agent_id": NATIVE_AGENT_ID
+                    if phase == "submitted-project-off"
+                    else PROJECT_AGENT_ID
+                },
             )
         )
         store.set_labels(candidate.session_id, {PREDECESSOR: old.id})
@@ -5496,7 +5508,12 @@ async def test_lead_rollover_crash_and_delivery_contract(
             )
     if phase == "deleted-predecessor":
         assert await store.delete_conversation(old.id)
-    if phase in {"submitted", "submitted-gate-off", "unconfirmed-timeout"}:
+    if phase in {
+        "submitted",
+        "submitted-gate-off",
+        "submitted-project-off",
+        "unconfirmed-timeout",
+    }:
         if phase == "unconfirmed-timeout":
             from omnigent.server import startup_inputs
 
@@ -5504,6 +5521,89 @@ async def test_lead_rollover_crash_and_delivery_contract(
         assert not await recovered.check(old.id, ALICE)
         assert not store.get_conversation(old.id).archived
         assert store.get_item(old.id, pending.id).status == "incomplete"
+        if phase == "submitted-project-off":
+            # Opting out must finish a committed swap, preserving claims and continuation.
+            from omnigent.native._native_supersession import clear_replacement_create_body
+            from omnigent.server.startup_inputs import StartupInputContext
+
+            factory.settings.update(
+                project_id,
+                actor_user_id=ALICE,
+                changes={"orchestrator_rollover": {"enabled": False}},
+            )
+            try:
+                assert store.get_conversation(old.id).labels.get(
+                    PROJECT_IDENTITY_ROLLOVER_PREFIX + "inputs_closed"
+                )
+                blocked = [
+                    await recovered.check(old.id, ALICE),
+                    await factory.before_role_delivery(store.get_conversation(active)),
+                ]
+                assert blocked == [False, False]
+
+                async def clear() -> httpx.Response:
+                    snapshot_response = await client.get(f"/v1/sessions/{active}", headers=HEADERS)
+                    assert snapshot_response.status_code == 200, snapshot_response.text
+                    snapshot = snapshot_response.json()
+                    return await client.post(
+                        "/v1/sessions",
+                        json=clear_replacement_create_body(
+                            snapshot,
+                            agent_id=snapshot["agent_id"],
+                            labels=dict(snapshot["labels"]),
+                        ),
+                        headers=HEADERS,
+                    )
+
+                refused = await clear()
+                assert refused.status_code == 409, refused.text
+                assert not store.transition_pending_input(
+                    old.id, waiting.id, expected="in_progress", status="incomplete"
+                )
+                store.append(
+                    old.id,
+                    [
+                        NewConversationItem(
+                            type="message",
+                            response_id="receipt",
+                            stable_id=pending.id,
+                            replaces_pending_id=pending.id,
+                            data=pending.data,
+                            created_by=ALICE,
+                        )
+                    ],
+                )
+                assert await recovered.check(old.id, ALICE)
+                assert store.get_conversation(old.id).archived
+                assert store.list_pending_inputs(old.id) == []
+                assert store.get_conversation(active).labels[FINISHED] == "1"
+                claim = StartupInputContext(app, Headers(), ALICE, waiting.id)
+                assert await claim.claim(store, active)
+                assert store.get_item(active, waiting.id).status == "incomplete"
+                store.append(
+                    active,
+                    [
+                        NewConversationItem(
+                            type="message",
+                            response_id="claimed",
+                            stable_id=waiting.id,
+                            replaces_pending_id=waiting.id,
+                            data=waiting.data,
+                            created_by=ALICE,
+                        )
+                    ],
+                )
+                cleared = await clear()
+                assert cleared.status_code == 201, cleared.text
+                assert (
+                    factory.identities.get_identity(
+                        project_id, LEAD_IDENTITY_UUID
+                    ).active_session_id
+                    == cleared.json()["id"]
+                )
+            finally:
+                await session_inputs(app).shutdown()
+            return
         if phase == "submitted-gate-off":
             # A gate flip during a receipt wait must reopen admission without clearing recovery.
             app.state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
@@ -6059,7 +6159,12 @@ async def test_lead_rollover_crash_and_delivery_contract(
             if session.project_id == project_id
         ]
     ) == (1 if phase == "deleted-predecessor" else 2)
-    if phase in {"submitted", "submitted-gate-off", "unconfirmed-timeout"}:
+    if phase in {
+        "submitted",
+        "submitted-gate-off",
+        "submitted-project-off",
+        "unconfirmed-timeout",
+    }:
         from omnigent.server.startup_inputs import session_inputs
 
         await session_inputs(app).shutdown()

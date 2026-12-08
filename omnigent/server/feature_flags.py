@@ -492,7 +492,8 @@ FEATURE_DEFINITIONS: tuple[FeatureDefinition, ...] = (
         description=(
             "Start new Factory Lead rollovers only after every writer sharing the database "
             "enforces the archived-Lead admission fence. Keep this off while any older "
-            "writer can run, including during rollback"
+            "writer can run, including during rollback. After disabling writes, drain "
+            "outstanding native admissions before rolling back binaries"
         ),
         owner="server",
         review_by_release="0.30.0",

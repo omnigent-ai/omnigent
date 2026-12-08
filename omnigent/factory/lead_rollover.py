@@ -235,8 +235,6 @@ class LeadRollover:
 
     async def before_delivery(self, session: Conversation) -> bool:
         """Only unfinished successors pay for a primary-key label read and finishing."""
-        from omnigent.errors import OmnigentError
-        from omnigent.factory.project_settings import validate_orchestrator_rollover
         from omnigent.planes.http_client import HttpRoleSessions
 
         if (
@@ -258,13 +256,6 @@ class LeadRollover:
             or not self.factory.enabled_for(project.user_id)
             or factory_settings(project.config).get("enabled") is not True
         ):
-            return True
-        try:
-            if not validate_orchestrator_rollover(
-                factory_settings(project.config).get("orchestrator_rollover", {})
-            )["enabled"]:
-                return True
-        except OmnigentError:
             return True
         previous = await asyncio.to_thread(
             store.get_conversation, labels[PREDECESSOR], label_keys=(RESERVATION,)
@@ -375,12 +366,6 @@ class LeadRollover:
         raw = factory_settings(project.config)
         if raw.get("enabled") is not True:
             return True
-        try:
-            settings = validate_orchestrator_rollover(raw.get("orchestrator_rollover", {}))
-        except OmnigentError:
-            return True
-        if not settings["enabled"]:
-            return True
         identity = await asyncio.to_thread(
             factory.identities.get_identity, project.id, LEAD_IDENTITY_UUID
         )
@@ -404,6 +389,13 @@ class LeadRollover:
                 )
                 if active is not None and active.labels.get(PREDECESSOR) == old.id:
                     return await self._finish(project, old, active.id)
+            return True
+        # Project opt-out stops new swaps after any committed swap has recovered.
+        try:
+            settings = validate_orchestrator_rollover(raw.get("orchestrator_rollover", {}))
+        except OmnigentError:
+            return True
+        if not settings["enabled"]:
             return True
         # The deployment gate stops new swaps, never completion after the active claim moved.
         if not self.writes_enabled():
