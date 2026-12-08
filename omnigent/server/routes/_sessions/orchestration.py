@@ -194,8 +194,10 @@ from omnigent.server.managed_hosts import (
 )
 from omnigent.server.permissions import check_session_access
 from omnigent.server.role_session_modes import (
+    approval_skipping_choice,
     disallowed_role_launch_arg,
     is_role_session_create,
+    refuse_role_session_skip_mode,
     refuse_role_session_start,
     with_auto_mode_default,
 )
@@ -13922,9 +13924,37 @@ async def _create_session_from_existing_agent(
         for session in (_parent_for_routing, created_by, continuation)
     )
     inherits_modes = not approval_required
+    # Factory's role rules allow no launch args beyond a generated mode. A role, or a session
+    # a role starts, in a known project Factory doesn't run follows the board's instead:
+    # safe settings, never a skipping one.
+    role_project_id = project_id or next(
+        (
+            session.project_id
+            for session in (_parent_for_routing, created_by, continuation)
+            if session is not None and role_requires_approval(session.labels)
+        ),
+        None,
+    )
+    factory_role_rules = approval_required and (
+        role_project_id is None
+        or (
+            factory_project
+            if role_project_id == project_id
+            else await _factory_runs_for_project(factory, role_project_id)
+        )
+    )
     if approval_required:
         require_role_labels(body.labels)
+    if factory_role_rules:
         require_role_launch_flags(body.terminal_launch_args)
+    elif approval_required:
+        refuse_role_session_skip_mode(
+            approval_skipping_choice(
+                permission_mode=body.permission_mode,
+                terminal_launch_args=body.terminal_launch_args,
+                labels=body.labels,
+            )
+        )
 
     sandbox_profile = await prepare_profile(
         request, body, user_id=user_id, inherited_session_id=body.parent_session_id
@@ -14313,7 +14343,7 @@ async def _create_session_from_existing_agent(
         except ValueError as exc:
             raise OmnigentError(str(exc), code=ErrorCode.INVALID_INPUT) from exc
 
-    if approval_required and body.permission_mode is not None:
+    if factory_role_rules and body.permission_mode is not None:
         from omnigent.factory.role_launch import role_permission_args
 
         permission_launch_args = role_permission_args(selected_harness, body.permission_mode)
@@ -14509,7 +14539,8 @@ async def _create_session_from_existing_agent(
 
         role_spec = sub_spec if sub_spec is not None else own_spec
         if (
-            body.permission_mode is None
+            factory_role_rules
+            and body.permission_mode is None
             and role_spec is not None
             and _spec_harness(role_spec) == selected_harness
             and (sub_spec is not None or needs_launch_args_from_spec)
@@ -14530,7 +14561,7 @@ async def _create_session_from_existing_agent(
                 code=ErrorCode.INVALID_INPUT,
             )
 
-    if approval_required and selected_harness is not None:
+    if factory_role_rules and selected_harness is not None:
         from omnigent.factory.role_launch import role_relaunch_args
 
         validated_launch_args = role_relaunch_args(

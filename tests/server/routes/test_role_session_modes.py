@@ -293,6 +293,35 @@ async def test_a_role_starts_without_a_skipping_mode_saved_before_the_rule(
     assert CODEX_NATIVE_BYPASS_SANDBOX_LABEL_KEY not in restarted.labels
 
 
+async def test_a_roles_session_without_factory_starts_one_with_a_model_never_a_skip(
+    project_client: httpx.AsyncClient, project_agents, db_uri: str
+) -> None:
+    """Without Factory, a session a role starts takes the board's safe settings."""
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    identities = f"/v1/projects/{created['id']}/identities"
+    pm = (await project_client.post(identities, json={"name": "PM", "instructions": "x"})).json()
+    agent = project_agents.get_by_name("claude-native-ui")
+
+    async def start(args: list[str]) -> httpx.Response:
+        return await project_client.post(
+            "/v1/sessions",
+            json={
+                "agent_id": agent.id,
+                "parent_session_id": pm["active_session_id"],
+                "terminal_launch_args": args,
+            },
+            headers={"Idempotency-Key": str(uuid4())},
+        )
+
+    refused = await start(["--model", "m1", "--dangerously-skip-permissions"])
+    assert refused.status_code == 400, refused.text
+    assert "skips approvals" in refused.text
+    started = await start(["--model", "m1", *CLAUDE_ARGS["auto"]])
+    assert started.status_code == 201, started.text
+    stored = SqlAlchemyConversationStore(db_uri).get_conversation(started.json()["id"])
+    assert stored.terminal_launch_args == ["--model", "m1", *CLAUDE_ARGS["auto"]]
+
+
 async def test_saved_role_settings_refuse_a_skipping_mode(
     project_client: httpx.AsyncClient,
 ) -> None:
@@ -333,6 +362,23 @@ async def test_running_lead_and_role_sessions_refuse_a_switch_into_a_skipping_mo
         after = conversations.get_conversation(session_id)
         assert after.terminal_launch_args == before.terminal_launch_args
         assert after.labels == before.labels
+
+
+async def test_a_safe_field_doesnt_hide_a_skipping_mode_label_on_a_role(
+    project_client: httpx.AsyncClient, db_uri: str
+) -> None:
+    created = (await project_client.post("/v1/projects", json={"name": "P"})).json()
+    identities = f"/v1/projects/{created['id']}/identities"
+    pm = (await project_client.post(identities, json={"name": "PM", "instructions": "x"})).json()
+    refused = await project_client.patch(
+        f"/v1/sessions/{pm['active_session_id']}",
+        json={
+            "permission_mode": "default",
+            "labels": {CLAUDE_MODE_LABEL: "bypassPermissions"},
+        },
+    )
+    assert refused.status_code == 400, refused.text
+    assert "skips approvals" in refused.text
 
 
 async def test_ordinary_sessions_still_switch_into_a_skipping_mode(

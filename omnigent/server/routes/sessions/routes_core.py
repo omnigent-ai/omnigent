@@ -492,15 +492,16 @@ async def _validate_factory_role_edit(
         factory, session.project_id
     ):
         labels = body.labels or {}
-        choice = approval_skipping_choice(
-            permission_mode=body.permission_mode
-            or body.approval_mode
-            or labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY),
-            terminal_launch_args=body.terminal_launch_args,
-            labels=labels,
+        # Each mode the edit names is checked on its own, so no field hides another.
+        for mode in (
+            body.permission_mode,
+            body.approval_mode,
+            labels.get(_CLAUDE_NATIVE_PERMISSION_MODE_LABEL_KEY),
+        ):
+            refuse_role_session_skip_mode(approval_skipping_choice(permission_mode=mode))
+        refuse_role_session_skip_mode(
+            approval_skipping_choice(terminal_launch_args=body.terminal_launch_args, labels=labels)
         )
-        if choice is not None:
-            refuse_role_session_skip_mode(choice)
         return
     from omnigent.factory.role_launch import require_role_launch_flags, role_permission_args
 
