@@ -553,9 +553,10 @@ async def test_the_proposing_lead_hears_what_the_owner_did(
     project = await _project(client, db_uri)
     lead = project["lead"][ORCHESTRATION_SOURCE_HEADER]
     applied_one = (await _propose(client, project, project["lead"], roles=[_role("PM")])).json()
-    await client.post(
+    apply = await client.post(
         f"{project['path']}/setup/proposals/{applied_one['id']}/apply", json={}, headers=OWNER
     )
+    assert apply.json()["notified"] is True
     dismissed_one = (await _propose(client, project, project["lead"], roles=[_role("QA")])).json()
     await client.delete(f"{project['path']}/setup/proposals/{dismissed_one['id']}", headers=OWNER)
     assert [entry["session"] for entry in delivered] == [lead, lead]
@@ -610,3 +611,26 @@ async def test_the_outcome_reaches_the_router_when_the_proposer_is_gone(
     )
     assert applied.status_code == 200, applied.text
     assert tried == [lead, session]
+    assert applied.json()["notified"] is True
+
+
+@pytest.mark.asyncio
+async def test_apply_reports_when_no_session_could_be_told(
+    multi_user_app, multi_user_client: httpx.AsyncClient, db_uri: str, monkeypatch
+) -> None:
+    class NoOneListening:
+        async def deliver_to_session(self, app, project, session_id, *, stable_id, text):
+            return False
+
+    monkeypatch.setattr(
+        multi_user_app.state, "project_ticket_notifications", NoOneListening(), raising=False
+    )
+    client = multi_user_client
+    project = await _project(client, db_uri)
+    proposal = (await _propose(client, project, project["lead"], roles=[_role("PM")])).json()
+    applied = await client.post(
+        f"{project['path']}/setup/proposals/{proposal['id']}/apply", json={}, headers=OWNER
+    )
+    assert applied.status_code == 200, applied.text
+    # The proposer and the router are both gone, so the owner isn't told anyone heard.
+    assert applied.json()["notified"] is False

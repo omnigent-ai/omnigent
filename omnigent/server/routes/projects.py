@@ -1557,11 +1557,14 @@ def create_projects_router(
 
     async def _notify_setup_proposer(
         request: Request, project: Project, proposal: SetupProposal, action: str, text: str
-    ) -> None:
-        """Tell the session that proposed a setup what the owner did with it, once."""
+    ) -> bool:
+        """Tell the session that proposed a setup what the owner did with it, once.
+
+        :returns: Whether a session (the proposer, else the router) was told.
+        """
         notifications = getattr(request.app.state, "project_ticket_notifications", None)
         if notifications is None or not proposal.session_id:
-            return
+            return False
         stable_id = hashlib.sha256(f"setup:{proposal.id}:{action}".encode()).hexdigest()[:32]
         try:
             identities = await asyncio.to_thread(
@@ -1573,9 +1576,10 @@ def create_projects_router(
                 if await notifications.deliver_to_session(
                     request.app, project, target, stable_id=stable_id, text=text
                 ):
-                    return
+                    return True
         except Exception:
             logger.exception("Couldn't tell the proposer what happened to its setup proposal")
+        return False
 
     def _refuse_agent_setup_resolution(request: Request) -> None:
         if is_agent_call(request):
@@ -2023,7 +2027,7 @@ def create_projects_router(
             # Each hired role starts its one session now; a failure retries on the next list.
             await heal_identity_sessions(request, project, created)
         announce_projects_changed(user_id)
-        await _notify_setup_proposer(
+        notified = await _notify_setup_proposer(
             request, project, proposal, "applied", setup_outcome_text(results)
         )
         return {
@@ -2031,6 +2035,7 @@ def create_projects_router(
             "results": results,
             "applied": sum(result["status"] == "applied" for result in results),
             "failed": sum(result["status"] in ("failed", "stale") for result in results),
+            "notified": notified,
         }
 
     @router.delete("/projects/{project_id}/setup/proposals/{proposal_id}")

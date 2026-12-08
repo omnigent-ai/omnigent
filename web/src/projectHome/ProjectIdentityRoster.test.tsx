@@ -87,6 +87,7 @@ vi.mock("@/lib/projectsApi", async (importOriginal) => ({
       applied: 1,
       failed: 0,
       results: [{ item: "role", name: copied.name, status: "applied" }],
+      notified: false,
     };
   }),
 }));
@@ -306,6 +307,16 @@ describe("ProjectIdentityRoster with only the Lead", () => {
     renderPanel();
     expect(await screen.findByRole("link", { name: "Lead" })).toBeVisible();
     await waitFor(() => expect(screen.queryByTestId("team-setup-card")).toBeNull());
+  });
+
+  it("drops a member's copy request from the URL without opening the picker", async () => {
+    roster.only = [lead];
+    project.record = { ...project.record, shared: true };
+    renderPanel("/projects/p1?panel=team&importTeam=1");
+    await waitFor(() =>
+      expect(screen.getByTestId("location").textContent).toBe("/projects/p1?panel=team"),
+    );
+    expect(screen.queryByTestId("import-team-dialog")).toBeNull();
   });
 
   it("drops the prompt once the team has roles", () => {

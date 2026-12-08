@@ -379,6 +379,7 @@ async def test_an_explicit_role_list_skips_roles_the_team_has_and_never_notifies
     assert applied.status_code == 200, applied.text
     # The owner made this proposal, so there is no proposing session to tell.
     assert delivered == []
+    assert applied.json()["notified"] is False
 
 
 @pytest.mark.asyncio

@@ -590,6 +590,8 @@ export async function applySetupProposal(
     results: SetupApplyResult[];
     applied: number;
     failed: number;
+    /** Whether the proposing session (or the router) was told; absent on older servers. */
+    notified?: boolean;
   };
 }
 

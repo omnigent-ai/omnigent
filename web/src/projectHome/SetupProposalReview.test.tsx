@@ -26,6 +26,7 @@ vi.mock("@/lib/projectsApi", async (importOriginal) => ({
       id: "setup-1",
       applied: 3,
       failed: 1,
+      notified: true,
       results: [
         { item: "mandate", status: "applied" },
         { item: "stages", status: "skipped" },
@@ -132,6 +133,27 @@ describe("the Lead's proposed setup", () => {
     // The Lead proposed it, so it hears the outcome.
     expect(dialog).toHaveTextContent("The Lead has been told what was applied.");
     expect(within(dialog).queryByRole("button", { name: "Apply" })).toBeNull();
+  });
+
+  it("doesn't claim the Lead heard when no session could be told", async () => {
+    state.proposal = proposal();
+    renderBanner();
+    fireEvent.click(await screen.findByRole("button", { name: "Review" }));
+    vi.mocked(applySetupProposal).mockImplementationOnce(async () => {
+      state.proposal = null;
+      return {
+        id: "setup-1",
+        applied: 1,
+        failed: 0,
+        results: [{ item: "mandate", status: "applied" }],
+        notified: false,
+      };
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Apply" }));
+    const dialog = screen.getByTestId("setup-proposal-dialog");
+    await within(dialog).findByTestId("setup-apply-results");
+    expect(dialog).toHaveTextContent("New roles appear in the Team panel.");
+    expect(dialog).not.toHaveTextContent("has been told");
   });
 
   it("can't apply a proposal the Lead replaced while it was open", async () => {

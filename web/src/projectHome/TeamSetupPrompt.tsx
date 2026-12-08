@@ -1,4 +1,4 @@
-import { useState, type FormEvent } from "react";
+import { useEffect, useState, type FormEvent } from "react";
 import { SparklesIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -8,6 +8,7 @@ import { leadHiringRequest, useAskLead } from "./askLead";
 import { ImportTeamDialog } from "./ImportTeamDialog";
 import { IMPORT_TEAM_PARAM } from "./projectHomeNavigation";
 import { useSearchParams } from "@/lib/routing";
+import { useProjectRecord } from "./useProjectAgentSession";
 
 /** Runs the Lead's setup skill; its chat opens beside the board. Align with *className*. */
 export function SetUpTeamButton({
@@ -63,11 +64,18 @@ export function TeamImportDialog({
   projectId: string;
   teamImport: TeamImport;
 }) {
-  const setup = useAskLead(projectId);
+  const project = useProjectRecord(projectId).data;
   const info = useServerInfo();
   const supported = info !== "loading" && info.project_setup_proposals === true;
-  if (!teamImport.importing || !supported || !setup.owner) return null;
-  return <ImportTeamDialog projectId={projectId} onClose={teamImport.close} />;
+  const owner = project !== undefined && project.shared !== true;
+  // A member, or a server without imports, can't open it, so drop the request from the URL.
+  const refused = (project !== undefined && !owner) || (info !== "loading" && !supported);
+  const { importing, close } = teamImport;
+  useEffect(() => {
+    if (importing && refused) close();
+  }, [importing, refused, close]);
+  if (!importing || !supported || !owner) return null;
+  return <ImportTeamDialog projectId={projectId} onClose={close} />;
 }
 
 /** The Team panel's prompt while only the Lead is on the team; shown to the owner. */
