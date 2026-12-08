@@ -1,6 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { ChevronRightIcon, PlusIcon, Trash2Icon, UserIcon } from "lucide-react";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { Link } from "@/lib/routing";
 import { PersonaAvatar } from "@/components/PersonaAvatar";
 import { Button } from "@/components/ui/button";
@@ -141,6 +142,8 @@ export function ProjectTeamDialog({
   const [routingOpen, setRoutingOpen] = useState(false);
   // Importing from another project replaces this dialog with the import picker.
   const [importing, setImporting] = useState(false);
+  const serverInfo = useServerInfo();
+  const importSupported = serverInfo !== "loading" && serverInfo.project_setup_proposals === true;
   const [draft, setDraft] = useState<IdentityDraft>(EMPTY_DRAFT);
   const client = useQueryClient();
   const refresh = () => client.invalidateQueries({ queryKey: projectIdentitiesKey(projectId) });
@@ -365,16 +368,18 @@ export function ProjectTeamDialog({
                     Routing settings
                     <ChevronRightIcon className="ml-auto" />
                   </Button>
-                  <Button
-                    type="button"
-                    variant="ghost"
-                    size="sm"
-                    className="justify-start text-muted-foreground"
-                    data-testid="project-team-import"
-                    onClick={() => setImporting(true)}
-                  >
-                    Import from project…
-                  </Button>
+                  {importSupported && (
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      className="justify-start text-muted-foreground"
+                      data-testid="project-team-import"
+                      onClick={() => setImporting(true)}
+                    >
+                      Import from project…
+                    </Button>
+                  )}
                 </div>
               )}
             </nav>

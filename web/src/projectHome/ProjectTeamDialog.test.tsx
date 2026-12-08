@@ -8,6 +8,9 @@ import { sendUserMessage } from "@/lib/sessionsApi";
 import { leadHiringRequest } from "./askLead";
 import { ProjectTeamDialog, ROLE_TEMPLATES } from "./ProjectTeamDialog";
 
+vi.mock("@/lib/CapabilitiesContext", () => ({
+  useServerInfo: () => ({ project_setup_proposals: true }),
+}));
 vi.mock("@/lib/projectsApi", () => ({
   PROJECT_IDENTITY_INSTRUCTIONS_MAX_BYTES: 8000,
   createProjectIdentity: vi.fn(async (_projectId: string, input: { name: string }) => ({

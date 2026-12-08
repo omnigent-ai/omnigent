@@ -29,6 +29,9 @@ const identities: ProjectIdentity[] = names.map((name, index) => ({
 const project = vi.hoisted(() => ({
   record: { id: "p1", name: "P", main_session_id: "lead-session" } as Record<string, unknown>,
 }));
+vi.mock("@/lib/CapabilitiesContext", () => ({
+  useServerInfo: () => ({ project_setup_proposals: true }),
+}));
 vi.mock("@/lib/projectsApi", async (importOriginal) => ({
   ...(await importOriginal<typeof ProjectsApi>()),
   openProjectIdentitySession: vi.fn(async () => ({ session_id: "s-reviewer" })),

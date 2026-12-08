@@ -28,6 +28,7 @@ ROLE_SIDE_CHAT_BLOCKED_TOOLS = frozenset(
         "sys_project_mandate_propose",
         "sys_project_identity_propose",
         "sys_project_setup_propose",
+        "sys_project_team_read",
         "sys_project_kpis_set",
         "sys_project_orchestrator_rollover",
         "sys_ticket_create",

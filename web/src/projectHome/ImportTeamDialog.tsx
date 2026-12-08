@@ -11,7 +11,12 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { useProjects } from "@/hooks/useConversations";
-import { getTeamPack, importSetupProposal, type SetupProposal } from "@/lib/projectsApi";
+import {
+  getTeamPack,
+  importSetupProposal,
+  listProjectShares,
+  type SetupProposal,
+} from "@/lib/projectsApi";
 import { getTicketStages } from "@/lib/projectTicketsApi";
 import { useAskLead } from "./askLead";
 import { SetupProposalDialog, setupProposalKey } from "./SetupProposalReview";
@@ -25,18 +30,18 @@ export interface TeamImportChoices {
   description: boolean;
 }
 
-/** The request "Let the Lead adapt it" sends: read the source, adapt it, then propose. */
-export function leadImportRequest(source: string, choices: TeamImportChoices): string {
-  const copy = [
-    ...(choices.roles.length ? [`these roles: ${choices.roles.join(", ")}`] : []),
-    ...(choices.stages ? ["its stages"] : []),
-    ...(choices.mandate ? ["its mandate"] : []),
-    ...(choices.description ? ["its description"] : []),
-  ];
+/**
+ * The request "Let the Lead adapt it" sends. The source is named by ID and its role names
+ * only as quoted data, because both were written in another project.
+ */
+export function leadImportRequest(sourceProjectId: string, choices: TeamImportChoices): string {
+  const yesNo = (on: boolean) => (on ? "yes" : "no");
   return (
-    `Import the team from the project "${source}". Read it with sys_project_team_read, adapt ` +
-    "anything specific to that project to this one, and propose it with " +
-    `sys_project_setup_propose for me to review. Copy ${copy.join("; ")}.`
+    `Import a team from project id ${sourceProjectId}: read it with sys_project_team_read, ` +
+    "adapt it to this project, and propose it with sys_project_setup_propose for me to " +
+    `review. Roles to copy (names only): ${JSON.stringify(choices.roles)}. ` +
+    `Copy stages: ${yesNo(choices.stages)}. Copy mandate: ${yesNo(choices.mandate)}. ` +
+    `Copy description: ${yesNo(choices.description)}.`
   );
 }
 
@@ -77,9 +82,16 @@ export function ImportTeamDialog({
   const [stages, setStages] = useState(true);
   const [mandate, setMandate] = useState(false);
   const [description, setDescription] = useState(false);
-  const [mode, setMode] = useState<ImportMode>("adapt");
+  const [chosenMode, setMode] = useState<ImportMode>("adapt");
   const [review, setReview] = useState<SetupProposal | null>(null);
   const lead = useAskLead(projectId);
+  // Without a Lead there's no one to adapt it, so it's copied as is.
+  const mode: ImportMode = lead.available ? chosenMode : "copy";
+  const shares = useQuery({
+    queryKey: ["project-shares", projectId],
+    queryFn: () => listProjectShares(projectId),
+  });
+  const shared = (shares.data?.data.length ?? 0) > 0;
 
   const copyable = (pack.data?.roles ?? []).filter((role) => !onTeam.has(role.name.toLowerCase()));
   const choices: TeamImportChoices = {
@@ -101,7 +113,7 @@ export function ImportTeamDialog({
   const proceed = () => {
     if (mode === "copy") copy.mutate();
     else
-      lead.ask.mutate(leadImportRequest(pack.data?.source.name ?? "", choices), {
+      lead.ask.mutate(leadImportRequest(sourceId, choices), {
         onSuccess: onClose,
       });
   };
@@ -248,6 +260,16 @@ export function ImportTeamDialog({
                 </label>
               </fieldset>
             </>
+          )}
+          {pack.data && (
+            <ul className="flex list-disc flex-col gap-1 pl-5 text-xs text-muted-foreground">
+              <li>Importing replaces any setup the Lead proposed that is waiting for review.</li>
+              {shared && (
+                <li data-testid="import-shared-warning">
+                  This project is shared, so its members will see the copied text.
+                </li>
+              )}
+            </ul>
           )}
           {(copy.error ?? lead.ask.error) && (
             <p role="alert" className="text-destructive">

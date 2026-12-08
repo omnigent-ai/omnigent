@@ -2,6 +2,7 @@ import { useState, type FormEvent } from "react";
 import { SparklesIcon } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import { useServerInfo } from "@/lib/CapabilitiesContext";
 import { cn } from "@/lib/utils";
 import { leadHiringRequest, useAskLead } from "./askLead";
 import { ImportTeamDialog } from "./ImportTeamDialog";
@@ -35,6 +36,8 @@ export function SetUpTeamButton({
 /** The Team panel's prompt while only the Lead is on the team; shown to the owner. */
 export function TeamSetupCard({ projectId }: { projectId: string }) {
   const setup = useAskLead(projectId);
+  const info = useServerInfo();
+  const importSupported = info !== "loading" && info.project_setup_proposals === true;
   const [search, setSearch] = useSearchParams();
   // New project's "Copy from a project" lands here with the picker requested.
   const [importing, setImporting] = useState(() => search.has(IMPORT_TEAM_PARAM));
@@ -59,11 +62,15 @@ export function TeamSetupCard({ projectId }: { projectId: string }) {
       </p>
       <div className="flex flex-wrap items-start gap-2">
         <SetUpTeamButton setup={setup} className="items-start" />
-        <Button size="sm" variant="outline" onClick={() => setImporting(true)}>
-          Copy from a project
-        </Button>
+        {importSupported && (
+          <Button size="sm" variant="outline" onClick={() => setImporting(true)}>
+            Copy from a project
+          </Button>
+        )}
       </div>
-      {importing && <ImportTeamDialog projectId={projectId} onClose={closeImport} />}
+      {importing && importSupported && (
+        <ImportTeamDialog projectId={projectId} onClose={closeImport} />
+      )}
     </div>
   );
 }
