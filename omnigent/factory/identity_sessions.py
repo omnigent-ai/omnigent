@@ -408,7 +408,10 @@ async def _start_identity_session(
             and not is_session_closed(session.labels, session.title)
             and session.project_id == project.id
             and session.labels.get(PROJECT_IDENTITY_LABEL_KEY) == identity.id
-            and not unplaced_native_role_session(factory, session)
+            and (
+                isinstance(request.app.state.role_sessions, HttpRoleSessions)
+                or not unplaced_native_role_session(factory, session)
+            )
         ):
             return RoleSessionReply(session_id=session.id, joined=True)
         return None

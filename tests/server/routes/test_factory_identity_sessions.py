@@ -4248,8 +4248,9 @@ async def test_first_run_team_keeps_role_sessions_alive(
         f"/v1/projects/{pid}/factory", json={"enabled": True}, headers=HEADERS
     )
     assert enabled.status_code == 200, enabled.text
-    role = await client.post(roster, json={"name": "Developer"}, headers=HEADERS)
-    assert role.status_code == 200, role.text
+    if form != "http-old":
+        role = await client.post(roster, json={"name": "Developer"}, headers=HEADERS)
+        assert role.status_code == 200, role.text
     _use_role_form(client, form)
     explicit = await client.post(roster + "/orchestrator/session", headers=HEADERS)
     assert explicit.status_code == 400
@@ -4322,6 +4323,17 @@ async def test_first_run_team_keeps_role_sessions_alive(
                 factory.identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id
                 == session.id
             )
+            again = await client.post(roster + "/orchestrator/session", headers=HEADERS)
+            assert again.status_code == 200, again.text
+            assert again.json()["session_id"] == session.id and not again.json()["created"]
+            factory.wake_role_sessions(pid)
+            await keeper.run_pass()
+            assert (
+                factory.identities.get_identity(pid, LEAD_IDENTITY_UUID).active_session_id
+                == session.id
+            )
+            assert not store.get_conversation(session.id).archived
+            assert len(store.list_conversations().data) == 1 and len(received) == 1
             return
         # A second pod holds a later-sorting host; both must choose the first from storage.
         remote_id = uuid.uuid4().hex

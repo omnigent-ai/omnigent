@@ -31,6 +31,7 @@ from omnigent.factory.identity_sessions import (
 from omnigent.factory.identity_store import retired_identities
 from omnigent.factory.project_settings import factory_settings
 from omnigent.factory.runtime import FactoryRuntime
+from omnigent.planes.http_client import HttpRoleSessions
 from omnigent.server.auth import LEVEL_MANAGE, RESERVED_USER_LOCAL
 from omnigent.stores.conversation_store import ARCHIVED_AT_LABEL_KEY, PROJECT_IDENTITY_LABEL_KEY
 from omnigent.util.session_lifecycle import ARCHIVE_UNDO_GRACE_SECONDS, is_session_closed
@@ -301,8 +302,11 @@ class FactoryRoleKeepalive:
                 live
                 and session is not None
                 and session.id != crashed
-                and not await asyncio.to_thread(
-                    unplaced_native_role_session, self.runtime, session
+                and (
+                    isinstance(self.app.state.role_sessions, HttpRoleSessions)
+                    or not await asyncio.to_thread(
+                        unplaced_native_role_session, self.runtime, session
+                    )
                 )
             ):
                 state.error = None
