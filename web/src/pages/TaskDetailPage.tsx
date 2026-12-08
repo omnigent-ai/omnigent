@@ -126,6 +126,12 @@ import {
   WAITING_FOR_YOU,
   type StepStatus,
 } from "@/lib/sessionJournal";
+import {
+  FactoryWatcherProvider,
+  useFactoryWatcher,
+  FACTORY_WATCHER_SETTINGS_MESSAGE,
+} from "@/hooks/useFactoryWatcher";
+import { unavailableBecause } from "@/store/paletteCommands";
 import { cn } from "@/lib/utils";
 
 const RUN_HIGHLIGHT_DURATION_MS = 3_000;
@@ -140,6 +146,21 @@ export function TaskDetailPage() {
 }
 
 function TaskDetail({ taskId }: { taskId: string }) {
+  const taskQuery = useScheduledTask(taskId);
+  return (
+    <FactoryWatcherProvider task={taskQuery.data}>
+      <TaskDetailContent taskId={taskId} taskQuery={taskQuery} />
+    </FactoryWatcherProvider>
+  );
+}
+
+function TaskDetailContent({
+  taskId,
+  taskQuery,
+}: {
+  taskId: string;
+  taskQuery: ReturnType<typeof useScheduledTask>;
+}) {
   const navigate = useNavigate();
   const info = useServerInfo();
   const now = useNow();
@@ -158,7 +179,8 @@ function TaskDetail({ taskId }: { taskId: string }) {
   const pendingRunHighlightRef = useRef<{ runId: string; until: number } | null>(null);
   const [highlightedRunId, setHighlightedRunId] = useState<string | null>(null);
 
-  const { data: task, isLoading, isError, error, refetch } = useScheduledTask(taskId);
+  const { data: task, isLoading, isError, error, refetch } = taskQuery;
+  const watcher = useFactoryWatcher();
   // Run history only fetches once we have a real id.
   const {
     data: runs,
@@ -389,7 +411,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
       : (permissionOption?.label ?? task.permissionMode);
   const scheduleSummary = describeSchedule(task.rrule, task.timezone);
   const readOnly = isSharedWithViewer(task);
-  const canShare = canShareAutomation(info, viewerId, task.ownerUserId);
+  const canShare = !watcher.restricted && canShareAutomation(info, viewerId, task.ownerUserId);
   // As for sessions, a reason such as sharing off disables Share rather than hiding it.
   const shareDisabledReason = automationShareDisabledReason(info, task);
   const nextRun = formatNextRunAt(task.nextRunAt, now);
@@ -405,11 +427,16 @@ function TaskDetail({ taskId }: { taskId: string }) {
     paused,
     canShare,
     shareDisabledReason,
-  });
+  }).map((action) =>
+    (action.id === "run-now" ? !watcher.canRun : watcher.restricted)
+      ? { ...action, availability: unavailableBecause(FACTORY_WATCHER_SETTINGS_MESSAGE) }
+      : action,
+  );
   const actionAvailable = (id: AutomationDetailActionId) =>
     automationDetailActionAvailable(actions, id);
 
   function handlePauseToggle() {
+    if (watcher.restricted) return;
     updateMutation.mutate({
       id: task!.id,
       input: { state: paused ? "active" : "paused" },
@@ -417,6 +444,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
   }
 
   function handleRunNow() {
+    if (!watcher.canRun) return;
     pendingRunHighlightRef.current = null;
     // Snapshot the pre-fire newest run id so the awaiting effect knows what
     // "a new row appeared" means.
@@ -467,6 +495,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
   }
 
   function handleDelete() {
+    if (watcher.restricted) return;
     // Optimistic navigation: on success return to the list (the row is already
     // gone from the invalidated list cache).
     deleteMutation.mutate(task!.id, {
@@ -622,6 +651,11 @@ function TaskDetail({ taskId }: { taskId: string }) {
         </div>
       </div>
 
+      {watcher.restricted && (
+        <p role="status" className="mt-3 text-sm text-muted-foreground">
+          {FACTORY_WATCHER_SETTINGS_MESSAGE}
+        </p>
+      )}
       {/* Status line: active toggle (Switch, ON = active) + state pill +
           schedule + next-run. The Switch sits to the LEFT of the pill. */}
       <div className="mt-3 flex flex-wrap items-center gap-2 text-sm">
@@ -838,7 +872,7 @@ function TaskDetail({ taskId }: { taskId: string }) {
         </>
       )}
 
-      {!readOnly && (
+      {!readOnly && !watcher.restricted && (
         <CreateScheduledTaskDialog
           open={editOpen}
           onOpenChange={setEditOpen}

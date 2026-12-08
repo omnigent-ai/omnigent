@@ -31,9 +31,8 @@ from typing import TYPE_CHECKING, TypeVar
 from omnigent.factory.beta.cost import record
 from omnigent.factory.beta.memory import working_state_guidance
 from omnigent.factory.beta.slack_manager import (
-    manager_binding_problem,
+    manager_mutation_problem,
     pause_unbound_manager,
-    prepare_manager_reset,
 )
 from omnigent.factory.beta.store import BetaStoreError
 from omnigent.factory.beta.usage import record_turn_end
@@ -77,12 +76,9 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
         runtime.slack_manager_loop = asyncio.get_running_loop()
     except RuntimeError:
         runtime.slack_manager_loop = None
-    previous_reset = runtime.slack_manager_prepare_reset
-    reset = partial(prepare_manager_reset, runtime)
-    runtime.slack_manager_prepare_reset = reset
-    previous_resume = runtime.slack_manager_resume_problem
-    resume = partial(manager_binding_problem, runtime)
-    runtime.slack_manager_resume_problem = resume
+    previous_mutation = runtime.slack_manager_mutation_problem
+    mutation = partial(manager_mutation_problem, runtime)
+    runtime.slack_manager_mutation_problem = mutation
     previous_preflight = runtime.slack_manager_preflight
     preflight = partial(pause_unbound_manager, runtime)
     runtime.slack_manager_preflight = preflight
@@ -104,10 +100,8 @@ def register(runtime: FactoryRuntime) -> Callable[[], None]:
 
     def stop() -> None:
         runtime.slack_manager_loop = previous_loop
-        if runtime.slack_manager_prepare_reset is reset:
-            runtime.slack_manager_prepare_reset = previous_reset
-        if runtime.slack_manager_resume_problem is resume:
-            runtime.slack_manager_resume_problem = previous_resume
+        if runtime.slack_manager_mutation_problem is mutation:
+            runtime.slack_manager_mutation_problem = previous_mutation
         if runtime.slack_manager_preflight is preflight:
             runtime.slack_manager_preflight = previous_preflight
         for each in stops:

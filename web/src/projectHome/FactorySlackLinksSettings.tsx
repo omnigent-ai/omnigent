@@ -20,11 +20,13 @@ import {
   linkSlackChannel,
   listSlackLinks,
   repairSlackManager,
+  setSlackWatcherPaused,
   unlinkSlackChannel,
   writeErrorMessage,
   type FactorySettings,
   type SlackLinkInput,
 } from "@/lib/factoryApi";
+import { Link } from "@/lib/routing";
 import { ApiError } from "@/lib/sessionsApi";
 
 function slackChannelInput(value: string, teamInferred: boolean) {
@@ -102,7 +104,17 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
     retry: false,
     refetchOnWindowFocus: false,
   });
-  const refresh = () => queryClient.invalidateQueries({ queryKey: linksKey });
+  const refresh = () =>
+    Promise.all([
+      queryClient.invalidateQueries({ queryKey: linksKey }),
+      queryClient.invalidateQueries({ queryKey: ["scheduled-tasks"] }),
+      queryClient.invalidateQueries({ queryKey: ["scheduled-task"] }),
+    ]);
+  const desiredState = useMutation({
+    mutationFn: ({ id, paused }: { id: string; paused: boolean }) =>
+      setSlackWatcherPaused(projectId, id, paused),
+    onSettled: refresh,
+  });
   const link = useMutation({
     mutationFn: (submitted: SlackLinkInput) => linkSlackChannel(projectId, submitted),
     onSuccess: async (_created, submitted) => {
@@ -163,13 +175,14 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
         </h3>
         <p className="text-muted-foreground text-sm">
           Link channels that should belong to this project. A channel can belong to only one
-          project. Linking sets up a private Slack manager automation; unlinking stops it. Changes
-          save immediately, independently of the project form.
+          project. Linking sets up a private Slack watcher; unlinking stops it. Changes save
+          immediately, independently of the project form.
         </p>
       </div>
 
       <p className="text-muted-foreground text-sm">
-        Manage the automation in Automations. Start the Lead to receive requests.
+        Manage the watcher here. Open watcher shows its status and history. Start the Lead to
+        receive requests.
       </p>
       {links.isPending ? (
         <div className="flex items-center gap-2 text-muted-foreground text-sm" role="status">
@@ -206,37 +219,69 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
                 {current.manager_reason && (
                   <p className="text-muted-foreground text-xs">{current.manager_reason}</p>
                 )}
-                {current.manager_state === "paused" && (
-                  <p className="text-muted-foreground text-xs">Resume from Automations.</p>
-                )}
                 {current.manager_state === "needs_repair" && (
                   <p className="text-xs text-muted-foreground">
-                    Connect a host, then Repair, then Resume from Automations if paused. Remove
-                    sharing first if needed.
+                    Connect a host, then use Repair. Repair preserves the link's paused or active
+                    state.
                   </p>
                 )}
+                {current.manager_task_id &&
+                  current.manager_task_id !== current.created_manager_task_id && (
+                    <p className="text-xs text-muted-foreground">
+                      Repair creates a Settings-owned watcher and keeps the old automation paused in
+                      Automations.
+                    </p>
+                  )}
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 {current.manager_state && (
                   <Badge variant="outline">{stateLabels[current.manager_state]}</Badge>
                 )}
-                {current.manager_state === "needs_repair" && (
+                {(current.manager_state === "needs_repair" ||
+                  (current.manager_task_id &&
+                    current.manager_task_id !== current.created_manager_task_id)) && (
                   <Button
                     type="button"
                     size="sm"
                     variant="outline"
-                    disabled={repair.isPending || unlink.isPending}
+                    disabled={repair.isPending || unlink.isPending || desiredState.isPending}
                     onClick={() => repair.mutate(current.id)}
                     aria-label={`Repair ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
                   >
                     Repair
                   </Button>
                 )}
+                {current.manager_task_id &&
+                  current.manager_task_id === current.created_manager_task_id && (
+                    <Link
+                      to={`/tasks/${encodeURIComponent(current.manager_task_id)}`}
+                      className="text-sm underline"
+                    >
+                      Open watcher
+                    </Link>
+                  )}
+                {current.desired_state && (
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="outline"
+                    disabled={desiredState.isPending || repair.isPending || unlink.isPending}
+                    onClick={() =>
+                      desiredState.mutate({
+                        id: current.id,
+                        paused: current.desired_state !== "paused",
+                      })
+                    }
+                    aria-label={`${current.desired_state === "paused" ? "Resume" : "Pause"} ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
+                  >
+                    {current.desired_state === "paused" ? "Resume" : "Pause"}
+                  </Button>
+                )}
                 <Button
                   type="button"
                   size="sm"
                   variant="outline"
-                  disabled={unlink.isPending || repair.isPending}
+                  disabled={unlink.isPending || repair.isPending || desiredState.isPending}
                   onClick={() => unlink.mutate(current.id)}
                   aria-label={`Unlink ${current.channel_name ? `#${current.channel_name}` : current.channel_id}`}
                 >
@@ -267,6 +312,11 @@ function EnabledSlackLinksSettings({ projectId }: { projectId: string }) {
             Try again
           </Button>
         </div>
+      )}
+      {desiredState.isError && (
+        <p role="alert" className="text-destructive text-sm">
+          {writeErrorMessage(desiredState.error)}
+        </p>
       )}
       {repair.isError && (
         <p role="alert" className="text-destructive text-sm">

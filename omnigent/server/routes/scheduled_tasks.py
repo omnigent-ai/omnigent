@@ -42,7 +42,10 @@ from omnigent.entities.scheduled_task import (
 )
 from omnigent.entities.workflow import Workflow
 from omnigent.errors import ErrorCode, OmnigentError
-from omnigent.factory.slack_manager_edits import begin_manager_edit
+from omnigent.factory.slack_manager_edits import (
+    keep_rollback_manager_paused,
+    manager_mutation_guard,
+)
 from omnigent.factory.slack_trigger import manager_marker_policy
 from omnigent.inner._subprocess_lifecycle import await_cleanup_task
 from omnigent.runtime import pending_elicitations
@@ -2408,6 +2411,7 @@ def create_scheduled_tasks_router(
         task = _require_owned(scheduled_task_id, owner_id)
         _refuse_timer(task)
         restricted = await require_automation_scope(request, task.session_id, task.project_id)
+        await asyncio.to_thread(manager_mutation_guard, request, task, "run")
         authorized_session = task.session_id if restricted else None
         if getattr(request.app.state, "scheduled_task_dispatch_enabled", False):
             scheduler = _scheduler(request)
@@ -2465,6 +2469,7 @@ def create_scheduled_tasks_router(
         await require_automation_scope(
             request, stored.session_id, stored.project_id, rrule=stored.rrule
         )
+        manager_guard = await asyncio.to_thread(manager_mutation_guard, request, stored, "edit")
         _refuse_timer(stored)
         _reject_proactive_agent(body.agent_id)
         existing = without_legacy_sandbox_workspace(stored)
@@ -2475,9 +2480,6 @@ def create_scheduled_tasks_router(
         for name in ("session_mode", "mcp_services", "max_retries", "overlap_mode"):
             if fields.get(name) is None:
                 fields.pop(name, None)
-        manager_edit = await begin_manager_edit(
-            request, existing, fields, body.model_fields_set, _SESSION_BOUND_FIELDS
-        )
         _require_retry_support(request, fields.get("max_retries", 0))
         _require_overlap_mode_support(request, fields.get("overlap_mode", "allow"))
         derives_workflow_prompt = await _apply_workflow_update(request, existing, fields, owner)
@@ -2728,8 +2730,8 @@ def create_scheduled_tasks_router(
         shared_target_guard = agent_shared_target_guard(request, fields, permission_store)
 
         def guard(locked: ScheduledTask) -> None:
-            if manager_edit is not None:
-                manager_edit.guard(locked)
+            if manager_guard is not None:
+                manager_guard(locked)
             if agent_scope_enabled(request):
                 for target, destination, rule in (
                     (locked.session_id, locked.project_id, locked.rrule),
@@ -2767,8 +2769,7 @@ def create_scheduled_tasks_router(
             await require_agent_keeps_shared_target(request, fields, existing, permission_store)
             if fields.get("project_id") is not None:
                 fields["project_id"] = await _owned_project_id(project_owner, fields["project_id"])
-            if manager_edit is not None:
-                await manager_edit.prepare(fields)
+            keep_rollback_manager_paused(existing, fields, enabled=manager_guard is not None)
             # Off the event loop: a deployment's store may call out while it writes.
             updating = asyncio.ensure_future(
                 asyncio.to_thread(
@@ -2789,8 +2790,6 @@ def create_scheduled_tasks_router(
             if updated is None:
                 raise OmnigentError("Scheduled task not found", code=ErrorCode.NOT_FOUND)
         except Exception as exc:
-            if manager_edit is not None:
-                await manager_edit.discard()
             # The task never bound the copy, so nothing else uses it.
             if new_copy is not None:
                 agent_store.delete(new_copy.id)
@@ -2832,6 +2831,7 @@ def create_scheduled_tasks_router(
         owner_id = None if owner == RESERVED_USER_LOCAL else owner
         task = _require_owned(scheduled_task_id, owner_id)
         await require_automation_scope(request, task.session_id, task.project_id)
+        manager_guard = await asyncio.to_thread(manager_mutation_guard, request, task, "delete")
         from omnigent.stores.conversation_store import SCHEDULED_TASK_SOURCE_LABEL_KEY
 
         copy_id = task.source_session_id
@@ -2847,6 +2847,8 @@ def create_scheduled_tasks_router(
             )
 
         def guard(locked: ScheduledTask) -> None:
+            if manager_guard is not None:
+                manager_guard(locked)
             if agent_scope_enabled(request):
                 request.app.state.agent_session_scope.require_automation(
                     request, locked.session_id, locked.project_id

@@ -17,7 +17,8 @@ if TYPE_CHECKING:
 
 def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
     """Wire lazy session-side capabilities; registration opens no store and runs no query."""
-    # Per-project Factory automations currently run on the session plane.
+    # Scheduling for per-project Factory automations moves to the project service
+    # in a later change; today it runs on the session plane.
     runtime.slack_manager_tasks = lambda: getattr(state, "scheduled_task_store", None)
     runtime.slack_manager_permissions = state.permission_store
 
@@ -84,9 +85,7 @@ def configure_slack_managers(runtime: FactoryRuntime, state: Any) -> None:
         def discard() -> None:
             asyncio.run_coroutine_threadsafe(_discard_session(deps, conv), loop).result()
 
-        return PreparedManagerSession(
-            conv.id, discard, lambda _current: None, host_id=conv.host_id
-        )
+        return PreparedManagerSession(conv.id, discard, host_id=conv.host_id)
 
     runtime.slack_manager_create_session = create_manager_session
 
@@ -169,12 +168,7 @@ async def check_private_manager_host(
 async def prepare_private_manager_session(
     deps: FireDeps, task: ScheduledTask, labels: dict[str, str]
 ) -> Conversation:
-    """Prepare a trusted continuation without applying the default-public policy.
-
-    Only internal Factory wiring calls this adapter. It uses the scheduler's
-    ordinary agent and workspace validation and session creation, but grants
-    access only to the task's owner before returning the session for attachment.
-    """
+    """Prepare an owner-only continuation for trusted Factory wiring, ignoring public defaults."""
     from omnigent.factory.slack_trigger import ManagerHostUnavailableError, factory_target
     from omnigent.server.scheduled import fire as _fire
 

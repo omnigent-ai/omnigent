@@ -331,11 +331,8 @@ class FactoryRuntime:
         self.slack_manager_session_problem: (
             Callable[[ScheduledTask, Conversation], tuple[str, str] | None] | None
         ) = None
-        self.slack_manager_prepare_reset: (
-            Callable[[ScheduledTask, ScheduledTask], PreparedManagerSession | None] | None
-        ) = None
-        self.slack_manager_resume_problem: (
-            Callable[[ScheduledTask, tuple[str, str]], str | None] | None
+        self.slack_manager_mutation_problem: (
+            Callable[[ScheduledTask, tuple[str, str], str], str | None] | None
         ) = None
         self.slack_manager_preflight: (
             Callable[[ScheduledTaskStore, ScheduledTask, tuple[str, str]], str | None] | None

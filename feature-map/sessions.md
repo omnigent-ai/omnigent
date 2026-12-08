@@ -283,13 +283,18 @@ the header menu), and each place is a separate entry point.
   Linking also creates one private continuing Slack manager automation for the channel.
   Scheduling runs on the session plane today; moving per-project Factory automation scheduling
   to the project service is planned for a later change.
-  Settings show Active, Paused, Needs repair or Lead not started. Repair is offered only
-  for managers that need repair; paused managers show "Resume from Automations." Repair
-  preserves a usable continuation session and never resumes a paused manager.
-  Sessions stay private even when new sessions are public by default. Unlink stops
-  the automation before removing the link.
-  Automations keeps its Factory target on edits and hides its server-owned polling schedule.
-  Remove sharing before resuming a manager paused for privacy, and start the Lead to receive requests.
+  Settings owns the watcher's desired state and offers Pause, Resume, Repair and Unlink.
+  Repair rebuilds the generated watcher from its binding and preserves an accepted Pause.
+  Open watcher shows status and history in a read-only Automations view; the server
+  refuses changes and deletion there. Only the current active private watcher polls.
+  Sessions stay private even when new sessions are public by default. A failed Unlink
+  keeps the link and channel claim for a retry until cleanup succeeds.
+  Existing manually associated automations are paused and detached on Unlink, never
+  deleted. Explicit Repair replaces one with a generated watcher and keeps the old
+  automation paused in the owner's list. New manual associations are unavailable.
+  With Factory off or the project opted out, the owner can edit and delete the automation
+  normally. Opting back in after it changed or was deleted shows Needs repair.
+  Start the Lead to receive requests.
   `web/src/projectHome/FactorySmokeJourneys.test.tsx` covers pasted links, the link lifecycle,
   manager status and repair, and keeps the section unmounted without Slack requests
   when project Factory or beta storage is off. The server's ownership, channel

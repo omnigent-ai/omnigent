@@ -4,12 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
-import threading
 import time
 import uuid
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -17,14 +15,12 @@ import pytest
 import pytest_asyncio
 import sqlalchemy as sa
 
-from omnigent.db.beta_factory_models import SqlBetaFactoryDoc
 from omnigent.db.enum_codecs import encode_scheduled_task_state
 from omnigent.db.utils import get_or_create_engine
 from omnigent.errors import ErrorCode, OmnigentError
 from omnigent.factory import session_messaging
 from omnigent.factory.beta import slack_forwarding as forwarding
 from omnigent.factory.beta import slack_link
-from omnigent.factory.beta.kinds import DOC_KINDS
 from omnigent.factory.beta.slack_manager import (
     ensure_manager,
     manager_configuration,
@@ -43,14 +39,12 @@ from omnigent.server.scheduled.dispatch_scheduler import StartupLease
 from omnigent.server.scheduled.scheduler import ScheduledTaskScheduler
 from omnigent.server.sharing_settings import (
     DefaultPublicSessions,
-    default_public_policy,
     resolve_default_public_sessions_path,
     write_default_public_sessions_override,
 )
 from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY
 from omnigent.stores.conversation_store import SCHEDULED_TASK_ORIGIN_LABEL_KEY as ORIGIN_LABEL
 from tests._helpers.statements import recorded_statements
-from tests.budgets import budget
 from tests.factory._beta_helpers import _damage, seed_legacy_manager_grant
 from tests.server.helpers import build_agent_bundle, create_test_session
 from tests.server.integration.test_sessions_attribution import _bind_runner
@@ -76,30 +70,17 @@ async def manager(make: Any, db_uri: str, monkeypatch: pytest.MonkeyPatch, tmp_p
     conversations = factory.conversation_store
     router = factory.live_router_session(factory.project(project)).id
     host = conversations.get_conversation(router).host_id
-    source = (await create_test_session(client))["id"]
-    conversations.set_host_id(source, host, workspace="/home/owner")
-    binding = slack_link.link(
-        app.state.factory.beta, project, "C0FORWARD", team_id=None, channel_name=None, actor=ALICE
-    )["id"]
-    tasks = app.state.scheduled_task_store
-    task_id, agent = uuid.uuid4().hex, conversations.get_conversation(source).agent_id
-    configuration = manager_configuration(project, binding, "C0FORWARD")
-    configuration["rrule"] = "FREQ=HOURLY"
-    tasks.create(
-        task_id,
-        "Slack manager",
-        user_id=ALICE,
-        agent_id=agent,
-        timezone="UTC",
-        session_id=source,
-        host_id=host,
-        **configuration,
+    linked = await client.post(
+        f"/v1/projects/{project}/slack/links", json={"channel_id": "C0FORWARD"}
     )
+    assert linked.status_code == 200, linked.text
+    binding = linked.json()["id"]
+    tasks = app.state.scheduled_task_store
+    task_id = linked.json()["manager_task_id"]
+    task = tasks.get(task_id)
+    source, agent = task.session_id, task.agent_id
     app.state.scheduled_task_dispatch_enabled = False
-    conversations.set_labels(source, {ORIGIN_LABEL: task_id})
-    route = f"/v1/projects/{project}/slack/links/{binding}/manager"
-    response = await client.put(route, json={"task_id": task_id})
-    assert response.status_code == 200, response.text
+    route = f"/v1/projects/{project}/slack/links/{binding}"
     _mount_automations(app)
     env = SimpleNamespace(
         app=app,
@@ -274,7 +255,7 @@ async def test_binding_security_and_read_budget(manager: Any, condition: str, re
     """Persisted corruption and sharing must fail closed in both firing engines."""
     env, store = manager, manager.beta
     if condition == "foreign-project":
-        # A crafted marker must not reveal another owner's opt-in through either executor.
+        # The same owner mismatch must hide both existence and another project's opt-in.
         foreign = (
             await env.client.post(
                 "/v1/projects", json={"name": "Foreign"}, headers={"X-Forwarded-Email": BOB}
@@ -284,30 +265,22 @@ async def test_binding_security_and_read_budget(manager: Any, condition: str, re
             foreign, actor_user_id=BOB, changes={"enabled": True}
         )
         outcomes = []
-        for persistent in (False, True):
-            for target, enabled in ((foreign, False), (foreign, True), (uuid.uuid4().hex, None)):
-                if enabled is not None:
-                    SqlAlchemyFactorySettingsStore(env.db_uri).update(
-                        foreign, actor_user_id=BOB, changes={"enabled": enabled}
-                    )
-                task_id = await _create_task(
-                    env, prompt=manager_configuration(target, env.binding, "C0FORWARD")["prompt"]
+        for target, enabled in ((foreign, False), (foreign, True), (uuid.uuid4().hex, None)):
+            if enabled is not None:
+                SqlAlchemyFactorySettingsStore(env.db_uri).update(
+                    foreign, actor_user_id=BOB, changes={"enabled": enabled}
                 )
-                await _fire(
-                    env, task_id, persistent=persistent, due_at=env.tasks.get(task_id).next_run_at
+            env.tasks.update(
+                env.task_id,
+                prompt=manager_configuration(target, env.binding, "C0FORWARD")["prompt"],
+            )
+            env.conversations.set_labels(env.source, {TARGET_LABEL: target + ":" + env.binding})
+            with pytest.raises(OmnigentError) as refused:
+                forwarding.forwarding_destination(
+                    env.factory, env.tasks, env.conversations.get_conversation(env.source)
                 )
-                run = env.tasks.list_runs(task_id)[0][0]
-                outcomes.append(
-                    (env.tasks.get(task_id).state, run.status, run.error, run.error_code)
-                )
-        assert outcomes == [outcomes[-1]] * len(outcomes)
-        assert outcomes[-1] == (
-            "active",
-            "skipped",
-            "The Slack link or project is unavailable.",
-            "factory_slack_binding_unavailable",
-        )
-        assert not env.launched
+            outcomes.append((refused.value.code, refused.value.message))
+        assert outcomes == [outcomes[0]] * 3
         return
     if condition == "missing-session":
         env.tasks.update(env.task_id, session_id=None)
@@ -366,37 +339,12 @@ async def test_binding_security_and_read_budget(manager: Any, condition: str, re
     assert all("doc_key =" in sql and "project_id =" in sql and "kind =" in sql for sql in beta)
     if condition not in ("read-share", "public-share", "unshared"):
         assert not any("project_identities" in sql for sql in statements)
-    if condition in ("stolen", "wrong-owner"):
-        return
-    for persistent in (False, True):
-        env.tasks.update(env.task_id, state="active")
-        await _fire(env, env.task_id, persistent=persistent)
-        if condition == "unshared":
-            assert env.tasks.get(env.task_id).state == "active"
-            assert len(env.launched) == (2 if persistent else 1)
-        else:
-            assert not env.launched
-            if condition == "project-deleted":
-                # Fire holds a deleted project's task before preflight; preflight also stops it.
-                assert _preflight(env, env.tasks.get(env.task_id))
-            assert env.tasks.get(env.task_id).state == "paused"
-            run = env.tasks.list_runs(env.task_id)[0][0]
-            assert run.error_code == "factory_slack_binding_unavailable"
-            if condition.endswith("share"):
-                assert "remove sharing" in run.error.lower()
-            if condition == "missing-session":
-                assert env.tasks.get(env.task_id).session_id is None
-                assert "Repair, then Resume" in run.error
 
 
 @pytest.mark.parametrize("value", ["forged", ""])
 async def test_clients_cannot_change_manager_labels(manager: Any, value: str) -> None:
     """Both session APIs must protect server-owned association labels."""
     env = manager
-    denied = await env.client.put(
-        env.route, json={"task_id": env.task_id}, headers={"X-Forwarded-Email": BOB}
-    )
-    assert denied.status_code == 404, denied.text
     for method, path, body in (
         ("PATCH", f"/v1/sessions/{env.source}", {}),
         (
@@ -412,171 +360,6 @@ async def test_clients_cannot_change_manager_labels(manager: Any, value: str) ->
     assert env.conversations.get_conversation(env.source).labels[TARGET_LABEL] == (
         f"{env.project}:{env.binding}"
     )
-
-
-@pytest.mark.parametrize(
-    "legacy",
-    [
-        {"scope": "#project-updates", "event": "posted"},
-        {"scope": "#project-updates"},
-        {"scope": "C0FORWARD,C0OTHER", "scopeOperator": "in", "event": "posted"},
-        {},
-    ],
-)
-async def test_legacy_manual_trigger_compatibility(manager: Any, legacy: dict[str, Any]) -> None:
-    """Existing explicit associations accept legacy trigger shapes without weakening new ones."""
-    env = manager
-    config = {
-        "source": "slack",
-        "factoryTarget": {"projectId": env.project, "bindingId": env.binding},
-        **legacy,
-    }
-    env.tasks.update(
-        env.task_id, prompt="<!-- omnigent-trigger v1 " + json.dumps(config) + " -->\nWatch Slack"
-    )
-    assert _context(env)
-
-
-@pytest.mark.parametrize("purged_manual", [False, True])
-async def test_automatic_manager_privacy_and_retargeting(
-    manager: Any, purged_manual: bool, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Default-public policy must never expose a provisioned or first-fired Slack continuation."""
-    env = manager
-    write_default_public_sessions_override(DefaultPublicSessions.ALL)
-    assert default_public_policy(env.app.state).value == "all"
-    if purged_manual:
-        env.tasks.delete(env.task_id)
-    else:
-        env.binding = slack_link.link(
-            env.beta, env.project, "C0NEWLINK", team_id=None, channel_name=None, actor=ALICE
-        )["id"]
-    linked = await _ensure(env)
-    task_id = linked["manager_task_id"]
-    task = env.tasks.get(task_id)
-    assert task_id != env.task_id and task.session_id
-    await _private(env, task.session_id)
-    # Older automatic managers lack the association label until their first forward.
-    env.conversations.delete_label(task.session_id, TARGET_LABEL)
-    await _fire(env, task_id)
-    source = env.conversations.get_conversation(env.tasks.get(task_id).session_id)
-    assert env.launched == [(task_id, source.id)]
-    await _private(env, source.id)
-    assert TARGET_LABEL not in source.labels
-    with pytest.raises(OmnigentError):
-        forwarding.forwarding_destination(env.factory, env.tasks, source, input_available=False)
-    assert TARGET_LABEL not in env.conversations.get_conversation(source.id).labels
-    audit = (await env.client.get(f"/v1/projects/{env.project}/slack/audit")).json()["data"]
-    assert not any(
-        row["action"] == "manager_associated" and row.get("manager_task_id") == task_id
-        for row in audit
-    )
-    assert (
-        forwarding.forwarding_destination(env.factory, env.tasks, source).session_id == env.router
-    )
-    assert (
-        env.conversations.get_conversation(source.id).labels[TARGET_LABEL]
-        == f"{env.project}:{env.binding}"
-    )
-    channel = forwarding.trigger_config(task.prompt)["scope"]
-    env.tasks.update(task_id, prompt=task.prompt.replace(channel, "C0OTHER"))
-    with pytest.raises(OmnigentError):
-        _context(env, source.id)
-
-
-@pytest.mark.parametrize("case", ["unbound-paused", "unbound-active", "displace", "shared", "new"])
-async def test_manual_bootstrap_association_and_stale_fire(manager: Any, case: str) -> None:
-    """A manual manager gets one private bootstrap; stale polling cannot undo association."""
-    env = manager
-    write_default_public_sessions_override(DefaultPublicSessions.ALL)
-    assert default_public_policy(env.app.state).value == "all"
-    if case != "displace":
-        env.beta.update_claim_metadata(
-            env.project,
-            slack_link.BINDING_KIND,
-            env.binding,
-            {"manager_task_id": None},
-            claim_kind=slack_link.CLAIM_KIND,
-        )
-    task_id = await _create_task(env, mode=None if case == "new" else "continue")
-    env.tasks.update(task_id, host_id=env.placement.host_id, workspace="/home/owner")
-    if case == "shared":
-        seed_legacy_manager_grant(env.permissions, task_id, BOB, LEVEL_READ)
-    response = await env.client.post(f"/v1/scheduled-tasks/{task_id}/run")
-    assert response.status_code == 202, response.text
-    await _drain()
-    if case in ("shared", "new"):
-        await _fire(env, task_id)
-        assert not env.launched and env.tasks.get(task_id).session_id is None
-        assert env.tasks.get(task_id).state == "paused"
-        assert ("remove sharing" if case == "shared" else "continu") in env.tasks.list_runs(
-            task_id
-        )[0][0].error.lower()
-        return
-    source = env.tasks.get(task_id).session_id
-    await _private(env, source)
-    assert env.launched == [(task_id, source)]
-    assert TARGET_LABEL not in env.conversations.get_conversation(source).labels
-    with pytest.raises(OmnigentError):
-        _context(env, source)
-    await _fire(env, task_id)
-    assert len(env.launched) == 1 and env.tasks.get(task_id).state == "paused"
-    assert any(
-        "associate it to resume" in (run.error or "") for run in env.tasks.list_runs(task_id)[0]
-    )
-    unrelated = (await create_test_session(env.client))["id"]
-    env.tasks.update(task_id, session_id=unrelated)
-    assert (await env.client.put(env.route, json={"task_id": task_id})).status_code == 400
-    env.tasks.update(task_id, state="active")
-    await _fire(env, task_id)
-    assert env.tasks.get(task_id).state == "paused" and len(env.launched) == 1
-    env.tasks.update(
-        task_id, session_id=source, state="active" if case == "unbound-active" else "paused"
-    )
-    binding_read, associated = threading.Event(), threading.Event()
-    reading_thread = None
-
-    def stale_read(conn: Any, _cursor: Any, sql: str, _params: Any, ctx: Any, *_: Any) -> None:
-        nonlocal reading_thread
-        values = _values(ctx).values()
-        if (
-            sql.startswith("SELECT")
-            and "beta_factory_docs" in sql
-            and env.binding.encode() in values
-            and reading_thread is None
-        ):
-            reading_thread = threading.get_ident()
-
-    def released(connection: Any, record: Any) -> None:
-        if threading.get_ident() == reading_thread and not binding_read.is_set():
-            # The old row is fetched and its read transaction released before association commits.
-            binding_read.set()
-            assert associated.wait(budget(10))
-
-    with _database_events(env, after_cursor_execute=stale_read, checkin=released):
-        try:
-            if case == "unbound-active":
-                await env.on_fire(0, task_id)
-            else:
-                assert (
-                    await env.client.post(f"/v1/scheduled-tasks/{task_id}/run")
-                ).status_code == 202
-            assert await asyncio.to_thread(binding_read.wait, budget(10))
-            response = await env.client.put(env.route, json={"task_id": task_id})
-            assert response.status_code == 200, response.text
-        finally:
-            associated.set()
-        await _drain()
-    assert env.tasks.get(task_id).state == "active" and len(env.launched) == 2
-    assert env.app.state.scheduled_task_scheduler.job_count == 1
-    with recorded_statements(engines=[env.beta._engine]) as statements:
-        await _fire(env, task_id)
-    assert len(_beta_reads(statements)) == 1
-    assert env.tasks.get(task_id).session_id == source and len(env.launched) == 3
-    assert _context(env, source)
-    if case == "displace":
-        await _fire(env, env.task_id)
-        assert env.tasks.get(env.task_id).state == "paused" and len(env.launched) == 3
 
 
 @pytest.mark.parametrize("scope", ["deployment", "project", "not-ready"])
@@ -624,6 +407,11 @@ async def test_real_flags_preserve_ordinary_routes_and_fire(manager: Any, scope:
             task_id = await _create_task(env, prompt=prompt)
             clone = await env.client.post(f"/v1/scheduled-tasks/{task_id}/clone")
             assert clone.status_code == (400 if marked else 200), clone.text
+            shared = await env.client.put(
+                f"/v1/scheduled-tasks/{task_id}/permissions",
+                json={"user_id": BOB, "level": LEVEL_READ},
+            )
+            assert shared.status_code == (403 if marked else 200), shared.text
         if scope == "deployment":
             assert not creation
         env.tasks.update(task_id, host_id=env.placement.host_id)
@@ -643,365 +431,16 @@ async def test_real_flags_preserve_ordinary_routes_and_fire(manager: Any, scope:
     SqlAlchemyFactorySettingsStore(env.db_uri).update(
         env.project, actor_user_id=ALICE, changes={"enabled": True}
     )
+    assert (await env.client.post(f"/v1/scheduled-tasks/{env.task_id}/clone")).status_code == 400
+    assert (
+        await env.client.put(
+            f"/v1/scheduled-tasks/{env.task_id}/permissions",
+            json={"user_id": BOB, "level": LEVEL_READ},
+        )
+    ).status_code == 403
     env.tasks.update(env.task_id, state="active")
     await _fire(env, env.task_id)
     assert env.launched == [(env.task_id, env.source)]
-
-
-@pytest.mark.parametrize(
-    "replacement",
-    [
-        "active_manual",
-        "paused_manual",
-        "paused_shared_automatic",
-        "post-retire-read",
-        "retire-fails",
-        "created-before-error",
-        "lost_binding",
-        "lease-expired-preparation",
-        "lease-expired-unlink",
-        "lease-expired-retention",
-        "lease-expired-server-pause",
-        "lease-expired-owner-edit",
-        "lease-expired-owner-edit-retention",
-        "lease-expired-reassociate",
-        "lease-expired-deployment-off",
-        "lease-expired-project-off",
-    ],
-)
-async def test_repair_rollback_and_retirement(
-    manager: Any, replacement: str, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Commit failures must not revive retired or ambiguously created managers."""
-    env, permissions = manager, manager.permissions
-    old_id = env.task_id
-    if replacement in (
-        "paused_shared_automatic",
-        "post-retire-read",
-        "retire-fails",
-    ) or replacement.startswith("lease-expired"):
-        old_id = (await _ensure(env))["manager_task_id"]
-        seed_legacy_manager_grant(permissions, old_id, BOB, LEVEL_READ)
-    if replacement not in (
-        "active_manual",
-        "lost_binding",
-        "lease-expired-deployment-off",
-        "lease-expired-project-off",
-        "lease-expired-server-pause",
-    ):
-        env.tasks.update(old_id, state="paused")
-    original = env.tasks.get(old_id)
-    if replacement.startswith("lease-expired"):
-        # Expiry between reservation and attach must not lose durable retirement authority.
-        from omnigent.factory.beta.slack_manager import stop_deleted_project_managers
-        from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
-        from omnigent.server.routes import _workspace_validation
-
-        clock = [env.beta.now()]
-        env.beta = SqlAlchemyBetaFactoryStore(
-            env.db_uri, gate=env.factory.beta_open, clock=lambda: clock[0]
-        )
-        env.factory._stores["beta"] = env.beta
-        stat = _workspace_validation._ask_host_stat
-        expired = False
-
-        async def expire_during_preparation(**fields: Any) -> dict[str, Any]:
-            nonlocal expired
-            result = await stat(**fields)
-            if not expired:
-                assert _binding(env).payload["manager_task_id"] != old_id
-                assert env.tasks.get(old_id) == original
-                clock[0] += 601
-                expired = True
-            return result
-
-        with monkeypatch.context() as rpc:
-            rpc.setattr(_workspace_validation, "_ask_host_stat", expire_during_preparation)
-            with pytest.raises(OmnigentError, match="expired"):
-                await _ensure(env)
-        assert expired and env.tasks.get(old_id) == original
-        if replacement in ("lease-expired-deployment-off", "lease-expired-project-off"):
-            state = env.app.state
-            state.feature_flags = resolve_feature_flags(
-                {
-                    "OMNIGENT_FEATURES": "-factory"
-                    if replacement.endswith("deployment-off")
-                    else "factory"
-                }
-            )
-            if replacement.endswith("project-off"):
-                SqlAlchemyFactorySettingsStore(env.db_uri).update(
-                    env.project, actor_user_id=ALICE, changes={"enabled": False}
-                )
-            # Both the scheduler callback and manual Run must reject the displaced original.
-            await _fire(env, old_id)
-            await _fire(env, old_id, persistent=True)
-            response = await env.client.post(f"/v1/scheduled-tasks/{old_id}/run")
-            assert response.status_code in (202, 409), response.text
-            await _drain()
-            assert not env.launched
-            state.feature_flags = resolve_feature_flags({"OMNIGENT_FEATURES": "factory"})
-            SqlAlchemyFactorySettingsStore(env.db_uri).update(
-                env.project, actor_user_id=ALICE, changes={"enabled": True}
-            )
-            # A catch-up fire after re-enabling still sees the held link.
-            await _fire(env, old_id)
-            assert not env.launched
-            return
-        link_path = env.route.removesuffix("/manager")
-        if replacement == "lease-expired-reassociate":
-            permissions.revoke_for_scheduled_task(BOB, old_id)
-            associated = await env.client.put(env.route, json={"task_id": old_id})
-            assert associated.status_code == 200, associated.text
-            assert _binding(env).payload.get("manager_pending_retirement") is None
-            removed = await env.client.delete(link_path)
-            assert removed.status_code == 200, removed.text
-            assert env.tasks.get(old_id).state == "paused"
-            return
-        if replacement in ("lease-expired-owner-edit", "lease-expired-owner-edit-retention"):
-            edited = env.tasks.update(old_id, name="Owner's accepted edit")
-            if replacement == "lease-expired-owner-edit-retention":
-                assert env.factory._project_store.delete(env.project, user_id=ALICE)
-                stop_deleted_project_managers(env.factory, env.project)
-                assert env.tasks.get(old_id) == edited
-                assert permissions.list_for_scheduled_task(old_id)[0]
-                return
-            response = await env.client.delete(link_path)
-            assert response.status_code == 409
-            assert env.tasks.get(old_id) == edited
-            assert permissions.list_for_scheduled_task(old_id)[0]
-            return
-        if replacement == "lease-expired-preparation":
-            repaired = await env.client.post(link_path + "/repair")
-            assert repaired.status_code == 200, repaired.text
-            assert env.tasks.get(old_id) is None
-            assert permissions.list_for_scheduled_task(old_id)[0] == []
-        if replacement == "lease-expired-server-pause":
-            from omnigent.factory.beta.slack_manager import _pause_repair_snapshot
-
-            _pause_repair_snapshot(env.tasks, original)
-            assert env.tasks.get(old_id).state == "paused"
-        if replacement == "lease-expired-retention":
-            assert env.factory._project_store.delete(env.project, user_id=ALICE)
-            stop_deleted_project_managers(env.factory, env.project)
-        else:
-            removed = await env.client.delete(link_path)
-            assert removed.status_code == 200, removed.text
-        assert env.tasks.get(old_id) is None
-        assert permissions.list_for_scheduled_task(old_id)[0] == []
-        return
-    failed, locked_reads, moved = False, 0, False
-    creating, retired, failed_read = True, False, False
-    reserved: dict[str, Any] = {}
-
-    def before(conn: Any, _cursor: Any, sql: str, _params: Any, ctx: Any, *_: Any) -> None:
-        nonlocal failed, locked_reads, moved, reserved, failed_read
-        if creating and sql.lower().startswith("insert into scheduled_tasks"):
-            reserved = _binding(env).payload
-            failed = True
-            if replacement != "created-before-error":
-                raise OmnigentError("Replacement failed", code=ErrorCode.CONFLICT)
-        if (
-            replacement == "lost_binding"
-            and failed
-            and sql.startswith("SELECT beta_factory_docs.payload ")
-        ):
-            locked_reads += 1
-            # Reservation recovery reads first; change the row when reference restoration locks it.
-            if locked_reads == 2:
-                moved = True
-                conn.execute(
-                    sa.update(SqlBetaFactoryDoc)
-                    .where(
-                        SqlBetaFactoryDoc.project_id == env.project,
-                        SqlBetaFactoryDoc.kind == DOC_KINDS[slack_link.BINDING_KIND].code,
-                        SqlBetaFactoryDoc.doc_key == env.binding.encode(),
-                    )
-                    .values(payload={**reserved, "manager_task_id": uuid.uuid4().hex})
-                )
-
-        values = _values(ctx)
-        if (
-            not creating
-            and replacement == "retire-fails"
-            and _changes_state(sql, values, "deleted")
-        ):
-            raise sa.exc.SQLAlchemyError("Retirement failed")
-        if (
-            replacement == "post-retire-read"
-            and retired
-            and not failed_read
-            and sql.startswith("SELECT")
-            and "beta_factory_docs" in sql
-            and env.binding.encode() in values.values()
-        ):
-            failed_read = True
-            raise sa.exc.SQLAlchemyError("Binding read failed after retirement")
-
-    def after(conn: Any, _cursor: Any, sql: str, _params: Any, ctx: Any, *_: Any) -> None:
-        nonlocal retired
-        if (
-            sql.lower().startswith("delete from scheduled_tasks ")
-            and old_id in _values(ctx).values()
-        ):
-            retired = True
-        if (
-            creating
-            and replacement == "created-before-error"
-            and sql.lower().startswith("insert into scheduled_tasks")
-        ):
-            # Commit at the driver boundary, then lose the acknowledgement of that insert.
-            conn.connection.commit()
-            seed_legacy_manager_grant(permissions, reserved["manager_task_id"], BOB, LEVEL_READ)
-            raise OmnigentError("Replacement failed", code=ErrorCode.CONFLICT)
-
-    with _database_events(env, before_cursor_execute=before, after_cursor_execute=after):
-        with pytest.raises(OmnigentError, match="Replacement failed"):
-            await _ensure(env)
-    assert failed
-    if replacement in ("created-before-error", "lost_binding"):
-        assert env.tasks.get(old_id).state == "paused"
-        current_id = _binding(env).payload["manager_task_id"]
-        assert current_id != old_id
-        if replacement == "created-before-error":
-            assert env.tasks.get(current_id).state == "paused"
-            assert permissions.list_for_scheduled_task(current_id)[0]
-        else:
-            assert moved and env.tasks.get(current_id) is None
-        return
-    assert env.tasks.get(old_id).state == original.state
-    assert _binding(env).payload["manager_task_id"] == old_id
-    creating = False
-    with _database_events(env, before_cursor_execute=before, after_cursor_execute=after):
-        if replacement == "post-retire-read":
-            with pytest.raises(sa.exc.SQLAlchemyError, match="Binding read failed"):
-                await _ensure(env)
-            result = _binding(env).payload
-        else:
-            result = await _ensure(env)
-    created = env.tasks.get(result["manager_task_id"])
-    assert created.id != old_id and created.session_id and created.session_mode == "continue"
-    assert created.state == original.state
-    assert _binding(env).payload["manager_task_id"] == created.id
-    if replacement in ("paused_shared_automatic", "post-retire-read"):
-        assert (
-            env.tasks.get(old_id) is None and permissions.list_for_scheduled_task(old_id)[0] == []
-        )
-    else:
-        assert env.tasks.get(old_id).state == "paused"
-    if replacement == "retire-fails":
-        audit = (await env.client.get(f"/v1/projects/{env.project}/slack/audit")).json()["data"]
-        assert any(
-            row["action"] == "manager_removal_failed" and row.get("manager_task_id") == old_id
-            for row in audit
-        )
-    if replacement == "post-retire-read":
-        assert retired and failed_read
-        # Failed checkpoint acknowledgement must preserve the prepared replacement.
-        assert _binding(env).payload["manager_pending_retirement"]["task_id"] == old_id
-        assert (await _ensure(env))["manager_task_id"] == created.id
-    assert _preflight(env, created) is None
-    if replacement == "active_manual":
-        with pytest.raises(OmnigentError, match="changed"):
-            _preflight(env, replace(created, session_id=None))
-        assert env.tasks.get(created.id) == created
-    if replacement in ("active_manual", "paused_manual"):
-        assert (
-            env.conversations.get_conversation(original.session_id).labels[ORIGIN_LABEL] == old_id
-        )
-
-
-@pytest.mark.parametrize(
-    "failure", ["none", "hold", "label", "binding", "delete", "grants", "resume", "sandbox"]
-)
-async def test_association_rollback_and_retirement(manager: Any, failure: str) -> None:
-    """Failed association preserves the incumbent; committed replacement stops its polling."""
-    env, permissions = manager, manager.permissions
-    old_id = (await _ensure(env))["manager_task_id"]
-    old_source = env.tasks.get(old_id).session_id
-    env.tasks.create_run(uuid.uuid4().hex, old_id, "succeeded", 1)
-    seed_legacy_manager_grant(permissions, old_id, BOB, LEVEL_READ)
-    scheduler = env.app.state.scheduled_task_scheduler
-    scheduler.add(env.tasks.get(old_id))
-    if failure in ("resume", "sandbox"):
-        env.tasks.update(
-            env.task_id,
-            state="paused",
-            execution_target="managed_sandbox" if failure == "sandbox" else "connected_host",
-        )
-    injected = False
-
-    def refuse(conn: Any, _cursor: Any, sql: str, _params: Any, ctx: Any, *_: Any) -> None:
-        nonlocal injected
-        values = _values(ctx)
-        payload = values.get("payload", {})
-        binding_write = payload if isinstance(payload, dict) else {}
-        fail = {
-            "hold": bool(binding_write.get("manager_operation"))
-            and binding_write.get("manager_task_id") == old_id,
-            "binding": binding_write.get("manager_task_id") == env.task_id,
-            "label": "conversation_labels" in sql
-            and not sql.startswith("SELECT")
-            and env.source in values.values(),
-            "delete": _changes_state(sql, values, "deleted"),
-            "grants": sql.lower().startswith("delete from scheduled_task_shares"),
-            "resume": _changes_state(sql, values, "active") and env.task_id in values.values(),
-        }.get(failure, False)
-        if fail:
-            injected = True
-            raise sa.exc.SQLAlchemyError("Database refused " + failure)
-
-    with _database_events(env, before_cursor_execute=refuse):
-        if failure in ("hold", "label", "binding", "resume"):
-            with pytest.raises(sa.exc.SQLAlchemyError, match="Database refused"):
-                await env.client.put(env.route, json={"task_id": env.task_id})
-        else:
-            response = await env.client.put(env.route, json={"task_id": env.task_id})
-            assert response.status_code == (409 if failure == "sandbox" else 200), response.text
-    assert injected == (failure not in ("none", "sandbox"))
-    if failure in ("hold", "label", "binding", "sandbox"):
-        assert _binding(env).payload["manager_task_id"] == old_id
-        assert env.tasks.get(old_id).state == "active"
-        assert len(env.tasks.list_runs(old_id)[0]) == 1 and scheduler.job_count == 1
-        return
-    assert _binding(env).payload["manager_task_id"] == env.task_id
-    if failure == "delete":
-        assert env.tasks.get(old_id).state == "paused"
-        assert len(env.tasks.list_runs(old_id)[0]) == 1
-        permissions.revoke_for_scheduled_task(BOB, old_id)
-        env.tasks.update(old_id, state="active")
-        with pytest.raises(OmnigentError):
-            _context(env, old_source)
-        await _fire(env, old_id)
-        assert not env.launched and env.tasks.get(old_id).state == "paused"
-    else:
-        assert env.tasks.get(old_id) is None
-        assert bool(permissions.list_for_scheduled_task(old_id)[0]) == (failure == "grants")
-        assert permissions.list_scheduled_tasks_shared_with([BOB]) == ([], None)
-        await _fire(env, old_id)
-        assert not env.launched
-    audit = (await env.client.get(f"/v1/projects/{env.project}/slack/audit")).json()["data"]
-    expected = (
-        "manager_removal_failed"
-        if failure == "delete"
-        else "manager_removed_grant_cleanup_failed"
-        if failure == "grants"
-        else "manager_removed"
-    )
-    assert any(row["action"] == expected and row.get("manager_task_id") == old_id for row in audit)
-    if failure == "delete":
-        # A lost cross-store retirement must recover without changing the accepted manager.
-        winner = env.tasks.get(env.task_id)
-        retried = await env.client.put(env.route, json={"task_id": env.task_id})
-        assert retried.status_code == 200, retried.text
-        assert env.tasks.get(old_id) is None
-        assert env.tasks.list_runs(old_id)[0] == []
-        assert permissions.list_for_scheduled_task(old_id)[0] == []
-        assert env.tasks.get(env.task_id) == winner
-    if failure != "resume":
-        assert scheduler.job_count == 1 and _context(env)
-        assert (await env.client.delete(env.route.removesuffix("/manager"))).status_code == 200
-        assert env.tasks.get(env.task_id).state == "paused" and scheduler.job_count == 0
 
 
 POLICY_REGISTRY = [{"handler": f"{__name__}._slack_input_policy", "kind": "callable"}]
@@ -1060,8 +499,6 @@ async def test_peer_message_is_fenced_before_real_input_policy(manager: Any) -> 
 async def test_hardened_forward_saves_its_cap_before_delivery(
     manager: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    from unittest.mock import AsyncMock
-
     from omnigent.server.startup_inputs import session_inputs
     from tests.server.integration.test_sessions_web_send_stable_id import _stub_runner
 
@@ -1069,7 +506,6 @@ async def test_hardened_forward_saves_its_cap_before_delivery(
     env.app.state.factory_forwarded_caps_enabled = lambda: True
     inputs = session_inputs(env.app)
     assert inputs is not None
-    monkeypatch.setattr(inputs, "deliver_pending", AsyncMock(return_value=False))
     runner = _stub_runner(monkeypatch)
     try:
         response = await env.client.post(
@@ -1091,8 +527,6 @@ async def test_a_seventh_forward_retries_after_an_earlier_input_ends(
     manager: Any,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    from unittest.mock import AsyncMock
-
     from omnigent.server.factory_turn_cap import terminal_input
     from omnigent.server.startup_inputs import session_inputs
     from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
@@ -1102,7 +536,6 @@ async def test_a_seventh_forward_retries_after_an_earlier_input_ends(
     env.app.state.factory_forwarded_caps_enabled = lambda: True
     inputs = session_inputs(env.app)
     assert inputs is not None
-    monkeypatch.setattr(inputs, "deliver_pending", AsyncMock(return_value=False))
     runner = _stub_runner(monkeypatch)
     try:
         for n in range(6):
@@ -1155,3 +588,53 @@ async def test_a_seventh_forward_retries_after_an_earlier_input_ends(
         assert retry.is_success, retry.text
     finally:
         await runner.aclose()
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+async def test_only_the_current_private_watcher_polls(manager: Any, persistent: bool) -> None:
+    """Each executor must stop a displaced watcher and retain one healthy polling control."""
+    env = manager
+    previous = env.tasks.get(env.task_id)
+    await _fire(env, previous.id, persistent=persistent, due_at=previous.next_run_at)
+    assert env.launched == [(previous.id, previous.session_id)]
+    env.launched.clear()
+    seed_legacy_manager_grant(env.permissions, previous.id, BOB, LEVEL_READ)
+    write_default_public_sessions_override(DefaultPublicSessions.ALL)
+    repaired = await env.client.post(env.route + "/repair")
+    assert repaired.status_code == 200, repaired.text
+    assert env.tasks.get(previous.id) is None
+    # A scheduler can retain an old row after its binding has moved to a replacement.
+    assert env.factory.slack_manager_preflight(env.tasks, previous, (env.project, env.binding))
+    current = env.tasks.get(repaired.json()["manager_task_id"])
+    await _private(env, current.session_id)
+    env.permissions.grant(BOB, current.session_id, LEVEL_EDIT)
+    await _fire(env, current.id, persistent=persistent, due_at=current.next_run_at)
+    assert not env.launched
+    assert env.tasks.list_runs(current.id)[0][0].status == "skipped"
+
+
+async def test_manual_run_requires_an_active_current_binding(manager: Any) -> None:
+    """Run admission uses the binding even when the task's own state has drifted active."""
+    env = manager
+    path = f"/v1/scheduled-tasks/{env.task_id}/run"
+    from omnigent.server.scheduled.dispatch_scheduler import PersistentTaskScheduler
+
+    previous_scheduler = env.app.state.scheduled_task_scheduler
+    executor = fire.ClaimedRunExecutor(env.deps, launch_dispatch=env.launch)
+    scheduler = PersistentTaskScheduler(env.tasks, executor.fire, executor.recover)
+    env.app.state.scheduled_task_scheduler = scheduler
+    env.app.state.scheduled_task_dispatch_enabled = True
+    try:
+        allowed = await env.client.post(path)
+        assert allowed.status_code == 202, allowed.text
+        run = env.tasks.get_run(allowed.json()["run_id"])
+        assert run.status == "scheduled" and not env.launched
+        paused = await env.client.post(env.route + "/pause")
+        assert paused.status_code == 200, paused.text
+        env.tasks.update(env.task_id, state="active")
+        denied = await env.client.post(path)
+        assert denied.status_code == 409, denied.text
+        assert len(env.tasks.list_runs(env.task_id)[0]) == 1
+    finally:
+        await scheduler.stop()
+        env.app.state.scheduled_task_scheduler = previous_scheduler

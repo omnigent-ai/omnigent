@@ -6,7 +6,6 @@
 // vi.stubGlobal/unstubAllGlobals around it.
 
 import { setOmnigentHostConfig } from "./host";
-import factoryManager from "../components/scheduled/__fixtures__/factorySlackManager.json";
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -517,111 +516,6 @@ describe("createScheduledTask", () => {
 });
 
 describe("updateScheduledTask", () => {
-  it.each([
-    ["named", ["owner-host"], true, true],
-    ["repeated named", ["owner-host", "owner-host"], false, true],
-    ["named then keyless", ["owner-host", null], true, true],
-    ["repeated keyless", [null, null], false, true],
-    ["named then repeated keyless", ["owner-host", null, null], false, true],
-    ["ordinary task", ["owner-host"], false, false],
-    ["explicit host uncertified", [undefined], false, false],
-    ["ordinary host edit", [undefined], true, false],
-    ["ordinary host edit clears manager", [undefined], true, false],
-    ["factory off marker", [undefined], true, false],
-  ] as const)(
-    "routes a scheduled task edit with bounded retries (%s)",
-    async (scenario, refusals, succeeds, replaySafe) => {
-      if (
-        scenario === "explicit host uncertified" ||
-        scenario.startsWith("ordinary host edit") ||
-        scenario === "factory off marker"
-      ) {
-        // Real routing must not replay before the manager wrapper checks certification.
-        setOmnigentHostConfig({ fetcher: fetchMock, analytics });
-      }
-      // Host demotion is a second routing transition; it must preserve the body and stop bound.
-      for (const sliceKey of refusals) {
-        fetchMock.mockResolvedValueOnce(
-          new Response(
-            JSON.stringify({
-              error: {
-                code: "wrong_replica",
-                slice_key: sliceKey,
-                ...(replaySafe ? { replay_safe: true } : {}),
-              },
-            }),
-            {
-              status: 400,
-            },
-          ),
-        );
-      }
-      fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
-      const factoryOff = scenario === "factory off marker";
-      const ordinary = scenario.startsWith("ordinary host edit") || factoryOff;
-      const clearsManager = scenario === "ordinary host edit clears manager";
-      const host = factoryOff
-        ? "factory-off-marker-host"
-        : clearsManager
-          ? "ordinary-replaced-host"
-          : "ordinary-edit-host";
-      const resetting = updateScheduledTask(
-        "st_1",
-        ordinary
-          ? {
-              name: "Renamed ordinary automation",
-              hostId: host,
-              ...(clearsManager ? { prompt: "Ordinary scheduled work" } : {}),
-            }
-          : {
-              sessionId: null,
-              ...(scenario === "named" ? { prompt: factoryManager.prompt } : {}),
-              ...(scenario === "explicit host uncertified" ? { hostId: "chosen-host" } : {}),
-            },
-        scenario === "ordinary task" ||
-          (ordinary && !clearsManager && !factoryOff) ||
-          scenario === "named"
-          ? undefined
-          : factoryManager,
-        !factoryOff,
-      );
-      if (ordinary) {
-        // Flags-off ordinary edits keep main's keyless recovery and original PATCH body.
-        await expect(resetting).resolves.toMatchObject({ id: "st_1" });
-        expect(fetchMock).toHaveBeenCalledTimes(2);
-        expect(
-          fetchMock.mock.calls.map(([, init]) =>
-            new Headers(init.headers).get("x-databricks-omnigent-slice-key"),
-          ),
-        ).toEqual([host, null]);
-        expect(fetchMock.mock.calls[1][1].body).toBe(fetchMock.mock.calls[0][1].body);
-        return;
-      }
-      if (!replaySafe) {
-        await expect(resetting).rejects.toBeInstanceOf(ScheduledTaskApiError);
-        expect(fetchMock).toHaveBeenCalledTimes(1);
-        if (scenario === "explicit host uncertified") {
-          expect(
-            new Headers(fetchMock.mock.calls[0][1].headers).get("x-databricks-omnigent-slice-key"),
-          ).toBe("chosen-host");
-        }
-        return;
-      }
-      if (succeeds) await expect(resetting).resolves.toMatchObject({ id: "st_1" });
-      else await expect(resetting).rejects.toThrow("Your host just moved; try again.");
-      expect(fetchMock).toHaveBeenCalledTimes(refusals.length + Number(succeeds));
-      const expectedKeys = (succeeds ? refusals : refusals.slice(0, -1)).map((key) => key ?? "");
-      expect(
-        fetchMock.mock.calls
-          .slice(1)
-          .map(([, init]) => new Headers(init.headers).get("x-databricks-omnigent-slice-key")),
-      ).toEqual(expectedKeys);
-      for (const [, init] of fetchMock.mock.calls) {
-        expect(init.body).toBe(fetchMock.mock.calls[0][1].body);
-      }
-    },
-  );
-
   it("stops running a saved workflow with an explicit null, and leaves it when omitted", async () => {
     fetchMock.mockResolvedValue(mockResponse(TASK_WIRE));
     await updateScheduledTask("st_1", { workflowId: null, prompt: "Summarize" });

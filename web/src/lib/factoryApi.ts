@@ -541,6 +541,9 @@ export const factoryKeys = {
 /** One owner-managed Slack channel link for a Factory project. */
 export interface SlackLink {
   manager_task_id?: string;
+  created_manager_task_id?: string | null;
+  desired_state?: "active" | "paused";
+  manager_operation_pending?: boolean;
   manager_state?: "active" | "paused" | "needs_repair" | "lead_not_started";
   manager_reason?: string;
   id: string;
@@ -796,6 +799,22 @@ export function repairSlackManager(projectId: string, linkId: string): Promise<S
     "POST",
     {},
     true,
+  );
+}
+
+/** Change the desired watcher state through its owning channel link. */
+export function setSlackWatcherPaused(
+  projectId: string,
+  linkId: string,
+  paused: boolean,
+): Promise<SlackLink> {
+  return send(
+    projectPath(
+      projectId,
+      `/slack/links/${encodeURIComponent(linkId)}/${paused ? "pause" : "resume"}`,
+    ),
+    "POST",
+    {},
   );
 }
 

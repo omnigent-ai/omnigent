@@ -11,7 +11,6 @@
 
 import type { GitProviderDisplay } from "./gitProviders";
 import { authenticatedFetch } from "./identity";
-import { managerSetupFetch } from "./managerRouting";
 import { resolvedLocalTimezone } from "./timezones";
 import type { JournalEntry, JournalPlanStep } from "./sessionJournal";
 import { startTimedInteraction } from "./analyticsEmit";
@@ -788,36 +787,35 @@ export async function reportLocalTimezone(): Promise<void> {
   }
 }
 
-/** Match the persisted manager marker even when its editable body has changed. */
-function isFactoryManagerPrompt(prompt: string | undefined): boolean {
+/** Read the stored Factory marker even if the editable template body has changed. */
+export function factoryWatcherTarget(
+  prompt: string | undefined,
+): { projectId: string; bindingId: string } | null {
   const header = /^<!-- omnigent-trigger v1 ([^\n]*) -->\n/.exec(prompt ?? "");
-  if (!header) return false;
+  if (!header) return null;
   try {
     const config = JSON.parse(header[1]);
     const target = config?.factoryTarget;
-    return (
-      config?.source === "slack" &&
+    return config?.source === "slack" &&
       typeof target?.projectId === "string" &&
       /^[0-9a-f]{32}$/.test(target.projectId) &&
       typeof target?.bindingId === "string" &&
       /^[0-9a-f]{32}$/.test(target.bindingId)
-    );
+      ? { projectId: target.projectId, bindingId: target.bindingId }
+      : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
 /**
  * Update mutable fields of a task (pause/reactivate/rename/reschedule). Only
  * the keys present in `input` are sent, matching the server's
- * `exclude_unset` semantics. The saved task identifies manager resets whose
- * PATCH omits the prompt. Certified retries require the resolved Factory feature.
+ * `exclude_unset` semantics.
  */
 export async function updateScheduledTask(
   id: string,
   input: UpdateScheduledTaskInput,
-  currentTask?: Pick<ScheduledTask, "prompt">,
-  factoryEnabled = false,
 ): Promise<ScheduledTask> {
   const body: Record<string, unknown> = {};
   if (input.name !== undefined) body.name = input.name;
@@ -843,11 +841,7 @@ export async function updateScheduledTask(
   if (input.workflowId !== undefined) body.workflow_id = input.workflowId;
   if (input.workflowDetails !== undefined) body.workflow_details = input.workflowDetails;
   if (input.projectId !== undefined) body.project_id = input.projectId;
-  const fetchUpdate =
-    factoryEnabled && isFactoryManagerPrompt(input.prompt ?? currentTask?.prompt)
-      ? managerSetupFetch
-      : authenticatedFetch;
-  const res = await fetchUpdate(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
+  const res = await authenticatedFetch(`/v1/scheduled-tasks/${encodeURIComponent(id)}`, {
     method: "PATCH",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),

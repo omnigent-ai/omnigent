@@ -70,7 +70,6 @@ class PreparedManagerSession:
 
     session_id: str
     discard: Callable[[], None]
-    guard: Callable[[ScheduledTask], None]
     host_id: str | None = None
 
 
@@ -79,7 +78,8 @@ class ManagerHostUnavailableError(OmnigentError):
 
     def __init__(self) -> None:
         super().__init__(
-            "Connect a host, then Repair, then Resume from Automations.", code=ErrorCode.CONFLICT
+            "Connect a host, then use Project Settings to repair and resume the watcher.",
+            code=ErrorCode.CONFLICT,
         )
 
 

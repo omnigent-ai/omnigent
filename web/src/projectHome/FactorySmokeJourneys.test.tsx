@@ -1,6 +1,4 @@
 // Factory components must complete their main flows together through real hooks and HTTP adapters.
-// Load the real setup UI before timing its interactions.
-import "@/components/scheduled/CreateScheduledTaskDialog";
 import { useState, type ReactNode } from "react";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
@@ -8,11 +6,9 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { CreateScheduledTaskDialog } from "@/components/scheduled/CreateScheduledTaskDialog";
-import { decodeTriggerPrompt } from "@/components/scheduled/triggerTemplates";
 import factorySlackManager from "@/components/scheduled/__fixtures__/factorySlackManager.json";
-import { useScheduledTask } from "@/hooks/useScheduledTasks";
+import { SCHEDULED_TASKS_KEY, useScheduledTask } from "@/hooks/useScheduledTasks";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
-import { getScheduledTask } from "@/lib/scheduledTasksApi";
 import { TooltipProvider } from "@/components/ui/tooltip";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO, type ServerInfo } from "@/lib/capabilities";
@@ -32,7 +28,6 @@ import { resolveIdentity } from "@/lib/identity";
 import { COMPOSER_SEND_SHORTCUT_STORAGE_KEY } from "@/lib/composerSendShortcutPreferences";
 import { LEVEL_MANAGE } from "@/lib/permissionsApi";
 import { encodeTriggerPrompt, emptyTriggerFields } from "@/components/scheduled/triggerTemplates";
-import { SCHEDULED_TASKS_KEY } from "@/hooks/useScheduledTasks";
 import { FactoryConnectionsMenu } from "./FactoryConnectionsMenu";
 import { FactoryOptInField } from "./FactoryOptInField";
 import { FactoryShareButton } from "./FactoryShareDialog";
@@ -142,6 +137,7 @@ function serve({
     enabled,
     taskRows: [] as Record<string, unknown>[],
     refuseTasks: false,
+    repairFails,
     ticket: newTicket(),
     stages: structuredClone(STAGES),
     events: [comment(0, "Initial report")],
@@ -332,6 +328,10 @@ function serve({
           team_id: body.team_id ?? null,
           linked_by: OWNER,
           linked_at: 1,
+          manager_task_id: "watcher-task",
+          created_manager_task_id: "watcher-task",
+          desired_state: "active",
+          manager_state: "active",
         };
         state.links.push(link);
         return json(link, 201);
@@ -339,16 +339,32 @@ function serve({
       return json(page(state.links));
     }
     if (path.startsWith(`${LINKS}/`) && path.endsWith("/repair") && method === "POST") {
-      if (repairFails)
+      if (state.repairFails)
         return json({ error: { code: "conflict", message: "Repair unavailable" } }, 409);
       const id = path.slice(LINKS.length + 1, -"/repair".length);
       state.links = state.links.map((link) =>
         link.id === id
           ? {
               ...link,
-              manager_state: link.manager_state === "paused" ? "paused" : "lead_not_started",
+              manager_task_id: "repaired-watcher",
+              created_manager_task_id: "repaired-watcher",
+              desired_state: link.desired_state ?? "active",
+              manager_state: link.desired_state === "paused" ? "paused" : "lead_not_started",
+              manager_reason:
+                link.manager_task_id && link.manager_task_id !== link.created_manager_task_id
+                  ? "The manual automation was paused and replaced by this link's watcher."
+                  : link.manager_reason,
             }
           : link,
+      );
+      return json(state.links.find((link) => link.id === id));
+    }
+    if (path.startsWith(`${LINKS}/`) && /\/(pause|resume)$/.test(path) && method === "POST") {
+      const parts = path.split("/");
+      const id = parts.at(-2);
+      const desired = parts.at(-1) === "pause" ? "paused" : "active";
+      state.links = state.links.map((link) =>
+        link.id === id ? { ...link, desired_state: desired, manager_state: desired } : link,
       );
       return json(state.links.find((link) => link.id === id));
     }
@@ -993,6 +1009,7 @@ it.each(["standalone", "host", "host with member"])(
   },
 );
 
+// Settings must own Pause and Resume as well as linking and unlinking.
 it("parses Slack links and completes the channel lifecycle", async () => {
   const server = serve();
   await resolveIdentity();
@@ -1025,7 +1042,16 @@ it("parses Slack links and completes the channel lifecycle", async () => {
   fireEvent.click(within(slack).getByRole("button", { name: "Link channel" }));
   expect(await within(slack).findByText("#project-updates")).toBeVisible();
   expect(server.links[0]).toMatchObject({ channel_id: "G0456EFGH", team_id: null });
-  // Older servers omit manager state, but linking and unlinking must still work.
+  expect(within(slack).getByRole("link", { name: "Open watcher" })).toHaveAttribute(
+    "href",
+    "/tasks/watcher-task",
+  );
+  fireEvent.click(within(slack).getByRole("button", { name: "Pause #project-updates" }));
+  await within(slack).findByText("Paused");
+  expect(server.links[0].desired_state).toBe("paused");
+  fireEvent.click(within(slack).getByRole("button", { name: "Resume #project-updates" }));
+  await within(slack).findByText("Active");
+  expect(server.links[0].desired_state).toBe("active");
   expect(within(slack).queryByRole("button", { name: /Repair/ })).not.toBeInTheDocument();
   expect(within(slack).queryByText("Needs repair")).not.toBeInTheDocument();
   await waitFor(() => expect(channel).toHaveValue(""));
@@ -1084,80 +1110,94 @@ it.each([
   expect(server.enabled).toBe(false);
 });
 
-// Renaming a server-written manager must preserve its Factory target and hidden polling rule across HTTP.
-it("keeps a server-written Factory target on edit and hides its polling schedule", async () => {
-  serve();
-  const factoryFetch = globalThis.fetch;
-  let stored = {
-    ...factorySlackManager,
-    id: "factory-manager",
-    name: "Slack manager",
-    agent_id: "manager-agent",
-    timezone: "UTC",
-    session_id: "manager-session",
-    execution_target: "connected_host",
-    state: "active",
-    workspace: null,
-    host_id: null,
-    model_override: null,
-    reasoning_effort: null,
-    permission_mode: null,
-  };
-  vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
-    const path = new URL(String(input), "http://localhost").pathname;
-    if (path === "/v1/scheduled-tasks/factory-manager") {
-      if (init?.method === "PATCH") stored = { ...stored, ...JSON.parse(String(init.body)) };
-      return Promise.resolve(json(stored));
+// Binding lookups must fail closed without turning ordinary or manually owned tasks read-only.
+it.each(["generated", "unavailable", "manual", "factory-off", "opted-out", "foreign"])(
+  "opens stored watcher ownership safely: %s",
+  async (mode) => {
+    const server = serve();
+    const factoryFetch = globalThis.fetch;
+    const task = {
+      ...factorySlackManager,
+      id: "factory-manager",
+      name: "Slack manager",
+      agent_id: "manager-agent",
+      timezone: "UTC",
+      session_id: "manager-session",
+      execution_target: "connected_host",
+      state: "active",
+      workspace: null,
+      host_id: null,
+      model_override: null,
+      reasoning_effort: null,
+      permission_mode: null,
+    };
+    vi.stubGlobal("fetch", (input: RequestInfo | URL, init?: RequestInit) => {
+      const path = new URL(String(input), "http://localhost").pathname;
+      if (path === "/v1/scheduled-tasks/factory-manager") return Promise.resolve(json(task));
+      if (path === `/v1/projects/${"1".repeat(32)}/factory`) {
+        server.requests.push(`GET ${path}`);
+        return Promise.resolve(
+          mode === "foreign"
+            ? json({ error: { code: "not_found", message: "Project not found" } }, 404)
+            : json({ enabled: mode !== "opted-out", beta_available: mode !== "opted-out" }),
+        );
+      }
+      if (path === `/v1/projects/${"1".repeat(32)}/slack/links`) {
+        server.requests.push(`GET ${path}`);
+        return Promise.resolve(
+          mode === "unavailable"
+            ? json({ error: { code: "unavailable", message: "Binding unavailable" } }, 503)
+            : json(
+                page([
+                  {
+                    ...slackLink("2".repeat(32), "C0FACTORY", "demo"),
+                    manager_task_id: task.id,
+                    created_manager_task_id: mode === "manual" ? "someone-else" : task.id,
+                    desired_state: "active",
+                  },
+                ]),
+              ),
+        );
+      }
+      return factoryFetch(input, init);
+    });
+    function WatcherEditor() {
+      const { data: loadedTask } = useScheduledTask("factory-manager");
+      return (
+        loadedTask && (
+          <CreateScheduledTaskDialog open onOpenChange={() => undefined} editingTask={loadedTask} />
+        )
+      );
     }
-    if (path === "/v1/hosts") return Promise.resolve(json({ hosts: [] }));
-    if (path === "/v1/agents")
-      return Promise.resolve(json(page([{ id: "manager-agent", name: "Manager" }])));
-    if (path === "/v1/harnesses" || path === "/v1/sessions") return Promise.resolve(json(page([])));
-    return factoryFetch(input, init);
-  });
-  function ManagerEditor() {
-    const { data: task } = useScheduledTask("factory-manager");
-    const [open, setOpen] = useState(true);
-    return (
-      task && <CreateScheduledTaskDialog open={open} onOpenChange={setOpen} editingTask={task} />
-    );
-  }
-  mount(
-    <CapabilitiesProvider
-      info={{
-        ...INFO,
-        scheduled_task_session_modes: true,
-        scheduled_task_subhour: true,
-        scheduled_task_trigger_headers: true,
-        automation_trigger_poll_minutes: 30,
-        features: { ...INFO.features, automations_v2: true, session_orchestration: true },
-      }}
-    >
+    const view = mount(
       <SidebarDataProvider>
-        <ManagerEditor />
-      </SidebarDataProvider>
-    </CapabilitiesProvider>,
-  );
-  const name = await screen.findByTestId("task-name-input");
-  expect(name).toHaveValue("Slack manager");
-  expect(screen.queryByTestId("task-schedule-trigger")).not.toBeInTheDocument();
-  expect(screen.queryByTestId("task-ending-trigger")).not.toBeInTheDocument();
-  fireEvent.change(name, { target: { value: "Renamed manager" } });
-  fireEvent.click(screen.getByTestId("create-scheduled-task-submit"));
-  await waitFor(() =>
-    expect(screen.queryByTestId("create-scheduled-task-dialog")).not.toBeInTheDocument(),
-  );
-  const saved = await getScheduledTask("factory-manager");
-  expect(decodeTriggerPrompt(saved.prompt)).toMatchObject({
-    factoryTarget: { projectId: "1".repeat(32), bindingId: "2".repeat(32) },
-  });
-  expect(saved).toMatchObject({
-    name: "Renamed manager",
-    rrule: factorySlackManager.rrule,
-    sessionMode: "continue",
-    sessionId: "manager-session",
-  });
-});
+        <WatcherEditor />
+      </SidebarDataProvider>,
+      undefined,
+      {
+        ...CONNECTIONS_INFO,
+        features: { ...CONNECTIONS_INFO.features, factory: mode !== "factory-off" },
+      },
+    );
+    if (mode === "generated" || mode === "unavailable" || mode === "foreign") {
+      await screen.findByRole("heading", { name: "Slack watcher" });
+      await waitFor(() => expect(view.client.isFetching()).toBe(0));
+      expect(screen.queryByTestId("task-name-input")).toBeNull();
+      expect(screen.queryByTestId("create-scheduled-task-submit")).toBeNull();
+    } else {
+      expect(await screen.findByTestId("task-name-input")).toHaveValue("Slack manager");
+    }
+    if (mode === "factory-off" || mode === "opted-out" || mode === "foreign")
+      expect(server.requests.filter((request) => request.includes("/slack/links"))).toEqual([]);
+    if (mode === "factory-off")
+      expect(
+        server.requests.filter((request) =>
+          request.endsWith(`/projects/${"1".repeat(32)}/factory`),
+        ),
+      ).toEqual([]);
+    expect(server.requests.some((request) => /^(PATCH|DELETE|POST) /.test(request))).toBe(false);
+  },
+);
 
 function slackLink(id: string, channelId: string, name: string | null): SlackLink {
   return {
@@ -1170,60 +1210,37 @@ function slackLink(id: string, channelId: string, name: string | null): SlackLin
   };
 }
 
-describe("Slack manager states", () => {
-  it.each([
-    ["active", "Active"],
-    ["paused", "Paused"],
-    ["needs_repair", "Needs repair"],
-    ["lead_not_started", "Lead not started"],
-  ] as const)("shows %s and offers repair only for drift", async (state, label) => {
-    // Deferred setup reasons must survive the API-to-settings journey.
-    const reason = ["needs_repair", "lead_not_started"].includes(state)
-      ? "The project Lead has not started yet"
-      : undefined;
-    const current = {
-      ...slackLink("link_state", "C0STATE", "demo"),
-      manager_state: state,
-      manager_reason: reason,
-    };
-    const requests = serve({ links: [current] }).calls;
-    mount(<FactorySlackLinksSettings projectId={PROJECT_ID} />);
-    expect(await screen.findByText(label)).toBeInTheDocument();
-    if (reason) expect(screen.getByText(reason)).toBeInTheDocument();
-    if (state === "paused") {
-      expect(screen.getByText(/Resume from Automations/)).toBeInTheDocument();
-    }
-    if (state === "needs_repair") {
-      expect(screen.getByText(/Repair, then Resume/)).toBeInTheDocument();
-      fireEvent.click(screen.getByRole("button", { name: "Repair #demo" }));
-      expect(await screen.findByText("Lead not started")).toBeInTheDocument();
-      expect(requests.filter((r) => r.method === "POST")).toEqual([
-        { method: "POST", path: `${LINKS}/link_state/repair`, body: {}, sliceKey: null },
-      ]);
-    } else {
-      expect(screen.queryByRole("button", { name: "Repair #demo" })).not.toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Unlink #demo" })).toBeEnabled();
-      expect(requests.filter((request) => request.method === "POST")).toHaveLength(0);
-    }
-  });
-});
-
-it("shows a failed repair and preserves the linked row", async () => {
+// A failed provision must remain repairable, and converting a manual association must be explicit.
+it("repairs failed provisioning and converts a manual automation without losing Pause", async () => {
   const current = {
     ...slackLink("link_failed", "C0FAILED", "repair-failed"),
+    manager_task_id: "manual-task",
+    created_manager_task_id: "original-task",
+    desired_state: "paused" as const,
     manager_state: "needs_repair" as const,
   };
-  const requests = serve({ links: [current], repairFails: true }).calls;
+  const server = serve({ links: [current], repairFails: true });
   mount(<FactorySlackLinksSettings projectId={PROJECT_ID} />);
   await screen.findByText("#repair-failed");
+  expect(screen.getByText(/keeps the old automation paused/)).toBeVisible();
   fireEvent.click(screen.getByRole("button", { name: "Repair #repair-failed" }));
   expect(await screen.findByRole("alert")).toHaveTextContent("Repair unavailable");
-  expect(screen.getByText("#repair-failed")).toBeInTheDocument();
-  expect(screen.getByText("Needs repair")).toBeInTheDocument();
+  expect(screen.getByText("#repair-failed")).toBeVisible();
   expect(screen.getByRole("button", { name: "Repair #repair-failed" })).toBeEnabled();
-  expect(requests.filter((request) => request.method === "DELETE")).toHaveLength(0);
+  server.repairFails = false;
+  fireEvent.click(screen.getByRole("button", { name: "Repair #repair-failed" }));
+  await screen.findByText("Paused");
+  expect(await screen.findByText(/manual automation was paused and replaced/)).toBeVisible();
+  expect(server.links[0].desired_state).toBe("paused");
+  expect(screen.getByRole("link", { name: "Open watcher" })).toHaveAttribute(
+    "href",
+    "/tasks/repaired-watcher",
+  );
+  expect(server.calls.filter((request) => /^(PATCH|DELETE)$/.test(request.method))).toEqual([]);
 });
 
+// Link retry cases cover defensive transport behavior. The real Link handler returns
+// 200 with Needs repair for a remote Lead. Repair retries exercise endpoint behavior.
 describe("Slack manager replica routing", () => {
   it.each(["link", "repair"])("retries %s once on its owner's host", async (action) => {
     const recorded = serve({

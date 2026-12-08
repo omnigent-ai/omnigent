@@ -46,8 +46,6 @@ import {
   type UpdateScheduledTaskInput,
 } from "@/lib/scheduledTasksApi";
 import { dateInTimezone, localTimezone } from "@/lib/timezones";
-import { useServerInfo } from "@/lib/CapabilitiesContext";
-import { isFeatureEnabled } from "@/lib/capabilities";
 
 /** Query key for the caller's scheduled-tasks list. */
 export const SCHEDULED_TASKS_KEY = ["scheduled-tasks"] as const;
@@ -465,16 +463,9 @@ export function useCloneScheduledTask() {
 /** Update a task (pause/reactivate/rename/reschedule), then refresh the list. */
 export function useUpdateScheduledTask() {
   const queryClient = useQueryClient();
-  const factoryEnabled = isFeatureEnabled(useServerInfo(), "factory");
   return useMutation({
-    mutationFn: ({ id, input }: { id: string; input: UpdateScheduledTaskInput }) => {
-      const current =
-        queryClient.getQueryData<ScheduledTask>(scheduledTaskKey(id)) ??
-        queryClient
-          .getQueryData<ScheduledTask[]>(SCHEDULED_TASKS_KEY)
-          ?.find((task) => task.id === id);
-      return updateScheduledTask(id, input, current, factoryEnabled);
-    },
+    mutationFn: ({ id, input }: { id: string; input: UpdateScheduledTaskInput }) =>
+      updateScheduledTask(id, input),
     onSuccess: (updated) => {
       void queryClient.invalidateQueries({ queryKey: SCHEDULED_TASKS_KEY });
       // Refresh the detail query so the /tasks/:id page reflects the edit.

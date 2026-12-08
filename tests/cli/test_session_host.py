@@ -287,7 +287,7 @@ def test_sync_client_resends_only_a_wrong_replica_miss_once(
     assert keys == expected_keys
 
 
-# Keep the transition grid once per replay policy; repair only needs endpoint wiring coverage.
+# Link routing preserves request bodies and bounds retries; Repair shares the same policy.
 _MANAGER_REFUSALS = [
     (("host-owner",), True),
     (("host-owner", "host-owner"), False),
@@ -299,24 +299,15 @@ _MANAGER_REFUSALS = [
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
-    "path,method,replay_safe,refusals,succeeds",
+    "path,refusals,succeeds",
     [
-        (path, method, True, refusals, succeeds)
-        for path, method in [
-            ("/v1/projects/project/slack/links", "POST"),
-            ("/v1/scheduled-tasks/task", "PATCH"),
-        ]
+        ("/v1/projects/project/slack/links", refusals, succeeds)
         for refusals, succeeds in _MANAGER_REFUSALS
     ]
-    + [
-        ("/v1/projects/project/slack/links/link/repair", "POST", True, ("host-owner",), True),
-        ("/v1/scheduled-tasks/task", "PATCH", False, ("host-owner",), False),
-    ],
+    + [("/v1/projects/project/slack/links/link/repair", ("host-owner",), True)],
 )
 async def test_manager_setup_retries_a_named_host_only_once(
     path: str,
-    method: str,
-    replay_safe: bool,
     refusals: tuple[str | None, ...],
     succeeds: bool,
 ) -> None:
@@ -335,7 +326,6 @@ async def test_manager_setup_retries_a_named_host_only_once(
                     "error": {
                         "code": "wrong_replica",
                         "slice_key": refusals[index],
-                        **({"replay_safe": True} if replay_safe else {}),
                         "message": "Wrong replica",
                     }
                 },
@@ -346,13 +336,7 @@ async def test_manager_setup_retries_a_named_host_only_once(
         transport=SessionRoutingTransport(transport=httpx.MockTransport(respond)),
         base_url="http://localhost",
     ) as client:
-        response = await client.request(method, path, json={"session_id": None})
-    if not replay_safe:
-        assert len(requests) == 1
-        assert (
-            response.status_code == 400 and response.json()["error"]["message"] == "Wrong replica"
-        )
-        return
+        response = await client.post(path, json={"channel_id": "C123"})
     assert len(requests) == len(refusals) + int(succeeds)
     expected_keys = refusals if succeeds else refusals[:-1]
     assert [key for key, _ in requests[1:]] == list(expected_keys)

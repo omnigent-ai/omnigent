@@ -65,6 +65,7 @@ import {
   cloneCreatedMessage,
   cloneFailedMessage,
   ScheduledTaskApiError,
+  factoryWatcherTarget,
   type ScheduledTask,
 } from "@/lib/scheduledTasksApi";
 import { nextRunAtMs } from "@/lib/scheduleText";
@@ -306,7 +307,20 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
             ? cloneMutation.variables?.id
             : undefined;
 
+  // Palette actions also resolve marked tasks through the binding-aware detail view.
+  function openMarkedWatcher(task: ScheduledTask) {
+    if (
+      (info === "loading" || isFeatureEnabled(info, "factory")) &&
+      factoryWatcherTarget(task.prompt)
+    ) {
+      navigate(`/tasks/${encodeURIComponent(task.id)}`);
+      return true;
+    }
+    return false;
+  }
+
   function handlePauseToggle(task: ScheduledTask) {
+    if (openMarkedWatcher(task)) return;
     updateMutation.mutate({
       id: task.id,
       input: { state: task.state === "paused" ? "active" : "paused" },
@@ -314,10 +328,12 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   }
 
   function handleDelete(task: ScheduledTask) {
+    if (openMarkedWatcher(task)) return;
     deleteMutation.mutate(task.id);
   }
 
   function handleRunNow(task: ScheduledTask) {
+    if (openMarkedWatcher(task)) return;
     runNowMutation.mutate(task.id, {
       onSuccess: () => {
         showToast(
@@ -350,6 +366,7 @@ export function TasksPage({ templatesOnly = false }: { templatesOnly?: boolean }
   }
 
   function handleEdit(task: ScheduledTask) {
+    if (openMarkedWatcher(task)) return;
     setTemplateId(null);
     setEditingTask(task);
     setManualOpen(true);
