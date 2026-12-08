@@ -79,6 +79,7 @@ describe("collectTurnWork", () => {
     ]);
     expect(work.queries[0]).toMatchObject({
       text: 'psql -c "select 1"',
+      copyText: "/bin/bash -lc 'psql -c \"select 1\"'",
       status: "failed",
       error: "Exit 2",
     });
@@ -297,6 +298,28 @@ describe("collectTurnWork", () => {
     expect(work.sources).toMatchObject([{ kind: "web_search", value: "gdp 2026" }]);
   });
 
+  it("reads a provider search's `queries` list, with or without `query`", () => {
+    const search = (itemId: string, action: Record<string, unknown>): RenderItem => ({
+      kind: "native_tool",
+      itemId,
+      toolType: "web_search_call",
+      label: "Web search",
+      data: { status: "completed", action: { type: "search", ...action } },
+    });
+    const listOnly = [search("ws_1", { queries: ["quarterly revenue", " annual revenue "] })];
+    expect(hasTurnWork(listOnly)).toBe(true);
+    const work = collectTurnWork([
+      ...listOnly,
+      search("ws_2", { query: "gdp", queries: ["gdp", "", 7, "gdp growth"] }),
+    ]);
+    expect(work.sources.map((source) => [source.kind, source.value])).toEqual([
+      ["web_search", "quarterly revenue"],
+      ["web_search", "annual revenue"],
+      ["web_search", "gdp"],
+      ["web_search", "gdp growth"],
+    ]);
+  });
+
   it("offers no Sources for a native search that failed", () => {
     const items: RenderItem[] = [
       {
@@ -370,6 +393,12 @@ describe("collectTurnWork", () => {
       // A run word means the SQL still runs, whatever the output format.
       tool("csv", "run_sql_to_csv", { sql: "SELECT * FROM orders" }, "a,b"),
       tool("usedb", "execute_sql", { statement: "USE main.sales" }, "{}"),
+      // Saving SQL runs nothing and reads no table, unless the tool also runs it.
+      tool("save", "save_query", { sql: "SELECT * FROM t", table: "main.s.t" }, "saved"),
+      tool("saverun", "save_and_run_query", { sql: "SELECT * FROM u" }, "[]"),
+      // These still run their statement against the database.
+      tool("write", "write_query", { query: "UPDATE t SET a = 1 WHERE id = 2" }, "{}"),
+      tool("explain", "explain_query", { sql: "SELECT * FROM v" }, "[]"),
     ]);
     expect(work.queries.map((query) => query.text)).toEqual([
       "SELECT 1",
@@ -377,7 +406,11 @@ describe("collectTurnWork", () => {
       "SELECT now()",
       "SELECT * FROM orders",
       "USE main.sales",
+      "SELECT * FROM u",
+      "UPDATE t SET a = 1 WHERE id = 2",
+      "SELECT * FROM v",
     ]);
+    expect(work.sources.some((source) => source.value === "main.s.t")).toBe(false);
   });
 
   it("does not treat a `code` value as code unless the tool runs code", () => {
@@ -474,18 +507,34 @@ describe("collectTurnWork", () => {
       content: [{ type: "text", text: "Command exited with code 1" }],
       isError: true,
     });
-    const noisy = JSON.stringify({
-      content: [{ type: "text", text: "Error: retrying\ndone" }],
-      isError: false,
-    });
+    const piOutput = (text: string) =>
+      JSON.stringify({ content: [{ type: "text", text }], isError: false });
+    const noisy = piOutput("Error: retrying\ndone");
     const work = collectTurnWork([
       tool("fail", "bash", { command: "false" }, flagged),
       tool("noisy", "bash", { command: "./build.sh" }, noisy),
       tool("plain", "Bash", { command: "cat err.txt" }, "Error: from the file"),
       tool("echo", "Bash", { command: "echo '{\"isError\":true}'" }, '{"isError":true}'),
+      // Claude's and OpenCode's own failure markers replace the shell's output.
+      tool(
+        "denied",
+        "Bash",
+        { command: "ls" },
+        "<tool_use_error>Permission denied</tool_use_error>",
+      ),
+      tool("opencode", "bash", { command: "ls" }, "[error] Permission denied"),
+      // A command that prints such a marker inside Pi's envelope, or a build log's "[ERROR]".
+      tool("printed", "bash", { command: "./log.sh" }, piOutput("[error] retrying\ndone")),
+      tool("log", "Bash", { command: "make" }, "[ERROR] warning only"),
+      tool("prettier", "Bash", { command: "prettier -c ." }, "[error] x.js: SyntaxError"),
     ]);
     expect(work.queries).toMatchObject([
       { status: "failed", error: "Command exited with code 1", resultSize: null },
+      { status: "completed", error: null, resultSize: "2 lines" },
+      { status: "completed", error: null, resultSize: "1 line" },
+      { status: "completed", error: null, resultSize: "1 line" },
+      { status: "failed", error: "Permission denied", resultSize: null },
+      { status: "failed", error: "Permission denied", resultSize: null },
       { status: "completed", error: null, resultSize: "2 lines" },
       { status: "completed", error: null, resultSize: "1 line" },
       { status: "completed", error: null, resultSize: "1 line" },

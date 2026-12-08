@@ -22,6 +22,7 @@ import {
   contentBlockText,
   contentEnvelopeText,
   editErrorMessage,
+  harnessErrorMessage,
   toolErrorMessage,
 } from "@/lib/toolValue";
 
@@ -45,8 +46,10 @@ export interface TurnQuery {
   /** MCP server that owns the tool, when another server's tool ran it. */
   server?: string;
   language: TurnQueryLanguage;
-  /** The query, command or code exactly as the call passed it. */
+  /** The query, command or code to show; a shell command without Codex's login-shell wrapper. */
   text: string;
+  /** The query, command or code exactly as the call passed it, for copying. */
+  copyText: string;
   /** Data source the call's arguments name (`main.sales.orders`), or `null`. */
   dataSource: string | null;
   /** `null` when the record does not say (provider-managed calls without a status). */
@@ -84,6 +87,8 @@ interface QueryCall {
   server?: string;
   language: TurnQueryLanguage;
   text: string;
+  /** The recorded text when {@link text} is normalized for display. */
+  copyText?: string;
   outputFormat?: Parameters<typeof parseShellToolOutput>[1];
 }
 
@@ -148,6 +153,7 @@ function queryCall(name: string, args: Record<string, unknown>): QueryCall | nul
       label: "Shell command",
       language: "shell",
       text: shell.command,
+      copyText: typeof args.command === "string" ? args.command : shell.command,
       outputFormat: shell.outputFormat,
       ...owner,
     };
@@ -167,6 +173,7 @@ function toolQuery(item: ToolCallItem, key: string, call: QueryCall): TurnQuery 
     label: call.label,
     language: call.language,
     text: call.text,
+    copyText: call.copyText ?? call.text,
     ...(call.server === undefined ? {} : { server: call.server }),
     durationS: item.duration,
     dataSource: argumentDataSource(item.execution.arguments),
@@ -177,7 +184,15 @@ function toolQuery(item: ToolCallItem, key: string, call: QueryCall): TurnQuery 
     const recorded = readResult(item.output);
     const parsed = parseShellToolOutput(recorded.text, call.outputFormat);
     // A shell's own output may say anything; only its exit status or a harness flag is a failure.
-    let failure = recorded.flagged ?? sysOsShellRefusal(recorded.text, call.outputFormat);
+    // Claude's `<tool_use_error>` and OpenCode's `[error] ...` replace the output entirely.
+    let failure =
+      recorded.flagged ??
+      harnessErrorMessage(parseToolOutput(item.output), {
+        // OpenCode's `bash` writes "[error] ..."; pi-native's `bash` shares the name, so a
+        // command it ran that prints exactly that is read as failed. Claude's `Bash` never is.
+        bracketed: stripOmnigentPrefix(item.execution.name) === "bash",
+      }) ??
+      sysOsShellRefusal(recorded.text, call.outputFormat);
     if (parsed.timedOut) failure = "Timed out";
     else if (parsed.exitCode !== null && parsed.exitCode !== 0) failure = `Exit ${parsed.exitCode}`;
     const status = callStatus(item.state, failure);
@@ -345,6 +360,8 @@ const LEADING_SQL_COMMENTS_RE = /^(?:\s+|--[^\n]*(?:\n|$)|\/\*[\s\S]*?\*\/)*/;
 function sqlArgument(tool: string, args: Record<string, unknown>): string | null {
   const toolWords = identifierWords(tool);
   if (toolWords.some((word) => NON_EXECUTING_TOOL_WORDS.has(word))) return null;
+  // `save_query` keeps SQL without running it; `write_query` and `explain_query` run theirs.
+  if (handlesWithoutRunning(toolWords, SQL_HANDLING_WORDS)) return null;
   // `text_to_sql` and `sql_to_python` convert SQL; `run_sql_to_csv` still runs it.
   const sqlIndex = toolWords.indexOf("sql");
   const converts =
@@ -419,7 +436,20 @@ const CODE_HANDLING_WORDS = new Set([
   "update",
   "write",
 ]);
+// SQL tools named `write_query` or `explain_query` still run their statement.
+const SQL_HANDLING_WORDS = new Set(["save"]);
 const PYTHON_TOOL_WORDS = new Set(["python", "ipython", "jupyter", "notebook"]);
+
+/** Whether a tool's name says it handles code or SQL without running it. */
+function handlesWithoutRunning(
+  toolWords: readonly string[],
+  handlingWords: ReadonlySet<string>,
+): boolean {
+  return (
+    !toolWords.some((word) => CODE_RUN_WORDS.has(word)) &&
+    toolWords.some((word) => handlingWords.has(word))
+  );
+}
 
 function codeArgument(
   tool: string,
@@ -430,7 +460,7 @@ function codeArgument(
   const words = identifierWords(tool);
   const namesRun = words.some((word) => CODE_RUN_WORDS.has(word));
   // `lint_python` inspects code; `generate_and_run_code` still runs it.
-  if (!namesRun && words.some((word) => CODE_HANDLING_WORDS.has(word))) return null;
+  if (handlesWithoutRunning(words, CODE_HANDLING_WORDS)) return null;
   const runsCode =
     words.some((word) => CODE_RUNTIME_WORDS.has(word)) || (words.includes("code") && namesRun);
   if (!runsCode) return null;
@@ -650,6 +680,7 @@ function nativeQuery(item: NativeToolItem, key: string, code: string): TurnQuery
     // The provider's code interpreter runs Python.
     language: "python",
     text: code,
+    copyText: code,
     dataSource: null,
     status: status === "completed" ? "completed" : status === "failed" ? "failed" : null,
     error: null,
@@ -669,10 +700,13 @@ function nativeWebSources(item: NativeToolItem): SourceRef[] {
     const url = webUrl(action.url);
     return url === null ? [] : [{ kind: "url", value: url }];
   }
-  const query = action.query;
-  return typeof query === "string" && query.trim() !== ""
-    ? [{ kind: "web_search", value: query.trim() }]
-    : [];
+  // A search records one `query`, a `queries` list, or both.
+  const queries = [action.query, ...(Array.isArray(action.queries) ? action.queries : [])];
+  const texts = new Set<string>();
+  for (const query of queries) {
+    if (typeof query === "string" && query.trim() !== "") texts.add(query.trim());
+  }
+  return [...texts].map((value) => ({ kind: "web_search", value }));
 }
 
 // Fields a query result reports its rows in, at the top level or under `manifest`/`result`.

@@ -174,6 +174,23 @@ export function editErrorMessage(output: string): string | null {
   return toolErrorMessage(parsed);
 }
 
+/**
+ * A failure the harness wrote in place of a tool's output: Claude's
+ * `<tool_use_error>` wrapper, or with `bracketed` the "[error] <message>" form.
+ * Unlike {@link toolErrorMessage}, output merely starting with "Error:" is not one.
+ */
+export function harnessErrorMessage(
+  parsed: ParsedToolOutput,
+  { bracketed }: { bracketed: boolean },
+): string | null {
+  if (parsed.kind !== "text") return null;
+  const text = stripAnsi(parsed.text).trim();
+  const match =
+    text.match(TOOL_USE_ERROR_RE) ?? (bracketed ? text.match(BRACKETED_ERROR_RE) : null);
+  if (match === null) return null;
+  return nonEmpty(match[1]?.trim()) ?? UNNAMED_ERROR;
+}
+
 function nonEmpty(value: unknown): string | null {
   return typeof value === "string" && value.length > 0 ? value : null;
 }

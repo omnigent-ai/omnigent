@@ -10,6 +10,7 @@ import {
   statusLabel,
   statusTone,
   editErrorMessage,
+  harnessErrorMessage,
   toolErrorMessage,
 } from "./toolValue";
 
@@ -178,6 +179,29 @@ describe("editErrorMessage", () => {
     const output = "[error] recovered cache entry";
     expect(editErrorMessage(output)).toBe("recovered cache entry");
     expect(toolErrorMessage(parseToolOutput(output))).toBeNull();
+  });
+});
+
+describe("harnessErrorMessage", () => {
+  const read = (output: string, bracketed: boolean) =>
+    harnessErrorMessage(parseToolOutput(output), { bracketed });
+
+  it.each([
+    ["<tool_use_error>Permission denied</tool_use_error>", false, "Permission denied"],
+    ["\u001b[31m<tool_use_error>Denied", false, "Denied"],
+    ["[error] Permission denied", true, "Permission denied"],
+    ["[error]", true, "The tool reported an error."],
+  ])("reports %j as a failure", (output, bracketed, message) => {
+    expect(read(output, bracketed)).toBe(message);
+  });
+
+  it.each([
+    ["[error] printed by the command", false],
+    ["Error: printed by the command", true],
+    ["[ERROR] build log", true],
+    ['{"error": "a JSON field"}', true],
+  ])("treats %j as output", (output, bracketed) => {
+    expect(read(output, bracketed)).toBeNull();
   });
 });
 

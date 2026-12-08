@@ -80,6 +80,7 @@ const initialStoreState = useChatStore.getState();
 afterEach(() => {
   cleanup();
   openFile.mockReset();
+  vi.unstubAllGlobals();
   useChatStore.setState(initialStoreState);
 });
 
@@ -120,6 +121,42 @@ describe("Show your work", () => {
     fireEvent.click(within(panel).getByRole("button", { name: "Close sources" }));
     expect(screen.queryByTestId("turn-work-panel")).toBeNull();
     expect(toggle).toHaveAttribute("aria-expanded", "false");
+  });
+
+  it("copies a shell command exactly as recorded, though it shows it unwrapped", async () => {
+    const writeText = vi.fn(() => Promise.resolve());
+    vi.stubGlobal("navigator", { ...navigator, clipboard: { writeText } });
+    const command = `/bin/bash -lc 'printf "x\\n"'`;
+    renderBubble(
+      answerBubble("completed", [
+        tool("codex", "shell", { command }, "x"),
+        { kind: "text", itemId: "answer", text: "Printed x.", final: true },
+      ]),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Sources" }));
+    const query = screen.getByTestId("turn-work-query");
+    expect(query).toHaveTextContent('printf "x\\n"');
+    expect(query).not.toHaveTextContent("/bin/bash");
+    fireEvent.click(within(query).getByRole("button", { name: "Copy query 1" }));
+    await vi.waitFor(() => expect(writeText).toHaveBeenCalledWith(command));
+  });
+
+  it("says no source was read when every read failed", () => {
+    renderBubble(
+      answerBubble("completed", [
+        tool(
+          "read",
+          "Read",
+          { file_path: "/ws/missing.md" },
+          "<tool_use_error>No such file</tool_use_error>",
+        ),
+        { kind: "text", itemId: "answer", text: "The file is missing.", final: true },
+      ]),
+    );
+    fireEvent.click(screen.getByRole("button", { name: "Sources" }));
+    const panel = screen.getByRole("region", { name: "Show your work" });
+    expect(panel).toHaveTextContent("No data sources were read successfully.");
+    expect(within(panel).queryByTestId("turn-work-source")).toBeNull();
   });
 
   it("shows a failed query's error", () => {

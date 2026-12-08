@@ -102,11 +102,7 @@ export function TurnWorkPanel({
           <XIcon className="size-3.5" />
         </Button>
       </header>
-      {empty && (
-        <p className="text-muted-foreground">
-          This answer&rsquo;s calls finished without reporting data they read.
-        </p>
-      )}
+      {empty && <p className="text-muted-foreground">No data sources were read successfully.</p>}
       {work.queries.length > 0 && (
         <div className="space-y-2">
           <h4 className="font-medium text-muted-foreground">Queries</h4>
@@ -172,7 +168,7 @@ function QueryEntry({ query, position }: { query: TurnQuery; position: number })
       <CodePanel
         title={language.label}
         text={query.text}
-        copyText={query.text}
+        copyText={query.copyText}
         copyLabel={`Copy query ${position}`}
         language={language.code}
       />
