@@ -1429,19 +1429,6 @@ describe("space tabs", () => {
     expect(store.restoreClosedSpaceTab("board")).toBe(false);
   });
 
-  it("doesn't put a closed space tab back when the space has a tab again", async () => {
-    const { store } = makeStore({ initial: initial([files, board], "S") });
-    await store.close("S");
-    await store.open(
-      { place: { kind: "space", id: "board" } },
-      { opener: "restore", disposition: "background", position: "end" },
-    );
-    expect(store.restoreClosedSpaceTab("board")).toBe(false);
-    expect(store.tabs().filter((tab) => "place" in tab && tab.place.kind === "space")).toHaveLength(
-      1,
-    );
-  });
-
   it("doesn't put a closed space tab back past the tab cap", async () => {
     const many = Array.from({ length: MAX_WORKSPACE_TABS - 1 }, (_, index) => ({
       id: `t${index}`,
@@ -1456,16 +1443,18 @@ describe("space tabs", () => {
     expect(store.tabs()).toHaveLength(MAX_WORKSPACE_TABS);
   });
 
-  it("doesn't reopen a closed space tab whose space has a tab again", async () => {
+  it("doesn't reopen or restore a closed space tab whose space has a tab again", async () => {
     const { store } = makeStore({ initial: initial([files, board], "S") });
     await store.close("S");
     await store.open(
       { place: { kind: "space", id: "board" } },
       { opener: "restore", disposition: "background", position: "end" },
     );
-    // Reopen closed tab is offered only when it would bring a tab back.
+    // Neither Reopen closed tab nor the refused-hide restore brings back a second tab, and Reopen
+    // closed tab isn't offered.
     expect(store.snapshot().canReopen).toBe(false);
     expect(store.reopenClosed()).toBeNull();
+    expect(store.restoreClosedSpaceTab("board")).toBe(false);
     expect(store.tabs().filter((tab) => "place" in tab && tab.place.kind === "space")).toHaveLength(
       1,
     );

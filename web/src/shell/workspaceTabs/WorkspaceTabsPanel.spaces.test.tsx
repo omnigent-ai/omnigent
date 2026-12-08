@@ -16,11 +16,14 @@ import {
 import { PINNED_WORKSPACE_TABS_STORAGE_KEY } from "@/lib/workspaceTabPreferences";
 import type * as SpaceApiModule from "@/spaces/api/spaceApi";
 import {
+  createSpace,
   getSessionSpaceChoices,
   getSessionSpaces,
   getSpaceShelf,
   linkSpaceToSession,
 } from "@/spaces/api/spaceApi";
+import type * as SpaceSessionModule from "@/spaces/host/spaceSession";
+import { openSpaceSession } from "@/spaces/host/spaceSession";
 import { resetSpaceTabOrders } from "@/spaces/ui/SpaceRailTabs";
 import { resetSpaceDrafts } from "@/spaces/ui/spaceDrafts";
 import { renderWithSpaces, spaceFixture } from "@/spaces/ui/testUtils";
@@ -37,10 +40,15 @@ vi.mock("sonner", () => ({
 }));
 vi.mock("@/spaces/api/spaceApi", async (importOriginal) => ({
   ...(await importOriginal<typeof SpaceApiModule>()),
+  createSpace: vi.fn(),
   getSessionSpaces: vi.fn(),
   getSessionSpaceChoices: vi.fn(),
   getSpaceShelf: vi.fn(),
   linkSpaceToSession: vi.fn(),
+}));
+vi.mock("@/spaces/host/spaceSession", async (importOriginal) => ({
+  ...(await importOriginal<typeof SpaceSessionModule>()),
+  openSpaceSession: vi.fn(),
 }));
 // The space itself has its own tests; here it names itself and puts its controls where the
 // sidebar tells it.
@@ -79,6 +87,7 @@ const SESSION = "conv_spaces";
 const OTHER = "conv_other";
 const BOARD = spaceFixture({ id: "board", name: "Board" });
 const REPORT = spaceFixture({ id: "report", name: "Report" });
+const TRACKER = spaceFixture({ id: "tracker", name: "Incident tracker", published_revision: null });
 
 let shown: SpaceApiModule.Space[] = [];
 
@@ -87,7 +96,7 @@ function applyLink(spaceId: string, show: boolean): SpaceApiModule.Space[] {
   shown = show
     ? [
         ...shown.filter((space) => space.id !== spaceId),
-        [BOARD, REPORT].find((space) => space.id === spaceId)!,
+        [BOARD, REPORT, TRACKER].find((space) => space.id === spaceId)!,
       ]
     : shown.filter((space) => space.id !== spaceId);
   return shown;
@@ -328,8 +337,8 @@ describe("space tabs in the tabs sidebar", () => {
     expect(within(workspaceTabs()).getByRole("tab", { name: /Report/ })).toBeInTheDocument();
   });
 
-  it("opens New space as its own tab from the New tab page, after another space showed", async () => {
-    const { queryClient } = renderPanel();
+  /** Opens New space from the New tab page after Board showed; resolves to its draft tab. */
+  async function openNewSpaceDraft(queryClient: QueryClient) {
     fireEvent.click(await within(workspaceTabs()).findByRole("tab", { name: /Board/ }));
     expect(await screen.findByText("shows Board")).toBeInTheDocument();
     fireEvent.click(screen.getByRole("button", { name: "New tab" }));
@@ -340,7 +349,45 @@ describe("space tabs in the tabs sidebar", () => {
     await waitFor(() => expect(spaceTabsInStore()).toHaveLength(2));
     await waitFor(() => expect(queryClient.isFetching()).toBe(0));
     expect(draft).toHaveAttribute("aria-selected", "true");
+    return draft;
+  }
+  const draftTabsInStore = () =>
+    spaceTabsInStore().filter(
+      (tab) => "place" in tab && tab.place.kind === "space" && !tab.place.id,
+    );
+
+  it("opens New space as its own tab from the New tab page, and Cancel closes it", async () => {
+    const { queryClient } = renderPanel();
+    await openNewSpaceDraft(queryClient);
     expect(linkSpaceToSession).not.toHaveBeenCalled();
+
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    await waitFor(() =>
+      expect(within(workspaceTabs()).queryByRole("tab", { name: /New space/ })).toBeNull(),
+    );
+    expect(draftTabsInStore()).toHaveLength(0);
+    expect(screen.queryByRole("textbox", { name: "Describe the space" })).toBeNull();
+  });
+
+  it("replaces the New space tab with the built space's own", async () => {
+    vi.mocked(createSpace).mockResolvedValue(TRACKER);
+    vi.mocked(openSpaceSession).mockResolvedValue("sent");
+    const { queryClient } = renderPanel();
+    await openNewSpaceDraft(queryClient);
+    fireEvent.change(screen.getByRole("textbox", { name: "Describe the space" }), {
+      target: { value: "An incident tracker for my team" },
+    });
+    fireEvent.click(screen.getByRole("button", { name: "Build" }));
+
+    await waitFor(() =>
+      expect(
+        within(workspaceTabs()).getByRole("tab", { name: /Incident tracker/ }),
+      ).toHaveAttribute("aria-selected", "true"),
+    );
+    await waitFor(() =>
+      expect(within(workspaceTabs()).queryByRole("tab", { name: /New space/ })).toBeNull(),
+    );
+    expect(draftTabsInStore()).toHaveLength(0);
   });
 
   it("keeps a tab reopened while its space's hide is pending", async () => {

@@ -107,7 +107,9 @@ def test_a_space_is_a_tab_of_the_tabs_sidebar_and_fills_the_window(
     assert shown_in(base, session_id) == []
 
 
-def test_a_new_space_starts_from_the_new_tab_page(page: Page, tabs_spaces_server: str) -> None:
+def test_a_new_space_starts_from_the_new_tab_page_and_cancel_closes_it(
+    page: Page, tabs_spaces_server: str
+) -> None:
     base = tabs_spaces_server
     name = f"Board {secrets.token_hex(3)}"
     _space_id, session_id = space_with_session(base, name)
@@ -123,3 +125,8 @@ def test_a_new_space_starts_from_the_new_tab_page(page: Page, tabs_spaces_server
     expect(draft).to_have_attribute("aria-selected", "true")
     expect(page.get_by_role("textbox", name="Describe the space")).to_be_visible(timeout=_UI_MS)
     _shot(page, "new-space-tab")
+
+    # Cancel closes the draft's tab and its form.
+    page.get_by_role("button", name="Cancel", exact=True).click()
+    expect(draft).to_have_count(0, timeout=_UI_MS)
+    expect(page.get_by_role("textbox", name="Describe the space")).to_have_count(0)

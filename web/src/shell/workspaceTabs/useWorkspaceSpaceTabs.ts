@@ -113,6 +113,8 @@ export function useWorkspaceSpaceTabs({
   // The session's shown spaces and its space tabs follow each other's changes. Until a list
   // arrives (still loading, or the first fetch failed) saved space tabs are left alone.
   const seenRef = useRef<{ conversationId: string; seen: SpaceTabsSeen } | null>(null);
+  // The space tab selection last told to the spaces code, or taken from it.
+  const syncedRef = useRef<string | null>(null);
   const listedSignature =
     spaceRail.loading || !spaceRail.listKnown
       ? null
@@ -194,8 +196,19 @@ export function useWorkspaceSpaceTabs({
     seenRef.current = { conversationId, seen: { listed, tabs: tabKeys } };
     const plan = planSpaceTabsSync(previous, listed, tabKeys);
     for (const key of plan.open) openSpaceTab(key);
-    const removed = plan.remove.flatMap((key) => spaceTabPlace(key)?.id ?? []);
-    if (removed.length > 0) store.removeSpaceTabs(removed);
+    // The New space draft's place has no id; `undefined` is how the store names it.
+    const removed = plan.remove.flatMap((key) => {
+      const place = spaceTabPlace(key);
+      return place === null ? [] : [place.id];
+    });
+    if (removed.length > 0) {
+      store.removeSpaceTabs(removed);
+      // Where a removed selected tab lands isn't the viewer's choice: the spaces code picks what
+      // shows next, such as the built space replacing the New space draft.
+      const landed = store.selectedTab();
+      const landedKey = landed ? spaceKeyOfTab(landed) : null;
+      if (landedKey !== null) syncedRef.current = `${conversationId}\n${landedKey}`;
+    }
     const nameOf = (key: string) => namesRef.current.get(key) ?? "the space";
     // Closing a tab hides its space here, or cancels the New space draft's build.
     for (const key of plan.hide) {
@@ -242,17 +255,18 @@ export function useWorkspaceSpaceTabs({
   ]);
 
   // The viewer's own choice of a space tab is the spaces code's choice too.
-  const syncedRef = useRef<string | null>(null);
   const selectSpaceRef = useRef(spaceRail.select);
   selectSpaceRef.current = spaceRail.select;
   const railSelected = spaceRail.selected;
   useEffect(() => {
+    // The store moved on since this render, such as a removal landing; the next render tells.
+    if (store.selectedTabId() !== selectedTabId) return;
     const marker = selectedSpaceKey === null ? null : `${conversationId}\n${selectedSpaceKey}`;
     if (marker === syncedRef.current) return;
     syncedRef.current = marker;
     if (selectedSpaceKey !== null && selectedSpaceKey !== railSelected)
       selectSpaceRef.current(selectedSpaceKey);
-  }, [conversationId, selectedSpaceKey, railSelected]);
+  }, [conversationId, selectedSpaceKey, railSelected, store, selectedTabId]);
 
   // And the spaces code's choice, from a request or a link, selects its tab.
   useEffect(() => {
