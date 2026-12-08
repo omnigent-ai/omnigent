@@ -5379,6 +5379,16 @@ async def test_mcp_refusal_tells_the_model_the_account_lacks_access() -> None:
     # Neither a hook context nor a forbidden status for anything that isn't the client's 403.
     not_refusals = [
         ("mcp__wiki__read", "Upstream request failed: Error POSTing to endpoint (HTTP 403): x"),
+        # A tool's own JSON error that quotes an upstream 403 is not the client's refusal.
+        (
+            "mcp__wiki__list",
+            json.dumps(
+                {
+                    "error": "Error POSTing to endpoint (HTTP 403): "
+                    "upstream service refused resource"
+                }
+            ),
+        ),
         ("mcp__omnigent__run", "Error POSTing to endpoint (HTTP 403): Forbidden"),
         ("mcp__ghost__run", "Error POSTing to endpoint (HTTP 403): Forbidden"),
         ("Bash", "Error POSTing to endpoint (HTTP 403): Forbidden"),
