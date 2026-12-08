@@ -557,6 +557,8 @@ def test_write_policy_hook_config_copies_user_files(tmp_path, monkeypatch, reuse
     assert (hermes_home / "auth.json").read_text() == '{"token": "abc"}'
     session_plugin = hermes_home / "plugins" / "example-provider" / "plugin.yaml"
     assert session_plugin.read_text() == "name: example-provider\nkind: model-provider\n"
+    assert (hermes_home / "plugins").is_symlink()
+    assert (hermes_home / "plugins").resolve() == (user_hermes / "plugins").resolve()
     assert b.write_policy_hook_config(bridge_dir, "http://localhost:6767", "s1") == hermes_home
     assert session_plugin.read_text() == "name: example-provider\nkind: model-provider\n"
 
