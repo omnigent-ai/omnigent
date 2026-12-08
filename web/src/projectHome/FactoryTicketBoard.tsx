@@ -39,6 +39,7 @@ import { isKeyOwningOverlayOpen, isTextEntry } from "@/lib/hotkeys";
 import { Link, useReplaceSearchParams, useSearchParams } from "@/lib/routing";
 import { cn } from "@/lib/utils";
 import {
+  LEAD_IDENTITY_ID,
   canEditBoard,
   canManageShares,
   factoryKeys,
@@ -74,7 +75,6 @@ import { StageBadge, StageIcon } from "./FactoryStageAppearance";
 import { FactoryTeamDialog, teamAccess } from "./FactoryTeamDialog";
 import { FactoryTeamPanel } from "./FactoryTeamPanel";
 import {
-  FACTORY_PROJECT_TOOL_MIN_WIDTH_PX,
   FactoryProjectToolsRail,
   availableProjectTool,
   type FactoryProjectToolId,
@@ -236,6 +236,7 @@ function FactoryProjectHome({
   if (expansion.ticketId !== ticketId) setExpansion({ ticketId, expanded: false });
   const expanded = expansion.ticketId === ticketId && expansion.expanded;
   const splitRef = useRef<HTMLDivElement>(null);
+  const boardAndTicketRef = useRef<HTMLDivElement>(null);
   const composerOpen = Boolean(composer);
   // Files hides behind an open ticket or the composer. Its tool stays in the URL, so it
   // returns once they close.
@@ -254,10 +255,8 @@ function FactoryProjectHome({
     360,
     "factoryTicketPanelWidthPx",
     {
-      containerRef: splitRef,
-      // A Team panel beside the ticket takes its minimum width from the board's room.
-      minSiblingWidthPx:
-        320 + (selectedTool !== null && !phone ? FACTORY_PROJECT_TOOL_MIN_WIDTH_PX : 0),
+      containerRef: boardAndTicketRef,
+      minSiblingWidthPx: 320,
       maxWidthPx: 960,
       defaultWidthPx: 448,
       label: "Resize ticket panel",
@@ -270,7 +269,8 @@ function FactoryProjectHome({
   const rulesOpen =
     settings.data?.beta_available === true && searchParams.get("tab") === "rules" && !composerOpen;
   const selectedView = summaryOpen ? "summary" : rulesOpen ? "rules" : "board";
-  const [teamOpen, setTeamOpen] = useState(false);
+  // The member the Team dialog is open on, or null while it's closed.
+  const [teamDialogMember, setTeamDialogMember] = useState<string | null>(null);
   const [rulesDialog, setRulesDialog] = useState<
     "stages" | "settings" | "mandate" | "share" | null
   >(null);
@@ -416,7 +416,8 @@ function FactoryProjectHome({
     if (ticketId === null && selectedTool === null) return;
     function closeOnEscape(event: KeyboardEvent) {
       if (event.key !== "Escape" || event.defaultPrevented || isKeyOwningOverlayOpen()) return;
-      if (ticketId === null) {
+      // A phone's tool covers the ticket and its chat, so Escape closes the tool first.
+      if (ticketId === null || (phone && selectedTool !== null)) {
         if (!(event.target instanceof HTMLElement && isTextEntry(event.target))) {
           event.preventDefault();
           closeTool();
@@ -463,6 +464,7 @@ function FactoryProjectHome({
   const level = settings.data.permission_level;
   return (
     <FactoryProjectToolsRail
+      boardAndTicketRef={boardAndTicketRef}
       innerRef={splitRef}
       tabsRef={toolTabs}
       selectedTool={selectedTool}
@@ -483,7 +485,7 @@ function FactoryProjectHome({
             projectId={projectId}
             focusOnOpen={loadedTool !== "team"}
             onClose={closeTool}
-            onEditTeam={() => setTeamOpen(true)}
+            onEditTeam={(memberId) => setTeamDialogMember(memberId ?? LEAD_IDENTITY_ID)}
           />
         )
       }
@@ -560,7 +562,7 @@ function FactoryProjectHome({
                     active={rulesOpen && mainAreaVisible}
                     settings={settings.data}
                     owner={owner}
-                    onTeam={() => setTeamOpen(true)}
+                    onTeam={() => setTeamDialogMember(LEAD_IDENTITY_ID)}
                     onMandate={() => setRulesDialog("mandate")}
                     onShare={() => setRulesDialog("share")}
                     onStages={canEditBoard(level) ? () => setRulesDialog("stages") : undefined}
@@ -662,13 +664,14 @@ function FactoryProjectHome({
           </div>
         </aside>
       )}
-      {teamOpen && (
+      {teamDialogMember !== null && (
         <FactoryTeamDialog
           projectId={projectId}
           projectName={projectName}
           access={teamAccess(owner, level)}
           betaAvailable={settings.data.beta_available === true}
-          onClose={() => setTeamOpen(false)}
+          initialSelection={teamDialogMember}
+          onClose={() => setTeamDialogMember(null)}
         />
       )}
       {rulesDialog === "mandate" &&

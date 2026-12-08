@@ -1015,14 +1015,19 @@ describe("the Factory Team", () => {
     const panel = await screen.findByRole("tabpanel", { name: "Team" });
     await within(panel).findByText("Couldn’t load this project’s team.");
     expect(within(panel).queryByRole("list", { name: "Team members" })).toBeNull();
-    failed = false;
-    fireEvent.click(within(panel).getByRole("button", { name: "Try again" }));
-    await within(panel).findByRole("list", { name: "Team members" });
-    expect(within(panel).queryByRole("alert")).toBeNull();
+    // Edit team opens the dialog before the roster loads, so the dialog's own load fails too.
     fireEvent.click(within(panel).getByRole("button", { name: "Edit team" }));
     const dialog = await screen.findByTestId("factory-team-dialog");
+    await within(dialog).findByText("Couldn’t load this project’s team.");
+    expect(within(dialog).queryByRole("navigation", { name: "Team" })).toBeNull();
+    failed = false;
+    fireEvent.click(within(dialog).getByRole("button", { name: "Try again" }));
     await within(dialog).findByRole("navigation", { name: "Team" });
     expect(within(dialog).queryByRole("alert")).toBeNull();
+    // The roster the dialog loaded also fills the panel behind it.
+    fireEvent.keyDown(dialog, { key: "Escape" });
+    await within(panel).findByRole("list", { name: "Team members" });
+    expect(within(panel).queryByRole("alert")).toBeNull();
   });
 
   it("keeps a newly created role available when refreshing the team fails", async () => {

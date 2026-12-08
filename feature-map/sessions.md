@@ -248,7 +248,8 @@ the header menu), and each place is a separate entry point.
   Factory or automation capabilities off hide the menu and make no menu requests.
   The board’s **Team** tool, on the rail beside it (`?tool=team`), lists the
   Lead and the active roles, each opening its session; a role with none says
-  **No session**. **Edit team** opens the roles and role-session controls,
+  **No session** and opens in the Team dialog, where it starts. **Edit team**
+  opens the roles and role-session controls,
   starting on the Lead, whose instructions are its **Charter**. Its list runs
   **New team member** (Managers and the owner), the Lead, the roles, a
   **Retired** group whose **Restore** brings a role back, and **Routing**. A new
