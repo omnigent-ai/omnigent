@@ -143,8 +143,7 @@ async def test_a_claim_follows_its_link_through_unlink_and_project_delete(
             False,
         ),
         (
-            "https://slack.com/archives/C0FACTORY/p1700000000000100"
-            "?thread_ts=1700000000.00010000",
+            "https://slack.com/archives/C0FACTORY/p1700000000000100?thread_ts=1700000000.00010000",
             False,
         ),
         ("https://slack.com/archives/C0UNLINKED/p1700000000000100", False),
