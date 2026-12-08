@@ -6037,8 +6037,9 @@ def test_fork_batches_item_inserts(
     item_count: int,
     workspace_id: int,
 ) -> None:
-    """Copied rows must have complete primary keys so the ORM can batch inserts."""
-    from omnigent.db.db_models import workspace_scope
+    """Copied rows must ride chunked multi-row INSERTs, never one statement per row."""
+    from omnigent.db.db_models import SqlConversationItem, workspace_scope
+    from omnigent.stores.conversation_store.sqlalchemy_store import _bulk_insert_max_rows
 
     with workspace_scope(workspace_id):
         source = conversation_store.create_conversation()
@@ -6067,7 +6068,16 @@ def test_fork_batches_item_inserts(
         finally:
             event.remove(conversation_store._conv_engine, "before_cursor_execute", record_insert)
 
-        assert insert_calls == ([] if item_count == 0 else [item_count > 1])
+        # Chunked multi-row VALUES statements: ceil(N / chunk) statements,
+        # none through the executemany path. The chunk size follows the
+        # dialect's bound-parameter ceiling.
+        chunk_rows = _bulk_insert_max_rows(
+            conversation_store._conv_engine.dialect.name,
+            len(SqlConversationItem.__table__.columns),
+        )
+        expected_statements = (item_count + chunk_rows - 1) // chunk_rows
+        assert len(insert_calls) == expected_statements
+        assert not any(insert_calls)
         copied = conversation_store.list_items(fork.id, limit=1000).data
         assert [item.data for item in copied] == [item.data for item in source_items]
         assert [item.response_id for item in copied] == [item.response_id for item in source_items]
@@ -6077,6 +6087,94 @@ def test_fork_batches_item_inserts(
 
     with workspace_scope(workspace_id + 1):
         assert conversation_store.list_items(fork.id).data == []
+
+
+def test_bulk_insert_bind_budget_per_dialect() -> None:
+    """The bind budget tracks the dialect's per-query ceiling."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+    from omnigent.db.db_models import SqlConversationItem
+
+    columns = len(SqlConversationItem.__table__.columns)
+    # Cloudflare D1 caps a query at 100 bound parameters: a 10-column table
+    # fits 10 rows per statement, an 11-column one only 9.
+    assert store_mod._bulk_insert_max_rows("cloudflare_d1", 10) == 10
+    assert store_mod._bulk_insert_max_rows("cloudflare_d1", 11) == 9
+    # SQLite's 999-variable floor (MySQL allows 65535): ~90 rows per statement.
+    assert store_mod._bulk_insert_max_rows("sqlite", columns) == 999 // columns
+    assert store_mod._bulk_insert_max_rows("mysql", columns) == 999 // columns
+
+
+def test_fork_item_chunks_respect_bind_budget(
+    conversation_store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Fork copies re-derive their chunk size at insert time, per dialect."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    source = conversation_store.create_conversation()
+    source_items = conversation_store.append(
+        source.id,
+        [
+            NewConversationItem(
+                type="message",
+                response_id=f"response-{index}",
+                data=MessageData(
+                    role="user", content=[{"type": "input_text", "text": f"item {index}"}]
+                ),
+            )
+            for index in range(25)
+        ],
+    )
+    item_count = len(source_items)
+
+    # Shrink the 999-variable floor so the rows must chunk at a few rows per
+    # statement — proving the budget is applied per statement, not baked in
+    # at import time.
+    monkeypatch.setattr(store_mod, "_SQLITE_MAX_BOUND_PARAMETERS", 30)
+
+    insert_calls: list[bool] = []
+
+    def record_insert(conn, cursor, statement, parameters, context, executemany):
+        if context.isinsert and context.compiled.statement.table.name == "conversation_items":
+            insert_calls.append(executemany)
+
+    event.listen(conversation_store._conv_engine, "before_cursor_execute", record_insert)
+    try:
+        fork = conversation_store.fork_conversation(source.id)
+    finally:
+        event.remove(conversation_store._conv_engine, "before_cursor_execute", record_insert)
+
+    from omnigent.db.db_models import SqlConversationItem
+
+    chunk_rows = store_mod._bulk_insert_max_rows(
+        conversation_store._conv_engine.dialect.name,
+        len(SqlConversationItem.__table__.columns),
+    )
+    assert 1 < chunk_rows < item_count
+    expected_statements = (item_count + chunk_rows - 1) // chunk_rows
+    assert len(insert_calls) == expected_statements
+    assert not any(insert_calls)
+    assert len(conversation_store.list_items(fork.id).data) == item_count
+
+
+def test_fork_insert_byte_budget_dialect_aware(
+    conversation_store: SqlAlchemyConversationStore,
+) -> None:
+    """Non-MySQL dialects keep the static packet budget; MySQL reads the server."""
+    import omnigent.stores.conversation_store.sqlalchemy_store as store_mod
+
+    with conversation_store._conv_session_immediate("verify_budget") as session:
+        dialect_name = session.get_bind().dialect.name
+        if dialect_name == "mysql":
+            # The budget must follow this connection's max_allowed_packet,
+            # not a compiled-in server default.
+            max_packet = session.execute(text("SELECT @@max_allowed_packet")).scalar_one()
+            assert store_mod._bulk_insert_budget_bytes(session, dialect_name) == max_packet // 2
+        else:
+            assert (
+                store_mod._bulk_insert_budget_bytes(session, dialect_name)
+                == store_mod._BULK_ITEM_INSERT_MAX_BYTES
+            )
 
 
 @pytest.mark.parametrize("up_to_response_id", [None, "resp_001", "resp_002"])
