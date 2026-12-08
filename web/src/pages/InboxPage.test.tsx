@@ -16,7 +16,7 @@ import { SidebarDataProvider } from "@/hooks/useSidebarData";
 
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { QueryClient, QueryClientProvider, QueryObserver } from "@tanstack/react-query";
 import { InboxPage } from "./InboxPage";
 import { CapabilitiesProvider } from "@/lib/CapabilitiesContext";
 import { FALLBACK_SERVER_INFO } from "@/lib/capabilities";
@@ -282,6 +282,28 @@ beforeEach(() => {
   );
   vi.mocked(sessionsApi.fetchSessionItemsPage).mockResolvedValue({ items: [], hasMore: false });
   vi.mocked(sessionsApi.postEvent).mockResolvedValue({ queued: true });
+});
+
+it("refreshes suggestions when the Inbox page opens", async () => {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  const key = ["proactive-inbox", "server", "viewer", ["unread", "read"]];
+  queryClient.setQueryData(key, { data: [] });
+  const fetchItems = vi.fn().mockResolvedValue({ data: [{ id: "new" }] });
+  const observer = new QueryObserver(queryClient, {
+    queryKey: key,
+    queryFn: fetchItems,
+    staleTime: Infinity,
+  });
+  const unsubscribe = observer.subscribe(() => {});
+  try {
+    expect(fetchItems).not.toHaveBeenCalled();
+    renderPage(queryClient);
+    await waitFor(() => expect(fetchItems).toHaveBeenCalledOnce());
+    expect(queryClient.getQueryData(key)).toEqual({ data: [{ id: "new" }] });
+  } finally {
+    unsubscribe();
+    queryClient.clear();
+  }
 });
 
 afterEach(() => {

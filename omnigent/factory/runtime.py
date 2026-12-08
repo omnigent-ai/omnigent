@@ -87,6 +87,7 @@ from omnigent.util.session_lifecycle import is_session_closed
 
 if TYPE_CHECKING:
     from fastapi import FastAPI, Request
+    from sqlalchemy import Engine
     from sqlalchemy.orm import Session
 
     from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
@@ -269,6 +270,8 @@ class FactoryRuntime:
     :param session_ids: Deployment session-id codec, resolved when each store opens.
     :param beta_ready: Whether beta storage is ready on this server, asked by every beta
         path on top of the flag and the project's opt-in; ``None`` is always ready.
+    :param beta_engine_factory: Optional factory for a new engine owned by the beta store.
+        Called lazily on first beta use; never return a shared engine.
     :param background_enabled: Query-free deployment-wide gate for usage callbacks.
         Without one, callbacks use ``may_be_enabled``.
     :param factory_tables_ready: Whether project deletion may use Factory tables.
@@ -296,6 +299,7 @@ class FactoryRuntime:
         comment_store: CommentStore | None = None,
         monotonic: Callable[[], float] = time.monotonic,
         beta_ready: Callable[[], bool] | None = None,
+        beta_engine_factory: Callable[[str], Engine] | None = None,
         background_enabled: Callable[[], bool] | None = None,
         session_ids: Callable[[], SessionIdCodec] | None = None,
         factory_tables_ready: Callable[[], bool] | None = None,
@@ -333,6 +337,7 @@ class FactoryRuntime:
         self._unregister_hooks: Callable[[], None] | None = None
         self._monotonic = monotonic
         self._beta_ready = beta_ready
+        self._beta_engine_factory = beta_engine_factory
         # (workspace, project) -> (owner, turned on, read at); see ``beta_open``.
         self._gate_cache: OrderedDict[tuple[int, str], tuple[str | None, bool, float]] = (
             OrderedDict()
@@ -1640,12 +1645,16 @@ class FactoryRuntime:
 
     @property
     def beta(self) -> SqlAlchemyBetaFactoryStore:
-        """The beta store, on its own small pool, opened on first use, behind :meth:`beta_open`."""
+        """The beta store, on its own engine, opened on first use, behind :meth:`beta_open`."""
 
         def build() -> SqlAlchemyBetaFactoryStore:
             from omnigent.factory.beta.store import SqlAlchemyBetaFactoryStore
 
-            return SqlAlchemyBetaFactoryStore(self._storage_location, gate=self.beta_open)
+            return SqlAlchemyBetaFactoryStore(
+                self._storage_location,
+                gate=self.beta_open,
+                engine_factory=self._beta_engine_factory,
+            )
 
         return self._store("beta", build)
 

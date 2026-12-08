@@ -186,6 +186,7 @@ def adoptable(
     """Check runtime settings and child identities, optionally for a newly spawned supervisor."""
     from omnigent.host.local_server import server_config_signature
 
+    log = _logger.debug if expected_pid is not None else _logger.warning
     try:
         record = _read(root / "plane-pair.json")
         if expected_pid is not None:
@@ -198,11 +199,11 @@ def adoptable(
             else server_config_signature(two_process=True)
         )
         if record.get("local_signature") != runtime or record.get("runtime_signature") != runtime:
-            _logger.warning("Pair record is not adoptable: missing or incompatible local settings")
+            log("Pair record is not adoptable: missing or incompatible local settings")
             return None
         result = _healthy_pair_url(record, root)
         if result is None:
-            _logger.warning("Pair record is not adoptable: stale identities or unavailable health")
+            log("Pair record is not adoptable: stale identities or unavailable health")
         return result
     except (
         click.ClickException,
@@ -213,7 +214,7 @@ def adoptable(
         psutil.Error,
         httpx.HTTPError,
     ):
-        _logger.warning("Pair record is not adoptable: invalid record")
+        log("Pair record is not adoptable: invalid record")
         return None
 
 

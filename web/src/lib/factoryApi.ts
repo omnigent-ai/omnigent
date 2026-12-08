@@ -68,7 +68,9 @@ export interface FactorySettings {
   /** The stage whose tickets go to the project's Reviewer, the owner's choice or a default. */
   review_stage?: string | null;
   permission_level: number;
-  work_rules?: FactoryWorkRules;
+  work_rules?: FactoryWorkRules | null;
+  /** Invalid stored configuration; omitted by older servers and when rules are valid. */
+  work_rules_error?: string;
   /** Returned only to the project owner; absence does not mean no readers. */
   board_readers?: string[];
   /** Whether this server filters tickets by owner; older servers omit it. */
@@ -482,6 +484,7 @@ export const factoryKeys = {
   prMetricsRefusal: (projectId: string) => ["factory", projectId, "pr-metrics-refusal"] as const,
   lineStats: (projectId: string) => ["factory", projectId, "line-stats"] as const,
   kpis: (projectId: string) => ["factory", projectId, "kpis"] as const,
+  mandateProposals: (projectId: string) => ["factory", projectId, "mandate-proposals"] as const,
   kpisRefusal: (projectId: string) => ["factory", projectId, "kpis-refusal"] as const,
   board: (projectId: string) => ["factory", projectId, "board"] as const,
   boardView: (projectId: string, viewer: string | null, actions: TicketActions) =>
@@ -1123,6 +1126,44 @@ const IDENTITY_PAGE = 100;
 /** Change the project's mandate (Manager or owner, in person). */
 export function updateMandate(projectId: string, mandate: string): Promise<FactorySettings> {
   return send(projectPath(projectId, "/factory/settings"), "PATCH", { mandate });
+}
+
+/** An agent's suggested replacement for the whole mandate, waiting for a person (beta). */
+export interface MandateProposal {
+  id: string;
+  text: string;
+  source_session_id: string | null;
+  updated_at: number;
+}
+
+/** A project's pending mandate proposals; the server keeps at most 50 per project. */
+export function listMandateProposals(
+  projectId: string,
+): Promise<{ items: MandateProposal[]; next_cursor: string | null }> {
+  return request(projectPath(projectId, "/factory/mandate-proposals"));
+}
+
+function mandateProposalPath(projectId: string, proposalId: string, action: string): string {
+  return projectPath(
+    projectId,
+    `/factory/mandate-proposals/${encodeURIComponent(proposalId)}/${action}`,
+  );
+}
+
+/** Make a proposal the mandate (Manager or owner, in person). */
+export function acceptMandateProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ accepted: boolean }> {
+  return request(mandateProposalPath(projectId, proposalId, "accept"), { method: "POST" });
+}
+
+/** Drop a proposal, leaving the mandate as it is (Manager or owner, in person). */
+export function dismissMandateProposal(
+  projectId: string,
+  proposalId: string,
+): Promise<{ dismissed: boolean }> {
+  return request(mandateProposalPath(projectId, proposalId, "dismiss"), { method: "POST" });
 }
 
 /** Turn Factory on or off for the project: the owner only, in person. */

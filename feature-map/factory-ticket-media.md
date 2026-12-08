@@ -75,11 +75,17 @@ videos under 50 MB. Reuse the existing project's ticket when verifying edits.
 For `completed-result`, use a disposable ticket in a project with an active stage
 and at least two end stages so one can be reclassified without removing the last:
 
-1. Move the ticket into Done with its Stage selector. Post "Release verified" with
-   the ticket-comment tool using `final: true`. Open the **Finished** strip,
-   select its board card and confirm that Final update shows that text and a
-   timestamp below the description. Open its direct link in another tab and
-   confirm the same result.
+1. Move the ticket into Done with its Stage selector. Post the following text with
+   the ticket-comment tool using `final: true`:
+
+   > Release verified. The completed ticket now shows its final update beneath
+   > the description. Reopening hides it, while existing questions and unsent
+   > drafts remain available. The checks passed, and there are no unresolved
+   > issues for this verification.
+
+   Open the **Finished** strip, select its board card and confirm that Final update
+   shows the entire quoted message and a timestamp below the description. Open its
+   direct link in another tab and confirm the same result.
 2. Choose Reopen on the ticket. Confirm that Final update disappears, while
    any open question and unsent draft remain. Move it to Done again: it now says
    no final has been posted for this completion. Post a new final update and
