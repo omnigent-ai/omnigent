@@ -78,6 +78,11 @@ import {
   CHROME_BROWSER_LABEL,
   useChromeBrowserTab,
 } from "@/components/ChromeBrowserPane/useChromeBrowserTab";
+import {
+  effectiveDefaultBrowser,
+  queueChromeBrowserLink,
+  registerChromeBrowserLinkHandler,
+} from "@/lib/chromeBrowserLinks";
 import { browserViewId, useBrowserTabs } from "@/hooks/useBrowserTabs";
 import { useInertRef } from "@/hooks/useInertRef";
 import { WorkspaceMaskPlaceholder, useMaskFocusPark } from "./WorkspaceMaskPlaceholder";
@@ -441,6 +446,8 @@ function NewTabMenu({
   const declaredTerminals = agent?.terminals ?? [];
   const canOpenShell = declaredTerminals.length > 0;
   const hasBrowserItem = Boolean(onOpenBrowser || onOpenChromeBrowser);
+  const chromeBrowserIsDefault =
+    onOpenChromeBrowser !== undefined && effectiveDefaultBrowser() === "chrome";
   if (
     !canOpenShell &&
     !hasBrowserItem &&
@@ -560,7 +567,7 @@ function NewTabMenu({
             <GlobeIcon className="size-4" />
             Browser
             {/* ⌘T is the desktop menu's New Browser Tab; older shells have no chord. */}
-            {supportsDesktopCommands() && (
+            {supportsDesktopCommands() && !chromeBrowserIsDefault && (
               <WorkspaceMenuShortcut keys={NEW_BROWSER_TAB_KEYS} className="ml-auto pl-4" />
             )}
           </DropdownMenuItem>
@@ -569,6 +576,10 @@ function NewTabMenu({
           <DropdownMenuItem onSelect={onOpenChromeBrowser} className="cursor-pointer">
             <MonitorPlayIcon className="size-4" />
             {CHROME_BROWSER_LABEL}
+            {/* ⌘T opens the default browser's kind of tab. */}
+            {onOpenBrowser && supportsDesktopCommands() && chromeBrowserIsDefault && (
+              <WorkspaceMenuShortcut keys={NEW_BROWSER_TAB_KEYS} className="ml-auto pl-4" />
+            )}
           </DropdownMenuItem>
         )}
         {onOpenSideChat && (
@@ -1342,6 +1353,18 @@ function WorkspacePanelImpl({
     onRightRailTabChange("chrome-browser");
     onReveal?.();
   };
+  // With Chrome browser as the default browser, links opened in this session land in its tab.
+  const openChromeBrowserRef = useRef(openChromeBrowser);
+  openChromeBrowserRef.current = openChromeBrowser;
+  const takesChromeBrowserLinks = chromeBrowserAllowed && !pending && !contained;
+  useEffect(() => {
+    if (!takesChromeBrowserLinks) return;
+    return registerChromeBrowserLinkHandler(conversationId, (url) => {
+      queueChromeBrowserLink(conversationId, url);
+      openChromeBrowserRef.current();
+      return true;
+    });
+  }, [conversationId, takesChromeBrowserLinks]);
   const terminalShown = activeView.terminalKey !== null;
   // In full screen a space shows alone: the strip holds its controls and Open session.
   const spaceFullScreen = maximized && spaceSelected;
@@ -1496,7 +1519,13 @@ function WorkspacePanelImpl({
   };
   useDesktopCommand(
     "new-browser-tab",
-    showBrowserTab && !pending && !contained ? (event) => addBrowser(event.browserViewId) : null,
+    showBrowserTab && !pending && !contained
+      ? (event) => {
+          // The new browser tab is the default browser's kind.
+          if (chromeBrowserAllowed && effectiveDefaultBrowser() === "chrome") openChromeBrowser();
+          else addBrowser(event.browserViewId);
+        }
+      : null,
   );
 
   // ── Side chats: rail tabs backed by forked child conversations. ──────────

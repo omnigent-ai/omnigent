@@ -4,6 +4,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type * as HostModule from "@/lib/host";
 import { isDatabricksWorkspace, isHostRoutingEnabled } from "@/lib/host";
 import { clearHostKeyless, setSessionHost } from "@/lib/sessionHost";
+import { queueChromeBrowserLink } from "@/lib/chromeBrowserLinks";
 import { ChromeBrowserPane } from "./ChromeBrowserPane";
 import {
   cancelChromeBrowserSetup,
@@ -24,6 +25,13 @@ let serverHasSetup = true;
 
 vi.mock("@/lib/CapabilitiesContext", () => ({
   useServerInfo: () => ({ chrome_browser_profile_setup: serverHasSetup }),
+}));
+
+// Where a page this tab can't open goes instead: true when the in-app or system browser took it.
+const openElsewhere = vi.fn((_conversationId: string, _url: string) => true);
+vi.mock("@/lib/openLinkInApp", () => ({
+  openLinkOutsideChromeBrowser: (conversationId: string, url: string) =>
+    openElsewhere(conversationId, url),
 }));
 
 vi.mock("@/hooks/useSessionLabel", () => ({
@@ -918,6 +926,100 @@ describe("ChromeBrowserPane", () => {
       "Browser setup is running on this session's host.",
     );
     expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  });
+
+  describe("a page opened here from a link", () => {
+    beforeEach(() => {
+      openElsewhere.mockReset().mockReturnValue(true);
+    });
+
+    it("opens once the browser is live", async () => {
+      queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+      render(<ChromeBrowserPane conversationId="conv_1" />);
+      expect(socket().sentOfType("navigate")).toEqual([]);
+
+      await goLive();
+
+      expect(socket().sentOfType("navigate")).toEqual([
+        { type: "navigate", url: "https://wiki.example.com/page" },
+      ]);
+      expect(openElsewhere).not.toHaveBeenCalled();
+    });
+
+    it("opens a page queued while the tab is already live", async () => {
+      render(<ChromeBrowserPane conversationId="conv_1" />);
+      await goLive();
+
+      act(() => queueChromeBrowserLink("conv_1", "https://wiki.example.com/other"));
+
+      expect(socket().sentOfType("navigate")).toEqual([
+        { type: "navigate", url: "https://wiki.example.com/other" },
+      ]);
+    });
+
+    it.each([
+      ["the viewer isn't the owner", 4403],
+      ["the session's runner is offline", 4503],
+      ["browser setup is running", 4409],
+    ])("goes to another browser when %s", (_reason, code) => {
+      vi.useFakeTimers();
+      queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+      render(<ChromeBrowserPane conversationId="conv_1" />);
+
+      act(() => socket().drop(code));
+
+      expect(openElsewhere).toHaveBeenCalledWith("conv_1", "https://wiki.example.com/page");
+      expect(screen.getByText(/opened in another browser/)).toBeInTheDocument();
+    });
+
+    it("goes to another browser when the host can't be reached from here", () => {
+      vi.mocked(isDatabricksWorkspace).mockReturnValue(true);
+      queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+      render(<ChromeBrowserPane conversationId="conv_1" />);
+
+      act(() => socket().drop(4400));
+      expect(openElsewhere).not.toHaveBeenCalled();
+      act(() => socket(1).drop(4400));
+
+      expect(openElsewhere).toHaveBeenCalledWith("conv_1", "https://wiki.example.com/page");
+    });
+
+    it("goes to another browser when the page needs a sign-in, and keeps the card", async () => {
+      queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+      render(<ChromeBrowserPane conversationId="conv_1" />);
+      await goLive();
+
+      await showProfile({ status: "needs_setup" });
+
+      expect(openElsewhere).toHaveBeenCalledWith("conv_1", "https://wiki.example.com/page");
+      expect(screen.getByRole("button", { name: "Set up browser" })).toBeInTheDocument();
+    });
+
+    it("goes to another browser when the tab isn't live in time", () => {
+      vi.useFakeTimers();
+      queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+      render(<ChromeBrowserPane conversationId="conv_1" />);
+
+      act(() => {
+        vi.advanceTimersByTime(10_000);
+      });
+
+      expect(openElsewhere).toHaveBeenCalledWith("conv_1", "https://wiki.example.com/page");
+    });
+
+    it("offers a link in a plain browser, where nothing else can open it", () => {
+      vi.useFakeTimers();
+      openElsewhere.mockReturnValue(false);
+      queueChromeBrowserLink("conv_1", "https://wiki.example.com/page");
+      render(<ChromeBrowserPane conversationId="conv_1" />);
+
+      act(() => socket().drop(4403));
+
+      expect(screen.getByRole("link", { name: "Open it in a new tab" })).toHaveAttribute(
+        "href",
+        "https://wiki.example.com/page",
+      );
+    });
   });
 
   it("holds no connection while it is off screen", () => {

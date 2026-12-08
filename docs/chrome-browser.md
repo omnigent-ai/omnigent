@@ -95,6 +95,33 @@ omnigent host --server https://omnigent.example.com
 Add `--headless=new` to run Chrome without a window. The address may be the
 `http://` debugging address or Chrome's `ws://` browser endpoint.
 
+## Make it the default browser
+
+With the feature on, **Settings** > **General** > **Links** has **Default
+browser** in place of the "Open links in the in-app browser" switch. It is one
+choice, kept on this device, for where Omnigent opens a page for you:
+
+- **System browser** opens chat links in your usual browser.
+- **In-app browser** (desktop app only) opens them in the session's Browser
+  tabs, as the switch did.
+- **Chrome browser** opens them in the session's Chrome browser tab, opening
+  the tab if it isn't open. In the desktop app, the workspace's new browser tab
+  (⌘T) opens the Chrome browser tab too.
+
+The switch's setting carries over: on becomes **In-app browser** and off
+becomes **System browser**. In a plain browser, which has no in-app browser,
+only **System browser** and **Chrome browser** are offered. Cmd/Ctrl+click
+opens the link in the chosen browser too, and Shift+click always opens your
+system browser.
+
+If the Chrome browser tab can't open the link, the link goes to the in-app
+browser, or else your system browser. That happens when you aren't the
+session's owner, the session isn't running, browser setup is running, the page
+needs a signed-in profile (the tab keeps its **Set up browser** card), or the
+tab doesn't connect within 10 seconds. In a plain browser, the tab offers the
+link to open in a new tab instead. With the feature off, the switch and links
+work as they did before.
+
 ## Signing the browser in
 
 Some sites admit a sign-in only from a managed browser: the identity provider

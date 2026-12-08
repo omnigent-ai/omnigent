@@ -26,6 +26,8 @@ import {
 } from "@/components/ui/select";
 import { useSessionLabel } from "@/hooks/useSessionLabel";
 import { useServerInfo } from "@/lib/CapabilitiesContext";
+import { onChromeBrowserLinkQueued, takeChromeBrowserLink } from "@/lib/chromeBrowserLinks";
+import { openLinkOutsideChromeBrowser } from "@/lib/openLinkInApp";
 import { isDatabricksWorkspace, isHostRoutingEnabled, resolveWebSocketUrl } from "@/lib/host";
 import { normalizeTypedUrl } from "@/lib/normalizeTypedUrl";
 import { nextReconnectDelay } from "@/lib/reconnectBackoff";
@@ -83,6 +85,8 @@ const SETUP_RETRY_MS = 2_000;
 /** The host may still report setup running for a moment after its tabs come back. */
 const SETUP_FINISH_POLLS = 5;
 const SETUP_FINISH_POLL_MS = 1_000;
+/** How long a page opened from elsewhere waits for this tab, and then for a sign-in to show. */
+const LINK_WAIT_MS = 10_000;
 /** Drops without the setting-up close still read as setup, while the host stops or restarts Chrome. */
 const SETUP_PLAIN_DROPS = 2;
 
@@ -250,6 +254,12 @@ export function ChromeBrowserPane({
   const userActionsRef = useRef(0);
   // The session this pane shows now; async setup calls stop when it changes.
   const sessionRef = useRef(conversationId);
+  // A page opened here from a link or another part of the app, until it has loaded.
+  const linkRef = useRef<{ url: string; navigated: boolean } | null>(null);
+  const linkTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const liveRef = useRef(false);
+  // A page this tab couldn't open, offered as a link where nothing else can take it.
+  const [fallbackUrl, setFallbackUrl] = useState<string | null>(null);
 
   const send = useCallback((message: ChromeBrowserClientMessage) => {
     const socket = socketRef.current;
@@ -307,7 +317,58 @@ export function ChromeBrowserPane({
     pendingSetupRef.current = null;
     setupSeenRef.current = false;
     setupDropsLeftRef.current = 0;
+    setFallbackUrl(null);
   }, [conversationId]);
+
+  const clearLink = useCallback(() => {
+    linkRef.current = null;
+    if (linkTimerRef.current !== null) clearTimeout(linkTimerRef.current);
+    linkTimerRef.current = null;
+  }, []);
+
+  // This tab can't open the page: the in-app browser or system browser does, or a link offers it.
+  const fallBackFromLink = useCallback(() => {
+    const link = linkRef.current;
+    clearLink();
+    if (link === null) return;
+    if (openLinkOutsideChromeBrowser(sessionRef.current, link.url)) {
+      setNotice("This page couldn't open in the Chrome browser, so it opened in another browser.");
+    } else {
+      setFallbackUrl(link.url);
+    }
+  }, [clearLink]);
+
+  const openLinkHere = useCallback(() => {
+    const link = linkRef.current;
+    if (link === null || link.navigated || !liveRef.current) return;
+    link.navigated = true;
+    // Remembered like a typed address, so a sign-in it needs reopens it after setup.
+    typedUrlRef.current = link.url;
+    shownSinceTypedRef.current = new Set();
+    send({ type: "navigate", url: link.url });
+    // A sign-in the page needs shows soon after; past that the page counts as opened.
+    if (linkTimerRef.current !== null) clearTimeout(linkTimerRef.current);
+    linkTimerRef.current = setTimeout(clearLink, LINK_WAIT_MS);
+  }, [clearLink, send]);
+
+  useEffect(() => {
+    const take = () => {
+      const url = takeChromeBrowserLink(conversationId);
+      if (url === null) return;
+      clearLink();
+      setFallbackUrl(null);
+      linkRef.current = { url, navigated: false };
+      // Not live in time, e.g. a host that never answers: open it elsewhere.
+      linkTimerRef.current = setTimeout(fallBackFromLink, LINK_WAIT_MS);
+      openLinkHere();
+    };
+    take();
+    const unsubscribe = onChromeBrowserLinkQueued(conversationId, take);
+    return () => {
+      unsubscribe();
+      clearLink();
+    };
+  }, [conversationId, clearLink, fallBackFromLink, openLinkHere]);
 
   const noteSetupRunning = useCallback(() => {
     setupSeenRef.current = true;
@@ -370,6 +431,9 @@ export function ChromeBrowserPane({
           setViewOnly(message.readOnly);
           setProfile({ status: "ready" });
           sendViewport();
+          liveRef.current = !message.readOnly;
+          if (message.readOnly) fallBackFromLink();
+          else openLinkHere();
         } else if (message.type === "state") {
           browserRef.current = message.state;
           const shownUrl = message.state.url;
@@ -385,6 +449,10 @@ export function ChromeBrowserPane({
           if (!addressEditingRef.current) setAddress(message.state.url);
         } else if (message.type === "profile") {
           setProfile(message.profile);
+          // The page needs a sign-in this profile lacks: open it elsewhere, and keep the card.
+          const blocksLink =
+            message.profile.status === "needs_setup" || message.profile.status === "setup_failed";
+          if (blocksLink && linkRef.current?.navigated) fallBackFromLink();
           if (message.profile.status === "setting_up") {
             noteSetupRunning();
           } else if (setupSeenRef.current || pendingSetupRef.current !== null) {
@@ -398,9 +466,11 @@ export function ChromeBrowserPane({
       socket.addEventListener("close", (event) => {
         if (disposed || socketRef.current !== socket) return;
         socketRef.current = null;
+        liveRef.current = false;
         if (event.code === WS_CLOSE_WRONG_REPLICA && isDatabricksWorkspace()) {
           // Keyless also reached the wrong replica: the host is unreachable from here, so stop.
           if (keyless) {
+            fallBackFromLink();
             setStatus("unroutable");
             return;
           }
@@ -417,6 +487,14 @@ export function ChromeBrowserPane({
         // plain drops count, so a host that never comes back falls to the usual backoff.
         const setupDrop =
           stopReason === null && setupSeenRef.current && setupDropsLeftRef.current > 0;
+        // A page waiting for this tab goes elsewhere when the tab can't be used soon.
+        if (
+          stopReason !== null ||
+          isRunnerOfflineClose(event.code) ||
+          isSettingUpClose(event.code)
+        ) {
+          fallBackFromLink();
+        }
         if (isSettingUpClose(event.code) || setupDrop) {
           if (setupDrop) setupDropsLeftRef.current -= 1;
           else noteSetupRunning();
@@ -456,6 +534,8 @@ export function ChromeBrowserPane({
     sendViewport,
     finishSetup,
     noteSetupRunning,
+    fallBackFromLink,
+    openLinkHere,
   ]);
 
   // Lay the remote page out at the size of the space it is shown in.
@@ -833,6 +913,20 @@ export function ChromeBrowserPane({
           </DialogFooter>
         </DialogContent>
       </Dialog>
+      {fallbackUrl !== null && (
+        <p role="status" className="shrink-0 border-border border-b px-2 py-1 text-xs">
+          This page couldn&apos;t open in the Chrome browser.{" "}
+          <a
+            href={fallbackUrl}
+            target="_blank"
+            rel="noopener noreferrer"
+            className="underline"
+            onClick={() => setFallbackUrl(null)}
+          >
+            Open it in a new tab
+          </a>
+        </p>
+      )}
       {notice !== null && (
         <p role="status" className="shrink-0 border-border border-b px-2 py-1 text-xs">
           {notice}
