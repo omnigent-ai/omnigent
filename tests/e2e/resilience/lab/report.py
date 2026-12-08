@@ -9,15 +9,20 @@ Reports are kept under ``OMNIGENT_RESILIENCE_REPORT_DIR``, by default
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
 import time
 from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from tests.e2e.resilience.lab.observe import SessionWatcher
+
+if TYPE_CHECKING:
+    from tests.e2e.resilience.lab.lab import Lab
 
 _REPO_ROOT = Path(__file__).resolve().parents[4]
 REPORT_DIR_ENV = "OMNIGENT_RESILIENCE_REPORT_DIR"
@@ -60,6 +65,9 @@ class ScenarioReport:
     videos: list[str] = field(default_factory=list)
     started: float = field(default_factory=time.time)
 
+    def __post_init__(self) -> None:
+        self._failed_at: float | None = None
+
     def check(
         self,
         name: str,
@@ -74,13 +82,41 @@ class ScenarioReport:
         :param known_gap: Finding id when this check is expected to fail today.
         :param intermittent: The known gap is a race that fails only on some runs.
         """
-        self.checks.append(Check(name, bool(passed), detail, known_gap, intermittent))
+        check = Check(name, bool(passed), detail, known_gap, intermittent)
+        self.checks.append(check)
+        broken = (not check.passed and known_gap is None) or (
+            check.passed and known_gap is not None and not intermittent
+        )
+        if broken and self._failed_at is None:
+            self._failed_at = time.time()
         return bool(passed)
 
-    def attach(self, watcher: SessionWatcher, lab_root: Path) -> None:
+    def attach(self, watcher: SessionWatcher, lab: Lab) -> list[dict[str, Any]]:
         """Attach the session timeline and lab location as evidence."""
         self.timeline = watcher.describe(self.started)
-        self.lab_root = str(lab_root)
+        self.lab_root = str(lab.root)
+        if not (self.failures or self.stale_gaps):
+            return []
+        publications: list[dict[str, Any]] = []
+        with contextlib.suppress(Exception):
+            publications = lab.status_publications(
+                watcher.session_id,
+                watcher.between(self.started, float("inf")),
+                self._failed_at if self._failed_at is not None else time.time(),
+            )
+        lines = ["", "Runner status publications (up to 40):"]
+        for row in publications:
+            stamp = (
+                datetime.fromtimestamp(row["wall"], tz=UTC)
+                .astimezone()
+                .isoformat(sep=" ", timespec="milliseconds")
+            )
+            fields = " ".join(f"{key}={value}" for key, value in row.items() if key != "wall")
+            lines.append(f"{stamp} {fields}")
+        if not publications:
+            lines.append("No status publications were available in the retained window.")
+        self.timeline += "\n" + "\n".join(lines)
+        return publications
 
     @property
     def failures(self) -> list[Check]:

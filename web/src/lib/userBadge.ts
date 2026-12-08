@@ -5,12 +5,12 @@
 // no profile store needed.
 
 /**
- * Initials for a user's avatar circle, from the email local part.
- * `"alice.smith@x.com"` → `"AS"`, `"bob@x.com"` → `"B"`.
+ * Initials for a user's avatar circle, from the email local part or a name.
+ * `"alice.smith@x.com"` → `"AS"`, `"bob@x.com"` → `"B"`, `"Platform Engineer"` → `"PE"`.
  */
 export function userInitials(userId: string): string {
   const localPart = userId.split("@", 1)[0] ?? userId;
-  const segments = localPart.split(/[._\-+]+/).filter(Boolean);
+  const segments = localPart.split(/[\s._\-+]+/).filter(Boolean);
   if (segments.length === 0) return localPart.slice(0, 1).toUpperCase();
   if (segments.length === 1) return segments[0]!.slice(0, 1).toUpperCase();
   return (segments[0]!.slice(0, 1) + segments[1]!.slice(0, 1)).toUpperCase();

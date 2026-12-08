@@ -119,6 +119,7 @@ _SURFACE_PROVIDER_IDS: dict[DatabricksPiSurface, str] = {
     DatabricksPiSurface.RESPONSES: _PI_OPENAI_PROVIDER_ID,
     DatabricksPiSurface.COMPLETIONS: _PI_COMPLETIONS_PROVIDER_ID,
     DatabricksPiSurface.MLFLOW: _PI_MLFLOW_PROVIDER_ID,
+    DatabricksPiSurface.GEMINI: _PI_MLFLOW_PROVIDER_ID,
 }
 
 _PI_MANAGED_PROVIDER_IDS = frozenset({_PI_PROVIDER_ID, *_SURFACE_PROVIDER_IDS.values()})
@@ -317,6 +318,8 @@ class PiProviderConfig:
         surface = databricks_pi_surface_for_model(self.model)
         if surface is DatabricksPiSurface.ANTHROPIC:
             return surface
+        if surface is DatabricksPiSurface.GEMINI and surface not in self.databricks_surfaces:
+            surface = DatabricksPiSurface.MLFLOW
         return surface if surface in self.databricks_surfaces else None
 
     def unroutable_model_warning(self) -> str | None:
@@ -427,16 +430,28 @@ class PiProviderConfig:
             # when the model entry declares reasoning.
             if "deepseek" in self.model.lower():
                 entry["reasoning"] = True
+        if surface is DatabricksPiSurface.GEMINI:
+            entry = {
+                **entry,
+                "api": "google-generative-ai",
+                "baseUrl": self.databricks_surfaces[surface],
+            }
         existing = additional.get(provider_id)
         if existing is not None:
             # Copy rather than mutate: the payload is shared with
             # ``additional_providers``, and this renders more than once.
             additional[provider_id] = {**existing, "models": [*existing["models"], entry]}
             return
-        responses = surface is DatabricksPiSurface.RESPONSES
-        api_type = "openai-responses" if responses else "openai-completions"
+        provider_surface = (
+            DatabricksPiSurface.MLFLOW if surface is DatabricksPiSurface.GEMINI else surface
+        )
+        api_type = (
+            "openai-responses"
+            if provider_surface is DatabricksPiSurface.RESPONSES
+            else "openai-completions"
+        )
         additional[provider_id] = _databricks_openai_provider(
-            self.api_key, self.databricks_surfaces[surface], [entry], api_type=api_type
+            self.api_key, self.databricks_surfaces[provider_surface], [entry], api_type=api_type
         )
         _LOGGER.info(
             "pi-native: %r was not in the workspace model catalog; routing it to the %s "
@@ -798,6 +813,7 @@ def _databricks_pi_provider(entry: ProviderEntry, *, model: str | None) -> PiPro
             DatabricksPiSurface.RESPONSES: f"{host}/ai-gateway/codex/v1",
             DatabricksPiSurface.COMPLETIONS: f"{host}/serving-endpoints",
             DatabricksPiSurface.MLFLOW: f"{host}/ai-gateway/mlflow/v1",
+            DatabricksPiSurface.GEMINI: f"{host}/ai-gateway/gemini/v1beta",
         },
     )
 
@@ -1002,7 +1018,9 @@ def _fetch_pi_model_lists(
         Pi model entry dicts ready to write into ``models.json``.
     """
     try:
-        models = model_catalog.fetch_databricks_model_service_entries(workspace_url, token)
+        models = model_catalog.fetch_databricks_model_service_entries(
+            workspace_url, token, include_gemini_native=True
+        )
     except Exception:  # HTTP/network failure → empty
         _LOGGER.warning(
             "pi-native: could not fetch Databricks model list; "
@@ -1042,12 +1060,22 @@ def _fetch_pi_model_lists(
             claude.append(entry)
         elif unsupported_in_pi(name_lower):
             pass  # exclude (e.g. gemini-2-5 thinking models)
+        elif name_lower.startswith("system.ai.gemini-") and (
+            ModelWireAPI.GEMINI_GENERATE_CONTENT in model.metadata.wire_apis
+        ):
+            # Pi supports per-model API and base URL overrides under one provider.
+            gemini.append(
+                {
+                    **entry,
+                    "api": "google-generative-ai",
+                    "baseUrl": f"{workspace_url.rstrip('/')}/ai-gateway/gemini/v1beta",
+                }
+            )
         elif needs_responses:
             # Responses API: GPT models that need it + kimi/inkling/qwen3/glm keywords.
             gpt_responses.append(entry)
         elif name_lower.startswith("system.ai."):
-            # Other system.ai.* ids (Gemini, Llama) → mlflow gateway;
-            # system.ai.* ids are not valid at /serving-endpoints.
+            # Other system.ai.* ids use MLflow chat, not /serving-endpoints.
             gemini.append(entry)
         else:
             completions.append(entry)
@@ -1279,6 +1307,8 @@ def _databricks_gateway_pi_provider(
         surfaces[DatabricksPiSurface.COMPLETIONS] = workspace_completions_url
     if workspace_mlflow_url:
         surfaces[DatabricksPiSurface.MLFLOW] = workspace_mlflow_url
+    if workspace_url:
+        surfaces[DatabricksPiSurface.GEMINI] = f"{workspace_url}/ai-gateway/gemini/v1beta"
     config = PiProviderConfig(
         provider_id=_PI_PROVIDER_ID,
         base_url=f"{gateway_origin}{_DATABRICKS_GATEWAY_ANTHROPIC_SUFFIX}",
@@ -1400,6 +1430,7 @@ _WORKSPACE_GATEWAY_SURFACE_PATHS: dict[str, DatabricksPiSurface] = {
     "/ai-gateway/anthropic": DatabricksPiSurface.ANTHROPIC,
     "/ai-gateway/codex/v1": DatabricksPiSurface.RESPONSES,
     "/ai-gateway/mlflow/v1": DatabricksPiSurface.MLFLOW,
+    "/ai-gateway/gemini/v1beta": DatabricksPiSurface.GEMINI,
 }
 
 

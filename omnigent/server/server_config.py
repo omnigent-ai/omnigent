@@ -41,7 +41,6 @@ from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import yaml
-from PIL import Image, ImageSequence, UnidentifiedImageError
 
 from omnigent.server.admin_list import resolve_data_dir
 
@@ -667,6 +666,8 @@ class _IcoEntry:
 
 
 def _valid_ico(content: bytes) -> bool:
+    from PIL import Image
+
     if len(content) < 6 or content[:4] != b"\x00\x00\x01\x00":
         return False
     image_count = int.from_bytes(content[4:6], "little")
@@ -731,6 +732,8 @@ def _valid_ico(content: bytes) -> bool:
 
 
 def _raster_media_type(path: Path, content: bytes) -> str | None:
+    from PIL import Image, ImageSequence, UnidentifiedImageError
+
     expected = _RASTER_FORMATS.get(path.suffix.lower())
     if expected is None:
         return None
@@ -887,3 +890,28 @@ def branding_logo_asset(variant: str = "main") -> BrandingAsset | None:
 def branding_config() -> dict[str, Any]:
     """Branding block surfaced by ``GET /v1/info`` for the web UI."""
     return load_branding_snapshot().config()
+
+
+def read_only_code_hosts(config: Mapping[str, Any]) -> tuple[str, ...]:
+    """Host patterns whose pull requests this server serves read-only.
+
+    :param config: Loaded server config with the optional ``read_only_code_hosts`` key, a
+        list of host names where ``*`` matches any run of characters, such as
+        ``["*.code.example.com"]``. Their pull requests can be read, but they offer no write
+        capabilities and the server refuses their writes. A URL or a path isn't a host name
+        and is ignored.
+    """
+    from omnigent.server.read_only_code_hosts import is_host_pattern, parse_patterns
+
+    raw = config.get("read_only_code_hosts")
+    if "read_only_code_hosts" in config and not isinstance(raw, list):
+        logger.warning("server config read_only_code_hosts=%r is not a list, ignoring", raw)
+        return ()
+    for entry in raw or ():
+        if not is_host_pattern(entry):
+            logger.warning(
+                "server config read_only_code_hosts entry %r is not a host name, such as "
+                "code.example.com, ignoring",
+                entry,
+            )
+    return parse_patterns(raw)
