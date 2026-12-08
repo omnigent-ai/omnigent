@@ -107,7 +107,9 @@ describe("session drag preview portal", () => {
       } else {
         vi.useFakeTimers();
         const touch = { identifier: 0, clientX: 10, clientY: 10 };
-        fireEvent.touchStart(label, { touches: [touch], changedTouches: [touch] });
+        expect(fireEvent.touchStart(label, { touches: [touch], changedTouches: [touch] })).toBe(
+          true,
+        );
         await act(() => vi.advanceTimersByTimeAsync(300));
       }
 
@@ -115,6 +117,18 @@ describe("session drag preview portal", () => {
       expect(document.body.querySelector('[class*="max-w-[16rem]"]')).toBeNull();
     },
   );
+
+  it("still starts a touch drag from a session row", async () => {
+    renderSidebar();
+    vi.useFakeTimers();
+    const touch = { identifier: 0, clientX: 10, clientY: 10 };
+    const link = screen.getByRole("link", { name: "conv_a" });
+    fireEvent.touchStart(link, { touches: [touch], changedTouches: [touch] });
+    await act(() => vi.advanceTimersByTimeAsync(300));
+    expect(document.body.querySelector('[class*="max-w-[16rem]"]')).not.toBeNull();
+    fireEvent.touchEnd(link, { touches: [], changedTouches: [touch] });
+    await act(() => vi.advanceTimersByTimeAsync(50));
+  });
 
   it.each([false, true])("enables project dragging only with order data: %s", (available) => {
     orderingState.available = available;

@@ -492,7 +492,7 @@ describe("quick pin/unpin hover button", () => {
     renderSidebar();
 
     await user.hover(screen.getByTestId(testId));
-    expect(await screen.findByRole("tooltip")).toHaveTextContent(label);
+    expect(await screen.findByRole("tooltip", { name: label })).toBeInTheDocument();
   });
 
   it("also offers Pin in the kebab menu (mobile affordance) and toggles the same pin state", () => {
@@ -1031,6 +1031,151 @@ describe("quick-archive owner gate", () => {
     renderSidebar();
 
     expect(screen.getByTestId("quick-archive-conversation")).toBeInTheDocument();
+  });
+});
+
+describe("session row hover flyout", () => {
+  it.each(["regular", "pinned"] as const)(
+    "stays open over actions and across the gap on a %s row",
+    async (surface) => {
+      const pinned = surface === "pinned";
+      if (pinned) {
+        mocks.pinnedStore.set(["conv_1"]);
+        mockConversations([{ ...CONV, labels: { omni_project: "Moonshot" } }]);
+      }
+      const user = userEvent.setup();
+      renderSidebar();
+
+      const link = screen.getByRole("link", { name: /My Session/ });
+      await user.hover(link);
+      const flyoutId = pinned ? "pinned-project-flyout" : "session-tooltip-content";
+      const flyout = await screen.findByTestId(flyoutId, {}, { timeout: 2000 });
+      const trigger = link.closest('[data-slot="hover-card-trigger"]')!;
+      const pin = screen.getByTestId("quick-pin-conversation");
+      const archive = screen.getByTestId("quick-archive-conversation");
+      const more = screen.getByTestId("conversation-actions");
+      expect(trigger).toContainElement(pin);
+      expect(trigger).toContainElement(archive);
+      expect(trigger).toContainElement(more);
+      await user.hover(pin);
+      await screen.findByRole("tooltip", { name: pinned ? "Unpin" : "Pin" }, { timeout: 2000 });
+      expect(screen.getByTestId(flyoutId)).toBe(flyout);
+      await user.hover(archive);
+      await screen.findByRole("tooltip", { name: "Archive" }, { timeout: 2000 });
+      expect(screen.getByTestId(flyoutId)).toBe(flyout);
+      await user.hover(more);
+      expect(screen.getByTestId(flyoutId)).toBe(flyout);
+
+      vi.spyOn(trigger, "getBoundingClientRect").mockReturnValue(
+        DOMRect.fromRect({ x: 0, y: 0, width: 100, height: 40 }),
+      );
+      vi.spyOn(flyout, "getBoundingClientRect").mockReturnValue(
+        DOMRect.fromRect({ x: 108, y: 0, width: 100, height: 40 }),
+      );
+      await user.pointer({ target: document.body, coords: { clientX: 104, clientY: 20 } });
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 75);
+      });
+      expect(screen.getByTestId(flyoutId)).toBe(flyout);
+      await user.pointer({ target: flyout, coords: { clientX: 110, clientY: 20 } });
+      await new Promise<void>((resolve) => {
+        setTimeout(resolve, 200);
+      });
+      expect(screen.getByTestId(flyoutId)).toBe(flyout);
+      await user.pointer({ target: document.body, coords: { clientX: 250, clientY: 100 } });
+      await waitFor(() => expect(screen.queryByTestId(flyoutId)).toBeNull());
+    },
+  );
+
+  it("describes the focused link and closes for Escape or the actions menu", async () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    fireEvent.focus(link);
+    const flyout = await screen.findByTestId("session-tooltip-content");
+    expect(link).toHaveAttribute("aria-describedby", flyout.id);
+    expect(flyout).toHaveAttribute("role", "tooltip");
+    fireEvent.keyDown(document, { key: "Escape" });
+    await waitFor(() => expect(screen.queryByTestId("session-tooltip-content")).toBeNull());
+
+    fireEvent.blur(link);
+    fireEvent.focus(link);
+    await screen.findByTestId("session-tooltip-content");
+    fireEvent.pointerDown(screen.getByTestId("conversation-actions"), { button: 0 });
+    const menu = screen.getByRole("menu");
+    fireEvent.pointerEnter(menu, { pointerType: "mouse" });
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, 1100);
+    });
+    expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+  });
+
+  it("keeps the flyout closed when pointer presses focus the link", () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+
+    fireEvent.pointerEnter(link, { pointerType: "mouse" });
+    fireEvent.pointerDown(link, { pointerType: "mouse", button: 0 });
+    fireEvent.focus(link);
+    expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+    fireEvent.pointerUp(link, { pointerType: "mouse", button: 0 });
+    fireEvent.click(link);
+
+    fireEvent.blur(link);
+    fireEvent.focus(link);
+    expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+    fireEvent.keyDown(document, { key: "Escape" });
+    expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+    fireEvent.blur(link);
+    fireEvent.focus(link);
+    expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+
+    fireEvent.pointerDown(link, { pointerType: "mouse", button: 0 });
+    fireEvent.focus(link);
+    expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+  });
+
+  it("does not reopen after Escape or navigation while an open is pending", () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    vi.useFakeTimers();
+    try {
+      fireEvent.pointerEnter(link, { pointerType: "mouse" });
+      fireEvent.focus(link);
+      expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+      fireEvent.keyDown(document, { key: "Escape" });
+      act(() => vi.advanceTimersByTime(1000));
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+
+      fireEvent.pointerLeave(link, { pointerType: "mouse" });
+      fireEvent.pointerEnter(link, { pointerType: "mouse" });
+      fireEvent.focus(link);
+      fireEvent.click(link);
+      act(() => vi.advanceTimersByTime(1000));
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+
+      fireEvent.pointerLeave(link, { pointerType: "mouse" });
+      fireEvent.pointerEnter(link, { pointerType: "mouse" });
+      fireEvent.pointerDown(link, { pointerType: "mouse", button: 2 });
+      fireEvent.contextMenu(link);
+      act(() => vi.advanceTimersByTime(1000));
+      expect(screen.getByRole("menu")).toBeInTheDocument();
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not cancel touch starts on the row or its action buttons", () => {
+    renderSidebar();
+    for (const target of [
+      screen.getByRole("link", { name: "My Session" }),
+      screen.getByTestId("quick-pin-conversation"),
+    ]) {
+      expect(
+        fireEvent.touchStart(target, { touches: [{ identifier: 1, clientX: 10, clientY: 10 }] }),
+      ).toBe(true);
+      fireEvent.touchEnd(target, { touches: [], changedTouches: [{ identifier: 1 }] });
+    }
   });
 });
 
