@@ -13,6 +13,7 @@ import contextlib
 import dataclasses
 import errno
 import functools
+import itertools
 import json
 import logging
 import math
@@ -3413,7 +3414,7 @@ _CODEX_HOOKS_REVIEW_RETRY_DELAYS_S: tuple[float, ...] = (2.0, 5.0, 10.0, 30.0)
 
 
 async def _codex_hooks_review_retry_sleep(delay: float) -> None:
-    """Sleep between hooks-review notice attempts (patched to a no-op in tests)."""
+    """Sleep between hooks-review notice attempts."""
     await asyncio.sleep(delay)
 
 
@@ -3424,7 +3425,8 @@ async def _post_codex_hooks_review_notice(
 ) -> None:
     """Tell the chat that Codex's terminal is waiting on its startup hooks review.
 
-    Retries a notice the server did not accept for as long as the review stays on screen.
+    Retries a notice the server did not accept, backing off to every 30 seconds, for as
+    long as this appearance of the review stays on screen.
 
     :param session_id: Session whose Codex TUI shows the review, e.g. ``"conv_abc123"``.
     :param server_client: Runner Omnigent server client (``None`` in tests).
@@ -3433,7 +3435,11 @@ async def _post_codex_hooks_review_notice(
     if server_client is None:
         return
     source_id = f"codex-hooks-review:{uuid.uuid4().hex}"
-    for retry_delay_s in (*_CODEX_HOOKS_REVIEW_RETRY_DELAYS_S, None):
+    retry_delays_s = itertools.chain(
+        _CODEX_HOOKS_REVIEW_RETRY_DELAYS_S,
+        itertools.repeat(_CODEX_HOOKS_REVIEW_RETRY_DELAYS_S[-1]),
+    )
+    for retry_delay_s in retry_delays_s:
         if not still_showing():
             return
         if await _post_native_launch_notice(
@@ -3445,8 +3451,7 @@ async def _post_codex_hooks_review_notice(
             source_id=source_id,
         ):
             return
-        if retry_delay_s is not None:
-            await _codex_hooks_review_retry_sleep(retry_delay_s)
+        await _codex_hooks_review_retry_sleep(retry_delay_s)
 
 
 _CODEX_THREAD_RESET_NOTICE = (

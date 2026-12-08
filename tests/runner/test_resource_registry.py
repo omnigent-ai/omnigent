@@ -961,7 +961,7 @@ async def test_auxiliary_codex_exit_persists_redacted_final_screen(
 async def test_codex_hooks_review_screen_delivers_one_chat_notice_per_appearance(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Codex's pane watcher retries each hooks-review notice only while that review is shown."""
+    """Codex's pane watcher retries each hooks-review notice for as long as it is shown."""
     terminal_registry = TerminalRegistry()
     registry = SessionResourceRegistry(terminal_registry=terminal_registry)
     instance = make_test_terminal_instance("codex", "main", tmp_path)
@@ -980,7 +980,8 @@ async def test_codex_hooks_review_screen_delivers_one_chat_notice_per_appearance
 
     composer = "› Ask Codex to do anything"
     review = "  Hooks need review\n\n› 1. Review hooks\n  2. Trust all and continue\n"
-    statuses = iter([503, 200, 200, 503])
+    # The first appearance outlasts the backoff schedule before the server accepts it.
+    statuses = iter([503, 503, 503, 503, 503, 503, 200, 200, 503])
     posted: list[tuple[str, dict[str, object]]] = []
     source_ids: list[str] = []
 
@@ -994,7 +995,7 @@ async def test_codex_hooks_review_screen_delivers_one_chat_notice_per_appearance
 
     async def _record_retry_sleep(delay: float) -> None:
         retry_delays.append(delay)
-        if len(retry_delays) == 2:
+        if len(retry_delays) == 7:
             _show(composer)
 
     monkeypatch.setattr(
@@ -1040,11 +1041,11 @@ async def test_codex_hooks_review_screen_delivers_one_chat_notice_per_appearance
             },
         },
     }
-    assert posted == [("/v1/sessions/conv_codex/events", notice)] * 4
-    assert source_ids[0] == source_ids[1]
+    assert posted == [("/v1/sessions/conv_codex/events", notice)] * 9
+    assert len(set(source_ids[:7])) == 1
     assert len(set(source_ids)) == 3
     assert all(source_id.startswith("codex-hooks-review:") for source_id in source_ids)
-    assert retry_delays == [2.0, 2.0]
+    assert retry_delays == [2.0, 5.0, 10.0, 30.0, 30.0, 30.0, 2.0]
 
 
 async def _observe_native_agent_terminal_and_capture(
