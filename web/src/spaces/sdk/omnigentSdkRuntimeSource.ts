@@ -1665,6 +1665,9 @@ export const OMNIGENT_SDK_RUNTIME_SOURCE = `(function (config) {
             options,
           );
         },
+        openUrl: function (url, options) {
+          return call('navigation.v1.openUrl', { url: url }, options);
+        },
       }),
       agent: Object.freeze({
         request: function (action, params, options) {

@@ -455,6 +455,12 @@ describe("omnigent SDK runtime", () => {
         .catch(() => undefined);
       expect(accepted()).toMatchObject({ ok: true });
       expect(lastFrameMessage(hostPort)).not.toHaveProperty("params.display");
+      void client.navigation.openUrl("https://example.com/docs").catch(() => undefined);
+      expect(accepted()).toMatchObject({ ok: true });
+      expect(lastFrameMessage(hostPort)).toMatchObject({
+        method: "navigation.v1.openUrl",
+        params: { url: "https://example.com/docs" },
+      });
     });
 
     it("sends navigation calls without any granted capability and resolves with the host result", async () => {
