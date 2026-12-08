@@ -503,13 +503,15 @@ def _shared_accounts(root: str) -> _AccountsAnswer:
         if not _accounts_refresh_lock.acquire(timeout=max(0.0, wait)):
             if deadline is not None:
                 _gh_timed_out.set(True)
-            last_good = _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS)
-            return last_good._replace(unanswered=True) if last_good else _NO_ACCOUNTS
+            return _last_good_unanswered() or _NO_ACCOUNTS
     try:
         with _accounts_lock:
             if _accounts_refreshes != seen:
                 # A refresh finished while this read waited: its outcome, failed or not.
                 return _accounts_refreshed
+        # One may also have finished between the first look and taking the lock.
+        if (fresh := _cached_accounts(_ACCOUNTS_FRESH_SECONDS)) is not None:
+            return fresh
         answer = _read_accounts(root)
         with _accounts_lock:
             _accounts_refreshes += 1
@@ -521,13 +523,25 @@ def _shared_accounts(root: str) -> _AccountsAnswer:
 
 # What gh, GitHub or a rate-limiting wrapper print when a check couldn't reach an answer.
 _NO_ANSWER_TEXT = ("rate limit", "timeout", "timed out")
+# What gh prints when a host has no login: an answer, whatever the host is called.
+_SIGNED_OUT_TEXT = "not logged in"
 
 
-def _gh_gave_no_answer(rc: int | None, out: str, err: str) -> bool:
+def _gh_gave_no_answer(rc: int | None, out: str, err: str, *, host: str | None = None) -> bool:
     """Whether a ``gh`` check said nothing about the sign-in: it never finished, timed out, or
-    was rate limited. Any other failure, such as "not logged in", is an answer."""
+    was rate limited. Any other failure, such as "not logged in", is an answer.
+
+    :param host: The host the check named, left out of the search so its name can't read
+        as a timeout or a rate limit.
+    """
+    if rc is None:
+        return True
     text = f"{out}\n{err}".lower()
-    return rc is None or any(marker in text for marker in _NO_ANSWER_TEXT)
+    if host:
+        text = text.replace(host.lower(), "")
+    if _SIGNED_OUT_TEXT in text:
+        return False
+    return any(marker in text for marker in _NO_ANSWER_TEXT)
 
 
 def _listed_accounts(root: str) -> tuple[list[dict[str, Any]] | None, bool]:
@@ -577,11 +591,29 @@ def _read_accounts(root: str) -> _AccountsAnswer:
             )
         return _AccountsAnswer(authenticated, accounts, listed_at=listed_at)
     # Only a check that said nothing keeps the last listing; any other failure is an answer.
-    if no_answer and (last_good := _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS)) is not None:
-        return last_good._replace(unanswered=True)
-    # Older gh (no --json hosts): fall back to the plain status exit code.
-    rc, _, _ = _gh(["auth", "status"], cwd=root)
-    return _AccountsAnswer(rc == 0, [], unanswered=no_answer)
+    if no_answer and (last_good := _last_good_unanswered()) is not None:
+        return last_good
+    # Older gh (no --json hosts): fall back to the plain status exit code, read the same way.
+    rc, out, err = _gh(["auth", "status"], cwd=root)
+    if _gh_gave_no_answer(rc, out, err):
+        return _last_good_unanswered() or _NO_ACCOUNTS
+    authenticated = rc == 0
+    if no_answer:
+        # The listing said nothing, so this names no accounts; a sign-out still holds at once.
+        if not authenticated:
+            with _accounts_lock:
+                _accounts_listed = None
+        return _AccountsAnswer(authenticated, [], unanswered=True)
+    listed_at = time.time()
+    with _accounts_lock:
+        _accounts_listed = (_accounts_clock(), authenticated, [], listed_at)
+    return _AccountsAnswer(authenticated, [], listed_at=listed_at)
+
+
+def _last_good_unanswered() -> _AccountsAnswer | None:
+    """The last good listing, marked as standing in for a check that gave no answer."""
+    last_good = _cached_accounts(_ACCOUNTS_LAST_GOOD_SECONDS)
+    return last_good._replace(unanswered=True) if last_good else None
 
 
 def _known_github_host(host: str) -> bool:
