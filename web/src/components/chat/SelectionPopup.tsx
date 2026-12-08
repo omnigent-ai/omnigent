@@ -136,7 +136,7 @@ export function SelectionPopupActions({
         onClick={onReply}
       >
         <CornerUpLeftIcon className="size-3.5" />
-        Reply ↵
+        Reply
       </Button>
       {onAskInSideChat ? (
         <Button

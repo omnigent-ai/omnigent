@@ -89,6 +89,7 @@ export type FeatureKey =
   | "floating_panes"
   | "spaces"
   | "pull_requests_v2"
+  | "pull_request_open_in_omnigent"
   | "shared_session_updates_socket"
   | "factory"
   | "terminal_theme_colors"

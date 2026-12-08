@@ -1306,7 +1306,11 @@ export const SpaceNewSessionPanel = memo(function SpaceNewSessionPanel({
       <div
         role="toolbar"
         aria-label={`${label} tabs`}
-        className="flex shrink-0 items-center gap-1 border-b border-border px-2 py-3"
+        className={cn(
+          "flex shrink-0 items-center gap-1 border-b border-border px-2 py-3",
+          // Full screen reaches the window's top-left corner while the sidebar is collapsed.
+          panelMaximized && sidebarOpen === false && "traffic-light-clearance",
+        )}
       >
         {panelMaximized ? (
           <SpaceFullScreenSlot
