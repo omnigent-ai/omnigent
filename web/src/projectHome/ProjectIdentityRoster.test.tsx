@@ -190,6 +190,33 @@ describe("ProjectIdentityRoster with only the Lead", () => {
     expect(await screen.findByText("/projects/p1/orchestrator?tickets=a")).toBeInTheDocument();
   });
 
+  it("opens the import picker when a new project asked to copy a team", async () => {
+    roster.only = [lead];
+    render(
+      <QueryClientProvider client={new QueryClient()}>
+        <MemoryRouter initialEntries={["/projects/p1?panel=team&importTeam=1"]}>
+          <TooltipProvider>
+            <ProjectPanelLayout title="Agent team" onClose={() => {}}>
+              <ProjectIdentityRoster
+                projectId="p1"
+                projectName="P"
+                leadPath="/projects/p1/orchestrator"
+                inline
+              />
+            </ProjectPanelLayout>
+          </TooltipProvider>
+          <LocationProbe />
+        </MemoryRouter>
+      </QueryClientProvider>,
+    );
+    expect(await screen.findByTestId("import-team-dialog")).toBeInTheDocument();
+    fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+    // Closing it drops the request from the URL, so a reload doesn't reopen it.
+    await waitFor(() =>
+      expect(screen.getByTestId("location").textContent).toBe("/projects/p1?panel=team"),
+    );
+  });
+
   it("leaves the setup to the owner", async () => {
     roster.only = [lead];
     project.record = { ...project.record, shared: true };

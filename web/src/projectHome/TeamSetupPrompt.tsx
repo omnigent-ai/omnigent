@@ -5,6 +5,8 @@ import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { leadHiringRequest, useAskLead } from "./askLead";
 import { ImportTeamDialog } from "./ImportTeamDialog";
+import { IMPORT_TEAM_PARAM } from "./projectHomeNavigation";
+import { useSearchParams } from "@/lib/routing";
 
 /** Runs the Lead's setup skill; its chat opens beside the board. Align with *className*. */
 export function SetUpTeamButton({
@@ -33,7 +35,17 @@ export function SetUpTeamButton({
 /** The Team panel's prompt while only the Lead is on the team; shown to the owner. */
 export function TeamSetupCard({ projectId }: { projectId: string }) {
   const setup = useAskLead(projectId);
-  const [importing, setImporting] = useState(false);
+  const [search, setSearch] = useSearchParams();
+  // New project's "Copy from a project" lands here with the picker requested.
+  const [importing, setImporting] = useState(() => search.has(IMPORT_TEAM_PARAM));
+  const closeImport = () => {
+    setImporting(false);
+    if (search.has(IMPORT_TEAM_PARAM)) {
+      const next = new URLSearchParams(search);
+      next.delete(IMPORT_TEAM_PARAM);
+      setSearch(next, { replace: true });
+    }
+  };
   if (!setup.available || !setup.owner) return null;
   return (
     <div
@@ -51,7 +63,7 @@ export function TeamSetupCard({ projectId }: { projectId: string }) {
           Copy from a project
         </Button>
       </div>
-      {importing && <ImportTeamDialog projectId={projectId} onClose={() => setImporting(false)} />}
+      {importing && <ImportTeamDialog projectId={projectId} onClose={closeImport} />}
     </div>
   );
 }

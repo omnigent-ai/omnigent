@@ -27,6 +27,21 @@ export function leadStarters(
 }
 
 /**
+ * Runs the setup skill in the Lead session *sessionId*, as its harness invokes skills: a
+ * native terminal reads `/project-setup` itself; an in-process harness needs the event.
+ */
+export async function runProjectSetup(sessionId: string): Promise<void> {
+  const session = await getSessionSlim(sessionId);
+  const sent = isNativeTerminalSession(session)
+    ? await sendUserMessage(sessionId, projectSetupCommand(session.harness))
+    : await postEvent(sessionId, {
+        type: "slash_command",
+        data: { kind: "skill", name: PROJECT_SETUP_SKILL, arguments: "" },
+      });
+  if (sent.denied) throw new Error("You can't message this project's Lead.");
+}
+
+/**
  * Sends the project's Lead a message, then opens the Lead's chat beside the board.
  * `available` is false while the project loads or when the owner removed the Lead.
  */
@@ -50,22 +65,8 @@ export function useAskLead(projectId: string | null) {
     mutationFn: async (text: string) => send(text, requireLead()),
     onSuccess: openLead,
   });
-  // Runs the setup skill directly, in the invocation the Lead's harness understands: a
-  // native terminal reads `/project-setup` itself; an in-process harness needs the event.
   const setUp = useMutation({
-    mutationFn: async () => {
-      const sessionId = requireLead();
-      const session = await getSessionSlim(sessionId);
-      if (isNativeTerminalSession(session)) {
-        await send(projectSetupCommand(session.harness), sessionId);
-        return;
-      }
-      const sent = await postEvent(sessionId, {
-        type: "slash_command",
-        data: { kind: "skill", name: PROJECT_SETUP_SKILL, arguments: "" },
-      });
-      if (sent.denied) throw new Error("You can't message this project's Lead.");
-    },
+    mutationFn: async () => runProjectSetup(requireLead()),
     onSuccess: openLead,
   });
   return {

@@ -29,7 +29,9 @@ const mocks = vi.hoisted(() => ({
   serverInfo: "loading" as unknown,
   agents: [] as AvailableAgentsModule.AvailableAgent[],
   hostModelOptions: vi.fn(),
+  runProjectSetup: vi.fn(async () => undefined),
 }));
+vi.mock("@/projectHome/askLead", () => ({ runProjectSetup: mocks.runProjectSetup }));
 
 vi.mock("@/lib/CapabilitiesContext", async (importOriginal) => ({
   ...(await importOriginal<typeof CapabilitiesModule>()),
@@ -193,6 +195,52 @@ beforeEach(() => {
 });
 
 describe("NewProjectButton", () => {
+  async function createWithTeam(choice: string | null, board = true) {
+    mocks.runProjectSetup.mockClear();
+    mocks.serverInfo = { project_tickets: true, features: { project_kanban: board } };
+    mocks.createProject.mockImplementation(() => {});
+    renderButton();
+    fireEvent.change(screen.getByPlaceholderText("Project name…"), {
+      target: { value: "Garden & Tools" },
+    });
+    if (choice) fireEvent.click(screen.getByRole("radio", { name: new RegExp(choice) }));
+    fireEvent.click(screen.getByTestId("new-project-confirm"));
+    await waitFor(() => expect(mocks.createProject).toHaveBeenCalledTimes(1));
+    act(() =>
+      mocks.createProject.mock.calls[0][1].onSuccess({
+        id: "garden-id",
+        name: "Garden & Tools",
+        main_session_id: "lead-session",
+      }),
+    );
+  }
+
+  it("asks the Lead to set up the team by default, then opens its chat", async () => {
+    await createWithTeam(null);
+    expect(mocks.runProjectSetup).toHaveBeenCalledExactlyOnceWith("lead-session");
+    expect(screen.getByTestId("location").textContent).toBe("/projects/garden-id/orchestrator");
+  });
+
+  it("opens the Team panel's import picker for Copy from a project", async () => {
+    await createWithTeam("Copy from a project");
+    expect(mocks.runProjectSetup).not.toHaveBeenCalled();
+    expect(screen.getByTestId("location").textContent).toBe(
+      "/projects/garden-id?panel=team&importTeam=1",
+    );
+  });
+
+  it("starts empty without asking the Lead anything", async () => {
+    await createWithTeam("Start empty");
+    expect(mocks.runProjectSetup).not.toHaveBeenCalled();
+    expect(screen.getByTestId("location").textContent).toBe("/projects/garden-id/orchestrator");
+  });
+
+  it("offers the Team choice only where projects have a board", async () => {
+    mocks.serverInfo = { project_tickets: true, features: { project_kanban: false } };
+    renderButton();
+    expect(screen.queryByTestId("new-project-team")).toBeNull();
+  });
+
   it.each([
     [true, true, "/projects/garden-id/orchestrator"],
     [false, true, "/c/current"],

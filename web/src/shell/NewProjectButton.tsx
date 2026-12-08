@@ -52,7 +52,11 @@ import {
   PROJECT_DESCRIPTION_PLACEHOLDER,
 } from "@/projectHome/ProjectDescriptionDialog";
 import { useNavigate } from "@/lib/routing";
-import { projectOrchestratorPath } from "@/projectHome/projectHomeNavigation";
+import { runProjectSetup } from "@/projectHome/askLead";
+import {
+  projectImportTeamPath,
+  projectOrchestratorPath,
+} from "@/projectHome/projectHomeNavigation";
 import { ApiError } from "@/lib/sessionsApi";
 import { reuseCreationAttempt, type CreationAttempt } from "@/lib/creationAttempt";
 import { shouldGuardDialogDismiss } from "@/lib/dialogDismissGuard";
@@ -250,6 +254,12 @@ export function NewProjectButton({
   // composing, so track composition like the chat composer does.
   const isComposingRef = useRef(false);
   const serverInfo = useServerInfo();
+  // Teams, and so the Team choice, live on the project board.
+  const boardEnabled =
+    serverInfo !== "loading" &&
+    serverInfo.project_tickets === true &&
+    isFeatureEnabled(serverInfo, "project_kanban");
+  const [teamStart, setTeamStart] = useState<"lead" | "import" | "empty">("lead");
   const repositoryCreation =
     serverInfo !== "loading" && isFeatureEnabled(serverInfo, "project_repository_creation");
   const descriptionEnabled = serverInfo !== "loading" && serverInfo.project_description === true;
@@ -480,11 +490,16 @@ export function NewProjectButton({
           setRepositorySubmitting(false);
           setSubmitError(null);
           onCreated(project.name);
-          if (
-            serverInfo !== "loading" &&
-            serverInfo.project_tickets === true &&
-            isFeatureEnabled(serverInfo, "project_kanban")
-          ) {
+          const start = teamStart;
+          setTeamStart("lead");
+          if (boardEnabled) {
+            if (start === "import") {
+              navigate(projectImportTeamPath(project.id));
+              return;
+            }
+            // The Lead chat opens on the interview; if this fails its welcome card still offers it.
+            if (start === "lead" && project.main_session_id)
+              void runProjectSetup(project.main_session_id).catch(() => undefined);
             navigate(projectOrchestratorPath(project.id));
           }
         },
@@ -980,6 +995,39 @@ export function NewProjectButton({
                 </CollapsibleContent>
               </Collapsible>
             </section>
+          )}
+          {boardEnabled && (
+            <fieldset className="flex flex-col gap-1.5" data-testid="new-project-team">
+              <legend className="mb-1 text-ui font-medium">Team</legend>
+              {(
+                [
+                  [
+                    "lead",
+                    "Ask the Lead to set it up",
+                    "It asks a few questions, then shows you a team to approve.",
+                  ],
+                  ["import", "Copy from a project", "Pick roles from one of your projects."],
+                  ["empty", "Start empty", "Add teammates later."],
+                ] as const
+              ).map(([value, label, hint]) => (
+                <label key={value} className="flex items-start gap-2 text-ui">
+                  <input
+                    type="radio"
+                    name="new-project-team"
+                    className="mt-1"
+                    checked={teamStart === value}
+                    onChange={() => setTeamStart(value)}
+                  />
+                  <span>
+                    {label}
+                    {value === "lead" && (
+                      <span className="text-muted-foreground"> (Recommended)</span>
+                    )}
+                    <span className="block text-sm text-muted-foreground">{hint}</span>
+                  </span>
+                </label>
+              ))}
+            </fieldset>
           )}
           {(submitError || createProject.isError) && (
             <p className="text-ui text-destructive" role="alert">

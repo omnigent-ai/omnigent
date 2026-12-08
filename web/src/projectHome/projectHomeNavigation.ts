@@ -86,6 +86,14 @@ export const PROJECT_PANEL_PERSONA_PARAM = "persona";
 /** The project page's query parameter naming the open project tool (Files, Automations, Agent team). */
 export const PROJECT_TOOL_PARAM = "panel";
 
+/** Opens the Team panel's import picker, e.g. right after "Copy from a project" in New project. */
+export const IMPORT_TEAM_PARAM = "importTeam";
+
+/** A new project's board with its Team panel open on the import picker. */
+export function projectImportTeamPath(projectId: string): string {
+  return `${projectHomePath(projectId)}?${PROJECT_TOOL_PARAM}=team&${IMPORT_TEAM_PARAM}=1`;
+}
+
 /** *search* without an open project tool: a chat opened from the tools panel takes its place. */
 export function withoutProjectTool(search: URLSearchParams): URLSearchParams {
   const next = new URLSearchParams(search);
