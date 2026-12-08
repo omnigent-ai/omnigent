@@ -782,16 +782,6 @@ export const SPACE_TASK_HELPERS = `
       const first = document.getElementById("answer-" + t.id) || document.getElementById("show-answers");
       if (first && !first.disabled) first.focus({ preventScroll: true });
     }
-    // Each task waiting on an observed session request, with the record version it waited at. Once
-    // Omnigent confirms that session is no longer waiting at that version, the row says Answered.
-    const answeredSeen = new Map();
-    function noteWaiting(list) {
-      for (const t of list) {
-        if (pending.status === "watching" && typeof t.value.session_id === "string" && t.value.session_id && pending.waits(t.value.session_id)) {
-          answeredSeen.set(t.id, { sessionId: t.value.session_id, version: t.version });
-        }
-      }
-    }
     function tasksCard(c) {
       const list = getTasks(c);
       const pri = { needs_approval: 0, needs_input: 0, blocked: 1, running: 2, failed: 3, todo: 4, done: 5, skipped: 6 };
@@ -799,13 +789,9 @@ export const SPACE_TASK_HELPERS = `
       list.sort((a, b) => p(a) - p(b) || (a.value.order || 0) - (b.value.order || 0) || (b.updatedAt || "").localeCompare(a.updatedAt || ""));
       const activeList = list.filter((t) => !["done", "skipped"].includes(t.value.status));
       const finished = list.filter((t) => ["done", "skipped"].includes(t.value.status));
-      // A task that was waiting on its session's request and no longer is keeps its record's status
-      // until the agent rewrites the record; the row says the agent is continuing instead.
-      const settled = (t) => {
-        const seen = pending.status === "watching" && answeredSeen.get(t.id);
-        return !!seen && !waiting(t) && seen.sessionId === t.value.session_id && seen.version === t.version;
-      };
-      noteWaiting(list);
+      // A task whose observed session request ended keeps its old record status until the agent
+      // rewrites the record; the row says the agent is continuing instead.
+      const settled = (t) => !!(pending.settled && pending.settled(t));
       const counts = {};
       for (const t of list) {
         const key = settled(t) ? "answered" : t.value.status;
@@ -846,53 +832,37 @@ export const SPACE_TASK_HELPERS = `
     const supported = !!(sessions && sessions.canList && sessions.onPendingInputChange && sessions.showPendingInput);
     let status = supported ? "off" : "unsupported";
     let waitingIds = new Set();
-    // Authoritative waiting/idle state from sessions.list (covers sessions beyond the sidebar's
-    // initial 30-row window): absence from the partial sidebar report alone never marks a session idle.
-    let confirmedIdle = new Set();
-    let confirmedWaiting = new Set();
-    let listing = false;
-    let listAgain = false;
+    // Task versions observed while their session was in waitingIds. Once that session leaves
+    // waitingIds, that (task, session, version) stays settled as Answered until the agent rewrites
+    // the task (changing version) or the session asks again.
+    const seenAt = new Map();
     // Whether Omnigent has reported the viewer's waiting sessions since watching began.
     let reported = false;
     let stop = null;
-    function refreshSessionList() {
-      if (!sessions || typeof sessions.list !== "function") return;
-      if (listing) {
-        listAgain = true;
-        return;
-      }
-      listing = true;
-      listAgain = false;
-      sessions.list({ limit: 100 }).then((page) => {
-        listing = false;
-        if (status !== "watching") return;
-        const nextIdle = new Set();
-        const nextWaiting = new Set();
-        for (const item of (page && page.items) || []) {
-          if (!item || typeof item.id !== "string") continue;
-          if (item.needsInput === true) nextWaiting.add(item.id);
-          else if (item.needsInput === false) nextIdle.add(item.id);
-        }
-        confirmedIdle = nextIdle;
-        confirmedWaiting = nextWaiting;
-        scheduleRender();
-        if (listAgain) refreshSessionList();
-      }, () => {
-        listing = false;
-      });
+    function isSettled(task) {
+      const sessionId = task.value.session_id;
+      if (status !== "watching" || !reported || typeof sessionId !== "string" || !sessionId) return false;
+      if (waitingIds.has(sessionId)) return false;
+      const recorded = seenAt.get(task.id);
+      return !!recorded && recorded.sessionId === sessionId && recorded.version === task.version;
     }
     return {
       get status() { return status; },
       waits: (sessionId) => waitingIds.has(sessionId),
-      // Whether a task waits on the viewer. Live sidebar reports answerable sessions in waitingIds;
-      // sessions.list confirms whether a session omitted from that report is actually idle or still
-      // waiting outside the sidebar window. Unknown sessions keep their task record as a fallback.
+      settled: isSettled,
+      // Whether a task waits on the viewer: observed live waiting always counts (even if the task
+      // record hasn't updated), and an observed waiting session leaving waitingIds settles that
+      // task version as answered. Sessions never observed waiting keep their task record fallback
+      // so sessions outside the sidebar window never disappear.
       taskWaits(task, recordWaits) {
         const sessionId = task.value.session_id;
-        if (status !== "watching" || !reported || typeof sessionId !== "string" || !sessionId) return recordWaits;
         if (["done", "skipped"].includes(task.value.status)) return false;
-        if (waitingIds.has(sessionId) || confirmedWaiting.has(sessionId)) return true;
-        if (confirmedIdle.has(sessionId)) return false;
+        if (status !== "watching" || !reported || typeof sessionId !== "string" || !sessionId) return recordWaits;
+        if (waitingIds.has(sessionId)) {
+          seenAt.set(task.id, { sessionId, version: task.version });
+          return true;
+        }
+        if (isSettled(task)) return false;
         return recordWaits;
       },
       start() {
@@ -901,23 +871,15 @@ export const SPACE_TASK_HELPERS = `
         reported = false;
         scheduleRender();
         stop = sessions.onPendingInputChange((items) => {
-          const prev = waitingIds;
           waitingIds = new Set((items || []).map((item) => item && item.sessionId).filter((id) => typeof id === "string"));
-          const hadDrop = [...prev].some((id) => !waitingIds.has(id));
-          const first = !reported;
           reported = true;
-          if (first || hadDrop) refreshSessionList();
           scheduleRender();
         }, () => {
           if (stop) stop();
           stop = null;
           status = "denied";
           reported = false;
-          listing = false;
-          listAgain = false;
           waitingIds = new Set();
-          confirmedIdle = new Set();
-          confirmedWaiting = new Set();
           scheduleRender();
         });
       },
