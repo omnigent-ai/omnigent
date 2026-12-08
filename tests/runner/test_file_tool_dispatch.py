@@ -1199,3 +1199,40 @@ async def test_send_message_failure_surfaces_child_delete_http_error(
     assert len(copies) == 1
     assert len(events) == 1
     assert deletes == [_CHILD_ID, _CHILD_ID]
+
+
+async def test_claude_sdk_sys_os_read_pages_one_huge_line_by_byte_offset(tmp_path: Path) -> None:
+    """A claude-sdk agent reads a newline-free file in capped calls with no gaps."""
+    from omnigent.inner.os_env import _DEFAULT_READ_MAX_TEXT_BYTES
+
+    text = "".join(f'{{"id":{number},"name":"é😀"}},' for number in range(12_000))
+    (tmp_path / "export.json").write_text(text, encoding="utf-8")
+    spec = AgentSpec(
+        spec_version=1,
+        skills_filter="none",
+        executor=ExecutorSpec(config={"harness": "claude-sdk"}),
+        os_env=OSEnvSpec(
+            type="caller_process", cwd=str(tmp_path), sandbox=OSEnvSandboxSpec(type="none")
+        ),
+    )
+
+    arguments: dict[str, object] = {"path": "export.json"}
+    pieces: list[str] = []
+    for _ in range(20):
+        result = json.loads(
+            await execute_tool(
+                tool_name="sys_os_read",
+                arguments=json.dumps(arguments),
+                agent_spec=spec,
+                conversation_id=_CONVERSATION_ID,
+            )
+        )
+        assert len(result["content"].encode()) <= _DEFAULT_READ_MAX_TEXT_BYTES
+        pieces.append(result["content"])
+        if not result["truncated"]:
+            break
+        assert f"byte_offset={result['next_byte_offset']}" in result["note"]
+        arguments = {"path": "export.json", "byte_offset": result["next_byte_offset"]}
+
+    assert len(pieces) > 1
+    assert "".join(pieces) == text

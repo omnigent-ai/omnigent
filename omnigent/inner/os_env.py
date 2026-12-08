@@ -206,6 +206,11 @@ _MAX_TOOL_OUTPUT_CHARS = DEFAULT_OUTPUT_CHARS
 # error. 2 000 lines matches the convention used by most coding tools.
 _DEFAULT_READ_LIMIT = 2_000
 
+# Default cap on the UTF-8 bytes of text one sys_os_read call returns. Line
+# paging alone lets a minified or newline-free file return megabytes; 50 KB of
+# typical dense text, JSON-escaped, fits Claude Code's 25k-token MCP result limit.
+_DEFAULT_READ_MAX_TEXT_BYTES = 50_000
+
 
 def build_helper_env(
     parent_env: Mapping[str, str],
@@ -359,6 +364,8 @@ class OSEnvironment(ABC):
         max_bytes: int | None = None,
         *,
         regular_only: bool = False,
+        byte_offset: int | None = None,
+        max_text_bytes: int | None = None,
     ) -> OpResult:
         raise NotImplementedError
 
@@ -1378,6 +1385,8 @@ class CallerProcessOSEnvironment(OSEnvironment):
         max_bytes: int | None = None,
         *,
         regular_only: bool = False,
+        byte_offset: int | None = None,
+        max_text_bytes: int | None = None,
     ) -> OpResult:
         if offset < 1:
             return {"error": "offset must be >= 1"}
@@ -1392,6 +1401,8 @@ class CallerProcessOSEnvironment(OSEnvironment):
                 "limit": limit,
                 "max_bytes": max_bytes,
                 "regular_only": regular_only,
+                "byte_offset": byte_offset,
+                "max_text_bytes": max_text_bytes,
             },
         )
         return cast(OpResult, result)
@@ -1734,6 +1745,8 @@ def _handle_helper_request(
             offset,
             request.get("limit"),
             max_bytes=max_bytes,
+            byte_offset=request.get("byte_offset"),
+            max_text_bytes=request.get("max_text_bytes"),
         )
 
     if op == "write":
@@ -2194,16 +2207,21 @@ def _read_impl(
     offset: int,
     limit: JsonValue,
     max_bytes: int | None = None,
+    byte_offset: JsonValue = None,
+    max_text_bytes: JsonValue = None,
 ) -> OpResult:
     """
     Read a file as UTF-8 text, or as base64-encoded bytes when it is binary.
 
     The file's first chunk is sniffed for UTF-8 validity (see
     :func:`_is_binary_file`). Files that look like text are read and returned
-    with the usual line-oriented ``offset``/``limit`` windowing. ``max_bytes``
-    bounds both text and binary reads before decoding or returning content
-    through the helper's IPC channel. Text reads use one extra byte to detect
-    truncation, dropping an incomplete trailing UTF-8 character.
+    with the usual line-oriented ``offset``/``limit`` windowing.
+
+    ``max_bytes`` bounds the raw prefix read from disk, for callers that
+    preview or download files: text is decoded from at most that many bytes
+    (dropping an incomplete trailing UTF-8 character), and binary content is
+    inlined as base64. It is not combined with ``byte_offset`` or
+    ``max_text_bytes``, which serve the agent read path.
 
     For binary files the behaviour depends on ``max_bytes``:
 
@@ -2221,11 +2239,15 @@ def _read_impl(
         limit (return all lines from *offset* to end of file).  Callers
         that want the default agent-tool cap should pass
         :data:`_DEFAULT_READ_LIMIT` explicitly.  Ignored for binary files.
-    :param max_bytes: Byte cap applied before text line-windowing. ``None``
-        leaves text uncapped and returns a descriptor only for binary files.
+    :param max_bytes: Raw prefix bound for preview callers. ``None`` reads
+        the whole text file and returns a descriptor only for binary files.
+    :param byte_offset: 0-based byte position in the file to resume a text
+        read from, as reported by ``next_byte_offset``. Replaces *offset*.
+    :param max_text_bytes: Cap on the text bytes one read returns, applied
+        after line windowing (see :func:`_read_text_window`).
     :returns: For text, an :class:`OpResult` with ``encoding="utf-8"``,
         ``content``, ``offset``, ``limit``, ``returned_lines``, and
-        ``total_lines`` (unknown when byte-truncated), and ``truncated``.
+        ``total_lines`` (unknown when prefix-truncated), and ``truncated``.
         For binary, ``encoding="base64"``, ``total_bytes``,
         ``truncated`` and either ``content`` (the base64 string, byte-capped
         callers) or a ``note`` (descriptor-only callers).
@@ -2237,6 +2259,20 @@ def _read_impl(
             return {"error": "limit must be >= 1"}
     if max_bytes is not None and max_bytes < 1:
         return {"error": "max_bytes must be >= 1"}
+    if byte_offset is not None:
+        if isinstance(byte_offset, bool) or not isinstance(byte_offset, int) or byte_offset < 0:
+            return {"error": "byte_offset must be an integer >= 0"}
+        if offset != 1:
+            return {"error": "Pass either offset or byte_offset, not both"}
+    if max_text_bytes is not None:
+        if (
+            isinstance(max_text_bytes, bool)
+            or not isinstance(max_text_bytes, int)
+            or max_text_bytes < 1
+        ):
+            return {"error": "max_text_bytes must be >= 1"}
+    if max_bytes is not None and (byte_offset is not None or max_text_bytes is not None):
+        return {"error": "max_bytes cannot be combined with byte_offset or max_text_bytes"}
 
     if _is_binary_file(path):
         return _read_binary_impl(path, max_bytes)
@@ -2244,7 +2280,8 @@ def _read_impl(
     truncated = False
     try:
         if max_bytes is None:
-            text = path.read_text(encoding="utf-8", errors="strict")
+            raw = path.read_bytes()
+            text = raw.decode("utf-8", errors="strict")
         else:
             with path.open("rb") as fh:
                 raw = fh.read(max_bytes + 1)
@@ -2257,6 +2294,9 @@ def _read_impl(
         # file that is text up front and binary later). Fall back to the binary
         # path so we never return garbled text.
         return _read_binary_impl(path, max_bytes)
+
+    if max_bytes is None:
+        return _read_text_window(path, raw, text, offset, limit, byte_offset, max_text_bytes)
 
     lines = text.splitlines(keepends=True)
     start = offset - 1
@@ -2273,6 +2313,143 @@ def _read_impl(
         "total_lines": None if truncated else len(lines),
         "truncated": truncated,
     }
+
+
+def _is_utf8_continuation(byte: int) -> bool:
+    """:returns: Whether *byte* continues a multi-byte UTF-8 character."""
+    return byte & 0xC0 == 0x80
+
+
+def _cut_text_at_byte_cap(text: str, cap: int) -> str:
+    """Return the longest prefix of *text* within *cap* UTF-8 bytes.
+
+    The cut lands on a character boundary and never between ``\r`` and
+    ``\n``. At least one character is returned so paging always advances.
+
+    :param text: Text longer than *cap* bytes when encoded.
+    :param cap: Byte budget, ``>= 1``.
+    :returns: The prefix to return.
+    """
+    encoded = text.encode("utf-8")
+    cut = cap
+    while cut > 0 and _is_utf8_continuation(encoded[cut]):
+        cut -= 1
+    if cut == 0:
+        # The first character alone exceeds the cap; return it whole.
+        cut = 1
+        while cut < len(encoded) and _is_utf8_continuation(encoded[cut]):
+            cut += 1
+    if encoded[cut - 1 : cut + 1] == b"\r\n":
+        cut = cut - 1 if cut > 1 else cut + 1
+    return encoded[:cut].decode("utf-8")
+
+
+def _read_text_window(
+    path: Path,
+    raw: bytes,
+    text: str,
+    offset: int,
+    limit: int | None,
+    byte_offset: int | None,
+    max_text_bytes: int | None,
+) -> OpResult:
+    """Window a whole decoded text file by lines, then cap the result's bytes.
+
+    Lines are taken from line *offset*, or from the line holding *byte_offset*
+    (starting mid-line when it does), up to *limit* lines. When
+    *max_text_bytes* would be exceeded, the read stops after the last whole
+    line that fits; a single line larger than the cap is cut at a UTF-8
+    character boundary instead. A capped result carries ``next_byte_offset``
+    (and ``next_offset`` when it ended on a line boundary) to continue from.
+    Byte positions, ``byte_offset`` and ``returned_bytes`` count the file's raw
+    bytes; returned content translates ``\r\n`` and ``\r`` to ``\n`` as a
+    universal-newline text read does. A line that would overflow the cap is left
+    whole for the next call, so ordinary files keep resuming on line boundaries.
+
+    :param raw: The file's bytes.
+    :param text: *raw* decoded as UTF-8.
+    :returns: The text :class:`OpResult`.
+    """
+    lines = text.splitlines(keepends=True)
+    if byte_offset is None:
+        start_line = offset - 1
+        lead_trim = 0
+    else:
+        if byte_offset > len(raw):
+            size = len(raw)
+            return {
+                "error": f"byte_offset {byte_offset} is past the end of the file ({size} bytes)"
+            }
+        if byte_offset < len(raw) and _is_utf8_continuation(raw[byte_offset]):
+            return {"error": f"byte_offset {byte_offset} is inside a UTF-8 character"}
+        if byte_offset > 0 and raw[byte_offset - 1 : byte_offset + 1] == b"\r\n":
+            return {"error": f"byte_offset {byte_offset} splits a CRLF line ending"}
+        start_char = len(raw[:byte_offset].decode("utf-8"))
+        start_line, lead_trim, line_start = len(lines), 0, 0
+        for index, line in enumerate(lines):
+            if start_char < line_start + len(line):
+                start_line, lead_trim = index, start_char - line_start
+                break
+            line_start += len(line)
+
+    effective_limit = len(lines) if limit is None else limit
+    pieces = lines[start_line : start_line + effective_limit]
+    if pieces and lead_trim:
+        pieces[0] = pieces[0][lead_trim:]
+
+    returned: list[str] = []
+    returned_bytes = 0
+    capped = False
+    cut_mid_line = False
+    for piece in pieces:
+        size = len(piece.encode("utf-8"))
+        if max_text_bytes is not None and returned_bytes + size > max_text_bytes:
+            capped = True
+            if not returned:
+                piece = _cut_text_at_byte_cap(piece, max_text_bytes)
+                returned.append(piece)
+                returned_bytes += len(piece.encode("utf-8"))
+                cut_mid_line = True
+            break
+        returned.append(piece)
+        returned_bytes += size
+
+    content = "".join(returned).replace("\r\n", "\n").replace("\r", "\n")
+    result: dict[str, JsonValue] = {
+        "path": str(path),
+        "content": content,
+        "encoding": "utf-8",
+        "offset": start_line + 1,
+        "limit": effective_limit,
+        "returned_lines": len(returned),
+        "total_lines": len(lines),
+        "truncated": capped,
+    }
+    if byte_offset is None and not capped:
+        return result
+    start_byte = (
+        byte_offset
+        if byte_offset is not None
+        else len("".join(lines[:start_line]).encode("utf-8"))
+    )
+    result["byte_offset"] = start_byte
+    result["returned_bytes"] = returned_bytes
+    if capped:
+        next_byte_offset = start_byte + returned_bytes
+        result["next_byte_offset"] = next_byte_offset
+        last_line = start_line + len(returned)
+        if cut_mid_line:
+            result["note"] = (
+                f"Text capped at {max_text_bytes} bytes partway through line {last_line}. "
+                f"Continue with byte_offset={next_byte_offset}."
+            )
+        else:
+            result["next_offset"] = last_line + 1
+            result["note"] = (
+                f"Text capped at {max_text_bytes} bytes after line {last_line}. "
+                f"Continue with offset={last_line + 1}."
+            )
+    return result
 
 
 def _write_impl(path: Path, content: str) -> OpResult:
