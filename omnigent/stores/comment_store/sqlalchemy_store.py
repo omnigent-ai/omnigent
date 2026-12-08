@@ -10,13 +10,19 @@ from sqlalchemy import Engine, and_, delete, func, or_, select, tuple_
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
-from omnigent.db.db_models import SqlComment, SqlCommentReply, current_workspace_id
+from omnigent.db.db_models import (
+    SqlComment,
+    SqlCommentReply,
+    SqlConversationMetadata,
+    current_workspace_id,
+)
 from omnigent.db.enum_codecs import (
     decode_comment_reply_author_kind,
     decode_comment_status,
     encode_comment_reply_author_kind,
     encode_comment_status,
 )
+from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
     NamedManagedSessionMaker,
     SchemaPolicy,
@@ -138,6 +144,41 @@ def update_comment_in_session(
     if updated_at is not None:
         row.updated_at = max(updated_at, row.updated_at + 1)
     return _to_entity(row)
+
+
+def _lock_conversation_for_reply(session: Session, conversation_id: str) -> None:
+    """Serialize reply writers across a conversation's threads; take before the parent lock.
+
+    SQLite already serializes through BEGIN IMMEDIATE, so FOR UPDATE matters elsewhere.
+    """
+    with query_name_scope("omnigent.comment_store.lock_conversation_for_reply"):
+        session.execute(
+            select(SqlConversationMetadata.id)
+            .where(
+                SqlConversationMetadata.workspace_id == current_workspace_id(),
+                SqlConversationMetadata.id == conversation_id,
+            )
+            .with_for_update()
+        )
+
+
+def _advanced_comment_timestamp(session: Session, parent: SqlComment) -> int:
+    """A parent timestamp above every comment in its conversation, so the fingerprint moves.
+
+    The fingerprint is the conversation's MAX(updated_at); one seek on
+    ix_comments_conversation_updated reads it.
+    """
+    with query_name_scope("omnigent.comment_store.select_newest_conversation_comment"):
+        newest = session.execute(
+            select(SqlComment.updated_at)
+            .where(
+                SqlComment.workspace_id == parent.workspace_id,
+                SqlComment.conversation_id == parent.conversation_id,
+            )
+            .order_by(SqlComment.updated_at.desc(), SqlComment.id.desc())
+            .limit(1)
+        ).scalar_one()
+    return max(now_epoch_us(), parent.updated_at + 1, newest + 1)
 
 
 class SqlAlchemyCommentStore(CommentStore):
@@ -388,6 +429,7 @@ class SqlAlchemyCommentStore(CommentStore):
             raise ValueError("Reply author exceeds 128 characters or 512 UTF-8 bytes")
 
         def write(session: Session) -> CommentReply | None:
+            _lock_conversation_for_reply(session, conversation_id)
             parent = session.get(
                 SqlComment,
                 (current_workspace_id(), conversation_id, comment_id),
@@ -399,7 +441,7 @@ class SqlAlchemyCommentStore(CommentStore):
                 raise CommentReplyLimitError(
                     f"A comment can have at most {MAX_REPLIES_PER_COMMENT} replies"
                 )
-            created_at = max(now_epoch_us(), parent.updated_at + 1)
+            created_at = _advanced_comment_timestamp(session, parent)
             row = SqlCommentReply(
                 workspace_id=current_workspace_id(),
                 conversation_id=conversation_id,
@@ -489,9 +531,10 @@ class SqlAlchemyCommentStore(CommentStore):
             return [_reply_entity(row) for row in reversed(list(session.execute(stmt).scalars()))]
 
     def delete_reply(self, comment_id: str, conversation_id: str, reply_id: str) -> bool:
-        """Lock the parent before deleting, matching append's lock order."""
+        """Lock the conversation, then the parent, matching append's lock order."""
 
         def write(session: Session) -> bool:
+            _lock_conversation_for_reply(session, conversation_id)
             parent = session.get(
                 SqlComment,
                 (current_workspace_id(), conversation_id, comment_id),
@@ -522,7 +565,7 @@ class SqlAlchemyCommentStore(CommentStore):
                 ).first()
                 parent.last_reply_author_kind = latest.author_kind if latest else None
                 parent.last_reply_created_at = latest.created_at if latest else None
-            parent.updated_at = max(now_epoch_us(), parent.updated_at + 1)
+            parent.updated_at = _advanced_comment_timestamp(session, parent)
             return True
 
         return run_write_transaction(self._session_immediate, "delete_reply", write)

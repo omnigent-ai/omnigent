@@ -10,6 +10,9 @@ SQLite file and tears it down automatically.
 
 from __future__ import annotations
 
+import uuid
+from collections.abc import Callable
+
 import pytest
 from sqlalchemy import event
 
@@ -954,7 +957,15 @@ def test_delete_conversation_batch_bounds_each_transaction(
         store.delete_conversation_batch(conversation, limit=0)
 
 
-def test_reply_pagination_cap_and_fingerprint(store: SqlAlchemyCommentStore) -> None:
+def _regressing_clock() -> Callable[[], int]:
+    """A clock that moves backwards on every read, like servers with trailing clocks."""
+    readings = iter(range(1_000_000, 0, -1_000))
+    return lambda: next(readings)
+
+
+def test_reply_pagination_cap_and_fingerprint(
+    store: SqlAlchemyCommentStore, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Replies preserve a stable cursor, obey the cap and invalidate comments."""
     from omnigent.db.db_models import SqlCommentReply
     from omnigent.stores.comment_store import MAX_REPLIES_PER_COMMENT, CommentReplyLimitError
@@ -1014,6 +1025,29 @@ def test_reply_pagination_cap_and_fingerprint(store: SqlAlchemyCommentStore) -> 
     after_delete = store.get_comments_fingerprints([conversation_id])[conversation_id]
     assert after_delete.last_updated_at > after_add.last_updated_at
     assert store.list_for_conversation(conversation_id)[0].reply_count == 199
+
+    # Mutations on different parents must each move the conversation fingerprint, even
+    # when the clock stands still or runs behind the stored timestamps.
+    for clock in ((lambda: 10), _regressing_clock()):
+        monkeypatch.setattr("omnigent.stores.comment_store.sqlalchemy_store.now_epoch_us", clock)
+        conversation = uuid.uuid4().hex
+        first = store.add(conversation, "a.py", "First", 0, 1)
+        second = store.add(conversation, "b.py", "Second", 0, 1)
+
+        def fingerprint(conversation: str = conversation) -> tuple[int, int]:
+            value = store.get_comments_fingerprints([conversation])[conversation]
+            return value.count, value.last_updated_at
+
+        seen = [fingerprint()]
+        replies = []
+        for parent in (first, second, first, second):
+            replies.append(store.add_reply(parent.id, conversation, "Answer"))
+            seen.append(fingerprint())
+        for parent, reply in zip((first, second, first, second), replies, strict=True):
+            assert reply is not None
+            assert store.delete_reply(parent.id, conversation, reply.id)
+            seen.append(fingerprint())
+        assert len(set(seen)) == len(seen) == 9, seen
 
 
 @pytest.mark.parametrize("body", ["", " \n", "é" * 6001], ids=["empty", "blank", "oversized"])
