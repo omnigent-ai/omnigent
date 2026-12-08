@@ -465,6 +465,7 @@ def _mount_automations(app: FastAPI) -> None:
         "retargeted",
         "retargeted-associate",
         "retirement-takeover",
+        "delete-takeover",
         "edit-before-retire",
         "preflight",
         "bookkeeping-auto",
@@ -535,6 +536,50 @@ async def test_unlink_preserves_accepted_manager_changes(make: Any, change: str)
             assert scheduler.next_run_at(task_id) is not None
         finally:
             scheduler.stop()
+        return
+
+    if change == "delete-takeover":
+        # The final read cannot protect a later delete from an expired lease takeover.
+        from omnigent.db.query_context import current_query_name
+
+        reached, release = asyncio.Event(), threading.Event()
+        loop = asyncio.get_running_loop()
+        store = app.state.factory.beta
+        started = int(store.now())
+        blocked = False
+
+        def before_delete(*_args: Any) -> None:
+            nonlocal blocked
+            if (
+                blocked
+                or current_query_name() != "omnigent.factory.beta.store.delete_doc_with_claim"
+            ):
+                return
+            blocked = True
+            loop.call_soon_threadsafe(reached.set)
+            assert release.wait(30)
+
+        with _sql_hook(store._engine, before_delete):
+            removing = asyncio.create_task(client.delete(path))
+            try:
+                await asyncio.wait_for(reached.wait(), 30)
+                clock[0] = started + 601
+                repaired = await client.post(f"{path}/repair")
+                assert repaired.status_code == 200, repaired.text
+                winner = tasks.get(repaired.json()["manager_task_id"])
+                assert winner.id != task_id
+            finally:
+                release.set()
+                removed = await removing
+        assert removed.status_code == 409, removed.text
+        assert (
+            store.get_doc(project, slack_link.BINDING_KIND, binding["id"]).payload[
+                "manager_task_id"
+            ]
+            == winner.id
+        )
+        assert tasks.get(winner.id) == winner
+        assert _claim(app) is not None
         return
 
     if change in ("preflight", "retirement-takeover"):

@@ -1472,14 +1472,21 @@ class SqlAlchemyBetaFactoryStore:
             raise
 
     def delete_with_claim(
-        self, project_id: str, kind: str, key: str, *, claim_kind: str
+        self,
+        project_id: str,
+        kind: str,
+        key: str,
+        *,
+        claim_kind: str,
+        expected_metadata: dict[str, Any] | None = None,
     ) -> dict[str, Any] | None:
         """Delete a project's *kind* document and, in the same transaction, the
         workspace-wide *claim_kind* claim its payload names, while that claim still
         names this document.
 
         A damaged document is deleted without its claim, which the retention sweep
-        then releases.
+        then releases. Expected metadata is compared under the document lock before
+        releasing its claim; a mismatch raises :class:`BetaRevisionConflictError`.
 
         :returns: The deleted document's payload (``{}`` when it was damaged), or
             ``None`` when there was none or the gate is closed.
@@ -1498,6 +1505,10 @@ class SqlAlchemyBetaFactoryStore:
             current = _locked_payload(session, pk)
             if current is None:
                 return None
+            if expected_metadata is not None and any(
+                current.get(name) != value for name, value in expected_metadata.items()
+            ):
+                raise BetaRevisionConflictError("The document changed before deletion")
             self._release(
                 session, workspace, (project, key), pair, current.get(pair.key_field), now
             )

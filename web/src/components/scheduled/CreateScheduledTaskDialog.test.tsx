@@ -1,4 +1,3 @@
-// Guards scheduled-task creation, editing, and trigger settings in the dialog.
 import { testAgent } from "@/test/agentFixtures";
 // Tests for the manual create dialog: submit stays disabled until the required
 // fields are filled, the workspace-without-host pairing rule surfaces inline,

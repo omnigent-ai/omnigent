@@ -989,6 +989,15 @@ async def test_association_rollback_and_retirement(manager: Any, failure: str) -
         else "manager_removed"
     )
     assert any(row["action"] == expected and row.get("manager_task_id") == old_id for row in audit)
+    if failure == "delete":
+        # A lost cross-store retirement must recover without changing the accepted manager.
+        winner = env.tasks.get(env.task_id)
+        retried = await env.client.put(env.route, json={"task_id": env.task_id})
+        assert retried.status_code == 200, retried.text
+        assert env.tasks.get(old_id) is None
+        assert env.tasks.list_runs(old_id)[0] == []
+        assert permissions.list_for_scheduled_task(old_id)[0] == []
+        assert env.tasks.get(env.task_id) == winner
     if failure != "resume":
         assert scheduler.job_count == 1 and _context(env)
         assert (await env.client.delete(env.route.removesuffix("/manager"))).status_code == 200

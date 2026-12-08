@@ -332,10 +332,26 @@ def manager_operation(
 
 
 def unlink(
-    store: SqlAlchemyBetaFactoryStore, project_id: str, binding_id: str, *, actor: str | None
+    store: SqlAlchemyBetaFactoryStore,
+    project_id: str,
+    binding_id: str,
+    *,
+    actor: str | None,
+    expected_metadata: dict[str, Any] | None = None,
 ) -> bool:
-    """Remove a link and free its channel; whether the project had it."""
-    removed = store.delete_with_claim(project_id, BINDING_KIND, binding_id, claim_kind=CLAIM_KIND)
+    """Remove a link and free its channel, guarding an expected manager operation."""
+    from omnigent.factory.beta.store import BetaRevisionConflictError
+
+    try:
+        removed = store.delete_with_claim(
+            project_id,
+            BINDING_KIND,
+            binding_id,
+            claim_kind=CLAIM_KIND,
+            expected_metadata=expected_metadata,
+        )
+    except BetaRevisionConflictError as error:
+        raise OmnigentError("The Slack link changed; retry", code=ErrorCode.CONFLICT) from error
     if removed is None:
         return False
     channel_id = removed.get("channel_id")
@@ -389,17 +405,34 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             if task is not None:
                 scheduler.update(task)
 
-    def retire_committed(*args: Any, **kwargs: Any) -> str:
+    def retire_committed(
+        factory: Any,
+        project_id: str,
+        binding_id: str,
+        payload: dict[str, Any],
+        *,
+        actor: str | None,
+        snapshot: ScheduledTask | None,
+    ) -> str:
         from omnigent.factory.beta.slack_manager import (
             _ManagerRetirementConflict,
             _pause_repair_snapshot,
-            retire_manager,
+            cleanup_pending_manager,
         )
 
         try:
-            action = retire_manager(*args, **kwargs)
-            if action == "manager_removal_failed" and kwargs.get("snapshot") is not None:
-                _pause_repair_snapshot(args[0], kwargs["snapshot"])
+            action = cleanup_pending_manager(
+                factory,
+                project_id,
+                binding_id,
+                payload,
+                actor=actor,
+                strict=False,
+                expected_snapshot=snapshot,
+            )
+            assert action is not None
+            if action == "manager_removal_failed" and snapshot is not None:
+                _pause_repair_snapshot(factory.slack_manager_tasks(), snapshot)
             return action
         except _ManagerRetirementConflict:
             _logger.warning("Retained an owner-edited Slack manager after binding commit")
@@ -711,7 +744,16 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                         )
                 # Slow retirement can outlive the hold; never release a newer association.
                 require_current_binding()
-                if not unlink(store, caller.project.id, key, actor=caller.user_id):
+                if not unlink(
+                    store,
+                    caller.project.id,
+                    key,
+                    actor=caller.user_id,
+                    expected_metadata={
+                        "manager_task_id": task_id,
+                        "manager_operation": payload.get("manager_operation"),
+                    },
+                ):
                     raise OmnigentError(
                         "This project has no such Slack link", code=ErrorCode.NOT_FOUND
                     )
@@ -878,6 +920,8 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             from omnigent.factory.beta.slack_manager import (
                 PENDING_MANAGER_RETIREMENT,
                 _require_owner,
+                cleanup_pending_manager,
+                pending_manager_retirement,
             )
 
             store = beta(request)
@@ -892,12 +936,28 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                 and pending.get("v") == 1
                 and pending.get("task_id") == task.id
             )
+            if pending is not None and not adopted_pending:
+                cleanup_pending_manager(
+                    state.factory, caller.project.id, key, previous.payload, actor=caller.user_id
+                )
+                pending = previous.payload.get(PENDING_MANAGER_RETIREMENT)
             displaced = previous.payload.get("created_manager_task_id")
             old_task = None
             if displaced and displaced != task.id:
                 old_task = tasks.get(displaced)
                 if old_task is not None:
                     _require_owner(old_task, caller.user_id)
+            retirement = (
+                pending_manager_retirement(displaced, old_task)
+                if displaced and displaced != task.id
+                else None
+            )
+            accepted = {
+                **previous.payload,
+                "manager_task_id": task.id,
+                "created_manager_task_id": task.id if displaced == task.id else None,
+                PENDING_MANAGER_RETIREMENT: retirement,
+            }
             committed = False
             try:
                 # Mark the source before enabling delivery; the binding remains authoritative.
@@ -910,14 +970,14 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
                     BINDING_KIND,
                     key,
                     {
-                        "manager_task_id": task.id,
-                        "created_manager_task_id": task.id if displaced == task.id else None,
-                        # The adopted task is now covered by the current binding reference.
-                        **({PENDING_MANAGER_RETIREMENT: None} if adopted_pending else {}),
+                        "manager_task_id": accepted["manager_task_id"],
+                        "created_manager_task_id": accepted["created_manager_task_id"],
+                        PENDING_MANAGER_RETIREMENT: retirement,
                     },
                     claim_kind=CLAIM_KIND,
                     expected_metadata={
                         "manager_task_id": previous.payload.get("manager_task_id"),
+                        "created_manager_task_id": displaced,
                         "manager_operation": previous.payload.get("manager_operation"),
                         PENDING_MANAGER_RETIREMENT: pending,
                     },
@@ -946,24 +1006,15 @@ def add_routes(router: APIRouter, gate: BetaGate) -> None:
             finally:
                 if committed and displaced and displaced != task.id:
                     retired = retire_committed(
-                        tasks,
+                        state.factory,
                         caller.project.id,
-                        {**previous.payload, "manager_task_id": displaced},
+                        key,
+                        accepted,
                         actor=caller.user_id,
-                        permissions=state.factory.slack_manager_permissions,
                         snapshot=old_task,
-                        target=(caller.project.id, key),
                     )
                     if retired != "manager_reference_cleared":
                         stopped_tasks.append(displaced)
-                    record(
-                        store,
-                        caller.project.id,
-                        retired,
-                        actor=caller.user_id,
-                        binding_id=key,
-                        manager_task_id=displaced,
-                    )
             record(
                 store,
                 caller.project.id,
