@@ -6899,11 +6899,11 @@ function ConversationRowImpl({
     document.removeEventListener("pointercancel", endPointerPress);
   }, []);
   useEffect(() => {
-    if (isMobile) {
+    if (isMobile || isEditing) {
       cancelHoverOpen();
       setFlyoutOpen(false);
     }
-  }, [isMobile, cancelHoverOpen]);
+  }, [isMobile, isEditing, cancelHoverOpen]);
   useEffect(
     () => () => {
       cancelHoverOpen();
@@ -6960,6 +6960,7 @@ function ConversationRowImpl({
   // rows already sit inside their project folder, so they don't need it.
   // Mobile has no hover flyout; the native `title` is used instead.
   const projectFlyoutName = !isMobile && isPinned ? currentProject : null;
+  const hoverOpenDelay = projectFlyoutName ? 150 : 1000;
   // First-class projects can carry a chosen emoji; label-only projects have
   // none, so the flyout falls back to the folder glyph for those.
   const projectIconsById = useContext(ProjectIconsContext);
@@ -7482,13 +7483,10 @@ function ConversationRowImpl({
           event.currentTarget.contains(event.target as Node)
         ) {
           cancelHoverOpen();
-          hoverOpenTimer.current = window.setTimeout(
-            () => {
-              hoverOpenTimer.current = null;
-              setFlyoutOpen(true);
-            },
-            projectFlyoutName ? 150 : 1000,
-          );
+          hoverOpenTimer.current = window.setTimeout(() => {
+            hoverOpenTimer.current = null;
+            setFlyoutOpen(true);
+          }, hoverOpenDelay);
         }
       }}
       onPointerLeave={cancelHoverOpen}
@@ -7801,7 +7799,6 @@ function ConversationRowImpl({
             setFlyoutOpen(false);
           }
         }}
-        openDelay={projectFlyoutName ? 150 : 1000}
         closeDelay={150}
       >
         <HoverCardTrigger asChild>{rowContents}</HoverCardTrigger>

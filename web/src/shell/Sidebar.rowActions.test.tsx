@@ -602,6 +602,42 @@ describe("rename shortcut", () => {
     });
   });
 
+  it.each([
+    ["open", "Enter", false],
+    ["open", "Escape", false],
+    ["pending", "Enter", false],
+    ["pending", "Escape", true],
+  ] as const)(
+    "closes a %s flyout after %s (wait during edit=%s)",
+    (flyoutState, key, waitDuringEdit) => {
+      renderSidebar("conv_1", undefined, { header });
+      const link = screen.getByRole("link", { name: "My Session" });
+      vi.useFakeTimers();
+      try {
+        if (flyoutState === "open") {
+          act(() => link.focus());
+          expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+        } else {
+          fireEvent.pointerEnter(link, { pointerType: "mouse" });
+          expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+        }
+
+        pressRenameShortcut();
+        const input = screen.getByTestId("rename-conversation-input");
+        expect(input).toHaveFocus();
+        if (waitDuringEdit) act(() => vi.advanceTimersByTime(1000));
+        expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+        fireEvent.keyDown(input, { key });
+        expect(screen.queryByTestId("rename-conversation-input")).toBeNull();
+        expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+        act(() => vi.advanceTimersByTime(1000));
+        expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+      } finally {
+        vi.useRealTimers();
+      }
+    },
+  );
+
   it("falls back to the header title while the sidebar is closed", () => {
     renderSidebar("conv_1", undefined, { open: false, header });
 
@@ -1055,9 +1091,11 @@ describe("session row hover flyout", () => {
       vi.useFakeTimers();
       try {
         const link = screen.getByRole("link", { name: /My Session/ });
-        fireEvent.pointerEnter(link, { pointerType: "mouse" });
-        act(() => vi.advanceTimersByTime(pinned ? 150 : 1000));
         const flyoutId = pinned ? "pinned-project-flyout" : "session-tooltip-content";
+        fireEvent.pointerEnter(link, { pointerType: "mouse" });
+        act(() => vi.advanceTimersByTime((pinned ? 150 : 1000) - 1));
+        expect(screen.queryByTestId(flyoutId)).toBeNull();
+        act(() => vi.advanceTimersByTime(1));
         const flyout = screen.getByTestId(flyoutId);
         const trigger = link.closest('[data-slot="hover-card-trigger"]')!;
         const pin = screen.getByTestId("quick-pin-conversation");
@@ -1066,6 +1104,8 @@ describe("session row hover flyout", () => {
         expect(trigger).toContainElement(pin);
         expect(trigger).toContainElement(archive);
         expect(trigger).toContainElement(more);
+        fireEvent.pointerLeave(link, { pointerType: "mouse", relatedTarget: pin });
+        fireEvent.pointerEnter(pin, { pointerType: "mouse", relatedTarget: link });
         fireEvent.pointerMove(pin, { pointerType: "mouse" });
         act(() => vi.advanceTimersByTime(1000));
         expect(screen.getByRole("tooltip", { name: pinned ? "Unpin" : "Pin" })).toBeInTheDocument();
@@ -1323,7 +1363,7 @@ describe("session row hover flyout", () => {
     },
   );
 
-  it.each([false, true])("starts one touch drag on the row (mobile=%s)", async (mobile) => {
+  it.each([false, true])("starts a touch drag on the row (mobile=%s)", async (mobile) => {
     mocks.isMobile = mobile;
     renderSidebar();
     const link = screen.getByRole("link", { name: "My Session" });
