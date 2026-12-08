@@ -441,7 +441,14 @@ async def test_backfill_child_replays_everything_when_its_source_cannot_be_liste
         failing_methods=frozenset({"thread/turns/list", "thread/read"}),
     )
 
-    assert len(await _backfill_child(codex_client, "thread_child")) == 6
+    assert await _backfill_child(codex_client, "thread_child") == [
+        "parent task 1",
+        "parent reply 1",
+        "parent task 2",
+        "parent reply 2",
+        "child task",
+        "child reply",
+    ]
 
 
 class CodexChildForwarderTest(unittest.IsolatedAsyncioTestCase):
