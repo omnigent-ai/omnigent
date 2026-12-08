@@ -782,3 +782,107 @@ async def test_an_older_session_plane_skips_withdrawing_forwards(
         else:
             assert await client.withdraw_forwards("d" * 32, WORKSPACE, PROJECT, "e" * 32) == 0
     assert ("can't withdraw queued forwards" in caplog.text) is reply.endswith("missing")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("held", ["first", "later"])
+async def test_a_cancelled_withdrawal_still_reports_each_committed_removal(
+    runtime_init: None, db_uri: str, tmp_path: Path, held: str
+) -> None:
+    # Shutdown can cancel a withdrawal while a removal commits. The note must still count
+    # it and its cap must still go, since no later pass can repeat the drop.
+    import asyncio
+    import sqlite3
+
+    import sqlalchemy as sa
+
+    from omnigent.db.db_models import SqlConversationItem
+    from omnigent.session_level_cap import FORWARDED_INPUT_CAP_LABEL
+    from tests._helpers.polling import poll_until_async
+
+    dialect = sa.make_url(db_uri).get_backend_name()
+    if held == "later" and dialect == "sqlite":
+        pytest.skip("SQLite locks the whole database, so only the first removal can be held")
+    link = "e" * 32
+    with workspace_scope(WORKSPACE):
+        store = SqlAlchemyConversationStore(db_uri)
+        conv = store.create_conversation(project_id=PROJECT, agent_id=uuid.uuid4().hex)
+        inputs = ManagedStartupInputs(store, HostRegistry())
+        app = _app(db_uri, tmp_path, "factory", host_sharded=True)
+        app.state.session_inputs = inputs
+        ids = [
+            await _queue_forward(inputs, conv.id, link) for _ in range(2 if held == "later" else 1)
+        ]
+        # Another connection holds the lock the held removal's write needs.
+        if dialect == "sqlite":
+            holder = sqlite3.connect(sa.make_url(db_uri).database, isolation_level=None)
+            holder.execute("BEGIN IMMEDIATE")
+            release = holder.close
+        else:
+            engine = sa.create_engine(db_uri)
+            connection = engine.connect()
+            transaction = connection.begin()
+            holder_id = connection.execute(
+                sa.text(
+                    "SELECT pg_backend_pid()"
+                    if dialect == "postgresql"
+                    else "SELECT CONNECTION_ID()"
+                )
+            ).scalar()
+            connection.execute(
+                sa.select(SqlConversationItem.id)
+                .where(
+                    SqlConversationItem.workspace_id == WORKSPACE,
+                    SqlConversationItem.conversation_id == conv.id,
+                    SqlConversationItem.id == ids[-1],
+                )
+                .with_for_update()
+            )
+
+            def release() -> None:
+                transaction.rollback()
+                connection.close()
+
+        def waiting() -> bool:
+            if dialect == "sqlite":
+                # The pass is inside its joined removal, which the lock now holds back.
+                coro = withdrawal.get_coro()
+                while coro is not None:
+                    if getattr(coro, "cr_code", None) and coro.cr_code.co_name == "await_joined":
+                        return True
+                    coro = getattr(coro, "cr_await", None)
+                return False
+            # Only a wait on this test's own holder counts.
+            query = (
+                "SELECT COUNT(*) FROM pg_stat_activity WHERE :holder = ANY(pg_blocking_pids(pid))"
+                if dialect == "postgresql"
+                else "SELECT COUNT(*) FROM sys.innodb_lock_waits WHERE blocking_pid = :holder"
+            )
+            with engine.connect() as probe:
+                return bool(probe.execute(sa.text(query), {"holder": holder_id}).scalar())
+
+        withdrawal = asyncio.create_task(
+            InProcessTurnDelivery(app, inputs).withdraw_forwards(conv.id, WORKSPACE, PROJECT, link)
+        )
+        try:
+            await poll_until_async(waiting, timeout_s=10)
+            withdrawal.cancel()
+        finally:
+            release()
+        with pytest.raises(asyncio.CancelledError):
+            await withdrawal
+        try:
+            assert store.list_pending_inputs(conv.id) == []
+            notes = [item.data.message for item in store.list_items(conv.id, type="error").data]
+            assert notes == [
+                "A queued Slack request wasn't sent: its Slack link was removed."
+                if held == "first"
+                else "2 queued Slack requests weren't sent: their Slack link was removed."
+            ]
+            assert FORWARDED_INPUT_CAP_LABEL not in store.get_labels(
+                conv.id, (FORWARDED_INPUT_CAP_LABEL,)
+            )
+        finally:
+            if dialect != "sqlite":
+                engine.dispose()
+            await inputs.shutdown()
