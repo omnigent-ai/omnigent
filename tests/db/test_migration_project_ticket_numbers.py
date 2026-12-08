@@ -105,7 +105,7 @@ def _ticket_values(
     }
 
 
-def _assert_schema(engine: sa.Engine) -> None:
+def _assert_schema(engine: sa.Engine, *, expected_revision: str = _REVISION) -> None:
     inspector = sa.inspect(engine)
     columns = {column["name"]: column for column in inspector.get_columns(_TICKETS)}
     number = columns["number"]
@@ -150,7 +150,7 @@ def _assert_schema(engine: sa.Engine) -> None:
     with engine.connect() as connection:
         assert (
             connection.execute(sa.text("SELECT version_num FROM alembic_version")).scalar_one()
-            == _REVISION
+            == expected_revision
         )
 
 
@@ -369,40 +369,17 @@ def test_sqlite_upgrade_rejects_non_writable_or_partial_schema(
         engine.dispose()
 
 
-def test_downgrade_drops_only_the_new_schema_and_upgrade_restores_it(
+def test_downgrade_retains_additive_schema_and_data(
     previous_revision_engine: sa.Engine,
 ) -> None:
     engine = previous_revision_engine
     tickets = sa.Table(_TICKETS, sa.MetaData(), autoload_with=engine)
     with engine.begin() as connection:
         connection.execute(tickets.insert().values(**_ticket_values(1)))
-    inspector = sa.inspect(engine)
-    before = {
-        "tables": sorted(inspector.get_table_names()),
-        "ticket_columns": [column["name"] for column in inspector.get_columns(_TICKETS)],
-        "ticket_indexes": [index["name"] for index in inspector.get_indexes(_TICKETS)],
-        "ticket_checks": sorted(
-            (check["name"], " ".join(check["sqltext"].split()))
-            for check in inspector.get_check_constraints(_TICKETS)
-        ),
-    }
-
     _migrate(engine, "upgrade", _REVISION)
     _assert_schema(engine)
     _migrate(engine, "downgrade", _PREVIOUS)
-    inspector = sa.inspect(engine)
-    assert sorted(inspector.get_table_names()) == before["tables"]
-    assert [column["name"] for column in inspector.get_columns(_TICKETS)] == before[
-        "ticket_columns"
-    ]
-    assert [index["name"] for index in inspector.get_indexes(_TICKETS)] == before["ticket_indexes"]
-    assert (
-        sorted(
-            (check["name"], " ".join(check["sqltext"].split()))
-            for check in inspector.get_check_constraints(_TICKETS)
-        )
-        == before["ticket_checks"]
-    )
+    _assert_schema(engine, expected_revision=_PREVIOUS)
     with engine.connect() as connection:
         assert (
             connection.execute(sa.text("SELECT COUNT(*) FROM project_tickets")).scalar_one() == 1
@@ -412,7 +389,7 @@ def test_downgrade_drops_only_the_new_schema_and_upgrade_restores_it(
 
 
 @pytest.mark.parametrize("allocated_state", ["ticket", "counter"])
-def test_downgrade_refuses_allocated_numbers(
+def test_downgrade_retains_allocated_numbers(
     previous_revision_engine: sa.Engine, allocated_state: str
 ) -> None:
     engine = previous_revision_engine
@@ -429,8 +406,80 @@ def test_downgrade_refuses_allocated_numbers(
                 ),
                 {"project": b"p" * 16},
             )
-    with pytest.raises(RuntimeError, match="cannot downgrade"):
-        _migrate(engine, "downgrade", _PREVIOUS)
+    _migrate(engine, "downgrade", _PREVIOUS)
+    _assert_schema(engine, expected_revision=_PREVIOUS)
+    with engine.connect() as connection:
+        if allocated_state == "ticket":
+            assert (
+                connection.execute(sa.text("SELECT number FROM project_tickets")).scalar_one() == 1
+            )
+        else:
+            assert (
+                connection.execute(
+                    sa.text("SELECT last_number FROM project_ticket_counters")
+                ).scalar_one()
+                == 1
+            )
+    _migrate(engine, "upgrade", _REVISION)
+    _assert_schema(engine)
+
+
+@pytest.fixture(params=["sqlite", "cloudflare_d1+local_sqlite"])
+def autocommitting_revision_engine(
+    tmp_path: Path, request: pytest.FixtureRequest
+) -> Iterator[sa.Engine]:
+    importlib.import_module("tests.db.test_migration_conversation_metadata_sidebar_live_state")
+    path = tmp_path / "autocommit.db"
+    command.upgrade(_build_alembic_config(f"sqlite:///{path}"), _PREVIOUS)
+    engine = sa.create_engine(f"{request.param}:///{path}").execution_options(
+        isolation_level="AUTOCOMMIT"
+    )
+    try:
+        yield engine
+    finally:
+        engine.dispose()
+
+
+@pytest.mark.parametrize("event", ["before_cursor_execute", "after_cursor_execute"])
+def test_autocommitting_downgrade_preserves_schema_and_rows_across_interruption(
+    autocommitting_revision_engine: sa.Engine, event: str
+) -> None:
+    engine = autocommitting_revision_engine
+    _migrate(engine, "upgrade", _REVISION)
+    tickets = sa.Table(_TICKETS, sa.MetaData(), autoload_with=engine)
+    with engine.connect() as connection:
+        connection.execute(tickets.insert().values(**_ticket_values(1)))
+
+    def interrupt(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        if statement.upper().startswith("UPDATE ALEMBIC_VERSION"):
+            raise RuntimeError("injected version-stamp interruption")
+
+    statements: list[str] = []
+
+    def record(_conn: Any, _cursor: Any, statement: str, *_: Any) -> None:
+        statements.append(statement.upper())
+
+    sa.event.listen(engine, "before_cursor_execute", record)
+    sa.event.listen(engine, event, interrupt)
+    try:
+        with pytest.raises(RuntimeError, match="injected version-stamp interruption"):
+            _migrate(engine, "downgrade", _PREVIOUS)
+    finally:
+        sa.event.remove(engine, event, interrupt)
+        sa.event.remove(engine, "before_cursor_execute", record)
+
+    assert any("ALEMBIC_VERSION" in statement for statement in statements)
+    assert not any(
+        table.upper() in statement for table in (_TICKETS, _COUNTERS) for statement in statements
+    )
+    assert not sa.inspect(engine).has_table("_alembic_tmp_project_tickets")
+    expected_revision = _REVISION if event == "before_cursor_execute" else _PREVIOUS
+    _assert_schema(engine, expected_revision=expected_revision)
+    with engine.connect() as connection:
+        assert (
+            connection.execute(sa.text("SELECT COUNT(*) FROM project_tickets")).scalar_one() == 1
+        )
+    _migrate(engine, "upgrade", _REVISION)
     _assert_schema(engine)
 
 

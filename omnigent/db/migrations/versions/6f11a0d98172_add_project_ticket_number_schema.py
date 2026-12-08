@@ -8,9 +8,13 @@ unique index, and the durable per-project counter. Application code does not
 read or write them yet. Deploy this revision before the allocation service.
 
 Every DDL step validates an existing object before reusing it, so an interrupted
-or unstamped attempt can resume without accepting a different schema. Downgrade
-is safe only before the allocation service has assigned numbers: it removes the
-new objects and would otherwise discard identifiers and allocation history.
+or unstamped attempt can resume without accepting a different schema. A
+compatibility downgrade retains the additive schema and all allocation history;
+physical cleanup requires a separate, staged migration.
+
+Roll back allocation-using code before downgrading. Run downgrade with a build
+that knows this revision, then start only the verified compatibility-floor
+build; arbitrary older binaries may reject the retained schema.
 """
 
 from __future__ import annotations
@@ -292,57 +296,6 @@ def upgrade() -> None:
     _add_counter_table()
 
 
-def _drop_counter_table() -> None:
-    if sa.inspect(op.get_bind()).has_table(_COUNTERS):
-        _validate_counter_table()
-        op.drop_table(_COUNTERS)
-        _publish_schema_changes()
-
-
-def _drop_number_index() -> None:
-    dialect_name = op.get_bind().dialect.name
-    if dialect_name == "postgresql":
-        index = _postgres_number_index()
-        if index is not None:
-            _validate_postgres_number_index(index)
-            op.drop_index(_NUMBER_INDEX, table_name=_TICKETS, schema=index["nspname"])
-        return
-
-    index = _number_index()
-    if index is not None:
-        _validate_number_index(index, dialect_name=dialect_name)
-        op.drop_index(_NUMBER_INDEX, table_name=_TICKETS)
-        _publish_schema_changes()
-
-
-def _drop_number_column() -> None:
-    column = _number_column()
-    if column is not None:
-        _validate_number_column(column)
-        with op.batch_alter_table(_TICKETS) as batch_op:
-            batch_op.drop_column(_NUMBER)
-        _publish_schema_changes()
-
-
-def _ensure_unallocated() -> None:
-    bind = op.get_bind()
-    if (
-        _number_column() is not None
-        and bind.execute(
-            sa.text(f"SELECT 1 FROM {_TICKETS} WHERE {_NUMBER} IS NOT NULL LIMIT 1")
-        ).first()
-    ):
-        raise RuntimeError("cannot downgrade after ticket numbers have been allocated")
-    if (
-        sa.inspect(bind).has_table(_COUNTERS)
-        and bind.execute(sa.text(f"SELECT 1 FROM {_COUNTERS} LIMIT 1")).first()
-    ):
-        raise RuntimeError("cannot downgrade after ticket number counters have been created")
-
-
 def downgrade() -> None:
-    _ensure_unallocated()
-    # Remove the index before dropping the table and column it references.
-    _drop_number_index()
-    _drop_counter_table()
-    _drop_number_column()
+    # Compatibility rollback retains additive schema and allocation history.
+    pass
