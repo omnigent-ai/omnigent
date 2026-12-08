@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import contextlib
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -177,6 +178,40 @@ async def test_gated_off_sharing_asks_no_provider_and_runs_no_factory_query(
     assert listing.json()["data"] == []
     # Shared discovery runs unless Factory is globally disabled.
     assert [name for name, _ in provider.calls] == (["shared_with_me"] if features else [])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("may_be_enabled", [False, True])
+async def test_disabled_factory_session_permission_query_budget(
+    runtime_init: None, db_uri: str, tmp_path: Path, may_be_enabled: bool
+) -> None:
+    class DisabledOwnersFlags(FeatureFlags):
+        def enabled(self, feature: Feature) -> bool:
+            return False
+
+        def enabled_for(self, feature: Feature, user_id: str | None) -> bool:
+            return self.enabled(feature)
+
+    app, _ = _app(db_uri, tmp_path, "factory")
+    async with _client(app) as client:
+        session_id, _ = await _seed(db_uri, client, opted_in=True, level=LEVEL_EDIT)
+    conversations = SqlAlchemyConversationStore(db_uri)
+    conversation = conversations.get_conversation(session_id)
+    assert conversation is not None
+
+    app.state.feature_flags = DisabledOwnersFlags() if may_be_enabled else FeatureFlags()
+    loop = asyncio.get_running_loop()
+    tasks = asyncio.all_tasks()
+    timers = len(getattr(loop, "_scheduled", ()))
+    with _statements(db_uri) as statements:
+        assert app.state.factory.session_levels(BOB, [conversation]) == {}
+    queries = [statement for _, statement in statements if not statement.startswith("PRAGMA ")]
+    assert len(queries) == int(may_be_enabled)
+    if not may_be_enabled:
+        assert statements == []
+    assert all((name or "").endswith("select_projects_for_access") for name, _ in statements)
+    assert asyncio.all_tasks() == tasks
+    assert len(getattr(loop, "_scheduled", ())) == timers
 
 
 @pytest.mark.asyncio
