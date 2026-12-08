@@ -25,6 +25,9 @@ import deploy_test_app as deploy
 
 INTEGRATION_BRANCH = "daniellok/kanban-team-ux"
 DEFAULT_WORKTREE = Path.home() / "omnigent-worktrees" / "kanban-team-ux-host"
+# The watcher's own interpreter, not whatever `python3` resolves to on PATH,
+# which may be another host's virtualenv.
+WATCHER_PYTHON = DEFAULT_WORKTREE / ".venv" / "bin" / "python"
 TMUX_SESSION = "omni-test-app"
 # The owner's own sessions; never created, attached, signalled or killed here.
 PROTECTED_TMUX_SESSIONS = frozenset({"omni", "omni-app", "omni-app-2"})
@@ -303,7 +306,7 @@ def new_watcher_scripts(worktree: Path) -> Path | None:
     if not source.is_dir() or script_digest(source) == script_digest(SCRIPT_COPY):
         return None
     smoke = subprocess.run(
-        [sys.executable, str(source / "deploy_test_app.py"), "watch", "--help"],
+        [str(WATCHER_PYTHON), str(source / "deploy_test_app.py"), "watch", "--help"],
         capture_output=True,
         text=True,
         check=False,
@@ -316,6 +319,9 @@ def new_watcher_scripts(worktree: Path) -> Path | None:
 
 def command_watch(args: argparse.Namespace) -> int:
     worktree = check_watch_worktree(Path(args.worktree))
+    if WATCHER_PYTHON.exists() and Path(sys.executable).absolute() != WATCHER_PYTHON:
+        log(f"moving the watcher from {sys.executable} to {WATCHER_PYTHON}")
+        os.execv(str(WATCHER_PYTHON), [str(WATCHER_PYTHON), *sys.argv])
     app = deploy.get_app()
     deploy.check_app_identity(app)
     server = app["url"].rstrip("/")
@@ -385,9 +391,9 @@ def poll_and_sync(host: Host, worktree: Path, state: dict, interval: int) -> Non
     copy_scripts(source)
     script = str(SCRIPT_COPY / "deploy_test_app.py")
     os.execv(
-        sys.executable,
+        str(WATCHER_PYTHON),
         [
-            sys.executable,
+            str(WATCHER_PYTHON),
             script,
             "watch",
             "--worktree",
@@ -411,10 +417,12 @@ def command_watch_start(args: argparse.Namespace) -> int:
     worktree = check_watch_worktree(Path(args.worktree))
     if session_exists(name):
         raise SystemExit(f"tmux session {name!r} already exists; run watch-stop first")
+    if not WATCHER_PYTHON.exists():
+        raise SystemExit(f"{WATCHER_PYTHON} is missing; build the host worktree's .venv first")
     # Run from a copy, so moving the host worktree never changes the watcher's code.
     copy_scripts(Path(__file__).resolve().parent)
     command = (
-        f"{sys.executable} {SCRIPT_COPY / 'deploy_test_app.py'} watch "
+        f"{WATCHER_PYTHON} {SCRIPT_COPY / 'deploy_test_app.py'} watch "
         f"--worktree {worktree} --interval {args.interval}"
     )
     tmux("new-session", "-d", "-s", name, "-c", str(worktree), command)
