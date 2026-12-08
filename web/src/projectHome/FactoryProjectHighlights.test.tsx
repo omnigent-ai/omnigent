@@ -122,7 +122,7 @@ it("picks the window from its labelled dropdown with the keyboard", async () => 
 
   fireEvent.keyDown(trigger, { key: "Enter" });
   const menu = await screen.findByRole("listbox");
-  // The menu opens below the trigger instead of over it.
+  // Uses popper positioning rather than trigger-aligned positioning.
   expect(menu).toHaveAttribute("data-align-trigger", "false");
   expect(
     within(menu)
