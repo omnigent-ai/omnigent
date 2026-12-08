@@ -462,7 +462,7 @@ def _use_role_form(client: httpx.AsyncClient, form: str) -> None:
         for form in ("inprocess", "http")
         if (state, form) != ("deadline-cancel", "http")
     ]
-    + [("placed-lead-no-runner", "inprocess")],
+    + [("placed-lead-no-runner", form) for form in ("inprocess", "http")],
 )
 async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     client_for: Any,
@@ -477,6 +477,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
         pytest.skip("HTTP archival is a counted no-op")
     two_processes = state.startswith("two-processes")
     archive_failure = state == "two-processes-archive-failure"
+    split_plane = state == "placed-lead-no-runner" and form == "http"
     first = client_for("factory")
     second = client_for("factory") if two_processes else first
     _use_role_form(first, form)
@@ -486,7 +487,7 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
     identities = SqlAlchemyProjectIdentityStore(db_uri)
     claimed = None
     if state == "placed-lead-no-runner":
-        # A saved Lead can look live while its host has no runner; Start must restore it.
+        # Local runner recovery must not mistake a healthy remote Lead for an offline one.
         from omnigent.host.frames import (
             HostLaunchRunnerFrame,
             HostRunnerStatusFrame,
@@ -497,14 +498,29 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
             _answer_workspace_and_launch,
         )
 
+        app = first._transport.app
+        if split_plane:
+            remote = client_for("factory")._transport.app
+            await app.state.role_sessions.aclose()
+            app.state.role_sessions = HttpRoleSessions(
+                token="role-test-token",
+                transport=httpx.ASGITransport(
+                    app=create_session_plane_app(remote, auth=SharedTokenAuth("role-test-token"))
+                ),
+            )
+        else:
+            remote = app
         identity_id = LEAD_IDENTITY_UUID
         started = await _start(first, project_id, identity_id)
         assert started.status_code == 200, started.text
         session_id = started.json()["session_id"]
-        app = first._transport.app
-        host_id = _online_host(app, monkeypatch)
+        host_id = _online_host(remote, monkeypatch)
         store = SqlAlchemyConversationStore(db_uri)
         store.set_host_id(session_id, host_id, workspace="/work/p")
+        if split_plane:
+            store.set_runner_id(session_id, "remote-lead-runner")
+            register_test_runner(remote, "remote-lead-runner", owner=ALICE)
+            assert app.state.host_registry.get(host_id) is None
         launches = []
 
         def answer(connection, payload):
@@ -514,18 +530,24 @@ async def test_role_start_claim_survives_concurrency_and_an_unfinished_create(
                 return
             if isinstance(frame, HostLaunchRunnerFrame):
                 launches.append(frame)
-                register_test_runner(app, token_bound_runner_id(frame.binding_token), owner=ALICE)
+                register_test_runner(
+                    remote, token_bound_runner_id(frame.binding_token), owner=ALICE
+                )
             _answer_workspace_and_launch(connection, payload)
 
-        monkeypatch.setattr(app.state.host_registry, "send_text", answer)
+        monkeypatch.setattr(remote.state.host_registry, "send_text", answer)
         resumed = await _start(first, project_id, identity_id)
         assert resumed.status_code == 200, resumed.text
         assert (resumed.json()["session_id"], resumed.json()["created"]) == (session_id, False)
-        assert len(launches) == 1, resumed.json()
+        assert len(launches) == (0 if split_plane else 1), resumed.json()
         session = store.get_conversation(session_id)
         assert session is not None and not session.archived
-        assert session.runner_id == token_bound_runner_id(launches[0].binding_token)
-        assert app.state.tunnel_registry.get(session.runner_id) is not None
+        assert session.runner_id == (
+            "remote-lead-runner"
+            if split_plane
+            else token_bound_runner_id(launches[0].binding_token)
+        )
+        assert remote.state.tunnel_registry.get(session.runner_id) is not None
         assert identities.get_identity(project_id, identity_id).active_session_id == session_id
         return
     if state.startswith("deadline-"):
