@@ -334,7 +334,8 @@ describe("the live client", () => {
     );
     const feature = { id: "p1", name: "web-app", board: "board" } as const;
     const factory = { ...feature, board: "factory" } as const;
-    const onTicket = { id: "t1", title: "Pick a base branch", number: 14 };
+    const onTicket = { id: "t1", title: "Pick a base branch", number: 14, href: null };
+    const signing = { ...onTicket, ask: null, approved: null };
 
     await runOttoPersonAction(
       { action: "post_comment", project: feature, ticket: onTicket, text: "Use main." },
@@ -349,13 +350,13 @@ describe("the live client", () => {
     await runOttoPersonAction({
       action: "sign_off",
       project: feature,
-      ticket: onTicket,
+      ticket: signing,
       label: "risk-ok",
     });
     await runOttoPersonAction({
       action: "sign_off",
       project: factory,
-      ticket: onTicket,
+      ticket: signing,
       label: "product-ok",
     });
     await runOttoPersonAction({ action: "factory_on", project: feature });

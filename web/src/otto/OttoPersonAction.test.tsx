@@ -16,14 +16,24 @@ vi.mock("./ottoApi", async (importOriginal) => ({
 }));
 
 const project = { id: "p1", name: "web-app", board: "board" } as const;
-const ticket = { id: "t1", title: "Pick a base branch", number: 14 };
+const ticket = {
+  id: "t1",
+  title: "Pick a base branch",
+  number: 14,
+  href: "/projects/p1?ticket=t1",
+};
 const reply: OttoPersonAction = {
   action: "post_comment",
   project,
   ticket,
   text: "Go with main.",
 };
-const signOff: OttoPersonAction = { action: "sign_off", project, ticket, label: "risk-ok" };
+const signOff: Extract<OttoPersonAction, { action: "sign_off" }> = {
+  action: "sign_off",
+  project,
+  ticket: { ...ticket, ask: "OK to ship the branch rename?", approved: "0123456789abcdef0123" },
+  label: "risk-ok",
+};
 const factoryOn: OttoPersonAction = { action: "factory_on", project };
 
 describe('Otto\'s "you do it" buttons', () => {
@@ -86,6 +96,27 @@ describe('Otto\'s "you do it" buttons', () => {
       await screen.findByText("You gave risk-ok on T-14 · Pick a base branch in web-app."),
     ).toBeInTheDocument();
     expect(await screen.findByText("Factory is on for web-app.")).toBeInTheDocument();
+  });
+
+  it("shows what a sign-off answers, the commit it signs and a link to the ticket", async () => {
+    renderWithOtto(<OttoPersonActionView cardId="c2" action={signOff} />);
+
+    expect(screen.getByText("OK to ship the branch rename?")).toBeInTheDocument();
+    expect(screen.getByText("01234567")).toHaveAttribute("title", "0123456789abcdef0123");
+    await userEvent.click(screen.getByRole("link", { name: "Open T-14" }));
+    expect(screen.getByLabelText("location")).toHaveTextContent("/projects/p1");
+  });
+
+  it("says so when the ticket has no open question or approved commit", () => {
+    const bare: OttoPersonAction = {
+      ...signOff,
+      ticket: { ...ticket, href: null, ask: null, approved: null },
+    };
+    renderWithOtto(<OttoPersonActionView cardId="c4" action={bare} />);
+
+    expect(screen.getByText("No open question on this ticket.")).toBeInTheDocument();
+    expect(screen.getByText("No approved commit on this ticket.")).toBeInTheDocument();
+    expect(screen.queryByRole("link")).toBeNull();
   });
 
   it("says what went wrong and lets the person try again", async () => {

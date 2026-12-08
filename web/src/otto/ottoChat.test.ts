@@ -61,7 +61,12 @@ function output(of: FunctionCallItem, body: unknown): FunctionCallOutputItem {
 }
 
 const PROJECT = { id: "p1", name: "web-app", board: "board" };
-const TICKET = { id: "t1", title: "Pick a base branch", number: 14 };
+const TICKET = {
+  id: "t1",
+  title: "Pick a base branch",
+  number: 14,
+  href: "/projects/p1?ticket=t1",
+};
 /** The server's answer to a "you do it" proposal that carries *action*. */
 const checked = (action: unknown) => ({
   object: "assistant.card",
@@ -262,9 +267,23 @@ describe("Otto's chat", () => {
   });
 
   it("reads each person-only action from the server's answer, and nothing else", () => {
-    const signOff = { action: "sign_off", project: PROJECT, ticket: TICKET, label: "risk-ok" };
+    const signOff = {
+      action: "sign_off",
+      project: PROJECT,
+      ticket: { ...TICKET, ask: "OK to ship?", approved: "0123456789abcdef" },
+      label: "risk-ok",
+    };
     const factoryOn = { action: "factory_on", project: { ...PROJECT, board: "board" } };
     expect(personActionFromOutput(JSON.stringify(checked(signOff)))).toEqual(signOff);
+    // Off-app links and anything but a commit SHA are dropped, so the card says there's none.
+    const unsafe = {
+      ...signOff,
+      ticket: { ...TICKET, href: "https://example.com/", ask: " ", approved: "ship it" },
+    };
+    expect(personActionFromOutput(JSON.stringify(checked(unsafe)))).toEqual({
+      ...signOff,
+      ticket: { ...TICKET, href: null, ask: null, approved: null },
+    });
     expect(personActionFromOutput(JSON.stringify(checked(factoryOn)))).toEqual(factoryOn);
     // A harness that wraps the tool's JSON in content blocks.
     const wrapped = JSON.stringify([{ type: "text", text: JSON.stringify(checked(signOff)) }]);

@@ -14,8 +14,13 @@ from omnigent.factory import tickets as factory_tickets
 from omnigent.factory.runtime import FactoryRuntime
 from omnigent.server.assistant_project_reads import ReadProject, resolve_project
 from omnigent.server.needs_you import BOARD_FACTORY
+from omnigent.server.project_landing import APPROVED_LABEL
+from omnigent.server.project_links import ticket_web_path
 from omnigent.stores import ProjectStore
 from omnigent.stores.project_ticket_store import ProjectTicketStore
+
+# The most of a ticket's open question a sign-off card shows.
+ASK_MAX_CHARS = 500
 
 
 def resolve_card_action(
@@ -31,7 +36,8 @@ def resolve_card_action(
     :param action: A :func:`~omnigent.server.assistant_messages.validate_card_action` result.
     :param user_id: The person whose Otto proposes the card.
     :returns: The action, its ``project`` as ``{id, name, board}`` and, for a ticket action, its
-        ``ticket`` as ``{id, title, number}``.
+        ``ticket`` as ``{id, title, number, href}``. A sign-off's ticket also has its open
+        ``ask`` and the ``approved`` commit, each ``None`` when the ticket has none.
     :raises OmnigentError: ``NOT_FOUND`` for a project or ticket the person can't read;
         ``FORBIDDEN`` or ``CONFLICT`` when the person can't turn Factory on for the project.
     """
@@ -51,8 +57,31 @@ def resolve_card_action(
         "id": str(ticket["id"]),
         "title": str(ticket.get("title") or ""),
         "number": number if isinstance(number, int) and not isinstance(number, bool) else None,
+        "href": ticket_web_path(read.project.id, str(ticket["id"])),
     }
+    if action["action"] == "sign_off":
+        resolved["ticket"]["ask"] = _open_question(ticket)
+        resolved["ticket"]["approved"] = _label_value(ticket, APPROVED_LABEL)
     return resolved
+
+
+def _open_question(ticket: dict[str, Any]) -> str | None:
+    """What the ticket's open ask asks: a feature board's ``waiting_on``, Factory's ``ask``."""
+    ask = ticket.get("waiting_on") or ticket.get("ask")
+    question = ask.get("question") if isinstance(ask, dict) else None
+    if not isinstance(question, str):
+        return None
+    return question.strip()[:ASK_MAX_CHARS] or None
+
+
+def _label_value(ticket: dict[str, Any], key: str) -> str | None:
+    for label in ticket.get("labels") or []:
+        if isinstance(label, dict) and label.get("key") == key:
+            value = label.get("value")
+            if not isinstance(value, str):
+                return None
+            return value.strip() or None
+    return None
 
 
 def _check_factory_on(read: ReadProject, factory: FactoryRuntime | None) -> None:

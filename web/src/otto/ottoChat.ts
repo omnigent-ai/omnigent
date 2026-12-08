@@ -52,6 +52,16 @@ export interface PersonActionTicket {
   title: string;
   /** The feature board's ticket number, such as 12 for T-12. */
   number: number | null;
+  /** The ticket on its project's board, in the app. */
+  href: string | null;
+}
+
+/** What a sign-off answers, from the server's own read of the ticket. */
+export interface PersonSignOffContext {
+  /** The ticket's open question or ask, or null when it has none. */
+  ask: string | null;
+  /** The commit its `approved` label names, or null when there is none. */
+  approved: string | null;
 }
 
 /** Something only the person can do, which their own button runs as their request. */
@@ -65,7 +75,7 @@ export type OttoPersonAction =
   | {
       action: "sign_off";
       project: PersonActionProject;
-      ticket: PersonActionTicket;
+      ticket: PersonActionTicket & PersonSignOffContext;
       label: PersonSignOffLabel;
     }
   | { action: "factory_on"; project: PersonActionProject };
@@ -280,7 +290,20 @@ function actionTicket(value: unknown): PersonActionTicket | null {
     id: ticket.id,
     title: typeof ticket.title === "string" ? ticket.title : "",
     number: typeof ticket.number === "number" ? ticket.number : null,
+    href: typeof ticket.href === "string" && isInAppPath(ticket.href) ? ticket.href : null,
   };
+}
+
+const COMMIT_SHA = /^[0-9a-f]{7,64}$/i;
+
+function signOffContext(value: unknown): PersonSignOffContext {
+  const ticket = objectOf(value);
+  const ask = typeof ticket?.ask === "string" && ticket.ask.trim() ? ticket.ask.trim() : null;
+  const approved =
+    typeof ticket?.approved === "string" && COMMIT_SHA.test(ticket.approved)
+      ? ticket.approved
+      : null;
+  return { ask, approved };
 }
 
 /**
@@ -305,7 +328,12 @@ export function personActionFromOutput(output: string | undefined): OttoPersonAc
   }
   const label = PERSON_SIGN_OFF_LABELS.find((known) => known === action.label);
   if (action.action === "sign_off" && label) {
-    return { action: "sign_off", project, ticket, label };
+    return {
+      action: "sign_off",
+      project,
+      ticket: { ...ticket, ...signOffContext(action.ticket) },
+      label,
+    };
   }
   return null;
 }

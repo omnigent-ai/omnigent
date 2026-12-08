@@ -5,6 +5,7 @@ import { useId, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { writeErrorMessage } from "@/lib/factoryApi";
+import { Link } from "@/lib/routing";
 import type { OttoPersonAction, PersonActionTicket } from "./ottoChat";
 import { markPersonActionDone, personActionDone } from "./ottoPersonActionStore";
 import { useRunOttoPersonAction } from "./ottoQueries";
@@ -53,6 +54,25 @@ function doneText(action: OttoPersonAction): string {
     case "factory_on":
       return `Factory is on for ${action.project.name}.`;
   }
+}
+
+/** What a sign-off answers and the commit it signs, as the server read them from the ticket. */
+function SignOffContext({ action }: { action: Extract<OttoPersonAction, { action: "sign_off" }> }) {
+  const { ask, approved } = action.ticket;
+  return (
+    <dl className="grid grid-cols-[max-content_1fr] gap-x-3 gap-y-1 text-sm">
+      <dt className="text-muted-foreground">Answers</dt>
+      <dd className="m-0 whitespace-pre-wrap">{ask ?? "No open question on this ticket."}</dd>
+      <dt className="text-muted-foreground">Commit</dt>
+      <dd className="m-0">
+        {approved ? (
+          <code title={approved}>{approved.slice(0, 8)}</code>
+        ) : (
+          "No approved commit on this ticket."
+        )}
+      </dd>
+    </dl>
+  );
 }
 
 function failedText(action: OttoPersonAction, reason: string): string {
@@ -104,6 +124,7 @@ export function OttoPersonActionView({
   return (
     <div className="flex flex-col gap-2" data-testid="otto-person-action">
       <p className="text-sm text-muted-foreground">{intent(action)}</p>
+      {action.action === "sign_off" && <SignOffContext action={action} />}
       {action.action === "post_comment" &&
         (editing ? (
           <Textarea
@@ -139,6 +160,13 @@ export function OttoPersonActionView({
             onClick={() => setEditing((value) => !value)}
           >
             {editing ? "Done editing" : "Edit"}
+          </Button>
+        )}
+        {action.action === "sign_off" && action.ticket.href && (
+          <Button asChild size="xs" variant="outline">
+            <Link to={action.ticket.href} componentId="otto.card.ticket">
+              {action.ticket.number === null ? "Open the ticket" : `Open T-${action.ticket.number}`}
+            </Link>
           </Button>
         )}
       </div>

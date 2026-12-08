@@ -102,6 +102,37 @@ async def test_a_sign_off_card_shows_the_factory_ticket_and_its_board(board: Wri
     assert action["label"] == "risk-ok"
     assert action["project"]["board"] == "factory"
     assert action["ticket"]["title"] == "Ship the export"
+    # Nothing asked and nothing approved yet: the card says so rather than guessing.
+    assert action["ticket"]["ask"] is None
+    assert action["ticket"]["approved"] is None
+    assert action["ticket"]["href"] == f"/projects/{project}?ticket={ticket}"
+
+
+async def test_a_sign_off_card_shows_the_open_question_and_approved_commit_it_answers(
+    board: Writes,
+) -> None:
+    project = await _feature_project(board.client, ALICE, "Docs")
+    ticket = await _feature_ticket(board, project, "Pick a base branch")
+    sha = "0123456789abcdef0123456789abcdef01234567"
+    asked = await board.client.patch(
+        f"/v1/projects/{project}/tickets/{ticket}",
+        json={
+            "add_labels": [{"key": "needs-human"}, {"key": "approved", "value": sha}],
+            "comment": "OK to ship the branch rename?",
+        },
+        headers=_as(ALICE),
+    )
+    assert asked.status_code == 200, asked.text
+
+    proposed = await _propose(
+        board, {"action": "sign_off", "project": project, "ticket": ticket, "label": "risk-ok"}
+    )
+
+    assert proposed.status_code == 200, proposed.text
+    shown = proposed.json()["do"]["ticket"]
+    assert shown["ask"] == "OK to ship the branch rename?"
+    assert shown["approved"] == sha
+    assert shown["href"] == f"/projects/{project}?ticket={ticket}"
 
 
 async def test_a_factory_card_is_only_for_a_project_the_person_owns_without_factory(
