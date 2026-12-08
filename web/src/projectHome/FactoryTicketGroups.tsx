@@ -1,4 +1,4 @@
-// The ticket board split into lanes by owner. Lanes, counts and each cell's tickets come
+// The ticket board split into lanes by owner or kind. Lanes, counts and each cell's tickets come
 // from the server, so a lane shows even when none of its tickets is on a stage's first
 // page, and every cell pages on its own.
 
@@ -53,9 +53,15 @@ import { StageBadge } from "./FactoryStageAppearance";
 /** Past this many lanes, the rest start collapsed and load their counts when opened. */
 export const OPEN_LANES = TICKET_COUNTS_MAX_LANES;
 
-const GROUP_LABELS: Record<TicketGroup, string> = { owner: "Owner" };
+const GROUP_LABELS: Record<TicketGroup, string> = {
+  owner: "Owner",
+  kind: "Kind",
+};
 
-const NO_VALUE_LABELS: Record<TicketGroup, string> = { owner: "No owner" };
+const NO_VALUE_LABELS: Record<TicketGroup, string> = {
+  owner: "No owner",
+  kind: "No kind",
+};
 
 // Dropped once unobserved, with any read still out cancelled through its abort signal, so
 // reopening a lane or returning to a grouping starts each cell from its first page. A
@@ -89,7 +95,11 @@ function useReportRefusal(error: Error | null, onRefused: () => void) {
 }
 
 function laneLabel(group: TicketGroup, lane: TicketGroupLane): string {
-  return lane.no_value ? NO_VALUE_LABELS[group] : lane.value;
+  return lane.no_value
+    ? NO_VALUE_LABELS[group]
+    : group === "kind"
+      ? (lane.label ?? lane.value)
+      : lane.value;
 }
 
 /** A page's lanes by heading, the lane without a value last; pages keep the server's order. */
