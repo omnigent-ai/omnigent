@@ -65,6 +65,17 @@ function isUpdateSecurityError(message) {
   return /signature|sha512|checksum|not signed|code sign/i.test(message);
 }
 
+/** The failing HTTP status of an electron-updater HTTP error, or null. */
+function failedHttpStatus(err) {
+  const statusCode = err?.statusCode;
+  return Number.isInteger(statusCode) && statusCode >= 400 ? statusCode : null;
+}
+
+/** HTTP failures are never signing failures, whatever their response page says. */
+function isSecurityFailure(err) {
+  return failedHttpStatus(err) === null && isUpdateSecurityError(String(err?.message ?? err));
+}
+
 /**
  * Short, user-facing text for an updater error. electron-updater's HTTP errors
  * carry the request, the whole response body, and headers in `message`, so
@@ -74,8 +85,8 @@ function isUpdateSecurityError(message) {
  * @returns {string}
  */
 function describeUpdateError(err) {
-  const statusCode = err?.statusCode;
-  if (Number.isInteger(statusCode) && statusCode >= 400) {
+  const statusCode = failedHttpStatus(err);
+  if (statusCode !== null) {
     const reason = STATUS_CODES[statusCode];
     const status = reason ? `HTTP ${statusCode} (${reason})` : `HTTP ${statusCode}`;
     const retryHint = statusCode === 429 || statusCode >= 500 ? " Try again later." : "";
@@ -267,7 +278,7 @@ function createDesktopUpdater({
     );
     autoUpdater.on("error", (err) => {
       const msg = String(err?.message ?? err);
-      const isSecurity = isUpdateSecurityError(msg);
+      const isSecurity = isSecurityFailure(err);
       const wasManualCheck = manualCheckInFlight;
       manualCheckInFlight = false;
       console[isSecurity ? "error" : "warn"]("[omnigent] update error:", msg);
@@ -301,12 +312,11 @@ function createDesktopUpdater({
         return undefined;
       })
       .catch((err) => {
-        const msg = String(err?.message ?? err);
         const lastError = describeUpdateError(err);
         if (manualCheckInFlight) {
           manualCheckInFlight = false;
           broadcast({
-            state: isUpdateSecurityError(msg) ? "error-security" : "idle",
+            state: isSecurityFailure(err) ? "error-security" : "idle",
             lastError,
           });
         } else if (!manual && currentUpdateStatus.state === "checking") {
@@ -348,10 +358,9 @@ function createDesktopUpdater({
       .downloadUpdate()
       .then(() => undefined)
       .catch((err) => {
-        const message = String(err?.message ?? err);
         const lastError = describeUpdateError(err);
         broadcast({
-          state: isUpdateSecurityError(message) ? "error-security" : "idle",
+          state: isSecurityFailure(err) ? "error-security" : "idle",
           lastError,
         });
         throw new Error(lastError, { cause: err });

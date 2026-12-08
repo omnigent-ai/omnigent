@@ -32,7 +32,8 @@ const { createHttpError } = require(
 
 const PINNED_ORIGIN = "https://server.example";
 const CHALLENGE_PAGE =
-  "<!DOCTYPE html><html><head><title>Security Checkpoint</title></head><body>" +
+  "<!DOCTYPE html><html><head><title>Security Checkpoint</title>" +
+  '<script src="/challenge.js" integrity="sha512-c2lnbmF0dXJl"></script></head><body>' +
   "<noscript>Enable JavaScript to continue</noscript><script>solveChallenge()</script></body></html>";
 
 /** The error electron-updater raises when the feed answers with an HTML error page. */
@@ -365,6 +366,11 @@ describe("desktop_updater — check errors", () => {
       assert.equal(rejection.cause, err);
       return true;
     });
+    assert.deepEqual(plain(h.updater.getStatus()), { state: "idle", lastError: expected });
+
+    h.autoUpdater.emit("checking-for-update");
+    h.autoUpdater.checkForUpdates = () => Promise.reject(err);
+    await assert.rejects(h.updater.checkForUpdates({ manual: true }), { message: expected });
     assert.deepEqual(plain(h.updater.getStatus()), { state: "idle", lastError: expected });
   });
 });
