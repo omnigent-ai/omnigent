@@ -313,9 +313,10 @@ these cascades.
 
 Deploy migration `4d8e2b7f1a63` before reply writers. Older binaries reject
 unknown revisions at startup, so to roll back, stop reply writers and downgrade to
-`2f989bb985f7` with the newer build. The downgrade only re-stamps the revision:
-the table, its indexes and the summary columns below stay, inert, until a staged
-cleanup. An older binary's comment or conversation deletes can leave orphan reply
+`2f989bb985f7` with the newer build. The downgrade drops only
+`ix_comments_conversation_updated`, which older downgrades would otherwise rebuild
+over removed columns, and re-stamps the revision: the table, its indexes and the
+summary columns below stay, inert, until a staged cleanup. An older binary's comment or conversation deletes can leave orphan reply
 rows; with UUID ids and no foreign keys they are harmless, and that cleanup
 removes them. Upgrading again finds every object present and changes nothing.
 
@@ -331,4 +332,7 @@ contains no body or author identity. The identity-remap command moves
 `comment_replies.created_by` after its main remap commits, in bounded keyset
 batches over `ix_comment_replies_author (workspace_id, created_by,
 conversation_id, comment_id, id)`, one transaction per batch; a rerun resumes an
-interrupted move.
+interrupted move. `ix_comments_conversation_updated (workspace_id,
+conversation_id, updated_at, id)` lets reply writers read the conversation's
+newest comment timestamp with one index seek, so every reply mutation advances the
+conversation fingerprint, MAX(updated_at).

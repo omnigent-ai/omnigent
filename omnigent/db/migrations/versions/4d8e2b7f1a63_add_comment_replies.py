@@ -6,8 +6,9 @@ Revises: 2f989bb985f7
 Deploy schema before reply writers. Older processes ignore the additive table,
 index and summary columns, but they refuse unknown revisions at startup
 (omnigent.db.utils). To roll back, stop reply writers and downgrade to 2f989bb985f7
-with this build, which only re-stamps the revision; an older binary then starts.
-The replies, indexes and summary columns stay, inert, until a staged cleanup. An
+with this build, which drops only ix_comments_conversation_updated and re-stamps
+the revision; an older binary then starts. The replies, their indexes and the
+summary columns stay, inert, until a staged cleanup. An
 older binary's comment or conversation deletes can leave orphan reply rows: they
 have UUID ids and no foreign keys, so they are harmless, and that cleanup removes
 them. Upgrading again finds everything present and changes nothing.
@@ -19,6 +20,8 @@ the parent lock so listings and cap checks never scan a whole thread. The count
 on this existing table defaults to zero for legacy writers and rows.
 The primary-key prefix supports thread/conversation cleanup; the thread index
 supports (created_at, id) pagination, and the author index bounds identity remapping.
+ix_comments_conversation_updated lets reply writers read a conversation's newest
+comment timestamp in O(1).
 SQLite/D1 CHECKs enforce types and bounds.
 Upgrade inspects every object, so committed but unstamped DDL can be retried.
 """
@@ -50,6 +53,11 @@ _INDEXES = (
         "comment_replies",
         "ix_comment_replies_author",
         ["workspace_id", "created_by", "conversation_id", "comment_id", "id"],
+    ),
+    (
+        "comments",
+        "ix_comments_conversation_updated",
+        ["workspace_id", "conversation_id", "updated_at", "id"],
     ),
 )
 
@@ -157,4 +165,8 @@ def _create_replies_table(constraints: list[sa.CheckConstraint]) -> None:
 
 
 def downgrade() -> None:
-    """Re-stamp only: compatibility rollback keeps the additive schema and data."""
+    """Keep the additive schema and data, except one index older downgrades would rebuild."""
+    # Earlier revisions rebuild comments without workspace_id or updated_at, which this
+    # index covers. A guarded DROP INDEX is one statement, so a retry stays safe.
+    if sa.inspect(op.get_bind()).has_index("comments", "ix_comments_conversation_updated"):
+        op.drop_index("ix_comments_conversation_updated", table_name="comments")

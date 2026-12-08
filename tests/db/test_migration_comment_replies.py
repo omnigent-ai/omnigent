@@ -84,6 +84,12 @@ def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
                 "comment_id",
                 "id",
             ],
+            "ix_comments_conversation_updated": [
+                "workspace_id",
+                "conversation_id",
+                "updated_at",
+                "id",
+            ],
         }
         comments = sa.Table("comments", sa.MetaData(), autoload_with=engine)
         with engine.begin() as connection:
@@ -148,14 +154,16 @@ def test_comment_reply_schema(tmp_path: Path, source: str) -> None:
                 config.attributes["connection"] = connection
                 command.downgrade(config, _PREVIOUS)
             assert _get_current_db_revision(engine) == _PREVIOUS
-            # Rollback only re-stamps: every object and row stays for a later cleanup.
+            # Rollback keeps every row and object except the fingerprint index.
             assert _reply_schema_present(engine)
+            assert not sa.inspect(engine).has_index(*_FINGERPRINT_INDEX)
             with engine.connect() as connection:
                 assert connection.execute(sa.select(table.c.id)).scalar_one() == row["id"]
             with engine.begin() as connection:
                 config.attributes["connection"] = connection
                 command.upgrade(config, _REVISION)
             assert _reply_schema_present(engine)
+            assert sa.inspect(engine).has_index(*_FINGERPRINT_INDEX)
             restored = sa.Table("comments", sa.MetaData(), autoload_with=engine)
             with engine.connect() as connection:
                 kept = sa.select(*(restored.c[name] for name in legacy))
@@ -170,6 +178,8 @@ _REPLY_OBJECTS = (
     ("comment_replies", "ix_comment_replies_thread"),
     ("comment_replies", "ix_comment_replies_author"),
 )
+# Downgrade drops this one index; every other object stays.
+_FINGERPRINT_INDEX = ("comments", "ix_comments_conversation_updated")
 
 
 def _reply_schema_present(engine: sa.Engine) -> bool:
@@ -214,6 +224,8 @@ def _remove_reply_schema(engine: sa.Engine, *, keep_summary: bool) -> None:
             operations.drop_table("comment_replies")
         if keep_summary:
             return
+        if sa.inspect(connection).has_index("comments", "ix_comments_conversation_updated"):
+            operations.drop_index("ix_comments_conversation_updated", table_name="comments")
         checks = {
             check["name"] for check in sa.inspect(connection).get_check_constraints("comments")
         }
@@ -260,12 +272,18 @@ def test_retry_after_failed_version_stamp(
             _remove_reply_schema(engine, keep_summary=True)
             assert not sa.inspect(engine).has_table("comment_replies")
         elif case == "index":
-            # The table committed but one index did not: upgrade creates only that index.
+            # Tables committed but not their secondary indexes: upgrade creates only those.
             _migrate_on_one_connection(engine, _REVISION)
             _migrate_on_one_connection(engine, _PREVIOUS, downgrade=True)
-            with _schema_change(engine) as (operations, _connection):
-                operations.drop_index("ix_comment_replies_author", table_name="comment_replies")
-            assert not sa.inspect(engine).has_index("comment_replies", "ix_comment_replies_author")
+            missing = (
+                ("comment_replies", "ix_comment_replies_author"),
+                ("comments", "ix_comments_conversation_updated"),
+            )
+            with _schema_change(engine) as (operations, connection):
+                for table_name, index_name in missing:
+                    if sa.inspect(connection).has_index(table_name, index_name):
+                        operations.drop_index(index_name, table_name=table_name)
+            assert not any(sa.inspect(engine).has_index(*index) for index in missing)
         else:
             assert _reply_schema_present(engine) is downgrading
 
@@ -280,6 +298,7 @@ def test_retry_after_failed_version_stamp(
         _migrate_on_one_connection(engine, target, downgrade=downgrading)
         assert _get_current_db_revision(engine) == target
         assert _reply_schema_present(engine)
+        assert sa.inspect(engine).has_index(*_FINGERPRINT_INDEX) is not downgrading
 
         # Model committed schema changes whose version stamp was not saved.
         with engine.begin() as connection:
@@ -289,6 +308,7 @@ def test_retry_after_failed_version_stamp(
         _migrate_on_one_connection(engine, target, downgrade=downgrading)
         assert _get_current_db_revision(engine) == target
         assert _reply_schema_present(engine)
+        assert sa.inspect(engine).has_index(*_FINGERPRINT_INDEX) is not downgrading
         restored = sa.Table("comments", sa.MetaData(), autoload_with=engine)
         with engine.connect() as connection:
             row = connection.execute(sa.select(*(restored.c[name] for name in legacy))).one()

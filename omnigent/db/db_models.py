@@ -1761,6 +1761,14 @@ class SqlComment(OmnigentBase):
             "last_reply_created_at IS NULL OR typeof(last_reply_created_at) = 'integer'",
             name="ck_comments_last_reply_created_at_integer",
         ).ddl_if(callable_=_on_sqlite_family),
+        # Reply writers read a conversation's newest comment timestamp in O(1).
+        Index(
+            "ix_comments_conversation_updated",
+            "workspace_id",
+            "conversation_id",
+            "updated_at",
+            "id",
+        ),
     )
 
 
