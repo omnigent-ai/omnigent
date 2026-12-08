@@ -31,6 +31,7 @@ import {
   TRIGGER_TEMPLATES,
   encodeTriggerPrompt,
   emptyTriggerFields,
+  stripTriggerHeader,
 } from "@/components/scheduled/triggerTemplates";
 import { SidebarDataProvider } from "@/hooks/useSidebarData";
 import { listScheduledTasks } from "@/lib/scheduledTasksApi";
@@ -537,7 +538,6 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
       source: "jira",
       ...emptyTriggerFields("jira"),
       linkBack: false,
-      linkBackTouched: true,
       instructions: "Triage incoming work.",
       scope: "PAY",
       worker: { placement: "same_host", agentId: null, model: "", effort: "", permissionMode: "" },
@@ -639,28 +639,46 @@ it("opens board Connections, keeps stale rows and distinguishes task and run sta
   await waitFor(() =>
     expect(screen.queryByRole("heading", { name: "Connections", hidden: true })).toBeNull(),
   );
-  // A saved explicit refusal must survive a provider switch through the real edit/save path.
+  // Saved refusals must survive the real edit/save path, including servers without headers.
   const task = (await listScheduledTasks()).find((row) => row.id === "never")!;
   view.unmount();
-  mount(
-    <SidebarDataProvider identityReady={false}>
-      <CreateScheduledTaskDialog open onOpenChange={() => undefined} editingTask={task} />
-    </SidebarDataProvider>,
-    undefined,
-    CONNECTIONS_INFO,
-  );
-  await waitFor(() => expect(screen.getByLabelText("Automation title")).toHaveValue(task.name));
-  fireEvent.click(screen.getByTestId("task-trigger-type"));
-  fireEvent.click(await screen.findByTestId("task-trigger-type-linear"));
-  fireEvent.change(screen.getByTestId("task-trigger-scope"), { target: { value: "PAY" } });
-  const update = screen.getByTestId("create-scheduled-task-submit");
-  await waitFor(() => expect(update).toBeEnabled());
-  fireEvent.click(update);
-  await waitFor(() => expect(server.taskEdits).toHaveLength(1));
-  const updatedPrompt = String(server.taskEdits[0].prompt);
-  expect(decodeTriggerPrompt(updatedPrompt)?.source).toBe("linear");
-  expect(decodeTriggerPrompt(updatedPrompt)?.linkBack).toBe(false);
-  expect(updatedPrompt).not.toContain("Post each pending link-back");
+  async function editAndSave(headers: boolean) {
+    const editor = mount(
+      <SidebarDataProvider identityReady={false}>
+        <CreateScheduledTaskDialog
+          open
+          onOpenChange={() => undefined}
+          editingTask={{ ...task, prompt: headers ? task.prompt : stripTriggerHeader(task.prompt) }}
+        />
+      </SidebarDataProvider>,
+      undefined,
+      { ...CONNECTIONS_INFO, scheduled_task_trigger_headers: headers },
+    );
+    await waitFor(() => expect(screen.getByLabelText("Automation title")).toHaveValue(task.name));
+    fireEvent.click(screen.getByTestId("task-trigger-type"));
+    fireEvent.click(await screen.findByTestId("task-trigger-type-linear"));
+    fireEvent.change(screen.getByTestId("task-trigger-scope"), { target: { value: "PAY" } });
+    expect(
+      screen.getByRole("checkbox", { name: "Comment the session link on the issue" }),
+    ).not.toBeChecked();
+    const editsBefore = server.taskEdits.length;
+    const update = screen.getByTestId("create-scheduled-task-submit");
+    await waitFor(() => expect(update).toBeEnabled());
+    fireEvent.click(update);
+    await waitFor(() => expect(server.taskEdits).toHaveLength(editsBefore + 1));
+    const updatedPrompt = String(server.taskEdits[editsBefore].prompt);
+    if (headers) {
+      expect(decodeTriggerPrompt(updatedPrompt)?.source).toBe("linear");
+      expect(decodeTriggerPrompt(updatedPrompt)?.linkBack).toBe(false);
+    } else {
+      expect(decodeTriggerPrompt(updatedPrompt)).toBeNull();
+      expect(updatedPrompt).toContain("Linear");
+    }
+    expect(updatedPrompt).not.toContain("Post each pending link-back");
+    editor.unmount();
+  }
+  await editAndSave(true);
+  await editAndSave(false);
 });
 
 // The real save must retain intake instructions and consent without changing ordinary trigger defaults.

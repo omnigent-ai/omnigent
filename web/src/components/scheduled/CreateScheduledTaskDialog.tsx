@@ -1775,7 +1775,11 @@ export function CreateScheduledTaskDialog({
           ? saved.savedFields!
           : (editSourceDrafts.current[next] ?? { ...emptyTriggerFields(next), instructions })),
       };
-      if (triggerFields.linkBackTouched) {
+      if (trigger === null) {
+        // A headerless prompt cannot prove consent to post to a different source.
+        nextFields.linkBack = Boolean(nextFields.linkBackTouched && nextFields.linkBack);
+        nextFields.linkBackTouched = true;
+      } else if (!triggerFields.linkBack || triggerFields.linkBackTouched) {
         const defaults = emptyTriggerFields(next);
         const canKeepChoice = !triggerFields.linkBack || defaults.linkBack;
         nextFields.linkBack = canKeepChoice ? triggerFields.linkBack : defaults.linkBack;
