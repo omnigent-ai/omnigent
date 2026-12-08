@@ -181,18 +181,25 @@ async def test_a_project_that_has_not_turned_factory_on_reads_only_its_own_row(
     project_id = await _project(client, db_uri, opted_in=not owner_enabled)
     _share(db_uri, project_id, LEVEL_EDIT)
     provider.calls.clear()
+    core_read_counts = {
+        ("POST", "/v1/projects/{project_id}/identities/{identity_id}/session"): int(owner_enabled),
+    }
     for method, path in _factory_routes(app):
         if "{project_id}" not in path or (method, path) in (OPT_IN, CLEANUP):
             continue
+        if path.startswith("/v1/projects/{project_id}/slack/"):
+            core_read_counts[method, path] = int(owner_enabled)
         for headers in (AS_ALICE, AS_BOB):
             with recorded_statements(db_uri) as statements:
                 response = await client.request(
                     method, _url(path, project_id), json={}, headers=headers
                 )
             assert response.status_code == 404, (method, path, response.text)
-            [read] = _counted(statements)
-            assert "FROM projects" in read, (method, path)
-            assert not any(table in read for table in GATED_TABLES)
+            reads = _counted(statements)
+            assert len(reads) == core_read_counts.get((method, path), 1), (method, path, reads)
+            for read in reads:
+                assert "FROM projects" in read, (method, path)
+                assert not any(table in read for table in GATED_TABLES)
     assert provider.calls == []
 
 
