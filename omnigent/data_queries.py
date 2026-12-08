@@ -19,7 +19,7 @@ import re
 import shlex
 from collections.abc import Callable, Iterator, Mapping
 from dataclasses import dataclass
-from typing import Literal
+from typing import Literal, TypeGuard
 
 from omnigent.policies.builtins._shell import (
     MAX_SHELL_NESTING,
@@ -43,10 +43,14 @@ _MAX_COMMAND_CHARS = 32_000
 _MAX_RESULT_DEPTH = 4
 # Envelope fields a result's payload sits under (MCP content, shell envelopes).
 _RESULT_ENVELOPE_KEYS = ("structuredContent", "content", "stdout", "result", "output", "text")
-# ``scheme://user:password@host`` and ``password=...`` in connection strings.
-# The password runs to the last ``@`` of the word, so an unencoded ``@`` or ``/`` stays masked.
-_URL_PASSWORD = re.compile(r"(://[^/:@\s]*):\S*@")
-_KEYWORD_PASSWORD = re.compile(r"(?i)\b(password|passwd|pwd)\s*=\s*(?:'[^']*'|\"[^\"]*\"|\S+)")
+_MCP_CONTENT_TYPES = frozenset({"text", "image", "audio", "resource", "resource_link"})
+# ``password=...`` in connection strings; URL passwords are masked by ``_mask_url_passwords``.
+_KEYWORD_PASSWORD = re.compile(
+    r"(?i)\b(password|passwd|pwd|sslpassword)\s*=\s*(?:'[^']*'|\"[^\"]*\"|\S+)"
+)
+_WHITESPACE_RUN = re.compile(r"(\s+)")
+# Longest digit string read as a row count, far below Python's int-conversion limit.
+_MAX_COUNT_DIGITS = 18
 # A redirection word: ``>``, ``2>>``, ``&>``, ``<``, ``2>&1``, optionally with its target attached.
 _REDIRECTION = re.compile(r"(?:\d+|&)?(?:>>|>&|<&|<>|>\||>|<)(?P<target>.*)", re.DOTALL)
 _SHORT_FLAG_BUNDLE = re.compile(r"-[A-Za-z]{2,}")
@@ -396,21 +400,20 @@ def classify_tool_call(
     :returns: The first match in precedence order, or ``None``.
     """
     args = _arguments(arguments)
-    rules = active_rules(spec)
     server, tool = split_mcp_tool_name(name)
-    for rule, origin in rules:
-        if not rule.is_shell and _mcp_rule_matches(rule, name, server, tool):
+    # Parsed on the first shell rule; each rule tries the chain's commands in order.
+    invocations: list[list[str]] | None = None
+    for rule, origin in active_rules(spec):
+        if rule.is_shell:
+            if invocations is None:
+                is_shell = _is_shell_tool(name, server, tool)
+                invocations = list(_shell_invocations(args)) if is_shell else []
+            for argv in invocations:
+                query = _shell_query(rule, origin, argv, result)
+                if query is not None:
+                    return query
+        elif _mcp_rule_matches(rule, name, server, tool):
             query = _mcp_query(rule, origin, args, result)
-            if query is not None:
-                return query
-    if not _is_shell_tool(name, server, tool):
-        return None
-    shell_rules = [(rule, origin) for rule, origin in rules if rule.is_shell]
-    if not shell_rules:
-        return None
-    for argv in _shell_invocations(args):
-        for rule, origin in shell_rules:
-            query = _shell_query(rule, origin, argv, result)
             if query is not None:
                 return query
     return None
@@ -540,15 +543,20 @@ def _lookup(document: object, path: str) -> object:
     for part in path.split("."):
         if isinstance(current, Mapping):
             current = current.get(part)
-        elif isinstance(current, list) and _is_ascii_digits(part) and int(part) < len(current):
-            current = current[int(part)]
+        elif isinstance(current, list) and (index := _small_int(part)) is not None:
+            if index >= len(current):
+                return None
+            current = current[index]
         else:
             return None
     return current
 
 
-def _is_ascii_digits(text: str) -> bool:
-    return text.isascii() and text.isdecimal()
+def _small_int(text: str) -> int | None:
+    """*text* as an int when it is at most ``_MAX_COUNT_DIGITS`` ASCII digits, else ``None``."""
+    if len(text) <= _MAX_COUNT_DIGITS and text.isascii() and text.isdecimal():
+        return int(text)
+    return None
 
 
 def _join_statements(values: list[str]) -> str:
@@ -561,7 +569,33 @@ def _join_statements(values: list[str]) -> str:
 
 
 def _redact(source: str) -> str:
-    return _KEYWORD_PASSWORD.sub(r"\1=***", _URL_PASSWORD.sub(r"\1:***@", source))
+    words = _WHITESPACE_RUN.split(source)
+    masked = "".join(_mask_url_passwords(word) for word in words)
+    return _KEYWORD_PASSWORD.sub(r"\1=***", masked)
+
+
+def _mask_url_passwords(word: str) -> str:
+    """
+    Mask ``scheme://user:password@host`` passwords in one whitespace-free word.
+
+    The password runs to the word's last ``@``, so an unencoded ``@`` or ``/``
+    stays masked. Linear in the word's length.
+    """
+    last_at = word.rfind("@")
+    out: list[str] = []
+    start = 0
+    while (scheme := word.find("://", start)) != -1:
+        index = user_start = scheme + 3
+        while index < len(word) and word[index] not in "/:@":
+            index += 1
+        if index < len(word) and word[index] == ":" and last_at > index:
+            out.append(word[start : index + 1] + "***")
+            start = last_at
+            break
+        out.append(word[start:user_start])
+        start = user_start
+    out.append(word[start:])
+    return "".join(out)
 
 
 class _ResultDocuments:
@@ -595,14 +629,24 @@ class _ResultDocuments:
     def row_count(self, locator: DataQueryLocator) -> int | None:
         if locator.output_pattern is not None:
             matches = re.findall(locator.output_pattern, self.output_text())
-            return int(matches[-1]) if matches else None
+            return _small_int(matches[-1]) if matches else None
         if locator.result is None:
             return None
+        whole = locator.result == ""
+        # One text block per row: counted only when no decoded payload has a count.
+        block_rows: int | None = None
+        failed = False
         for document in self._all():
-            count = _count(_lookup(document, locator.result), whole=locator.result == "")
+            failed = failed or (isinstance(document, dict) and document.get("isError") is True)
+            if whole and _is_content_blocks(document):
+                if block_rows is None:
+                    block_rows = sum(1 for block in document if _is_text_block(block))
+                continue
+            count = _count(_lookup(document, locator.result), whole=whole)
             if count is not None:
                 return count
-        return None
+        # A lone text block is a message (an error, "0 rows affected"), not a row.
+        return block_rows if block_rows is not None and block_rows > 1 and not failed else None
 
 
 def _collect_documents(value: object, documents: list[object], depth: int) -> None:
@@ -624,16 +668,32 @@ def _collect_documents(value: object, documents: list[object], depth: int) -> No
         for key in _RESULT_ENVELOPE_KEYS:
             if key in value:
                 _collect_documents(value[key], documents, depth + 1)
-    elif isinstance(value, list) and value and all(_is_text_block(block) for block in value):
+    elif _is_content_blocks(value):
         for block in value:
-            _collect_documents(block["text"], documents, depth + 1)
+            if _is_text_block(block):
+                _collect_documents(block["text"], documents, depth + 1)
 
 
-def _is_text_block(block: object) -> bool:
+def _is_text_block(block: object) -> TypeGuard[dict[str, object]]:
     return (
         isinstance(block, dict)
         and block.get("type") == "text"
         and isinstance(block.get("text"), str)
+    )
+
+
+def _is_content_blocks(value: object) -> TypeGuard[list[object]]:
+    """
+    An MCP content list: typed blocks, at least one of them text.
+
+    Rows whose ``type`` column only holds MCP content types read as blocks too.
+    """
+    return (
+        isinstance(value, list)
+        and any(_is_text_block(block) for block in value)
+        and all(
+            isinstance(block, dict) and block.get("type") in _MCP_CONTENT_TYPES for block in value
+        )
     )
 
 
@@ -643,8 +703,8 @@ def _count(value: object, *, whole: bool) -> int | None:
         return None
     if isinstance(value, int):
         return value if value >= 0 else None
-    if isinstance(value, str) and _is_ascii_digits(value):
-        return int(value)
+    if isinstance(value, str):
+        return _small_int(value)
     if isinstance(value, list) and (
         not whole or all(isinstance(row, dict | list) for row in value)
     ):
@@ -656,7 +716,12 @@ def _count(value: object, *, whole: bool) -> int | None:
 def _shell_invocations(args: Mapping[str, object]) -> Iterator[list[str]]:
     """Each real command a shell call runs, as argv, wrappers and env prefixes removed."""
     command = args.get("command", args.get("cmd"))
-    if isinstance(command, list) and command and all(isinstance(word, str) for word in command):
+    if (
+        isinstance(command, list)
+        and command
+        and all(isinstance(word, str) for word in command)
+        and sum(len(word) + 1 for word in command) <= _MAX_COMMAND_CHARS
+    ):
         yield from _argv_invocations(list(command), 0)
     elif isinstance(command, str) and command.strip() and len(command) <= _MAX_COMMAND_CHARS:
         yield from _command_invocations(command, 0)

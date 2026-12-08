@@ -4336,7 +4336,8 @@ class SessionDataQuery(BaseModel):
     :param call_id: The tool call's ID, e.g. ``"toolu_01"``.
     :param response_id: The turn that made the call, e.g. ``"resp_abc"``.
     :param output_item_id: The ``function_call_output`` item's ID, or
-        ``None`` while the call has no recorded output.
+        ``None`` when the page found none: the call is still running, or its
+        output lies past the page's bounded read beyond the call.
     :param tool_name: The recorded tool name, e.g. ``"Bash"``.
     :param kind: ``"query"`` when the call carries SQL, ``"source"`` when it
         only reads a data source.

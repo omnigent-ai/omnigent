@@ -13,9 +13,10 @@ from dataclasses import dataclass
 from fastapi import APIRouter, Query, Request
 
 from omnigent.data_queries import classify_tool_call
-from omnigent.entities import ConversationItem
+from omnigent.entities import Conversation, ConversationItem
 from omnigent.entities.conversation import FunctionCallData, FunctionCallOutputData
 from omnigent.runtime.agent_cache import AgentCache
+from omnigent.runtime.policies.builder import _resolve_sub_agent_spec
 from omnigent.server.auth import LEVEL_READ, AuthProvider
 from omnigent.server.routes._auth_helpers import get_user_id as _get_user_id
 from omnigent.server.routes._auth_helpers import (
@@ -158,6 +159,22 @@ def _entry(match: _Match, spec: DataQueriesSpec | None) -> SessionDataQuery | No
     )
 
 
+def _session_data_queries_spec(
+    conv: Conversation, agent_store: AgentStore, agent_cache: AgentCache | None
+) -> DataQueriesSpec | None:
+    """
+    The ``data_queries:`` block of the agent the session runs.
+
+    A sub-agent session runs its declared child's spec, not the bundle root's;
+    a ``sub_agent_name`` that names no declared child (a native child's
+    display label) falls back to the root.
+    """
+    root_spec = _load_agent_spec_for_session(conv, agent_store, agent_cache=agent_cache)
+    if root_spec is None:
+        return None
+    return (_resolve_sub_agent_spec(root_spec, conv) or root_spec).data_queries
+
+
 def register_data_queries_routes(
     router: APIRouter,
     *,
@@ -203,14 +220,12 @@ def register_data_queries_routes(
             conv = await asyncio.to_thread(conversation_store.get_conversation, session_id)
         if conv is None:
             raise _session_not_found()
-        agent_spec = await asyncio.to_thread(
-            _load_agent_spec_for_session, conv, agent_store, agent_cache=agent_cache
-        )
+        spec = await asyncio.to_thread(_session_data_queries_spec, conv, agent_store, agent_cache)
         return await asyncio.to_thread(
             collect_data_queries,
             conversation_store,
             session_id,
-            spec=agent_spec.data_queries if agent_spec is not None else None,
+            spec=spec,
             after=after,
             limit=limit,
         )

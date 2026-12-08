@@ -122,6 +122,45 @@ async def test_session_data_queries_classify_spec_and_builtin_calls(
     assert [entry["call_id"] for entry in rest["data"]] == ["call_mcp", "call_running"]
 
 
+async def test_child_session_data_queries_use_the_child_spec(
+    client: httpx.AsyncClient, db_uri: str
+) -> None:
+    """A declared child's own rules and ``builtins: false`` apply, not its parent's."""
+    child_rules = {
+        "builtins": False,
+        "rules": [{"name": "child_duckdb", "shell": "duckdb", "sql": {"flag": "-c"}}],
+    }
+    bundle = build_agent_bundle(
+        name="analyst",
+        data_queries=_WAREHOUSE_RULES,
+        sub_agents=[{"name": "etl", "data_queries": child_rules}],
+    )
+    parent = await create_test_session(client, name="analyst", bundle=bundle)
+    agent = (await client.get(f"/v1/sessions/{parent['id']}/agent")).json()
+    child_resp = await client.post(
+        "/v1/sessions",
+        json={
+            "agent_id": agent["id"],
+            "parent_session_id": parent["id"],
+            "title": "etl:load",
+            "sub_agent_name": "etl",
+        },
+    )
+    assert child_resp.status_code == 201, child_resp.text
+    child_id = child_resp.json()["id"]
+    store = SqlAlchemyConversationStore(db_uri)
+    store.append(parent["id"], _turn_items())
+    store.append(child_id, _turn_items())
+
+    parent_body = (await client.get(f"/v1/sessions/{parent['id']}/data_queries")).json()
+    child_body = (await client.get(f"/v1/sessions/{child_id}/data_queries")).json()
+
+    assert [entry["rule"] for entry in parent_body["data"]] == ["psql", "warehouse_sql", "duckdb"]
+    assert [
+        (entry["call_id"], entry["rule"], entry["origin"]) for entry in child_body["data"]
+    ] == [("call_running", "child_duckdb", "spec")]
+
+
 async def test_session_data_queries_respect_a_builtins_opt_out(
     client: httpx.AsyncClient, db_uri: str
 ) -> None:

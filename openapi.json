@@ -10650,7 +10650,7 @@
                 "type": "null"
               }
             ],
-            "description": "The `function_call_output` item's ID, or `None` while the call has no recorded output.",
+            "description": "The `function_call_output` item's ID, or `None` when the page found none: the call is still running, or its output lies past the page's bounded read beyond the call.",
             "title": "Output Item Id"
           },
           "response_id": {

@@ -1026,7 +1026,7 @@ def build_agent_bundle(
                 # ``sa["executor"]``.
                 "executor": sa.get("executor", {"config": {"harness": "claude-sdk"}}),
             }
-            for key in ("os_env", "terminals"):
+            for key in ("os_env", "terminals", "data_queries"):
                 if key in sa:
                     sa_config[key] = sa[key]
             if "description" in sa:

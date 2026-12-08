@@ -1490,7 +1490,9 @@ rule is tried. A rule with only `source` marks every call it matches as a data
 source read. A `row_count` is a number, a digit string, or a list (its
 length). Passwords in a source (`postgres://user:secret@host`, `password=...`)
 are masked on a best-effort basis; the session's items still carry the
-arguments as recorded. Spec rules are tried in order, before the built-ins.
+arguments as recorded. Spec rules are tried in declaration order, `mcp` and
+`shell` alike, before the built-ins; the first that matches wins, so a call
+reports one query even when its command chains several.
 
 Built-in patterns cover `psql -c`/`--command`, `bq query`, `duckdb -c`,
 `sqlite3 <db> <sql>`, `mysql -e` and `mariadb -e`, `snowsql -q`,
