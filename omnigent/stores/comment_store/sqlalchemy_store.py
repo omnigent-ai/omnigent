@@ -6,7 +6,7 @@ import json
 import uuid
 from typing import Literal, cast
 
-from sqlalchemy import Engine, and_, delete, func, or_, select, tuple_
+from sqlalchemy import Engine, delete, func, select, tuple_
 from sqlalchemy.engine import CursorResult
 from sqlalchemy.orm import Session
 
@@ -22,6 +22,7 @@ from omnigent.db.enum_codecs import (
     encode_comment_reply_author_kind,
     encode_comment_status,
 )
+from omnigent.db.keyset import keyset_after
 from omnigent.db.query_context import query_name_scope
 from omnigent.db.utils import (
     NamedManagedSessionMaker,
@@ -531,18 +532,13 @@ class SqlAlchemyCommentStore(CommentStore):
         if (after_created_at is None) != (after_id is None):
             raise ValueError("after_created_at and after_id must be supplied together")
         stmt = select(SqlCommentReply).where(*self._thread_scope(comment_id, conversation_id))
-        if after_created_at is not None:
+        if after_created_at is not None and after_id is not None:
             stmt = stmt.where(
-                or_(
-                    (SqlCommentReply.created_at > after_created_at)
-                    if order == "asc"
-                    else (SqlCommentReply.created_at < after_created_at),
-                    and_(
-                        SqlCommentReply.created_at == after_created_at,
-                        (SqlCommentReply.id > after_id)
-                        if order == "asc"
-                        else (SqlCommentReply.id < after_id),
-                    ),
+                keyset_after(
+                    self._engine.dialect.name,
+                    (SqlCommentReply.created_at, SqlCommentReply.id),
+                    (after_created_at, after_id),
+                    descending=order == "desc",
                 )
             )
         ordering = (

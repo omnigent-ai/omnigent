@@ -996,6 +996,35 @@ def test_reply_pagination_cap_and_fingerprint(
     page, cursor = store.list_replies(parent.id, conversation_id, limit=100)
     assert [reply.id for reply in page] == [reply.id for reply in expected[:100]]
     assert cursor == (7, page[-1].id)
+    # A late cursor seeks the thread index on (created_at, id) rather than filtering ties.
+    statements: list[tuple[str, Any]] = []
+
+    def capture(
+        _conn: object, _cursor: object, statement: str, parameters: Any, *_args: object
+    ) -> None:
+        if statement.lstrip().upper().startswith("SELECT") and "comment_replies" in statement:
+            statements.append((statement, parameters))
+
+    for order, comparison in (("asc", ">"), ("desc", "<")):
+        statements.clear()
+        event.listen(store._engine, "before_cursor_execute", capture)
+        try:
+            store.list_replies(
+                parent.id,
+                conversation_id,
+                order=order,
+                limit=5,
+                after_created_at=cursor[0],
+                after_id=cursor[1],
+            )
+        finally:
+            event.remove(store._engine, "before_cursor_execute", capture)
+        (statement, parameters), *_ = statements
+        if store._engine.dialect.name == "sqlite":
+            with store._engine.connect() as connection:
+                plan = connection.exec_driver_sql("EXPLAIN QUERY PLAN " + statement, parameters)
+                detail = " ".join(str(row[-1]) for row in plan)
+            assert f"(created_at,id){comparison}(?,?)" in detail, detail
     tail, cursor = store.list_replies(
         parent.id, conversation_id, limit=100, after_created_at=cursor[0], after_id=cursor[1]
     )
