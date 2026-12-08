@@ -1,3 +1,4 @@
+// Guards sidebar row actions and their ownership and archive boundaries.
 import { chooseSidebarOwners } from "@/test/sidebarMockHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -1535,82 +1536,26 @@ describe("pinned row project flyout", () => {
   });
 });
 
-describe("two-step move menu", () => {
-  it.each([false, true])("offers searchable Projects and Nests (mobile=%s)", async (mobile) => {
-    mocks.isMobile = mobile;
-    mocks.projects = ["Sprint 42"];
-    const destination = {
-      ...CONV,
-      id: "destination",
-      title: "Destination nest",
-      family: {
-        id: "other",
-        pinned: false,
-        representative_id: "destination",
-        representative_title: "Destination nest",
-      },
-    };
-    mockConversations([
-      { ...CONV, family: { id: "current", representative_id: CONV.id, pinned: false } },
-      destination,
-    ]);
-    const view = renderSidebar(
-      undefined,
-      serverInfo({ sibling_sessions: true, session_nest_moves: true }),
-    );
-    const open = async (item: HTMLElement) => {
-      if (mobile) fireEvent.click(item);
+describe("project move menu", () => {
+  it.each([false, true])(
+    "retains Projects but no longer offers nesting (mobile=%s)",
+    async (mobile) => {
+      mocks.isMobile = mobile;
+      mocks.projects = ["Sprint 42"];
+      mockConversations([CONV]);
+      renderSidebar(undefined, serverInfo({ sibling_sessions: true, session_nest_moves: true }));
+      fireEvent.contextMenu(screen.getByRole("link", { name: /My Session/ }));
+      const move = screen.getByTestId("move-to-project");
+      if (mobile) fireEvent.click(move);
       else {
-        item.focus();
-        fireEvent.keyDown(item, { key: "ArrowRight" });
+        move.focus();
+        fireEvent.keyDown(move, { key: "ArrowRight" });
       }
-    };
-    fireEvent.pointerDown(
-      within(
-        document.querySelector('li[data-sidebar-session-id="conv_1"]') as HTMLElement,
-      ).getByTestId("conversation-actions"),
-      { button: 0 },
-    );
-    expect(screen.queryByRole("menuitem", { name: "Remove from nest" })).toBeNull();
-    await open(screen.getByTestId("move-to-project"));
-    expect(await screen.findByRole("menuitem", { name: "Projects" })).toBeInTheDocument();
-    await open(screen.getByRole("menuitem", { name: "Projects" }));
-    expect(await screen.findByPlaceholderText("Search or create project")).toBeInTheDocument();
-    if (mobile) fireEvent.click(screen.getByTestId("project-picker-back"));
-    await open(screen.getByRole("menuitem", { name: "Nests" }));
-    const search = await screen.findByPlaceholderText("Search nests");
-    fireEvent.change(search, { target: { value: "missing" } });
-    expect(screen.queryByRole("menuitem", { name: "Destination nest" })).toBeNull();
-    fireEvent.change(search, { target: { value: "Destination" } });
-    expect(screen.getByRole("menuitem", { name: "Destination nest" })).toBeInTheDocument();
-    const remote = {
-      ...destination,
-      id: "remote",
-      title: "Member session",
-      family: {
-        ...destination.family,
-        id: "remote",
-        representative_id: "remote",
-        representative_title: "Remote nest",
-      },
-    };
-    mocks.searchRows = [remote];
-    fireEvent.change(search, { target: { value: "Member" } });
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Remote nest" }));
-    expect(mocks.moveToNest.mutate).toHaveBeenCalledWith({ id: CONV.id, destination: remote });
-    view.unmount();
-    renderSidebar(undefined, serverInfo({ sibling_sessions: true, session_nest_moves: true }));
-    fireEvent.pointerDown(
-      within(
-        document.querySelector('li[data-sidebar-session-id="conv_1"]') as HTMLElement,
-      ).getByTestId("conversation-actions"),
-      { button: 0 },
-    );
-    await open(screen.getByTestId("move-to-project"));
-    await open(await screen.findByRole("menuitem", { name: "Nests" }));
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Remove from nest" }));
-    expect(mocks.moveToNest.mutate).toHaveBeenLastCalledWith({ id: CONV.id, destination: null });
-  });
+      expect(await screen.findByPlaceholderText("Search or create project")).toBeInTheDocument();
+      expect(screen.queryByRole("menuitem", { name: "Nests" })).toBeNull();
+      expect(screen.queryByRole("menuitem", { name: "Remove from nest" })).toBeNull();
+    },
+  );
 });
 
 describe("mobile in-place project picker", () => {

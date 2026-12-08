@@ -1,3 +1,4 @@
+// Guards sidebar selection ranges and keyboard navigation over visible rows.
 import { conversationPage } from "@/test/sidebarMockHelpers";
 import { renderSidebar } from "@/test/sidebarTestHelpers";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -151,7 +152,7 @@ afterEach(cleanup);
 
 describe("Sidebar shift-click selection", () => {
   it.each([false, true])(
-    "excludes collapsed siblings from shortcuts and bulk ranges (project=%s)",
+    "excludes nested sessions from shortcuts and bulk ranges (project=%s)",
     async (project) => {
       const labels: Record<string, string> = project ? { omni_project: "Alpha" } : {};
       const family = { id: "a", representative_id: "a", pinned: false };
@@ -165,8 +166,7 @@ describe("Sidebar shift-click selection", () => {
         localStorage.setItem(EXPANDED_PROJECT_SECTIONS_STORAGE_KEY, JSON.stringify(["Alpha"]));
       }
       renderSidebar();
-      await screen.findByRole("link", { name: "b" });
-      fireEvent.click(screen.getByRole("button", { name: "Collapse session family" }));
+      await screen.findByRole("link", { name: "a" });
       expect(screen.queryByRole("link", { name: "b" })).toBeNull();
       expect(screen.queryByRole("link", { name: "c" })).toBeNull();
       expect(vi.mocked(useSessionNumberHotkeys).mock.lastCall?.[0]).toEqual(["a", "x"]);
@@ -194,9 +194,8 @@ describe("Sidebar shift-click selection", () => {
         archived: true,
       });
 
-      fireEvent.click(screen.getByRole("button", { name: "Expand session family" }));
-      expect(screen.getByRole("link", { name: "b" })).toBeVisible();
-      expect(vi.mocked(useSessionNumberHotkeys).mock.lastCall?.[0]).toEqual(["a", "c", "b", "x"]);
+      expect(screen.queryByRole("link", { name: "b" })).toBeNull();
+      expect(screen.queryByRole("button", { name: /session family/ })).toBeNull();
     },
   );
 
@@ -380,7 +379,7 @@ describe("Sidebar shift-click selection", () => {
     },
   );
 
-  it("includes a collapsed folder's held open session and its family in a projects-scope range", async () => {
+  it("includes only a collapsed folder's representative in a projects-scope range", async () => {
     projectsMock.push("Alpha", "Beta", "Gamma");
     const family = { id: "fb", representative_id: "b1", pinned: false };
     mockConversations([
@@ -398,8 +397,8 @@ describe("Sidebar shift-click selection", () => {
     fireEvent.click(await screen.findByRole("link", { name: "b1" }));
     fireEvent.click(screen.getByRole("button", { name: "Beta" }));
     expect(screen.queryByRole("link", { name: "b0" })).toBeNull();
-    expect(screen.getByRole("link", { name: "b2" })).toBeVisible();
-    expect(vi.mocked(useSessionNumberHotkeys).mock.lastCall?.[0]).toEqual(["a0", "b1", "b2", "g0"]);
+    expect(screen.queryByRole("link", { name: "b2" })).toBeNull();
+    expect(vi.mocked(useSessionNumberHotkeys).mock.lastCall?.[0]).toEqual(["a0", "b1", "g0"]);
 
     fireEvent.pointerDown(screen.getByRole("button", { name: "Project list actions" }), {
       button: 0,
@@ -409,18 +408,13 @@ describe("Sidebar shift-click selection", () => {
     fireEvent.click(await screen.findByRole("link", { name: "a0" }));
     fireEvent.click(screen.getByRole("link", { name: "g0" }), { shiftKey: true });
     await waitFor(() => {
-      expect(screen.getByText("4 selected")).toBeInTheDocument();
+      expect(screen.getByText("3 selected")).toBeInTheDocument();
     });
     fireEvent.click(screen.getByTestId("bulk-archive"));
     await waitFor(() => {
       expect(bulkArchiveMock.mutate).toHaveBeenCalledTimes(1);
     });
-    expect([...bulkArchiveMock.mutate.mock.calls[0][0].ids].sort()).toEqual([
-      "a0",
-      "b1",
-      "b2",
-      "g0",
-    ]);
+    expect([...bulkArchiveMock.mutate.mock.calls[0][0].ids].sort()).toEqual(["a0", "b1", "g0"]);
   });
 
   it("keeps a selected folder session in bulk actions once it moves behind Show more", async () => {

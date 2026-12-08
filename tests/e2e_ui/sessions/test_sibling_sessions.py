@@ -1,8 +1,7 @@
-"""Sibling CUJs through real replicas, hosts and runners; local sandbox provider."""
+"""Guard family navigation, shared compute and survivor lifecycle through real replicas."""
 
 from __future__ import annotations
 
-import asyncio
 import os
 import re
 from pathlib import Path
@@ -85,10 +84,8 @@ async def _drive(rig: ManagedReplicas) -> None:
                     async def add_agent(
                         session_id: str, prompt: str, *, fresh: bool = False
                     ) -> str:
-                        row = page.locator(f'li[data-sidebar-session-id="{session_id}"]').first
-                        await expect(row).to_be_visible()
-                        await row.hover()
-                        await row.get_by_test_id("conversation-actions").click()
+                        await page.goto(f"{rig.ui}/c/{session_id}")
+                        await page.get_by_test_id("header-conversation-actions").click()
                         await page.screenshot(path=str(evidence / "add-agent-menu.png"))
                         await page.get_by_role(
                             "menuitem", name="Add nested agent", exact=True
@@ -142,35 +139,22 @@ async def _drive(rig: ManagedReplicas) -> None:
                     assert sibling["family"]["representative_id"] == source_id
                     await expect(
                         page.locator(f'li[data-sidebar-session-id="{sibling_id}"]')
-                    ).to_have_attribute("data-sibling-session", "true")
+                    ).to_have_count(0)
                     fresh_id = await add_agent(sibling_id, "Implement the client", fresh=True)
                     fresh = (await client.get(f"{rig.a}/v1/sessions/{fresh_id}")).json()
                     assert fresh["host_id"] != source_host
                     assert fresh["family"]["id"] == sibling["family"]["id"]
                     await expect(
                         page.locator(f'li[data-sidebar-session-id="{fresh_id}"]')
-                    ).to_have_attribute("data-sibling-session", "true")
-                    representative_label = (
-                        await page.locator(f'li[data-sidebar-session-id="{source_id}"]')
-                        .get_by_text("Coordinator", exact=True)
-                        .bounding_box()
-                    )
-                    sibling_label = (
-                        await page.locator(f'li[data-sidebar-session-id="{sibling_id}"]')
-                        .get_by_text("Research the API", exact=True)
-                        .bounding_box()
-                    )
-                    representative_box, sibling_box = [
-                        await page.locator(
-                            f'li[data-sidebar-session-id="{row_id}"]'
-                        ).bounding_box()
-                        for row_id in (source_id, sibling_id)
-                    ]
-                    assert representative_label and sibling_label
-                    assert representative_box and sibling_box
-                    # The nested row steps in; its title lines up with the representative's.
-                    assert sibling_box["x"] >= representative_box["x"] + 16
-                    assert sibling_label["x"] == representative_label["x"]
+                    ).to_have_count(0)
+                    await page.goto(f"{rig.ui}/c/{source_id}?panel=agents")
+                    nested = page.get_by_role("region", name="Nested sessions", exact=True)
+                    await expect(
+                        nested.get_by_role("link", name="Implement the client Open")
+                    ).to_be_visible()
+                    await nested.get_by_role("link", name="Research the API Open").click()
+                    await expect(page).to_have_url(re.compile(f"/c/{sibling_id}\\?panel=agents$"))
+                    await expect(nested).to_be_visible()
                     await page.screenshot(path=str(evidence / "siblings-two-sandboxes.png"))
                     representative = page.locator(f'li[data-sidebar-session-id="{source_id}"]')
                     await page.mouse.move(1200, 900)
@@ -188,9 +172,8 @@ async def _drive(rig: ManagedReplicas) -> None:
                     ).to_have_css("opacity", "0")
                     await page.screenshot(path=str(evidence / "family-actions-at-rest.png"))
                     # The clicked member's sandbox is the only ephemeral host in its picker.
-                    row = page.locator(f'li[data-sidebar-session-id="{fresh_id}"]')
-                    await row.hover()
-                    await row.get_by_test_id("conversation-actions").click()
+                    await page.goto(f"{rig.ui}/c/{fresh_id}")
+                    await page.get_by_test_id("header-conversation-actions").click()
                     await page.get_by_role("menuitem", name="Add nested agent", exact=True).click()
                     await page.get_by_test_id("new-chat-landing-host-chip").click()
                     hosts = (await client.get(f"{rig.a}/v1/hosts")).json()["hosts"]
@@ -208,44 +191,40 @@ async def _drive(rig: ManagedReplicas) -> None:
                         f"{rig.a}/v1/sessions/{sibling_id}",
                         lambda row: row.get("family", {}).get("pinned") is True,
                     )
-                    # Pinned peers disappear immediately; Undo restores their family position.
                     for archived_id in (fresh_id, source_id):
+                        await page.goto(f"{rig.ui}/c/{archived_id}")
+                        await page.get_by_test_id("header-conversation-actions").click()
+                        await page.get_by_test_id("header-archive-conversation").click()
+                        await _poll(
+                            client,
+                            f"{rig.a}/v1/sessions/{archived_id}",
+                            lambda row: row.get("archived") is True,
+                        )
                         row = page.locator(f'li[data-sidebar-session-id="{archived_id}"]')
-                        await row.hover()
-                        await row.get_by_test_id("conversation-actions").click()
-                        await page.get_by_test_id("archive-conversation").click()
                         await expect(row).to_have_count(0)
                         representative_id = sibling_id if archived_id == source_id else source_id
                         await expect(
-                            page.locator(
-                                f'li[data-sidebar-session-id="{representative_id}"]'
-                            ).get_by_role("button", name="Collapse session family")
+                            page.locator(f'li[data-sidebar-session-id="{representative_id}"]')
                         ).to_be_visible()
                         await (
                             page.get_by_test_id("archive-undo-toast-item")
                             .get_by_role("button", name="Undo")
                             .click()
                         )
-                        await expect(row).to_have_count(1)
+                        await _poll(
+                            client,
+                            f"{rig.a}/v1/sessions/{archived_id}",
+                            lambda row: row.get("archived") is False,
+                        )
+                        await expect(row).to_have_count(1 if archived_id == source_id else 0)
                         await expect(
-                            page.locator(f'li[data-sidebar-session-id="{source_id}"]').get_by_role(
-                                "button", name="Collapse session family"
-                            )
+                            page.locator(f'li[data-sidebar-session-id="{source_id}"]')
                         ).to_be_visible()
                     # Delete through the UI and prove the same-host sibling can still work.
                     row = page.locator(f'li[data-sidebar-session-id="{source_id}"]')
                     await row.hover()
                     await row.get_by_test_id("conversation-actions").click()
                     await page.get_by_test_id("delete-conversation").click()
-                    release_delete = asyncio.Event()
-
-                    async def delay_delete(route):
-                        if route.request.method == "DELETE":
-                            await release_delete.wait()
-                        await route.continue_()
-
-                    delete_url = f"**/v1/sessions/{source_id}*"
-                    await page.route(delete_url, delay_delete)
                     await (
                         page.get_by_role("dialog")
                         .get_by_role("button", name="Delete", exact=True)
@@ -254,33 +233,19 @@ async def _drive(rig: ManagedReplicas) -> None:
                     await expect(
                         page.locator(f'li[data-sidebar-session-id="{source_id}"]')
                     ).to_have_count(0)
-                    try:
-                        await expect(
-                            page.locator(f'li[data-sidebar-session-id="{fresh_id}"]')
-                        ).to_have_attribute("data-sibling-session", "true")
-                        await expect(
-                            page.locator(
-                                f'li[data-sidebar-session-id="{sibling_id}"]'
-                            ).get_by_role("button", name="Collapse session family")
-                        ).to_be_visible()
-                        await page.screenshot(path=str(evidence / "family-delete-pending.png"))
-                    finally:
-                        release_delete.set()
-                        await page.unroute(delete_url, delay_delete)
                     promoted = await _poll(
                         client,
                         f"{rig.a}/v1/sessions/{sibling_id}",
                         lambda row: row.get("family", {}).get("representative_id") == sibling_id,
                     )
                     await expect(
-                        page.locator(f'li[data-sidebar-session-id="{sibling_id}"]').get_by_role(
-                            "button", name="Collapse session family"
-                        )
+                        page.locator(f'li[data-sidebar-session-id="{sibling_id}"]')
                     ).to_be_visible()
                     assert promoted["host_id"] == source_host
                     assert (
                         Path(source["workspace"]) / "keep.txt"
                     ).read_text() == "Shared workspace must survive\n"
+                    await page.goto(f"{rig.ui}/c/{sibling_id}")
                     await page.get_by_label("Message the agent").fill("Still here after deletion")
                     await page.get_by_label("Message the agent").press("Enter")
                     await expect(
@@ -302,14 +267,13 @@ async def _drive(rig: ManagedReplicas) -> None:
                         await row.get_by_test_id("conversation-actions").click()
 
                     # Only the representative offers pin actions.
-                    await menu(fresh_id)
-                    await expect(page.get_by_test_id("move-to-project")).to_be_visible()
-                    await expect(page.get_by_test_id("pin-conversation")).to_have_count(0)
+                    await page.goto(f"{rig.ui}/c/{fresh_id}")
+                    await page.get_by_test_id("header-conversation-actions").click()
+                    await expect(page.get_by_test_id("header-move-to-project")).to_have_count(0)
+                    await expect(page.get_by_test_id("header-pin-conversation")).to_have_count(0)
                     await page.keyboard.press("Escape")
                     member_row = page.locator(f'li[data-sidebar-session-id="{fresh_id}"]')
-                    await expect(
-                        member_row.get_by_test_id("quick-pin-conversation")
-                    ).to_have_count(0)
+                    await expect(member_row).to_have_count(0)
                     await page.locator(f'li[data-sidebar-session-id="{sibling_id}"]').first.hover()
                     await (
                         page.locator(f'li[data-sidebar-session-id="{sibling_id}"]')
@@ -322,10 +286,7 @@ async def _drive(rig: ManagedReplicas) -> None:
                         lambda row: row.get("family", {}).get("pinned") is True,
                     )
                     await page.screenshot(path=str(evidence / "family-pinned.png"))
-                    await expect(member_row).to_have_attribute("data-sibling-session", "true")
-                    await expect(
-                        member_row.get_by_test_id("quick-pin-conversation")
-                    ).to_have_count(0)
+                    await expect(member_row).to_have_count(0)
                     await page.locator(f'li[data-sidebar-session-id="{sibling_id}"]').first.hover()
                     await (
                         page.locator(f'li[data-sidebar-session-id="{sibling_id}"]')
@@ -340,7 +301,6 @@ async def _drive(rig: ManagedReplicas) -> None:
                     # Project moves are family-wide.
                     await menu(sibling_id)
                     await page.get_by_test_id("move-to-project").hover()
-                    await page.get_by_role("menuitem", name="Projects", exact=True).hover()
                     await page.get_by_placeholder("Search or create project").fill("Sibling demo")
                     await page.get_by_role(
                         "menuitem", name=re.compile("Create.*Sibling demo")
@@ -354,17 +314,13 @@ async def _drive(rig: ManagedReplicas) -> None:
                         "project_id"
                     ] == filed["project_id"]
                     await page.screenshot(path=str(evidence / "family-project.png"))
-                    # Pinning an expanded folder's family removes every row from that folder.
                     project_header = page.get_by_role("button", name="Sibling demo", exact=True)
                     if await project_header.get_attribute("aria-expanded") == "false":
                         await project_header.locator("[data-section-toggle]").first.click()
                     project_section = project_header.locator("xpath=ancestor::section[1]")
                     member_selector = f'li[data-sidebar-session-id="{fresh_id}"]'
                     member_row = project_section.locator(member_selector)
-                    await expect(member_row).to_have_attribute("data-sibling-session", "true")
-                    await expect(
-                        member_row.get_by_test_id("quick-pin-conversation")
-                    ).to_have_count(0)
+                    await expect(member_row).to_have_count(0)
                     for pinned in (True, False):
                         representative = page.locator(
                             f'li[data-sidebar-session-id="{sibling_id}"]'
@@ -378,12 +334,12 @@ async def _drive(rig: ManagedReplicas) -> None:
                                 row.get("family", {}).get("pinned") is expected
                             ),
                         )
-                        for member_id in (sibling_id, fresh_id):
-                            selector = f'li[data-sidebar-session-id="{member_id}"]'
-                            await expect(page.locator(selector)).to_have_count(1)
-                            await expect(project_section.locator(selector)).to_have_count(
-                                0 if pinned else 1
-                            )
+                        selector = f'li[data-sidebar-session-id="{sibling_id}"]'
+                        await expect(page.locator(selector)).to_have_count(1)
+                        await expect(project_section.locator(selector)).to_have_count(
+                            0 if pinned else 1
+                        )
+                        await expect(page.locator(member_selector)).to_have_count(0)
                     # Ordinary Fork stays standalone and can reuse this sandbox.
                     await menu(sibling_id)
                     await page.get_by_test_id("fork-conversation").click()
@@ -445,7 +401,7 @@ async def _drive(rig: ManagedReplicas) -> None:
                         record_video_dir=str(evidence),
                         record_video_size={"width": 390, "height": 844},
                     ) as phone:
-                        await phone.goto(f"{rig.ui}/c/{sibling_id}")
+                        await phone.goto(f"{rig.ui}/c/{fresh_id}")
                         await phone.get_by_test_id("header-conversation-actions").click()
                         await phone.get_by_role(
                             "menuitem", name="Add nested agent", exact=True
@@ -458,7 +414,10 @@ async def _drive(rig: ManagedReplicas) -> None:
                         project = phone.get_by_role("button", name="Sibling demo", exact=True)
                         if await project.get_attribute("aria-expanded") == "false":
                             await project.locator("[data-section-toggle]").first.click()
-                        row = phone.locator(f'li[data-sidebar-session-id="{fresh_id}"]').first
+                        await expect(
+                            phone.locator(f'li[data-sidebar-session-id="{fresh_id}"]')
+                        ).to_have_count(0)
+                        row = phone.locator(f'li[data-sidebar-session-id="{sibling_id}"]').first
                         await row.scroll_into_view_if_needed()
                         box = await row.bounding_box()
                         assert box is not None
@@ -486,7 +445,7 @@ async def _drive(rig: ManagedReplicas) -> None:
                         ).click()
                         await expect(
                             phone.get_by_test_id("sibling-composer-context")
-                        ).to_contain_text("Implement the client")
+                        ).to_contain_text("Research the API")
                         await expect(
                             phone.get_by_test_id("new-chat-landing-host-chip")
                         ).to_have_attribute("aria-label", re.compile("Host: .+, Online"))

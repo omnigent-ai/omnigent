@@ -41,7 +41,6 @@ import { useInertRef } from "@/hooks/useInertRef";
 import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { useMenuGuardedTooltip } from "@/hooks/useMenuGuardedTooltip";
 import { useSidebarDisplayPagination } from "@/hooks/useSidebarDisplayPagination";
-import { useStableArray } from "@/hooks/useStableArray";
 import { useSidebarWorkingIds } from "@/hooks/useSidebarWorkingIds";
 import { useSidebarData, useSidebarView, type SidebarListQuery } from "@/hooks/useSidebarData";
 import { useArchivedSessions } from "@/hooks/useScopeCache";
@@ -214,7 +213,6 @@ import {
   useProjects,
   useProjectSessions,
   useMoveToProject,
-  useMoveToNest,
   useSessionSearch,
   useDeleteProject,
   useRenameProject,
@@ -229,7 +227,11 @@ import {
   useRenameConversation,
   useAutomationsEnabled,
 } from "@/hooks/useConversations";
-import { fetchConversationById, useOpenSessionRow } from "@/hooks/useOpenSessionRow";
+import {
+  fetchConversationById,
+  useCachedSessionMetadata,
+  useOpenSessionRow,
+} from "@/hooks/useOpenSessionRow";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { ProjectMembersNotMovedError } from "@/lib/projectsApi";
 import { useHosts, type Host } from "@/hooks/useHosts";
@@ -2140,6 +2142,7 @@ function ProjectFolder({
       sortConversations(
         [...byId.values()].filter(
           (c) =>
+            !isIndentedSibling(c) &&
             (c.archived === true) === archived &&
             sessionInSidebarFolder(c, { id: projectId, name }, viewerId, includeSharedRuns) &&
             (archived || !isSessionPinned(c, pinnedSet)),
@@ -2768,7 +2771,9 @@ function ConversationList({
   // Resolve the active conversation's top-level root once here (rows get a plain
   // `isActive` prop, not their own query). Falls back to the raw id while the
   // parent walk loads — a top-level session resolves to itself.
-  const activeRootSessionId = useActiveRootSessionId(activeId ?? null);
+  const activeTreeRootId = useActiveRootSessionId(activeId ?? null);
+  const activeTreeRoot = useCachedSessionMetadata(activeTreeRootId);
+  const activeRootSessionId = activeTreeRoot?.family?.representative_id ?? activeTreeRootId;
   const resolvedActiveId = activeRootSessionId ?? activeId ?? null;
   // All loaded conversations from the single paginated list (for the flat
   // session list; pinned rows are merged in from the server pinned query).
@@ -2845,7 +2850,10 @@ function ConversationList({
     [draftBackfills, authoritativeRows],
   );
   const allConversations = useMemo(
-    () => withNestedSessionDrafts(authoritativeRows, nestedDrafts, unavailableDraftRows),
+    () =>
+      withNestedSessionDrafts(authoritativeRows, nestedDrafts, unavailableDraftRows).filter(
+        (row) => !isIndentedSibling(row) && !row.nested_draft_source_id,
+      ),
     [authoritativeRows, nestedDrafts, unavailableDraftRows],
   );
   useEffect(() => {
@@ -3432,45 +3440,6 @@ function ConversationList({
   // target — you can't file sessions there. The kebab "Move session" menu + the
   // pin button remain the keyboard-accessible session actions.
   const moveToProject = useMoveToProject();
-  const moveToNest = useMoveToNest();
-  const nestMovesSupported = serverInfo !== "loading" && serverInfo.session_nest_moves === true;
-  const moveNest = useStableCallback((id: string, destination: Conversation | null) => {
-    if (moveToNest.isPending) return;
-    if (destination?.family) {
-      setCollapsedFamilies(
-        (previous) => new Set([...previous].filter((key) => key !== destination.family!.id)),
-      );
-      const project =
-        projects.find((p) => p.id === destination.project_id)?.name ??
-        destination.labels[PROJECT_LABEL_KEY];
-      if (project) expandProject(project);
-    }
-    moveToNest.mutate({ id, destination });
-  });
-  const canJoinNests = serverInfo !== "loading" && serverInfo.sibling_sessions === true;
-  // Every row reads this context, so it must not change when an unrelated row
-  // does (a background turn edge): keep the destinations array while its rows are the same.
-  const ownedNestRows = useStableArray(
-    useMemo(
-      () =>
-        allConversations.filter(
-          (row) => row.family && !row.archived && isOwnedByViewer(row, viewerId),
-        ),
-      [allConversations, viewerId],
-    ),
-  );
-  const nestMoveValue = useMemo(
-    () =>
-      nestMovesSupported
-        ? {
-            destinations: ownedNestRows,
-            move: moveNest,
-            canJoin: canJoinNests,
-            saving: moveToNest.isPending,
-          }
-        : null,
-    [nestMovesSupported, ownedNestRows, moveNest, canJoinNests, moveToNest.isPending],
-  );
   // The session currently being dragged (id + source project + pinned state), or
   // null. Set on drag start, cleared on end/cancel; drives the DragOverlay
   // preview and which drop zones light up (ungroup only for a filed session, pin
@@ -3559,20 +3528,6 @@ function ConversationList({
       setActiveDrag(null);
       setOverPin(null);
       if (!dragged) return;
-      if (
-        event.active.data.current?.canMoveNest &&
-        event.over?.data.current?.type === "session-nest"
-      ) {
-        moveNest(dragged.id, event.over.data.current.destination as Conversation);
-        return;
-      }
-      if (
-        event.active.data.current?.canDetachNest &&
-        event.over?.data.current?.type === "detach-nest"
-      ) {
-        moveNest(dragged.id, null);
-        return;
-      }
       const gridTarget = event.over?.data.current as GridDropTarget | undefined;
       if (gridTarget?.type === "session-grid") {
         grids?.split(gridTarget.targetId, dragged.id, gridTarget.edge);
@@ -3651,7 +3606,6 @@ function ConversationList({
       activeDrag,
       grids,
       moveToProject,
-      moveNest,
       expandProject,
       onTogglePinned,
       projects,
@@ -4195,7 +4149,7 @@ function ConversationList({
       serverInfo={serverInfo}
       onActivate={activateRow}
       onReorder={reorderSessions}
-      nestMoves={nestMoveValue}
+      nestMoves={null}
     >
       <DndContext
         sensors={sensors}
@@ -5619,7 +5573,9 @@ function ConversationSection({
       : null;
   // An untitled section is always open — there's no header to collapse it.
   const isCollapsed = title != null && collapsed;
-  const rows = isCollapsed ? (heldConversations ?? []) : conversations;
+  const rows = (isCollapsed ? (heldConversations ?? []) : conversations).filter(
+    (row) => !isIndentedSibling(row) && !row.nested_draft_source_id,
+  );
   const families = sessionFamilyGroups(rows);
   const familyRepresentative = (row: Conversation) =>
     row.family ? families.get(row.family.id)?.[0] : undefined;
@@ -5643,12 +5599,6 @@ function ConversationSection({
     const representative = familyRepresentative(row);
     return representative && representative.id !== row.id ? representative.id : undefined;
   };
-  const familyExpandedState = (row: Conversation) =>
-    row.family &&
-    familyRepresentative(row)?.id === row.id &&
-    families.get(row.family.id)!.length > 1
-      ? !collapsedFamilies.has(row.family.id)
-      : undefined;
   const visibleFamilyRows = orderSessionFamilies(rows, collapsedFamilies);
   const reorderRows = visibleFamilyRows.filter((row) => !isNestedFamilyRow(row));
 
@@ -5775,7 +5725,6 @@ function ConversationSection({
                   familyNestedCount={familyNestedCount(conv)}
                   familyParentTitle={familyParentTitle(conv)}
                   familyParentId={familyParentId(conv)}
-                  familyExpanded={familyExpandedState(conv)}
                   onToggleFamily={() => onToggleFamily(conv.family!.id)}
                   isActive={
                     conv.id === activeConversationId ||

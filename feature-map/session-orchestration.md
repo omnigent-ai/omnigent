@@ -108,8 +108,9 @@ MCP independent creation.
   of the owner's saved workflows, with that workflow's plan already in its
   journal. With workflows disabled, or on a server that doesn't advertise
   `session_create_workflow_id`, the tool refuses it before creating anything.
-  With `sibling_sessions` enabled they share one sidebar family and do not appear
-  as child agents; with it disabled they remain standalone.
+  With `sibling_sessions` enabled they share one session family and appear in
+  the parent's Agents panel under Nested sessions, separately from spawned child
+  agents; with it disabled they remain standalone.
   Managed creation uses the server's configured default sandbox provider. A
   sibling stays in its creator's project, and an unavailable source project is
   rejected before creation; a different requested project makes a standalone

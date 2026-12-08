@@ -10,22 +10,28 @@ the header menu), and each place is a separate entry point.
 ## Sub-features
 
 - `siblings`: **Add nested agent** creates a private, fresh conversation in the
-  same sidebar family. Its composer follows the server's Add Agent destination
+  same session family. Its composer follows the server's Add Agent destination
   policy and offers only the clicked member's ephemeral host among existing
-  managed hosts, preselected. Siblings have one
-  indentation level with curved connectors and are absent from the Agents panel.
+  managed hosts, preselected. Only the family's representative appears in the
+  sidebar, with no family collapse control or nested rows. In the parent's
+  **Agents** panel, the **Nested sessions** group links to the other members.
+  **Show more nested sessions** pages through visible sessions and longer groups;
+  unrelated families never appear. A failed page can be retried without removing
+  the links already loaded. Pages come from the existing account session list,
+  so an old parent may require several **Show more nested sessions** clicks.
+  There is no automatic page scan or per-member fetch. Family metadata is private
+  to its owner: independently shared sessions without it remain visible in the
+  sidebar, and the frontend cannot hide or link another owner's family.
+  **Show archived nested sessions** reveals archived
+  members from an active parent; it is already selected when viewing an archived
+  member. Links keep the Agents panel open and discard file-specific parameters.
   Archive/delete promotes the oldest active member; compute survives while any
   session remains bound. The representative pins/moves the entire family; nested members have no pin
-  action, and legacy individual pins keep their place inside the nest.
-  Opening Add nested agent shows a draft row in the family until creation
-  replaces it. Navigate away and click the draft row to resume its text, attachments,
-  and settings during the same page load. Right-click the draft row and choose
-  **Delete draft** to remove it.
-  Owned active sessions can move into an existing nest by dragging onto its center
-  or choosing **Move session → Nests** in the sidebar menu. Choose a searchable
-  destination, or **Remove from nest** to detach just that session. Dragging a
-  nested member into the session list above or below a nest removes it; a floating
-  **Remove from nest** target is also available without shifting rows.
+  action. Legacy individual pins do not bring nested members back into the sidebar.
+  Add nested agent opens its composer without a sidebar draft placeholder.
+  Direct links still open the nested conversation, while its representative stays
+  highlighted in the sidebar. The nested member's Agents panel offers a link
+  back to the parent. Drag-to-nest and the sidebar's Nests picker are not offered.
   Ordinary forks remain standalone and may reuse the source host.
 
 - `session-grid`: with `grid_sessions_display_ui` (on by default), drag sidebar sessions into a
@@ -996,11 +1002,10 @@ from. Deleting a session an automation runs from asks to Delete both, and leaves
 the automation's page for the automations list. With automations off for the
 caller, the session is deleted alone and its automation pauses at its next run.
 
-**Move session:** choose **Projects** or **Nests**, each with its own search.
-Nests also offers **Remove from nest**. Drag onto a nest row's center to join;
-drop a nested session into the session list above or below a nest to remove it.
-Other rows retain pin/custom ordering. Removal targets appear over the sidebar
-footer, keeping session rows in place and available as drop targets.
+**Move session:** the sidebar's project picker retains its search and filing
+actions. It offers no nesting destination or Remove from nest action. Dragging
+still supports projects, pinning and custom ordering, but cannot join or detach
+a session family.
 
 **Mute a session:** in the sidebar row menu (three-dot or right-click) or the
 project Kanban card menu, choose Mute. In the sidebar, the title dims;
@@ -1070,9 +1075,9 @@ then click Show more under its rows. Opening one of its older sessions from
 the ⌘K / Ctrl+K palette or a link also lists down to that session, once the
 sidebar has loaded it. To change the count or list every session instead,
 use Settings → Appearance → Sidebar. Opening a session never opens its folder:
-a collapsed folder holding the open, unpinned session lists that session and
-its family under its header until you open another session, so nested agents
-stay reachable; a family you collapsed stays collapsed. Moving a session into a
+a collapsed folder holding the open, unpinned session lists its representative
+under its header until you open another session. Nested sessions stay reachable
+through the parent's Agents panel rather than the folder. Moving a session into a
 project still opens that folder. Folders keep listing your sessions while the
 sidebar retries `/v1/me`. A folder whose fetch fails shows "Couldn't load
 sessions." with Retry below any rows it already lists, instead of "No sessions".
@@ -1655,14 +1660,15 @@ feature overrides cannot enable unavailable ticket routes.
   `tests/e2e_ui/sessions/test_header_move_to_project.py::test_header_folder_tag_moves_session_into_existing_project`.
   Repeat from the header menu's Add to project by hand and expect the row to
   regroup under that project.
-- **`siblings`, moving existing sessions:** use an owned active session and nest.
-  Drag into the nest, then onto **Remove from nest** in the footer. Repeat through
-  the sidebar kebab and right-click **Move session → Nests**, search by a nest or
-  member title, and reload to confirm membership. **Projects** retains its own search.
+- **`siblings`, parent navigation:** the sidebar shows only representatives,
+  including across pages and archived/project scopes. Open a parent's Agents
+  panel, page its Nested sessions group and open a member. Direct links to a
+  member keep working and select its parent in the sidebar. The sidebar has no
+  family collapse control, nesting drop target or Nests menu.
 - **`siblings`, collapsed project folder:** component coverage at phone and
   desktop widths in `web/src/shell/Sidebar.heldFamily.test.tsx`. Open a nested
-  session's parent while its project folder is collapsed and expect its nested
-  rows under the folder header, on a phone and on desktop.
+  session or its parent while its project folder is collapsed and expect only
+  the representative under the folder header, on a phone and on desktop.
 - **Right-click menu:**
   `tests/e2e_ui/sessions/test_sidebar_context_menu.py::test_right_click_opens_session_actions_menu`
 - **`project-rename`, project header right-click and three-dot menus:**
@@ -2167,9 +2173,9 @@ Own-environment sibling CUJs: `uv run --no-sync pytest
 This uses real replicas/hosts/runners with local sandbox allocation and a scripted
 model. It covers desktop kebab/right-click/header and mobile long-press/header
 composer navigation, shared/fresh compute, pin/project/fork actions, archive/undo,
-and survivor messaging after representative deletion. It also checks that expanded
-family rows hide actions when not hovered, deletion keeps peers nested before the
-server responds, and only the representative offers family-wide pin actions. Set `OMNIGENT_DEMO_DIR`
+and survivor messaging after representative deletion. It also checks that family
+members stay out of the sidebar, the parent's Agents group opens a member,
+and only the representative offers family-wide pin actions. Set `OMNIGENT_DEMO_DIR`
 outside the checkout to retain recordings.
 The component tests in `web/src/shell/HeaderConversationMenu.test.tsx` and
 `web/src/components/KeyboardShortcutsDialog.test.tsx` cover Cmd/Ctrl+Alt+A and
@@ -2240,7 +2246,8 @@ its discoverability.
   Siblings start private even if the source has readers. Edit-shared sources
   cannot create siblings. Shared viewers see flat rows.
 - Families are bounded to 100 retained members, including archived members.
-  Use the row chevron to **Collapse session family** or **Expand session family**.
+  Open the parent's Agents panel to browse its Nested sessions group, including
+  archived members when **Show archived nested sessions** is selected.
 - Nested creation and same-sandbox fork selection are enabled by default.
   Set `OMNIGENT_FEATURES=-sibling_sessions` to disable them and reload the UI.
   Opening a saved **Add nested agent** link while disabled or on an older server

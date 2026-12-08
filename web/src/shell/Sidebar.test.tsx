@@ -238,7 +238,6 @@ import { Sidebar } from "./Sidebar";
 import {
   COLLAPSED_SESSION_FAMILIES_STORAGE_KEY,
   EXPANDED_PROJECT_SECTIONS_STORAGE_KEY,
-  MAX_STORED_COLLAPSED_SESSION_FAMILIES,
 } from "./sidebarNav";
 import { useSessionImportStore } from "@/store/sessionImport";
 import * as identity from "@/lib/identity";
@@ -2621,12 +2620,18 @@ describe("Sidebar sections", () => {
   });
 
   it("titles the baseline list Sessions even with no sibling group", () => {
-    mockConversations([conv("conv_only_mine", "Claude Code")]);
+    const family = { id: "family", representative_id: "conv_only_mine", pinned: false };
+    mockConversations([
+      conv("conv_only_mine", "Claude Code", { family }),
+      conv("conv_nested", "Codex", { family }),
+    ]);
     renderSidebar();
     // "Sessions" always renders so the list is labeled (and collapsible)
     // from the first session; the project group stays hidden when empty.
     expect(screen.getByText("conv_only_mine")).toBeInTheDocument();
     expect(screen.getByText("Sessions")).toBeInTheDocument();
+    expect(screen.queryByText("conv_nested")).toBeNull();
+    expect(screen.queryByRole("button", { name: /session family/ })).toBeNull();
     // With no shared sessions, the Shared tab shows its empty state rather
     // than any session rows.
     showSharedTab();
@@ -2634,433 +2639,63 @@ describe("Sidebar sections", () => {
     expect(screen.queryByText("conv_only_mine")).toBeNull();
   });
 
-  it("highlights the open nested draft and deletes a parked draft from its context menu", async () => {
-    mockConversations([conv("conv_first", "Codex"), conv("conv_second", "Codex")]);
-    const { queryClient } = renderSidebar(true, "/?sibling=conv_first");
-    act(() => {
-      for (const id of ["conv_first", "conv_second"]) {
-        addNestedSessionDraft(queryClient, `temp:${id}`, {
-          id,
-          title: id,
-          createdAt: 1,
-          labels: {},
-          permissionLevel: null,
-        } as Session);
-      }
-    });
-    const drafts = await screen.findAllByRole("link", { name: "New nested agent" });
-    const first = drafts.find((link) => link.getAttribute("href") === "/?sibling=conv_first")!;
-    const second = drafts.find((link) => link.getAttribute("href") === "/?sibling=conv_second")!;
-    expect(first).toHaveClass("bg-[var(--sidebar-active)]");
-    expect(second).not.toHaveClass("bg-[var(--sidebar-active)]");
-    fireEvent.click(second);
-    expect(first).not.toHaveClass("bg-[var(--sidebar-active)]");
-    expect(second).toHaveClass("bg-[var(--sidebar-active)]");
-    fireEvent.contextMenu(first);
-    fireEvent.click(await screen.findByRole("menuitem", { name: "Delete draft" }));
-    await waitFor(() => expect(first).not.toBeInTheDocument());
-    expect(second).toHaveClass("bg-[var(--sidebar-active)]");
-  });
-
-  it.each([
-    "sessions",
-    "project",
-    "pinned",
-    "pinned-shared",
-    "source-off-page",
-    "pinned-local-backfill",
-    "pinned-bundled-backfill",
-    "project-local-backfill",
-    "pinned-legacy",
-  ])(
-    "expands a collapsed family for its draft in %s, replaces it in place, and removes cancelled drafts",
-    async (scope) => {
-      const family = {
-        id: "family",
-        representative_id: "conv_parent",
-        pinned: scope.startsWith("pinned") && scope !== "pinned-legacy",
-      };
-      const labels: Record<string, string> = scope.startsWith("project")
-        ? { omni_project: "Example project" }
-        : {};
-      if (scope.startsWith("project")) projectsMock.push("Example project");
-      if (scope === "pinned-legacy") labels[PINNED_LABEL_KEY] = "1";
-      if (scope.startsWith("pinned")) seedPins(["conv_parent", "conv_peer", "created"]);
-      const members = [
-        conv("conv_parent", "Claude Code", { family, labels }),
-        conv("conv_peer", "Codex", { family, labels }),
-        ...(scope === "source-off-page" ? [conv("conv_other", "Codex", { family, labels })] : []),
-      ];
-      const load = (rows: Conversation[]) => {
-        mockConversations(rows);
-        if (scope === "pinned-shared") useConvMock.mockReturnValue(conversationPage([]));
-      };
-      load(members.filter((row) => scope !== "source-off-page" || row.id !== "conv_peer"));
-      const { queryClient, refresh } = renderSidebar();
-      if (scope === "pinned-shared") showSharedTab();
-      if (scope.startsWith("project"))
-        fireEvent.click(screen.getByRole("button", { name: /^Example project/ }));
-      fireEvent.click(screen.getByRole("button", { name: "Collapse session family" }));
-      if (scope.startsWith("project"))
-        fireEvent.click(screen.getByRole("button", { name: /^Example project/ }));
-      if (scope === "pinned-legacy")
-        fireEvent.click(screen.getByRole("button", { name: /^Pinned/ }));
-      const source = {
-        id: scope === "source-off-page" ? "conv_peer" : "conv_parent",
-        title: "conv_parent",
-        createdAt: 1,
-        labels,
-        permissionLevel: null,
-        family,
-      } as Session;
-      if (scope === "source-off-page") {
-        const fetch = vi
-          .spyOn(identity, "authenticatedFetch")
-          .mockImplementation(async () => new Response(JSON.stringify(members[1])));
-        onTestFinished(() => fetch.mockRestore());
-      }
-      act(() => addNestedSessionDraft(queryClient, "temp:nested", source));
-      const placeholder = await screen.findByText("New nested agent");
-      expect(placeholder.closest("li")).toHaveAttribute("data-sibling-session", "true");
-      expect(placeholder.closest("a")).toHaveAttribute("href", `/?sibling=${source.id}`);
-      expect(await screen.findByText("conv_peer")).toBeInTheDocument();
-      const rowNode = placeholder.closest("li");
-      expect(rowNode).toHaveClass("ml-6");
-      if (scope.endsWith("backfill")) {
-        const fetch = vi.spyOn(identity, "authenticatedFetch").mockResolvedValue(
-          new Response(
-            JSON.stringify(
-              conv("created", "Codex", {
-                family,
-                labels,
-                permission_level: 4,
-                title: "New task",
-              }),
-            ),
-          ),
-        );
-        onTestFinished(() => fetch.mockRestore());
-      }
-      if (scope === "project-local-backfill") {
-        load([...members, conv("temp:nested", "Codex", { title: null, provisional: true })]);
-        refresh();
-        expect(screen.getByText("New nested agent").closest("li")).toBe(rowNode);
-        expect(
-          within(screen.getByText("Example project").closest("section")!).getByText(
-            "New nested agent",
-          ),
-        ).toBeInTheDocument();
-      }
-      act(() => updateNestedSessionDraft(queryClient, "temp:nested", "created"));
-      if (scope.endsWith("backfill")) {
-        load([
-          ...members,
-          ...(scope.endsWith("local-backfill")
-            ? [conv("created", "Codex", { title: "Optimistic title" })]
-            : []),
-        ]);
-        refresh();
-        await waitFor(() =>
-          expect(queryClient.getQueryData(["conversation-backfill", "created"])).toMatchObject({
-            family,
-          }),
-        );
-        expect(queryClient.getQueryData(["nested-session-drafts"])).toEqual([
-          expect.objectContaining({ id: "created", created: true }),
-        ]);
-        expect(screen.getByText("New task").closest("li")).toBe(rowNode);
-        expect(rowNode).toHaveAttribute("data-sibling-session", "true");
-        expect(
-          within(
-            screen
-              .getByText(scope.startsWith("project") ? "Example project" : "Pinned")
-              .closest("section")!,
-          ).getByText("New task"),
-        ).toBeInTheDocument();
-      }
-      load([
-        ...members.filter((row) => scope !== "source-off-page" || row.id !== source.id),
-        conv("created", "Codex", { family, labels, title: "New task" }),
-      ]);
-      refresh();
-      await waitFor(() => expect(screen.queryByText("New nested agent")).toBeNull());
-      expect(screen.getByText("New task").closest("li")).toBe(rowNode);
-      await waitFor(() => expect(queryClient.getQueryData(["nested-session-drafts"])).toEqual([]));
-      if (scope === "source-off-page") expect(screen.queryByText("conv_peer")).toBeNull();
-      if (scope === "pinned-shared") {
-        load([...members, conv("created", "Codex", { family, title: "Renamed task" })]);
-        refresh();
-        expect(screen.getByText("Renamed task")).toBeInTheDocument();
-        expect(screen.queryByText("New task")).toBeNull();
-        load(members);
-        refresh();
-        expect(screen.queryByText("Renamed task")).toBeNull();
-      }
-      act(() => addNestedSessionDraft(queryClient, "temp:cancelled", source));
-      expect(await screen.findByText("New nested agent")).toBeInTheDocument();
-      act(() => removeNestedSessionDraft(queryClient, "temp:cancelled"));
-      await waitFor(() => expect(screen.queryByText("New nested agent")).toBeNull());
-    },
-  );
-
-  it.each(["deleted", "archived", "not-owned", "source-deleted"])(
-    "retires a draft confirmed %s before a list refresh",
-    async (reason) => {
-      const parent = conv("conv_parent", "Codex", {
-        family: { id: "family", representative_id: "conv_parent", pinned: false },
-      });
-      mockConversations([parent]);
-      const fetch = vi.spyOn(identity, "authenticatedFetch").mockImplementation(async () =>
-        reason === "deleted" || reason === "source-deleted"
-          ? new Response(null, { status: 404 })
-          : new Response(
-              JSON.stringify(
-                conv("deleted", "Codex", {
-                  family: parent.family,
-                  archived: reason === "archived",
-                  permission_level: reason === "not-owned" ? 1 : 4,
-                  owner: null,
-                }),
-              ),
-            ),
-      );
-      onTestFinished(() => fetch.mockRestore());
-      const { queryClient } = renderSidebar();
-      act(() =>
-        addNestedSessionDraft(queryClient, "temp:deleted", {
-          id: reason === "source-deleted" ? "missing-source" : parent.id,
-          createdAt: 1,
-          labels: {},
-          family: parent.family,
-        } as Session),
-      );
-      expect(queryClient.getQueryData(["nested-session-drafts"])).toHaveLength(1);
-      if (reason !== "source-deleted")
-        act(() => updateNestedSessionDraft(queryClient, "temp:deleted", "deleted"));
-      await waitFor(() => expect(queryClient.getQueryData(["nested-session-drafts"])).toEqual([]));
-      expect(fetch).toHaveBeenCalledWith(
-        expect.stringContaining(
-          `/v1/sessions/${reason === "source-deleted" ? "missing-source" : "deleted"}?`,
-        ),
-      );
-      expect(screen.queryByText("New nested agent")).toBeNull();
-    },
-  );
-
-  it.each([
-    { inProject: false, legacyRepresentative: false },
-    { inProject: true, legacyRepresentative: false },
-    { inProject: false, legacyRepresentative: true },
-  ])(
-    "keeps legacy pins grouped (project: $inProject, representative pin: $legacyRepresentative)",
-    ({ inProject, legacyRepresentative }) => {
-      const family = { id: "family", representative_id: "conv_parent", pinned: false };
-      if (inProject) projectsMock.push("Example project");
-      const labels: Record<string, string> = inProject ? { omni_project: "Example project" } : {};
-      const members = ["conv_parent", "conv_peer", "conv_nested"].map((id, index) =>
-        conv(id, "Claude Code", {
+  it.each(["sessions", "project", "pinned", "archived"])(
+    "lists only the authoritative family representative in %s, including after a refresh",
+    (scope) => {
+      const family = { id: "family", representative_id: "conv_parent", pinned: scope === "pinned" };
+      const labels: Record<string, string> =
+        scope === "project" ? { omni_project: "Customer X" } : {};
+      const members = ["conv_parent", "conv_nested"].map((id) =>
+        conv(id, "Codex", {
           family,
-          created_at: index + 1,
-          labels: {
-            ...labels,
-            ...(id === "conv_nested" || (legacyRepresentative && id === "conv_parent")
-              ? { "omnigent.pinned": "1" }
-              : {}),
-          },
+          labels,
+          archived: scope === "archived",
         }),
       );
+      if (scope === "project") projectsMock.push("Customer X");
+      if (scope === "pinned") seedPins(members.map((row) => row.id));
       mockConversations(members);
-      seedPins(["conv_nested", ...(legacyRepresentative ? ["conv_parent"] : [])]);
       const { refresh } = renderSidebar();
-      if (inProject) fireEvent.click(screen.getByRole("button", { name: /^Example project/ }));
-      expect(screen.getAllByText("conv_nested")).toHaveLength(1);
-      if (legacyRepresentative) {
-        const pinned = screen.getByText("Pinned").closest("section")!;
-        for (const row of members) expect(within(pinned).getByText(row.id)).toBeInTheDocument();
-      }
-      expect(screen.getByText("conv_nested").closest("li")).toHaveAttribute(
-        "data-sibling-session",
-        "true",
-      );
-      expect(
-        within(screen.getByText("conv_nested").closest("li")!).queryByTestId(
-          "quick-pin-conversation",
-        ),
-      ).toBeNull();
-      expect(
-        screen.getByRole("button", { name: "Collapse session family" }).closest("a"),
-      ).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: "Collapse session family" }));
+      if (scope === "project") fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
+      if (scope === "archived") selectSessionFilter("archived");
+      expect(screen.getByText("conv_parent")).toBeInTheDocument();
       expect(screen.queryByText("conv_nested")).toBeNull();
-      mockConversations(members.map((row) => ({ ...row, family: { ...family, pinned: true } })));
-      seedPins(["conv_parent", "conv_nested"]);
+      expect(screen.queryByRole("button", { name: /session family/ })).toBeNull();
+      mockConversations(members.filter((row) => row.id !== "conv_parent"));
       refresh();
-      const pinnedSection = screen.getByText("Pinned").closest("section")!;
-      expect(within(pinnedSection).getByText("conv_parent")).toBeInTheDocument();
-      expect(within(pinnedSection).queryByText("conv_nested")).toBeNull();
-      fireEvent.click(within(pinnedSection).getByRole("button", { name: "Expand session family" }));
-      for (const id of ["conv_parent", "conv_peer", "conv_nested"]) {
-        expect(screen.getAllByText(id)).toHaveLength(1);
-        expect(within(pinnedSection).getByText(id)).toBeInTheDocument();
-      }
-    },
-  );
-
-  it.each([false, true])(
-    "keeps siblings nested while representative deletion refreshes (project: %s)",
-    (inProject) => {
-      const family = { id: "family", representative_id: "conv_parent", pinned: false };
-      if (inProject) projectsMock.push("Customer X");
-      const labels: Record<string, string> = inProject ? { omni_project: "Customer X" } : {};
-      const members = ["conv_parent", "conv_peer", "conv_last"].map((id, index) =>
-        conv(id, "Claude Code", { family, labels, created_at: index + 1 }),
-      );
-      mockConversations(members);
-      const { refresh } = renderSidebar();
-      if (inProject) fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
-      for (const updated of [
-        members.slice(1),
+      expect(screen.queryByText("conv_nested")).toBeNull();
+      mockConversations(
         members
           .slice(1)
-          .map((row) => ({ ...row, family: { ...family, representative_id: "conv_peer" } })),
-      ]) {
-        mockConversations(updated);
-        refresh();
-        const representative = screen.getByText("conv_peer").closest("li")!;
-        expect(representative).not.toHaveAttribute("data-sibling-session");
-        expect(
-          within(representative).getByRole("button", { name: "Collapse session family" }),
-        ).toBeInTheDocument();
-        expect(screen.getByText("conv_last").closest("li")).toHaveAttribute(
-          "data-sibling-session",
-          "true",
-        );
-      }
+          .map((row) => ({ ...row, family: { ...family, representative_id: row.id } })),
+      );
+      refresh();
+      expect(screen.getByText("conv_nested")).toBeInTheDocument();
     },
   );
 
-  it.each([false, true])(
-    "keeps the representative in the first display page (project: %s)",
-    (inProject) => {
-      const family = { id: "family", representative_id: "conv_0", pinned: false };
-      if (inProject) projectsMock.push("Customer X");
-      mockConversations(
-        Array.from({ length: 6 }, (_, index) =>
-          conv(`conv_${index}`, "Claude Code", {
-            created_at: index,
-            updated_at: index,
-            family,
-            labels: inProject ? { omni_project: "Customer X" } : {},
-          }),
-        ),
-      );
-      renderSidebar(true, "/", undefined, undefined, [], vi.fn(), {
-        ...sidebarConfig,
-        displayPageSize: 5,
-      });
-      if (inProject) fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
-      expect(screen.getByText("conv_0")).toBeInTheDocument();
-      expect(screen.getByRole("button", { name: "Collapse session family" })).toBeInTheDocument();
-      // Nested sessions list newest first, so the oldest one is past the first page.
-      for (let index = 2; index <= 5; index++) {
-        expect(screen.getByText(`conv_${index}`).closest("li")).toHaveAttribute(
-          "data-sibling-session",
-          "true",
-        );
-      }
-      expect(screen.queryByText("conv_1")).toBeNull();
-      fireEvent.click(screen.getByRole("button", { name: inProject ? /Show more/ : "Load more" }));
-      expect(screen.getByText("conv_1").closest("li")).toHaveAttribute(
-        "data-sibling-session",
-        "true",
-      );
-    },
-  );
-
-  it("names each row's family role in its tooltip", async () => {
-    const family = { id: "family", representative_id: "conv_parent", pinned: false };
-    mockConversations([
-      conv("conv_parent", "Claude Code", { updated_at: 3, created_at: 1, family }),
-      conv("conv_nested_a", "Claude Code", { updated_at: 2, created_at: 2, family }),
-      conv("conv_nested_b", "Claude Code", { updated_at: 1, created_at: 3, family }),
-    ]);
-    renderSidebar();
-
-    fireEvent.pointerEnter(screen.getByRole("link", { name: /conv_parent/ }), {
-      pointerType: "mouse",
+  it("does not list a nested draft or offer nesting in the session menu", async () => {
+    const parent = conv("conv_parent", "Codex");
+    mockConversations([parent]);
+    const { queryClient } = renderSidebar(true, "/", undefined, {
+      ...FALLBACK_SERVER_INFO,
+      sibling_sessions: true,
+      session_nest_moves: true,
     });
-    expect(await screen.findByTestId("session-tooltip-family")).toHaveTextContent(
-      /^Nested sessions\s*2$/,
+    act(() =>
+      addNestedSessionDraft(queryClient, "temp:nested", {
+        id: parent.id,
+        title: parent.title,
+        createdAt: 1,
+        labels: {},
+        permissionLevel: 4,
+      } as Session),
     );
-    cleanup();
-
-    renderSidebar();
-    fireEvent.pointerEnter(screen.getByRole("link", { name: /conv_nested_a/ }), {
-      pointerType: "mouse",
-    });
-    expect(await screen.findByTestId("session-tooltip-family")).toHaveTextContent(
-      /^Nested in\s*conv_parent$/,
-    );
-  });
-
-  it("opens a family parent without toggling it; only its icon button toggles", () => {
-    const family = { id: "family", representative_id: "conv_parent", pinned: false };
-    mockConversations([
-      conv("conv_parent", "Claude Code", { updated_at: 2, family }),
-      conv("conv_nested", "Claude Code", { updated_at: 1, family }),
-    ]);
-    renderSidebar();
-    const parent = screen.getByRole("link", { name: /conv_parent/ });
-
-    fireEvent.click(parent);
-    expect(screen.getByText("conv_nested")).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Collapse session family" }));
-    expect(screen.queryByText("conv_nested")).toBeNull();
-    fireEvent.click(parent);
-    expect(screen.queryByText("conv_nested")).toBeNull();
-
-    fireEvent.click(screen.getByRole("button", { name: "Expand session family" }));
-    expect(screen.getByText("conv_nested")).toBeInTheDocument();
-  });
-
-  it("restores each family's collapsed state when the sidebar mounts again", () => {
-    const family = { id: "family", representative_id: "conv_parent", pinned: false };
-    mockConversations([
-      conv("conv_parent", "Claude Code", { updated_at: 2, family }),
-      conv("conv_nested", "Claude Code", { updated_at: 1, family }),
-    ]);
-    renderSidebar();
-    fireEvent.click(screen.getByRole("button", { name: "Collapse session family" }));
-
-    cleanup();
-    renderSidebar();
-    expect(screen.queryByText("conv_nested")).toBeNull();
-    fireEvent.click(screen.getByRole("button", { name: "Expand session family" }));
-
-    cleanup();
-    renderSidebar();
-    expect(screen.getByText("conv_nested")).toBeInTheDocument();
-  });
-
-  it("stores only the most recently collapsed families", () => {
-    const stale = Array.from(
-      { length: MAX_STORED_COLLAPSED_SESSION_FAMILIES },
-      (_, index) => `stale_${index}`,
-    );
-    localStorage.setItem(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY, JSON.stringify(stale));
-    const family = { id: "family", representative_id: "conv_parent", pinned: false };
-    mockConversations([
-      conv("conv_parent", "Claude Code", { updated_at: 2, family }),
-      conv("conv_nested", "Claude Code", { updated_at: 1, family }),
-    ]);
-    renderSidebar();
-    fireEvent.click(screen.getByRole("button", { name: "Collapse session family" }));
-
-    expect(JSON.parse(localStorage.getItem(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY)!)).toEqual([
-      ...stale.slice(1),
-      "family",
-    ]);
+    expect(screen.queryByRole("link", { name: "New nested agent" })).toBeNull();
+    fireEvent.contextMenu(screen.getByRole("link", { name: /conv_parent/ }));
+    expect(await screen.findByRole("menuitem", { name: /Add nested agent/ })).toBeInTheDocument();
+    expect(screen.queryByRole("menuitem", { name: "Move session" })).toBeNull();
+    expect(screen.queryByRole("menuitem", { name: "Remove from nest" })).toBeNull();
   });
 });
 
@@ -3710,10 +3345,7 @@ describe("Sidebar project sections", () => {
     // project and renders in the flat global Pinned section.
     const pinnedSection = screen.getByText("Pinned").closest("section")!;
     expect(within(pinnedSection).getByText("conv_pinned")).toBeInTheDocument();
-    expect(within(pinnedSection).getByText("conv_peer").closest("li")).toHaveAttribute(
-      "data-sibling-session",
-      "true",
-    );
+    expect(within(pinnedSection).queryByText("conv_peer")).toBeNull();
 
     // The project folder keeps only its non-pinned session.
     fireEvent.click(screen.getByRole("button", { name: /^Customer X/ }));
@@ -4234,7 +3866,7 @@ describe("Sidebar project Show more", () => {
     },
   );
 
-  it("lists a full page of visible sessions per Show more past a collapsed family", () => {
+  it("lists a full page of top-level sessions per Show more without nested members consuming slots", () => {
     projectsMock.push("Customer X");
     mockConversations([
       conv("conv_top", "Claude Code", { labels: { omni_project: "Customer X" }, updated_at: 200 }),
@@ -4243,11 +3875,8 @@ describe("Sidebar project Show more", () => {
     ]);
     renderSidebar();
     toggleFolder();
-    fireEvent.click(screen.getByRole("button", { name: "Collapse session family" }));
-
     expect(folderRowIds()).toEqual(["conv_top", "conv_parent", ...filedIds(3)]);
-    // The head keeps its chevron for the members it hides.
-    expect(screen.getByRole("button", { name: "Expand session family" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /session family/ })).toBeNull();
     fireEvent.click(screen.getByTestId("project-show-more"));
     expect(folderRowIds()).toEqual(["conv_top", "conv_parent", ...filedIds(8)]);
     fireEvent.click(screen.getByTestId("project-show-more"));
@@ -5325,9 +4954,9 @@ describe("Sidebar view options", () => {
     renderGroupingSidebar();
     expect(screen.queryByText("Projects")).toBeNull();
     expect(screen.queryByRole("button", { name: "Sessions" })).toBeNull();
-    expect(groupHeaders()).toEqual(["Needs attention", "Working", "Done"]);
-    expect(within(groupSection("Needs attention")).getByText("conv_parent")).toBeInTheDocument();
-    expect(within(groupSection("Needs attention")).getByText("conv_peer")).toBeInTheDocument();
+    expect(groupHeaders()).toEqual(["Working", "Done"]);
+    expect(within(groupSection("Done")).getByText("conv_parent")).toBeInTheDocument();
+    expect(screen.queryByText("conv_peer")).toBeNull();
 
     openViewSubmenu("session-grouping-menu");
     expect(screen.getByRole("menuitemradio", { name: "Status" })).toHaveAttribute(
@@ -6295,7 +5924,6 @@ describe("Sidebar view options", () => {
       conv("conv_manager", "Codex", { owner: "viewer@example.com", family, created_at: 1 }),
       conv("conv_worker", "Codex", {
         owner: "viewer@example.com",
-        family,
         created_at: 2,
         labels: { [CREATED_BY_SESSION_LABEL_KEY]: "conv_manager" },
       }),
@@ -6368,40 +5996,6 @@ describe("Sidebar view options", () => {
     expect(screen.queryByText("Release manager")).toBeNull();
     expect(lookup).toHaveBeenCalledTimes(2);
   });
-
-  it.each(["legacy", "pinned"] as const)(
-    "keeps Nested in on the %s card, which doesn't name the creator",
-    async (surface) => {
-      const pinned = surface === "pinned";
-      const project: Record<string, string> = pinned ? { omni_project: "Customer X" } : {};
-      if (pinned) {
-        projectsMock.push("Customer X");
-        seedPins(["conv_manager"]);
-      }
-      const family = { id: "conv_manager", representative_id: "conv_manager", pinned };
-      mockConversations([
-        conv("conv_manager", "Codex", { labels: project, family, created_at: 1 }),
-        conv("conv_worker", "Codex", {
-          labels: { ...project, [CREATED_BY_SESSION_LABEL_KEY]: "conv_manager" },
-          family,
-          created_at: 2,
-        }),
-      ]);
-      if (pinned) renderGroupingSidebar();
-      else renderSidebar();
-
-      const link = screen.getByRole("link", { name: "conv_worker" });
-      if (pinned) fireEvent.focus(link);
-      else fireEvent.pointerEnter(link, { pointerType: "mouse" });
-      const card = await screen.findByTestId(
-        pinned ? "pinned-project-flyout" : "session-tooltip-content",
-      );
-      expect(within(card).getByTestId("session-tooltip-family")).toHaveTextContent(
-        /^Nested in\s*conv_manager$/,
-      );
-      expect(within(card).queryByTestId("session-tooltip-creator")).toBeNull();
-    },
-  );
 });
 
 describe("sidebar_grouping_ui release flag", () => {

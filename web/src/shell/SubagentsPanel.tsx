@@ -14,7 +14,7 @@
 // Each row is a Link to the target conversation page so cmd/middle-
 // click opens it in a new tab, matching the sidebar's behavior.
 
-import { lazy, Suspense, useState } from "react";
+import { lazy, Suspense, useMemo, useState } from "react";
 import type { ComponentType, SVGProps } from "react";
 import {
   BookOpenIcon,
@@ -46,6 +46,9 @@ import { shortModelName } from "@/components/CostRoutingControl";
 import { MAX_TREE_DEPTH, useChildSessions, type ChildSessionInfo } from "@/hooks/useChildSessions";
 import { useAgentCosts, type AgentCost, type AgentCosts } from "@/hooks/useAgentCosts";
 import { useSession } from "@/hooks/useSession";
+import { useCachedSessionMetadata } from "@/hooks/useOpenSessionRow";
+import { useConversations } from "@/hooks/useConversations";
+import { useSidebarDisplayPagination } from "@/hooks/useSidebarDisplayPagination";
 import { sessionNavigationSearch } from "@/lib/sessionNavigation";
 import type { SessionItem } from "@/lib/types";
 import { cn } from "@/lib/utils";
@@ -99,6 +102,9 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
         <div className="flex flex-1 items-center justify-center px-4 py-8 text-center text-sm text-muted-foreground">
           Loading…
         </div>
+        <ul className="max-h-1/2 shrink-0 overflow-y-auto px-2 pb-2 empty:hidden">
+          <NestedSessions conversationId={conversationId} rootSessionId={rootSessionId} />
+        </ul>
       </div>
     );
   }
@@ -109,6 +115,9 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
         <div className="flex flex-1 items-center justify-center px-4 py-8 text-center text-sm text-muted-foreground">
           Failed to load agents.
         </div>
+        <ul className="max-h-1/2 shrink-0 overflow-y-auto px-2 pb-2 empty:hidden">
+          <NestedSessions conversationId={conversationId} rootSessionId={rootSessionId} />
+        </ul>
       </div>
     );
   }
@@ -130,6 +139,9 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
             costs={costs}
           />
         </Suspense>
+        <ul className="max-h-1/2 shrink-0 overflow-y-auto px-2 pb-2 empty:hidden">
+          <NestedSessions conversationId={conversationId} rootSessionId={rootSessionId} />
+        </ul>
       </div>
     );
   }
@@ -155,8 +167,122 @@ export function SubagentsPanel({ conversationId, rootSessionId }: SubagentsPanel
             costs={costs}
           />
         ))}
+        <NestedSessions conversationId={conversationId} rootSessionId={rootSessionId} />
       </ul>
     </div>
+  );
+}
+
+function NestedSessions({ conversationId, rootSessionId }: SubagentsPanelProps) {
+  const session = useCachedSessionMetadata(rootSessionId);
+  const activeSession = useCachedSessionMetadata(conversationId);
+  const family = session?.family;
+  const [showArchived, setShowArchived] = useState(false);
+  const includeArchived = showArchived || activeSession?.archived === true;
+  const query = useConversations("", includeArchived, { enabled: !!family, snapshot: true });
+  const members = useMemo(
+    () =>
+      Array.from(
+        new Map(
+          (query.data?.pages.flatMap((page) => page.data) ?? [])
+            .filter(
+              (row) =>
+                family &&
+                row.family?.id === family.id &&
+                row.id !== family.representative_id &&
+                (includeArchived || !row.archived),
+            )
+            .map((row) => [row.id, row]),
+        ).values(),
+      ),
+    [query.data, family, includeArchived],
+  );
+  const display = useSidebarDisplayPagination(
+    members,
+    JSON.stringify([family?.id, includeArchived]),
+    20,
+    query.hasNextPage,
+    query.fetchNextPage,
+    members.findIndex((row) => row.id === conversationId),
+  );
+  const searchParams = new URLSearchParams(sessionNavigationSearch(useLocation().search));
+  searchParams.set("panel", "agents");
+  const search = `?${searchParams}`;
+  if (!family) return null;
+  return (
+    <li className="mt-4 border-t pt-4">
+      <section aria-label="Nested sessions">
+        <h3 className="px-2 text-sm font-semibold">Nested sessions</h3>
+        <p className="px-2 pb-2 pt-1 text-xs text-muted-foreground">
+          Separate conversations in this session's group.
+        </p>
+        <label className="flex items-center gap-2 px-2 pb-2 text-xs text-muted-foreground">
+          <input
+            type="checkbox"
+            checked={includeArchived}
+            disabled={activeSession?.archived === true}
+            onChange={(event) => setShowArchived(event.target.checked)}
+          />
+          Show archived nested sessions
+        </label>
+        {family.representative_id && family.representative_id !== rootSessionId && (
+          <Link
+            to={{ pathname: `/c/${family.representative_id}`, search }}
+            className="block rounded-md px-2 py-2 text-sm hover:bg-muted"
+          >
+            Back to parent session
+          </Link>
+        )}
+        <ul className="flex flex-col gap-1">
+          {display.rows.map((member) => (
+            <li key={member.id}>
+              <Link
+                to={{ pathname: `/c/${member.id}`, search }}
+                aria-current={member.id === conversationId ? "page" : undefined}
+                className={cn(
+                  "flex items-center gap-2 rounded-md px-2 py-2 text-sm hover:bg-muted",
+                  member.id === conversationId && "bg-muted",
+                )}
+              >
+                <BotIcon className="size-4 shrink-0 text-muted-foreground" />
+                <span className="min-w-0 flex-1 truncate">
+                  {member.title || "Untitled session"}
+                </span>
+                {member.archived && <span className="text-xs text-muted-foreground">Archived</span>}
+                <span className="text-xs text-muted-foreground">Open</span>
+              </Link>
+            </li>
+          ))}
+        </ul>
+        {query.isLoading && <p className="px-2 py-2 text-sm text-muted-foreground">Loading…</p>}
+        {query.isError ? (
+          <div className="px-2 py-2 text-sm">
+            <p>Couldn't load nested sessions.</p>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() =>
+                void (query.isFetchNextPageError ? query.fetchNextPage() : query.refetch())
+              }
+            >
+              Retry
+            </Button>
+          </div>
+        ) : display.hasMore ? (
+          <Button
+            variant="ghost"
+            size="sm"
+            className="mt-2 w-full"
+            disabled={query.isFetchingNextPage}
+            onClick={() => void display.loadMore()}
+          >
+            {query.isFetchingNextPage ? "Loading…" : "Show more nested sessions"}
+          </Button>
+        ) : !query.isLoading && members.length === 0 ? (
+          <p className="px-2 py-2 text-sm text-muted-foreground">No nested sessions.</p>
+        ) : null}
+      </section>
+    </li>
   );
 }
 

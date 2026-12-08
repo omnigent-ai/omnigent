@@ -1,5 +1,4 @@
-// A collapsed project folder holds the open session's family so nested agents stay
-// reachable. Drives the real Sidebar and its data hooks against a fetch stub.
+// Guards parent selection and top-level-only project rows through the real sidebar queries.
 
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
@@ -43,6 +42,7 @@ function projectSessions(nestedB: Record<string, unknown> = {}) {
 }
 
 let sessions = projectSessions();
+let laterSessions: ReturnType<typeof projectSessions> = [];
 
 function json(body: unknown): Response {
   return new Response(JSON.stringify(body), {
@@ -57,7 +57,14 @@ const fetchMock = vi.fn(async (input: RequestInfo | URL) => {
   if (url.pathname === "/v1/sessions/projects") return json([PROJECT]);
   if (url.pathname === "/v1/sessions") {
     const pinned = url.searchParams.get("pinned") === "true";
-    return json({ data: pinned ? [] : sessions, first_id: null, last_id: null, has_more: false });
+    const later = url.searchParams.has("after");
+    const data = pinned ? [] : later ? laterSessions : sessions;
+    return json({
+      data,
+      first_id: data[0]?.id ?? null,
+      last_id: data.at(-1)?.id ?? null,
+      has_more: !pinned && !later && laterSessions.length > 0,
+    });
   }
   const session = sessions.find((item) => url.pathname === `/v1/sessions/${item.id}`);
   if (session) return json(session);
@@ -93,7 +100,7 @@ async function openAt(sessionId: string) {
   );
   await screen.findByRole("button", { name: /^Oncall/ });
   // The open session's row arrives with the rest of its family in one list page.
-  await waitFor(() => expect(listedIds()).toContain(sessionId));
+  await waitFor(() => expect(listedIds()).toContain(FAMILY.representative_id));
 }
 
 function folder() {
@@ -109,6 +116,7 @@ function listedIds() {
 beforeEach(() => {
   localStorage.clear();
   sessions = projectSessions();
+  laterSessions = [];
   vi.stubGlobal("fetch", fetchMock);
 });
 
@@ -119,63 +127,47 @@ afterEach(() => {
 });
 
 describe("a collapsed project folder", () => {
+  it("keeps members hidden when another project page arrives", async () => {
+    laterSessions = [
+      row("conv_later_nested", 90, { family: FAMILY }),
+      row("conv_later_standalone", 80),
+    ];
+    await openAt("conv_coordinator");
+    fireEvent.click(screen.getByRole("button", { name: /^Oncall/ }));
+    fireEvent.click(await within(folder()).findByRole("button", { name: /Show more/ }));
+    await waitFor(() => expect(listedIds()).toContain("conv_later_standalone"));
+    expect(listedIds()).toEqual(["conv_standalone", "conv_coordinator", "conv_later_standalone"]);
+    expect(screen.queryByRole("link", { name: /conv_later_nested/ })).toBeNull();
+  });
+
   it.each([
     ["phone", true],
     ["desktop", false],
-  ])("lists the open coordinator's nested agents without opening (%s)", async (_layout, mobile) => {
+  ])("keeps only the open family's representative visible (%s)", async (_layout, mobile) => {
     setViewport(mobile);
     await openAt("conv_coordinator");
-
     expect(screen.getByRole("button", { name: /^Oncall/ })).toHaveAttribute(
       "aria-expanded",
       "false",
     );
-    expect(listedIds()).toEqual(["conv_coordinator", "conv_nested_a", "conv_nested_b"]);
-    expect(
-      within(folder()).getByRole("button", { name: "Collapse session family" }),
-    ).toBeInTheDocument();
-  });
-
-  // The remaining cases exercise shared family logic, so they run at the reported phone width.
-  it("lists the family around an open nested agent", async () => {
-    setViewport(true);
-    await openAt("conv_nested_b");
-
-    expect(listedIds()).toEqual(["conv_coordinator", "conv_nested_a", "conv_nested_b"]);
-  });
-
-  it("keeps a family the user collapsed collapsed, with its expand control", async () => {
-    setViewport(true);
-    localStorage.setItem(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY, JSON.stringify([FAMILY.id]));
-    await openAt("conv_coordinator");
-
     expect(listedIds()).toEqual(["conv_coordinator"]);
-    fireEvent.click(within(folder()).getByRole("button", { name: "Expand session family" }));
-    expect(listedIds()).toEqual(["conv_coordinator", "conv_nested_a", "conv_nested_b"]);
-    expect(screen.getByRole("button", { name: /^Oncall/ })).toHaveAttribute(
-      "aria-expanded",
-      "false",
-    );
+    expect(within(folder()).queryByRole("button", { name: /session family/ })).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: /^Oncall/ }));
+    expect(listedIds()).toEqual(["conv_standalone", "conv_coordinator"]);
   });
 
-  it("still lists an open nested agent whose family the user collapsed", async () => {
-    setViewport(true);
-    localStorage.setItem(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY, JSON.stringify([FAMILY.id]));
-    await openAt("conv_nested_a");
-
-    expect(listedIds()).toEqual(["conv_nested_a"]);
-  });
-
-  it("badges the folder header for a nested agent its collapsed family hides", async () => {
-    setViewport(true);
-    localStorage.setItem(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY, JSON.stringify([FAMILY.id]));
-    sessions = projectSessions({ pending_elicitations_count: 1 });
-    await openAt("conv_coordinator");
-
-    const header = screen.getByRole("button", { name: /^Oncall/ });
-    expect(within(header).getByText("Needs response")).toBeInTheDocument();
-    fireEvent.click(within(folder()).getByRole("button", { name: "Expand session family" }));
-    expect(within(header).queryByText("Needs response")).toBeNull();
-    expect(within(folder()).getAllByText("Needs response")).toHaveLength(1);
-  });
+  it.each([false, true])(
+    "selects the parent for a direct nested link despite saved collapse state (%s)",
+    async (collapsed) => {
+      setViewport(true);
+      if (collapsed)
+        localStorage.setItem(COLLAPSED_SESSION_FAMILIES_STORAGE_KEY, JSON.stringify([FAMILY.id]));
+      await openAt("conv_nested_b");
+      expect(listedIds()).toEqual(["conv_coordinator"]);
+      expect(within(folder()).getByRole("link", { name: /conv_coordinator/ })).toHaveClass(
+        "bg-[var(--sidebar-active)]",
+      );
+      expect(screen.queryByRole("link", { name: /conv_nested/ })).toBeNull();
+    },
+  );
 });

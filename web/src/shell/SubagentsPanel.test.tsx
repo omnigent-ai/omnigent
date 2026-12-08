@@ -1,6 +1,9 @@
+// Guards spawned-agent and nested-family navigation, paging and recovery.
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
+import type * as UseSessionModule from "@/hooks/useSession";
 
-import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import {
   BookOpenIcon,
   BotIcon,
@@ -12,7 +15,8 @@ import {
   SearchIcon,
 } from "lucide-react";
 import { MemoryRouter, useLocation } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
+import * as identity from "@/lib/identity";
 import { type ChildSessionInfo, useChildSessions } from "@/hooks/useChildSessions";
 import { useSession } from "@/hooks/useSession";
 import { writeOpenSubagentsInPanel } from "@/lib/subagentPanelPreferences";
@@ -66,17 +70,24 @@ interface RenderOptions {
   conversationId?: string;
   /** The root id whose children populate the list. */
   rootSessionId?: string;
+  showPath?: boolean;
 }
 
 function renderPanel({
   conversationId = "conv_parent",
   rootSessionId = "conv_parent",
   initialEntries,
+  showPath = false,
 }: RenderOptions & { initialEntries?: string[] } = {}) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  onTestFinished(() => queryClient.clear());
   return render(
-    <MemoryRouter initialEntries={initialEntries}>
-      <SubagentsPanel conversationId={conversationId} rootSessionId={rootSessionId} />
-    </MemoryRouter>,
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter initialEntries={initialEntries}>
+        <SubagentsPanel conversationId={conversationId} rootSessionId={rootSessionId} />
+        {showPath && <CurrentPath />}
+      </MemoryRouter>
+    </QueryClientProvider>,
   );
 }
 
@@ -175,10 +186,150 @@ afterEach(() => {
 });
 
 function CurrentPath() {
-  return <output data-testid="current-path">{useLocation().pathname}</output>;
+  const location = useLocation();
+  return (
+    <output data-testid="current-path">
+      {location.pathname}
+      {location.search}
+    </output>
+  );
 }
 
 describe("SubagentsPanel", () => {
+  it("opens nested family sessions across pages and recovers a failed page without exposing other families", async () => {
+    const sessionHooks = await vi.importActual<typeof UseSessionModule>("@/hooks/useSession");
+    useSessionMock.mockImplementation(sessionHooks.useSession);
+    const childHooks = await vi.importActual<typeof UseChildSessionsModule>(
+      "@/hooks/useChildSessions",
+    );
+    useChildSessionsMock.mockImplementation(childHooks.useChildSessions);
+    const family = { id: "family", representative_id: "conv_parent", pinned: false };
+    let failNextPage = true;
+    const fetch = vi.spyOn(identity, "authenticatedFetch").mockImplementation(async (input) => {
+      const url = new URL(String(input), "http://localhost");
+      if (url.pathname.endsWith("/descendants") || url.pathname.endsWith("/child_sessions"))
+        return Response.json({ data: [], has_more: false });
+      if (url.pathname === "/v1/sessions") {
+        if (url.searchParams.get("include_archived") === "true")
+          return Response.json({
+            data: [
+              {
+                id: "conv_parent",
+                title: "Parent",
+                family,
+                labels: {},
+                created_at: 3,
+                permission_level: 4,
+              },
+              {
+                id: "conv_later",
+                title: "Later nested task",
+                family,
+                labels: {},
+                created_at: 1,
+                permission_level: 4,
+              },
+              {
+                id: "conv_archived",
+                title: "Archived nested task",
+                family,
+                labels: {},
+                created_at: 0,
+                archived: true,
+                permission_level: 4,
+              },
+            ],
+            has_more: false,
+          });
+        if (url.searchParams.has("after")) {
+          if (failNextPage) {
+            failNextPage = false;
+            return new Response(null, { status: 403 });
+          }
+          return Response.json({
+            data: [
+              {
+                id: "conv_later",
+                title: "Later nested task",
+                family,
+                labels: {},
+                created_at: 1,
+                permission_level: 4,
+              },
+              {
+                id: "conv_other",
+                title: "Another family",
+                family: { ...family, id: "other" },
+                permission_level: 4,
+                labels: {},
+                created_at: 1,
+              },
+            ],
+            has_more: false,
+            last_id: "conv_other",
+          });
+        }
+        return Response.json({
+          data: [
+            {
+              id: "conv_parent",
+              title: "Parent",
+              family,
+              labels: {},
+              created_at: 3,
+              permission_level: 4,
+            },
+            {
+              id: "conv_nested",
+              title: "First nested task",
+              family,
+              labels: {},
+              created_at: 2,
+              permission_level: 4,
+            },
+          ],
+          has_more: true,
+          last_id: "conv_nested",
+        });
+      }
+      return Response.json({
+        id: "conv_parent",
+        agent_id: "agent",
+        title: "Parent",
+        status: "idle",
+        labels: {},
+        items: [],
+        created_at: 1,
+        family,
+        permission_level: 4,
+      });
+    });
+    onTestFinished(() => fetch.mockRestore());
+    renderPanel({ initialEntries: ["/c/conv_parent?panel=agents&file=old.txt"], showPath: true });
+    const group = await screen.findByRole("region", { name: "Nested sessions" });
+    expect(await within(group).findByRole("link", { name: /First nested task/ })).toHaveAttribute(
+      "href",
+      "/c/conv_nested?panel=agents",
+    );
+    fireEvent.click(within(group).getByRole("button", { name: "Show more nested sessions" }));
+    expect(await within(group).findByText("Couldn't load nested sessions.")).toBeInTheDocument();
+    expect(within(group).getByText("First nested task")).toBeInTheDocument();
+    fireEvent.click(within(group).getByRole("button", { name: "Retry" }));
+    await within(group).findByRole("link", { name: /Later nested task/ });
+    expect(within(group).queryByText("Another family")).toBeNull();
+    expect(within(group).queryByRole("button", { name: "Show more nested sessions" })).toBeNull();
+    expect(within(group).queryByRole("link", { name: /Archived nested task/ })).toBeNull();
+    fireEvent.click(within(group).getByRole("checkbox", { name: "Show archived nested sessions" }));
+    expect(
+      await within(group).findByRole("link", { name: /Archived nested task/ }),
+    ).toHaveAttribute("href", "/c/conv_archived?panel=agents");
+    expect(within(group).getAllByRole("link", { name: /Later nested task/ })).toHaveLength(1);
+    fireEvent.click(within(group).getByRole("link", { name: /Later nested task/ }));
+    await waitFor(() =>
+      expect(screen.getByTestId("current-path")).toHaveTextContent("/c/conv_later?panel=agents"),
+    );
+  });
+
   it("shows each agent's cost, marking estimates, and omits unknown costs", () => {
     mockChildTree({
       conv_parent: [childInfo({ id: "conv_a" }), childInfo({ id: "conv_b" })],
@@ -524,13 +675,17 @@ describe("SubagentsPanel", () => {
     writeOpenSubagentsInPanel(enabled);
     mockChildTree({ conv_parent: [childInfo({ id: "conv_child_a", title: "researcher:auth" })] });
     const opener = vi.fn(() => true);
+    const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    onTestFinished(() => queryClient.clear());
     render(
-      <MemoryRouter initialEntries={["/c/conv_parent"]}>
-        <SubagentPanelOpenerContext.Provider value={opener}>
-          <SubagentsPanel conversationId="conv_parent" rootSessionId="conv_parent" />
-        </SubagentPanelOpenerContext.Provider>
-        <CurrentPath />
-      </MemoryRouter>,
+      <QueryClientProvider client={queryClient}>
+        <MemoryRouter initialEntries={["/c/conv_parent"]}>
+          <SubagentPanelOpenerContext.Provider value={opener}>
+            <SubagentsPanel conversationId="conv_parent" rootSessionId="conv_parent" />
+          </SubagentPanelOpenerContext.Provider>
+          <CurrentPath />
+        </MemoryRouter>
+      </QueryClientProvider>,
     );
 
     fireEvent.click(screen.getByTestId("subagent-row"));

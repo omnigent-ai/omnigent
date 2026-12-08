@@ -1,8 +1,10 @@
+// Guards graph and list switching, agent selection and session previews.
 import type * as UseChildSessionsModule from "@/hooks/useChildSessions";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 
 import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { MemoryRouter } from "react-router-dom";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { type ChildSessionInfo, useChildSessions } from "@/hooks/useChildSessions";
 import { useSession } from "@/hooks/useSession";
 import type * as UseAgentCostsModule from "@/hooks/useAgentCosts";
@@ -119,13 +121,17 @@ function defaultSession(): ReturnType<typeof useSession> {
 }
 
 function renderPanel(opts: { conversationId?: string; rootSessionId?: string } = {}) {
+  const queryClient = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  onTestFinished(() => queryClient.clear());
   return render(
-    <MemoryRouter>
-      <SubagentsPanel
-        conversationId={opts.conversationId ?? "conv_root"}
-        rootSessionId={opts.rootSessionId ?? "conv_root"}
-      />
-    </MemoryRouter>,
+    <QueryClientProvider client={queryClient}>
+      <MemoryRouter>
+        <SubagentsPanel
+          conversationId={opts.conversationId ?? "conv_root"}
+          rootSessionId={opts.rootSessionId ?? "conv_root"}
+        />
+      </MemoryRouter>
+    </QueryClientProvider>,
   );
 }
 

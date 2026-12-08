@@ -8,6 +8,34 @@ import { muteReadMarker, reconcileMuteLabel } from "@/lib/sessionMute";
 import { isOwnerLevel } from "@/lib/permissionsApi";
 import { sessionRoutingHostId, setSessionHost, setSessionParent } from "@/lib/sessionHost";
 import { findCachedListRow, LIST_ROW_QUERY_ROOTS } from "@/lib/sessionListCache";
+import type { Session } from "@/lib/types";
+
+export function useCachedSessionMetadata(
+  id: string | null,
+): Pick<Conversation, "family" | "archived"> | null {
+  const queryClient = useQueryClient();
+  const subscribe = useCallback(
+    (onChange: () => void) =>
+      queryClient.getQueryCache().subscribe((event) => {
+        const [root, sessionId] = event.query.queryKey;
+        if (
+          LIST_ROW_QUERY_ROOTS.some((listRoot) => listRoot === root) ||
+          ((root === "session" || root === "conversation-backfill") && sessionId === id)
+        ) {
+          onChange();
+        }
+      }),
+    [queryClient, id],
+  );
+  return useSyncExternalStore(subscribe, () =>
+    id === null
+      ? null
+      : (findCachedListRow(queryClient, id) ??
+        queryClient.getQueryData<Conversation>(["conversation-backfill", id]) ??
+        queryClient.getQueryData<Session>(["session", id]) ??
+        null),
+  );
+}
 
 /**
  * Fetch a single session as a sidebar-shaped ``Conversation`` object.
