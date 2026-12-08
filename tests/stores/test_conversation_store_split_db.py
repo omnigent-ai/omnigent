@@ -471,16 +471,40 @@ def test_delete_conversation_logs_cleanup_failure_after_its_rows_are_gone(
     omnigent_db: Path,
     conv_db: Path,
     store: SqlAlchemyConversationStore,
+    monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    conv = store.create_conversation(title="to-delete", runner_id="r1")
-    with sqlite3.connect(str(omnigent_db)) as conn:
-        conn.execute("ALTER TABLE comments RENAME TO comments_unavailable")
+    from sqlalchemy import event
+    from sqlalchemy.exc import OperationalError
 
-    assert asyncio.run(store.delete_conversation(conv.id)) is True
+    from omnigent.stores.conversation_store import PROJECT_IDENTITY_LABEL_KEY, sqlalchemy_store
+
+    monkeypatch.setattr(sqlalchemy_store, "_DELETE_METADATA_BATCH_SIZE", 1)
+    parent = store.create_conversation(
+        title="parent", labels={PROJECT_IDENTITY_LABEL_KEY: "a" * 32}
+    )
+    child = store.create_conversation(
+        kind="sub_agent", title="child", parent_conversation_id=parent.id
+    )
+    notified = []
+    store.on_delete(notified.extend)
+    comment_deletes = []
+
+    def fail_second_cleanup_batch(_connection, _cursor, statement, *_args):
+        if statement.startswith("DELETE FROM comments"):
+            comment_deletes.append(statement)
+            if len(comment_deletes) == 2:
+                raise OperationalError(statement, None, Exception("database unavailable"))
+
+    event.listen(store._engine, "before_cursor_execute", fail_second_cleanup_batch)
+    try:
+        assert asyncio.run(store.delete_conversation(parent.id)) is True
+    finally:
+        event.remove(store._engine, "before_cursor_execute", fail_second_cleanup_batch)
     assert _count(conv_db, "conversations") == 0
-    assert _count(omnigent_db, "omnigent_conversation_metadata") == 1
-    assert f"Deleted conversation {conv.id} but failed to clean up" in caplog.text
+    assert _col(omnigent_db, "omnigent_conversation_metadata", "id") == [child.id]
+    assert [deleted.id for deleted in notified] == [parent.id]
+    assert f"Deleted conversation {parent.id} but failed to clean up" in caplog.text
 
 
 # ── get_runner_ids / get_session_connectivity ──────────

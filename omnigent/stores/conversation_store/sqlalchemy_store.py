@@ -8052,11 +8052,9 @@ class SqlAlchemyConversationStore(ConversationStore):
         :raises SQLAlchemyError: When deleting the conversation rows fails, which
             leaves the conversation in place; a later cleanup failure is logged.
         """
-        # Public deletion removes AP rows first so the conversation is immediately unreachable;
-        # Omnigent-side rows (metadata/comments/policies/permissions) and journals are
-        # cleaned up second. A cleanup failure leaves orphaned Omnigent rows for a
-        # conversation that no longer exists — an acceptable best-effort tradeoff — so it
-        # is logged, not raised: callers treat an error as nothing deleted.
+        # Public deletion removes AP rows first so the conversation is immediately unreachable.
+        # Metadata and journal cleanup runs after deletion; failures are logged because the
+        # conversation is already gone.
         # Agent rows are never deleted here: agents outlive the sessions using them
         # and only an explicit agent removal deletes one.
 
