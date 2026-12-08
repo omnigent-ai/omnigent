@@ -95,12 +95,12 @@ async def test_launches_runner_on_live_host_then_connects(
     # Pinned runner_old is truly gone: the connect grace yields nothing, so
     # the helper relaunches rather than reusing it.
     connected = object()
-    waited: dict[str, Any] = {}
+    boot_extensions: dict[str | None, float] = {}
 
-    async def _wait(*_a: Any, runner_id: str | None = None, **_k: Any) -> Any:
+    async def _wait(*_a: Any, runner_id: str | None = None, **kwargs: Any) -> Any:
+        boot_extensions[runner_id] = kwargs.get("boot_extension_s", 0.0)
         if runner_id == "runner_old":
             return None
-        waited["runner_id"] = runner_id
         return connected
 
     monkeypatch.setattr(orchestration, "_wait_for_host_bound_runner_client", _wait)
@@ -118,8 +118,11 @@ async def test_launches_runner_on_live_host_then_connects(
     )
 
     assert launched.get("called") is True
-    # The connect wait must target the freshly-launched runner id.
-    assert waited["runner_id"] == "runner_new"
+    # Only the pinned runner may still be booting; the relaunch wait is not extended.
+    assert boot_extensions == {
+        "runner_old": orchestration._HOST_RUNNER_BOOT_EXTENSION_S,
+        "runner_new": 0.0,
+    }
     assert client is connected
 
 

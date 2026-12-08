@@ -3219,13 +3219,15 @@ async def test_first_message_during_host_spawn_does_not_launch_replacement(
         await comm.wait(timeout=budget(5.0))
 
 
-@pytest.mark.parametrize("sign_in_pending", [False, True])
+@pytest.mark.parametrize(
+    "host_status", [None, "sign_in_pending", "alive"], ids=["in-grace", "sign-in", "alive"]
+)
 async def test_host_session_message_waits_for_bound_runner_before_relaunch(
     client: httpx.AsyncClient,
     app: FastAPI,
     db_uri: str,
     monkeypatch: pytest.MonkeyPatch,
-    sign_in_pending: bool,
+    host_status: str | None,
 ) -> None:
     """The first message waits for the already-bound runner to register.
 
@@ -3244,13 +3246,13 @@ async def test_host_session_message_waits_for_bound_runner_before_relaunch(
     """
     from omnigent.server.routes import sessions as sessions_module
 
-    if sign_in_pending:
+    if host_status is not None:
         from omnigent.server.routes._sessions import orchestration
 
         monkeypatch.setattr(sessions_module, "_HOST_BOUND_RUNNER_CONNECT_GRACE_S", 0.05)
         monkeypatch.setattr(orchestration, "_HOST_RUNNER_STARTUP_POLL_S", 0.01, raising=False)
         monkeypatch.setattr(
-            orchestration, "_query_host_runner_status", AsyncMock(return_value="sign_in_pending")
+            orchestration, "_query_host_runner_status", AsyncMock(return_value=host_status)
         )
 
     comm = await _connect_host(app)
@@ -3323,8 +3325,8 @@ async def test_host_session_message_waits_for_bound_runner_before_relaunch(
             )
         )
         await _wait_for_runner_connect_waiter(app, original_runner_id)
-        if sign_in_pending:
-            # Longer than normal startup grace, still inside the explicit sign-in window.
+        if host_status is not None:
+            # Past the normal startup grace while the host still reports the runner starting.
             await asyncio.sleep(0.1)
             current = SqlAlchemyConversationStore(db_uri).get_conversation(session_id)
             assert current is not None and current.runner_id == original_runner_id

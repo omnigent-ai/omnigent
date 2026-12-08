@@ -503,6 +503,7 @@ async def test_wait_for_runner_client_never_connected_makes_no_lookup(
         "cancelled",
         "dead",
         "expired",
+        "signed_in_at_deadline",
     ],
 )
 async def test_explicit_sign_in_wait_is_bounded_and_owned(monkeypatch, outcome) -> None:
@@ -562,6 +563,8 @@ async def test_explicit_sign_in_wait_is_bounded_and_owned(monkeypatch, outcome) 
         # Late pending follows alive, a cancelled poll, then a fresh deadline query.
         if status_calls == 1 or (outcome == "late_pending" and status_calls == 3):
             return "sign_in_pending"
+        if outcome == "signed_in_at_deadline" and status_calls >= 4:
+            return "alive"
         status_poll_started.set()
         if status_calls == (5 if outcome == "late_pending" else 3):
             pending_rechecked.set()
@@ -580,6 +583,7 @@ async def test_explicit_sign_in_wait_is_bounded_and_owned(monkeypatch, outcome) 
             host_conn=connection,
             host_registry=registry,
             conversation_store=store,
+            boot_extension_s=20.0,
         )
     )
     try:
@@ -618,6 +622,15 @@ async def test_explicit_sign_in_wait_is_bounded_and_owned(monkeypatch, outcome) 
             elif outcome == "dead":
                 next_status.put_nowait("dead")
                 assert await task is None
+            elif outcome == "signed_in_at_deadline":
+                clock.now = 145.0
+                next_status.put_nowait("alive")
+                await pending_rechecked.wait()
+                assert waits == [30.0, 150.0, 5.0]
+                clock.now = 150.0
+                connection_results.put_nowait(clock_tick)
+                connection_results.put_nowait(client)
+                assert await task is None, "boot extension outlived the sign-in deadline"
             else:
                 clock.now = 149.0
                 connection_results.put_nowait(clock_tick)
@@ -627,7 +640,7 @@ async def test_explicit_sign_in_wait_is_bounded_and_owned(monkeypatch, outcome) 
                 connection_results.put_nowait(clock_tick)
                 assert await task is None
             assert not active
-            assert len(waits) == 2
+            assert len(waits) == (3 if outcome == "signed_in_at_deadline" else 2)
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
