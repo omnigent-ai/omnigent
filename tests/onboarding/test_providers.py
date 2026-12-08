@@ -343,22 +343,26 @@ def test_find_catalog_models_resolves_provider_and_vendor_namespaces(
     assert [(match.provider, match.name) for match in matches] == [(provider, name)]
 
 
-def test_kimi_native_forwarder_ids_price_and_size_from_the_catalog() -> None:
+@pytest.mark.parametrize(
+    "namespace",
+    ["system.ai", "my_catalog.my_schema", "my-catalog.my_schema", "my_catalog.my-schema"],
+)
+def test_kimi_native_forwarder_ids_price_and_size_from_the_catalog(namespace: str) -> None:
     """The ids the kimi-native forwarder reports resolve through the catalog.
 
-    ``system.ai.kimi-k3`` (Databricks Unity Catalog system model) prices at
-    its ``databricks-kimi-k3`` serving row; a kimi CLI alias such as
+    A Unity Catalog name such as ``system.ai.kimi-k3`` prices at its
+    ``databricks-kimi-k3`` serving row; a kimi CLI alias such as
     ``kimi-k3-databricks`` resolves to the Moonshot family row.
     """
     from omnigent.llms.context_window import fetch_model_pricing, find_model_context_window
 
-    databricks = fetch_model_pricing("system.ai.kimi-k3")
+    databricks = fetch_model_pricing(f"{namespace}.kimi-k3")
     assert databricks is not None
     assert databricks.input_per_token == pytest.approx(2.99999e-6)
     assert databricks.output_per_token == pytest.approx(15.00002e-6)
     assert databricks.cache_read_per_token == pytest.approx(0.30002e-6)
     assert databricks.cache_write_per_token == pytest.approx(2.99999e-6)
-    assert find_model_context_window("system.ai.kimi-k3") == 1_000_000
+    assert find_model_context_window(f"{namespace}.kimi-k3") == 1_000_000
 
     moonshot = fetch_model_pricing("kimi-k3-databricks")
     assert moonshot is not None
@@ -368,22 +372,7 @@ def test_kimi_native_forwarder_ids_price_and_size_from_the_catalog() -> None:
     assert moonshot.cache_write_per_token is None
     assert find_model_context_window("kimi-k3-databricks") == 262_144
 
-    assert fetch_model_pricing("system.ai.no-such-model") is None
-
-
-def test_unity_catalog_model_names_price_as_their_system_ai_model() -> None:
-    """Any ``<catalog>.<schema>.<model>`` name prices like ``system.ai.<model>``.
-
-    A model the catalog does not list, such as a custom endpoint, stays unpriced.
-    """
-    from omnigent.llms.context_window import fetch_model_pricing, find_model_context_window
-
-    pricing = fetch_model_pricing("my_catalog.my_schema.kimi-k3")
-    assert pricing is not None
-    assert pricing == fetch_model_pricing("system.ai.kimi-k3")
-    assert find_model_context_window("my_catalog.my_schema.kimi-k3") == 1_000_000
-
-    assert fetch_model_pricing("my_catalog.my_schema.no-such-model") is None
+    assert fetch_model_pricing(f"{namespace}.no-such-model") is None
 
 
 @pytest.mark.parametrize(
@@ -1151,7 +1140,9 @@ def test_fireworks_catalog_lookup_scope(model: str, target: tuple[str, str]) -> 
     ("model", "unity_catalog"),
     [
         ("my_catalog.my_schema.gpt-6-1-sol", True),
+        ("my-catalog.my-schema.gpt-6-1-sol", True),
         ("global.openai.gpt-6.1-sol", False),
+        ("us.amazon.nova-pro-v1:0", False),
         ("qwen3.5.1-coder", False),
     ],
 )
