@@ -145,6 +145,19 @@ export function FactoryReviewerStatus({
       {reviewWorkflow && identityIds.length === 0 && (
         <p className="text-muted-foreground">{REVIEWER_HANDOFF_MISSING_MESSAGE}</p>
       )}
+      {fetchIdentities && identities.isError && (
+        <div className="flex flex-wrap items-center gap-2" role="alert">
+          <span className="text-muted-foreground">Reviewer details may be out of date.</span>
+          <Button
+            type="button"
+            size="sm"
+            variant="outline"
+            onClick={() => void identities.refetch()}
+          >
+            Try again
+          </Button>
+        </div>
+      )}
       {reviewWorkflow && repair && owner && identityIds.length === 0 && available.length > 0 && (
         <label className="flex flex-col gap-1">
           Choose an existing role
