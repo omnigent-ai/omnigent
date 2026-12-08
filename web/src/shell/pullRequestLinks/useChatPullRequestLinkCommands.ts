@@ -5,7 +5,6 @@
 import { skipToken, useQuery } from "@tanstack/react-query";
 import { useMemo } from "react";
 
-import { usePullRequestInfoSnapshot } from "@/hooks/usePullRequests";
 import type { CodeHostPullRequest } from "@/lib/codeHosts";
 import {
   type ReferenceLookup,
@@ -21,6 +20,7 @@ import {
   useShowsPullRequestTabsFor,
 } from "./linkRequests";
 import { chatPullRequestTarget, knownPullRequestDetails } from "./model";
+import { useKnownSessionPullRequests } from "./useKnownSessionPullRequests";
 import { useLinkToSession } from "./useLinkToSession";
 
 export interface ChatPullRequestLinkCommand {
@@ -35,14 +35,14 @@ export function useChatPullRequestLinkCommands(
   known?: CodeHostPullRequest,
 ): ChatPullRequestLinkCommand[] {
   const linkTarget = useMemo(() => chatPullRequestTarget(href, known), [href, known]);
-  // Its title and branch, where the session's PR info or the link's card already read them.
-  const { data: info } = usePullRequestInfoSnapshot(sessionId);
+  // Its title and branch, where the session's PR data or the link's card already read them.
+  const knownPullRequests = useKnownSessionPullRequests(sessionId);
   const { data: lookup } = useQuery<ReferenceLookup>({
     queryKey: referenceQueryKey(linkTarget?.url ?? "", sessionId),
     queryFn: skipToken,
   });
   const { title, headRef } = linkTarget
-    ? knownPullRequestDetails(linkTarget.url, info, lookup)
+    ? knownPullRequestDetails(linkTarget.url, knownPullRequests, lookup)
     : { title: null, headRef: null };
   const target = useMemo(
     () => (linkTarget ? { ...linkTarget, title, headRef } : null),

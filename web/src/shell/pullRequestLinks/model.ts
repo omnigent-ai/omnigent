@@ -7,8 +7,8 @@ import {
   parseCodeHostPullRequestUrl,
   isDeviceReadProvider,
 } from "@/lib/codeHosts";
-import type { PullRequestInfo } from "@/hooks/usePullRequests";
 import { pullRequestKey } from "@/lib/pullRequestReference";
+import type { KnownSessionPullRequests } from "@/lib/pullRequestReferences/sessionLookups";
 import type { ReferenceLookup } from "@/lib/pullRequestReferences/useReferencedPullRequest";
 import { SESSION_PULL_REQUEST_LIMIT_REASON } from "@/lib/sessionPullRequestMembership";
 import {
@@ -32,12 +32,13 @@ export interface KnownPullRequestDetails {
  */
 export function knownPullRequestDetails(
   url: string,
-  info: Pick<PullRequestInfo, "prs" | "pr"> | undefined,
+  known: KnownSessionPullRequests,
   lookup: ReferenceLookup | undefined,
 ): KnownPullRequestDetails {
   const key = pullRequestKey(url);
-  const selected = info?.pr && pullRequestKey(info.pr.url) === key ? info.pr : null;
-  const linked = info?.prs?.find((pr) => pullRequestKey(pr.url) === key);
+  const selected =
+    known.selected && pullRequestKey(known.selected.url) === key ? known.selected : null;
+  const linked = known.linked.find((pr) => pullRequestKey(pr.url) === key);
   const read = lookup?.kind === "found" ? lookup.pr.title : null;
   return {
     title: selected?.title || read || linked?.title || null,

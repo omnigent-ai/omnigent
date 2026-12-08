@@ -70,10 +70,11 @@ together in Comments.
   key on a PR link in chat, a side chat included, opens a menu. It offers **Link
   to this session**, **Open in workspace sidebar** (where the sidebar shows PRs in
   their own tabs), **Open on GitHub**, **Copy GitHub link** and **Copy pull
-  request number**, plus **Copy title** once the session's PR info or the link's
-  card has read the PR and **Copy branch name** for the session's own PR. Link is greyed out with its reason when the session already
-  links the PR, is full, or its host can't check the link. While the link has
-  keyboard focus, ⌘K offers the same actions. A side chat's link goes to the side
+  request number**, plus **Copy title** once the session's PR list, its overview
+  or the link's card has read the PR and **Copy branch name** for the session's
+  own PR. Link is greyed out with its reason when the session already links the
+  PR, is full, or its host can't check the link. While the link has keyboard
+  focus, ⌘K offers the same actions. A side chat's link goes to the side
   chat's own session. A GitHub Enterprise link gets the menu only where the
   session already has a PR on that host.
 - `chat-link-card`: With `pull_requests_v2`, where the session's host can look
@@ -83,8 +84,8 @@ together in Comments.
   PR's other place: **Open on GitHub** when a click opens the sidebar, **Open in
   sidebar** when a click opens GitHub and the sidebar shows PRs in their own tabs,
   else none. Tab moves into it from the focused link. A PR linked to the session,
-  or on its branch, shows its state and card from the session's PR info without a
-  lookup. A host that can't look PRs up keeps the link plain, with no card.
+  or on its branch, shows its state and card from the PR data the app already
+  has, without a lookup. A host that can't look PRs up keeps the link plain, with no card.
 - `chat-link-click`: With `pull_requests_v2`, a plain click on a PR link in chat,
   tool output and side chats included, opens it where **Settings › General ›
   Links › Open pull requests in** says, per device: **Omnigent** shows it in its

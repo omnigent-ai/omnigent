@@ -166,7 +166,9 @@ describe("sessionPullRequestSeeds", () => {
   });
 
   it("describes a linked PR as the host last fetched it, at that fetch's time", () => {
-    expect(sessionPullRequestSeeds({ prs: [association()] }, 0)).toEqual([
+    expect(
+      sessionPullRequestSeeds({ linked: [association()], selected: null, selectedReadAt: 0 }),
+    ).toEqual([
       {
         url: LINKED,
         found: {
@@ -191,10 +193,12 @@ describe("sessionPullRequestSeeds", () => {
     ["no state", { state: null }],
     ["no fetch", { state_checked_at: null }],
   ])("skips a linked PR with %s", (_name, fields) => {
-    expect(sessionPullRequestSeeds({ prs: [association(fields)] }, 0)).toEqual([]);
+    expect(
+      sessionPullRequestSeeds({ linked: [association(fields)], selected: null, selectedReadAt: 0 }),
+    ).toEqual([]);
   });
 
-  it("describes the selected PR as of the info's own read", () => {
+  it("describes the selected PR as of when its read went out", () => {
     const selected = {
       url: "https://github.com/acme/app/pull/40",
       number: 40,
@@ -202,14 +206,14 @@ describe("sessionPullRequestSeeds", () => {
       state: "MERGED",
       is_draft: false,
     } as never;
-    expect(sessionPullRequestSeeds({ pr: selected }, 5_000)).toMatchObject([
+    expect(sessionPullRequestSeeds({ linked: [], selected, selectedReadAt: 5_000 })).toMatchObject([
       {
         url: "https://github.com/acme/app/pull/40",
         found: { pr: { state: "MERGED" }, readAt: 5_000 },
       },
     ]);
-    // Info never read describes nothing.
-    expect(sessionPullRequestSeeds({ pr: selected }, 0)).toEqual([]);
+    // An overview with no send time says nothing a later read couldn't be mistaken for.
+    expect(sessionPullRequestSeeds({ linked: [], selected, selectedReadAt: 0 })).toEqual([]);
   });
 });
 

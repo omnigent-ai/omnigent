@@ -4,7 +4,6 @@
 
 import type { QueryClient } from "@tanstack/react-query";
 
-import type { PullRequestInfo } from "@/hooks/usePullRequests";
 import { parseCodeHostPullRequestUrl } from "@/lib/codeHosts";
 import type { PullRequestSuggestion } from "@/lib/pullRequestSuggestions";
 
@@ -109,22 +108,53 @@ export function followSharedReferenceAnswers(
   });
 }
 
+/** A PR linked to a session, as the session's stored list or overview last fetched it. */
+export interface KnownLinkedPullRequest {
+  url: string;
+  number: number;
+  host?: string | null;
+  provider?: string | null;
+  title?: string | null;
+  state?: string | null;
+  is_draft?: boolean;
+  /** Epoch seconds of the fetch that read `state`; null before one did. */
+  state_checked_at?: number | null;
+}
+
+/** What a session's PR data already in the app says of its PRs, with no read of its own. */
+export interface KnownSessionPullRequests {
+  linked: readonly KnownLinkedPullRequest[];
+  /** The session's selected PR, as its overview read it; null while none has been read. */
+  selected: {
+    url: string;
+    number: number;
+    title: string;
+    state: string;
+    is_draft: boolean;
+    head_ref?: string | null;
+  } | null;
+  /** Epoch ms that overview's read went out, so a late, older answer stays older; 0 if unknown. */
+  selectedReadAt: number;
+}
+
+export const NO_KNOWN_SESSION_PULL_REQUESTS: KnownSessionPullRequests = {
+  linked: [],
+  selected: null,
+  selectedReadAt: 0,
+};
+
 /**
- * The PRs a session's own PR info describes, as found answers for its chat's references: each
- * linked PR as the host last fetched it, and the selected PR as of the info's read at `infoReadAt`.
+ * The PRs a session already knows, as found answers for its chat's references: each linked PR
+ * as the host last fetched it, and the selected PR as of the read that described it.
  */
-export function sessionPullRequestSeeds(
-  info: Pick<PullRequestInfo, "prs" | "pr"> | undefined,
-  infoReadAt: number,
-): SessionPullRequestSeed[] {
-  const linked = info?.prs ?? [];
+export function sessionPullRequestSeeds(known: KnownSessionPullRequests): SessionPullRequestSeed[] {
   const seeds: SessionPullRequestSeed[] = [];
   const add = (
     url: string,
     pr: Omit<PullRequestSuggestion, "url" | "repository">,
     readAt: number,
   ) => {
-    const target = sessionPullRequestTarget(url, linked) ?? parseCodeHostPullRequestUrl(url);
+    const target = sessionPullRequestTarget(url, known.linked) ?? parseCodeHostPullRequestUrl(url);
     if (!target) return;
     seeds.push({
       url: target.url,
@@ -135,16 +165,16 @@ export function sessionPullRequestSeeds(
       },
     });
   };
-  for (const pr of linked) {
+  for (const pr of known.linked) {
     // Only a PR whose title and state the host has fetched says enough for a card.
     if (!pr.title || !pr.state || !pr.state_checked_at) continue;
     const fields = { number: pr.number, title: pr.title, state: pr.state, updated_at: null };
     add(pr.url, { ...fields, is_draft: pr.is_draft ?? false }, pr.state_checked_at * 1000);
   }
-  const selected = info?.pr;
-  if (selected && infoReadAt > 0) {
+  const { selected, selectedReadAt } = known;
+  if (selected && selectedReadAt > 0) {
     const { number, title, state, is_draft } = selected;
-    add(selected.url, { number, title, state, is_draft, updated_at: null }, infoReadAt);
+    add(selected.url, { number, title, state, is_draft, updated_at: null }, selectedReadAt);
   }
   return seeds;
 }

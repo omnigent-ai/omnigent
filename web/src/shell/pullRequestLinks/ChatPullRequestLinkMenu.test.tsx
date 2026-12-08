@@ -82,6 +82,7 @@ import { toast } from "sonner";
 import { pullRequestPanelViewKey } from "../pullRequestPanelView";
 import { SESSION_PULL_REQUEST_LIMIT_REASON } from "@/lib/sessionPullRequestMembership";
 import { referenceQueryKey } from "@/lib/pullRequestReferences/useReferencedPullRequest";
+import { sessionPullRequestsKey } from "@/newPullRequestPage/hooks/useSessionPullRequests";
 import { focusedPullRequestLinkStore } from "./linkRequests";
 import { ALREADY_LINKED_REASON, LINK_PENDING_REASON } from "./model";
 import { PullRequestLinkHost } from "./PullRequestLinkHost";
@@ -460,12 +461,13 @@ describe("a chat PR link's menu", () => {
     });
   });
 
-  it("offers the PR's title and branch to copy where the session's PR info has them", async () => {
+  it("offers the PR's title and branch to copy where the session's overview has them", async () => {
     const { client } = renderChat();
     act(() => {
-      client.setQueryData(pullRequestInfoQueryKey("conv_1"), {
+      client.setQueryData(["pr-page-github-info", "conv_1"], {
         object: "session.github.info",
         available: true,
+        dispatched_at: 1,
         pr: {
           url: GITHUB_PR,
           number: 12,
@@ -482,6 +484,21 @@ describe("a chat PR link's menu", () => {
     expect(menuItem("Copy branch name")).toBeVisible();
     fireEvent.click(menuItem("Copy title"));
     await waitFor(() => expect(writeText).toHaveBeenCalledWith("Teach the parser to strip input"));
+    // Nothing went out to read the session's PR data for it.
+    expect(client.isFetching()).toBe(0);
+  });
+
+  it("offers the title the session's stored list has", async () => {
+    const { client } = renderChat();
+    act(() => {
+      client.setQueryData(sessionPullRequestsKey("conv_1"), {
+        synced: true,
+        prs: [{ url: GITHUB_PR, number: 12, title: "Stored title", relationship: "attached" }],
+      });
+    });
+    await openMenu(githubLink());
+    expect(menuItem("Copy title")).toBeVisible();
+    expect(screen.queryByRole("menuitem", { name: /Copy branch name/ })).toBeNull();
   });
 
   it("offers the title its card read, and no branch, for a PR the session doesn't have", async () => {

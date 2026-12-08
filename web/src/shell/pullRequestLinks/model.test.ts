@@ -99,7 +99,11 @@ describe("knownPullRequestDetails", () => {
 
   it("takes the selected PR's title and branch first, matching its URL however written", () => {
     expect(
-      knownPullRequestDetails(URL, { pr: selected, prs: [linked] }, found("Read title")),
+      knownPullRequestDetails(
+        URL,
+        { selected, linked: [linked], selectedReadAt: 1 },
+        found("Read title"),
+      ),
     ).toEqual({
       title: "Selected title",
       headRef: "topic",
@@ -107,11 +111,23 @@ describe("knownPullRequestDetails", () => {
   });
 
   it("takes the card's read title, then a linked PR's, and knows no branch for either", () => {
-    expect(knownPullRequestDetails(URL, { prs: [linked] }, found("Read title"))).toEqual({
+    expect(
+      knownPullRequestDetails(
+        URL,
+        { selected: null, linked: [linked], selectedReadAt: 0 },
+        found("Read title"),
+      ),
+    ).toEqual({
       title: "Read title",
       headRef: null,
     });
-    expect(knownPullRequestDetails(URL, { prs: [linked] }, undefined)).toEqual({
+    expect(
+      knownPullRequestDetails(
+        URL,
+        { selected: null, linked: [linked], selectedReadAt: 0 },
+        undefined,
+      ),
+    ).toEqual({
       title: "Linked title",
       headRef: null,
     });
@@ -123,7 +139,13 @@ describe("knownPullRequestDetails", () => {
       title: "Other",
       head_ref: "x",
     } as never;
-    expect(knownPullRequestDetails(URL, { pr: other }, { kind: "missing", readAt: 1 })).toEqual({
+    expect(
+      knownPullRequestDetails(
+        URL,
+        { selected: other, linked: [], selectedReadAt: 1 },
+        { kind: "missing", readAt: 1 },
+      ),
+    ).toEqual({
       title: null,
       headRef: null,
     });

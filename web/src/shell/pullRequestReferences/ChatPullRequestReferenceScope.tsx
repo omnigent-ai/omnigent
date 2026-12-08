@@ -5,7 +5,6 @@
 import { useQueryClient } from "@tanstack/react-query";
 import { type ReactNode, useEffect, useMemo, useState } from "react";
 
-import { usePullRequestInfoSnapshot } from "@/hooks/usePullRequests";
 import { usePullRequestsV2 } from "@/lib/workspaceSurfaces";
 import {
   PullRequestReferenceScopeContext,
@@ -17,6 +16,7 @@ import {
   seedSessionReferences,
   sessionPullRequestSeeds,
 } from "@/lib/pullRequestReferences/sessionLookups";
+import { useKnownSessionPullRequests } from "@/shell/pullRequestLinks/useKnownSessionPullRequests";
 
 export function ChatPullRequestReferenceScope({
   sessionId,
@@ -47,9 +47,9 @@ export function ChatPullRequestReferenceScope({
     [pullRequestsV2, queryClient, lookups],
   );
   // The PRs the session already knows show their status and card without a lookup. Seeded while
-  // rendering, before any link below reads them, and again as the session's PR info changes.
-  const info = usePullRequestInfoSnapshot(pullRequestsV2 ? (sessionId ?? undefined) : undefined);
-  const seedsKey = JSON.stringify(sessionPullRequestSeeds(info.data, info.dataUpdatedAt));
+  // rendering, before any link below reads them, and again as the session's PR data changes.
+  const known = useKnownSessionPullRequests(pullRequestsV2 ? (sessionId ?? undefined) : undefined);
+  const seedsKey = JSON.stringify(sessionPullRequestSeeds(known));
   useMemo(() => {
     if (!pullRequestsV2 || !sessionId) return;
     seedSessionReferences(queryClient, lookups.record, sessionId, JSON.parse(seedsKey));
