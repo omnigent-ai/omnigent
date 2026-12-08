@@ -14,6 +14,7 @@ from starlette.types import ASGIApp, Message, Receive, Scope, Send
 
 from omnigent.db.db_models import current_workspace_id
 from omnigent.debug_logging import current_user_id
+from omnigent.server.feature_flags import DeploymentGate, deployment_gate_enabled
 
 SINGLE_FLIGHT_ENV = "OMNIGENT_POLL_SINGLE_FLIGHT"
 HOT_POLL_ROUTES: tuple[re.Pattern[str], ...] = tuple(
@@ -118,15 +119,18 @@ class PollSingleFlightMiddleware:
         *,
         routes: tuple[re.Pattern[str], ...] = HOT_POLL_ROUTES,
         max_body_bytes: int = _MAX_SHARED_BODY_BYTES,
+        enabled: DeploymentGate = True,
     ) -> None:
         self.app = app
         self._routes = routes
         self._max_body_bytes = max_body_bytes
+        self._enabled = enabled
         self._flights: dict[tuple[Any, ...], _Flight] = {}
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         if (
-            scope["type"] != "http"
+            not deployment_gate_enabled(self._enabled, "poll_single_flight")
+            or scope["type"] != "http"
             or scope.get("method") != "GET"
             or not any(route.match(scope.get("path", "")) for route in self._routes)
         ):
