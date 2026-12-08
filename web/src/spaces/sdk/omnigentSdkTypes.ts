@@ -253,6 +253,11 @@ export interface OmnigentNavigation {
     params: { name: string; prompt: string; schedule?: string; display?: "tab" | "page" },
     options?: OmnigentCallOptions,
   ) => Promise<{ opened: true }>;
+  /**
+   * Opens an external `https:` URL in a new browser tab (`noopener,noreferrer`) after a click
+   * inside the app. Non-`https:` schemes, relative URLs, and URLs with credentials are refused.
+   */
+  openUrl: (url: string, options?: OmnigentCallOptions) => Promise<{ opened: true }>;
 }
 
 /**

@@ -556,6 +556,9 @@ export function SpaceFrame({
             ...(request.schedule ? { schedule: request.schedule } : {}),
           });
           return true;
+        case "openUrl":
+          window.open(request.url, "_blank", "noopener,noreferrer");
+          return true;
         case "openSession":
           if (request.display === "panel") {
             // The session opens with this space in its side panel, linked there first (the
