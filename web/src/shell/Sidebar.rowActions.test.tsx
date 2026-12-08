@@ -1094,7 +1094,7 @@ describe("session row hover flyout", () => {
     },
   );
 
-  it("describes the focused link and closes for Escape or the actions menu", () => {
+  it("describes the focused link and closes for Escape or the actions menu", async () => {
     renderSidebar();
     const link = screen.getByRole("link", { name: "My Session" });
     vi.useFakeTimers();
@@ -1116,9 +1116,83 @@ describe("session row hover flyout", () => {
 
       fireEvent.pointerEnter(link, { pointerType: "mouse" });
       fireEvent.pointerDown(screen.getByTestId("conversation-actions"), { button: 0 });
+      fireEvent.pointerUp(screen.getByTestId("conversation-actions"), { button: 0 });
       const menu = screen.getByRole("menu");
       fireEvent.pointerEnter(menu, { pointerType: "mouse" });
       act(() => vi.advanceTimersByTime(1100));
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+      fireEvent.keyDown(menu, { key: "Escape" });
+      await act(async () => vi.advanceTimersByTime(0));
+      const actions = screen.getByTestId("conversation-actions");
+      expect(actions).toHaveFocus();
+      act(() => link.focus());
+      expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+
+      act(() => actions.focus());
+      fireEvent.keyDown(actions, { key: "Enter" });
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      await act(async () => vi.advanceTimersByTime(0));
+      expect(actions).toHaveFocus();
+      act(() => link.focus());
+      expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not open from a pending timer after closing the actions menu", () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    const trigger = link.closest('[data-slot="hover-card-trigger"]')!;
+    const actions = screen.getByTestId("conversation-actions");
+    vi.useFakeTimers();
+    try {
+      fireEvent.pointerEnter(link, { pointerType: "mouse" });
+      fireEvent.pointerDown(actions, { pointerType: "mouse", button: 0, ctrlKey: false });
+      fireEvent.pointerUp(actions, { pointerType: "mouse", button: 0 });
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      act(() => vi.advanceTimersByTime(0));
+      expect(actions).toHaveFocus();
+      fireEvent.pointerEnter(link, { pointerType: "mouse" });
+      fireEvent.pointerLeave(trigger, { pointerType: "mouse", relatedTarget: document.body });
+      act(() => screen.getByTestId("sidebar-brand").focus());
+      act(() => vi.advanceTimersByTime(1100));
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+
+      act(() => actions.focus());
+      act(() => vi.advanceTimersByTime(1100));
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+      fireEvent.pointerEnter(link, { pointerType: "mouse" });
+      fireEvent.keyDown(actions, { key: "Enter" });
+      act(() => vi.advanceTimersByTime(1100));
+      expect(screen.getByRole("menu")).toBeInTheDocument();
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("does not open when the context menu restores focus to the row", () => {
+    renderSidebar();
+    const link = screen.getByRole("link", { name: "My Session" });
+    vi.useFakeTimers();
+    try {
+      act(() => link.focus());
+      expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
+      fireEvent.pointerDown(link, { pointerType: "mouse", button: 2 });
+      fireEvent.contextMenu(link);
+      fireEvent.pointerUp(link, { pointerType: "mouse", button: 2 });
+      fireEvent.keyDown(screen.getByRole("menu"), { key: "Escape" });
+      act(() => vi.advanceTimersByTime(0));
+      expect(link).toHaveFocus();
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+      act(() => vi.advanceTimersByTime(1100));
+      expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+
+      fireEvent.pointerEnter(link, { pointerType: "mouse" });
+      fireEvent.contextMenu(link);
+      act(() => vi.advanceTimersByTime(1100));
+      expect(screen.getByRole("menu")).toBeInTheDocument();
       expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
     } finally {
       vi.useRealTimers();
@@ -1183,13 +1257,17 @@ describe("session row hover flyout", () => {
       expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
       act(() => vi.advanceTimersByTime(1000));
       expect(screen.queryByTestId("session-tooltip-content")).toBeNull();
+      fireEvent.pointerCancel(document, { pointerType: "mouse" });
+      fireEvent.blur(link);
+      fireEvent.focus(link);
+      expect(screen.getByTestId("session-tooltip-content")).toBeInTheDocument();
     } finally {
       vi.useRealTimers();
     }
   });
 
   it.each(["regular", "pinned"] as const)(
-    "does not reopen the %s flyout after Escape or navigation while an open is pending",
+    "ignores stale hover timers after a focus-opened %s flyout is dismissed",
     (surface) => {
       const pinned = surface === "pinned";
       if (pinned) {
