@@ -78,7 +78,7 @@ const TASK_RE = /^task (\S+) \((tool|sub_agent|client_tool)\) (completed|failed|
 const TIMER_RE = /^timer (\S+) fired$/;
 const TERMINAL_RE = /^terminal (\S+) is idle$/;
 const SUBAGENT_WAKE_RE =
-  /^sub-agent .+ finished \((completed|failed|cancelled)\) — \d+ results? waiting in inbox\. Call sys_read_inbox to collect\.$/;
+  /^sub-agent .+ finished \((completed|failed|cancelled)\) — (?:\d+ )?results? waiting in inbox\. Call sys_read_inbox to collect\.$/;
 
 // Claude Code's background-task wake, re-labelled by the client from the raw
 // `<task-notification>` block the CLI injects (see `claudeTaskNotificationMarker`).

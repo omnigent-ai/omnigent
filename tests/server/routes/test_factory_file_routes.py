@@ -844,3 +844,52 @@ async def test_replacement_save_keeps_identity_and_refuses_foreign_or_person_ite
     assert {item["id"] for item in listed} == {original["id"], person["id"]}
     assert app.state.factory.file_lifecycle._page(project_id, "pending", limit=10) == []
     assert app.state.factory.file_lifecycle._page(project_id, "deleting", limit=10) == []
+
+
+async def test_content_read_refreshes_metadata_when_replacement_removes_captured_blob(
+    board: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A paused real-store read must survive replacement and return the current ETag."""
+    import asyncio
+    import threading
+
+    client, app, project_id = board
+    url = f"/v1/projects/{project_id}/files"
+    original = _created(await _upload(client, url))
+    blobs = _blobs(app)
+    get = blobs.get
+    captured, resume = threading.Event(), threading.Event()
+
+    def pause_old_read(key: str) -> bytes:
+        if key == original["id"] and not captured.is_set():
+            captured.set()
+            assert resume.wait(10), "The replacement did not release the paused read"
+        return get(key)
+
+    monkeypatch.setattr(blobs, "get", pause_old_read)
+    reading = asyncio.create_task(client.get(original["url"], headers=AS_ALICE))
+    try:
+        assert await asyncio.to_thread(captured.wait, 10)
+        _created(
+            await _upload(
+                client,
+                url,
+                name="revised.txt",
+                content=b"Revised content",
+                content_type="text/plain",
+                replace_id=original["id"],
+            )
+        )
+        assert not blobs.exists(original["id"])
+    finally:
+        resume.set()
+        response = await asyncio.wait_for(reading, timeout=10)
+    assert response.status_code == 200, response.text
+    assert response.content == b"Revised content"
+    assert "revised.txt" in response.headers["content-disposition"]
+    current = await client.get(original["url"], headers=AS_ALICE)
+    assert response.headers["etag"] == current.headers["etag"]
+    cached = await client.get(
+        original["url"], headers={**AS_ALICE, "If-None-Match": response.headers["etag"]}
+    )
+    assert cached.status_code == 304

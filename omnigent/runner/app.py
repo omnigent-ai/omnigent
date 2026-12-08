@@ -942,6 +942,38 @@ class InstructionComposition:
     composed: str | None
 
 
+# Automatic notification retries can last 24 hours (notifications.PENDING_MAX_AGE_SECONDS).
+_TAKEN_STORED_TTL_S = 24 * 60 * 60
+_TAKEN_STORED_MAX = 256
+
+
+class _TakenInputIds(set[str]):
+    """Current turn identities and bounded recent stored identities in one taken index.
+
+    A runner restart loses this in-memory record of accepted inputs.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.stored: OrderedDict[str, float] = OrderedDict()
+
+    def expire(self) -> None:
+        before = time.monotonic() - _TAKEN_STORED_TTL_S
+        while self.stored and next(iter(self.stored.values())) < before:
+            self.stored.popitem(last=False)
+
+    def remember(self, stored_id: str) -> None:
+        self.expire()
+        self.stored[stored_id] = time.monotonic()
+        self.stored.move_to_end(stored_id)
+        while len(self.stored) > _TAKEN_STORED_MAX:
+            self.stored.popitem(last=False)
+
+    def accepted(self, stored_id: str) -> bool:
+        self.expire()
+        return stored_id in self.stored
+
+
 def _history_message_from_body(body: _JsonObject) -> _JsonObject:
     """Preserve the persisted initiating item when recording an incoming message."""
     return {
@@ -1730,7 +1762,7 @@ def create_runner_app(
     _ingest_now_serving: dict[str, int] = {}
     _ingest_cond: dict[str, asyncio.Condition] = {}
     # Server pending IDs owned by each session's current turn, including injections.
-    _turn_pending_ids: dict[str, set[str]] = {}
+    _turn_pending_ids: dict[str, _TakenInputIds] = {}
     _interrupted_sessions: set[str] = set()
     app.state.interrupted_sessions = _interrupted_sessions
     # Desynced conversations; cleared when a fresh turn binds.
@@ -4793,6 +4825,30 @@ def create_runner_app(
     _start_sign_in_watch = _sign_in_watch.start_sign_in_watch
     _post_sign_in_hold_notice = _sign_in_watch.post_sign_in_hold_notice
 
+    def _remember_taken_input(
+        conv_id: str, body: Mapping[str, Any], *, active: bool = False
+    ) -> None:
+        stored_id = body.get("persisted_item_id")
+        if isinstance(stored_id, str) and stored_id:
+            taken = _turn_pending_ids.setdefault(conv_id, _TakenInputIds())
+            taken.remember(stored_id)
+            if active:
+                taken.add(f"stored:{stored_id}")
+
+    def _forget_refused_input(conv_id: str, body: Mapping[str, Any]) -> None:
+        taken = _turn_pending_ids.get(conv_id)
+        stored_id = body.get("persisted_item_id")
+        if taken is not None and isinstance(stored_id, str):
+            taken.stored.pop(stored_id, None)
+
+    def _release_taken_turn(conv_id: str) -> None:
+        taken = _turn_pending_ids.get(conv_id)
+        if taken is not None:
+            taken.clear()
+            taken.expire()
+            if not taken.stored:
+                _turn_pending_ids.pop(conv_id, None)
+
     def _begin_turn_slot(
         conv_id: str,
         body: Mapping[str, Any] | None = None,
@@ -4812,26 +4868,30 @@ def create_runner_app(
         turn_inputs = inputs if inputs is not None else [body] if body is not None else []
         _turn_occurrences[conv_id] = _shared_scheduled_run(turn_inputs)
         _turn_bind_epoch[conv_id] = next(_turn_epoch_seq)
-        pending_id = body.get("pending_id") if body is not None else None
-        if isinstance(pending_id, str):
-            _turn_pending_ids[conv_id] = {pending_id}
-        else:
-            _turn_pending_ids.pop(conv_id, None)
+        taken = _turn_pending_ids.setdefault(conv_id, _TakenInputIds())
+        taken.clear()
+        for turn_input in turn_inputs:
+            pending_id = turn_input.get("pending_id")
+            if isinstance(pending_id, str):
+                taken.add(pending_id)
+            _remember_taken_input(conv_id, turn_input, active=True)
 
     def _message_already_taken(conv_id: str, body: Mapping[str, Any]) -> bool:
-        """Whether a forward repeats a message that is still queued or running.
-
-        The server re-forwards a message under the same pending id when an
-        earlier forward timed out on its side; the runner may still hold that
-        earlier forward, so taking the repeat would deliver the message twice.
-        """
+        """Reject a repeated accepted input, without confusing persistence with acceptance."""
         pending_id = body.get("pending_id")
-        if not isinstance(pending_id, str):
-            return False
-        if conv_id in _active_turns and pending_id in _turn_pending_ids.get(conv_id, ()):
-            return True
+        stored_id = body.get("persisted_item_id")
+        taken = _turn_pending_ids.get(conv_id)
+        if taken is not None:
+            if isinstance(stored_id, str) and (
+                taken.accepted(stored_id)
+                or (conv_id in _active_turns and f"stored:{stored_id}" in taken)
+            ):
+                return True
+            if conv_id in _active_turns and isinstance(pending_id, str) and pending_id in taken:
+                return True
         return any(
-            queued.get("pending_id") == pending_id
+            (isinstance(pending_id, str) and queued.get("pending_id") == pending_id)
+            or (isinstance(stored_id, str) and queued.get("persisted_item_id") == stored_id)
             for queued in _session_message_buffers.get(conv_id, ())
         )
 
@@ -4853,7 +4913,7 @@ def create_runner_app(
         if _active_turns.get(conv_id) is not occupant:
             return False
         _active_turns.pop(conv_id, None)
-        _turn_pending_ids.pop(conv_id, None)
+        _release_taken_turn(conv_id)
         _release_live_turn_markers(conv_id)
         _interrupted_sessions.discard(conv_id)
         return True
@@ -4932,7 +4992,7 @@ def create_runner_app(
             return
 
         _active_turns.pop(conv_id, None)
-        _turn_pending_ids.pop(conv_id, None)
+        _release_taken_turn(conv_id)
         _release_live_turn_markers(conv_id)
         # A claude-sdk `/compact` turn that ended without emitting
         # `response.compaction.completed` produced no compaction (nothing to
@@ -5226,7 +5286,7 @@ def create_runner_app(
         )
         if stream_sentinel:
             _active_turns.pop(conv_id, None)
-            _turn_pending_ids.pop(conv_id, None)
+            _release_taken_turn(conv_id)
             await _forward_harness_interrupt(conv_id, turn_epoch=_entry_epoch)
         else:
             await _cancel_inprocess_turn(conv_id)
@@ -5644,11 +5704,6 @@ def create_runner_app(
                     )
                     _sdk_compact_inprogress.add(session_id)
                 _begin_turn_slot(session_id, next_body, inputs=all_bodies)
-                _turn_pending_ids[session_id] = {
-                    pending_id
-                    for body in all_bodies
-                    if isinstance(pending_id := body.get("pending_id"), str)
-                }
                 _publish_turn_status(session_id, "running")
                 _turn_task = asyncio.create_task(
                     _run_turn_bg(next_body, session_id),
@@ -6916,7 +6971,7 @@ def create_runner_app(
             _slot = _active_turns.get(session_id)
             if _slot is None or _slot is asyncio.current_task():
                 _active_turns.pop(session_id, None)
-                _turn_pending_ids.pop(session_id, None)
+                _release_taken_turn(session_id)
                 # Clear the live response AND the in-flight marker together (B1
                 # class fix): a bare pop would leak the process-manager marker and
                 # the idle reaper would skip the harness forever.
@@ -7677,11 +7732,12 @@ def create_runner_app(
                                         ]
                                         _session_message_buffers[conv_id] = _remaining
                                         for _m in _consumed:
+                                            _remember_taken_input(conv_id, _m, active=True)
                                             _pending_id = _m.get("pending_id")
                                             if isinstance(_pending_id, str):
-                                                _turn_pending_ids.setdefault(conv_id, set()).add(
-                                                    _pending_id
-                                                )
+                                                _turn_pending_ids.setdefault(
+                                                    conv_id, _TakenInputIds()
+                                                ).add(_pending_id)
                                             _session_histories.setdefault(conv_id, []).append(
                                                 {
                                                     "type": "message",
@@ -8450,7 +8506,7 @@ def create_runner_app(
                         status_code=202,
                         content={
                             "status": "duplicate",
-                            "detail": "Message already queued or running.",
+                            "detail": "Message already accepted.",
                         },
                     )
                 _raw_content = message_body.get("content")
@@ -8483,6 +8539,7 @@ def create_runner_app(
                         conversation_id,
                         [],
                     ).append(message_body)
+                    _remember_taken_input(conversation_id, message_body)
                     if _can_forward and process_manager is not None:
                         try:
                             _hc = await process_manager.get_client(conversation_id, "any")
@@ -8540,6 +8597,7 @@ def create_runner_app(
                         _session_message_buffers.setdefault(conversation_id, []).append(
                             message_body
                         )
+                        _remember_taken_input(conversation_id, message_body)
                         _start_claude_prompt_waiter(conversation_id, pending_bridge_dir)
                         _logger.info(
                             "post_session_events: buffering message for pending Claude prompt "
@@ -8587,6 +8645,7 @@ def create_runner_app(
                 if stream:
                     response = await _stream_message_to_harness(message_body, conversation_id)
                     if not isinstance(response, StreamingResponse):
+                        _forget_refused_input(conversation_id, message_body)
                         _on_proxy_stream_end(
                             conversation_id,
                             error=_harness_error_response_error(response),
@@ -8621,6 +8680,7 @@ def create_runner_app(
                     },
                 )
                 if turn_started:
+                    _forget_refused_input(conversation_id, message_body)
                     _on_proxy_stream_end(
                         conversation_id, error=_harness_error_response_error(refusal)
                     )

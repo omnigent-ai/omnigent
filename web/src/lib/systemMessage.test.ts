@@ -163,9 +163,10 @@ describe("parseSystemMessage", () => {
     });
   });
 
-  it("classifies sub-agent wake notices separately from generic system rows", () => {
+  // Both runtime notice shapes must keep automatic wake rows hidden.
+  it.each(["1 result", "results"])("classifies a %s wake as a sub-agent notice", (waiting) => {
     const r = parseSystemMessage(
-      "[System: sub-agent claude_code/joke-programming finished (completed) — 1 result waiting in inbox. Call sys_read_inbox to collect.]",
+      `[System: sub-agent claude_code/joke-programming finished (completed) — ${waiting} waiting in inbox. Call sys_read_inbox to collect.]`,
     );
 
     expect(r).toEqual({

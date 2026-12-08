@@ -403,12 +403,17 @@ async def _file_view(call: _Call, arguments: BaseModel) -> _ToolText:
     stored = await asyncio.to_thread(
         files.stored_file, call.factory, call.caller, arguments.file_id
     )
+    content: bytes | None = None
+    if files.is_text(stored):
+        stored, content = await asyncio.to_thread(
+            files.read_file, call.factory, call.caller, stored
+        )
     found: dict[str, Any] = {"file": files.file_view(call.caller.project.id, stored)}
     if not files.is_text(stored):
         found["text"] = None
         found["note"] = "This tool returns the text of text files only."
         return _ToolText(files.fenced(found))
-    content = await asyncio.to_thread(files.file_bytes, call.factory, stored)
+    assert content is not None
     text = content.decode("utf-8", errors="replace")
     end = arguments.offset + FILE_VIEW_MAX_CHARS
     found["offset"] = arguments.offset

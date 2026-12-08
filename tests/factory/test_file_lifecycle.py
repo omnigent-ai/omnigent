@@ -431,6 +431,8 @@ def test_replacement_storage_failure_keeps_old_or_new_file_and_recovery_key(
     service.recover(project, blobs)
     assert service._page(project, "pending", limit=10) == []
     assert service._page(project, "deleting", limit=10) == []
+    if failure == "cleanup":
+        assert not blobs.exists(original.id)
     assert blobs.get(stored.blob_key or stored.id) == (
         b"final" if failure == "cleanup" else b"notes"
     )

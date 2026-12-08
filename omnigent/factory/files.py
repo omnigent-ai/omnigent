@@ -602,6 +602,19 @@ def file_bytes(factory: FactoryRuntime, stored: StoredFile) -> bytes:
         raise _file_not_found() from exc
 
 
+def read_file(
+    factory: FactoryRuntime, caller: FactoryCaller, stored: StoredFile
+) -> tuple[StoredFile, bytes]:
+    """Retry one missing blob against the current authorized project file."""
+    try:
+        return stored, file_bytes(factory, stored)
+    except OmnigentError as exc:
+        if exc.code != ErrorCode.NOT_FOUND:
+            raise
+    current = stored_file(factory, caller, stored.id)
+    return current, file_bytes(factory, current)
+
+
 def is_text(stored: StoredFile) -> bool:
     """Whether a file is text an agent can read."""
     return is_text_like_attachment(stored.content_type or "", stored.filename)

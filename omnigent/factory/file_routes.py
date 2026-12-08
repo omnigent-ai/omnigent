@@ -246,8 +246,11 @@ def create_file_router(access: FactoryAccess) -> APIRouter:
         cached = {"ETag": etag, "Cache-Control": FILE_CONTENT_CACHE_CONTROL}
         if _if_none_match_matches(request.headers.get("if-none-match"), etag):
             return Response(status_code=304, headers=cached)
-        factory = factory_for(request, caller.project.user_id)
-        content = await asyncio.to_thread(files.file_bytes, factory, stored)
+        stored, content = await run(request, caller, files.read_file, stored)
+        etag = _file_content_etag(stored.blob_key or stored.id)
+        cached["ETag"] = etag
+        if _if_none_match_matches(request.headers.get("if-none-match"), etag):
+            return Response(status_code=304, headers=cached)
         return Response(
             content=content,
             media_type=stored.content_type or "application/octet-stream",
