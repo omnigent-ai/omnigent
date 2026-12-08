@@ -238,8 +238,23 @@ class StuckToolCallCheck:
                     None,
                 )
                 if destination is not None
-                else roles_by_id.get(effective_router(settings, list(roles_by_id)) or "")
+                else None
             )
+            if destination is not None and router_role is None:
+                # An inactive pin protects only an input already saved in that session.
+                saved = await asyncio.to_thread(store.get_item, destination, receipt)
+                if saved is not None:
+                    await asyncio.to_thread(
+                        store.replace_label_if,
+                        session_id,
+                        STUCK_NOTIFIED_LABEL_KEY,
+                        expected=notified,
+                        value=receipt,
+                    )
+                    return
+                destination = None
+            if destination is None:
+                router_role = roles_by_id.get(effective_router(settings, list(roles_by_id)) or "")
             router_session_id = (
                 destination or router_role.active_session_id if router_role is not None else None
             )

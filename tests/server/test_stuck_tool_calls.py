@@ -91,6 +91,8 @@ def _failed_receipt_write(db_uri: str, *, clear: bool = False) -> Iterator[None]
         "alert",
         "restart",
         "receipt-retry",
+        "router-replaced-empty",
+        "router-replaced-saved",
         "progress",
         "stopped",
         "Task",
@@ -177,7 +179,8 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
                     runner_id=f"router-{workspace}",
                     labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
                 )
-                stores.touch_runner_liveness([router.runner_id], int(time.time()))
+                if scenario != "router-replaced-empty":
+                    stores.touch_runner_liveness([router.runner_id], int(time.time()))
                 factory.identities.set_active_session(project_id, LEAD_IDENTITY_UUID, router.id)
                 worker = stores.create_conversation(
                     conversation_id=worker_id,
@@ -311,9 +314,53 @@ async def test_stuck_tool_call_router_lead_by_default_grid(
         if scenario == "late-stop-write":
             # Stop on the clock boundary, after the checker read but before its label write.
             stop_on_clock.update(workspaces)
-        failure = _failed_receipt_write(db_uri) if scenario == "receipt-retry" else nullcontext()
+        failure = (
+            _failed_receipt_write(db_uri)
+            if scenario in {"receipt-retry", "router-replaced-saved"}
+            else nullcontext()
+        )
         with failure, recorded_statements(db_uri) as statements:
             await check.check_once()
+        if scenario in {"router-replaced-empty", "router-replaced-saved"}:
+            # A replaced router must neither strand an empty pin nor duplicate a saved input.
+            saved_in_first = scenario == "router-replaced-saved"
+            receipts = {}
+            for workspace in workspaces:
+                with workspace_scope(workspace):
+                    pin = stores.get_conversation(worker_id).labels["omnigent.stuck.notified"]
+                    receipt, destination = pin.split(":", 1)
+                    receipts[workspace] = receipt
+                    assert destination == router_id
+                    assert (stores.get_item(router_id, receipt) is not None) is saved_in_first
+                    replacement = stores.create_conversation(
+                        project_id=project_id,
+                        agent_id=uuid.uuid4().hex,
+                        runner_id=f"replacement-{workspace}",
+                        labels={PROJECT_IDENTITY_LABEL_KEY: LEAD_IDENTITY_UUID},
+                    )
+                    replacements[workspace] = replacement.id
+                    stores.touch_runner_liveness([replacement.runner_id], int(time.time()))
+                    assert factory.identities.set_active_session(
+                        project_id, LEAD_IDENTITY_UUID, replacement.id, expected=router_id
+                    )
+            # Lose checker memory before retrying the persisted decision.
+            check = StuckToolCallCheck(
+                factory, stores, delivery, clock=clock, running_sessions=running_session_ids
+            )
+            await check.check_once()
+            await check.check_once()
+            for workspace in workspaces:
+                with workspace_scope(workspace):
+                    receipt = receipts[workspace]
+                    assert len(stores.list_pending_inputs(router_id)) == int(saved_in_first)
+                    assert len(stores.list_pending_inputs(replacements[workspace])) == int(
+                        not saved_in_first
+                    )
+                    assert (
+                        stores.get_conversation(worker_id).labels["omnigent.stuck.notified"]
+                        == receipt
+                    )
+            return
         if scenario == "query-budget":
             # The actual overdue delivery must project labels as well as candidate reads.
             label_reads = [
